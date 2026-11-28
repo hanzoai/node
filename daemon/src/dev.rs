@@ -39,6 +39,39 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify};
 
+const WORKER_RESTART_BASE: Duration = Duration::from_millis(100);
+const WORKER_RESTART_MAX: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+struct RestartBackoff {
+    failures: u32,
+    retry_at: Option<tokio::time::Instant>,
+}
+
+impl Default for RestartBackoff {
+    fn default() -> Self {
+        Self { failures: 0, retry_at: None }
+    }
+}
+
+impl RestartBackoff {
+    fn ready(&self, now: tokio::time::Instant) -> bool {
+        self.retry_at.map_or(true, |retry_at| now >= retry_at)
+    }
+
+    fn failed(&mut self, now: tokio::time::Instant) {
+        let shift = self.failures.min(6);
+        let delay = (WORKER_RESTART_BASE * 2u32.saturating_pow(shift)).min(WORKER_RESTART_MAX);
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(now + delay);
+    }
+
+    fn recovered(&mut self) {
+        self.failures = 0;
+        self.retry_at = None;
+    }
+}
+
 /// What an older client registers when using an external worker.
 #[derive(Deserialize, Clone)]
 struct Register {
@@ -77,6 +110,7 @@ pub struct Dev {
     pub native: Arc<DevNative>,
     spec: Mutex<Option<Register>>,
     worker: Mutex<Option<Worker>>,
+    restart_backoff: Mutex<RestartBackoff>,
     active_streams: AtomicUsize,
     idle_notify: Arc<Notify>,
 }
@@ -110,6 +144,7 @@ impl Dev {
             native,
             spec: Mutex::new(None),
             worker: Mutex::new(None),
+            restart_backoff: Mutex::new(RestartBackoff::default()),
             active_streams: AtomicUsize::new(0),
             idle_notify,
         }
@@ -130,9 +165,21 @@ impl Dev {
     /// Ensure an external worker is running if one was explicitly registered.
     async fn ensure(&self) -> io::Result<Arc<worker::Mux>> {
         let mut w = self.worker.lock().await;
+        let now = tokio::time::Instant::now();
         if let Some(cur) = w.as_mut() {
             if cur.child.try_wait()?.is_none() {
                 return Ok(cur.mux.clone());
+            }
+            // Remove the dead child before applying backoff. Otherwise every
+            // request after the delay would observe the same exited child and
+            // push the retry window forward indefinitely.
+            *w = None;
+            self.restart_backoff.lock().await.failed(now);
+        }
+        {
+            let backoff = self.restart_backoff.lock().await;
+            if !backoff.ready(now) {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "Dev worker restart backoff active"));
             }
         }
         let reg = self.spec.lock().await.clone().ok_or_else(|| {
@@ -162,7 +209,13 @@ impl Dev {
             env,
             stdin: reg.bootstrap.map(|b| b.to_string().into_bytes()),
         };
-        let mut fresh = worker::spawn(&spec)?;
+        let mut fresh = match worker::spawn(&spec) {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.restart_backoff.lock().await.failed(now);
+                return Err(error);
+            }
+        };
         fresh.link = Some(tokio::spawn(crate::link::serve(
             fresh.mux.clone(),
             fresh.mux.announcements(),
@@ -174,6 +227,7 @@ impl Dev {
         );
         let mux = fresh.mux.clone();
         *w = Some(fresh);
+        self.restart_backoff.lock().await.recovered();
         Ok(mux)
     }
 
@@ -290,6 +344,32 @@ impl Dev {
                 "use /v1/dev/health, /v1/dev/sessions, /v1/dev/decide, or POST /v1/dev/session",
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_backoff_is_bounded_and_resets_after_recovery() {
+        let now = tokio::time::Instant::now();
+        let mut backoff = RestartBackoff::default();
+        let mut previous = Duration::ZERO;
+
+        for _ in 0..12 {
+            backoff.failed(now);
+            let retry_at = backoff.retry_at.unwrap();
+            let delay = retry_at.duration_since(now);
+            assert!(delay >= previous);
+            assert!(delay <= WORKER_RESTART_MAX);
+            previous = delay;
+        }
+
+        assert!(!backoff.ready(now));
+        backoff.recovered();
+        assert_eq!(backoff.failures, 0);
+        assert!(backoff.ready(now));
     }
 }
 
