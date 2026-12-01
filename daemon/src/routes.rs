@@ -13,6 +13,7 @@ pub struct Hanzod {
     pub upstream: crate::cloud::Upstream,
     pub ledger: Arc<crate::ledger::Ledger>,
     pub tasks_worker: Arc<crate::tasks_worker::TasksWorker>,
+    pub mesh: Arc<crate::mesh::MeshFabric>,
 }
 
 impl Hanzod {
@@ -113,6 +114,8 @@ impl Subsystem for Hanzod {
                         "research",
                         "tasks",
                         "lifecycle",
+                        "mesh",
+                        "storage",
                         "cluster",
                         "cloud",
                         "chain",
@@ -127,12 +130,15 @@ impl Subsystem for Hanzod {
                         "team": "rust-native",
                         "tasks": "linked-worker",
                         "lifecycle": "desired-state-reconciler",
+                        "mesh": "p2p-gossip-fabric",
+                        "storage": "s3-redundant-mesh",
                         "cluster": "k3s-orchestrator",
                         "chain": if cfg!(feature = "embedded-chain") { "embedded" } else { "steward" },
                         "engine": "managed",
                         "cloud": true,
                         "zap": true
                     },
+                    "mesh_placement": self.mesh.placement_plan(),
                     "tasks_worker": self.tasks_worker.summary_json(),
                     "routes": routes
                 }),

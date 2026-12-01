@@ -30,12 +30,14 @@ mod ledger;
 mod lifecycle;
 mod link;
 mod me;
+mod mesh;
 mod paths;
 mod pins;
 mod proc;
 mod research;
 mod routes;
 mod socket;
+mod storage;
 mod table;
 mod tasks_worker;
 mod team;
@@ -209,6 +211,8 @@ async fn run() -> std::io::Result<()> {
         cluster_core.clone(),
         idle_notify,
     );
+    let mesh_fabric = mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
+    let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
 
     let subs: Vec<Arc<dyn table::Subsystem>> = vec![
         Arc::new(routes::Hanzod {
@@ -216,8 +220,15 @@ async fn run() -> std::io::Result<()> {
             upstream: upstream.clone(),
             ledger: ledger.clone(),
             tasks_worker: tasks_worker.clone(),
+            mesh: mesh_fabric.clone(),
         }),
         Arc::new(routes::Identity),
+        Arc::new(mesh::MeshSub {
+            fabric: mesh_fabric.clone(),
+        }),
+        Arc::new(storage::StorageSub {
+            core: storage_core.clone(),
+        }),
         Arc::new(computer::Computer::new()),
         lifecycle_sub,
         Arc::new(cloud::Cloud::new(pins.clone(), upstream)),
@@ -268,21 +279,40 @@ async fn run() -> std::io::Result<()> {
     });
 
     let sock = socket::bind().await?;
-    let pidfile = paths::data().join("hanzod.pid");
-    std::fs::write(&pidfile, std::process::id().to_string())?;
-    tokio::spawn(socket::serve(sock, d.clone()));
-
     let http = config()
         .get("http_addr")
         .and_then(|v| v.as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| paths::HTTP_ADDR.into());
-    match TcpListener::bind(&http).await {
-        Ok(l) => {
-            tokio::spawn(http::serve(l, d.clone()));
+    let http_listener = match TcpListener::bind(&http).await {
+        Ok(l) => Some(l),
+        Err(e) => {
+            // On Windows `socket::bind` uses an ephemeral TCP loopback port, so
+            // `http_addr` (127.0.0.1:3690) IS the single-instance lock: if another
+            // hanzod already holds it, exit cleanly instead of leaking a zombie.
+            #[cfg(not(unix))]
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!("another hanzod is already serving {http}: {e}"),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                eprintln!("hanzod: {http}: {e}; serving the socket only");
+                None
+            }
         }
-        Err(e) => eprintln!("hanzod: {http}: {e}; serving the socket only"),
+    };
+
+    let pidfile = paths::data().join("hanzod.pid");
+    std::fs::write(&pidfile, std::process::id().to_string())?;
+    tokio::spawn(socket::serve(sock, d.clone()));
+    if let Some(l) = http_listener {
+        tokio::spawn(http::serve(l, d.clone()));
     }
+    let _ = mesh_fabric.spawn_background().await;
+    storage_core.spawn_watcher();
 
     tokio::task::spawn_blocking({
         let s = steward.clone();
@@ -306,6 +336,7 @@ async fn run() -> std::io::Result<()> {
         tr.shutdown();
     }
     supervisor.shutdown();
+    mesh_fabric.shutdown();
     tasks_worker.shutdown();
     table.stop_all().await;
     let _ = std::fs::remove_file(paths::socket());

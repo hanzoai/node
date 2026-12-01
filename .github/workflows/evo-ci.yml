@@ -1,0 +1,33 @@
+# Self-hosted CI gate running natively on the `evo` x86_64 mesh node.
+name: CI Gate (evo)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: node-evo-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build & Mesh/Storage Tests (evo x86_64)
+    runs-on: [self-hosted, Linux, X64, evo-node]
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run hanzod mesh, storage & daemon test suite
+        env:
+          PATH: /home/z/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          CARGO_TERM_COLOR: always
+        run: |
+          set -euo pipefail
+          cargo test --locked -p hanzod --lib -- mesh::tests storage::tests
+          cargo check --locked -p hanzod --bin hanzod

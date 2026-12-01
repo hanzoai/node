@@ -91,6 +91,13 @@ impl Daemon {
                     | "/v1/lifecycle/status"
                     | "/v1/lifecycle/ps"
                     | "/v1/lifecycle/doctor"
+                    | "/v1/mesh"
+                    | "/v1/mesh/health"
+                    | "/v1/mesh/topology"
+                    | "/v1/mesh/peers"
+                    | "/v1/storage"
+                    | "/v1/storage/health"
+                    | "/v1/storage/plan"
             );
         let who = match req.bearer() {
             Some(b) if via == Via::Socket && (b.starts_with("sk-") || b.starts_with("hk-")) => {

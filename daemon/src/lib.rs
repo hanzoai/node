@@ -21,12 +21,14 @@ mod ledger;
 mod lifecycle;
 mod link;
 mod me;
+mod mesh;
 mod paths;
 mod pins;
 mod proc;
 mod research;
 mod routes;
 mod socket;
+mod storage;
 mod table;
 mod tasks_worker;
 mod team;
@@ -159,14 +161,24 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     cluster_core.clone(),
                     idle_notify,
                 );
+                let mesh_fabric =
+                    mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
+                let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
                 let subs: Vec<Arc<dyn table::Subsystem>> = vec![
                     Arc::new(routes::Hanzod {
                         table: table_cell.clone(),
                         upstream: upstream.clone(),
                         ledger: ledger.clone(),
                         tasks_worker: tasks_worker.clone(),
+                        mesh: mesh_fabric.clone(),
                     }),
                     Arc::new(routes::Identity),
+                    Arc::new(mesh::MeshSub {
+                        fabric: mesh_fabric.clone(),
+                    }),
+                    Arc::new(storage::StorageSub {
+                        core: storage_core.clone(),
+                    }),
                     Arc::new(computer::Computer::new()),
                     lifecycle_sub,
                     Arc::new(cloud::Cloud::new(pins.clone(), upstream)),
@@ -216,6 +228,8 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 if let Ok(sock) = socket::bind().await {
                     tokio::spawn(socket::serve(sock, d.clone()));
                 }
+                let _ = mesh_fabric.spawn_background().await;
+                storage_core.spawn_watcher();
                 let addr = format!("127.0.0.1:{listen_port}");
                 match TcpListener::bind(&addr).await {
                     Ok(l) => {
@@ -234,6 +248,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     tr.shutdown();
                 }
                 supervisor.shutdown();
+                mesh_fabric.shutdown();
                 tasks_worker.shutdown();
                 table.stop_all().await;
                 let _ = std::fs::remove_file(paths::socket());
