@@ -57,6 +57,7 @@ pub struct StorageCore {
     ledger: Arc<Ledger>,
     child: Mutex<Option<Child>>,
     stopped: AtomicBool,
+    explicitly_stopped: AtomicBool,
     proxied_reads: AtomicU64,
     proxied_writes: AtomicU64,
     failovers: AtomicU64,
@@ -69,6 +70,7 @@ impl StorageCore {
             ledger,
             child: Mutex::new(None),
             stopped: AtomicBool::new(false),
+            explicitly_stopped: AtomicBool::new(false),
             proxied_reads: AtomicU64::new(0),
             proxied_writes: AtomicU64::new(0),
             failovers: AtomicU64::new(0),
@@ -134,10 +136,15 @@ impl StorageCore {
         })
     }
 
-    /// Background watcher: auto-registers any local S3 gateway (`127.0.0.1:8333`
-    /// from `plugin/s3` or managed `hanzo-s3`) into the `hanzod` mesh fabric.
+    /// Background watcher: out of the box, adopts an existing local S3 gateway
+    /// (`127.0.0.1:8333`) OR auto-boots managed `hanzo-s3` whenever disk capacity
+    /// meets `min_free_bytes` and `HANZOD_S3_AUTO != false`.
     pub fn spawn_watcher(self: &Arc<Self>) {
         let me = Arc::clone(self);
+        let auto_s3 = std::env::var("HANZOD_S3_AUTO")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true);
         tokio::spawn(async move {
             let port = std::env::var("HANZOD_S3_PORT")
                 .ok()
@@ -149,8 +156,29 @@ impl StorageCore {
                     Some(Ok(None))
                 );
                 if !running_managed {
-                    let detected = me.detect_local_s3(port);
-                    me.mesh.set_local_s3(detected);
+                    if let Some(detected) = me.detect_local_s3(port) {
+                        me.mesh.set_local_s3(Some(detected));
+                    } else if auto_s3
+                        && !me.explicitly_stopped.load(Ordering::Relaxed)
+                        && Self::find_s3_bin().is_some()
+                    {
+                        let (free, _) = disk_space(&paths::data().join("s3"));
+                        if free >= me.mesh.min_free_bytes() {
+                            let _ = me
+                                .up(
+                                    "hanzod/auto",
+                                    StorageUpReq {
+                                        s3_port: Some(port),
+                                        ..StorageUpReq::default()
+                                    },
+                                )
+                                .await;
+                        } else {
+                            me.mesh.set_local_s3(None);
+                        }
+                    } else {
+                        me.mesh.set_local_s3(None);
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
@@ -158,6 +186,7 @@ impl StorageCore {
     }
 
     pub async fn up(self: &Arc<Self>, who: &str, req: StorageUpReq) -> Response {
+        self.explicitly_stopped.store(false, Ordering::SeqCst);
         let mut slot = self.child.lock().await;
         if let Some(cur) = slot.as_mut() {
             if matches!(cur.try_wait(), Ok(None)) {
@@ -284,6 +313,7 @@ impl StorageCore {
     }
 
     pub async fn down(&self, who: &str) -> Response {
+        self.explicitly_stopped.store(true, Ordering::SeqCst);
         if let Some(mut c) = self.child.lock().await.take() {
             proc::terminate(&mut c, Duration::from_secs(8)).await;
         }

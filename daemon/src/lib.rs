@@ -22,6 +22,7 @@ mod lifecycle;
 mod link;
 mod me;
 mod mesh;
+mod mesh_cloud;
 mod paths;
 mod pins;
 mod proc;

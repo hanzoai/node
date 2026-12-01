@@ -1,6 +1,6 @@
 [package]
 name = "hanzod"
-version = "0.6.0"
+version = "0.6.1"
 edition.workspace = true
 description = "The unified Hanzo daemon: sole Desktop/Bot/Team backend, decentralized P2P mesh fabric (/v1/mesh), redundant S3 storage (/v1/storage), unified hanzo-gen harness (/v1/dev + /v1/agent/coding), tasks worker, k3s/cloud, chain, and inference"
 authors.workspace = true

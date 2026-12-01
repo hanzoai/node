@@ -824,7 +824,12 @@ impl MeshFabric {
                 }
             }
         });
+        crate::mesh_cloud::spawn_cloud_rendezvous(Arc::clone(self));
         Ok(())
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
     }
 
     pub fn shutdown(&self) {
