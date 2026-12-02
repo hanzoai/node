@@ -14,6 +14,7 @@ pub struct Hanzod {
     pub ledger: Arc<crate::ledger::Ledger>,
     pub tasks_worker: Arc<crate::tasks_worker::TasksWorker>,
     pub mesh: Arc<crate::mesh::MeshFabric>,
+    pub sync: Arc<crate::sync::SyncCore>,
 }
 
 impl Hanzod {
@@ -116,6 +117,7 @@ impl Subsystem for Hanzod {
                         "lifecycle",
                         "mesh",
                         "storage",
+                        "sync",
                         "cluster",
                         "cloud",
                         "chain",
@@ -132,6 +134,7 @@ impl Subsystem for Hanzod {
                         "lifecycle": "desired-state-reconciler",
                         "mesh": "p2p-gossip-fabric",
                         "storage": "s3-redundant-mesh",
+                        "sync": "verified-release-reconciler",
                         "cluster": "k3s-orchestrator",
                         "chain": if cfg!(feature = "embedded-chain") { "embedded" } else { "steward" },
                         "engine": "managed",
@@ -139,6 +142,7 @@ impl Subsystem for Hanzod {
                         "zap": true
                     },
                     "mesh_placement": self.mesh.placement_plan(),
+                    "sync": self.sync.summary_json(),
                     "tasks_worker": self.tasks_worker.summary_json(),
                     "routes": routes
                 }),

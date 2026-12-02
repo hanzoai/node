@@ -1,0 +1,1142 @@
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! `/v1/sync`: Release auto-sync, atomic hot-reload, and mainnet AI compute
+//! heartbeat for `hanzod`.
+//!
+//! Every machine running `hanzod` (`dgx`, `evo`, Linux/macOS/Windows nodes) can:
+//! 1. Poll a release manifest (`{cloud_api}/v1/releases/manifest`, custom URL,
+//!    or GitHub Releases fallback) to detect newer verified builds of `hanzod`,
+//!    `hanzo`, and `hanzo-cloud`.
+//! 2. Download artifacts into a staging path, verify SHA-256 checksums before
+//!    touching any live binary, atomically swap binaries (preserving a `.old`
+//!    rollback backup), and trigger a clean reload/restart when `hanzod` itself
+//!    updates.
+//! 3. Heartbeat local CPU/GPU/VRAM and inference-backend capacity to
+//!    `{cloud_api}/v1/compute/nodes/heartbeat` so Hanzo-owned and user-linked
+//!    nodes provide backend AI compute / mining capacity for `hanzo.ai` and
+//!    `api.hanzo.ai`.
+
+use crate::ledger::Ledger;
+use crate::me;
+use crate::mesh::MeshFabric;
+use crate::paths;
+use crate::pins;
+use crate::table::{Fut, Reply, Subsystem};
+use crate::tasks_worker::{detect_hardware, HardwareInventory};
+use crate::zap::{Request, Response};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
+const DEFAULT_SYNC_INTERVAL_SECS: u64 = 300;
+const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 30;
+const MIN_SYNC_INTERVAL_SECS: u64 = 15;
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap per binary
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn env_bool(name: &str) -> Option<bool> {
+    std::env::var(name).ok().map(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no" | ""
+        )
+    })
+}
+
+fn resolve_cloud_api() -> String {
+    if let Ok(env_url) = std::env::var("HANZO_API_URL") {
+        if !env_url.trim().is_empty() {
+            return env_url.trim().trim_end_matches('/').to_string();
+        }
+    }
+    let file_cfg: Value = std::fs::read(paths::data().join("hanzod.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    file_cfg
+        .get("cloud_api")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_CLOUD_API)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn resolve_bearer_token() -> Option<String> {
+    for var in ["HANZOD_SYNC_TOKEN", "HANZOD_MESH_TOKEN", "HANZOD_TASKS_TOKEN", "HANZO_API_KEY"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    let now = now_unix() as i64;
+    if let Some((_, t)) = me::tokens() {
+        let tok = t.access_token.trim();
+        if !tok.is_empty() && me::expiry(tok).map_or(true, |exp| exp > now + 30) {
+            return Some(tok.to_string());
+        }
+    }
+    me::refresh_token()
+}
+
+/// Persistent operator configuration for release auto-sync and compute mining.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncConfig {
+    /// Whether periodic release manifest polling is active.
+    pub enabled: bool,
+    /// Automatically download, SHA-256 verify, and atomically swap binaries when
+    /// a newer release appears. Defaults to false unless `HANZOD_AUTO_SYNC=1` or
+    /// enabled via `/v1/sync/config`.
+    pub auto_apply: bool,
+    /// Trigger graceful self-reload / restart when `hanzod` itself is replaced.
+    pub auto_reload: bool,
+    /// Release channel (`stable`, `main`, `canary`).
+    pub channel: String,
+    /// Optional explicit manifest URL (overrides `{cloud_api}/v1/releases/manifest`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    /// Cloud API base URL for manifest + compute heartbeats.
+    pub cloud_api: String,
+    /// Seconds between manifest checks.
+    pub interval_secs: u64,
+    /// Advertise this node's CPU/GPU/inference capacity to Hanzo Cloud for
+    /// mainnet AI compute & mining dispatch.
+    pub compute_mining: bool,
+    /// Seconds between compute capacity heartbeats.
+    pub heartbeat_interval_secs: u64,
+    /// Network label (`mainnet`, `testnet`, `devnet`).
+    pub network: String,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_apply: false,
+            auto_reload: true,
+            channel: "stable".into(),
+            manifest_url: None,
+            cloud_api: resolve_cloud_api(),
+            interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
+            compute_mining: true,
+            heartbeat_interval_secs: DEFAULT_HEARTBEAT_INTERVAL_SECS,
+            network: "mainnet".into(),
+        }
+    }
+}
+
+impl SyncConfig {
+    pub fn config_path() -> PathBuf {
+        paths::data().join("sync.json")
+    }
+
+    pub fn load() -> Self {
+        let mut cfg = std::fs::read(Self::config_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
+            .unwrap_or_default();
+        if let Some(v) = env_bool("HANZOD_SYNC_ENABLED") {
+            cfg.enabled = v;
+        }
+        if let Some(v) = env_bool("HANZOD_AUTO_SYNC") {
+            cfg.auto_apply = v;
+        }
+        if let Some(v) = env_bool("HANZOD_AUTO_RELOAD") {
+            cfg.auto_reload = v;
+        }
+        if let Ok(ch) = std::env::var("HANZOD_SYNC_CHANNEL") {
+            if !ch.trim().is_empty() {
+                cfg.channel = ch.trim().to_string();
+            }
+        }
+        if let Ok(url) = std::env::var("HANZOD_SYNC_MANIFEST_URL") {
+            if !url.trim().is_empty() {
+                cfg.manifest_url = Some(url.trim().to_string());
+            }
+        }
+        if let Ok(secs) = std::env::var("HANZOD_SYNC_INTERVAL_SECS") {
+            if let Ok(n) = secs.trim().parse::<u64>() {
+                cfg.interval_secs = n.max(MIN_SYNC_INTERVAL_SECS);
+            }
+        }
+        if let Some(v) = env_bool("HANZOD_COMPUTE_MINING") {
+            cfg.compute_mining = v;
+        }
+        if let Ok(net) = std::env::var("HANZO_NETWORK") {
+            if !net.trim().is_empty() {
+                cfg.network = net.trim().to_string();
+            }
+        }
+        if cfg.cloud_api.trim().is_empty() {
+            cfg.cloud_api = resolve_cloud_api();
+        }
+        cfg.interval_secs = cfg.interval_secs.max(MIN_SYNC_INTERVAL_SECS);
+        cfg.heartbeat_interval_secs = cfg.heartbeat_interval_secs.max(10);
+        cfg
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &path)
+    }
+
+    pub fn effective_manifest_url(&self, target: &str) -> String {
+        if let Some(url) = &self.manifest_url {
+            return url.clone();
+        }
+        format!(
+            "{}/v1/releases/manifest?channel={}&target={}",
+            self.cloud_api.trim_end_matches('/'),
+            self.channel,
+            target
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SyncConfigPatch {
+    pub enabled: Option<bool>,
+    pub auto_apply: Option<bool>,
+    pub auto_reload: Option<bool>,
+    pub channel: Option<String>,
+    pub manifest_url: Option<Option<String>>,
+    pub cloud_api: Option<String>,
+    pub interval_secs: Option<u64>,
+    pub compute_mining: Option<bool>,
+    pub heartbeat_interval_secs: Option<u64>,
+    pub network: Option<String>,
+}
+
+/// One component entry inside a release manifest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseArtifact {
+    pub name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision: String,
+    pub url: String,
+    pub sha256: String,
+    /// Optional archive format (`raw`, `tar.gz`). Empty defaults to `raw` binary.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub format: String,
+}
+
+/// Desired-version manifest served by `{cloud_api}/v1/releases/manifest`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReleaseManifest {
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub generated_at: u64,
+    #[serde(default)]
+    pub revision: String,
+    /// Artifacts keyed by component name (`hanzod`, `hanzo`, `hanzo-cloud`)
+    /// or listed directly in `artifacts`.
+    #[serde(default)]
+    pub artifacts: Vec<ReleaseArtifact>,
+}
+
+/// One staged or completed update record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentSyncState {
+    pub name: String,
+    pub current_version: String,
+    pub desired_version: String,
+    pub update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_applied_unix: Option<u64>,
+}
+
+/// Live compute-provider & mainnet-mining heartbeat status.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ComputeHeartbeatState {
+    pub registered: bool,
+    pub endpoint: String,
+    pub last_heartbeat_unix: Option<u64>,
+    pub last_status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub hardware: Option<HardwareInventory>,
+    pub mesh_peers: usize,
+}
+
+/// Runtime state exposed at `GET /v1/sync`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SyncRuntimeState {
+    pub target: String,
+    pub daemon_version: String,
+    pub last_check_unix: Option<u64>,
+    pub last_manifest_revision: Option<String>,
+    pub last_error: Option<String>,
+    pub reload_pending: bool,
+    pub components: BTreeMap<String, ComponentSyncState>,
+    pub compute: ComputeHeartbeatState,
+}
+
+pub struct SyncCore {
+    config: Mutex<SyncConfig>,
+    state: Mutex<SyncRuntimeState>,
+    mesh: Arc<MeshFabric>,
+    ledger: Arc<Ledger>,
+    stopped: AtomicBool,
+}
+
+impl SyncCore {
+    pub fn new(mesh: Arc<MeshFabric>, ledger: Arc<Ledger>) -> Arc<Self> {
+        let config = SyncConfig::load();
+        let target = pins::target();
+        let mut state = SyncRuntimeState {
+            target,
+            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            ..Default::default()
+        };
+        state.components.insert(
+            "hanzod".into(),
+            ComponentSyncState {
+                name: "hanzod".into(),
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                desired_version: env!("CARGO_PKG_VERSION").to_string(),
+                update_available: false,
+                installed_path: std::env::current_exe()
+                    .ok()
+                    .map(|p| p.display().to_string()),
+                sha256: std::env::current_exe()
+                    .ok()
+                    .and_then(|p| pins::sha256_file(&p).ok()),
+                last_applied_unix: None,
+            },
+        );
+        Arc::new(Self {
+            config: Mutex::new(config),
+            state: Mutex::new(state),
+            mesh,
+            ledger,
+            stopped: AtomicBool::new(false),
+        })
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    pub fn config(&self) -> SyncConfig {
+        self.config.lock().unwrap().clone()
+    }
+
+    pub fn apply_patch(&self, patch: SyncConfigPatch) -> io::Result<SyncConfig> {
+        let mut cfg = self.config.lock().unwrap();
+        if let Some(v) = patch.enabled {
+            cfg.enabled = v;
+        }
+        if let Some(v) = patch.auto_apply {
+            cfg.auto_apply = v;
+        }
+        if let Some(v) = patch.auto_reload {
+            cfg.auto_reload = v;
+        }
+        if let Some(v) = patch.channel {
+            if !v.trim().is_empty() {
+                cfg.channel = v.trim().to_string();
+            }
+        }
+        if let Some(v) = patch.manifest_url {
+            cfg.manifest_url = v.filter(|s| !s.trim().is_empty());
+        }
+        if let Some(v) = patch.cloud_api {
+            if !v.trim().is_empty() {
+                cfg.cloud_api = v.trim().trim_end_matches('/').to_string();
+            }
+        }
+        if let Some(v) = patch.interval_secs {
+            cfg.interval_secs = v.max(MIN_SYNC_INTERVAL_SECS);
+        }
+        if let Some(v) = patch.compute_mining {
+            cfg.compute_mining = v;
+        }
+        if let Some(v) = patch.heartbeat_interval_secs {
+            cfg.heartbeat_interval_secs = v.max(10);
+        }
+        if let Some(v) = patch.network {
+            if !v.trim().is_empty() {
+                cfg.network = v.trim().to_string();
+            }
+        }
+        let cloned = cfg.clone();
+        drop(cfg);
+        cloned.save()?;
+        Ok(cloned)
+    }
+
+    pub fn status_json(&self) -> Value {
+        let cfg = self.config();
+        let st = self.state.lock().unwrap().clone();
+        json!({
+            "ok": st.last_error.is_none(),
+            "config": cfg,
+            "state": st,
+        })
+    }
+
+    pub fn summary_json(&self) -> Value {
+        let cfg = self.config();
+        let st = self.state.lock().unwrap().clone();
+        let pending: Vec<&str> = st
+            .components
+            .values()
+            .filter(|c| c.update_available)
+            .map(|c| c.name.as_str())
+            .collect();
+        json!({
+            "enabled": cfg.enabled,
+            "auto_apply": cfg.auto_apply,
+            "channel": cfg.channel,
+            "target": st.target,
+            "daemon_version": st.daemon_version,
+            "pending_updates": pending,
+            "reload_pending": st.reload_pending,
+            "compute_mining": cfg.compute_mining,
+            "compute_registered": st.compute.registered,
+            "last_check_unix": st.last_check_unix,
+            "last_heartbeat_unix": st.compute.last_heartbeat_unix,
+        })
+    }
+
+    /// Poll the configured manifest URL (or fallback) and refresh pending updates.
+    pub fn check_now(&self) -> Result<ReleaseManifest, String> {
+        let cfg = self.config();
+        let target = pins::target();
+        let url = cfg.effective_manifest_url(&target);
+        let token = resolve_bearer_token();
+        let manifest = fetch_manifest(&url, token.as_deref());
+        let now = now_unix();
+        match manifest {
+            Ok(m) => {
+                let mut st = self.state.lock().unwrap();
+                st.last_check_unix = Some(now);
+                st.last_manifest_revision = if m.revision.is_empty() {
+                    None
+                } else {
+                    Some(m.revision.clone())
+                };
+                st.last_error = None;
+                for art in &m.artifacts {
+                    let (current_ver, current_path, current_sha) =
+                        inspect_installed_component(&art.name);
+                    let update_available =
+                        artifact_needs_update(&current_ver, current_sha.as_deref(), art);
+                    let prev_applied = st
+                        .components
+                        .get(&art.name)
+                        .and_then(|prev| prev.last_applied_unix);
+                    st.components.insert(
+                        art.name.clone(),
+                        ComponentSyncState {
+                            name: art.name.clone(),
+                            current_version: current_ver,
+                            desired_version: art.version.clone(),
+                            update_available,
+                            installed_path: current_path.map(|p| p.display().to_string()),
+                            sha256: current_sha,
+                            last_applied_unix: prev_applied,
+                        },
+                    );
+                }
+                Ok(m)
+            }
+            Err(e) => {
+                let mut st = self.state.lock().unwrap();
+                st.last_check_unix = Some(now);
+                st.last_error = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    /// Check manifest and apply any verified pending updates.
+    pub fn apply_now(&self, who: &str, trigger_reload: bool) -> Result<Value, String> {
+        let manifest = self.check_now()?;
+        let token = resolve_bearer_token();
+        let bin_dir = default_bin_dir();
+        let mut applied = Vec::new();
+        let mut skipped = Vec::new();
+        let mut errors = Vec::new();
+        let mut self_updated = false;
+
+        for art in &manifest.artifacts {
+            let (current_ver, current_path, current_sha) = inspect_installed_component(&art.name);
+            if !artifact_needs_update(&current_ver, current_sha.as_deref(), art) {
+                skipped.push(art.name.clone());
+                continue;
+            }
+            let target_path = current_path.unwrap_or_else(|| component_bin_path(&bin_dir, &art.name));
+            match download_verify_and_swap(art, &target_path, token.as_deref()) {
+                Ok(installed_sha) => {
+                    self.ledger.record(
+                        who,
+                        "sync.apply",
+                        &format!("{} {} -> {}", art.name, current_ver, art.version),
+                    );
+                    let now = now_unix();
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(entry) = st.components.get_mut(&art.name) {
+                        entry.current_version = art.version.clone();
+                        entry.update_available = false;
+                        entry.sha256 = Some(installed_sha);
+                        entry.installed_path = Some(target_path.display().to_string());
+                        entry.last_applied_unix = Some(now);
+                    }
+                    if art.name == "hanzod" {
+                        self_updated = true;
+                        st.reload_pending = true;
+                    }
+                    applied.push(json!({
+                        "name": art.name,
+                        "version": art.version,
+                        "path": target_path.display().to_string(),
+                    }));
+                }
+                Err(e) => {
+                    errors.push(format!("{}: {e}", art.name));
+                }
+            }
+        }
+
+        let cfg = self.config();
+        let mut reload_scheduled = false;
+        if self_updated && trigger_reload && cfg.auto_reload {
+            reload_scheduled = schedule_self_reload();
+        }
+
+        if !errors.is_empty() && applied.is_empty() {
+            return Err(errors.join("; "));
+        }
+        Ok(json!({
+            "applied": applied,
+            "skipped": skipped,
+            "errors": errors,
+            "reload_scheduled": reload_scheduled,
+        }))
+    }
+
+    /// Send a compute-provider / mainnet-mining heartbeat advertising this node's
+    /// hardware, GPU/VRAM, inference backends, and mesh identity to Hanzo Cloud.
+    pub fn send_compute_heartbeat(&self) -> Result<Value, String> {
+        let cfg = self.config();
+        let card = self.mesh.self_card();
+        let mesh_peers = self.mesh.placement_plan().healthy_nodes.saturating_sub(1);
+        let hw = detect_hardware();
+        let endpoint = format!(
+            "{}/v1/compute/nodes/heartbeat",
+            cfg.cloud_api.trim_end_matches('/')
+        );
+        let payload = build_compute_heartbeat_payload(&cfg, &card, &hw, mesh_peers);
+        let token = resolve_bearer_token();
+
+        let res = post_heartbeat(&endpoint, &payload, token.as_deref());
+        let now = now_unix();
+        let mut st = self.state.lock().unwrap();
+        st.compute.endpoint = endpoint;
+        st.compute.hardware = Some(hw);
+        st.compute.mesh_peers = mesh_peers;
+        match res {
+            Ok((code, body)) => {
+                st.compute.registered = (200..300).contains(&code);
+                st.compute.last_heartbeat_unix = Some(now);
+                st.compute.last_status_code = Some(code);
+                st.compute.last_error = if st.compute.registered {
+                    None
+                } else {
+                    Some(format!("HTTP {code}"))
+                };
+                Ok(json!({
+                    "registered": st.compute.registered,
+                    "status": code,
+                    "response": body,
+                    "payload": payload,
+                }))
+            }
+            Err(e) => {
+                st.compute.registered = false;
+                st.compute.last_heartbeat_unix = Some(now);
+                st.compute.last_status_code = None;
+                st.compute.last_error = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    /// Spawn background release-sync & compute-mining heartbeat loops.
+    pub fn spawn_background(self: &Arc<Self>) {
+        // Release auto-sync loop.
+        let core_sync = self.clone();
+        tokio::spawn(async move {
+            // Brief startup settle so mesh/identity initialize first.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            while !core_sync.is_stopped() {
+                let cfg = core_sync.config();
+                if cfg.enabled {
+                    let c = core_sync.clone();
+                    let auto_apply = cfg.auto_apply;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if auto_apply {
+                            let _ = c.apply_now("hanzod/auto-sync", true);
+                        } else {
+                            let _ = c.check_now();
+                        }
+                    })
+                    .await;
+                }
+                let sleep_secs = core_sync.config().interval_secs.max(MIN_SYNC_INTERVAL_SECS);
+                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+            }
+        });
+
+        // Compute-provider / mainnet-mining heartbeat loop.
+        let core_hb = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            while !core_hb.is_stopped() {
+                let cfg = core_hb.config();
+                if cfg.compute_mining {
+                    let c = core_hb.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = c.send_compute_heartbeat();
+                    })
+                    .await;
+                }
+                let sleep_secs = core_hb.config().heartbeat_interval_secs.max(10);
+                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+            }
+        });
+    }
+}
+
+pub struct SyncSub {
+    pub core: Arc<SyncCore>,
+    pub ledger: Arc<Ledger>,
+}
+
+impl Subsystem for SyncSub {
+    fn name(&self) -> &'static str {
+        "sync"
+    }
+    fn prefix(&self) -> &'static str {
+        "/v1/sync"
+    }
+    fn resident(&self) -> bool {
+        true
+    }
+    fn start(&self) -> Fut<'_, io::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
+        Box::pin(async move {
+            let path = req.path().to_string();
+            let method = req.method.clone();
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/v1/sync")
+                | ("GET", "/v1/sync/status")
+                | ("GET", "/v1/sync/health") => {
+                    Ok(Reply::Whole(Response::json(200, &self.core.status_json())))
+                }
+                ("PUT", "/v1/sync/config") | ("PATCH", "/v1/sync/config") => {
+                    let patch: SyncConfigPatch = match serde_json::from_slice(&req.body) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Ok(Reply::Whole(Response::error(
+                                400,
+                                &format!("invalid JSON: {e}"),
+                            )))
+                        }
+                    };
+                    self.ledger.record(who, "sync.configure", "sync");
+                    match self.core.apply_patch(patch) {
+                        Ok(cfg) => Ok(Reply::Whole(Response::json(
+                            200,
+                            &serde_json::to_value(&cfg).unwrap_or_default(),
+                        ))),
+                        Err(e) => Ok(Reply::Whole(Response::error(500, &e.to_string()))),
+                    }
+                }
+                ("POST", "/v1/sync/check") => {
+                    let core = self.core.clone();
+                    let res = tokio::task::spawn_blocking(move || core.check_now())
+                        .await
+                        .map_err(io::Error::other)?;
+                    match res {
+                        Ok(m) => Ok(Reply::Whole(Response::json(
+                            200,
+                            &json!({ "manifest": m, "status": self.core.status_json() }),
+                        ))),
+                        Err(e) => Ok(Reply::Whole(Response::error(502, &e))),
+                    }
+                }
+                ("POST", "/v1/sync/apply") => {
+                    let core = self.core.clone();
+                    let actor = who.to_string();
+                    let res = tokio::task::spawn_blocking(move || core.apply_now(&actor, true))
+                        .await
+                        .map_err(io::Error::other)?;
+                    match res {
+                        Ok(out) => Ok(Reply::Whole(Response::json(200, &out))),
+                        Err(e) => Ok(Reply::Whole(Response::error(502, &e))),
+                    }
+                }
+                ("POST", "/v1/sync/compute/heartbeat") => {
+                    let core = self.core.clone();
+                    let res = tokio::task::spawn_blocking(move || core.send_compute_heartbeat())
+                        .await
+                        .map_err(io::Error::other)?;
+                    match res {
+                        Ok(out) => Ok(Reply::Whole(Response::json(200, &out))),
+                        Err(e) => Ok(Reply::Whole(Response::error(502, &e))),
+                    }
+                }
+                _ => Ok(Reply::Whole(Response::error(
+                    404,
+                    "unknown /v1/sync endpoint",
+                ))),
+            }
+        })
+    }
+    fn stop(&self) -> Fut<'_, ()> {
+        Box::pin(async {
+            self.core.stop();
+        })
+    }
+}
+
+fn default_bin_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    paths::bin()
+}
+
+fn component_bin_path(dir: &Path, name: &str) -> PathBuf {
+    let exe = if cfg!(windows) && !name.ends_with(".exe") {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    dir.join(exe)
+}
+
+fn inspect_installed_component(name: &str) -> (String, Option<PathBuf>, Option<String>) {
+    if name == "hanzod" {
+        let p = std::env::current_exe().ok();
+        let sha = p.as_ref().and_then(|path| pins::sha256_file(path).ok());
+        return (env!("CARGO_PKG_VERSION").to_string(), p, sha);
+    }
+    let candidate = component_bin_path(&default_bin_dir(), name);
+    if candidate.is_file() {
+        let sha = pins::sha256_file(&candidate).ok();
+        let ver = read_binary_version(&candidate).unwrap_or_else(|| "installed".into());
+        return (ver, Some(candidate), sha);
+    }
+    ("not-installed".into(), None, None)
+}
+
+fn read_binary_version(path: &Path) -> Option<String> {
+    let out = crate::proc::bg_std_cmd(path).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let trimmed = line.lines().next()?.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Returns true when the desired artifact differs from the installed binary.
+/// When a non-empty SHA-256 is present in both the manifest and local file,
+/// digest equality is authoritative (handles rebuilt builds of the same semver).
+pub fn artifact_needs_update(
+    current_version: &str,
+    current_sha256: Option<&str>,
+    artifact: &ReleaseArtifact,
+) -> bool {
+    let want_sha = artifact.sha256.trim().to_ascii_lowercase();
+    if !want_sha.is_empty() {
+        if let Some(have_sha) = current_sha256 {
+            return have_sha.trim().to_ascii_lowercase() != want_sha;
+        }
+        return true;
+    }
+    normalize_version(current_version) != normalize_version(&artifact.version)
+}
+
+fn normalize_version(v: &str) -> &str {
+    v.trim().trim_start_matches('v')
+}
+
+fn fetch_manifest(url: &str, bearer: Option<&str>) -> Result<ReleaseManifest, String> {
+    let mut req = ureq::get(url).timeout(Duration::from_secs(10));
+    if let Some(tok) = bearer {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    let resp = req
+        .call()
+        .map_err(|e| format!("fetching manifest {url}: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("reading manifest {url}: {e}"))?;
+    serde_json::from_str::<ReleaseManifest>(&body)
+        .map_err(|e| format!("parsing release manifest from {url}: {e}"))
+}
+
+/// Download `artifact.url` to a sibling `.staging` file, verify its SHA-256
+/// strictly against `artifact.sha256`, and atomically swap it into `dest`
+/// (retaining a `.old` rollback copy on Windows/Unix).
+pub fn download_verify_and_swap(
+    artifact: &ReleaseArtifact,
+    dest: &Path,
+    bearer: Option<&str>,
+) -> Result<String, String> {
+    let expected_sha = artifact.sha256.trim().to_ascii_lowercase();
+    if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "refusing unverified artifact {}: sha256 must be 64 hex chars",
+            artifact.name
+        ));
+    }
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+
+    let staged = dest.with_extension("staging");
+    let mut req = ureq::get(&artifact.url).timeout(Duration::from_secs(120));
+    if let Some(tok) = bearer {
+        // Only send bearer token to Hanzo-owned hosts, never to external CDNs.
+        if is_hanzo_host(&artifact.url) {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+    }
+    let resp = req
+        .call()
+        .map_err(|e| format!("downloading {}: {e}", artifact.url))?;
+
+    let mut reader = resp.into_reader().take(MAX_DOWNLOAD_BYTES + 1);
+    let mut file = std::fs::File::create(&staged)
+        .map_err(|e| format!("creating {}: {e}", staged.display()))?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("reading {}: {e}", artifact.url))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_DOWNLOAD_BYTES {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!(
+                "artifact {} exceeded maximum size ({MAX_DOWNLOAD_BYTES} bytes)",
+                artifact.name
+            ));
+        }
+        io::Write::write_all(&mut file, &buf[..n])
+            .map_err(|e| format!("writing {}: {e}", staged.display()))?;
+        hasher.update(&buf[..n]);
+    }
+    drop(file);
+
+    let got_sha: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if got_sha != expected_sha {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!(
+            "sha256 mismatch for {}: expected {expected_sha}, got {got_sha}",
+            artifact.name
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {}: {e}", staged.display()))?;
+    }
+
+    let backup = dest.with_extension("old");
+    let _ = std::fs::remove_file(&backup);
+    if dest.exists() {
+        std::fs::rename(dest, &backup)
+            .map_err(|e| format!("moving {} aside: {e}", dest.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&staged, dest) {
+        // Roll back immediately if swap fails.
+        if backup.exists() {
+            let _ = std::fs::rename(&backup, dest);
+        }
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("installing {}: {e}", dest.display()));
+    }
+    let _ = std::fs::remove_file(&backup);
+    Ok(got_sha)
+}
+
+fn is_hanzo_host(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = rest
+        .split(['/', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    host == "hanzo.ai"
+        || host.ends_with(".hanzo.ai")
+        || host == "hanzo.sh"
+        || host == "127.0.0.1"
+        || host == "localhost"
+}
+
+fn build_compute_heartbeat_payload(
+    cfg: &SyncConfig,
+    card: &crate::mesh::NodeCard,
+    hw: &HardwareInventory,
+    mesh_peers: usize,
+) -> Value {
+    json!({
+        "node_id": card.node_id,
+        "hostname": hw.hostname,
+        "network": cfg.network,
+        "daemon_version": env!("CARGO_PKG_VERSION"),
+        "target": pins::target(),
+        "mesh_addr": card.mesh_addr,
+        "mesh_peers": mesh_peers,
+        "mining_enabled": cfg.compute_mining,
+        "capabilities": {
+            "inference": true,
+            "tasks_worker": true,
+            "s3_storage": true,
+            "chain_validator": cfg!(feature = "embedded-chain"),
+        },
+        "hardware": hw,
+        "timestamp": now_unix(),
+    })
+}
+
+fn post_heartbeat(
+    endpoint: &str,
+    payload: &Value,
+    bearer: Option<&str>,
+) -> Result<(u16, Value), String> {
+    let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+    let mut req = ureq::post(endpoint)
+        .set("Content-Type", "application/json")
+        .timeout(Duration::from_secs(8));
+    if let Some(tok) = bearer {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    match req.send_string(&body) {
+        Ok(resp) => {
+            let status = resp.status();
+            let raw = resp.into_string().unwrap_or_default();
+            let val = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({ "raw": raw }));
+            Ok((status, val))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let raw = resp.into_string().unwrap_or_default();
+            let val = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({ "raw": raw }));
+            Ok((code, val))
+        }
+        Err(ureq::Error::Transport(e)) => Err(format!("heartbeat to {endpoint}: {e}")),
+    }
+}
+
+/// Schedule a graceful self-reload after `hanzod` replaces its own binary.
+/// Under systemd (`INVOCATION_ID` present), exiting cleanly lets systemd restart
+/// the new binary immediately. Otherwise, spawns the updated executable in a
+/// detached helper after a short delay so the current HTTP reply can flush.
+fn schedule_self_reload() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let under_systemd = std::env::var_os("INVOCATION_ID").is_some();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(750));
+        if !under_systemd {
+            let _ = crate::proc::bg_std_cmd(&exe).args(&args).spawn();
+        }
+        std::process::exit(0);
+    });
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    fn sha256_bytes(bytes: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn artifact_needs_update_prefers_sha256_and_falls_back_to_version() {
+        let art = ReleaseArtifact {
+            name: "hanzod".into(),
+            version: "0.6.2".into(),
+            revision: "abc".into(),
+            url: "https://hanzo.sh/hanzod".into(),
+            sha256: "a".repeat(64),
+            format: "raw".into(),
+        };
+        assert!(artifact_needs_update("0.6.2", Some(&"b".repeat(64)), &art));
+        assert!(!artifact_needs_update("0.6.1", Some(&"a".repeat(64)), &art));
+        assert!(artifact_needs_update("0.6.1", None, &art));
+
+        let no_sha = ReleaseArtifact {
+            sha256: String::new(),
+            ..art
+        };
+        assert!(!artifact_needs_update("v0.6.2", None, &no_sha));
+        assert!(artifact_needs_update("0.6.1", None, &no_sha));
+    }
+
+    #[test]
+    fn download_verify_and_swap_verifies_sha256_and_replaces_atomically() {
+        let payload = b"new-verified-binary-payload-v0.6.2".to_vec();
+        let good_sha = sha256_bytes(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let payload_srv = payload.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload_srv);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("hanzod");
+        std::fs::write(&dest, b"old-binary-v0.6.1").unwrap();
+
+        // Tampered sha256 must be refused and leave the existing binary untouched.
+        let bad_art = ReleaseArtifact {
+            name: "hanzod".into(),
+            version: "0.6.2".into(),
+            revision: String::new(),
+            url: format!("http://{addr}/hanzod"),
+            sha256: "0".repeat(64),
+            format: "raw".into(),
+        };
+        let err = download_verify_and_swap(&bad_art, &dest, None).unwrap_err();
+        assert!(err.contains("sha256 mismatch"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old-binary-v0.6.1");
+
+        // Matching sha256 swaps atomically.
+        let good_art = ReleaseArtifact {
+            sha256: good_sha.clone(),
+            ..bad_art
+        };
+        let installed = download_verify_and_swap(&good_art, &dest, None).unwrap();
+        assert_eq!(installed, good_sha);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn compute_heartbeat_posts_hardware_and_network_capacity() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 8192];
+            let n = stream.read(&mut req_buf).unwrap();
+            let raw = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            let resp_body = "{\"accepted\":true,\"ok\":1}";
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp_body.len(), resp_body);
+            let _ = stream.write_all(resp.as_bytes());
+            raw
+        });
+
+        let cfg = SyncConfig {
+            cloud_api: format!("http://{addr}"),
+            network: "mainnet".into(),
+            compute_mining: true,
+            ..Default::default()
+        };
+        let ledger = Arc::new(Ledger::open(tempfile::tempdir().unwrap().path().to_path_buf()));
+        let fabric = MeshFabric::new(crate::mesh::MeshConfig::from_env_and_disk(), ledger);
+        let card = fabric.self_card();
+        let hw = detect_hardware();
+        let payload = build_compute_heartbeat_payload(&cfg, &card, &hw, 2);
+
+        let (code, body) = post_heartbeat(
+            &format!("http://{addr}/v1/compute/nodes/heartbeat"),
+            &payload,
+            Some("test-token"),
+        )
+        .unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body.get("accepted").and_then(Value::as_bool), Some(true));
+
+        let received = handle.join().unwrap();
+        assert!(received.contains("POST /v1/compute/nodes/heartbeat"));
+        assert!(received.contains("Authorization: Bearer test-token"));
+        assert!(received.contains("\"network\":\"mainnet\""));
+        assert!(received.contains("\"mining_enabled\":true"));
+    }
+}

@@ -30,6 +30,7 @@ mod research;
 mod routes;
 mod socket;
 mod storage;
+mod sync;
 mod table;
 mod tasks_worker;
 mod team;
@@ -165,6 +166,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 let mesh_fabric =
                     mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
                 let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
+                let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone());
                 let subs: Vec<Arc<dyn table::Subsystem>> = vec![
                     Arc::new(routes::Hanzod {
                         table: table_cell.clone(),
@@ -172,6 +174,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         ledger: ledger.clone(),
                         tasks_worker: tasks_worker.clone(),
                         mesh: mesh_fabric.clone(),
+                        sync: sync_core.clone(),
                     }),
                     Arc::new(routes::Identity),
                     Arc::new(mesh::MeshSub {
@@ -179,6 +182,10 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     }),
                     Arc::new(storage::StorageSub {
                         core: storage_core.clone(),
+                    }),
+                    Arc::new(sync::SyncSub {
+                        core: sync_core.clone(),
+                        ledger: ledger.clone(),
                     }),
                     Arc::new(computer::Computer::new()),
                     lifecycle_sub,
@@ -231,6 +238,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 }
                 let _ = mesh_fabric.spawn_background().await;
                 storage_core.spawn_watcher();
+                sync_core.spawn_background();
                 let addr = format!("127.0.0.1:{listen_port}");
                 match TcpListener::bind(&addr).await {
                     Ok(l) => {
@@ -249,6 +257,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     tr.shutdown();
                 }
                 supervisor.shutdown();
+                sync_core.stop();
                 mesh_fabric.shutdown();
                 tasks_worker.shutdown();
                 table.stop_all().await;

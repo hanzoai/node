@@ -39,6 +39,7 @@ mod research;
 mod routes;
 mod socket;
 mod storage;
+mod sync;
 mod table;
 mod tasks_worker;
 mod team;
@@ -214,6 +215,7 @@ async fn run() -> std::io::Result<()> {
     );
     let mesh_fabric = mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
     let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
+    let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone());
 
     let subs: Vec<Arc<dyn table::Subsystem>> = vec![
         Arc::new(routes::Hanzod {
@@ -222,6 +224,7 @@ async fn run() -> std::io::Result<()> {
             ledger: ledger.clone(),
             tasks_worker: tasks_worker.clone(),
             mesh: mesh_fabric.clone(),
+            sync: sync_core.clone(),
         }),
         Arc::new(routes::Identity),
         Arc::new(mesh::MeshSub {
@@ -229,6 +232,10 @@ async fn run() -> std::io::Result<()> {
         }),
         Arc::new(storage::StorageSub {
             core: storage_core.clone(),
+        }),
+        Arc::new(sync::SyncSub {
+            core: sync_core.clone(),
+            ledger: ledger.clone(),
         }),
         Arc::new(computer::Computer::new()),
         lifecycle_sub,
@@ -314,6 +321,7 @@ async fn run() -> std::io::Result<()> {
     }
     let _ = mesh_fabric.spawn_background().await;
     storage_core.spawn_watcher();
+    sync_core.spawn_background();
 
     tokio::task::spawn_blocking({
         let s = steward.clone();
@@ -337,6 +345,7 @@ async fn run() -> std::io::Result<()> {
         tr.shutdown();
     }
     supervisor.shutdown();
+    sync_core.stop();
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
     table.stop_all().await;
