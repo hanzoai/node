@@ -87,6 +87,13 @@ impl Subsystem for Hanzod {
                     _ => Ok(Reply::Whole(Response::error(405, "GET or PUT /v1/hanzod/worker"))),
                 };
             }
+            if req.path() == "/v1/hanzod/tee" {
+                return match req.method.as_str() {
+                    "GET" => Ok(Reply::Whole(Response::json(200, &crate::tee::probe().to_json()))),
+                    _ => Ok(Reply::Whole(Response::error(405, "GET /v1/hanzod/tee"))),
+                };
+            }
+            let tee = crate::tee::probe();
             let routes: Vec<_> = self
                 .table
                 .get()
@@ -138,11 +145,13 @@ impl Subsystem for Hanzod {
                         "cluster": "k3s-orchestrator",
                         "chain": if cfg!(feature = "embedded-chain") { "embedded" } else { "steward" },
                         "engine": "managed",
+                        "confidential_compute": tee.tier,
                         "cloud": true,
                         "zap": true
                     },
                     "mesh_placement": self.mesh.placement_plan(),
                     "sync": self.sync.summary_json(),
+                    "confidential_compute": tee.to_json(),
                     "tasks_worker": self.tasks_worker.summary_json(),
                     "routes": routes
                 }),

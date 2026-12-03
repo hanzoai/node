@@ -43,6 +43,7 @@ mod sync;
 mod table;
 mod tasks_worker;
 mod team;
+mod tee;
 mod worker;
 
 use std::process::ExitCode;
