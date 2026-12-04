@@ -46,6 +46,7 @@ zaphttp = { path = "../zap" }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "process", "signal", "time", "sync", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+serde_yaml = "0.9"
 libc = "0.2"
 sha2 = "0.10"
 base64 = "0.22"

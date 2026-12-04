@@ -35,6 +35,7 @@ mod mesh_cloud;
 mod paths;
 mod pins;
 mod proc;
+mod reconcile;
 mod research;
 mod routes;
 mod socket;
@@ -238,6 +239,7 @@ async fn run() -> std::io::Result<()> {
             core: sync_core.clone(),
             ledger: ledger.clone(),
         }),
+        reconcile::UniverseReconciler::new(ledger.clone()),
         Arc::new(computer::Computer::new()),
         lifecycle_sub,
         Arc::new(cloud::Cloud::new(pins.clone(), upstream)),

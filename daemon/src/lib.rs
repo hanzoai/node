@@ -26,6 +26,7 @@ mod mesh_cloud;
 mod paths;
 mod pins;
 mod proc;
+mod reconcile;
 mod research;
 mod routes;
 mod socket;
@@ -188,6 +189,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         core: sync_core.clone(),
                         ledger: ledger.clone(),
                     }),
+                    reconcile::UniverseReconciler::new(ledger.clone()),
                     Arc::new(computer::Computer::new()),
                     lifecycle_sub,
                     Arc::new(cloud::Cloud::new(pins.clone(), upstream)),
@@ -330,13 +332,15 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "team": "rust-native",
             "tasks": "linked-worker",
             "lifecycle": "desired-state-reconciler",
+            "universe": "reconciler",
+            "operator": "native",
             "cluster": "k3s-orchestrator",
             "chain": if cfg!(feature = "embedded-chain") { "embedded" } else { "steward" },
             "engine": "managed",
             "cloud": true,
             "zap": true
         },
-        "routes": ["/healthz", "/.well-known/hanzo-standard.json", "/v1/hanzod", "/v1/hanzod/worker", "/v1/identity", "/v1/lifecycle", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/engine", "/v1/engine/catalog"],
+        "routes": ["/healthz", "/.well-known/hanzo-standard.json", "/v1/hanzod", "/v1/hanzod/worker", "/v1/identity", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/engine", "/v1/engine/catalog"],
     });
     match CString::new(payload.to_string()) {
         Ok(cs) => cs.into_raw(),
