@@ -1,10 +1,10 @@
-//! `/v1/engine/catalog`: the Zen models this machine can run, which are on disk,
+//! `/v1/ai/catalog`: the Zen models this machine can run, which are on disk,
 //! and which one the engine serves. Answered by hanzod itself, so it works
 //! before the engine has ever started.
 //!
-//!   GET  /v1/engine/catalog          models, installed or not, with the memory-sized pick
-//!   POST /v1/engine/catalog/pull     {"id"}: download one into the shared Hugging Face cache
-//!   POST /v1/engine/catalog/select   {"id"}: serve it (the engine restarts onto it)
+//!   GET  /v1/ai/catalog          models, installed or not, with the memory-sized pick
+//!   POST /v1/ai/catalog/pull     {"id"}: download one into the shared Hugging Face cache
+//!   POST /v1/ai/catalog/select   {"id"}: serve it (the engine restarts onto it)
 //!
 //! Weights live in one cache, `<hub>/models--<org>--<repo>/`, the layout the
 //! engine reads, so a model pulled here is never copied and one already pulled
@@ -249,10 +249,10 @@ fn id_of(req: &Request) -> Option<String> {
 
 impl Subsystem for Catalog {
     fn name(&self) -> &'static str {
-        "catalog"
+        "ai-catalog"
     }
     fn prefix(&self) -> &'static str {
-        "/v1/engine/catalog"
+        "/v1/ai/catalog"
     }
     fn resident(&self) -> bool {
         true
@@ -263,12 +263,12 @@ impl Subsystem for Catalog {
     fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
         Box::pin(async move {
             let r = match (req.method.as_str(), req.path()) {
-                ("GET", "/v1/engine/catalog") => self.list(),
-                ("POST", "/v1/engine/catalog/pull") => match id_of(&req) {
+                ("GET", "/v1/ai/catalog") => self.list(),
+                ("POST", "/v1/ai/catalog/pull") => match id_of(&req) {
                     Some(id) => self.pull(who, &id),
                     None => Response::error(400, "body must be {\"id\": \"<model>\"}"),
                 },
-                ("POST", "/v1/engine/catalog/select") => match id_of(&req).as_deref().and_then(find) {
+                ("POST", "/v1/ai/catalog/select") => match id_of(&req).as_deref().and_then(find) {
                     Some(e) if installed(&hub(), e).is_some() => {
                         self.ledger.record(who, "select", e.id);
                         match self.engine.select(e.id).await {

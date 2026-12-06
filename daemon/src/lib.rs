@@ -170,6 +170,11 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
                 let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone());
                 let subs: Vec<Arc<dyn table::Subsystem>> = vec![
+                    Arc::new(routes::Platform {
+                        table: table_cell.clone(),
+                        engine: engine.clone(),
+                        upstream: upstream.clone(),
+                    }),
                     Arc::new(routes::Hanzod {
                         table: table_cell.clone(),
                         upstream: upstream.clone(),
@@ -178,7 +183,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         mesh: mesh_fabric.clone(),
                         sync: sync_core.clone(),
                     }),
-                    Arc::new(routes::Identity),
+                    Arc::new(routes::Iam),
                     Arc::new(mesh::MeshSub {
                         fabric: mesh_fabric.clone(),
                     }),
@@ -222,6 +227,13 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     Arc::new(chain::Chain { steward, ledger }),
                 ];
                 let table = Arc::new(table::Table::new(subs));
+                if let Err(violations) = table.validate_canonical_prefixes() {
+                    let _ = ready_tx.send(Err(format!(
+                        "route conformance violation: {}",
+                        violations.join("; ")
+                    )));
+                    return;
+                }
                 let _ = table_cell.set(table.clone());
                 let _worker_handle = tasks_worker.spawn();
                 let target_runner = gen_runner::maybe_spawn_target_runner();
@@ -340,7 +352,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "cloud": true,
             "zap": true
         },
-        "routes": ["/healthz", "/.well-known/hanzo-standard.json", "/v1/hanzod", "/v1/hanzod/worker", "/v1/identity", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/engine", "/v1/engine/catalog"],
+        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/node", "/v1/node/health", "/v1/node/worker", "/v1/iam", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog"],
     });
     match CString::new(payload.to_string()) {
         Ok(cs) => cs.into_raw(),
@@ -354,6 +366,111 @@ pub extern "C" fn hanzod_ffi_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
             drop(CString::from_raw(ptr));
+        }
+    }
+}
+
+#[cfg(test)]
+mod route_conformance_tests {
+    use super::*;
+
+    #[test]
+    fn registered_subsystems_pass_canonical_route_conformance_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pins = Arc::new(pins::Pins::load(&tmp.path().join("pins.json")));
+        let ledger = Arc::new(ledger::Ledger::open(tmp.path().join("ledger")));
+        let table_cell: Arc<OnceLock<Arc<table::Table>>> = Arc::new(OnceLock::new());
+        let upstream: cloud::Upstream = Arc::new(Mutex::new(None));
+        let chain_pins = steward::Pins::parse(pins::COMPILED).unwrap();
+        let steward = Arc::new(steward::Steward::new(
+            tmp.path().join("chain"),
+            tmp.path().join("bin"),
+            CHAIN_RELEASES.into(),
+            chain_pins,
+        ));
+        let engine = Arc::new(engine::Engine::new(pins.clone()));
+        let idle_notify = Arc::new(tokio::sync::Notify::new());
+        let dev_sub = Arc::new(dev::Dev::with_notify(
+            ledger.clone(),
+            Some(engine.clone()),
+            idle_notify.clone(),
+        ));
+        let research_sub = Arc::new(research::Research::with_notify(
+            ledger.clone(),
+            idle_notify.clone(),
+        ));
+        let bot_sub = Arc::new(bot::Bot::new(ledger.clone(), engine.clone()));
+        let team_sub = Arc::new(team::Team::new(ledger.clone(), upstream.clone()));
+        let cluster_core = cluster::ClusterCore::new(ledger.clone(), upstream.clone());
+        let coding_core = coding::CodingCore::new(dev_sub.clone(), ledger.clone());
+        let lifecycle_sub = Arc::new(lifecycle::Lifecycle::new(
+            cluster_core.clone(),
+            engine.clone(),
+            upstream.clone(),
+            dev_sub.clone(),
+            ledger.clone(),
+        ));
+        let tasks_worker = tasks_worker::TasksWorker::new(
+            dev_sub.clone(),
+            research_sub.clone(),
+            bot_sub.clone(),
+            team_sub.clone(),
+            engine.clone(),
+            cluster_core.clone(),
+            idle_notify,
+        );
+        let mesh_fabric =
+            mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
+        let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
+        let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone());
+
+        let subs: Vec<Arc<dyn table::Subsystem>> = vec![
+            Arc::new(routes::Platform {
+                table: table_cell.clone(),
+                engine: engine.clone(),
+                upstream: upstream.clone(),
+            }),
+            Arc::new(routes::Hanzod {
+                table: table_cell.clone(),
+                upstream: upstream.clone(),
+                ledger: ledger.clone(),
+                tasks_worker,
+                mesh: mesh_fabric.clone(),
+                sync: sync_core.clone(),
+            }),
+            Arc::new(routes::Iam),
+            Arc::new(mesh::MeshSub { fabric: mesh_fabric }),
+            Arc::new(storage::StorageSub { core: storage_core }),
+            Arc::new(sync::SyncSub { core: sync_core, ledger: ledger.clone() }),
+            reconcile::UniverseReconciler::new(ledger.clone()),
+            Arc::new(computer::Computer::new()),
+            lifecycle_sub,
+            Arc::new(cloud::Cloud::new(pins, upstream)),
+            dev_sub,
+            Arc::new(coding::CodingSub { core: coding_core.clone(), prefix: "/v1/agent", name: "agent" }),
+            Arc::new(coding::CodingSub { core: coding_core, prefix: "/v1/agents", name: "agents" }),
+            research_sub,
+            bot_sub,
+            team_sub,
+            Arc::new(cluster::ClusterSub { core: cluster_core.clone(), prefix: "/v1/cluster", name: "cluster" }),
+            Arc::new(cluster::ClusterSub { core: cluster_core, prefix: "/v1/k3s", name: "k3s" }),
+            engine.clone(),
+            Arc::new(catalog::Catalog::new(engine, ledger.clone())),
+            Arc::new(chain::Chain { steward, ledger }),
+        ];
+
+        let table = table::Table::new(subs);
+        assert!(
+            table.validate_canonical_prefixes().is_ok(),
+            "registered hanzod subsystems violated canonical /v1/<svc> contract: {:?}",
+            table.validate_canonical_prefixes()
+        );
+        let prefixes: Vec<&str> = table.prefixes().into_iter().map(|(p, _, _)| p).collect();
+        for required in ["/v1/platform", "/v1/node", "/v1/iam", "/v1/ai", "/v1/ai/catalog"] {
+            assert!(prefixes.contains(&required), "missing required canonical prefix {required}");
+        }
+        for forbidden in ["/__local", "/__cloud", "/api", "/v1/identity", "/v1/secrets", "/v1/hanzod", "/v1/engine"] {
+            assert!(!prefixes.contains(&forbidden), "forbidden prefix {forbidden} must not be registered");
         }
     }
 }

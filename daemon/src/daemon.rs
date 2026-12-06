@@ -2,21 +2,27 @@
 //! view, passes through `Daemon::handle`. Who is calling is settled here, before
 //! any subsystem sees the frame.
 //!
-//! * `/healthz` is open.
+//! * Operational routes (`/healthz`, `/readyz`, `/metrics`) are open.
+//! * Forbidden legacy proxy / unregistered namespaces (`/__local/*`, `/__cloud/*`,
+//!   `/api/*`, `/v1/secrets/*`) are rejected explicitly before routing.
+//! * Wave 1 transitional aliases for live installed consumers (`/v1/hanzod/*` ->
+//!   `/v1/node/*`, `/v1/identity/*` -> `/v1/iam/*`, `/v1/engine/*` -> `/v1/ai/*`)
+//!   are rewritten onto their canonical `/v1/<svc>` route before auth and
+//!   socket-only enforcement, and return `Deprecation` + `Link` successor headers
+//!   until Wave 3 retires them with `410 Gone`.
 //! * A bearer, when present, is verified against the issuer's published keys and
 //!   must name the person this machine is signed in as.
 //! * On the socket (mode 0600, peer uid checked) no bearer is needed for hanzod's
 //!   own routes; cloud's own routes enforce IAM themselves.
 //! * On the loopback port (reachable by any local process, and by a web page)
-//!   every route needs a verified bearer, except `/v1/engine` (local inference)
-//!   and `/v1/computer` (the local desktop backend). Both are guarded by Host
-//!   and Origin checks in `http`; computer control additionally demands approval
-//!   evidence per act op and audits every call in its own subsystem.
-//! * The access token route is socket-only.
+//!   every route needs a verified bearer, except `/v1/ai` (local inference),
+//!   `/v1/computer` (the local desktop backend), and read-only health/status probes.
+//! * The access token (`/v1/iam/token`) and cloud upstream (`/v1/node/upstream`)
+//!   routes are socket-only.
 
+use crate::auth::Verifier;
 use crate::me;
 use crate::table::{Busy, Reply, Table};
-use crate::auth::Verifier;
 use crate::zap::{Request, Response};
 use std::io;
 use std::sync::Arc;
@@ -34,6 +40,97 @@ pub struct Daemon {
 
 fn refuse(status: u16, why: &str) -> (Reply, Option<Busy>) {
     (Reply::Whole(Response::error(status, why)), None)
+}
+
+fn matches_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix || path.strip_prefix(prefix).is_some_and(|r| r.starts_with('/'))
+}
+
+/// Namespaces that are never valid on `hanzod` and are rejected with 404 before
+/// subsystem routing (preventing fallback to the `/v1` cloud catch-all).
+pub fn forbidden_namespace(path: &str) -> Option<(&'static str, &'static str)> {
+    const FORBIDDEN: &[(&str, &str)] = &[
+        ("/__local", "/v1/platform/health, /v1/node/*, or /v1/ai/*"),
+        ("/__cloud", "/v1/<svc>/*"),
+        ("/api", "/v1/<svc>/*"),
+        ("/v1/secrets", "/v1/kms/*"),
+    ];
+    for &(prefix, replacement) in FORBIDDEN {
+        if matches_prefix(path, prefix) {
+            return Some((prefix, replacement));
+        }
+    }
+    None
+}
+
+/// Wave 1 zero-downtime transitional rewrite for live installed consumers
+/// (CLI / Desktop / Dev) prior to Wave 2 migration and Wave 3 `410 Gone` retirement.
+/// Returns `(canonical_target, canonical_path)` when `target` used an obsolete prefix.
+pub fn rewrite_wave1_alias(target: &str) -> Option<(String, String)> {
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    const ALIASES: &[(&str, &str)] = &[
+        ("/v1/hanzod", "/v1/node"),
+        ("/v1/identity", "/v1/iam"),
+        ("/v1/engine", "/v1/ai"),
+    ];
+    for &(old_prefix, new_prefix) in ALIASES {
+        if let Some(rest) = path.strip_prefix(old_prefix) {
+            if rest.is_empty() || rest.starts_with('/') {
+                let canonical_path = format!("{new_prefix}{rest}");
+                let canonical_target = match query {
+                    Some(q) => format!("{canonical_path}?{q}"),
+                    None => canonical_path.clone(),
+                };
+                return Some((canonical_target, canonical_path));
+            }
+        }
+    }
+    None
+}
+
+fn attach_deprecation_headers(reply: &mut Reply, successor: &str) {
+    if let Reply::Whole(resp) = reply {
+        resp.headers.push(("Deprecation".into(), "true".into()));
+        resp.headers.push((
+            "Link".into(),
+            format!("<{successor}>; rel=\"successor-version\""),
+        ));
+    }
+}
+
+fn render_metrics(table: &Table) -> Response {
+    let prefixes = table.prefixes();
+    let total = prefixes.len();
+    let running = prefixes.iter().filter(|(_, _, up)| *up).count();
+    let mut body = String::new();
+    body.push_str("# HELP hanzod_up Whether hanzod is running.\n");
+    body.push_str("# TYPE hanzod_up gauge\n");
+    body.push_str("hanzod_up 1\n");
+    body.push_str("# HELP hanzod_subsystems_total Number of registered canonical subsystems.\n");
+    body.push_str("# TYPE hanzod_subsystems_total gauge\n");
+    body.push_str(&format!("hanzod_subsystems_total {total}\n"));
+    body.push_str("# HELP hanzod_subsystems_running Number of currently active subsystems.\n");
+    body.push_str("# TYPE hanzod_subsystems_running gauge\n");
+    body.push_str(&format!("hanzod_subsystems_running {running}\n"));
+    body.push_str("# HELP hanzod_subsystem_running Whether an individual subsystem is running.\n");
+    body.push_str("# TYPE hanzod_subsystem_running gauge\n");
+    for (prefix, name, up) in prefixes {
+        body.push_str(&format!(
+            "hanzod_subsystem_running{{name=\"{name}\",prefix=\"{prefix}\"}} {}\n",
+            if up { 1 } else { 0 }
+        ));
+    }
+    Response {
+        status: 200,
+        headers: vec![(
+            "Content-Type".into(),
+            "text/plain; version=0.0.4; charset=utf-8".into(),
+        )],
+        body: body.into_bytes(),
+    }
 }
 
 impl Daemon {
@@ -55,17 +152,49 @@ impl Daemon {
         r.map_err(|e| (401, e))
     }
 
-    pub async fn handle(&self, via: Via, req: Request) -> (Reply, Option<Busy>) {
-        let path = req.path().to_string();
-        if path == "/healthz" {
+    pub async fn handle(&self, via: Via, mut req: Request) -> (Reply, Option<Busy>) {
+        let raw_path = req.path().to_string();
+        if raw_path == "/healthz" {
             return (Reply::Whole(Response::json(200, &serde_json::json!({ "ok": true }))), None);
         }
-        if req.method == "GET" && path == "/.well-known/hanzo-standard.json" {
+        if raw_path == "/readyz" {
+            return (
+                Reply::Whole(Response::json(
+                    200,
+                    &serde_json::json!({ "ok": true, "ready": true }),
+                )),
+                None,
+            );
+        }
+        if raw_path == "/metrics" {
+            return (Reply::Whole(render_metrics(&self.table)), None);
+        }
+        if req.method == "GET" && raw_path == "/.well-known/hanzo-standard.json" {
             let doc: serde_json::Value = serde_json::from_str(crate::research::STANDARD_JSON)
                 .unwrap_or_else(|_| serde_json::json!({}));
             return (Reply::Whole(Response::json(200, &doc)), None);
         }
-        let local_inference = path == "/v1/engine" || path.starts_with("/v1/engine/");
+        if let Some((prefix, replacement)) = forbidden_namespace(&raw_path) {
+            return refuse(
+                404,
+                &format!("forbidden legacy namespace '{prefix}'; use canonical {replacement}"),
+            );
+        }
+
+        // Normalize Wave-1 transitional aliases BEFORE auth & socket-only gates so
+        // canonical routes and aliases share identical security enforcement.
+        let aliased_successor = if let Some((canonical_target, canonical_path)) =
+            rewrite_wave1_alias(&req.target)
+        {
+            req.target = canonical_target;
+            Some(canonical_path)
+        } else {
+            None
+        };
+
+        let path = req.path().to_string();
+        let local_inference = (path == "/v1/ai" || path.starts_with("/v1/ai/"))
+            && !(path == "/v1/ai/catalog" || path.starts_with("/v1/ai/catalog/"));
         // Desktop control is local by definition: the app needs it without a
         // cloud sign-in. Reads are open; act ops carry their own approval and
         // audit trail inside the subsystem, which is the same on either door.
@@ -73,8 +202,11 @@ impl Daemon {
         let local_probe = req.method == "GET"
             && matches!(
                 path.as_str(),
-                "/v1/hanzod"
-                    | "/v1/hanzod/worker"
+                "/v1/platform/health"
+                    | "/v1/node"
+                    | "/v1/node/health"
+                    | "/v1/node/worker"
+                    | "/v1/node/tee"
                     | "/v1/dev/health"
                     | "/v1/agent/health"
                     | "/v1/agents/health"
@@ -117,7 +249,7 @@ impl Daemon {
             }
             None => me::effective_identity().map(|id| me::label(&id)).unwrap_or_default(),
         };
-        if via == Via::Http && (path == "/v1/identity/token" || path == "/v1/hanzod/upstream") {
+        if via == Via::Http && (path == "/v1/iam/token" || path == "/v1/node/upstream") {
             return refuse(403, "this route is served on the socket only");
         }
         let (sub, busy) = match self.table.route(&path).await {
@@ -127,11 +259,197 @@ impl Daemon {
             Err(e) => return refuse(502, &e.to_string()),
         };
         match sub.frame(&who, req).await {
-            Ok(r) => (r, Some(busy)),
+            Ok(mut r) => {
+                if let Some(successor) = aliased_successor {
+                    attach_deprecation_headers(&mut r, &successor);
+                }
+                (r, Some(busy))
+            }
             Err(e) => {
                 self.table.down(sub.prefix());
                 refuse(502, &e.to_string())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::{Fut, Subsystem};
+
+    struct StubSub {
+        name: &'static str,
+        prefix: &'static str,
+    }
+
+    impl Subsystem for StubSub {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn prefix(&self) -> &'static str {
+            self.prefix
+        }
+        fn resident(&self) -> bool {
+            true
+        }
+        fn start(&self) -> Fut<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn frame<'a>(&'a self, _who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
+            Box::pin(async move {
+                Ok(Reply::Whole(Response::json(
+                    200,
+                    &serde_json::json!({ "subsystem": self.name, "path": req.path() }),
+                )))
+            })
+        }
+        fn stop(&self) -> Fut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn req(method: &str, target: &str) -> Request {
+        Request {
+            method: method.into(),
+            target: target.into(),
+            headers: vec![],
+            body: vec![],
+        }
+    }
+
+    fn test_daemon() -> Daemon {
+        let table = Table::new(vec![
+            Arc::new(StubSub { name: "platform", prefix: "/v1/platform" }),
+            Arc::new(StubSub { name: "node", prefix: "/v1/node" }),
+            Arc::new(StubSub { name: "iam", prefix: "/v1/iam" }),
+            Arc::new(StubSub { name: "ai", prefix: "/v1/ai" }),
+            Arc::new(StubSub { name: "ai-catalog", prefix: "/v1/ai/catalog" }),
+            Arc::new(StubSub { name: "cloud", prefix: "/v1" }),
+        ]);
+        Daemon {
+            table: Arc::new(table),
+            verifier: Arc::new(Verifier::new("https://hanzo.ai".into())),
+        }
+    }
+
+    #[tokio::test]
+    async fn operational_endpoints_healthz_readyz_metrics_are_open() {
+        let d = test_daemon();
+        for (path, want_ct) in [
+            ("/healthz", None),
+            ("/readyz", None),
+            ("/metrics", Some("text/plain; version=0.0.4; charset=utf-8")),
+        ] {
+            let (Reply::Whole(r), _) = d.handle(Via::Http, req("GET", path)).await else {
+                panic!("expected whole response for {path}");
+            };
+            assert_eq!(r.status, 200, "{path} must answer 200");
+            if let Some(ct) = want_ct {
+                assert!(
+                    r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == ct),
+                    "expected content-type {ct} for {path}"
+                );
+                let text = String::from_utf8(r.body).unwrap();
+                assert!(text.contains("hanzod_up 1"));
+                assert!(text.contains("hanzod_subsystems_total 6"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn route_conformance_guard_rejects_forbidden_namespaces_before_cloud_fallback() {
+        let d = test_daemon();
+        assert!(d.table.validate_canonical_prefixes().is_ok());
+
+        for bad in [
+            "/__local",
+            "/__local/health",
+            "/__local/hanzod/v1/health",
+            "/__local/engine/v1/chat/completions",
+            "/__cloud",
+            "/__cloud/v1/models",
+            "/api",
+            "/api/v1/health",
+            "/v1/secrets",
+            "/v1/secrets/list",
+        ] {
+            for via in [Via::Http, Via::Socket] {
+                let (Reply::Whole(r), _) = d.handle(via, req("GET", bad)).await else {
+                    panic!("expected rejection for {bad}");
+                };
+                assert_eq!(r.status, 404, "expected 404 for forbidden path {bad} via {via:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn canonical_routes_and_security_gates_enforced() {
+        let d = test_daemon();
+
+        // Open probes over HTTP
+        for open in ["/v1/platform/health", "/v1/node", "/v1/node/health", "/v1/node/worker", "/v1/ai/models"] {
+            let (Reply::Whole(r), _) = d.handle(Via::Http, req("GET", open)).await else {
+                panic!("expected response for {open}");
+            };
+            assert_eq!(r.status, 200, "{open} should be accessible on loopback HTTP");
+        }
+
+        // Auth gate: /v1/iam and /v1/ai/catalog require bearer over HTTP
+        for protected in ["/v1/iam", "/v1/iam/list", "/v1/ai/catalog", "/v1/identity"] {
+            let (Reply::Whole(r), _) = d.handle(Via::Http, req("GET", protected)).await else {
+                panic!("expected 401 for {protected}");
+            };
+            assert_eq!(r.status, 401, "{protected} must require bearer over HTTP");
+        }
+
+        // Socket-only placement gate: /v1/iam/token and /v1/node/upstream (and Wave-1 aliases)
+        for sock_only in [
+            "/v1/iam/token",
+            "/v1/node/upstream",
+            "/v1/identity/token",
+            "/v1/hanzod/upstream",
+        ] {
+            let (Reply::Whole(r_http), _) = d.handle(Via::Http, req("GET", sock_only)).await else {
+                panic!();
+            };
+            assert!(
+                r_http.status == 401 || r_http.status == 403,
+                "{sock_only} must be refused over HTTP, got {}",
+                r_http.status
+            );
+            let (Reply::Whole(r_sock), _) = d.handle(Via::Socket, req("GET", sock_only)).await else {
+                panic!();
+            };
+            assert_eq!(r_sock.status, 200, "{sock_only} must succeed over Unix socket");
+        }
+    }
+
+    #[tokio::test]
+    async fn wave1_transitional_aliases_emit_deprecation_and_successor_headers() {
+        let d = test_daemon();
+        let cases = [
+            ("/v1/hanzod", "/v1/node", "node"),
+            ("/v1/hanzod/worker", "/v1/node/worker", "node"),
+            ("/v1/identity", "/v1/iam", "iam"),
+            ("/v1/engine/models", "/v1/ai/models", "ai"),
+            ("/v1/engine/catalog", "/v1/ai/catalog", "ai-catalog"),
+        ];
+        for (legacy, successor, sub_name) in cases {
+            let (Reply::Whole(r), _) = d.handle(Via::Socket, req("GET", legacy)).await else {
+                panic!("expected whole reply for {legacy}");
+            };
+            assert_eq!(r.status, 200);
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(body["subsystem"], sub_name);
+            assert_eq!(body["path"], successor);
+            assert!(r.headers.iter().any(|(k, v)| k == "Deprecation" && v == "true"));
+            assert!(
+                r.headers
+                    .iter()
+                    .any(|(k, v)| k == "Link" && v == &format!("<{successor}>; rel=\"successor-version\"")),
+                "missing successor Link header for {legacy}"
+            );
         }
     }
 }

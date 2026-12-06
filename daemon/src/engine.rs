@@ -1,6 +1,6 @@
-//! `/v1/engine/*`: Hanzo Engine, the default local inference engine, with an
-//! OpenAI-compatible surface (`/v1/engine/models`, `/chat/completions`,
-//! `/embeddings`; the engine's own paths are `/v1/...`). It is a child process on
+//! `/v1/ai/*`: Hanzo Engine, the default local inference engine, with a canonical
+//! `/v1/ai/*` surface (`/v1/ai/models`, `/v1/ai/chat/completions`, `/v1/ai/embeddings`,
+//! `/v1/ai/decisions`; the managed child engine's own internal paths are `/v1/...`). It is a child process on
 //! a private loopback port that hanzod picks, started on the first request and
 //! stopped when idle, so there is no `:36900` listener. The engine's own program,
 //! `hanzo-engine`, is pinned by digest.
@@ -81,17 +81,26 @@ fn args(e: &Entry, port: u16) -> Vec<String> {
     a
 }
 
-/// A request to `/v1/engine/<rest>` is the engine's `/v1/<rest>`.
+/// Rewrite canonical `/v1/ai/<rest>` (and Wave-1 transitional alias `/v1/engine/<rest>`)
+/// to the managed child engine's internal `/v1/<rest>` (or `/health` for `/health`).
 pub fn upstream(target: &str) -> String {
-    match target.strip_prefix("/v1/engine") {
-        Some(rest) => format!("/v1{rest}"),
+    let rest = target
+        .strip_prefix("/v1/ai")
+        .or_else(|| target.strip_prefix("/v1/engine"));
+    match rest {
+        Some(r) if r == "/health" || r.starts_with("/health?") => r.to_string(),
+        Some(r) => format!("/v1{r}"),
         None => target.to_string(),
     }
 }
 
-/// Whether `path` is the engine itself, as opposed to hanzod's own catalog.
+/// Whether `path` is the inference engine itself, as opposed to hanzod's own catalog.
 pub fn proxied(path: &str) -> bool {
-    (path == "/v1/engine" || path.starts_with("/v1/engine/")) && !(path == "/v1/engine/catalog" || path.starts_with("/v1/engine/catalog/"))
+    let is_ai = (path == "/v1/ai" || path.starts_with("/v1/ai/"))
+        && !(path == "/v1/ai/catalog" || path.starts_with("/v1/ai/catalog/"));
+    let is_legacy_engine = (path == "/v1/engine" || path.starts_with("/v1/engine/"))
+        && !(path == "/v1/engine/catalog" || path.starts_with("/v1/engine/catalog/"));
+    is_ai || is_legacy_engine
 }
 
 impl Engine {
@@ -131,10 +140,10 @@ impl Engine {
 
 impl Subsystem for Engine {
     fn name(&self) -> &'static str {
-        "engine"
+        "ai"
     }
     fn prefix(&self) -> &'static str {
-        "/v1/engine"
+        "/v1/ai"
     }
     fn idle(&self) -> Duration {
         Duration::from_secs(900)
@@ -148,7 +157,7 @@ impl Subsystem for Engine {
             let bin = proc::find("hanzo-engine").ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hanzo-engine (Hanzo Engine) is not installed"))?;
             proc::owned_by_us_alone(&bin)?;
             self.pins.verify("hanzo-engine", &bin).map_err(proc::refuse)?;
-            let model = self.model().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no local model is installed; POST /v1/engine/catalog/pull {\"id\"} first"))?;
+            let model = self.model().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no local model is installed; POST /v1/ai/catalog/pull {\"id\"} first"))?;
             let port = proc::free_port()?;
             *self.port.lock().unwrap() = None;
             let child = proc::bg_tokio_cmd(&bin)
@@ -266,5 +275,21 @@ mod tests {
         let r = parse_http(raw).unwrap();
         assert_eq!((r.status, r.body.as_slice()), (200, b"hello world".as_slice()));
         assert!(parse_http(b"garbage").is_err());
+    }
+
+    #[test]
+    fn canonical_ai_routes_rewrite_for_upstream_engine() {
+        assert_eq!(upstream("/v1/ai/models"), "/v1/models");
+        assert_eq!(upstream("/v1/ai/chat/completions"), "/v1/chat/completions");
+        assert_eq!(upstream("/v1/ai/embeddings"), "/v1/embeddings");
+        assert_eq!(upstream("/v1/ai/decisions"), "/v1/decisions");
+        assert_eq!(upstream("/v1/ai/health"), "/health");
+        assert_eq!(upstream("/v1/engine/models"), "/v1/models");
+        assert!(proxied("/v1/ai/models"));
+        assert!(proxied("/v1/ai/chat/completions"));
+        assert!(!proxied("/v1/ai/catalog"));
+        assert!(!proxied("/v1/ai/catalog/pull"));
+        assert!(proxied("/v1/engine/models"));
+        assert!(!proxied("/v1/engine/catalog"));
     }
 }

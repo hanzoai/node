@@ -224,7 +224,7 @@ impl DevNative {
             match self.engine.as_ref().and_then(|e| e.port()) {
                 Some(p) => (format!("http://127.0.0.1:{p}/v1/chat/completions"), clean, None),
                 None => (
-                    format!("http://{}/v1/engine/chat/completions", paths::HTTP_ADDR),
+                    format!("http://{}/v1/ai/chat/completions", paths::HTTP_ADDR),
                     clean,
                     None,
                 ),
