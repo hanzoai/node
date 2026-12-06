@@ -5,10 +5,10 @@
 //!
 //! One Rust binary for:
 //! - Local app & native Rust Dev runtime (`/v1/dev`, SQLite + `dev-core` + `dev-orchestrator`)
-//! - Local inference (`/v1/engine`, `/v1/engine/catalog` — Metal offline from shared HF cache)
+//! - Local inference (`/v1/ai`, `/v1/ai/catalog` — Metal offline from shared HF cache)
 //! - Opt-in blockchain validator (`/v1/chain`, embedded via `--features embedded-chain` or steward)
-//! - Local cloud host (`/v1/cloud`) & outbound WebTransport/ZAP relay (`link.rs`)
-//! - Shared machine identity (`/v1/identity` via `hanzo-identity`)
+//! - Local cloud host (`/v1/*`) & outbound WebTransport/ZAP relay (`link.rs`)
+//! - Shared machine identity (`/v1/iam` via `hanzo-identity`) & platform/node status (`/v1/platform/health`, `/v1/node/*`)
 //!
 //! Owns `<data>/hanzo/hanzod.zap.sock` (0600) and loopback view `127.0.0.1:3690`.
 
@@ -132,7 +132,7 @@ fn main() -> ExitCode {
                 .and_then(|v| v.as_str())
                 .map(str::to_owned)
                 .unwrap_or_else(|| paths::HTTP_ADDR.into());
-            match ureq::get(&format!("http://{addr}/v1/hanzod"))
+            match ureq::get(&format!("http://{addr}/v1/node"))
                 .timeout(std::time::Duration::from_secs(2))
                 .call()
             {
@@ -220,6 +220,11 @@ async fn run() -> std::io::Result<()> {
     let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone());
 
     let subs: Vec<Arc<dyn table::Subsystem>> = vec![
+        Arc::new(routes::Platform {
+            table: table_cell.clone(),
+            engine: engine.clone(),
+            upstream: upstream.clone(),
+        }),
         Arc::new(routes::Hanzod {
             table: table_cell.clone(),
             upstream: upstream.clone(),
@@ -228,7 +233,7 @@ async fn run() -> std::io::Result<()> {
             mesh: mesh_fabric.clone(),
             sync: sync_core.clone(),
         }),
-        Arc::new(routes::Identity),
+        Arc::new(routes::Iam),
         Arc::new(mesh::MeshSub {
             fabric: mesh_fabric.clone(),
         }),
@@ -275,6 +280,12 @@ async fn run() -> std::io::Result<()> {
         }),
     ];
     let table = Arc::new(table::Table::new(subs));
+    if let Err(violations) = table.validate_canonical_prefixes() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("route conformance violation: {}", violations.join("; ")),
+        ));
+    }
     let _ = table_cell.set(table.clone());
     let _worker_handle = tasks_worker.spawn();
     let target_runner = gen_runner::maybe_spawn_target_runner();

@@ -108,9 +108,73 @@ impl Table {
             .max_by_key(|s| s.sub.prefix().len())
     }
 
-    /// The prefixes, for `GET /v1/hanzod`.
+    /// The prefixes, for `GET /v1/node` and CI route-conformance checks.
     pub fn prefixes(&self) -> Vec<(&'static str, &'static str, bool)> {
         self.slots.iter().map(|s| (s.sub.prefix(), s.sub.name(), s.running.load(Ordering::SeqCst))).collect()
+    }
+
+    /// Validate that every registered subsystem prefix conforms to the canonical
+    /// `/v1/<registered-service>[/<subresource>]` contract (or `/v1` cloud fallback)
+    /// and never registers forbidden namespaces (`/__local/*`, `/__cloud/*`, `/api/*`,
+    /// `/v1/identity/*`, `/v1/secrets/*`, `/v1/hanzod/*`, `/v1/engine/*`).
+    pub fn validate_canonical_prefixes(&self) -> Result<(), Vec<String>> {
+        const FORBIDDEN: &[&str] = &[
+            "/__local",
+            "/__cloud",
+            "/api",
+            "/v1/identity",
+            "/v1/secrets",
+            "/v1/hanzod",
+            "/v1/engine",
+        ];
+        const REGISTERED_SERVICES: &[&str] = &[
+            "platform",
+            "node",
+            "iam",
+            "kms",
+            "ai",
+            "dev",
+            "agent",
+            "agents",
+            "research",
+            "bot",
+            "team",
+            "cluster",
+            "k3s",
+            "chain",
+            "lifecycle",
+            "mesh",
+            "storage",
+            "sync",
+            "reconcile",
+            "computer",
+        ];
+
+        let mut violations = Vec::new();
+        for s in &self.slots {
+            let p = s.sub.prefix();
+            if FORBIDDEN.iter().any(|f| p == *f || p.strip_prefix(f).is_some_and(|r| r.starts_with('/'))) {
+                violations.push(format!("subsystem '{}' registers forbidden prefix '{}'", s.sub.name(), p));
+                continue;
+            }
+            if p == "/v1" {
+                continue;
+            }
+            let Some(rest) = p.strip_prefix("/v1/") else {
+                violations.push(format!("subsystem '{}' prefix '{}' must start with /v1/<svc>", s.sub.name(), p));
+                continue;
+            };
+            let svc = rest.split('/').next().unwrap_or("");
+            if !REGISTERED_SERVICES.contains(&svc) {
+                violations.push(format!(
+                    "subsystem '{}' prefix '{}' uses unregistered service segment '{}'",
+                    s.sub.name(),
+                    p,
+                    svc
+                ));
+            }
+        }
+        if violations.is_empty() { Ok(()) } else { Err(violations) }
     }
 
     /// Route `path`: start its subsystem if it is down, and hold it busy.
@@ -243,5 +307,38 @@ mod tests {
         assert_eq!(f.stops.load(Ordering::SeqCst), 1);
         let _c = t.route("/v1/x").await.unwrap();
         assert_eq!(f.starts.load(Ordering::SeqCst), 2, "the next frame starts it again");
+    }
+
+    #[test]
+    fn canonical_prefix_validator_accepts_registered_and_rejects_forbidden() {
+        let good = Table::new(vec![
+            fake("/v1/platform"),
+            fake("/v1/node"),
+            fake("/v1/iam"),
+            fake("/v1/ai"),
+            fake("/v1/ai/catalog"),
+            fake("/v1"),
+        ]);
+        assert!(good.validate_canonical_prefixes().is_ok());
+
+        for bad_prefix in [
+            "/__local",
+            "/__local/health",
+            "/__cloud",
+            "/api",
+            "/api/v1",
+            "/v1/identity",
+            "/v1/secrets",
+            "/v1/hanzod",
+            "/v1/engine",
+            "/v1/engine/catalog",
+            "/v1/unregistered",
+        ] {
+            let bad = Table::new(vec![fake(bad_prefix)]);
+            assert!(
+                bad.validate_canonical_prefixes().is_err(),
+                "expected prefix {bad_prefix} to be rejected by canonical validator"
+            );
+        }
     }
 }

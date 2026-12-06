@@ -1,4 +1,7 @@
-//! The subsystems hanzod answers itself, with no process behind them.
+//! The canonical subsystems `hanzod` answers itself, with no process behind them:
+//! - `/v1/platform` (`/v1/platform/health`)
+//! - `/v1/node` (`/v1/node`, `/v1/node/health`, `/v1/node/worker`, `/v1/node/upstream`, `/v1/node/tee`)
+//! - `/v1/iam` (`/v1/iam`, `/v1/iam/list`, `/v1/iam/token`)
 
 use crate::me;
 use crate::table::{Fut, Reply, Subsystem, Table};
@@ -7,7 +10,87 @@ use serde_json::json;
 use std::io;
 use std::sync::{Arc, OnceLock};
 
-/// `GET /v1/hanzod`: what this daemon is and which prefixes it serves.
+fn local_hostname() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
+/// `GET /v1/platform/health`: unified platform health contract shared across
+/// local, desktop, self-hosted, and hosted deployments.
+pub struct Platform {
+    pub table: Arc<OnceLock<Arc<Table>>>,
+    pub engine: Arc<crate::engine::Engine>,
+    pub upstream: crate::cloud::Upstream,
+}
+
+impl Subsystem for Platform {
+    fn name(&self) -> &'static str {
+        "platform"
+    }
+    fn prefix(&self) -> &'static str {
+        "/v1/platform"
+    }
+    fn resident(&self) -> bool {
+        true
+    }
+    fn start(&self) -> Fut<'_, io::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn frame<'a>(&'a self, _who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
+        Box::pin(async move {
+            if req.method != "GET" {
+                return Ok(Reply::Whole(Response::error(405, "GET /v1/platform/health")));
+            }
+            if !matches!(req.path(), "/v1/platform" | "/v1/platform/health") {
+                return Ok(Reply::Whole(Response::error(404, "no such platform route")));
+            }
+            let engine_port = self.engine.port();
+            let model = self.engine.model().map(|m| m.id);
+            let upstream = self.upstream.lock().unwrap().map(|a| a.to_string());
+            let routes: Vec<_> = self
+                .table
+                .get()
+                .map(|t| t.prefixes())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(prefix, name, running)| json!({ "prefix": prefix, "name": name, "running": running }))
+                .collect();
+            let host = local_hostname();
+            Ok(Reply::Whole(Response::json(
+                200,
+                &json!({
+                    "ok": true,
+                    "service": "hanzod",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "node": {
+                        "online": true,
+                        "name": "hanzod",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "hostname": host
+                    },
+                    "ai": {
+                        "online": engine_port.is_some(),
+                        "port": engine_port,
+                        "model": model
+                    },
+                    "cloud": {
+                        "upstream": upstream
+                    },
+                    "routes": routes
+                }),
+            )))
+        })
+    }
+    fn stop(&self) -> Fut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// `GET /v1/node`: what this daemon is and which canonical prefixes it serves.
 pub struct Hanzod {
     pub table: Arc<OnceLock<Arc<Table>>>,
     pub upstream: crate::cloud::Upstream,
@@ -18,7 +101,7 @@ pub struct Hanzod {
 }
 
 impl Hanzod {
-    /// `PUT /v1/hanzod/upstream {"addr": "127.0.0.1:PORT"}` registers a cloud
+    /// `PUT /v1/node/upstream {"addr": "127.0.0.1:PORT"}` registers a cloud
     /// that something else serves; `DELETE` withdraws it. Loopback addresses
     /// only, and socket-only (the daemon refuses it on the HTTP view).
     fn register(&self, who: &str, req: &Request) -> Response {
@@ -48,10 +131,10 @@ impl Hanzod {
 
 impl Subsystem for Hanzod {
     fn name(&self) -> &'static str {
-        "hanzod"
+        "node"
     }
     fn prefix(&self) -> &'static str {
-        "/v1/hanzod"
+        "/v1/node"
     }
     fn resident(&self) -> bool {
         true
@@ -61,10 +144,25 @@ impl Subsystem for Hanzod {
     }
     fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
         Box::pin(async move {
-            if req.path() == "/v1/hanzod/upstream" {
+            if req.path() == "/v1/node/health" {
+                return match req.method.as_str() {
+                    "GET" => Ok(Reply::Whole(Response::json(
+                        200,
+                        &json!({
+                            "ok": true,
+                            "name": "hanzod",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "hostname": local_hostname(),
+                            "running": true
+                        }),
+                    ))),
+                    _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/health"))),
+                };
+            }
+            if req.path() == "/v1/node/upstream" {
                 return Ok(Reply::Whole(self.register(who, &req)));
             }
-            if req.path() == "/v1/hanzod/worker" {
+            if req.path() == "/v1/node/worker" {
                 return match req.method.as_str() {
                     "GET" => Ok(Reply::Whole(Response::json(200, &self.tasks_worker.status_json()))),
                     "PUT" | "PATCH" => {
@@ -84,13 +182,13 @@ impl Subsystem for Hanzod {
                             Err(e) => Ok(Reply::Whole(Response::error(500, &e.to_string()))),
                         }
                     }
-                    _ => Ok(Reply::Whole(Response::error(405, "GET or PUT /v1/hanzod/worker"))),
+                    _ => Ok(Reply::Whole(Response::error(405, "GET or PUT /v1/node/worker"))),
                 };
             }
-            if req.path() == "/v1/hanzod/tee" {
+            if req.path() == "/v1/node/tee" {
                 return match req.method.as_str() {
                     "GET" => Ok(Reply::Whole(Response::json(200, &crate::tee::probe().to_json()))),
-                    _ => Ok(Reply::Whole(Response::error(405, "GET /v1/hanzod/tee"))),
+                    _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/tee"))),
                 };
             }
             let tee = crate::tee::probe();
@@ -111,6 +209,10 @@ impl Subsystem for Hanzod {
                     "harness_version": crate::dev_native::HARNESS_VERSION,
                     "sole_desktop_backend": true,
                     "surfaces": [
+                        "platform",
+                        "node",
+                        "iam",
+                        "ai",
                         "desktop",
                         "computer",
                         "bot",
@@ -118,7 +220,6 @@ impl Subsystem for Hanzod {
                         "dev",
                         "coding",
                         "agent",
-                        "engine",
                         "research",
                         "tasks",
                         "lifecycle",
@@ -128,8 +229,7 @@ impl Subsystem for Hanzod {
                         "reconcile",
                         "cluster",
                         "cloud",
-                        "chain",
-                        "identity"
+                        "chain"
                     ],
                     "capabilities": {
                         "dev": crate::dev_native::HARNESS_NAME,
@@ -147,7 +247,7 @@ impl Subsystem for Hanzod {
                         "operator": "native",
                         "cluster": "k3s-orchestrator",
                         "chain": if cfg!(feature = "embedded-chain") { "embedded" } else { "steward" },
-                        "engine": "managed",
+                        "ai": "managed",
                         "confidential_compute": tee.tier,
                         "cloud": true,
                         "zap": true
@@ -166,19 +266,19 @@ impl Subsystem for Hanzod {
     }
 }
 
-/// `/v1/identity`: who this machine is. Reads only; tokens stay IAM's.
+/// `/v1/iam`: who this machine is. Reads only; tokens stay IAM's.
 ///
-///   GET /v1/identity         the active identity (owner, name; email when the token has one)
-///   GET /v1/identity/list    every identity signed in here (metadata only)
-///   GET /v1/identity/token   the active access token, if unexpired (socket only)
-pub struct Identity;
+///   GET /v1/iam         the active identity (owner, name; email when the token has one)
+///   GET /v1/iam/list    every identity signed in here (metadata only)
+///   GET /v1/iam/token   the active access token, if unexpired (socket only)
+pub struct Iam;
 
-impl Subsystem for Identity {
+impl Subsystem for Iam {
     fn name(&self) -> &'static str {
-        "identity"
+        "iam"
     }
     fn prefix(&self) -> &'static str {
-        "/v1/identity"
+        "/v1/iam"
     }
     fn resident(&self) -> bool {
         true
@@ -202,7 +302,7 @@ fn answer(req: &Request) -> Response {
         return Response::error(405, "GET only; sign in and switch with `hanzo auth`");
     }
     match req.path() {
-        "/v1/identity" => match me::tokens() {
+        "/v1/iam" => match me::tokens() {
             Some((id, t)) => {
                 let mut v = json!({ "owner": id.owner, "name": id.name, "active": true });
                 if let Some(email) = hanzo_identity::identity::email(&t.access_token) {
@@ -215,14 +315,14 @@ fn answer(req: &Request) -> Response {
                 None => Response::error(404, "nobody is signed in"),
             },
         },
-        "/v1/identity/list" => {
+        "/v1/iam/list" => {
             let text = std::fs::read_to_string(hanzo_identity::index::config_path()).unwrap_or_default();
             let doc: toml::Table = text.parse().unwrap_or_default();
             let held = doc.get("auth").and_then(|a| a.get("identities")).cloned();
             let v = serde_json::to_value(held.unwrap_or(toml::Value::Array(vec![]))).unwrap_or(json!([]));
             Response::json(200, &json!({ "identities": v }))
         }
-        "/v1/identity/token" => match me::tokens() {
+        "/v1/iam/token" => match me::tokens() {
             Some((_, t)) => match me::expiry(&t.access_token) {
                 Some(exp) if exp > now() + 30 => {
                     Response::json(200, &json!({ "access_token": t.access_token, "expires_at": exp }))
@@ -231,7 +331,7 @@ fn answer(req: &Request) -> Response {
             },
             None => Response::error(404, "nobody is signed in"),
         },
-        _ => Response::error(404, "no such identity route"),
+        _ => Response::error(404, "no such iam route"),
     }
 }
 

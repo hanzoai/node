@@ -140,7 +140,7 @@ impl LifecycleExecutor for MockExecutor {
                 cloud_running: Some(w.running_services.contains("cloud")),
                 cloud_endpoint: w.running_services.contains("cloud").then(|| "http://127.0.0.1:8000".to_string()),
                 engine_running: Some(w.running_services.contains("engine")),
-                engine_endpoint: w.running_services.contains("engine").then(|| "http://127.0.0.1:3690/v1/engine".to_string()),
+                engine_endpoint: w.running_services.contains("engine").then(|| "http://127.0.0.1:3690/v1/ai".to_string()),
                 dev_status: "Ready",
                 dev_detail: Some("native harness (hanzo-gen)".to_string()),
                 app_processes,

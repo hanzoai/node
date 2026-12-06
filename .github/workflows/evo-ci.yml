@@ -29,5 +29,5 @@ jobs:
           CARGO_TERM_COLOR: always
         run: |
           set -euo pipefail
-          cargo test --locked -p hanzod --lib -- mesh::tests storage::tests
+          cargo test --locked -p hanzod --lib -- mesh::tests storage::tests daemon::tests table::tests engine::tests route_conformance_tests
           cargo check --locked -p hanzod --bin hanzod

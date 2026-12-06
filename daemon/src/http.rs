@@ -159,22 +159,25 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
         return respond_with_cors(&mut c, &Response::error(400, "body too large"), cors_origin.as_deref()).await;
     }
 
-    // A streamed upstream (the engine) is proxied byte for byte, once the same
+    // A streamed upstream (the local AI engine) is proxied byte for byte, once the same
     // checks have passed.
     let path = head.target.split('?').next().unwrap_or("");
     if crate::engine::proxied(path) {
         // The probe only admits the caller and starts the engine; the caller's own request is the
         // one proxied below, so the probe is a harmless GET, never a bodiless copy of a POST.
-        let probe = Request { method: "GET".into(), target: "/v1/engine/health".into(), headers: vec![], body: vec![] };
+        let probe = Request { method: "GET".into(), target: "/v1/ai/health".into(), headers: vec![], body: vec![] };
         let (reply, busy) = d.handle(Via::Http, probe).await;
-        // handle() has started the engine; route again for its port.
+        // handle() has started the engine; route again for its port via canonical path.
         let _hold = busy;
         if let Reply::Whole(r) = &reply {
             if r.status >= 400 && r.status != 404 {
                 return respond_with_cors(&mut c, r, cors_origin.as_deref()).await;
             }
         }
-        if let Ok((sub, _b)) = d.table.route(path).await {
+        let route_path = crate::daemon::rewrite_wave1_alias(path)
+            .map(|(_, canonical)| canonical)
+            .unwrap_or_else(|| path.to_string());
+        if let Ok((sub, _b)) = d.table.route(&route_path).await {
             if let Some(port) = sub.http_port() {
                 return proxy(c, head, port).await;
             }

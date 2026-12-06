@@ -81,7 +81,7 @@ pub fn default_service_endpoint(name: &str) -> Option<String> {
     let ep = match name {
         "cloud" => "http://127.0.0.1:8000",
         "iam" => "http://127.0.0.1:8001",
-        "engine" => "http://127.0.0.1:3690/v1/engine",
+        "engine" => "http://127.0.0.1:3690/v1/ai",
         "datastore" => "tcp://127.0.0.1:9000",
         "analytics" => "http://127.0.0.1:8085",
         "insights" => "http://127.0.0.1:8086",
