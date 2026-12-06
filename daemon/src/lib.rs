@@ -352,7 +352,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "cloud": true,
             "zap": true
         },
-        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/node", "/v1/node/health", "/v1/node/worker", "/v1/iam", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog"],
+        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/worker", "/v1/iam", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog"],
     });
     match CString::new(payload.to_string()) {
         Ok(cs) => cs.into_raw(),

@@ -1,5 +1,5 @@
 //! The canonical subsystems `hanzod` answers itself, with no process behind them:
-//! - `/v1/platform` (`/v1/platform/health`)
+//! - `/v1/platform` (`/v1/platform/health`, `/v1/platform/capabilities`)
 //! - `/v1/node` (`/v1/node`, `/v1/node/health`, `/v1/node/worker`, `/v1/node/upstream`, `/v1/node/tee`)
 //! - `/v1/iam` (`/v1/iam`, `/v1/iam/list`, `/v1/iam/token`)
 
@@ -19,8 +19,54 @@ fn local_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_string())
 }
 
-/// `GET /v1/platform/health`: unified platform health contract shared across
-/// local, desktop, self-hosted, and hosted deployments.
+fn active_placement() -> String {
+    std::env::var("HANZO_PLACEMENT")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "private" | "sovereign" | "hybrid" | "cloud"))
+        .unwrap_or_else(|| "private".to_string())
+}
+
+fn is_air_gapped() -> bool {
+    std::env::var("HANZO_AIRGAPPED").ok().as_deref() == Some("1")
+        || std::env::var("HANZO_LOCAL_ONLY").ok().as_deref() == Some("1")
+}
+
+/// Build the HIP-0119 `GET /v1/platform/capabilities` payload without exposing
+/// internal ports, hostnames, backend URLs, or credentials.
+pub fn platform_capabilities(placement: &str, air_gapped: bool) -> serde_json::Value {
+    let normalized = match placement.trim().to_ascii_lowercase().as_str() {
+        "sovereign" => "sovereign",
+        "hybrid" => "hybrid",
+        "cloud" => "cloud",
+        _ => "private",
+    };
+    let remote_billing = !air_gapped && matches!(normalized, "cloud" | "hybrid");
+    json!({
+        "api_version": "1",
+        "placement": normalized,
+        "capabilities": {
+            "chat": { "available": true, "streaming": true },
+            "embeddings": { "available": true },
+            "storage": { "available": true },
+            "agents": { "available": true },
+            "browser": { "available": true },
+            "meet": { "available": false, "reason": "not_configured" },
+            "billing": if remote_billing {
+                json!({ "available": true })
+            } else {
+                json!({
+                    "available": false,
+                    "reason": if air_gapped { "air_gapped" } else { "offline" }
+                })
+            }
+        }
+    })
+}
+
+/// `GET /v1/platform/health` and `GET /v1/platform/capabilities`: unified
+/// platform health and capability discovery shared across local, desktop,
+/// self-hosted, and hosted deployments.
 pub struct Platform {
     pub table: Arc<OnceLock<Arc<Table>>>,
     pub engine: Arc<crate::engine::Engine>,
@@ -43,7 +89,17 @@ impl Subsystem for Platform {
     fn frame<'a>(&'a self, _who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
         Box::pin(async move {
             if req.method != "GET" {
-                return Ok(Reply::Whole(Response::error(405, "GET /v1/platform/health")));
+                return Ok(Reply::Whole(Response::error(
+                    405,
+                    "GET /v1/platform/health or GET /v1/platform/capabilities",
+                )));
+            }
+            let placement = active_placement();
+            if req.path() == "/v1/platform/capabilities" {
+                return Ok(Reply::Whole(Response::json(
+                    200,
+                    &platform_capabilities(&placement, is_air_gapped()),
+                )));
             }
             if !matches!(req.path(), "/v1/platform" | "/v1/platform/health") {
                 return Ok(Reply::Whole(Response::error(404, "no such platform route")));
@@ -64,6 +120,8 @@ impl Subsystem for Platform {
                 200,
                 &json!({
                     "ok": true,
+                    "api_version": "1",
+                    "placement": placement,
                     "service": "hanzod",
                     "version": env!("CARGO_PKG_VERSION"),
                     "node": {
@@ -337,4 +395,39 @@ fn answer(req: &Request) -> Response {
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_capabilities_honor_placement_and_hide_topology() {
+        let priv_caps = platform_capabilities("private", false);
+        assert_eq!(priv_caps["api_version"], "1");
+        assert_eq!(priv_caps["placement"], "private");
+        assert_eq!(priv_caps["capabilities"]["chat"]["available"], true);
+        assert_eq!(priv_caps["capabilities"]["billing"]["available"], false);
+        assert_eq!(priv_caps["capabilities"]["billing"]["reason"], "offline");
+
+        let serialized = priv_caps.to_string();
+        for forbidden in ["127.0.0.1", "localhost", "3690", "1234", "hostname", "upstream"] {
+            assert!(
+                !serialized.contains(forbidden),
+                "capabilities must not leak internal topology token '{forbidden}': {serialized}"
+            );
+        }
+
+        let cloud_caps = platform_capabilities("cloud", false);
+        assert_eq!(cloud_caps["placement"], "cloud");
+        assert_eq!(cloud_caps["capabilities"]["billing"]["available"], true);
+
+        let airgapped_hybrid = platform_capabilities("hybrid", true);
+        assert_eq!(airgapped_hybrid["placement"], "hybrid");
+        assert_eq!(airgapped_hybrid["capabilities"]["billing"]["available"], false);
+        assert_eq!(airgapped_hybrid["capabilities"]["billing"]["reason"], "air_gapped");
+
+        let invalid = platform_capabilities("unknown", false);
+        assert_eq!(invalid["placement"], "private");
+    }
 }
