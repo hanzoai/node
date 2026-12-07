@@ -22,7 +22,7 @@
   "networks": {},
   "programs": {
     "hanzo-engine": {
-      "darwin-arm64": "fbae1432810164eef4f35fc53ebab2774b6a2f941c8a576a21582cbbfb934123"
+      "darwin-arm64": "5af4d930c418081534fe12b1716c5ac7876000aa593e4ef359f6b4da7e6b8bd8"
     }
   }
 }
