@@ -36,6 +36,7 @@ pub enum Via {
 pub struct Daemon {
     pub table: Arc<Table>,
     pub verifier: Arc<Verifier>,
+    pub engine: Arc<crate::engine::Engine>,
 }
 
 fn refuse(status: u16, why: &str) -> (Reply, Option<Busy>) {
@@ -195,8 +196,7 @@ impl Daemon {
         };
 
         let path = req.path().to_string();
-        let local_inference = (path == "/v1/ai" || path.starts_with("/v1/ai/"))
-            && !(path == "/v1/ai/catalog" || path.starts_with("/v1/ai/catalog/"));
+        let local_inference = crate::engine::is_local_inference_path(&path);
         // Desktop control is local by definition: the app needs it without a
         // cloud sign-in. Reads are open; act ops carry their own approval and
         // audit trail inside the subsystem, which is the same on either door.
@@ -254,6 +254,15 @@ impl Daemon {
         };
         if via == Via::Http && (path == "/v1/iam/token" || path == "/v1/node/upstream") {
             return refuse(403, "this route is served on the socket only");
+        }
+        // Top-level OpenAI/Anthropic inference paths (/v1/models, /v1/chat/completions,
+        // /v1/messages, ...) route directly to local Engine without adding unregistered
+        // prefixes to the canonical `/v1/<svc>` subsystem table.
+        if crate::engine::is_top_level_inference_path(&path) {
+            return match self.engine.dispatch(req).await {
+                Ok(r) => (r, None),
+                Err(e) => refuse(502, &e.to_string()),
+            };
         }
         let (sub, busy) = match self.table.route(&path).await {
             Ok(r) => r,
@@ -333,6 +342,7 @@ mod tests {
         Daemon {
             table: Arc::new(table),
             verifier: Arc::new(Verifier::new("https://hanzo.ai".into())),
+            engine: Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}")))),
         }
     }
 

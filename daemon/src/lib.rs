@@ -20,15 +20,18 @@ mod http;
 mod ledger;
 mod lifecycle;
 mod link;
+mod local_models;
 mod me;
 mod mesh;
 mod mesh_cloud;
 mod paths;
 mod pins;
 mod proc;
+mod profiles;
 mod reconcile;
 mod research;
 mod routes;
+mod runtimes;
 mod socket;
 mod storage;
 mod sync;
@@ -134,6 +137,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 }
                 let steward = Arc::new(steward_inner);
                 let engine = Arc::new(engine::Engine::new(pins.clone()));
+                engine.spawn_idle_reaper();
                 let idle_notify = Arc::new(tokio::sync::Notify::new());
                 let dev_sub = Arc::new(dev::Dev::with_notify(
                     ledger.clone(),
@@ -223,7 +227,8 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         name: "k3s",
                     }),
                     engine.clone(),
-                    Arc::new(catalog::Catalog::new(engine, ledger.clone())),
+                    Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
+                    Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
                     Arc::new(chain::Chain { steward, ledger }),
                 ];
                 let table = Arc::new(table::Table::new(subs));
@@ -246,6 +251,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 let d = Arc::new(daemon::Daemon {
                     table: table.clone(),
                     verifier: Arc::new(auth::Verifier::new(origin)),
+                    engine: engine.clone(),
                 });
 
                 if let Ok(sock) = socket::bind().await {
@@ -276,6 +282,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 mesh_fabric.shutdown();
                 tasks_worker.shutdown();
                 table.stop_all().await;
+                engine.unload().await;
                 let _ = std::fs::remove_file(paths::socket());
                 RUNNING.store(false, Ordering::SeqCst);
             });
@@ -352,7 +359,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "cloud": true,
             "zap": true
         },
-        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/worker", "/v1/iam", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog"],
+        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/worker", "/v1/iam", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles"],
     });
     match CString::new(payload.to_string()) {
         Ok(cs) => cs.into_raw(),
@@ -456,6 +463,7 @@ mod route_conformance_tests {
             Arc::new(cluster::ClusterSub { core: cluster_core, prefix: "/v1/k3s", name: "k3s" }),
             engine.clone(),
             Arc::new(catalog::Catalog::new(engine, ledger.clone())),
+            Arc::new(profiles::Profiles::new(tmp.path().join("profiles"))),
             Arc::new(chain::Chain { steward, ledger }),
         ];
 

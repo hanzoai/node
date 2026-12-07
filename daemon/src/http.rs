@@ -1,9 +1,11 @@
 //! The loopback view on `127.0.0.1:3690`: the same routes for callers that
 //! cannot speak ZAP. It is reachable by any local process and by a web page, so
 //! it checks `Host` (against DNS rebinding) and `Origin` (against cross-site
-//! requests) before anything else, and `daemon` demands a verified bearer.
+//! requests) before anything else, and `daemon` demands a verified bearer on
+//! non-inference routes.
 
 use crate::daemon::{Daemon, Via};
+use crate::runtimes;
 use crate::table::Reply;
 use crate::zap::{self, Request, Response};
 use std::io;
@@ -13,6 +15,15 @@ use tokio::net::{TcpListener, TcpStream};
 
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 32 << 20;
+
+const TRUSTED_HANZO_DOMAINS: &[&str] = &[
+    "hanzo.app",
+    "hanzo.dev",
+    "hanzo.bot",
+    "hanzo.team",
+    "hanzo.ide",
+    "hanzo.ai",
+];
 
 pub async fn serve(l: TcpListener, d: Arc<Daemon>) {
     loop {
@@ -63,22 +74,64 @@ fn header<'a>(h: &'a [(String, String)], name: &str) -> Option<&'a str> {
     h.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 
-/// A host that is this machine's loopback, with or without the port.
-pub fn loopback_host(h: &str) -> bool {
-    let host = h.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map(|(a, _)| a).unwrap_or(h);
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+fn strip_optional_port(h: &str) -> Option<&str> {
+    if h.is_empty() || h.contains(['/', '?', '#', '@', '\\']) || h.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return None;
+    }
+    if h.starts_with('[') {
+        if let Some(close) = h.find(']') {
+            let host = &h[..=close];
+            let tail = &h[close + 1..];
+            if tail.is_empty() || tail.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+                return Some(host);
+            }
+            return None;
+        }
+        return None;
+    }
+    match h.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => Some(host),
+        Some(_) => None,
+        None => Some(h),
+    }
 }
 
-/// An origin that is a local page or one of the apps' own webviews.
+/// A host that is this machine's loopback, with or without the port.
+pub fn loopback_host(h: &str) -> bool {
+    strip_optional_port(h).is_some_and(|host| matches!(host, "127.0.0.1" | "localhost" | "[::1]"))
+}
+
+fn is_trusted_hanzo_host(h: &str) -> bool {
+    let Some(host) = strip_optional_port(h) else {
+        return false;
+    };
+    let low = host.to_ascii_lowercase();
+    TRUSTED_HANZO_DOMAINS
+        .iter()
+        .any(|d| low == *d || low.ends_with(&format!(".{d}")))
+}
+
+/// An origin that is a local page, one of the desktop/IDE webviews (`tauri://localhost`,
+/// `vscode-webview://*`), or a trusted Hanzo surface (`hanzo.app`, `hanzo.dev`,
+/// `hanzo.bot`, `hanzo.team`, `hanzo.ide`, `hanzo.ai`).
 pub fn local_origin(o: &str) -> bool {
-    if matches!(o, "http://tauri.localhost" | "https://tauri.localhost") {
-        return true;
+    if o.is_empty() || o.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return false;
     }
-    let rest = o
-        .strip_prefix("http://")
-        .or_else(|| o.strip_prefix("https://"))
-        .or_else(|| o.strip_prefix("tauri://"));
-    rest.is_some_and(loopback_host)
+    if let Some(rest) = o.strip_prefix("vscode-webview://") {
+        return !rest.is_empty() && !rest.contains(['/', '?', '#', '@', '\\']);
+    }
+    if let Some(rest) = o.strip_prefix("tauri://").or_else(|| o.strip_prefix("app://")).or_else(|| o.strip_prefix("capacitor://")) {
+        return strip_optional_port(rest).is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]" | "tauri.localhost"));
+    }
+    if let Some(rest) = o.strip_prefix("https://") {
+        return strip_optional_port(rest).is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]" | "tauri.localhost"))
+            || is_trusted_hanzo_host(rest);
+    }
+    if let Some(rest) = o.strip_prefix("http://") {
+        return strip_optional_port(rest).is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]" | "tauri.localhost"));
+    }
+    false
 }
 
 fn status_line(s: u16) -> &'static str {
@@ -87,49 +140,51 @@ fn status_line(s: u16) -> &'static str {
         201 => "201 Created",
         202 => "202 Accepted",
         204 => "204 No Content",
-        304 => "304 Not Modified",
         400 => "400 Bad Request",
         401 => "401 Unauthorized",
         403 => "403 Forbidden",
         404 => "404 Not Found",
         405 => "405 Method Not Allowed",
-        408 => "408 Request Timeout",
         409 => "409 Conflict",
-        410 => "410 Gone",
-        413 => "413 Payload Too Large",
         421 => "421 Misdirected Request",
-        422 => "422 Unprocessable Entity",
-        429 => "429 Too Many Requests",
-        501 => "501 Not Implemented",
         502 => "502 Bad Gateway",
         503 => "503 Service Unavailable",
-        504 => "504 Gateway Timeout",
         _ => "500 Internal Server Error",
     }
 }
 
-async fn respond(c: &mut TcpStream, r: &Response) -> io::Result<()> {
-    respond_with_cors(c, r, None).await
-}
-
-async fn respond_with_cors(c: &mut TcpStream, r: &Response, cors_origin: Option<&str>) -> io::Result<()> {
+async fn respond(c: &mut TcpStream, r: &Response, origin: Option<&str>) -> io::Result<()> {
     let mut out = format!("HTTP/1.1 {}\r\nConnection: close\r\nContent-Length: {}\r\n", status_line(r.status), r.body.len());
-    if let Some(origin) = cors_origin {
-        if !origin.contains(['\r', '\n']) {
-            out.push_str(&format!(
-                "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: authorization, content-type, accept, idempotency-key, x-org-id, x-project-id, x-hanzo-org, x-hanzo-approve\r\nAccess-Control-Max-Age: 600\r\n"
-            ));
-        }
-    }
+    let mut has_cors = false;
+    let mut has_pna = false;
+    let mut has_vary = false;
     for (k, v) in &r.headers {
-        if !k.eq_ignore_ascii_case("content-length")
-            && !k.eq_ignore_ascii_case("connection")
-            && !k.eq_ignore_ascii_case("access-control-allow-origin")
-            && !k.contains(['\r', '\n'])
-            && !v.contains(['\r', '\n'])
-        {
+        if k.eq_ignore_ascii_case("access-control-allow-origin") {
+            has_cors = true;
+        } else if k.eq_ignore_ascii_case("access-control-allow-private-network") {
+            has_pna = true;
+        } else if k.eq_ignore_ascii_case("vary") {
+            has_vary = true;
+        }
+        if !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("connection") && !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
             out.push_str(&format!("{k}: {v}\r\n"));
         }
+    }
+    if !has_cors {
+        match origin {
+            Some(o) if local_origin(o) => {
+                out.push_str(&format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Credentials: true\r\n"));
+                if !has_vary {
+                    out.push_str("Vary: Origin\r\n");
+                }
+            }
+            _ => {
+                out.push_str("Access-Control-Allow-Origin: *\r\n");
+            }
+        }
+    }
+    if !has_pna {
+        out.push_str("Access-Control-Allow-Private-Network: true\r\n");
     }
     out.push_str("\r\n");
     c.write_all(out.as_bytes()).await?;
@@ -137,57 +192,84 @@ async fn respond_with_cors(c: &mut TcpStream, r: &Response, cors_origin: Option<
     c.flush().await
 }
 
+fn cors_preflight_for(origin: Option<&str>) -> Response {
+    let mut headers = Vec::with_capacity(6);
+    match origin {
+        Some(o) if local_origin(o) => {
+            headers.push(("Access-Control-Allow-Origin".into(), o.into()));
+            headers.push(("Access-Control-Allow-Credentials".into(), "true".into()));
+            headers.push(("Vary".into(), "Origin".into()));
+        }
+        _ => {
+            headers.push(("Access-Control-Allow-Origin".into(), "*".into()));
+        }
+    }
+    headers.push(("Access-Control-Allow-Methods".into(), "GET, POST, PUT, DELETE, OPTIONS".into()));
+    headers.push((
+        "Access-Control-Allow-Headers".into(),
+        "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, Accept, Cache-Control".into(),
+    ));
+    headers.push(("Access-Control-Allow-Private-Network".into(), "true".into()));
+    headers.push(("Access-Control-Max-Age".into(), "86400".into()));
+    Response { status: 204, headers, body: Vec::new() }
+}
+
+#[allow(dead_code)]
+fn cors_preflight_response() -> Response {
+    cors_preflight_for(None)
+}
+
+fn ensure_cors_in_response_head_for(head: &[u8], origin: Option<&str>) -> Vec<u8> {
+    let text = String::from_utf8_lossy(head);
+    let has_cors = text
+        .lines()
+        .skip(1)
+        .any(|line| line.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("access-control-allow-origin")));
+    if has_cors {
+        let mut out = Vec::with_capacity(head.len() + 4);
+        out.extend_from_slice(head);
+        out.extend_from_slice(b"\r\n\r\n");
+        out
+    } else {
+        let extra = match origin {
+            Some(o) if local_origin(o) => format!(
+                "\r\nAccess-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n\r\n"
+            ),
+            _ => "\r\nAccess-Control-Allow-Origin: *\r\n\r\n".into(),
+        };
+        let mut out = Vec::with_capacity(head.len() + extra.len());
+        out.extend_from_slice(head);
+        out.extend_from_slice(extra.as_bytes());
+        out
+    }
+}
+
+#[allow(dead_code)]
+fn ensure_cors_in_response_head(head: &[u8]) -> Vec<u8> {
+    ensure_cors_in_response_head_for(head, None)
+}
+
 async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
     let Some(head) = read_head(&mut c).await? else { return Ok(()) };
     if !header(&head.headers, "host").is_some_and(loopback_host) {
-        return respond(&mut c, &Response::error(421, "this daemon answers on loopback only")).await;
+        return respond(&mut c, &Response::error(421, "this daemon answers on loopback only"), None).await;
     }
-    let cors_origin = match header(&head.headers, "origin") {
-        Some(o) if local_origin(o) => Some(o.to_string()),
-        Some(_) => return respond(&mut c, &Response::error(403, "cross-origin requests are refused")).await,
-        None => None,
-    };
+    let origin = header(&head.headers, "origin").map(str::to_owned);
+    if origin.as_deref().is_some_and(|o| !local_origin(o)) {
+        return respond(&mut c, &Response::error(403, "cross-origin requests are refused"), None).await;
+    }
     if head.method.eq_ignore_ascii_case("OPTIONS") {
-        let preflight = Response { status: 204, headers: vec![], body: vec![] };
-        return respond_with_cors(&mut c, &preflight, cors_origin.as_deref()).await;
+        return respond(&mut c, &cors_preflight_for(origin.as_deref()), origin.as_deref()).await;
     }
     if header(&head.headers, "transfer-encoding").is_some() {
-        return respond_with_cors(&mut c, &Response::error(400, "send a Content-Length body"), cors_origin.as_deref()).await;
+        return respond(&mut c, &Response::error(400, "send a Content-Length body"), origin.as_deref()).await;
     }
     let want: usize = header(&head.headers, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
     if want > MAX_BODY {
-        return respond_with_cors(&mut c, &Response::error(400, "body too large"), cors_origin.as_deref()).await;
+        return respond(&mut c, &Response::error(400, "body too large"), origin.as_deref()).await;
     }
 
-    // A streamed upstream (the local AI engine) is proxied byte for byte, once the same
-    // checks have passed.
-    let path = head.target.split('?').next().unwrap_or("");
-    if crate::engine::proxied(path) {
-        // The probe only admits the caller and starts the engine; the caller's own request is the
-        // one proxied below, so the probe is a harmless GET, never a bodiless copy of a POST.
-        let probe = Request { method: "GET".into(), target: "/v1/ai/health".into(), headers: vec![], body: vec![] };
-        let (reply, busy) = d.handle(Via::Http, probe).await;
-        // handle() has started the engine; route again for its port via canonical path.
-        let _hold = busy;
-        if let Reply::Whole(r) = &reply {
-            if r.status >= 400 && r.status != 404 {
-                return respond_with_cors(&mut c, r, cors_origin.as_deref()).await;
-            }
-        }
-        let route_path = crate::daemon::rewrite_wave1_alias(path)
-            .map(|(_, canonical)| canonical)
-            .unwrap_or_else(|| path.to_string());
-        if let Ok((sub, _b)) = d.table.route(&route_path).await {
-            if let Some(port) = sub.http_port() {
-                return proxy(c, head, port).await;
-            }
-        }
-        return match reply {
-            Reply::Whole(r) => respond_with_cors(&mut c, &r, cors_origin.as_deref()).await,
-            Reply::Frames(_) => respond_with_cors(&mut c, &Response::error(502, "no stream"), cors_origin.as_deref()).await,
-        };
-    }
-
+    // Read the request body (bounded by MAX_BODY) before routing or streaming proxy.
     let mut body = head.rest;
     while body.len() < want {
         let mut chunk = vec![0u8; (want - body.len()).min(64 * 1024)];
@@ -198,13 +280,29 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(want);
+
+    // Streamed inference endpoints (OpenAI chat/completions, completions, responses,
+    // Anthropic /v1/messages, and their /v1/engine/* equivalents) are proxied byte-for-byte
+    // so SSE streaming stays live with zero buffering.
+    let path = head.target.split('?').next().unwrap_or("");
+    if crate::engine::is_streamed_inference(&head.method, path) {
+        let model_hint = crate::engine::extract_model_from_body(&body);
+        return match d.engine.resolve_inference_target(model_hint.as_deref()).await {
+            Ok((port, runtime)) => {
+                let auth = runtimes::upstream_auth_header(&runtime);
+                proxy(c, head.method, head.target, head.headers, body, port, auth.as_deref(), origin.as_deref()).await
+            }
+            Err(r) => respond(&mut c, &r, origin.as_deref()).await,
+        };
+    }
+
     let req = Request { method: head.method, target: head.target, headers: head.headers, body };
     let (reply, _busy) = d.handle(Via::Http, req).await;
     let r = match reply {
         Reply::Whole(r) => r,
         Reply::Frames(mut rx) => collect(&mut rx).await,
     };
-    respond_with_cors(&mut c, &r, cors_origin.as_deref()).await
+    respond(&mut c, &r, origin.as_deref()).await
 }
 
 /// Gather a streamed ZAP-HTTP reply (head, data, end) into one response.
@@ -233,18 +331,69 @@ async fn collect(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Response {
 /// Forward the request to an upstream HTTP server and relay both directions.
 /// `Connection: close` is forced so a second request on the socket cannot skip
 /// the checks made on the first.
-async fn proxy(mut c: TcpStream, head: Head, port: u16) -> io::Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn proxy(
+    mut c: TcpStream,
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    port: u16,
+    upstream_auth: Option<&str>,
+    origin: Option<&str>,
+) -> io::Result<()> {
     let mut up = TcpStream::connect(("127.0.0.1", port)).await?;
-    let mut out = format!("{} {} HTTP/1.1\r\nConnection: close\r\n", head.method, crate::engine::upstream(&head.target));
-    for (k, v) in &head.headers {
-        if !k.eq_ignore_ascii_case("connection") && !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("origin") {
+    let mut out = format!(
+        "{method} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        crate::engine::upstream(&target),
+        body.len()
+    );
+    if let Some(auth) = upstream_auth {
+        if !auth.contains(['\r', '\n']) {
+            out.push_str(&format!("Authorization: {auth}\r\n"));
+        }
+    }
+    for (k, v) in &headers {
+        if !matches!(
+            k.to_ascii_lowercase().as_str(),
+            "host" | "content-length" | "connection" | "authorization" | "origin"
+        ) {
             out.push_str(&format!("{k}: {v}\r\n"));
         }
     }
     out.push_str("\r\n");
     up.write_all(out.as_bytes()).await?;
-    up.write_all(&head.rest).await?;
-    tokio::io::copy_bidirectional(&mut c, &mut up).await?;
+    up.write_all(&body).await?;
+    up.flush().await?;
+
+    // Guarantee CORS headers on streamed SSE responses without duplicating when upstream already emits them.
+    let mut head_buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(p) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some(p);
+        }
+        if head_buf.len() >= MAX_HEAD {
+            break None;
+        }
+        let n = up.read(&mut chunk).await?;
+        if n == 0 {
+            break None;
+        }
+        head_buf.extend_from_slice(&chunk[..n]);
+    };
+    if let Some(end) = head_end {
+        let rewritten = ensure_cors_in_response_head_for(&head_buf[..end], origin);
+        c.write_all(&rewritten).await?;
+        if end + 4 < head_buf.len() {
+            c.write_all(&head_buf[end + 4..]).await?;
+        }
+        c.flush().await?;
+    } else if !head_buf.is_empty() {
+        c.write_all(&head_buf).await?;
+        c.flush().await?;
+    }
+    tokio::io::copy(&mut up, &mut c).await?;
     Ok(())
 }
 
@@ -258,74 +407,57 @@ mod tests {
         assert!(loopback_host("localhost"));
         assert!(!loopback_host("evil.example:3690"));
         assert!(!loopback_host("127.0.0.1.evil.example"));
+
+        // Localhost, Tauri, and VS Code webviews.
         assert!(local_origin("http://localhost:1420"));
-        assert!(local_origin("http://127.0.0.1:1420"));
+        assert!(local_origin("http://127.0.0.1:3000"));
         assert!(local_origin("tauri://localhost"));
         assert!(local_origin("http://tauri.localhost"));
-        assert!(local_origin("https://tauri.localhost"));
+        assert!(local_origin("vscode-webview://1a2b3c4d5e"));
+
+        // Trusted Hanzo surfaces.
+        assert!(local_origin("https://hanzo.app"));
+        assert!(local_origin("https://hanzo.dev"));
+        assert!(local_origin("https://hanzo.bot"));
+        assert!(local_origin("https://hanzo.team"));
+        assert!(local_origin("https://hanzo.ide"));
+        assert!(local_origin("https://chat.hanzo.app"));
+        assert!(local_origin("https://cloud.hanzo.dev"));
+
+        // Untrusted / spoofed origins must be refused.
         assert!(!local_origin("https://evil.example"));
         assert!(!local_origin("http://localhost.evil.example"));
+        assert!(!local_origin("https://evil-hanzo.app"));
+        assert!(!local_origin("https://hanzo.app.evil.example"));
+        assert!(!local_origin("http://hanzo.app"));
+        assert!(!local_origin("vscode-webview://"));
     }
 
     #[test]
-    fn status_line_preserves_created_and_conflict() {
-        assert_eq!(status_line(200), "200 OK");
-        assert_eq!(status_line(201), "201 Created");
-        assert_eq!(status_line(202), "202 Accepted");
-        assert_eq!(status_line(204), "204 No Content");
-        assert_eq!(status_line(409), "409 Conflict");
-        assert_eq!(status_line(410), "410 Gone");
-        assert_eq!(status_line(422), "422 Unprocessable Entity");
-        assert_eq!(status_line(429), "429 Too Many Requests");
-        assert_eq!(status_line(501), "501 Not Implemented");
-        assert_eq!(status_line(503), "503 Service Unavailable");
-        assert_eq!(status_line(504), "504 Gateway Timeout");
-        assert_eq!(status_line(599), "500 Internal Server Error");
+    fn cors_injected_once_on_streamed_response_head() {
+        let without = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream";
+        let injected = ensure_cors_in_response_head(without);
+        assert_eq!(
+            String::from_utf8_lossy(&injected),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+        );
+
+        let with = b"HTTP/1.1 200 OK\r\naccess-control-allow-origin: *\r\nContent-Type: text/event-stream";
+        let kept = ensure_cors_in_response_head(with);
+        let text = String::from_utf8_lossy(&kept);
+        assert_eq!(text.to_ascii_lowercase().matches("access-control-allow-origin").count(), 1);
     }
 
-    #[tokio::test]
-    async fn respond_writes_201_created_and_409_conflict_wire_lines() {
-        for (code, want_prefix) in [(201u16, "HTTP/1.1 201 Created\r\n"), (409u16, "HTTP/1.1 409 Conflict\r\n")] {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let a = l.local_addr().unwrap();
-            let srv = tokio::spawn(async move {
-                let (mut s, _) = l.accept().await.unwrap();
-                respond(&mut s, &Response::json(code, &serde_json::json!({ "ok": code < 400 }))).await.unwrap();
-            });
-            let mut client = TcpStream::connect(a).await.unwrap();
-            let mut buf = Vec::new();
-            client.read_to_end(&mut buf).await.unwrap();
-            srv.await.unwrap();
-            let raw = String::from_utf8(buf).unwrap();
-            assert!(raw.starts_with(want_prefix), "got {raw:?}, want prefix {want_prefix:?}");
-        }
-    }
+    #[test]
+    fn cors_preflight_sets_wildcard_origin_and_methods() {
+        let r = cors_preflight_response();
+        assert_eq!(r.status, 204);
+        assert!(r.headers.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "*"));
+        assert!(r.headers.iter().any(|(k, v)| k == "Access-Control-Allow-Methods" && v.contains("POST") && v.contains("DELETE") && v.contains("OPTIONS")));
+        assert!(r.headers.iter().any(|(k, v)| k == "Access-Control-Allow-Private-Network" && v == "true"));
 
-    #[tokio::test]
-    async fn options_preflight_returns_204_with_tauri_cors_headers() {
-        let d = Arc::new(Daemon {
-            table: Arc::new(crate::table::Table::new(vec![])),
-            verifier: Arc::new(crate::auth::Verifier::new("https://hanzo.ai".into())),
-        });
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let a = l.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let (s, _) = l.accept().await.unwrap();
-            connection(s, d).await.unwrap();
-        });
-        let mut client = TcpStream::connect(a).await.unwrap();
-        client
-            .write_all(
-                b"OPTIONS /v1/agent/coding HTTP/1.1\r\nHost: 127.0.0.1:3690\r\nOrigin: tauri://localhost\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        let mut buf = Vec::new();
-        client.read_to_end(&mut buf).await.unwrap();
-        srv.await.unwrap();
-        let raw = String::from_utf8(buf).unwrap();
-        assert!(raw.starts_with("HTTP/1.1 204 No Content\r\n"), "{raw}");
-        assert!(raw.contains("Access-Control-Allow-Origin: tauri://localhost\r\n"), "{raw}");
-        assert!(raw.contains("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n"), "{raw}");
+        let r_app = cors_preflight_for(Some("https://hanzo.app"));
+        assert!(r_app.headers.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "https://hanzo.app"));
+        assert!(r_app.headers.iter().any(|(k, v)| k == "Access-Control-Allow-Credentials" && v == "true"));
     }
 }

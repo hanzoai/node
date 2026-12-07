@@ -29,15 +29,18 @@ mod http;
 mod ledger;
 mod lifecycle;
 mod link;
+mod local_models;
 mod me;
 mod mesh;
 mod mesh_cloud;
 mod paths;
 mod pins;
 mod proc;
+mod profiles;
 mod reconcile;
 mod research;
 mod routes;
+mod runtimes;
 mod socket;
 mod storage;
 mod sync;
@@ -184,6 +187,7 @@ async fn run() -> std::io::Result<()> {
     let steward = Arc::new(steward_inner);
 
     let engine = Arc::new(engine::Engine::new(pins.clone()));
+    engine.spawn_idle_reaper();
     let idle_notify = Arc::new(tokio::sync::Notify::new());
     let dev_sub = Arc::new(dev::Dev::with_notify(
         ledger.clone(),
@@ -274,6 +278,7 @@ async fn run() -> std::io::Result<()> {
         }),
         engine.clone(),
         Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
+        Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
         Arc::new(chain::Chain {
             steward: steward.clone(),
             ledger: ledger.clone(),
@@ -298,6 +303,7 @@ async fn run() -> std::io::Result<()> {
     let d = Arc::new(daemon::Daemon {
         table: table.clone(),
         verifier: Arc::new(auth::Verifier::new(origin)),
+        engine: engine.clone(),
     });
 
     let sock = socket::bind().await?;
@@ -363,6 +369,7 @@ async fn run() -> std::io::Result<()> {
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
     table.stop_all().await;
+    engine.unload().await;
     let _ = std::fs::remove_file(paths::socket());
     let _ = std::fs::remove_file(pidfile);
     Ok(())

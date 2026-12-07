@@ -28,6 +28,7 @@ const GIB: u64 = 1 << 30;
 /// Where weights are fetched from. One host; the engine never reaches it.
 const HOST: &str = "https://huggingface.co";
 
+#[derive(Debug)]
 pub struct Entry {
     pub id: &'static str,
     pub name: &'static str,

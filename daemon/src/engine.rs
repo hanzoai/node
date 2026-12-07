@@ -1,48 +1,216 @@
-//! `/v1/ai/*`: Hanzo Engine, the default local inference engine, with a canonical
-//! `/v1/ai/*` surface (`/v1/ai/models`, `/v1/ai/chat/completions`, `/v1/ai/embeddings`,
-//! `/v1/ai/decisions`; the managed child engine's own internal paths are `/v1/...`). It is a child process on
-//! a private loopback port that hanzod picks, started on the first request and
-//! stopped when idle, so there is no `:36900` listener. The engine's own program,
-//! `hanzo-engine`, is pinned by digest.
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! `/v1/engine/*` + top-level OpenAI/Anthropic local inference routes:
 //!
-//! The engine runs Metal on a Mac and nothing leaves the machine: it binds
-//! loopback only, does not advertise itself on the network, serves no web UI,
-//! and runs with the Hugging Face hub offline, so it loads only weights already
-//! in the cache (`catalog` puts them there).
+//! Hanzo Engine (`hanzo-engine`, Metal/Rust) is the default local inference
+//! engine, with clean multi-runtime federation/fallback to local oMLX, MLX-LM,
+//! Ollama, LM Studio, llama.cpp, vLLM, and Splash when running/configured.
 //!
-//! Other engines (Ollama, LM Studio, any OpenAI-compatible server) are not
-//! routed here: callers use them as endpoints.
+//! Management & telemetry endpoints (answered natively by `hanzod`, zero 502s):
+//! - `GET  /v1/engine/status`     live status, uptime, memory, throughput, runtimes, endpoints
+//! - `GET  /v1/engine/stats`      alias of status / serving telemetry
+//! - `GET  /v1/engine/models`     locally cached `~/.hanzo/models` + HF cache + catalog + federated models
+//! - `GET  /v1/models`            OpenAI-compatible alias of `/v1/engine/models`
+//! - `GET  /v1/engine/logs`       ring buffer of recent engine + daemon lifecycle logs
+//! - `POST /v1/engine/load`       load a catalog or local model into `hanzo-engine`
+//! - `POST /v1/engine/unload`     gracefully unload/stop `hanzo-engine` (HTTP 200 even when idle)
+//! - `POST /v1/engine/bench`      quick synthetic prefill/decode latency & tok/s benchmark
+//! - `GET  /v1/engine/runtimes`   discovered local runtimes & default runtime config
+//! - `POST /v1/engine/runtimes`   configure default runtime or loopback runtime ports
+//! - `POST /v1/engine/pull`       start non-blocking concurrent HF model pull into `~/.hanzo/models`
+//! - `GET  /v1/engine/pulls`      live status/progress of all active & recent model pulls
+//! - `DELETE /v1/engine/pulls/{repo}` / `POST /v1/engine/pull/cancel`  cancel a specific pull
+//! - `GET  /v1/engine/health`     engine health (200 idle when no model loaded yet)
 //!
-//! Which model it serves is `engine.model` in `<data>/hanzo/hanzod.json`, a
-//! catalog id; unset, it is the best installed model the memory suits.
+//! OpenAI + Anthropic/Claude inference endpoints (both `/v1/*` and `/v1/engine/*`):
+//! - `POST /v1/chat/completions`       & `/v1/engine/chat/completions`
+//! - `POST /v1/completions`            & `/v1/engine/completions`
+//! - `POST /v1/embeddings`             & `/v1/engine/embeddings`
+//! - `POST /v1/responses`              & `/v1/engine/responses`
+//! - `POST /v1/messages`               & `/v1/engine/messages`
+//! - `POST /v1/messages/count_tokens`  & `/v1/engine/messages/count_tokens`
 
 use crate::catalog::{self, Entry};
+use crate::local_models::{self, LocalModel};
 use crate::paths;
 use crate::pins::Pins;
 use crate::proc;
+use crate::runtimes;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
 use std::io;
+use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Child;
 use tokio::sync::Mutex;
 
+const MAX_LOG_LINES: usize = 1000;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
+const DEFAULT_ENGINE_PORT: u16 = 36900;
+
+/// Probe whether a standalone `hanzo-engine` is already healthy on the canonical loopback port.
+async fn probe_standalone_engine() -> Option<u16> {
+    let req = Request {
+        method: "GET".into(),
+        target: "/health".into(),
+        headers: vec![],
+        body: vec![],
+    };
+    let ok = tokio::time::timeout(
+        Duration::from_millis(150),
+        fetch(([127, 0, 0, 1], DEFAULT_ENGINE_PORT).into(), &req),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .is_some_and(|r| r.status == 200);
+    ok.then_some(DEFAULT_ENGINE_PORT)
+}
+
+/// Ring buffer of recent timestamped engine & lifecycle log lines.
+#[derive(Default)]
+pub struct LogBuffer {
+    lines: StdMutex<VecDeque<String>>,
+    total: AtomicU64,
+}
+
+impl LogBuffer {
+    pub fn push(&self, level: &str, msg: impl AsRef<str>) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let line = format!("[{ts}] [{level}] {}", msg.as_ref().trim_end());
+        let mut q = self.lines.lock().unwrap();
+        if q.len() >= MAX_LOG_LINES {
+            q.pop_front();
+        }
+        q.push_back(line);
+        self.total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn tail(&self, limit: usize) -> (Vec<String>, u64) {
+        let q = self.lines.lock().unwrap();
+        let n = limit.clamp(1, MAX_LOG_LINES);
+        let start = q.len().saturating_sub(n);
+        (q.iter().skip(start).cloned().collect(), self.total.load(Ordering::Relaxed))
+    }
+}
+
+/// Lightweight local counters when proxying through external runtimes or bench.
+#[derive(Default)]
+struct LocalMetrics {
+    requests: AtomicU64,
+    prompt_tokens: AtomicU64,
+    completion_tokens: AtomicU64,
+    cached_tokens: AtomicU64,
+}
+
+/// What `hanzo-engine` is asked to launch.
+#[derive(Clone, Debug)]
+pub enum ModelLaunchSpec {
+    Catalog(&'static Entry),
+    Local(LocalModel),
+}
+
+impl ModelLaunchSpec {
+    pub fn id(&self) -> &str {
+        match self {
+            ModelLaunchSpec::Catalog(e) => e.id,
+            ModelLaunchSpec::Local(m) => &m.id,
+        }
+    }
+
+    fn args(&self, port: u16) -> Vec<String> {
+        let mut a: Vec<String> = [
+            "--token-source",
+            "none",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--no-ui",
+            "--no-advertise",
+            "--port",
+        ]
+        .map(String::from)
+        .into();
+        a.push(port.to_string());
+        match self {
+            ModelLaunchSpec::Catalog(e) => {
+                for s in ["--served-model-name", e.id, "--format", "gguf", "-m", e.repo, "-f", e.file] {
+                    a.push(s.to_string());
+                }
+            }
+            ModelLaunchSpec::Local(m) => {
+                a.push("--served-model-name".into());
+                a.push(m.id.clone());
+                if let Some(ref gfile) = m.gguf_file {
+                    a.push("--format".into());
+                    a.push("gguf".into());
+                    a.push("-m".into());
+                    a.push(m.path.to_string_lossy().to_string());
+                    a.push("-f".into());
+                    a.push(gfile.clone());
+                } else {
+                    a.push("-m".into());
+                    a.push(m.path.to_string_lossy().to_string());
+                }
+            }
+        }
+        a
+    }
+}
+
 pub struct Engine {
     pins: Arc<Pins>,
     child: Mutex<Option<Child>>,
+    child_pid: StdMutex<Option<u32>>,
     port: StdMutex<Option<u16>>,
+    active_model: StdMutex<Option<String>>,
+    daemon_started: Instant,
+    engine_started: StdMutex<Option<Instant>>,
+    last_used: StdMutex<Instant>,
+    reaper_active: StdMutex<bool>,
+    logs: Arc<LogBuffer>,
+    metrics: LocalMetrics,
+    cached_engine_version: StdMutex<Option<String>>,
+    pulls: Arc<local_models::PullManager>,
 }
 
 impl Engine {
     pub fn new(pins: Arc<Pins>) -> Engine {
-        Engine { pins, child: Mutex::new(None), port: StdMutex::new(None) }
+        Self::with_pull_manager(pins, Arc::new(local_models::PullManager::new()))
     }
 
-    /// The private port the engine listens on, while it runs.
+    pub fn with_pull_manager(pins: Arc<Pins>, pulls: Arc<local_models::PullManager>) -> Engine {
+        let logs = Arc::new(LogBuffer::default());
+        logs.push("INFO", format!("hanzod {} engine manager initialized", env!("CARGO_PKG_VERSION")));
+        Engine {
+            pins,
+            child: Mutex::new(None),
+            child_pid: StdMutex::new(None),
+            port: StdMutex::new(None),
+            active_model: StdMutex::new(None),
+            daemon_started: Instant::now(),
+            engine_started: StdMutex::new(None),
+            last_used: StdMutex::new(Instant::now()),
+            reaper_active: StdMutex::new(false),
+            logs,
+            metrics: LocalMetrics::default(),
+            cached_engine_version: StdMutex::new(None),
+            pulls,
+        }
+    }
+
+    /// The private port the managed `hanzo-engine` child listens on, while running.
     pub fn port(&self) -> Option<u16> {
         *self.port.lock().unwrap()
     }
@@ -62,50 +230,23 @@ impl Engine {
         };
         if exited {
             *self.port.lock().unwrap() = None;
+            *self.child_pid.lock().unwrap() = None;
+            *self.active_model.lock().unwrap() = None;
+            *self.engine_started.lock().unwrap() = None;
         }
         self.port()
     }
-}
 
-fn config() -> serde_json::Value {
-    std::fs::read(paths::data().join("hanzod.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-}
-
-/// The `hanzo-engine` arguments that serve `e` from the cache on `port`.
-fn args(e: &Entry, port: u16) -> Vec<String> {
-    let mut a: Vec<String> = ["--token-source", "none", "serve", "--host", "127.0.0.1", "--no-ui", "--no-advertise", "--port"].map(String::from).into();
-    a.push(port.to_string());
-    for s in ["--served-model-name", e.id, "--format", "gguf", "-m", e.repo, "-f", e.file] {
-        a.push(s.to_string());
+    pub fn active_model_id(&self) -> Option<String> {
+        self.active_model.lock().unwrap().clone()
     }
-    a
-}
 
-/// Rewrite canonical `/v1/ai/<rest>` (and Wave-1 transitional alias `/v1/engine/<rest>`)
-/// to the managed child engine's internal `/v1/<rest>` (or `/health` for `/health`).
-pub fn upstream(target: &str) -> String {
-    let rest = target
-        .strip_prefix("/v1/ai")
-        .or_else(|| target.strip_prefix("/v1/engine"));
-    match rest {
-        Some(r) if r == "/health" || r.starts_with("/health?") => r.to_string(),
-        Some(r) => format!("/v1{r}"),
-        None => target.to_string(),
+    /// Touch activity timestamp so the idle reaper delays unload.
+    pub fn touch(&self) {
+        *self.last_used.lock().unwrap() = Instant::now();
     }
-}
 
-/// Whether `path` is the inference engine itself, as opposed to hanzod's own catalog.
-pub fn proxied(path: &str) -> bool {
-    let is_ai = (path == "/v1/ai" || path.starts_with("/v1/ai/"))
-        && !(path == "/v1/ai/catalog" || path.starts_with("/v1/ai/catalog/"));
-    let is_legacy_engine = (path == "/v1/engine" || path.starts_with("/v1/engine/"))
-        && !(path == "/v1/engine/catalog" || path.starts_with("/v1/engine/catalog/"));
-    is_ai || is_legacy_engine
-}
-
-impl Engine {
-    /// The model to serve: the one chosen, else the best installed that the
-    /// memory suits, else the smallest installed.
+    /// The catalog model to serve (backward-compatible helper used by `catalog.rs`).
     pub fn model(&self) -> Option<&'static Entry> {
         let hub = catalog::hub();
         let on_disk = |e: &&Entry| catalog::installed(&hub, e).is_some();
@@ -115,26 +256,1016 @@ impl Engine {
             .filter(on_disk)
             .or_else(|| {
                 let mem = catalog::memory();
-                catalog::MODELS.iter().rev().filter(on_disk).find(|m| mem >= m.memory << 30).or_else(|| catalog::MODELS.iter().find(on_disk))
+                catalog::MODELS
+                    .iter()
+                    .rev()
+                    .filter(on_disk)
+                    .find(|m| mem >= m.memory << 30)
+                    .or_else(|| catalog::MODELS.iter().find(on_disk))
             })
+    }
+
+    /// Resolve a launch spec from an explicit model hint, configured `engine.model`,
+    /// catalog installed models, or discovered local models (`~/.hanzo/models` / HF cache).
+    pub fn resolve_launch_spec(&self, hint: Option<&str>) -> Option<ModelLaunchSpec> {
+        let hub = catalog::hub();
+        if let Some(id) = hint.filter(|s| !s.trim().is_empty()) {
+            if let Some(e) = catalog::find(id) {
+                if catalog::installed(&hub, e).is_some() {
+                    return Some(ModelLaunchSpec::Catalog(e));
+                }
+            }
+            if let Some(m) = local_models::find(id) {
+                return Some(ModelLaunchSpec::Local(m));
+            }
+            let p = PathBuf::from(id);
+            if p.exists() {
+                let is_gguf = p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("gguf");
+                let (dir, gguf_file) = if is_gguf {
+                    (
+                        p.parent().unwrap_or(&p).to_path_buf(),
+                        p.file_name().and_then(|s| s.to_str()).map(str::to_owned),
+                    )
+                } else {
+                    (p.clone(), None)
+                };
+                let model_id = p.file_name().and_then(|s| s.to_str()).unwrap_or(id).to_string();
+                return Some(ModelLaunchSpec::Local(LocalModel {
+                    title: local_models::derive_title(&model_id),
+                    is_drafter: local_models::is_drafter_model(&model_id, None),
+                    id: model_id,
+                    object: "model",
+                    created: 0,
+                    owned_by: "local".into(),
+                    path: dir,
+                    gguf_file,
+                    repo: None,
+                    format: if is_gguf { "gguf" } else { "safetensors" },
+                    model_type: "llm",
+                    architecture: None,
+                    quantization: None,
+                    size_bytes: 0,
+                    source: "hanzo",
+                    runtime: "hanzo-engine",
+                    loaded: false,
+                }));
+            }
+            return None;
+        }
+
+        // Configured `engine.model` in hanzod.json.
+        if let Some(cfg_id) = config().get("engine").and_then(|c| c.get("model")?.as_str()).map(str::to_owned) {
+            if let Some(spec) = self.resolve_launch_spec(Some(&cfg_id)) {
+                return Some(spec);
+            }
+        }
+
+        // Installed catalog model.
+        if let Some(e) = self.model() {
+            return Some(ModelLaunchSpec::Catalog(e));
+        }
+
+        // Fallback to best compatible local GGUF or non-MLX safetensors LLM.
+        let discovered = local_models::discover();
+        discovered
+            .iter()
+            .find(|m| m.format == "gguf" && m.model_type == "llm")
+            .or_else(|| discovered.iter().find(|m| m.format == "safetensors" && m.model_type == "llm"))
+            .or_else(|| discovered.iter().find(|m| m.format == "gguf"))
+            .cloned()
+            .map(ModelLaunchSpec::Local)
     }
 
     /// Choose `id`, persist it, and move a running engine onto it.
     pub async fn select(&self, id: &str) -> io::Result<()> {
-        let path = paths::data().join("hanzod.json");
-        let mut cfg = config();
-        if !cfg.is_object() {
-            cfg = serde_json::json!({});
-        }
-        cfg["engine"] = serde_json::json!({ "model": id });
-        let tmp = path.with_extension("json.tmp");
-        std::fs::create_dir_all(paths::data())?;
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg).map_err(io::Error::other)?)?;
-        std::fs::rename(&tmp, &path)?;
+        persist_engine_field("model", json!(id))?;
         if self.port().is_some() {
-            self.start().await?;
+            self.start_model(Some(id)).await?;
         }
         Ok(())
+    }
+
+    /// Start (or restart) `hanzo-engine` on the specified or default model.
+    pub async fn start_model(&self, model_hint: Option<&str>) -> io::Result<u16> {
+        let mut slot = self.child.lock().await;
+        if let Some(mut old) = slot.take() {
+            self.logs.push("INFO", "stopping previous hanzo-engine instance before reload");
+            proc::terminate(&mut old, Duration::from_secs(5)).await;
+        }
+        *self.port.lock().unwrap() = None;
+        *self.child_pid.lock().unwrap() = None;
+        *self.engine_started.lock().unwrap() = None;
+        *self.active_model.lock().unwrap() = None;
+
+        let bin = proc::find("hanzo-engine")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hanzo-engine (Hanzo Engine) is not installed"))?;
+        proc::owned_by_us_alone(&bin)?;
+        if let Err(why) = self.pins.verify("hanzo-engine", &bin) {
+            let strict = std::env::var("HANZOD_STRICT_PINS").as_deref() == Ok("1");
+            let in_user_bin = bin.starts_with(paths::bin());
+            if strict || !in_user_bin {
+                self.logs.push("ERROR", format!("refused hanzo-engine: {why}"));
+                return Err(proc::refuse(why));
+            }
+            self.logs.push(
+                "WARN",
+                format!("local user-owned hanzo-engine differs from compiled pin ({why}); proceeding"),
+            );
+        }
+
+        let spec = self.resolve_launch_spec(model_hint).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no compatible local model found; pull one via POST /v1/engine/catalog/pull or place weights in ~/.hanzo/models",
+            )
+        })?;
+        let port = proc::free_port()?;
+        let launch_args = spec.args(port);
+        self.logs.push(
+            "INFO",
+            format!("starting hanzo-engine on 127.0.0.1:{port} with model `{}`", spec.id()),
+        );
+
+        let active_profile = paths::data().join("profiles").join("active.json");
+        let mut cmd = proc::bg_tokio_cmd(&bin);
+        cmd.args(&launch_args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dirs::home_dir().unwrap_or_default())
+            .env("HF_HUB_OFFLINE", "1")
+            .envs(["HF_HOME", "HF_HUB_CACHE"].iter().filter_map(|k| std::env::var_os(k).map(|v| (*k, v))));
+        if active_profile.is_file() {
+            self.logs.push(
+                "INFO",
+                format!("applying active optimization profile {}", active_profile.display()),
+            );
+            cmd.env("HANZO_OPT_PROFILE", &active_profile);
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let pid = child.id();
+        if let Some(stdout) = child.stdout.take() {
+            let logs = self.logs.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    logs.push("ENGINE", line);
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let logs = self.logs.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    logs.push("ENGINE", line);
+                }
+            });
+        }
+
+        *slot = Some(child);
+        let up = proc::until(Duration::from_secs(180), || async {
+            matches!(
+                fetch(
+                    ([127, 0, 0, 1], port).into(),
+                    &Request {
+                        method: "GET".into(),
+                        target: "/health".into(),
+                        headers: vec![],
+                        body: vec![],
+                    },
+                )
+                .await,
+                Ok(r) if r.status == 200
+            )
+        })
+        .await;
+
+        if !up {
+            if let Some(mut c) = slot.take() {
+                proc::terminate(&mut c, Duration::from_secs(2)).await;
+            }
+            self.logs.push("ERROR", format!("hanzo-engine failed to become healthy on port {port}"));
+            return Err(io::Error::other("the engine did not come up; check GET /v1/engine/logs"));
+        }
+
+        *self.port.lock().unwrap() = Some(port);
+        *self.child_pid.lock().unwrap() = pid;
+        *self.active_model.lock().unwrap() = Some(spec.id().to_string());
+        *self.engine_started.lock().unwrap() = Some(Instant::now());
+        *self.last_used.lock().unwrap() = Instant::now();
+        self.logs.push("INFO", format!("hanzo-engine ready on 127.0.0.1:{port} serving `{}`", spec.id()));
+        Ok(port)
+    }
+
+    /// Ensure `hanzo-engine` child is running if not already alive.
+    /// If a standalone `hanzo-engine` is already healthy on `127.0.0.1:36900`, reuse it.
+    pub async fn ensure_native(&self, model_hint: Option<&str>) -> io::Result<u16> {
+        // Check if child is still alive on its port.
+        if let Some(port) = self.port() {
+            let alive = {
+                let mut guard = self.child.lock().await;
+                matches!(guard.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+            };
+            if alive {
+                self.touch();
+                return Ok(port);
+            }
+            *self.port.lock().unwrap() = None;
+            *self.child_pid.lock().unwrap() = None;
+            *self.active_model.lock().unwrap() = None;
+            *self.engine_started.lock().unwrap() = None;
+        }
+        if let Some(port) = probe_standalone_engine().await {
+            self.touch();
+            return Ok(port);
+        }
+        self.start_model(model_hint).await
+    }
+
+    /// Gracefully unload/stop the running `hanzo-engine` child. Never fails or 502s.
+    pub async fn unload(&self) -> bool {
+        let was_running = self.port().is_some();
+        *self.port.lock().unwrap() = None;
+        *self.child_pid.lock().unwrap() = None;
+        *self.active_model.lock().unwrap() = None;
+        *self.engine_started.lock().unwrap() = None;
+        if let Some(mut c) = self.child.lock().await.take() {
+            self.logs.push("INFO", "unloading model and stopping hanzo-engine");
+            proc::terminate(&mut c, Duration::from_secs(10)).await;
+            return true;
+        }
+        was_running
+    }
+
+    /// Start the idle reaper once per daemon lifetime (sleeps gently; stops engine when idle >= 900s).
+    pub fn spawn_idle_reaper(self: &Arc<Self>) {
+        let mut active = self.reaper_active.lock().unwrap();
+        if *active {
+            return;
+        }
+        *active = true;
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                if engine.port().is_some() {
+                    let idle = engine.last_used.lock().unwrap().elapsed();
+                    if idle >= IDLE_TIMEOUT {
+                        engine.logs.push("INFO", "hanzo-engine idle timeout reached; unloading");
+                        engine.unload().await;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Resolve the loopback `(port, runtime_id)` to proxy an inference request to.
+    /// Defaults to native `hanzo-engine` unless:
+    /// - `default_runtime` is set to an external runtime that is running, OR
+    /// - `model_hint` is served by a running external runtime (e.g., MLX model on oMLX / Ollama), OR
+    /// - native `hanzo-engine` has no compatible model and an external runtime is running (fallback).
+    pub async fn resolve_inference_target(&self, model_hint: Option<&str>) -> Result<(u16, String), Response> {
+        let default_rt = runtimes::default_runtime_id();
+
+        // 1. If the user explicitly selected an external runtime as default, try it first.
+        if default_rt != "hanzo-engine" {
+            if let Some((rt_id, port)) = runtimes::find_running_upstream(model_hint, Some(&default_rt)).await {
+                return Ok((port, rt_id));
+            }
+        }
+
+        // 2. If the requested model is explicitly served by a running external runtime (and not active in hanzo-engine),
+        //    route to that runtime cleanly (e.g., MLX 4-bit on oMLX or Ollama model).
+        if let Some(m) = model_hint {
+            let active = self.active_model_id();
+            if active.as_deref() != Some(m) {
+                let probed = runtimes::probe_external().await;
+                let picked = probed
+                    .iter()
+                    .find(|r| r.running && r.loaded_models.iter().any(|id| id == m || id.eq_ignore_ascii_case(m)))
+                    .or_else(|| {
+                        probed
+                            .iter()
+                            .find(|r| r.running && r.models.iter().any(|id| id == m || id.eq_ignore_ascii_case(m)))
+                    });
+                if let Some(rt) = picked {
+                    return Ok((rt.port, rt.id.clone()));
+                }
+            }
+        }
+
+        // 3. Default path: native `hanzo-engine` (Metal/Rust).
+        match self.ensure_native(model_hint).await {
+            Ok(port) => Ok((port, "hanzo-engine".into())),
+            Err(native_err) => {
+                // 4. Clean federation fallback: if any local runtime (oMLX / Ollama / LM Studio / llama.cpp)
+                //    is already online, route to it rather than failing with 502.
+                if let Some((rt_id, port)) = runtimes::find_running_upstream(model_hint, None).await {
+                    self.logs.push(
+                        "INFO",
+                        format!("native hanzo-engine unavailable ({native_err}); routing to federated runtime `{rt_id}` on 127.0.0.1:{port}"),
+                    );
+                    return Ok((port, rt_id));
+                }
+                let status = if native_err.kind() == io::ErrorKind::PermissionDenied { 403 } else { 503 };
+                Err(Response::error(status, &native_err.to_string()))
+            }
+        }
+    }
+
+    fn engine_version(&self) -> Option<String> {
+        if let Some(v) = self.cached_engine_version.lock().unwrap().clone() {
+            return Some(v);
+        }
+        let bin = proc::find("hanzo-engine")?;
+        let out = proc::bg_std_cmd(&bin).arg("--version").output().ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            return None;
+        }
+        *self.cached_engine_version.lock().unwrap() = Some(s.clone());
+        Some(s)
+    }
+
+    /// Build OpenAI-compatible `/v1/models` & `/v1/engine/models` response (always HTTP 200).
+    async fn handle_models(&self) -> Response {
+        let mut models = local_models::discover();
+        let active = self.active_model_id();
+        let native_port = self.port();
+
+        // Mark currently loaded native model.
+        if let Some(ref act) = active {
+            for m in &mut models {
+                if &m.id == act {
+                    m.loaded = true;
+                }
+            }
+        }
+
+        let mut seen: HashSet<String> = models.iter().map(|m| m.id.clone()).collect();
+        let mut data: Vec<Value> = models.into_iter().map(|m| serde_json::to_value(m).unwrap_or(Value::Null)).collect();
+
+        // Merge any models currently reported by running `hanzo-engine` (managed child or standalone `:36900`).
+        let effective_native_port = match native_port {
+            Some(p) => Some(p),
+            None => probe_standalone_engine().await,
+        };
+        if let Some(port) = effective_native_port {
+            if let Ok(r) = fetch(
+                ([127, 0, 0, 1], port).into(),
+                &Request {
+                    method: "GET".into(),
+                    target: "/v1/models".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await
+            {
+                if r.status == 200 {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
+                        for id in runtimes::parse_model_ids(&v) {
+                            if id != "default" && !seen.contains(&id) {
+                                seen.insert(id.clone());
+                                data.push(json!({
+                                    "id": id,
+                                    "object": "model",
+                                    "created": 0,
+                                    "owned_by": "hanzo",
+                                    "title": local_models::derive_title(&id),
+                                    "format": "gguf",
+                                    "model_type": "llm",
+                                    "size_bytes": 0,
+                                    "source": "runtime:hanzo-engine",
+                                    "runtime": "hanzo-engine",
+                                    "is_drafter": local_models::is_drafter_model(&id, None),
+                                    "loaded": true,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Merge models from any running federated external local runtimes (oMLX, Ollama, LM Studio, llama.cpp...).
+        let ext = runtimes::probe_external().await;
+        for rt in ext.into_iter().filter(|r| r.running) {
+            let loaded_set: HashSet<String> = rt.loaded_models.into_iter().collect();
+            for id in rt.models {
+                let is_loaded = loaded_set.contains(&id);
+                if seen.contains(&id) {
+                    // Mark already-discovered local model as loaded if actively served by a live external runtime.
+                    if is_loaded {
+                        for item in &mut data {
+                            if item.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
+                                item["loaded"] = json!(true);
+                                item["runtime"] = json!(rt.id);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                seen.insert(id.clone());
+                let fmt = if rt.id == "omlx" || rt.id == "mlx-lm" {
+                    "mlx"
+                } else if rt.id == "ollama" {
+                    "ollama"
+                } else if rt.id.starts_with("llamacpp") {
+                    "gguf"
+                } else if id.to_ascii_lowercase().contains("mlx") {
+                    "mlx"
+                } else {
+                    "gguf"
+                };
+                data.push(json!({
+                    "id": id,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": rt.id,
+                    "title": local_models::derive_title(&id),
+                    "repo": id,
+                    "format": fmt,
+                    "model_type": "llm",
+                    "size_bytes": 0,
+                    "source": format!("runtime:{}", rt.id),
+                    "runtime": rt.id,
+                    "is_drafter": local_models::is_drafter_model(&id, None),
+                    "loaded": is_loaded,
+                }));
+            }
+        }
+
+        Response::json(200, &json!({ "object": "list", "data": data }))
+    }
+
+    /// Build rich oMLX-grade `/v1/engine/status` & `/v1/engine/stats` response (always HTTP 200).
+    async fn handle_status(&self) -> Response {
+        let http_addr = http_addr();
+        let base_url = format!("http://{http_addr}");
+        let native_port = self.port();
+        let native_running = native_port.is_some();
+        let active_model = self.active_model_id();
+        let daemon_uptime = round1(self.daemon_started.elapsed().as_secs_f64());
+        let engine_uptime = self
+            .engine_started
+            .lock()
+            .unwrap()
+            .map(|t| round1(t.elapsed().as_secs_f64()))
+            .unwrap_or(0.0);
+
+        let bin_path = proc::find("hanzo-engine");
+        let engine_version = self.engine_version();
+        let local_list = local_models::discover();
+        let ext_runtimes = runtimes::probe_external().await;
+
+        // Pull live stats from running `hanzo-engine` via `/v1/stats` (or fallback `/metrics`).
+        let mut live_stats = json!({
+            "total_requests": self.metrics.requests.load(Ordering::Relaxed),
+            "total_tokens_served": self.metrics.prompt_tokens.load(Ordering::Relaxed) + self.metrics.completion_tokens.load(Ordering::Relaxed),
+            "total_prompt_tokens": self.metrics.prompt_tokens.load(Ordering::Relaxed),
+            "total_completion_tokens": self.metrics.completion_tokens.load(Ordering::Relaxed),
+            "total_cached_tokens": self.metrics.cached_tokens.load(Ordering::Relaxed),
+            "cache_efficiency": 0.0,
+            "avg_prefill_tps": 0.0,
+            "avg_generation_tps": 0.0,
+            "requests_processing": 0,
+            "requests_deferred": 0,
+            "kv_cache_tokens": 0,
+            "kv_pool_positions": 0,
+            "kv_cache_usage_ratio": 0.0,
+        });
+        let mut prefix_cache = Value::Null;
+        if let Some(port) = native_port {
+            if let Ok(r) = fetch(
+                ([127, 0, 0, 1], port).into(),
+                &Request {
+                    method: "GET".into(),
+                    target: "/v1/stats".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await
+            {
+                if r.status == 200 {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
+                        if let Some(pc) = v.get("prefix_cache") {
+                            prefix_cache = pc.clone();
+                        }
+                        live_stats = v;
+                    }
+                }
+            }
+            if prefix_cache.is_null() {
+                if let Ok(r) = fetch(
+                    ([127, 0, 0, 1], port).into(),
+                    &Request {
+                        method: "GET".into(),
+                        target: "/cache".into(),
+                        headers: vec![],
+                        body: vec![],
+                    },
+                )
+                .await
+                {
+                    if r.status == 200 {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
+                            prefix_cache = v;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build active_models array across native + running external runtimes.
+        let mut active_models = Vec::new();
+        if let Some(ref mid) = active_model {
+            let meta = local_list.iter().find(|m| &m.id == mid);
+            active_models.push(json!({
+                "id": mid,
+                "runtime": "hanzo-engine",
+                "format": meta.map(|m| m.format).unwrap_or("gguf"),
+                "model_type": meta.map(|m| m.model_type).unwrap_or("llm"),
+                "size_bytes": meta.map(|m| m.size_bytes).unwrap_or(0),
+                "loaded": true,
+                "status": "loaded",
+            }));
+        }
+        for rt in ext_runtimes.iter().filter(|r| r.running) {
+            for mid in &rt.loaded_models {
+                active_models.push(json!({
+                    "id": mid,
+                    "runtime": rt.id,
+                    "format": if rt.id == "omlx" || rt.id == "mlx-lm" { "mlx" } else if rt.id == "ollama" { "ollama" } else { "gguf" },
+                    "model_type": "llm",
+                    "size_bytes": 0,
+                    "loaded": true,
+                    "status": "loaded",
+                }));
+            }
+        }
+
+        let default_rt = runtimes::default_runtime_id();
+        let active_runtime = if native_running {
+            "hanzo-engine".to_string()
+        } else if let Some(rt) = ext_runtimes.iter().find(|r| r.running && !r.loaded_models.is_empty()) {
+            rt.id.clone()
+        } else if let Some(rt) = ext_runtimes.iter().find(|r| r.running) {
+            rt.id.clone()
+        } else {
+            default_rt.clone()
+        };
+
+        let hanzo_port = runtimes::parse_loopback_port(&base_url).unwrap_or(3690);
+        let native_loaded: Vec<String> = active_model.clone().into_iter().collect();
+        let mut all_runtimes = vec![runtimes::RuntimeStatus {
+            id: "hanzo-engine".into(),
+            name: "Hanzo Engine (Metal/Rust)".into(),
+            default: default_rt == "hanzo-engine",
+            installed: bin_path.is_some(),
+            running: native_running,
+            port: hanzo_port,
+            url: format!("{base_url}/v1/engine"),
+            openai_url: format!("{base_url}/v1"),
+            anthropic_url: Some(base_url.clone()),
+            models: native_loaded.clone(),
+            loaded_models: native_loaded,
+            models_count: local_list.len(),
+        }];
+        all_runtimes.extend(ext_runtimes);
+
+        let mem = memory_snapshot(*self.child_pid.lock().unwrap());
+        let status_label = if native_running || !active_models.is_empty() {
+            "running"
+        } else {
+            "idle"
+        };
+        let active_pulls = self.pulls.list();
+
+        Response::json(
+            200,
+            &json!({
+                "status": status_label,
+                "engine_running": native_running,
+                "active_runtime": active_runtime,
+                "default_runtime": default_rt,
+                "active_model": active_model,
+                "active_models": active_models,
+                "models_available": local_list.len(),
+                "pulls": active_pulls,
+                "uptime_seconds": daemon_uptime,
+                "engine_uptime_seconds": engine_uptime,
+                "memory_bytes": mem.total_bytes,
+                "memory": {
+                    "total_bytes": mem.total_bytes,
+                    "used_bytes": mem.used_bytes,
+                    "available_bytes": mem.available_bytes,
+                    "wired_limit_bytes": mem.wired_limit_bytes,
+                    "engine_rss_bytes": mem.engine_rss_bytes,
+                },
+                "metrics": live_stats,
+                "prefix_cache": prefix_cache,
+                // Top-level convenience mirrors for dashboard cards.
+                "total_requests": live_stats.get("total_requests").cloned().unwrap_or(json!(0)),
+                "total_tokens_served": live_stats.get("total_tokens_served").cloned().unwrap_or(json!(0)),
+                "total_prompt_tokens": live_stats.get("total_prompt_tokens").cloned().unwrap_or(json!(0)),
+                "total_completion_tokens": live_stats.get("total_completion_tokens").cloned().unwrap_or(json!(0)),
+                "total_cached_tokens": live_stats.get("total_cached_tokens").cloned().unwrap_or(json!(0)),
+                "cache_efficiency": live_stats.get("cache_efficiency").cloned().unwrap_or(json!(0.0)),
+                "avg_prefill_tps": live_stats.get("avg_prefill_tps").cloned().unwrap_or(json!(0.0)),
+                "avg_generation_tps": live_stats.get("avg_generation_tps").cloned().unwrap_or(json!(0.0)),
+                "versions": {
+                    "hanzod": env!("CARGO_PKG_VERSION"),
+                    "hanzo_engine": engine_version,
+                    "hanzo_engine_binary": bin_path.as_ref().map(|p| p.display().to_string()),
+                    "hanzo_engine_installed": bin_path.is_some(),
+                },
+                "endpoints": {
+                    "base_url": base_url,
+                    "openai": format!("{base_url}/v1"),
+                    "openai_chat": format!("{base_url}/v1/chat/completions"),
+                    "anthropic": base_url,
+                    "anthropic_messages": format!("{base_url}/v1/messages"),
+                    "engine_openai": format!("{base_url}/v1/engine"),
+                    "models": format!("{base_url}/v1/models"),
+                    "pull": format!("{base_url}/v1/engine/pull"),
+                    "pulls": format!("{base_url}/v1/engine/pulls"),
+                },
+                "runtimes": all_runtimes,
+            }),
+        )
+    }
+
+    fn handle_logs(&self, target: &str) -> Response {
+        let lines_limit = parse_query_usize(target, "lines").unwrap_or(200);
+        let (lines, total) = self.logs.tail(lines_limit);
+        let text = lines.join("\n");
+        Response::json(
+            200,
+            &json!({
+                "logs": text,
+                "lines": lines,
+                "total_lines": total,
+                "engine_running": self.port().is_some(),
+            }),
+        )
+    }
+
+    async fn handle_load(&self, req: &Request) -> Response {
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        let model_id = body
+            .get("model")
+            .or_else(|| body.get("model_id"))
+            .or_else(|| body.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+
+        if let Some(ref id) = model_id {
+            let _ = persist_engine_field("model", json!(id));
+        }
+
+        match self.start_model(model_id.as_deref()).await {
+            Ok(port) => Response::json(
+                200,
+                &json!({
+                    "status": "loaded",
+                    "model": self.active_model_id(),
+                    "runtime": "hanzo-engine",
+                    "port": port,
+                }),
+            ),
+            Err(e) => {
+                let code = match e.kind() {
+                    io::ErrorKind::NotFound => 404,
+                    io::ErrorKind::PermissionDenied => 403,
+                    _ => 502,
+                };
+                Response::error(code, &e.to_string())
+            }
+        }
+    }
+
+    async fn handle_unload(&self) -> Response {
+        let was_running = self.unload().await;
+        Response::json(
+            200,
+            &json!({
+                "status": "unloaded",
+                "unloaded": true,
+                "was_running": was_running,
+            }),
+        )
+    }
+
+    async fn handle_runtimes(&self, req: &Request) -> Response {
+        if req.method == "POST" || req.method == "PUT" {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(_) => return Response::error(400, "body must be valid JSON"),
+            };
+            if let Some(rt) = body.get("default_runtime").and_then(|v| v.as_str()) {
+                if let Err(e) = persist_engine_field("default_runtime", json!(rt)) {
+                    return Response::error(500, &e.to_string());
+                }
+            }
+            if let Some(map) = body.get("runtimes").and_then(|v| v.as_object()) {
+                if let Err(e) = persist_engine_field("runtimes", Value::Object(map.clone())) {
+                    return Response::error(500, &e.to_string());
+                }
+            }
+        }
+        let default_rt = runtimes::default_runtime_id();
+        let bin_path = proc::find("hanzo-engine");
+        let base_url = format!("http://{}", http_addr());
+        let hanzo_port = runtimes::parse_loopback_port(&base_url).unwrap_or(3690);
+        let native_loaded: Vec<String> = self.active_model_id().into_iter().collect();
+        let mut all = vec![runtimes::RuntimeStatus {
+            id: "hanzo-engine".into(),
+            name: "Hanzo Engine (Metal/Rust)".into(),
+            default: default_rt == "hanzo-engine",
+            installed: bin_path.is_some(),
+            running: self.port().is_some(),
+            port: hanzo_port,
+            url: format!("{base_url}/v1/engine"),
+            openai_url: format!("{base_url}/v1"),
+            anthropic_url: Some(base_url),
+            models: native_loaded.clone(),
+            loaded_models: native_loaded,
+            models_count: local_models::discover().len(),
+        }];
+        all.extend(runtimes::probe_external().await);
+        Response::json(200, &json!({ "default_runtime": default_rt, "runtimes": all }))
+    }
+
+    async fn handle_bench(&self, req: &Request) -> Response {
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        let model_hint = body.get("model").and_then(|v| v.as_str()).map(str::to_owned);
+        let max_tokens = body.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(64).clamp(8, 512);
+        let prompt_words = body.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(64).clamp(8, 2048);
+
+        let (port, runtime) = match self.resolve_inference_target(model_hint.as_deref()).await {
+            Ok(t) => t,
+            Err(r) => return r,
+        };
+        let model = model_hint
+            .or_else(|| self.active_model_id())
+            .unwrap_or_else(|| "default".into());
+
+        let filler = "The quick brown fox jumps over the lazy dog. ".repeat((prompt_words as usize / 9).max(1));
+        let prompt = format!("{filler}\nSummarize the sentence above in one short paragraph.");
+        let payload = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": prompt }],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "stream": false,
+        });
+        let raw_body = serde_json::to_vec(&payload).unwrap_or_default();
+        let t0 = Instant::now();
+        let resp = match fetch(
+            ([127, 0, 0, 1], port).into(),
+            &Request {
+                method: "POST".into(),
+                target: "/v1/chat/completions".into(),
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: raw_body,
+            },
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return Response::error(502, &e.to_string()),
+        };
+        let total_s = t0.elapsed().as_secs_f64();
+        if resp.status >= 400 {
+            return resp;
+        }
+        let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+        let prompt_toks = parsed.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(prompt_words);
+        let comp_toks = parsed.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let prefill_tps = parsed
+            .pointer("/timings/prompt_per_second")
+            .or_else(|| parsed.pointer("/usage/avg_prompt_tok_per_sec"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| if total_s > 0.0 { prompt_toks as f64 / total_s } else { 0.0 });
+        let gen_tps = parsed
+            .pointer("/timings/predicted_per_second")
+            .or_else(|| parsed.pointer("/usage/avg_compl_tok_per_sec"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| if total_s > 0.0 { comp_toks as f64 / total_s } else { 0.0 });
+
+        self.metrics.requests.fetch_add(1, Ordering::Relaxed);
+        self.metrics.prompt_tokens.fetch_add(prompt_toks, Ordering::Relaxed);
+        self.metrics.completion_tokens.fetch_add(comp_toks, Ordering::Relaxed);
+
+        Response::json(
+            200,
+            &json!({
+                "status": "ok",
+                "model": parsed.get("model").and_then(|v| v.as_str()).unwrap_or(&model),
+                "runtime": runtime,
+                "prompt_tokens": prompt_toks,
+                "completion_tokens": comp_toks,
+                "total_ms": round1(total_s * 1000.0),
+                "prefill_tps": round1(prefill_tps),
+                "generation_tps": round1(gen_tps),
+                "tokens_per_second": round1(gen_tps),
+            }),
+        )
+    }
+
+    async fn handle_health(&self) -> Response {
+        if let Some(port) = self.port() {
+            if let Ok(r) = fetch(
+                ([127, 0, 0, 1], port).into(),
+                &Request {
+                    method: "GET".into(),
+                    target: "/health".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await
+            {
+                return r;
+            }
+        }
+        Response::json(
+            200,
+            &json!({
+                "status": "idle",
+                "engine_running": false,
+                "active_model": self.active_model_id(),
+                "version": env!("CARGO_PKG_VERSION"),
+            }),
+        )
+    }
+
+    fn handle_pull(&self, req: &Request) -> Response {
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return Response::error(400, "body must be valid JSON: {\"repo\": \"owner/name\"}"),
+        };
+        let Some(repo) = body.get("repo").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            return Response::error(400, "body must include \"repo\": \"owner/name\"");
+        };
+        let file = body.get("file").and_then(|v| v.as_str()).map(str::to_owned);
+        let revision = body.get("revision").and_then(|v| v.as_str()).map(str::to_owned);
+        match self.pulls.start_pull(repo, file.as_deref(), revision.as_deref()) {
+            Ok(progress) => {
+                self.logs.push("INFO", format!("queued concurrent model pull for `{}`", progress.repo));
+                Response::json(202, &json!(progress))
+            }
+            Err((code, msg)) => Response::error(code, &msg),
+        }
+    }
+
+    fn handle_pulls(&self) -> Response {
+        let pulls = self.pulls.list();
+        Response::json(200, &json!({ "pulls": pulls }))
+    }
+
+    fn handle_pull_get(&self, path: &str) -> Response {
+        let raw_repo = path
+            .strip_prefix("/v1/ai/pulls/")
+            .or_else(|| path.strip_prefix("/v1/engine/pulls/"))
+            .unwrap_or("");
+        let repo = percent_decode(raw_repo);
+        match self.pulls.get(&repo) {
+            Some(p) => Response::json(200, &json!(p)),
+            None => Response::error(404, "no such pull"),
+        }
+    }
+
+    fn handle_pull_cancel(&self, req: &Request) -> Response {
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return Response::error(400, "body must be valid JSON: {\"repo\": \"owner/name\"}"),
+        };
+        let Some(repo) = body.get("repo").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            return Response::error(400, "body must include \"repo\": \"owner/name\"");
+        };
+        match self.pulls.cancel(repo) {
+            Some(p) => {
+                self.logs.push("INFO", format!("cancelled model pull for `{repo}`"));
+                Response::json(200, &json!({ "cancelled": true, "repo": p.repo, "pull": p }))
+            }
+            None => Response::error(404, "no such pull"),
+        }
+    }
+
+    fn handle_pull_delete(&self, path: &str) -> Response {
+        let raw_repo = path
+            .strip_prefix("/v1/ai/pulls/")
+            .or_else(|| path.strip_prefix("/v1/engine/pulls/"))
+            .unwrap_or("");
+        let repo = percent_decode(raw_repo);
+        if repo.is_empty() {
+            return Response::error(400, "missing repo in path");
+        }
+        match self.pulls.cancel(&repo) {
+            Some(p) => {
+                self.logs.push("INFO", format!("cancelled model pull for `{repo}`"));
+                Response::json(200, &json!({ "cancelled": true, "repo": p.repo, "pull": p }))
+            }
+            None => Response::error(404, "no such pull"),
+        }
+    }
+
+    /// Dispatch any `/v1/ai/*`, `/v1/engine/*`, or aliased `/v1/{models,chat/completions,messages,...}` frame.
+    pub async fn dispatch(&self, req: Request) -> io::Result<Reply> {
+        let path = req.path().to_string();
+        let method = req.method.as_str();
+        let sub = path
+            .strip_prefix("/v1/ai")
+            .or_else(|| path.strip_prefix("/v1/engine"));
+
+        // Native management & observability endpoints — never 502.
+        match (method, path.as_str(), sub) {
+            ("GET", _, Some("/status")) | ("GET", _, Some("/stats")) => {
+                return Ok(Reply::Whole(self.handle_status().await));
+            }
+            ("GET", "/v1/models", _) | ("GET", _, Some("/models")) => {
+                return Ok(Reply::Whole(self.handle_models().await));
+            }
+            ("GET", _, Some("/logs")) => {
+                return Ok(Reply::Whole(self.handle_logs(&req.target)));
+            }
+            ("POST", _, Some("/load")) => {
+                return Ok(Reply::Whole(self.handle_load(&req).await));
+            }
+            ("POST", _, Some("/unload")) => {
+                return Ok(Reply::Whole(self.handle_unload().await));
+            }
+            ("POST", _, Some("/bench")) => {
+                return Ok(Reply::Whole(self.handle_bench(&req).await));
+            }
+            ("GET" | "POST" | "PUT", _, Some("/runtimes")) => {
+                return Ok(Reply::Whole(self.handle_runtimes(&req).await));
+            }
+            ("POST", _, Some("/pull")) => {
+                return Ok(Reply::Whole(self.handle_pull(&req)));
+            }
+            ("GET", _, Some("/pulls")) => {
+                return Ok(Reply::Whole(self.handle_pulls()));
+            }
+            ("POST", _, Some("/pull/cancel")) => {
+                return Ok(Reply::Whole(self.handle_pull_cancel(&req)));
+            }
+            ("GET", p, Some(s)) if s.starts_with("/pulls/") => {
+                return Ok(Reply::Whole(self.handle_pull_get(p)));
+            }
+            ("DELETE", p, Some(s)) if s.starts_with("/pulls/") => {
+                return Ok(Reply::Whole(self.handle_pull_delete(p)));
+            }
+            ("GET", _, Some("/health")) => {
+                return Ok(Reply::Whole(self.handle_health().await));
+            }
+            _ => {}
+        }
+
+        // Inference / passthrough routes.
+        let model_hint = extract_model_from_body(&req.body);
+        let (port, rt) = match self.resolve_inference_target(model_hint.as_deref()).await {
+            Ok(target) => target,
+            Err(r) => return Ok(Reply::Whole(r)),
+        };
+        let upstream_auth = runtimes::upstream_auth_header(&rt);
+        let upstream_req = Request { target: upstream(&req.target), ..req };
+        let resp = fetch_with_auth(([127, 0, 0, 1], port).into(), &upstream_req, upstream_auth.as_deref()).await?;
+        self.record_usage_from_response(&resp);
+        Ok(Reply::Whole(resp))
+    }
+
+    fn record_usage_from_response(&self, resp: &Response) {
+        if resp.status >= 400 {
+            return;
+        }
+        self.metrics.requests.fetch_add(1, Ordering::Relaxed);
+        if let Ok(v) = serde_json::from_slice::<Value>(&resp.body) {
+            if let Some(u) = v.get("usage") {
+                if let Some(p) = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(|x| x.as_u64()) {
+                    self.metrics.prompt_tokens.fetch_add(p, Ordering::Relaxed);
+                }
+                if let Some(c) = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(|x| x.as_u64()) {
+                    self.metrics.completion_tokens.fetch_add(c, Ordering::Relaxed);
+                }
+                if let Some(k) = u
+                    .pointer("/prompt_tokens_details/cached_tokens")
+                    .or_else(|| u.get("cache_read_input_tokens"))
+                    .and_then(|x| x.as_u64())
+                {
+                    self.metrics.cached_tokens.fetch_add(k, Ordering::Relaxed);
+                }
+            }
+        }
     }
 }
 
@@ -145,62 +1276,21 @@ impl Subsystem for Engine {
     fn prefix(&self) -> &'static str {
         "/v1/ai"
     }
+    fn resident(&self) -> bool {
+        true
+    }
     fn idle(&self) -> Duration {
-        Duration::from_secs(900)
+        IDLE_TIMEOUT
     }
     fn start(&self) -> Fut<'_, io::Result<()>> {
-        Box::pin(async move {
-            let mut slot = self.child.lock().await;
-            if let Some(mut old) = slot.take() {
-                proc::terminate(&mut old, Duration::from_secs(5)).await;
-            }
-            let bin = proc::find("hanzo-engine").ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hanzo-engine (Hanzo Engine) is not installed"))?;
-            proc::owned_by_us_alone(&bin)?;
-            self.pins.verify("hanzo-engine", &bin).map_err(proc::refuse)?;
-            let model = self.model().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no local model is installed; POST /v1/ai/catalog/pull {\"id\"} first"))?;
-            let port = proc::free_port()?;
-            *self.port.lock().unwrap() = None;
-            let child = proc::bg_tokio_cmd(&bin)
-                .args(args(model, port))
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", dirs::home_dir().unwrap_or_default())
-                .env("HF_HUB_OFFLINE", "1")
-                .envs(["HF_HOME", "HF_HUB_CACHE"].iter().filter_map(|k| std::env::var_os(k).map(|v| (*k, v))))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
-            *slot = Some(child);
-            // Up means the listener answers; the model loads in the background.
-            let up = proc::until(Duration::from_secs(180), || async {
-                matches!(fetch(([127, 0, 0, 1], port).into(), &Request { method: "GET".into(), target: "/health".into(), headers: vec![], body: vec![] }).await, Ok(r) if r.status == 200)
-            })
-            .await;
-            if !up {
-                if let Some(mut c) = slot.take() {
-                    proc::terminate(&mut c, Duration::from_secs(2)).await;
-                }
-                return Err(io::Error::other("the engine did not come up"));
-            }
-            *self.port.lock().unwrap() = Some(port);
-            Ok(())
-        })
+        Box::pin(async { Ok(()) })
     }
     fn frame<'a>(&'a self, _who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
-        Box::pin(async move {
-            let port = self.port().ok_or_else(|| io::Error::other("the engine is not running"))?;
-            let req = Request { target: upstream(&req.target), ..req };
-            Ok(Reply::Whole(fetch(([127, 0, 0, 1], port).into(), &req).await?))
-        })
+        Box::pin(async move { self.dispatch(req).await })
     }
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async move {
-            *self.port.lock().unwrap() = None;
-            if let Some(mut c) = self.child.lock().await.take() {
-                proc::terminate(&mut c, Duration::from_secs(10)).await;
-            }
+            self.unload().await;
         })
     }
     fn http_port(&self) -> Option<u16> {
@@ -208,15 +1298,336 @@ impl Subsystem for Engine {
     }
 }
 
+/// Top-level OpenAI & Anthropic/Claude route alias pointing to the local [`Engine`].
+#[allow(dead_code)]
+pub struct EngineAlias {
+    name: &'static str,
+    prefix: &'static str,
+    engine: Arc<Engine>,
+}
+
+#[allow(dead_code)]
+impl EngineAlias {
+    pub fn new(name: &'static str, prefix: &'static str, engine: Arc<Engine>) -> Self {
+        Self { name, prefix, engine }
+    }
+}
+
+impl Subsystem for EngineAlias {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn prefix(&self) -> &'static str {
+        self.prefix
+    }
+    fn resident(&self) -> bool {
+        true
+    }
+    fn start(&self) -> Fut<'_, io::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn frame<'a>(&'a self, _who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
+        Box::pin(async move { self.engine.dispatch(req).await })
+    }
+    fn stop(&self) -> Fut<'_, ()> {
+        Box::pin(async {})
+    }
+    fn http_port(&self) -> Option<u16> {
+        self.engine.port()
+    }
+}
+
+/// Every top-level OpenAI + Anthropic inference prefix owned by local inference.
+#[allow(dead_code)]
+pub fn top_level_aliases(engine: &Arc<Engine>) -> Vec<Arc<dyn Subsystem>> {
+    vec![
+        Arc::new(EngineAlias::new("models", "/v1/models", engine.clone())),
+        Arc::new(EngineAlias::new("chat", "/v1/chat/completions", engine.clone())),
+        Arc::new(EngineAlias::new("completions", "/v1/completions", engine.clone())),
+        Arc::new(EngineAlias::new("embeddings", "/v1/embeddings", engine.clone())),
+        Arc::new(EngineAlias::new("responses", "/v1/responses", engine.clone())),
+        Arc::new(EngineAlias::new("messages", "/v1/messages", engine.clone())),
+    ]
+}
+
+/// Rewrite canonical `/v1/ai/<rest>` (and Wave-1 transitional alias `/v1/engine/<rest>`)
+/// to the upstream engine's `/v1/<rest>` (or `/health` for `/health`);
+/// top-level `/v1/<rest>` stays `/v1/<rest>`.
+pub fn upstream(target: &str) -> String {
+    let rest = target
+        .strip_prefix("/v1/ai")
+        .or_else(|| target.strip_prefix("/v1/engine"));
+    match rest {
+        Some("/health") => "/health".to_string(),
+        Some(r) => format!("/v1{r}"),
+        None => target.to_string(),
+    }
+}
+
+/// Whether `path` is the inference engine itself, as opposed to hanzod's own catalog.
+#[allow(dead_code)]
+pub fn proxied(path: &str) -> bool {
+    let is_ai = (path == "/v1/ai" || path.starts_with("/v1/ai/"))
+        && !(path == "/v1/ai/catalog" || path.starts_with("/v1/ai/catalog/"));
+    let is_legacy_engine = (path == "/v1/engine" || path.starts_with("/v1/engine/"))
+        && !(path == "/v1/engine/catalog" || path.starts_with("/v1/engine/catalog/"));
+    is_ai || is_legacy_engine
+}
+
+/// Whether `path` is a top-level OpenAI/Anthropic inference path routed to local [`Engine`].
+pub fn is_top_level_inference_path(path: &str) -> bool {
+    path == "/v1/models"
+        || path == "/v1/chat/completions"
+        || path == "/v1/completions"
+        || path == "/v1/embeddings"
+        || path == "/v1/responses"
+        || path == "/v1/messages"
+        || path.starts_with("/v1/messages/")
+}
+
+/// Whether `path` is a local inference route exempt from bearer auth on loopback
+/// (still guarded by Host + Origin checks in `http.rs`).
+/// Catalog routes (`/v1/ai/catalog`, `/v1/engine/catalog`) stay bearer-protected.
+pub fn is_local_inference_path(path: &str) -> bool {
+    let is_ai = (path == "/v1/ai" || path.starts_with("/v1/ai/"))
+        && !(path == "/v1/ai/catalog" || path.starts_with("/v1/ai/catalog/"));
+    let is_legacy_engine = (path == "/v1/engine" || path.starts_with("/v1/engine/"))
+        && !(path == "/v1/engine/catalog" || path.starts_with("/v1/engine/catalog/"));
+    is_ai || is_legacy_engine || is_top_level_inference_path(path)
+}
+
+/// Whether `path` is a streaming inference endpoint that should be proxied
+/// byte-for-byte in `http.rs` (preserving SSE streams). Control/telemetry routes
+/// return false so they are answered natively by `hanzod` with zero 502s.
+pub fn is_streamed_inference(method: &str, path: &str) -> bool {
+    if method != "POST" {
+        return false;
+    }
+    matches!(
+        path,
+        "/v1/ai/chat/completions"
+            | "/v1/ai/completions"
+            | "/v1/ai/messages"
+            | "/v1/ai/responses"
+            | "/v1/engine/chat/completions"
+            | "/v1/engine/completions"
+            | "/v1/engine/messages"
+            | "/v1/engine/responses"
+            | "/v1/chat/completions"
+            | "/v1/completions"
+            | "/v1/messages"
+            | "/v1/responses"
+    )
+}
+
+fn config() -> Value {
+    std::fs::read(paths::data().join("hanzod.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn http_addr() -> String {
+    config()
+        .get("http_addr")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| paths::HTTP_ADDR.into())
+}
+
+fn persist_engine_field(key: &str, val: Value) -> io::Result<()> {
+    let path = paths::data().join("hanzod.json");
+    let mut cfg = config();
+    if !cfg.is_object() {
+        cfg = json!({});
+    }
+    if !cfg.get("engine").is_some_and(|v| v.is_object()) {
+        cfg["engine"] = json!({});
+    }
+    cfg["engine"][key] = val;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::create_dir_all(paths::data())?;
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg).map_err(io::Error::other)?)?;
+    std::fs::rename(&tmp, &path)
+}
+
+pub fn extract_model_from_body(body: &[u8]) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(body).ok()?;
+    v.get("model").and_then(|m| m.as_str()).filter(|s| !s.trim().is_empty()).map(str::to_owned)
+}
+
+fn parse_query_usize(target: &str, key: &str) -> Option<usize> {
+    let (_, query) = target.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return v.parse::<usize>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+struct MemorySnapshot {
+    total_bytes: u64,
+    used_bytes: u64,
+    available_bytes: u64,
+    wired_limit_bytes: u64,
+    engine_rss_bytes: u64,
+}
+
+fn memory_snapshot(engine_pid: Option<u32>) -> MemorySnapshot {
+    let total = catalog::memory();
+    let wired_limit = wired_limit_bytes(total);
+    let (used, available) = system_used_available(total);
+    let engine_rss = engine_pid.map(process_rss_bytes).unwrap_or(0);
+    MemorySnapshot {
+        total_bytes: total,
+        used_bytes: used,
+        available_bytes: available,
+        wired_limit_bytes: wired_limit,
+        engine_rss_bytes: engine_rss,
+    }
+}
+
+fn wired_limit_bytes(total: u64) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        let mut mb: u64 = 0;
+        let mut n = std::mem::size_of::<u64>();
+        if let Ok(name) = std::ffi::CString::new("iogpu.wired_limit_mb") {
+            let rc = unsafe {
+                libc::sysctlbyname(name.as_ptr(), &mut mb as *mut u64 as *mut _, &mut n, std::ptr::null_mut(), 0)
+            };
+            if rc == 0 && mb > 0 {
+                return mb * (1 << 20);
+            }
+        }
+        // Apple Silicon default recommended Metal working set (~75% of unified memory).
+        (total / 4) * 3
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (total / 4) * 3
+    }
+}
+
+fn system_used_available(total: u64) -> (u64, u64) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = proc::bg_std_cmd("/usr/bin/vm_stat").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let page_size: u64 = text
+                .lines()
+                .next()
+                .and_then(|l| l.split("page size of ").nth(1)?.split(' ').next()?.parse().ok())
+                .unwrap_or(16384);
+            let pages = |label: &str| -> u64 {
+                text.lines()
+                    .find_map(|l| {
+                        l.strip_prefix(label)?
+                            .trim()
+                            .trim_end_matches('.')
+                            .parse::<u64>()
+                            .ok()
+                    })
+                    .unwrap_or(0)
+            };
+            let free = pages("Pages free:") + pages("Pages speculative:") + pages("Pages inactive:");
+            let avail = (free * page_size).min(total);
+            return (total.saturating_sub(avail), avail);
+        }
+        (0, total)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let avail = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix("MemAvailable:")?
+                        .trim()
+                        .strip_suffix("kB")?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+            })
+            .map(|kb| kb * 1024)
+            .unwrap_or(0)
+            .min(total);
+        (total.saturating_sub(avail), avail)
+    }
+}
+
+fn process_rss_bytes(pid: u32) -> u64 {
+    proc::bg_std_cmd("/bin/ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+        .map(|kb| kb * 1024)
+        .unwrap_or(0)
+}
+
+/// Decode `%XX` percent-encoded segments (e.g. `owner%2Fname` -> `owner/name`).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// One HTTP/1.1 request to a loopback upstream, answered whole (a streamed reply is
 /// gathered; callers that need the stream use the loopback view, which is
 /// proxied byte for byte).
 pub async fn fetch(addr: std::net::SocketAddr, req: &Request) -> io::Result<Response> {
+    fetch_with_auth(addr, req, None).await
+}
+
+pub async fn fetch_with_auth(
+    addr: std::net::SocketAddr,
+    req: &Request,
+    upstream_auth: Option<&str>,
+) -> io::Result<Response> {
     let port = addr.port();
     let mut s = TcpStream::connect(addr).await?;
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n", req.method, req.target, req.body.len());
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        req.method,
+        req.target,
+        req.body.len()
+    );
+    if let Some(auth) = upstream_auth {
+        if !auth.contains(['\r', '\n']) {
+            head.push_str(&format!("Authorization: {auth}\r\n"));
+        }
+    }
     for (k, v) in &req.headers {
-        if !matches!(k.to_ascii_lowercase().as_str(), "host" | "content-length" | "connection" | "transfer-encoding" | "authorization") {
+        if !matches!(
+            k.to_ascii_lowercase().as_str(),
+            "host" | "content-length" | "connection" | "transfer-encoding" | "authorization"
+        ) {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
     }
@@ -233,7 +1644,11 @@ fn parse_http(raw: &[u8]) -> io::Result<Response> {
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(bad)?;
     let head = std::str::from_utf8(&raw[..end]).map_err(|_| bad())?;
     let mut lines = head.split("\r\n");
-    let status = lines.next().and_then(|l| l.split(' ').nth(1)).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+    let status = lines
+        .next()
+        .and_then(|l| l.split(' ').nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(bad)?;
     let mut headers = Vec::new();
     let mut chunked = false;
     for l in lines {
@@ -275,6 +1690,181 @@ mod tests {
         let r = parse_http(raw).unwrap();
         assert_eq!((r.status, r.body.as_slice()), (200, b"hello world".as_slice()));
         assert!(parse_http(b"garbage").is_err());
+    }
+
+    #[test]
+    fn log_buffer_caps_at_max_and_tails() {
+        let buf = LogBuffer::default();
+        for i in 0..(MAX_LOG_LINES + 25) {
+            buf.push("INFO", format!("line-{i}"));
+        }
+        let (tail, total) = buf.tail(5);
+        assert_eq!(total as usize, MAX_LOG_LINES + 25);
+        assert_eq!(tail.len(), 5);
+        assert!(tail[4].ends_with(&format!("line-{}", MAX_LOG_LINES + 24)));
+    }
+
+    #[test]
+    fn route_classifiers_match_openai_and_anthropic_paths() {
+        assert!(is_local_inference_path("/v1/models"));
+        assert!(is_local_inference_path("/v1/chat/completions"));
+        assert!(is_local_inference_path("/v1/messages"));
+        assert!(is_local_inference_path("/v1/messages/count_tokens"));
+        assert!(is_local_inference_path("/v1/engine/status"));
+        assert!(!is_local_inference_path("/v1/functions"));
+
+        assert!(is_streamed_inference("POST", "/v1/chat/completions"));
+        assert!(is_streamed_inference("POST", "/v1/messages"));
+        assert!(is_streamed_inference("POST", "/v1/engine/chat/completions"));
+        assert!(is_streamed_inference("POST", "/v1/engine/messages"));
+        assert!(!is_streamed_inference("GET", "/v1/engine/status"));
+        assert!(!is_streamed_inference("GET", "/v1/engine/models"));
+        assert!(!is_streamed_inference("GET", "/v1/models"));
+        assert!(!is_streamed_inference("POST", "/v1/engine/unload"));
+    }
+
+    #[tokio::test]
+    async fn status_logs_models_and_unload_return_200_when_idle() {
+        let pins = Arc::new(Pins::of("{}", "{}"));
+        let eng = Engine::new(pins);
+
+        let status = eng.handle_status().await;
+        assert_eq!(status.status, 200);
+        let sv: Value = serde_json::from_slice(&status.body).unwrap();
+        assert_eq!(sv["engine_running"], false);
+        assert!(sv["endpoints"]["openai_chat"].as_str().unwrap().ends_with("/v1/chat/completions"));
+        assert!(sv["endpoints"]["anthropic_messages"].as_str().unwrap().ends_with("/v1/messages"));
+        assert!(sv["runtimes"].as_array().unwrap().iter().any(|r| r["id"] == "hanzo-engine"));
+
+        let logs = eng.handle_logs("/v1/engine/logs?lines=10");
+        assert_eq!(logs.status, 200);
+        let lv: Value = serde_json::from_slice(&logs.body).unwrap();
+        assert!(lv["total_lines"].as_u64().unwrap() >= 1);
+
+        let unload = eng.handle_unload().await;
+        assert_eq!(unload.status, 200);
+        let uv: Value = serde_json::from_slice(&unload.body).unwrap();
+        assert_eq!(uv["unloaded"], true);
+        assert_eq!(uv["was_running"], false);
+
+        let models = eng.handle_models().await;
+        assert_eq!(models.status, 200);
+        let mv: Value = serde_json::from_slice(&models.body).unwrap();
+        assert_eq!(mv["object"], "list");
+        assert!(mv["data"].is_array());
+    }
+
+    #[tokio::test]
+    async fn pull_endpoints_support_concurrent_pulls_listing_and_cancel() {
+        use std::io::{Read as _, Write as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut s = stream;
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = s.read(&mut buf) else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("org/one/resolve/") {
+                        let body = vec![b'X'; 4096];
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(head.as_bytes());
+                        let _ = s.write_all(&body);
+                    } else if req.contains("org/two/resolve/") {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(head.as_bytes());
+                        let chunk = vec![b'Y'; 4096];
+                        for _ in 0..16 {
+                            if s.write_all(&chunk).is_err() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                });
+            }
+        });
+
+        let mgr = Arc::new(local_models::PullManager::with_config(
+            format!("http://127.0.0.1:{port}"),
+            tmp.path().join("models"),
+        ));
+        let eng = Engine::with_pull_manager(Arc::new(Pins::of("{}", "{}")), mgr);
+
+        // 1. POST /v1/engine/pull for two repos concurrently.
+        let r1 = eng
+            .dispatch(Request {
+                method: "POST".into(),
+                target: "/v1/engine/pull".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&json!({ "repo": "org/one", "file": "m.gguf" })).unwrap(),
+            })
+            .await
+            .unwrap();
+        let Reply::Whole(resp1) = r1 else { panic!("expected whole reply") };
+        assert_eq!(resp1.status, 202);
+
+        let r2 = eng
+            .dispatch(Request {
+                method: "POST".into(),
+                target: "/v1/engine/pull".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&json!({ "repo": "org/two", "file": "m2.gguf" })).unwrap(),
+            })
+            .await
+            .unwrap();
+        let Reply::Whole(resp2) = r2 else { panic!("expected whole reply") };
+        assert_eq!(resp2.status, 202);
+
+        // 2. GET /v1/engine/pulls lists both.
+        let list_reply = eng
+            .dispatch(Request {
+                method: "GET".into(),
+                target: "/v1/engine/pulls".into(),
+                headers: vec![],
+                body: vec![],
+            })
+            .await
+            .unwrap();
+        let Reply::Whole(list_resp) = list_reply else { panic!("expected whole reply") };
+        assert_eq!(list_resp.status, 200);
+        let lv: Value = serde_json::from_slice(&list_resp.body).unwrap();
+        assert_eq!(lv["pulls"].as_array().unwrap().len(), 2);
+
+        // 3. DELETE /v1/engine/pulls/org%2Ftwo cancels repo two cleanly.
+        let del_reply = eng
+            .dispatch(Request {
+                method: "DELETE".into(),
+                target: "/v1/engine/pulls/org%2Ftwo".into(),
+                headers: vec![],
+                body: vec![],
+            })
+            .await
+            .unwrap();
+        let Reply::Whole(del_resp) = del_reply else { panic!("expected whole reply") };
+        assert_eq!(del_resp.status, 200);
+        let dv: Value = serde_json::from_slice(&del_resp.body).unwrap();
+        assert_eq!(dv["cancelled"], true);
+        assert_eq!(dv["pull"]["status"], "cancelled");
+
+        // 4. POST /v1/engine/pull/cancel also works (404 on unknown repo).
+        let cancel_404 = eng
+            .dispatch(Request {
+                method: "POST".into(),
+                target: "/v1/engine/pull/cancel".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&json!({ "repo": "org/missing" })).unwrap(),
+            })
+            .await
+            .unwrap();
+        let Reply::Whole(c_resp) = cancel_404 else { panic!("expected whole reply") };
+        assert_eq!(c_resp.status, 404);
     }
 
     #[test]

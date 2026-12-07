@@ -53,6 +53,7 @@ pub trait Subsystem: Send + Sync {
     /// The private loopback port of an HTTP upstream, while one runs. The
     /// loopback view proxies a request for this prefix to it byte for byte,
     /// which is how a streamed reply stays a stream.
+    #[allow(dead_code)]
     fn http_port(&self) -> Option<u16> {
         None
     }
