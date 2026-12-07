@@ -50,10 +50,12 @@ fn matches_prefix(path: &str, prefix: &str) -> bool {
 /// subsystem routing (preventing fallback to the `/v1` cloud catch-all).
 pub fn forbidden_namespace(path: &str) -> Option<(&'static str, &'static str)> {
     const FORBIDDEN: &[(&str, &str)] = &[
-        ("/__local", "/v1/platform/health, /v1/node/*, or /v1/ai/*"),
+        ("/__local", "/v1/platform/health, /v1/platform/capabilities, /v1/node/*, or /v1/ai/*"),
         ("/__cloud", "/v1/<svc>/*"),
         ("/api", "/v1/<svc>/*"),
         ("/v1/secrets", "/v1/kms/*"),
+        ("/v1/health", "/v1/platform/health"),
+        ("/v1/capabilities", "/v1/platform/capabilities"),
     ];
     for &(prefix, replacement) in FORBIDDEN {
         if matches_prefix(path, prefix) {
@@ -374,6 +376,8 @@ mod tests {
             "/api/v1/health",
             "/v1/secrets",
             "/v1/secrets/list",
+            "/v1/health",
+            "/v1/capabilities",
         ] {
             for via in [Via::Http, Via::Socket] {
                 let (Reply::Whole(r), _) = d.handle(via, req("GET", bad)).await else {

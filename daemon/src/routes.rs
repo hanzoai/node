@@ -430,4 +430,64 @@ mod tests {
         let invalid = platform_capabilities("unknown", false);
         assert_eq!(invalid["placement"], "private");
     }
+
+    #[tokio::test]
+    async fn platform_subsystem_serves_capabilities_and_health_and_rejects_bad_methods() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pins = Arc::new(crate::pins::Pins::load(&tmp.path().join("pins.json")));
+        let platform = Platform {
+            table: Arc::new(OnceLock::new()),
+            engine: Arc::new(crate::engine::Engine::new(pins)),
+            upstream: Arc::new(std::sync::Mutex::new(None)),
+        };
+
+        let make_req = |method: &str, target: &str| Request {
+            method: method.into(),
+            target: target.into(),
+            headers: vec![],
+            body: vec![],
+        };
+
+        let Reply::Whole(caps_resp) = platform
+            .frame("http", make_req("GET", "/v1/platform/capabilities"))
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole response");
+        };
+        assert_eq!(caps_resp.status, 200);
+        let caps_json: serde_json::Value = serde_json::from_slice(&caps_resp.body).unwrap();
+        assert_eq!(caps_json["api_version"], "1");
+        assert!(caps_json["capabilities"]["chat"]["available"].is_boolean());
+
+        let Reply::Whole(health_resp) = platform
+            .frame("http", make_req("GET", "/v1/platform/health"))
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole response");
+        };
+        assert_eq!(health_resp.status, 200);
+        let health_json: serde_json::Value = serde_json::from_slice(&health_resp.body).unwrap();
+        assert_eq!(health_json["ok"], true);
+        assert_eq!(health_json["api_version"], "1");
+
+        let Reply::Whole(post_resp) = platform
+            .frame("http", make_req("POST", "/v1/platform/capabilities"))
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole response");
+        };
+        assert_eq!(post_resp.status, 405);
+
+        let Reply::Whole(unknown_resp) = platform
+            .frame("http", make_req("GET", "/v1/platform/unknown"))
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole response");
+        };
+        assert_eq!(unknown_resp.status, 404);
+    }
 }
