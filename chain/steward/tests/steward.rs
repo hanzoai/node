@@ -160,3 +160,16 @@ fn a_key_others_can_read_is_refused() {
     assert_eq!(r.status, 500);
     assert!(r.body["error"].as_str().unwrap().contains("readable by others"));
 }
+
+/// The table hanzod compiles in pins `hanzo-chain` for every target the release
+/// publishes, so `/v1/chain` never refuses a supported machine for want of a digest.
+#[test]
+fn the_compiled_table_pins_every_released_target() {
+    let v: serde_json::Value = serde_json::from_str(include_str!("../../../daemon/pins.json")).unwrap();
+    assert!(Pins::parse(&v.to_string()).is_ok());
+    let hex = |s: &serde_json::Value| s.as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    for t in ["darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64"] {
+        let e = &v["targets"][t];
+        assert!(hex(&e["tarball"]) && hex(&e["binary"]), "{t} has no tarball and binary digest");
+    }
+}
