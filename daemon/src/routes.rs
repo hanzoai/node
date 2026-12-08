@@ -310,6 +310,8 @@ impl Subsystem for Hanzod {
                         "iam",
                         "ai",
                         "desktop",
+                        "apps",
+                        "mcp",
                         "computer",
                         "bot",
                         "team",
@@ -346,6 +348,7 @@ impl Subsystem for Hanzod {
                         "ai": "managed",
                         "confidential_compute": tee.tier,
                         "cloud": true,
+                        "apps": "dir+zip+mcp",
                         "zap": true
                     },
                     "mesh_placement": self.mesh.placement_plan(),

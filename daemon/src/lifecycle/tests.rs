@@ -557,7 +557,7 @@ async fn service_app_prefix_sandbox_ps_doctor_reset_external_sync_and_http_probe
 
     // Verify Daemon local_probe allows GET /v1/lifecycle{,/status,/ps,/doctor} over HTTP without bearer!
     let sub: Arc<dyn crate::table::Subsystem> = Arc::new(Lifecycle::with_reconciler(rec.clone()));
-    let daemon = Daemon { table: Arc::new(Table::new(vec![sub])), verifier: Arc::new(Verifier::new("https://hanzo.ai".into())), engine: Arc::new(Engine::new(Arc::new(Pins::of("{}", "{}")))) };
+    let daemon = Daemon { table: Arc::new(Table::new(vec![sub])), verifier: Arc::new(Verifier::new("https://hanzo.ai".into())), engine: Arc::new(Engine::new(Arc::new(Pins::of("{}", "{}")))), apps: Arc::new(crate::app_services::AppServices::new()) };
     for probe_path in ["/v1/lifecycle", "/v1/lifecycle/status", "/v1/lifecycle/ps", "/v1/lifecycle/doctor"] {
         let (reply, _) = daemon.handle(Via::Http, Request { method: "GET".into(), target: probe_path.into(), headers: vec![], body: vec![] }).await;
         match reply {
@@ -712,7 +712,7 @@ async fn killed_workload_reconciles_with_bounded_backoff() {
     // Also verify killed platform service recovers via HTTP/Socket `POST /v1/lifecycle/reconcile`
     exec.kill_service("cloud");
     let sub: Arc<dyn crate::table::Subsystem> = Arc::new(Lifecycle::with_reconciler(rec.clone()));
-    let daemon = Daemon { table: Arc::new(Table::new(vec![sub])), verifier: Arc::new(Verifier::new("https://hanzo.ai".into())), engine: Arc::new(Engine::new(Arc::new(Pins::of("{}", "{}")))) };
+    let daemon = Daemon { table: Arc::new(Table::new(vec![sub])), verifier: Arc::new(Verifier::new("https://hanzo.ai".into())), engine: Arc::new(Engine::new(Arc::new(Pins::of("{}", "{}")))), apps: Arc::new(crate::app_services::AppServices::new()) };
     let _ = daemon.handle(Via::Socket, Request { method: "POST".into(), target: "/v1/lifecycle/reconcile".into(), headers: vec![], body: vec![] }).await;
     tokio::time::sleep(Duration::from_millis(175)).await;
     let (reply, _) = daemon.handle(Via::Socket, Request { method: "POST".into(), target: "/v1/lifecycle/reconcile".into(), headers: vec![], body: vec![] }).await;

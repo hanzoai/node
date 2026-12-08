@@ -28,5 +28,27 @@ pub fn bin() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".hanzo").join("bin")
 }
 
+/// Local app bundles directory (`HANZO_APPS_DIR`, defaulting to `~/.hanzo/apps`).
+pub fn apps() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("HANZO_APPS_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir().unwrap_or_default().join(".hanzo").join("apps")
+}
+
+/// Cached Hanzo license path (`HANZO_LICENSE_PATH`, defaulting to `~/.hanzo/license.json`).
+pub fn license() -> PathBuf {
+    if let Ok(override_path) = std::env::var("HANZO_LICENSE_PATH") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir().unwrap_or_default().join(".hanzo").join("license.json")
+}
+
 /// Loopback HTTP view of the same routes, for callers that cannot speak ZAP.
 pub const HTTP_ADDR: &str = "127.0.0.1:3690";

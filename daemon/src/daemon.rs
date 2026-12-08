@@ -37,6 +37,7 @@ pub struct Daemon {
     pub table: Arc<Table>,
     pub verifier: Arc<Verifier>,
     pub engine: Arc<crate::engine::Engine>,
+    pub apps: Arc<crate::app_services::AppServices>,
 }
 
 fn refuse(status: u16, why: &str) -> (Reply, Option<Busy>) {
@@ -183,6 +184,9 @@ impl Daemon {
                 &format!("forbidden legacy namespace '{prefix}'; use canonical {replacement}"),
             );
         }
+        if raw_path == "/apps" || raw_path.starts_with("/apps/") {
+            return (Reply::Whole(self.apps.handle_static(&req)), None);
+        }
 
         // Normalize Wave-1 transitional aliases BEFORE auth & socket-only gates so
         // canonical routes and aliases share identical security enforcement.
@@ -201,6 +205,12 @@ impl Daemon {
         // cloud sign-in. Reads are open; act ops carry their own approval and
         // audit trail inside the subsystem, which is the same on either door.
         let local_computer = path == "/v1/computer" || path.starts_with("/v1/computer/");
+        // Local app catalog, static bundles, and native MCP app-control enforce their own
+        // strict paid entitlement gate (402 Payment Required) and accept license bearers.
+        let local_apps = path == "/v1/apps"
+            || path.starts_with("/v1/apps/")
+            || path == "/v1/mcp"
+            || path.starts_with("/v1/mcp/");
         let local_probe = req.method == "GET"
             && matches!(
                 path.as_str(),
@@ -240,20 +250,24 @@ impl Daemon {
                     | "/v1/sync/status"
                     | "/v1/sync/health"
             );
-        let who = match req.bearer() {
-            Some(b) if via == Via::Socket && (b.starts_with("sk-") || b.starts_with("hk-")) => {
-                me::effective_identity()
-                    .map(|id| me::label(&id))
-                    .unwrap_or_else(|| "local/key".into())
+        let who = if local_apps {
+            me::effective_identity().map(|id| me::label(&id)).unwrap_or_default()
+        } else {
+            match req.bearer() {
+                Some(b) if via == Via::Socket && (b.starts_with("sk-") || b.starts_with("hk-")) => {
+                    me::effective_identity()
+                        .map(|id| me::label(&id))
+                        .unwrap_or_else(|| "local/key".into())
+                }
+                Some(b) => match self.who(b).await {
+                    Ok(p) => p,
+                    Err((s, e)) => return refuse(s, &e),
+                },
+                None if via == Via::Http && !local_inference && !local_computer && !local_probe => {
+                    return refuse(401, "a bearer is required")
+                }
+                None => me::effective_identity().map(|id| me::label(&id)).unwrap_or_default(),
             }
-            Some(b) => match self.who(b).await {
-                Ok(p) => p,
-                Err((s, e)) => return refuse(s, &e),
-            },
-            None if via == Via::Http && !local_inference && !local_computer && !local_probe => {
-                return refuse(401, "a bearer is required")
-            }
-            None => me::effective_identity().map(|id| me::label(&id)).unwrap_or_default(),
         };
         if via == Via::Http && (path == "/v1/iam/token" || path == "/v1/node/upstream") {
             return refuse(403, "this route is served on the socket only");
@@ -346,6 +360,7 @@ mod tests {
             table: Arc::new(table),
             verifier: Arc::new(Verifier::new("https://hanzo.ai".into())),
             engine: Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}")))),
+            apps: Arc::new(crate::app_services::AppServices::new()),
         }
     }
 
