@@ -193,18 +193,98 @@ pub fn discover_in_stores(stores: &ModelStores) -> Vec<LocalModel> {
     out
 }
 
-/// Look up a locally discovered model by id or repo (exact or case-insensitive).
+/// Look up a locally discovered model by id, repo, path, basename, or canonical Zen7 alias.
 pub fn find(id: &str) -> Option<LocalModel> {
     let all = discover();
-    all.iter()
-        .find(|m| m.id == id || m.repo.as_deref() == Some(id))
-        .or_else(|| {
-            all.iter().find(|m| {
-                m.id.eq_ignore_ascii_case(id)
-                    || m.repo.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(id))
+    find_in_list(&all, id)
+}
+
+pub fn find_in_list(all: &[LocalModel], id: &str) -> Option<LocalModel> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(m) = all
+        .iter()
+        .find(|m| m.id == trimmed || m.repo.as_deref() == Some(trimmed))
+    {
+        return Some(m.clone());
+    }
+    if let Some(m) = all.iter().find(|m| {
+        m.id.eq_ignore_ascii_case(trimmed)
+            || m.repo.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(trimmed))
+    }) {
+        return Some(m.clone());
+    }
+    // Match by filesystem path or basename (e.g. `/Users/a/.hanzo/models/Zen7-35B-A3B-mlx-4bit-v6`).
+    let req_path = Path::new(trimmed);
+    let req_base = req_path.file_name().and_then(|s| s.to_str());
+    if let Some(m) = all.iter().find(|m| {
+        m.path == req_path
+            || req_base.is_some_and(|b| {
+                m.id.eq_ignore_ascii_case(b)
+                    || m.path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|mb| mb.eq_ignore_ascii_case(b))
             })
-        })
-        .cloned()
+    }) {
+        return Some(m.clone());
+    }
+    // Canonical Zen 7 alias resolution (`zen7`, `zenlm/zen7`, `zen7-coder`, `zen7-cyber`, `zen7-mini`).
+    let lowered = trimmed.to_ascii_lowercase();
+    let norm = lowered
+        .strip_prefix("zenlm/")
+        .or_else(|| lowered.strip_prefix("hanzo/"))
+        .unwrap_or(lowered.as_str());
+    let variant = if norm == "zen7-coder" || norm.starts_with("zen7-coder-") {
+        Some("coder")
+    } else if norm == "zen7-cyber" || norm.starts_with("zen7-cyber-") {
+        Some("cyber")
+    } else if norm == "zen7-mini" || norm.starts_with("zen7-mini-") {
+        Some("mini")
+    } else if matches!(
+        norm,
+        "zen7" | "zen7-35b" | "zen7-35b-a3b" | "zen7-35b-a3b-mlx" | "zen7-35b-a3b-mlx-4bit" | "zen7-35b-a3b-gguf"
+    ) {
+        Some("flagship")
+    } else {
+        None
+    };
+    if let Some(v) = variant {
+        let mut candidates: Vec<&LocalModel> = all
+            .iter()
+            .filter(|m| !m.is_drafter)
+            .filter(|m| {
+                let low = m.id.to_ascii_lowercase();
+                if !low.contains("zen7") {
+                    return false;
+                }
+                match v {
+                    "coder" => low.contains("zen7-coder"),
+                    "cyber" => low.contains("zen7-cyber"),
+                    "mini" => low.contains("zen7-mini"),
+                    "flagship" => {
+                        !low.contains("zen7-coder")
+                            && !low.contains("zen7-cyber")
+                            && !low.contains("zen7-mini")
+                            && !low.contains("zen7-nano")
+                    }
+                    _ => false,
+                }
+            })
+            .collect();
+        // Prefer non-experimental / higher-recency flagship builds (e.g. `Zen7-35B-A3B-mlx-4bit-v6`).
+        candidates.sort_by(|a, b| {
+            let a_exp = a.id.to_ascii_lowercase().contains("-exp");
+            let b_exp = b.id.to_ascii_lowercase().contains("-exp");
+            a_exp.cmp(&b_exp).then_with(|| b.created.cmp(&a.created)).then_with(|| a.id.cmp(&b.id))
+        });
+        if let Some(best) = candidates.first() {
+            return Some((*best).clone());
+        }
+    }
+    None
 }
 
 fn scan_store_root(
@@ -777,8 +857,21 @@ fn infer_model_type(id: &str, cfg: Option<&Value>, has_vision_preproc: bool) -> 
 }
 
 fn infer_quantization(name: &str, cfg: Option<&Value>) -> Option<String> {
+    let up = name.to_ascii_uppercase();
     if let Some(c) = cfg {
         if let Some(q) = c.get("quantization").or_else(|| c.get("quantization_config")) {
+            if let Some(qobj) = q.as_object() {
+                // Mixed-precision MLX models (e.g. `Zen7-Mini-35B-A3B-mlx-2bit-exp`) keep base `bits: 4`
+                // while quantizing interior experts via per-layer overrides (`bits: 2`). Prefer the
+                // explicit bit-width tag in the model name when confirmed by per-layer overrides.
+                for (tag, bits_val) in [("2BIT", 2u64), ("3BIT", 3), ("4BIT", 4), ("6BIT", 6), ("8BIT", 8)] {
+                    if up.contains(tag)
+                        && qobj.values().any(|v| v.get("bits").and_then(|b| b.as_u64()) == Some(bits_val))
+                    {
+                        return Some(format!("{bits_val}bit"));
+                    }
+                }
+            }
             if let Some(bits) = q.get("bits").and_then(|v| v.as_u64()) {
                 return Some(format!("{bits}bit"));
             }
@@ -787,7 +880,6 @@ fn infer_quantization(name: &str, cfg: Option<&Value>) -> Option<String> {
             }
         }
     }
-    let up = name.to_ascii_uppercase();
     for tag in [
         "Q4_K_M", "Q4_K_S", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0", "Q3_K_M", "Q2_K", "IQ4_XS",
         "PQ2_0", "PTQ1_0", "FP8", "BF16", "FP16", "4BIT", "3BIT", "2BIT", "8BIT",
@@ -1797,5 +1889,57 @@ mod tests {
         let m = found.iter().find(|m| m.repo.as_deref() == Some("org/fast-model")).unwrap();
         assert_eq!(m.format, "gguf");
         assert_eq!(m.size_bytes, 8192);
+    }
+
+    #[test]
+    fn resolves_zen7_canonical_aliases_and_mixed_2bit_quant() {
+        let mk = |id: &str| LocalModel {
+            id: id.into(),
+            object: "model",
+            created: 100,
+            owned_by: "local".into(),
+            title: derive_title(id),
+            path: PathBuf::from(format!("/Users/a/.hanzo/models/{id}")),
+            gguf_file: None,
+            repo: None,
+            format: "mlx",
+            model_type: "vlm",
+            architecture: Some("Qwen4MoeForConditionalGeneration".into()),
+            quantization: Some("4bit".into()),
+            size_bytes: 1024,
+            source: "hanzo",
+            runtime: "omlx",
+            is_drafter: false,
+            loaded: false,
+        };
+        let list = vec![
+            mk("Zen7-35B-A3B-mlx-4bit-v6"),
+            mk("Zen7-Coder-35B-A3B-mlx-4bit-exp"),
+            mk("Zen7-Cyber-35B-A3B-mlx-4bit-exp"),
+            mk("Zen7-Mini-35B-A3B-mlx-2bit-exp"),
+        ];
+        assert_eq!(find_in_list(&list, "zen7").unwrap().id, "Zen7-35B-A3B-mlx-4bit-v6");
+        assert_eq!(find_in_list(&list, "zenlm/zen7").unwrap().id, "Zen7-35B-A3B-mlx-4bit-v6");
+        assert_eq!(find_in_list(&list, "zenlm/zen7-35b-a3b-mlx-4bit").unwrap().id, "Zen7-35B-A3B-mlx-4bit-v6");
+        assert_eq!(
+            find_in_list(&list, "/Users/a/.hanzo/models/Zen7-35B-A3B-mlx-4bit-v6").unwrap().id,
+            "Zen7-35B-A3B-mlx-4bit-v6"
+        );
+        assert_eq!(find_in_list(&list, "zen7-coder").unwrap().id, "Zen7-Coder-35B-A3B-mlx-4bit-exp");
+        assert_eq!(find_in_list(&list, "zenlm/zen7-cyber").unwrap().id, "Zen7-Cyber-35B-A3B-mlx-4bit-exp");
+        assert_eq!(find_in_list(&list, "zen7-mini").unwrap().id, "Zen7-Mini-35B-A3B-mlx-2bit-exp");
+
+        let mixed_cfg = json!({
+            "quantization": {
+                "bits": 4,
+                "group_size": 64,
+                "mode": "affine",
+                "model.layers.5.mlp.switch_mlp.gate_proj": { "bits": 2, "group_size": 64 }
+            }
+        });
+        assert_eq!(
+            infer_quantization("Zen7-Mini-35B-A3B-mlx-2bit-exp", Some(&mixed_cfg)).as_deref(),
+            Some("2bit")
+        );
     }
 }
