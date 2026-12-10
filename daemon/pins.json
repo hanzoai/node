@@ -1,11 +1,28 @@
 {
-  "version": "0.2.6",
+  "version": "0.6.1",
   "lux_node": "v0.2.2",
-  "targets": {},
+  "targets": {
+    "darwin-amd64": {
+      "tarball": "7f82333aad260bc62720c450cfd1636295dbdf18d984627c4c9352c49ef0309d",
+      "binary": "8b964f921a4c8c4fd8e2d32e6e2bd40eca1b4b2324d827ad013fd02d017bc258"
+    },
+    "darwin-arm64": {
+      "tarball": "6c511d13cdc82087c4bccb4ac46d7e5732843b80d4053028ee90750cabf63ef9",
+      "binary": "fef28cb37a428a78ce828220a644f5918fad86beb957d6c8ad3f3809fd0c2b1a"
+    },
+    "linux-amd64": {
+      "tarball": "b43d3791d587c29a29caa7b650c0e0f853f4e5ff79beea0a5f05146bdc8cc483",
+      "binary": "7e0b1fd52287c3fcaf0e56a934305fff10f25a271ab69b6f862898d6c2645e16"
+    },
+    "linux-arm64": {
+      "tarball": "985ff298de44569bfef1a0c20606b475b20a1c369c4fe0bcfcdbc39f626facc0",
+      "binary": "7e19b1105d811e48c7cc2c126dc839575f9cb7ae4f1e0368a172472eea4ceba4"
+    }
+  },
   "networks": {},
   "programs": {
     "hanzo-engine": {
-      "darwin-arm64": "fbae1432810164eef4f35fc53ebab2774b6a2f941c8a576a21582cbbfb934123"
+      "darwin-arm64": "5af4d930c418081534fe12b1716c5ac7876000aa593e4ef359f6b4da7e6b8bd8"
     }
   }
 }
