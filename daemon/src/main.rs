@@ -373,9 +373,12 @@ async fn run() -> std::io::Result<()> {
     sync_core.stop();
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
-    ha_sub.stop_embedded().await;
-    table.stop_all().await;
-    engine.unload().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        ha_sub.stop_embedded().await;
+        table.stop_all().await;
+        engine.unload().await;
+    })
+    .await;
     let _ = std::fs::remove_file(paths::socket());
     let _ = std::fs::remove_file(pidfile);
     Ok(())

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
@@ -46,6 +46,50 @@ pub struct KineAdapter {
     scheme: String,
 }
 
+/// Binds a TCP listener with `SO_REUSEADDR=1` so rapid restarts never hit
+/// `EADDRINUSE` on lingering `TIME_WAIT` connections from k3s or metrics scrapes.
+async fn bind_reuseaddr(listen_addr: &str) -> Result<TcpListener, String> {
+    let mut addrs = tokio::net::lookup_host(listen_addr)
+        .await
+        .map_err(|e| format!("resolve {listen_addr}: {e}"))?;
+    let addr = addrs
+        .next()
+        .ok_or_else(|| format!("unresolvable bind address {listen_addr:?}"))?;
+    let sock = if addr.is_ipv6() {
+        TcpSocket::new_v6()
+    } else {
+        TcpSocket::new_v4()
+    }
+    .map_err(|e| format!("socket {listen_addr}: {e}"))?;
+    sock.set_reuseaddr(true)
+        .map_err(|e| format!("reuseaddr {listen_addr}: {e}"))?;
+    sock.bind(addr)
+        .map_err(|e| format!("bind {listen_addr}: {e}"))?;
+    sock.listen(1024)
+        .map_err(|e| format!("listen {listen_addr}: {e}"))
+}
+
+/// Anti-amplification pacing for `Unavailable` (`etcdserver: no leader`) errors:
+/// adds a jittered 75..150ms delay before returning Unavailable so etcd/k3s
+/// retry loops cannot amplify a transient quorum loss into a host CPU storm.
+/// Zero cost on healthy `Ok` responses or non-Unavailable statuses.
+async fn pace_unavailable<T>(res: Result<T, Status>) -> Result<T, Status> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(st) => {
+            if st.code() == tonic::Code::Unavailable {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(0);
+                let delay_ms = 75 + (nanos % 76) as u64;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(st)
+        }
+    }
+}
+
 impl KineAdapter {
     pub fn new(backend: Arc<dyn StorageBackend>) -> Arc<Self> {
         Arc::new(Self {
@@ -60,9 +104,9 @@ impl KineAdapter {
         listen_addr: &str,
         metrics_addr: &str,
     ) -> Result<KineServerHandle, String> {
-        let ln = TcpListener::bind(listen_addr)
+        let ln = bind_reuseaddr(listen_addr)
             .await
-            .map_err(|e| format!("kine grpc bind {listen_addr}: {e}"))?;
+            .map_err(|e| format!("kine grpc {e}"))?;
         let grpc_addr = ln
             .local_addr()
             .map_err(|e| format!("kine grpc local_addr: {e}"))?;
@@ -91,9 +135,9 @@ impl KineAdapter {
         });
 
         let metrics_task = if !metrics_addr.is_empty() && metrics_addr != "0" {
-            let mln = TcpListener::bind(metrics_addr)
+            let mln = bind_reuseaddr(metrics_addr)
                 .await
-                .map_err(|e| format!("kine metrics bind {metrics_addr}: {e}"))?;
+                .map_err(|e| format!("kine metrics {e}"))?;
             let backend = Arc::clone(&self.backend);
             Some(tokio::spawn(async move {
                 serve_metrics_http(mln, backend).await;
@@ -611,21 +655,56 @@ impl KineAdapter {
 #[tonic::async_trait]
 impl KvService for KineAdapter {
     async fn range(&self, req: Request<RangeRequest>) -> Result<Response<RangeResponse>, Status> {
-        Ok(Response::new(self.range_inner(req.into_inner()).await?))
+        Ok(Response::new(
+            pace_unavailable(self.range_inner(req.into_inner()).await).await?,
+        ))
     }
 
     async fn range_stream(
         &self,
         req: Request<RangeRequest>,
     ) -> Result<Response<BoxStream<RangeResponse>>, Status> {
-        let resp = self.range_inner(req.into_inner()).await?;
+        let resp = pace_unavailable(self.range_inner(req.into_inner()).await).await?;
         let (tx, rx) = mpsc::channel(4);
         let _ = tx.send(Ok(resp)).await;
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
     async fn put(&self, req: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
+        pace_unavailable(self.put_inner(req.into_inner()).await).await
+    }
+
+    async fn delete_range(
+        &self,
+        _req: Request<DeleteRangeRequest>,
+    ) -> Result<Response<DeleteRangeResponse>, Status> {
+        Err(unsupported("delete"))
+    }
+
+    async fn txn(&self, req: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
+        pace_unavailable(self.txn_inner(req.into_inner()).await).await
+    }
+
+    async fn compact(
+        &self,
+        req: Request<CompactionRequest>,
+    ) -> Result<Response<CompactionResponse>, Status> {
         let r = req.into_inner();
+        let rev = pace_unavailable(
+            self.backend
+                .compact(r.revision)
+                .await
+                .map_err(|e| e.to_tonic_status()),
+        )
+        .await?;
+        Ok(Response::new(CompactionResponse {
+            header: header(rev),
+        }))
+    }
+}
+
+impl KineAdapter {
+    async fn put_inner(&self, r: PutRequest) -> Result<Response<PutResponse>, Status> {
         if r.ignore_value {
             return Err(unsupported("ignoreValue"));
         }
@@ -667,15 +746,7 @@ impl KvService for KineAdapter {
         }))
     }
 
-    async fn delete_range(
-        &self,
-        _req: Request<DeleteRangeRequest>,
-    ) -> Result<Response<DeleteRangeResponse>, Status> {
-        Err(unsupported("delete"))
-    }
-
-    async fn txn(&self, req: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
-        let txn = req.into_inner();
+    async fn txn_inner(&self, txn: TxnRequest) -> Result<Response<TxnResponse>, Status> {
         // 1. isCreate: Compare MOD == 0, 1 Put in success, 0 failure
         if txn.compare.len() == 1
             && txn.compare[0].target == COMPARE_MOD
@@ -752,21 +823,6 @@ impl KvService for KineAdapter {
         Err(Status::invalid_argument(
             "etcdserver: unsupported operations in txn request",
         ))
-    }
-
-    async fn compact(
-        &self,
-        req: Request<CompactionRequest>,
-    ) -> Result<Response<CompactionResponse>, Status> {
-        let r = req.into_inner();
-        let rev = self
-            .backend
-            .compact(r.revision)
-            .await
-            .map_err(|e| e.to_tonic_status())?;
-        Ok(Response::new(CompactionResponse {
-            header: header(rev),
-        }))
     }
 }
 

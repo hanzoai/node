@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 pub const NATIVE_RUST_VERSION: &str = "hanzo-ha-rust-0.6.2";
 
@@ -290,6 +290,8 @@ pub struct Ha {
     ledger: Arc<Ledger>,
     cfg: HaConfig,
     running_flag: AtomicBool,
+    shutdown_flag: AtomicBool,
+    shutdown_notify: Notify,
     mode: StdMutex<String>,
     last_error: StdMutex<Option<String>>,
     backend_ref: StdMutex<Option<Arc<dyn StorageBackend>>>,
@@ -307,6 +309,8 @@ impl Ha {
             ledger,
             cfg,
             running_flag: AtomicBool::new(false),
+            shutdown_flag: AtomicBool::new(false),
+            shutdown_notify: Notify::new(),
             mode: StdMutex::new(initial_mode.to_string()),
             last_error: StdMutex::new(None),
             backend_ref: StdMutex::new(None),
@@ -397,30 +401,72 @@ impl Ha {
         Ok(true)
     }
 
+    pub fn retry_backoff_with_jitter(attempt: u32, jitter_seed: u32) -> Duration {
+        // Exponential backoff: 500ms, 1s, 2s, 4s, 8s, 16s, capped at 30s,
+        // with deterministic +/-25% jitter to prevent synchronized peer storms.
+        let shift = attempt.min(6);
+        let base_ms = (500u64 << shift).min(30_000);
+        let span = (base_ms / 2).max(1); // +/-25% = 50% total span
+        let offset = (jitter_seed as u64) % span;
+        let min_ms = base_ms.saturating_sub(base_ms / 4);
+        Duration::from_millis(min_ms + offset)
+    }
+
     pub fn spawn_supervisor(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             if this.cfg.disabled {
                 return;
             }
+            let mut consecutive_failures: u32 = 0;
             loop {
-                if !this.is_native_running() {
-                    if let Err(e) = this.ensure_running().await {
-                        eprintln!("hanzod ha supervisor: {e}");
-                    }
+                if this.shutdown_flag.load(Ordering::Acquire) {
+                    return;
                 }
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                let sleep_dur = if !this.is_native_running() {
+                    match this.ensure_running().await {
+                        Ok(_) => {
+                            consecutive_failures = 0;
+                            Duration::from_secs(5)
+                        }
+                        Err(e) => {
+                            let seed = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.subsec_nanos())
+                                .unwrap_or(consecutive_failures);
+                            let wait = Self::retry_backoff_with_jitter(consecutive_failures, seed);
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            eprintln!(
+                                "hanzod ha supervisor: {e} (attempt {consecutive_failures}, retry in {}ms)",
+                                wait.as_millis()
+                            );
+                            wait
+                        }
+                    }
+                } else {
+                    consecutive_failures = 0;
+                    Duration::from_secs(5)
+                };
+                tokio::select! {
+                    _ = this.shutdown_notify.notified() => return,
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
             }
         })
     }
 
     pub async fn stop_embedded(&self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
         self.running_flag.store(false, Ordering::SeqCst);
         *self.backend_ref.lock().unwrap() = None;
-        let running = self.runtime.lock().await.take();
+        let running = match tokio::time::timeout(Duration::from_secs(2), self.runtime.lock()).await {
+            Ok(mut guard) => guard.take(),
+            Err(_) => None,
+        };
         if let Some(r) = running {
-            r.server.stop().await;
-            r.backend.stop().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), r.server.stop()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), r.backend.stop()).await;
             self.ledger
                 .record("hanzod", "ha.stop", &self.cfg.client_endpoint());
         }
@@ -1113,5 +1159,61 @@ mod tests {
 
         handle.stop().await;
         backend.stop().await;
+    }
+
+    #[test]
+    fn retry_backoff_with_jitter_is_exponential_and_bounded() {
+        let d0_min = Ha::retry_backoff_with_jitter(0, 0);
+        let d0_max = Ha::retry_backoff_with_jitter(0, u32::MAX);
+        assert!(d0_min >= Duration::from_millis(375) && d0_min <= Duration::from_millis(625));
+        assert!(d0_max >= Duration::from_millis(375) && d0_max <= Duration::from_millis(625));
+
+        let d3 = Ha::retry_backoff_with_jitter(3, 123);
+        assert!(d3 >= Duration::from_millis(3000) && d3 <= Duration::from_millis(5000));
+
+        let capped = Ha::retry_backoff_with_jitter(20, 999_999);
+        assert!(capped >= Duration::from_millis(22_500) && capped <= Duration::from_millis(37_500));
+    }
+
+    #[tokio::test]
+    async fn graceful_stop_releases_ports_for_immediate_rebind() {
+        let dir = tempfile::tempdir().unwrap();
+        let grpc_port = crate::proc::free_port().unwrap();
+        let quasar_port = crate::proc::free_port().unwrap();
+        let metrics_port = crate::proc::free_port().unwrap();
+
+        let make_cfg = || HaConfig {
+            disabled: false,
+            backend: BackendKind::Quasar,
+            adapter: "kine".into(),
+            node_id: "rebind-node".into(),
+            listen_addr: format!("127.0.0.1:{grpc_port}"),
+            metrics_addr: format!("127.0.0.1:{metrics_port}"),
+            data_dir: dir.path().to_path_buf(),
+            quasar_listen: format!("127.0.0.1:{quasar_port}"),
+            quasar_advertise: format!("127.0.0.1:{quasar_port}"),
+            peers: format!("rebind-node@127.0.0.1:{quasar_port}"),
+            quorum: 1,
+            heartbeat_interval: "200ms".into(),
+            lease_timeout: "2s".into(),
+            rpc_timeout: "2s".into(),
+            sync_writes: Some(false),
+            endpoint_override: None,
+        };
+
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
+        let ha1 = Ha::with_config(Arc::clone(&ledger), make_cfg());
+        let sup1 = ha1.spawn_supervisor();
+        assert!(ha1.ensure_running().await.unwrap());
+
+        let t0 = std::time::Instant::now();
+        ha1.stop_embedded().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), sup1).await;
+        assert!(t0.elapsed() < Duration::from_secs(2), "stop_embedded took {:?}", t0.elapsed());
+
+        // Immediate rebind on the exact same :2379/:2380/:2381 ports must succeed with SO_REUSEADDR
+        let ha2 = Ha::with_config(ledger, make_cfg());
+        assert!(ha2.ensure_running().await.unwrap());
+        ha2.stop_embedded().await;
     }
 }

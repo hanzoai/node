@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::io::BufReader;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
@@ -260,6 +260,23 @@ fn percent_decode(s: &str) -> String {
 
 // ── Async ZAP TCP Transport ──────────────────────────────────────────────────
 
+/// Binds a TCP listener with `SO_REUSEADDR=1` so rapid restarts after crash or
+/// SIGTERM never fail with `EADDRINUSE` due to peer connections in `TIME_WAIT`.
+async fn bind_reuseaddr_listener(listen_addr: &str) -> io::Result<TcpListener> {
+    let mut addrs = tokio::net::lookup_host(listen_addr).await?;
+    let addr = addrs
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("unresolvable bind address {listen_addr:?}")))?;
+    let sock = if addr.is_ipv6() {
+        TcpSocket::new_v6()?
+    } else {
+        TcpSocket::new_v4()?
+    };
+    sock.set_reuseaddr(true)?;
+    sock.bind(addr)?;
+    sock.listen(1024)
+}
+
 struct PooledConn {
     stream: BufReader<TcpStream>,
     last_used: Instant,
@@ -291,7 +308,7 @@ impl ZapTransport {
         listen_addr: &str,
         backend: Arc<QuasarBackend>,
     ) -> io::Result<SocketAddr> {
-        let ln = TcpListener::bind(listen_addr).await?;
+        let ln = bind_reuseaddr_listener(listen_addr).await?;
         let local = ln.local_addr()?;
         *self.bound_addr.lock().unwrap() = Some(local);
         let tr = Arc::clone(self);
@@ -474,10 +491,12 @@ impl ZapTransport {
         Err(last_err.unwrap_or_else(|| io::Error::other("quasar rpc failed")))
     }
 
-    fn close(&self) {
+    async fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        if let Some(h) = self.accept_task.lock().unwrap().take() {
+        let h = self.accept_task.lock().unwrap().take();
+        if let Some(h) = h {
             h.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
         }
         self.pools.lock().unwrap().clear();
     }
@@ -2208,7 +2227,7 @@ impl StorageBackend for Arc<QuasarBackend> {
         for t in tasks {
             t.abort();
         }
-        self.transport.close();
+        self.transport.close().await;
         let _ = self.store.close();
     }
 
