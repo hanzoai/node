@@ -602,6 +602,45 @@ pub async fn check_tcp(addr: &str) -> bool {
         .unwrap_or(false)
 }
 
+
+/// Sticky HTTP backend selector with consecutive-failure hysteresis.
+/// Never preempts a healthy active target and never switches on a single
+/// transient probe failure (requires `fail_threshold` consecutive misses).
+struct StickyHttpPool {
+    current: String,
+    consecutive_failures: u32,
+    fail_threshold: u32,
+}
+
+impl StickyHttpPool {
+    fn new(initial: String, fail_threshold: u32) -> Self {
+        Self {
+            current: initial,
+            consecutive_failures: 0,
+            fail_threshold: fail_threshold.max(1),
+        }
+    }
+
+    async fn reconcile(&mut self, addrs: &[String]) -> Option<String> {
+        if !self.current.is_empty() {
+            if check_http(&self.current).await {
+                self.consecutive_failures = 0;
+                return Some(self.current.clone());
+            }
+            self.consecutive_failures += 1;
+            if self.consecutive_failures < self.fail_threshold {
+                return Some(self.current.clone());
+            }
+        }
+        if let Some(next) = pick_first_http(addrs).await {
+            self.current = next.clone();
+            self.consecutive_failures = 0;
+            return Some(next);
+        }
+        None
+    }
+}
+
 async fn pick_first_http(addrs: &[String]) -> Option<String> {
     for a in addrs {
         if !a.is_empty() && check_http(a).await {
@@ -749,19 +788,8 @@ impl WriterElector {
             )
         };
         let still_valid = last_expires_at.map(|exp| now < exp).unwrap_or(false);
-        if still_valid && !last_ip.is_empty() {
-            let target = self.pg_target_for(&last_node, &last_ip);
-            if check_pg(&target).await {
-                return WriterDecision {
-                    node: last_node,
-                    ip: last_ip,
-                    target,
-                    epoch: last_epoch,
-                    source: "fallback-held-in-lease".into(),
-                    degraded: true,
-                };
-            }
-        }
+        // Strict fail-closed on quorum loss: NEVER route writes without live quorum verification.
+        let _ = (still_valid, last_ip);
         WriterDecision {
             node: last_node,
             ip: String::new(),
@@ -1305,10 +1333,10 @@ impl HaProxyHandle {
             pg_read: init_pg_read,
             pg_zap: init_zap,
             kv_master: init_kv,
-            s3: init_s3,
-            enso: init_enso,
-            zen: init_zen,
-            kai: init_kai,
+            s3: init_s3.clone(),
+            enso: init_enso.clone(),
+            zen: init_zen.clone(),
+            kai: init_kai.clone(),
         }));
 
         let mut tasks = Vec::new();
@@ -1332,6 +1360,10 @@ impl HaProxyHandle {
         tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(rec_cfg.interval_secs.max(1)));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut s3_pool = StickyHttpPool::new(init_s3.clone(), 3);
+            let mut enso_pool = StickyHttpPool::new(init_enso.clone(), 3);
+            let mut zen_pool = StickyHttpPool::new(init_zen.clone(), 3);
+            let mut kai_pool = StickyHttpPool::new(init_kai.clone(), 3);
             ticker.tick().await;
             loop {
                 tokio::select! {
@@ -1383,26 +1415,26 @@ impl HaProxyHandle {
                             }
                             rec_snap.write().unwrap().kv_master = kv_master;
                         }
-                        if let Some(s3_target) = pick_first_http(&rec_cfg.s3_hosts).await {
+                        if let Some(s3_target) = s3_pool.reconcile(&rec_cfg.s3_hosts).await {
                             if let Some(ref f) = s3_fwd {
                                 f.set_target(&s3_target);
                             }
                             rec_snap.write().unwrap().s3 = s3_target;
                         }
                         if let Some(ref f) = enso_fwd {
-                            if let Some(t) = pick_first_http(&rec_cfg.enso_hosts).await {
+                            if let Some(t) = enso_pool.reconcile(&rec_cfg.enso_hosts).await {
                                 f.set_target(&t);
                                 rec_snap.write().unwrap().enso = t;
                             }
                         }
                         if let Some(ref f) = zen_fwd {
-                            if let Some(t) = pick_first_http(&rec_cfg.zen_hosts).await {
+                            if let Some(t) = zen_pool.reconcile(&rec_cfg.zen_hosts).await {
                                 f.set_target(&t);
                                 rec_snap.write().unwrap().zen = t;
                             }
                         }
                         if let Some(ref f) = kai_fwd {
-                            if let Some(t) = pick_first_http(&rec_cfg.kai_hosts).await {
+                            if let Some(t) = kai_pool.reconcile(&rec_cfg.kai_hosts).await {
                                 f.set_target(&t);
                                 rec_snap.write().unwrap().kai = t;
                             }
@@ -1665,10 +1697,11 @@ mod tests {
         assert_eq!(d_obs.source, "kine-lease");
         assert_eq!(d_obs.target, d_boot.target);
 
-        // Simulated quorum loss INSIDE lease window holds last authoritative writer.
+        // Simulated quorum loss INSIDE lease window MUST also fail closed.
         let d_fb_ok = elector_ro.fallback(t0 + Duration::from_secs(5)).await;
-        assert_eq!(d_fb_ok.source, "fallback-held-in-lease");
-        assert_eq!(d_fb_ok.target, d_boot.target);
+        assert!(d_fb_ok.target.is_empty(), "expected fenced target on quorum loss, got {d_fb_ok:?}");
+        assert_eq!(d_fb_ok.source, "fenced-no-quorum");
+        assert!(d_fb_ok.degraded);
 
         // Simulated quorum loss AFTER lease expiry MUST fail closed.
         let d_fb_exp = elector_ro.fallback(t0 + Duration::from_secs(20)).await;
@@ -1740,5 +1773,19 @@ mod tests {
         let _ = tx.send(true);
         let _ = srv.await;
         hold_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sticky_http_pool_hysteresis_prevents_transient_flapping() {
+        let mut pool = StickyHttpPool::new("127.0.0.1:1".into(), 3);
+        let peers = vec!["127.0.0.1:1".into()];
+        // First 2 failures must hold current target (no spurious transition).
+        assert_eq!(pool.reconcile(&peers).await.as_deref(), Some("127.0.0.1:1"));
+        assert_eq!(pool.consecutive_failures, 1);
+        assert_eq!(pool.reconcile(&peers).await.as_deref(), Some("127.0.0.1:1"));
+        assert_eq!(pool.consecutive_failures, 2);
+        // 3rd consecutive failure reaches threshold and attempts failover.
+        assert_eq!(pool.reconcile(&peers).await, None);
+        assert_eq!(pool.consecutive_failures, 3);
     }
 }
