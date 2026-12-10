@@ -69,7 +69,11 @@ pub fn maybe_spawn_target_runner() -> Option<TargetRunnerGuard> {
 
     let handle = tokio::spawn(async move {
         let id = loop {
-            if let Some(active) = me::effective_identity() {
+            if let Some(active) = tokio::task::spawn_blocking(me::effective_identity)
+                .await
+                .ok()
+                .flatten()
+            {
                 break active;
             }
             tokio::time::sleep(Duration::from_secs(15)).await;

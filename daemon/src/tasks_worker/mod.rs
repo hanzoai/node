@@ -649,7 +649,12 @@ impl TasksWorker {
                     continue;
                 }
 
-                let Some(tok) = me.active_token() else {
+                let tok_worker = Arc::clone(&me);
+                let Some(tok) = tokio::task::spawn_blocking(move || tok_worker.active_token())
+                    .await
+                    .ok()
+                    .flatten()
+                else {
                     me.state.lock().unwrap().linked = false;
                     registered = false;
                     tokio::select! {
@@ -676,7 +681,12 @@ impl TasksWorker {
                     _ = me.wake_notify.notified() => {}
                     _ = me.idle_notify.notified() => {}
                     _ = hb_tick.tick() => {
-                        if let Some(t) = me.active_token() {
+                        let hb_worker = Arc::clone(&me);
+                        if let Some(t) = tokio::task::spawn_blocking(move || hb_worker.active_token())
+                            .await
+                            .ok()
+                            .flatten()
+                        {
                             let _ = me.heartbeat_only(&t).await;
                         }
                     }

@@ -44,7 +44,7 @@ steward = { path = "../chain/steward" }
 hanzo-chain = { path = "../chain", optional = true }
 # ZAP-HTTP frames and the router envelope.
 zaphttp = { path = "../zap" }
-tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "process", "signal", "time", "sync", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "process", "signal", "time", "sync", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml = "0.9"
