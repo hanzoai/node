@@ -2420,23 +2420,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fjall"
-version = "3.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e98f7212d748b723dcfbd43d5f166958945ad2c05ad4537fb99bcda42ad8a96"
-dependencies = [
- "byteorder-lite",
- "byteview",
- "dashmap",
- "flume",
- "log",
- "lsm-tree",
- "lz4_flex",
- "tempfile",
- "xxhash-rust",
-]
-
-[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2958,7 +2941,6 @@ dependencies = [
  "dev-orchestrator",
  "dev-protocol",
  "dirs",
- "fjall",
  "hanzo-chain",
  "hanzo-gen 0.2.0",
  "hanzo-identity",
@@ -2980,6 +2962,7 @@ dependencies = [
  "tree-sitter",
  "ureq",
  "wtransport",
+ "zapdb",
  "zaphttp",
 ]
 
@@ -4027,7 +4010,6 @@ dependencies = [
  "blst",
  "bs58",
  "chacha20poly1305",
- "fjall",
  "k256",
  "libc",
  "lux-consensus",
@@ -4042,6 +4024,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sha3 0.10.9",
+ "zapdb",
  "zstd",
 ]
 
@@ -8006,6 +7989,22 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "zapdb"
+version = "3.1.13"
+source = "git+https://github.com/lux-rs/zapdb.git?tag=v3.1.13#01da350eb84e817df27b88b82ee640862ed595eb"
+dependencies = [
+ "byteorder-lite",
+ "byteview",
+ "dashmap",
+ "flume",
+ "log",
+ "lsm-tree",
+ "lz4_flex",
+ "tempfile",
+ "xxhash-rust",
 ]
 
 [[package]]

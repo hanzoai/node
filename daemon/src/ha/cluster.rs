@@ -2388,7 +2388,7 @@ impl StorageBackend for Arc<QuasarBackend> {
         let (_, current_revision, _, compact_revision) = self.store.meta();
         BackendStatus {
             backend: "quasar".to_string(),
-            storage_engine: "fjall-3".to_string(),
+            storage_engine: "zapdb-3".to_string(),
             node_id: self.cfg.node_id.clone(),
             writer_id,
             has_quorum,

@@ -1,11 +1,11 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! In-memory MVCC B-tree index backed by Fjall v3 (`fjall/`).
+//! In-memory MVCC B-tree index backed by ZAPDB v3 (`zapdb/`).
 //! Semantics match `pkg/drivers/quasar/store.go` with atomic LSM compaction.
 
 use crate::ha::backend::{key_in_range, BackendError, Event, EventBatch, KeyValue};
-use crate::ha::fjall_store::FjallWal;
+use crate::ha::zapdb_store::ZapdbWal;
 use crate::ha::wal::ReplayStats;
 use crate::ha::zap::{SnapshotData, SyncResp, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY};
 use std::collections::BTreeMap;
@@ -90,7 +90,7 @@ pub struct MvccStore {
     term: AtomicU64,
     last_entry_term: AtomicU64,
     closed: AtomicBool,
-    wal: FjallWal,
+    wal: ZapdbWal,
     notify_tx: watch::Sender<i64>,
     pub replay_stats: ReplayStats,
 }
@@ -106,7 +106,7 @@ impl MvccStore {
         let mut term: u64 = 0;
         let mut last_entry_term: u64 = 0;
 
-        let wal = FjallWal::open(dir, sync_writes)?;
+        let wal = ZapdbWal::open(dir, sync_writes)?;
         let (snap, replay_stats) = wal.replay()?;
         if snap.current_revision > 0 || !snap.floor_entries.is_empty() || !snap.log_entries.is_empty() || snap.term > 0 {
             load_snapshot_into(
@@ -390,7 +390,7 @@ impl MvccStore {
         if !log_to_apply.is_empty() {
             self.wal
                 .append_records(&log_to_apply, max_term, expected_rev, next_last_term)
-                .map_err(|e| BackendError::Internal(format!("quasar fjall append: {e}")))?;
+                .map_err(|e| BackendError::Internal(format!("quasar zapdb append: {e}")))?;
         }
 
         let applied_entry = !log_to_apply.is_empty();
@@ -419,7 +419,7 @@ impl MvccStore {
         if let Some((crev, promoted_floor, removed_floor_keys)) = compact_plan {
             self.wal
                 .compact_prune(crev, &promoted_floor, &removed_floor_keys)
-                .map_err(|e| BackendError::Internal(format!("quasar fjall compact_prune: {e}")))?;
+                .map_err(|e| BackendError::Internal(format!("quasar zapdb compact_prune: {e}")))?;
         }
         drop(_cguard);
 
@@ -433,7 +433,7 @@ impl MvccStore {
         let _cguard = self.commit_mu.lock().unwrap();
         self.wal
             .install_snapshot(snap)
-            .map_err(|e| BackendError::Internal(format!("quasar fjall install_snapshot: {e}")))?;
+            .map_err(|e| BackendError::Internal(format!("quasar zapdb install_snapshot: {e}")))?;
 
         let cur_rev = {
             let mut inner = self.inner.write().unwrap();

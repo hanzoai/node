@@ -50,9 +50,9 @@ use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use fjall::{Database, Keyspace, PersistMode};
+use zapdb::{Database, Keyspace, PersistMode};
 
-use crate::storage::{fjall_err, fjall_sibling, legacy_backup, open_db, open_keyspace, sync_parent};
+use crate::storage::{zapdb_err, zapdb_sibling, legacy_backup, open_db, open_keyspace, sync_parent};
 
 use lux_consensus::cert::{NodeId, QuorumCert, Vote};
 use lux_consensus::finality::{Finality, Position};
@@ -202,7 +202,7 @@ struct Held {
     index: BTreeMap<u64, Id>,
 }
 
-/// The certificates this node accepted blocks on, durable (Fjall v3).
+/// The certificates this node accepted blocks on, durable (ZAPDB v3).
 pub struct Ledger {
     held: Mutex<Held>,
 }
@@ -210,15 +210,16 @@ pub struct Ledger {
 impl Ledger {
     /// Open the ledger at `path`, reading back what is already there.
     ///
-    /// Backed by `<path>.fjall` (`certs` keyspace). If a legacy flat file exists
-    /// at `path` and `<path>.fjall` does not, valid records are auto-imported
+    /// Backed by `<path>.zapdb` (`certs` keyspace). If a legacy flat file exists
+    /// at `path` and `<path>.zapdb` does not, valid records are auto-imported
     /// (preserving torn-tail truncation and mid-file corruption rejection) and
-    /// the legacy file is renamed to `<path>.pre-fjall`.
+    /// the legacy file is renamed to `<path>.pre-zapdb`.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Ledger> {
         let path = path.as_ref();
-        let db_path = fjall_sibling(path);
+        let db_path = zapdb_sibling(path);
+        crate::storage::migrate_legacy_fjall(&db_path)?;
 
-        // Parse & validate legacy flat file before creating the Fjall DB.
+        // Parse & validate legacy flat file before creating the ZAPDB.
         let legacy: Option<Vec<(u64, Id, Vec<u8>)>> = if !db_path.exists() && path.exists() {
             let file = File::open(path)?;
             let size = file.metadata()?.len();
@@ -259,8 +260,8 @@ impl Ledger {
                     val.extend_from_slice(cert);
                     batch.insert(&certs, height.to_be_bytes(), val);
                 }
-                batch.commit().map_err(fjall_err)?;
-                db.persist(PersistMode::SyncAll).map_err(fjall_err)?;
+                batch.commit().map_err(zapdb_err)?;
+                db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
             }
             std::fs::rename(path, legacy_backup(path))?;
             let _ = sync_parent(path);
@@ -268,7 +269,7 @@ impl Ledger {
 
         let mut index: BTreeMap<u64, Id> = BTreeMap::new();
         for guard in certs.iter() {
-            let (k, v) = guard.into_inner().map_err(fjall_err)?;
+            let (k, v) = guard.into_inner().map_err(zapdb_err)?;
             let h_arr: [u8; 8] = k
                 .as_ref()
                 .try_into()
@@ -326,8 +327,8 @@ impl Ledger {
             val.extend_from_slice(cert_bytes);
             batch.insert(&held.certs, height.to_be_bytes(), val);
         }
-        batch.commit().map_err(fjall_err)?;
-        held.db.persist(PersistMode::SyncData).map_err(fjall_err)?;
+        batch.commit().map_err(zapdb_err)?;
+        held.db.persist(PersistMode::SyncData).map_err(zapdb_err)?;
         for (height, block, _) in staged {
             held.index.insert(height, block);
         }

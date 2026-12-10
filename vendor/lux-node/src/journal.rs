@@ -1,20 +1,20 @@
 //! What this validator has already signed, on disk, before it signs it.
 //!
-//! Backed by Fjall v3 (`<path>.fjall`, `votes` keyspace) with `PersistMode::SyncAll`
+//! Backed by ZAPDB v3 (`<path>.zapdb`, `votes` keyspace) with `PersistMode::SyncAll`
 //! on every [`Journal::admit`] and native exclusive database locking so a second
 //! opener is refused with `WouldBlock`. Automatically imports legacy flat vote
-//! journals on first open and preserves them as `<path>.pre-fjall`.
+//! journals on first open and preserves them as `<path>.pre-zapdb`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-use fjall::{Database, Keyspace, PersistMode};
+use zapdb::{Database, Keyspace, PersistMode};
 use lux_consensus::finality::VOTE_MESSAGE_LEN;
 use lux_consensus::vote::Slot;
 
-use crate::storage::{fjall_err, fjall_sibling, legacy_backup, open_db, open_keyspace, sync_parent};
+use crate::storage::{zapdb_err, zapdb_sibling, legacy_backup, open_db, open_keyspace, sync_parent};
 
 /// One entry: the exact bytes signed, and nothing else.
 pub const ENTRY: usize = VOTE_MESSAGE_LEN;
@@ -65,16 +65,17 @@ pub struct Journal {
 impl Journal {
     /// Open the journal at `path`, replaying what is already there.
     ///
-    /// Backed by `<path>.fjall` (`votes` keyspace). If a legacy flat file exists
-    /// at `path` and `<path>.fjall` does not, its valid whole entries are
+    /// Backed by `<path>.zapdb` (`votes` keyspace). If a legacy flat file exists
+    /// at `path` and `<path>.zapdb` does not, its valid whole entries are
     /// atomically imported (dropping any torn tail and refusing conflicting
     /// statements at the same slot) and the legacy file is renamed to
-    /// `<path>.pre-fjall`.
+    /// `<path>.pre-zapdb`.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Journal> {
         let path = path.as_ref();
-        let db_path = fjall_sibling(path);
+        let db_path = zapdb_sibling(path);
+        crate::storage::migrate_legacy_fjall(&db_path)?;
 
-        // Parse & validate legacy flat file before creating the Fjall DB.
+        // Parse & validate legacy flat file before creating the ZAPDB.
         let legacy_entries: Option<Vec<Box<[u8]>>> = if !db_path.exists() && path.exists() {
             let mut file = File::open(path)?;
             let mut raw = Vec::new();
@@ -117,8 +118,8 @@ impl Journal {
                 for (idx, entry) in entries.iter().enumerate() {
                     batch.insert(&votes, (idx as u64).to_be_bytes(), entry.as_ref());
                 }
-                batch.commit().map_err(fjall_err)?;
-                db.persist(PersistMode::SyncAll).map_err(fjall_err)?;
+                batch.commit().map_err(zapdb_err)?;
+                db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
             }
             std::fs::rename(path, legacy_backup(path))?;
             let _ = sync_parent(path);
@@ -127,7 +128,7 @@ impl Journal {
         let mut said: BTreeMap<Slot, Box<[u8]>> = BTreeMap::new();
         let mut next_seq: u64 = 0;
         for guard in votes.iter() {
-            let (k, v) = guard.into_inner().map_err(fjall_err)?;
+            let (k, v) = guard.into_inner().map_err(zapdb_err)?;
             if let Ok(arr) = <[u8; 8]>::try_from(k.as_ref()) {
                 let seq = u64::from_be_bytes(arr);
                 next_seq = next_seq.max(seq.saturating_add(1));
@@ -196,7 +197,7 @@ impl Journal {
             .and_then(|()| self.db.persist(PersistMode::SyncAll))
         {
             self.broken = true;
-            return Err(Refused::NotDurable(fjall_err(e)));
+            return Err(Refused::NotDurable(zapdb_err(e)));
         }
         self.next_seq = seq.saturating_add(1);
         self.said.insert(slot, message.into());

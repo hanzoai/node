@@ -1,7 +1,7 @@
 // Copyright (C) 2019-2026, Lux Industries, Inc. All rights reserved.
 // See the file LICENSE for licensing terms.
 
-//! The heights this node accepted without a certificate, kept on disk via Fjall v3.
+//! The heights this node accepted without a certificate, kept on disk via ZAPDB v3.
 //!
 //! An RLP import accepts blocks no quorum spoke about. A node holding them may
 //! serve them, and may not build or sign on top of them until a peer's
@@ -13,9 +13,9 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use fjall::{Database, Keyspace, PersistMode};
+use zapdb::{Database, Keyspace, PersistMode};
 
-use crate::storage::{fjall_err, fjall_sibling, legacy_backup, open_db, open_keyspace, sync_parent};
+use crate::storage::{zapdb_err, zapdb_sibling, legacy_backup, open_db, open_keyspace, sync_parent};
 
 /// The largest legacy file this reads back. A height is at most twenty digits.
 const LARGEST: u64 = 32;
@@ -29,7 +29,7 @@ struct Store {
 
 enum Backing {
     Memory,
-    Fjall {
+    Zapdb {
         db_path: PathBuf,
         store: Mutex<Option<Store>>,
     },
@@ -53,14 +53,15 @@ impl Gate {
 
     /// The gate kept at `path`, as it was left, on a chain whose tip is `tip`.
     ///
-    /// Backed by `<path>.fjall` (`gate` keyspace, `PersistMode::SyncAll`).
+    /// Backed by `<path>.zapdb` (`gate` keyspace, `PersistMode::SyncAll`).
     /// Automatically imports a legacy flat file at `path` on first open and
-    /// preserves it as `<path>.pre-fjall`.
+    /// preserves it as `<path>.pre-zapdb`.
     pub fn open(path: impl Into<PathBuf>, tip: u64) -> io::Result<Gate> {
         let path = path.into();
-        let db_path = fjall_sibling(&path);
+        let db_path = zapdb_sibling(&path);
+        crate::storage::migrate_legacy_fjall(&db_path)?;
 
-        // Validate and stage legacy flat file before creating the Fjall DB so
+        // Validate and stage legacy flat file before creating the ZAPDB so
         // corrupt legacy files are refused without leaving a partial DB.
         let legacy_from = if !db_path.exists() {
             match File::open(&path) {
@@ -84,7 +85,7 @@ impl Gate {
 
         if !db_path.exists() && legacy_from.is_none() {
             return Ok(Gate {
-                backing: Backing::Fjall { db_path, store: Mutex::new(None) },
+                backing: Backing::Zapdb { db_path, store: Mutex::new(None) },
                 held: Mutex::new(None),
             });
         }
@@ -93,13 +94,13 @@ impl Gate {
         let gate = open_keyspace(&db, KS_GATE)?;
 
         if let Some(from) = legacy_from {
-            gate.insert(KEY_FROM, format!("{from}\n").as_bytes()).map_err(fjall_err)?;
-            db.persist(PersistMode::SyncAll).map_err(fjall_err)?;
+            gate.insert(KEY_FROM, format!("{from}\n").as_bytes()).map_err(zapdb_err)?;
+            db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
             std::fs::rename(&path, legacy_backup(&path))?;
             let _ = sync_parent(&path);
         }
 
-        let held = match gate.get(KEY_FROM).map_err(fjall_err)? {
+        let held = match gate.get(KEY_FROM).map_err(zapdb_err)? {
             Some(bytes) => {
                 let text = std::str::from_utf8(bytes.as_ref()).map_err(|_| {
                     io::Error::new(
@@ -119,7 +120,7 @@ impl Gate {
         };
 
         Ok(Gate {
-            backing: Backing::Fjall { db_path, store: Mutex::new(Some(Store { db, gate })) },
+            backing: Backing::Zapdb { db_path, store: Mutex::new(Some(Store { db, gate })) },
             held: Mutex::new(held),
         })
     }
@@ -147,7 +148,7 @@ impl Gate {
         if was.map(|(f, _)| f) != Some(now.0) {
             match &self.backing {
                 Backing::Memory => {}
-                Backing::Fjall { db_path, store } => {
+                Backing::Zapdb { db_path, store } => {
                     let mut guard = store.lock().expect("gate store lock");
                     if guard.is_none() {
                         let db = open_db(db_path)?;
@@ -157,8 +158,8 @@ impl Gate {
                     let st = guard.as_ref().unwrap();
                     st.gate
                         .insert(KEY_FROM, format!("{}\n", now.0).as_bytes())
-                        .map_err(fjall_err)?;
-                    st.db.persist(PersistMode::SyncAll).map_err(fjall_err)?;
+                        .map_err(zapdb_err)?;
+                    st.db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
                 }
                 #[cfg(test)]
                 Backing::Failing => {
@@ -177,11 +178,11 @@ impl Gate {
         }
         match &self.backing {
             Backing::Memory => {}
-            Backing::Fjall { store, .. } => {
+            Backing::Zapdb { store, .. } => {
                 let guard = store.lock().expect("gate store lock");
                 if let Some(st) = guard.as_ref() {
-                    st.gate.remove(KEY_FROM).map_err(fjall_err)?;
-                    st.db.persist(PersistMode::SyncAll).map_err(fjall_err)?;
+                    st.gate.remove(KEY_FROM).map_err(zapdb_err)?;
+                    st.db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
                 }
             }
             #[cfg(test)]
@@ -240,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_flat_gate_auto_migrates_to_fjall() {
+    fn a_legacy_flat_gate_auto_migrates_to_zapdb() {
         let dir = scratch("migrate");
         let path = dir.join("uncertified");
         std::fs::write(&path, "7\n").expect("legacy");
@@ -248,7 +249,7 @@ mod tests {
         assert_eq!(gate.held(), Some((7, 15)));
         assert!(!path.exists());
         assert!(legacy_backup(&path).exists());
-        assert!(fjall_sibling(&path).exists());
+        assert!(zapdb_sibling(&path).exists());
         drop(gate);
         assert_eq!(Gate::open(&path, 20).expect("reopen").held(), Some((7, 20)));
         let _ = std::fs::remove_dir_all(&dir);

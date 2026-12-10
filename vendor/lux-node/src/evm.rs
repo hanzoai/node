@@ -3120,8 +3120,8 @@ mod durable {
     }
 
     fn read_all_records(dir: &std::path::Path, keyspace: &str) -> Vec<(u64, Vec<u8>)> {
-        let db = fjall::Database::builder(dir.join("evm.fjall")).open().expect("open evm.fjall");
-        let ks = db.keyspace(keyspace, fjall::KeyspaceCreateOptions::default).expect("ks");
+        let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("open evm.zapdb");
+        let ks = db.keyspace(keyspace, zapdb::KeyspaceCreateOptions::default).expect("ks");
         let mut out = Vec::new();
         for g in ks.iter() {
             let (k, v) = g.into_inner().expect("kv");
@@ -3151,7 +3151,7 @@ mod durable {
 
         let c = Evm::open(genesis(), &dir).expect("reopen");
         assert_eq!(c.last_accepted(), head, "the torn record was never accepted");
-        assert!(dir.join("blocks.pre-fjall").exists(), "legacy migrated");
+        assert!(dir.join("blocks.pre-zapdb").exists(), "legacy migrated");
         let next = land(&c, &[raw_transfer(3, c.chain_id(), who(9), U256::from(1u64))]);
         drop(c);
 
@@ -3167,7 +3167,7 @@ mod durable {
         let head = land(&c, &[raw_transfer(0, c.chain_id(), who(9), U256::from(1u64))]);
         drop(c);
 
-        // Append a zeroed final record in evm.fjall.
+        // Append a zeroed final record in evm.zapdb.
         {
             let mut l = Ledger::open(&dir).expect("ledger");
             let mut scan = l.blocks.scan().expect("scan");
@@ -3209,16 +3209,16 @@ mod durable {
         assert!(c.lock().ledger.blocks.loose().is_some(), "the run is marked");
         drop(c);
 
-        // Overwrite records 4 & 5 in evm.fjall with zeros.
+        // Overwrite records 4 & 5 in evm.zapdb with zeros.
         {
-            let db = fjall::Database::builder(dir.join("evm.fjall")).open().expect("db");
-            let ks = db.keyspace("blocks", fjall::KeyspaceCreateOptions::default).expect("ks");
+            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
+            let ks = db.keyspace("blocks", zapdb::KeyspaceCreateOptions::default).expect("ks");
             let keys: Vec<Vec<u8>> = ks.iter().map(|g| g.key().unwrap().to_vec()).collect();
             assert_eq!(keys.len(), 5);
             for k in &keys[3..] {
                 ks.insert(k.as_slice(), &[0u8; 32]).expect("zero tail");
             }
-            db.persist(fjall::PersistMode::SyncAll).expect("persist");
+            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
         }
 
         let c = Evm::open(genesis(), &dir).expect("reopen");
@@ -3246,12 +3246,12 @@ mod durable {
         assert_eq!((c.last_accepted(), c.height()), (tip, 3));
         drop(c);
         {
-            let db = fjall::Database::builder(dir.join("evm.fjall")).open().expect("db");
-            let ks = db.keyspace("blocks", fjall::KeyspaceCreateOptions::default).expect("ks");
+            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
+            let ks = db.keyspace("blocks", zapdb::KeyspaceCreateOptions::default).expect("ks");
             let mut b1 = ks.get(0u64.to_be_bytes()).unwrap().unwrap().to_vec();
             b1[0] = 0x00;
             ks.insert(0u64.to_be_bytes(), b1).expect("damage block 1");
-            db.persist(fjall::PersistMode::SyncAll).expect("persist");
+            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
         }
         let refused = Evm::open(genesis(), &dir).err().expect("refused");
         assert!(refused.contains("block 1 is not a block"), "{refused}");
@@ -3268,12 +3268,12 @@ mod durable {
         }
         drop(c);
         {
-            let db = fjall::Database::builder(dir.join("evm.fjall")).open().expect("db");
-            let ks = db.keyspace("blocks", fjall::KeyspaceCreateOptions::default).expect("ks");
+            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
+            let ks = db.keyspace("blocks", zapdb::KeyspaceCreateOptions::default).expect("ks");
             let mut b1 = ks.get(0u64.to_be_bytes()).unwrap().unwrap().to_vec();
             b1[0] = 0x00;
             ks.insert(0u64.to_be_bytes(), b1).expect("damage block 1");
-            db.persist(fjall::PersistMode::SyncAll).expect("persist");
+            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
         }
 
         let refused = Evm::open(genesis(), &dir).err().expect("refused");
@@ -3350,7 +3350,7 @@ mod durable {
 
         let c = Evm::open(genesis(), &dir).expect("open");
         assert_eq!(c.last_accepted(), lived.last_accepted());
-        assert!(dir.join("blocks.pre-fjall").exists(), "legacy blocks migrated");
+        assert!(dir.join("blocks.pre-zapdb").exists(), "legacy blocks migrated");
         forget(&c);
         assert_eq!(picture(&c, &hashes), picture(&lived, &hashes));
         drop(c);
@@ -3378,13 +3378,13 @@ mod durable {
 
         // Keep the first record, replace the second with garbage, drop the rest.
         {
-            let db = fjall::Database::builder(dir.join("evm.fjall")).open().expect("db");
-            let ks = db.keyspace("receipts", fjall::KeyspaceCreateOptions::default).expect("ks");
+            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
+            let ks = db.keyspace("receipts", zapdb::KeyspaceCreateOptions::default).expect("ks");
             for (at, _) in &good[1..] {
                 ks.remove(at.to_be_bytes()).expect("remove");
             }
             ks.insert(good[1].0.to_be_bytes(), &[0xc2, 0xc0, 0xc0]).expect("damage");
-            db.persist(fjall::PersistMode::SyncAll).expect("persist");
+            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
         }
 
         let c = Evm::open(genesis(), &dir).expect("reopen");

@@ -210,7 +210,7 @@ async fn serve_metrics_http(ln: TcpListener, backend: Arc<dyn StorageBackend>) {
                     let json = serde_json::json!({
                         "ok": st.has_quorum,
                         "backend": st.backend,
-                        "storage_engine": if st.storage_engine.is_empty() { "fjall-3" } else { st.storage_engine.as_str() },
+                        "storage_engine": if st.storage_engine.is_empty() { "zapdb-3" } else { st.storage_engine.as_str() },
                         "node_id": st.node_id,
                         "writer_id": st.writer_id,
                         "has_quorum": st.has_quorum,

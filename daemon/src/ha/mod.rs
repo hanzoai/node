@@ -10,7 +10,7 @@ pub mod cluster;
 pub mod etcd_proto;
 pub mod kine;
 pub mod store;
-pub mod fjall_store;
+pub mod zapdb_store;
 pub mod wal;
 pub mod zap;
 

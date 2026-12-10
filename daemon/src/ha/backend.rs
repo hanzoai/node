@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendKind {
-    Fjall,
+    Zapdb,
     Quasar,
     Base,
 }
@@ -17,7 +17,7 @@ impl BackendKind {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "quasar" => Ok(Self::Quasar),
-            "fjall" | "fjall-3" => Ok(Self::Fjall),
+            "zapdb" | "zapdb-3" | "fjall" | "fjall-3" => Ok(Self::Zapdb),
             "base" | "hanzo-base" => Ok(Self::Base),
             other => Err(format!("unsupported HA storage backend: {other}")),
         }
@@ -25,7 +25,7 @@ impl BackendKind {
 
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Fjall => "fjall",
+            Self::Zapdb => "zapdb",
             Self::Quasar => "quasar",
             Self::Base => "base",
         }
@@ -33,7 +33,7 @@ impl BackendKind {
 
     pub fn storage_engine(&self) -> &'static str {
         match self {
-            Self::Fjall | Self::Quasar => "fjall-3",
+            Self::Zapdb | Self::Quasar => "zapdb-3",
             Self::Base => "base",
         }
     }
