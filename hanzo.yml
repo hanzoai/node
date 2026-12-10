@@ -2,22 +2,23 @@
 # triggers and an import of hanzoai/ci.
 
 test:
-  # Locked, so the gate resolves the same tree the Dockerfile does.
-  # lux-node and lux-evm are locked to public luxfi mirrors, so Cargo's libgit2
-  # fetch works without a git CLI credential or an SSH -> HTTPS rewrite.
+  # All locked git dependencies are public. Do not inherit workstation
+  # HTTPS -> SSH rewrites or depend on an interactive SSH agent on CI runners.
+  # Keep the test environment scoped to this gate and leave runner config alone.
   - name: build
     run: |
       set -e
-      if [ -n "${GIT_TOKEN:-}" ]; then
-        cfg="${RUNNER_TEMP:-/tmp}/gitconfig-cargo"
-        [ -n "${GIT_CONFIG_GLOBAL:-}" ] && [ -f "$GIT_CONFIG_GLOBAL" ] && cp "$GIT_CONFIG_GLOBAL" "$cfg" || : > "$cfg"
-        GIT_CONFIG_GLOBAL="$cfg" git config --global --add \
-          url."https://x-access-token:${GIT_TOKEN}@github.com/".insteadOf "ssh://git@github.com/"
-        export GIT_CONFIG_GLOBAL="$cfg" GIT_CONFIG_NOSYSTEM=1
-      fi
+      cfg=$(mktemp "${RUNNER_TEMP:-/tmp}/hanzo-node-git.XXXXXX")
+      trap 'rm -f "$cfg"' EXIT
+      export GIT_CONFIG_GLOBAL="$cfg" GIT_CONFIG_NOSYSTEM=1
+      export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_TERMINAL_PROMPT=0
+      git config --global --add url.https://github.com/.insteadOf ssh://git@github.com/
+      git config --global --add url.https://github.com/.insteadOf git@github.com:
       cargo build --release --locked
       test -s target/release/hanzod
       test -s target/release/hanzo-chain
+      # Compilation alone is not a test of the research security boundary.
+      cargo test --release --locked -p hanzod --bin hanzod research::tests
 
   # A validator that cannot state its own identity cannot join a committee, so
   # the smoke is: publish a line, then answer for the chain it was issued.

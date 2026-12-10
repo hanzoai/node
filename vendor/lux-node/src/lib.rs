@@ -58,6 +58,7 @@ pub mod relay;
 pub mod rpc;
 pub mod run;
 pub mod spec;
+pub(crate) mod storage;
 pub mod validators;
 pub mod vm;
 pub mod wire;
