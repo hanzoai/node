@@ -72,6 +72,7 @@ impl KineAdapter {
 
         let router = tonic::transport::Server::builder()
             .tcp_nodelay(true)
+            .http2_adaptive_window(Some(true))
             .http2_keepalive_interval(Some(Duration::from_secs(30)))
             .http2_keepalive_timeout(Some(Duration::from_secs(20)))
             .add_service(KvServer::new(Arc::clone(&self)))
@@ -890,16 +891,22 @@ impl WatchStreamSender {
                 max_rev = max_rev.max(entry.rev);
             }
             let now = Instant::now();
-            if min_rev > 0 && min_rev == max_rev {
-                let notify_rev = if current_rev > 0 {
-                    min_rev.min(current_rev)
-                } else {
-                    min_rev
-                };
+            if current_rev > 0 {
+                // Advance every tracked watch to at least current_rev so k8s WatchProgressRequest
+                // never receives a stale revision when writes happened on unrelated prefixes.
+                let notify_rev = max_rev.max(current_rev);
                 for entry in map.values_mut() {
+                    if notify_rev > entry.rev {
+                        entry.rev = notify_rev;
+                    }
                     entry.at = now;
                 }
                 (Some(notify_rev), Vec::new())
+            } else if min_rev > 0 && min_rev == max_rev {
+                for entry in map.values_mut() {
+                    entry.at = now;
+                }
+                (Some(min_rev), Vec::new())
             } else {
                 let mut out = Vec::new();
                 for &id in progress_ids {
@@ -907,13 +914,8 @@ impl WatchStreamSender {
                         if entry.rev <= 0 {
                             continue;
                         }
-                        let notify_rev = if current_rev > 0 {
-                            entry.rev.min(current_rev)
-                        } else {
-                            entry.rev
-                        };
                         entry.at = now;
-                        out.push((id, notify_rev));
+                        out.push((id, entry.rev));
                     }
                 }
                 (None, out)

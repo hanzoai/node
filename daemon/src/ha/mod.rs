@@ -201,6 +201,26 @@ impl HaConfig {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
         let endpoint_override = str_opt(&["HANZO_HA_ENDPOINT", "HANZO_KINE_ENDPOINT"], "endpoint");
+        let (node_id, quasar_listen, peers, quorum) = if let Some(ref ep) = endpoint_override {
+            if let Ok(parsed) = parse_quasar_dsn(ep) {
+                let p_str = parsed
+                    .peers
+                    .iter()
+                    .map(|p| format!("{}@{}", p.id, p.addr))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (
+                    if parsed.node_id.is_empty() { node_id } else { parsed.node_id },
+                    if parsed.listen_addr.is_empty() { quasar_listen } else { parsed.listen_addr },
+                    if p_str.is_empty() { peers } else { p_str },
+                    parsed.quorum as u32,
+                )
+            } else {
+                (node_id, quasar_listen, peers, quorum)
+            }
+        } else {
+            (node_id, quasar_listen, peers, quorum)
+        };
 
         Self {
             disabled,
@@ -513,6 +533,106 @@ mod tests {
     fn free_addr() -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn watch_progress_advances_across_unrelated_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("quasar://{}?node-id=prog-test&sync=false", dir.path().display());
+        let qcfg = parse_quasar_dsn(&dsn).unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(QuasarBackend::open(qcfg).await.unwrap());
+        let adapter = KineAdapter::new(Arc::clone(&backend));
+        let handle = adapter.serve("127.0.0.1:0", "0").await.unwrap();
+        let endpoint = format!("http://{}", handle.grpc_addr);
+        let ch = tonic::transport::Endpoint::from_shared(endpoint).unwrap().connect().await.unwrap();
+
+        let mut kv_client = tonic::client::Grpc::new(ch.clone());
+        let mut watch_client = tonic::client::Grpc::new(ch);
+
+        // Open watch on /prefix-a/ with progress_notify=true
+        let (req_tx, req_rx) = tokio::sync::mpsc::channel::<etcd_proto::WatchRequest>(8);
+        let req_stream = tokio_stream::wrappers::ReceiverStream::new(req_rx);
+        watch_client.ready().await.unwrap();
+        let codec = tonic::codec::ProstCodec::<etcd_proto::WatchRequest, etcd_proto::WatchResponse>::default();
+        let mut resp_stream = watch_client
+            .streaming(
+                tonic::Request::new(req_stream),
+                tonic::codegen::http::uri::PathAndQuery::from_static("/etcdserverpb.Watch/Watch"),
+                codec,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+
+        req_tx
+            .send(etcd_proto::WatchRequest {
+                request_union: Some(etcd_proto::WatchRequestUnion::CreateRequest(
+                    etcd_proto::WatchCreateRequest {
+                        key: b"/prefix-a/".to_vec(),
+                        range_end: b"/prefix-a0".to_vec(),
+                        progress_notify: true,
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        let created = tokio::time::timeout(Duration::from_secs(3), resp_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(created.created);
+        let rev_before = created.header.unwrap().revision;
+
+        // Write to UNRELATED /prefix-b/ key
+        kv_client.ready().await.unwrap();
+        let put_codec = tonic::codec::ProstCodec::<etcd_proto::PutRequest, etcd_proto::PutResponse>::default();
+        let put_resp = kv_client
+            .unary(
+                tonic::Request::new(etcd_proto::PutRequest {
+                    key: b"/prefix-b/k1".to_vec(),
+                    value: b"v1".to_vec(),
+                    ..Default::default()
+                }),
+                tonic::codegen::http::uri::PathAndQuery::from_static("/etcdserverpb.KV/Put"),
+                put_codec,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        let rev_after = put_resp.header.unwrap().revision;
+        assert!(rev_after > rev_before);
+
+        // Request progress on the watch stream; must return >= rev_after, NOT stale rev_before
+        req_tx
+            .send(etcd_proto::WatchRequest {
+                request_union: Some(etcd_proto::WatchRequestUnion::ProgressRequest(
+                    etcd_proto::WatchProgressRequest {},
+                )),
+            })
+            .await
+            .unwrap();
+
+        let mut got_rev = 0i64;
+        for _ in 0..4 {
+            let msg = tokio::time::timeout(Duration::from_secs(3), resp_stream.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let r = msg.header.map_or(0, |h| h.revision);
+            if r >= rev_after {
+                got_rev = r;
+                break;
+            }
+        }
+        assert!(
+            got_rev >= rev_after,
+            "WatchProgressRequest returned stale rev {got_rev}, expected >= {rev_after}"
+        );
+        handle.stop().await;
     }
 
     #[test]

@@ -1068,10 +1068,7 @@ impl QuasarBackend {
             let rec_clone = rec.clone();
             let tx_clone = tx.clone();
             tokio::spawn(async move {
-                let mut timeout = this.cfg.rpc_timeout;
-                if this.is_peer_failing(&peer.id) && timeout > Duration::from_secs(2) {
-                    timeout = Duration::from_secs(2);
-                }
+                let timeout = this.cfg.rpc_timeout.min(Duration::from_secs(2));
                 let res = this
                     .replicate_one_peer(&peer, term, prev_rev, prev_term, rec_clone, timeout)
                     .await;
