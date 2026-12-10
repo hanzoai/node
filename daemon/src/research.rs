@@ -241,6 +241,8 @@ pub struct Research {
     ledger: Arc<Ledger>,
     active: AtomicUsize,
     idle_notify: Arc<Notify>,
+    allow_workspace: bool,
+    cloud_api: String,
 }
 
 impl Research {
@@ -273,6 +275,8 @@ impl Research {
             ledger,
             active: AtomicUsize::new(0),
             idle_notify,
+            allow_workspace: std::env::var("HANZO_RESEARCH_ALLOW_WORKSPACE").as_deref() == Ok("1"),
+            cloud_api: DEFAULT_CLOUD_API.to_string(),
         }
     }
 
@@ -397,7 +401,8 @@ impl Research {
         let running = runs.iter().filter(|r| r.status == "running").count();
         json!({
             "ok": true,
-            "sandbox": if vm_bin.is_some() { "hanzo-vm" } else { "workspace" },
+            "sandbox": if vm_bin.is_some() { "hanzo-vm" } else if self.allow_workspace { "workspace" } else { "unavailable" },
+            "workspace_execution_enabled": self.allow_workspace,
             "hanzo_vm_available": vm_bin.is_some(),
             "hanzo_vm_bin": vm_bin.map(|p| p.display().to_string()),
             "runs_total": runs.len(),
@@ -420,6 +425,15 @@ impl Research {
             ));
         }
 
+        // Request parameters may never relax the daemon's execution or egress policy.
+        if req.sync_cloud {
+            validate_sync_destination(req.cloud_api.as_deref(), &self.cloud_api)?;
+        }
+        let vm_bin = select_research_runtime(
+            req.sandbox.as_deref(),
+            self.allow_workspace,
+            discover_hanzo_vm(),
+        )?;
         let _active_guard = self.hold_active_guard();
 
         let run_id = req
@@ -450,11 +464,6 @@ impl Research {
             .clamp(1, 86_400);
         let questions = req.questions.unwrap_or(1).max(1);
 
-        let vm_bin = if req.sandbox.as_deref() == Some("workspace") {
-            None
-        } else {
-            discover_hanzo_vm()
-        };
         let sandbox_kind = if vm_bin.is_some() {
             "hanzo-vm".to_string()
         } else {
@@ -573,14 +582,7 @@ impl Research {
             let bearer = bearer_override
                 .or_else(|| me::tokens().map(|(_, t)| t.access_token));
             if let Some(tok) = bearer {
-                let api = req
-                    .cloud_api
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(DEFAULT_CLOUD_API)
-                    .trim_end_matches('/')
-                    .to_string();
+                let api = self.cloud_api.clone();
                 let proj = req.project.clone();
                 let run_clone = record.clone();
                 let sync_res = tokio::task::spawn_blocking(move || {
@@ -696,6 +698,36 @@ async fn detect_git_head(workspace: &Path) -> String {
     }
 }
 
+fn validate_sync_destination(requested: Option<&str>, approved: &str) -> io::Result<()> {
+    if let Some(target) = requested {
+        if target.trim_end_matches('/') != approved.trim_end_matches('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "research sync destination is not approved by the daemon",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn select_research_runtime(
+    requested: Option<&str>,
+    allow_workspace: bool,
+    vm: Option<PathBuf>,
+) -> io::Result<Option<PathBuf>> {
+    match requested {
+        Some("workspace") if allow_workspace => Ok(None),
+        Some("workspace") => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace execution is disabled by daemon policy",
+        )),
+        None | Some("hanzo-vm") => vm.map(Some).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "isolated research runtime unavailable")
+        }),
+        Some(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown research runtime")),
+    }
+}
+
 async fn run_command_bounded(
     workspace: &Path,
     command: &str,
@@ -731,9 +763,8 @@ async fn run_command_bounded(
                     "budget exceeded: execution timed out after {max_secs}s inside hanzo-vm"
                 ));
             }
-            _ => {
-                // Fall through cleanly if hanzo-vm CLI does not expose `exec` subcommand on this host.
-            }
+            Ok(Ok(_)) => return Err("isolated research runtime refused execution (exit 2)".into()),
+            Ok(Err(e)) => return Err(format!("isolated research runtime failed to start: {e}")),
         }
     }
 
@@ -829,6 +860,8 @@ fn sync_to_cloud(
     blobs: &[(ArtifactDigest, Vec<u8>)],
 ) -> Result<(), String> {
     let auth_header = format!("Bearer {bearer}");
+    // Do not follow redirects carrying research data or authorization.
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
     for (art, bytes) in blobs {
         let payload = json!({
             "kind": art.kind,
@@ -837,7 +870,7 @@ fn sync_to_cloud(
             "git_sha": run.commit_sha,
             "content": base64::engine::general_purpose::STANDARD.encode(bytes),
         });
-        let mut req = ureq::post(&format!("{cloud_api}/v1/research/artifacts"))
+        let mut req = agent.post(&format!("{cloud_api}/v1/research/artifacts"))
             .timeout(Duration::from_secs(15))
             .set("Authorization", &auth_header)
             .set("Content-Type", "application/json");
@@ -877,7 +910,7 @@ fn sync_to_cloud(
             "notes": notes,
         }]
     });
-    let mut req = ureq::post(&format!("{cloud_api}/v1/research/runs"))
+    let mut req = agent.post(&format!("{cloud_api}/v1/research/runs"))
         .timeout(Duration::from_secs(15))
         .set("Authorization", &auth_header)
         .set("Content-Type", "application/json");
@@ -916,16 +949,46 @@ mod tests {
         assert!(hips.iter().any(|h| h["hip"] == "1403"));
     }
 
+    #[test]
+    fn research_runtime_policy_fails_closed() {
+        assert!(select_research_runtime(None, false, None).is_err());
+        assert!(select_research_runtime(Some("workspace"), false, None).is_err());
+        assert!(select_research_runtime(Some("unknown"), true, None).is_err());
+        assert!(select_research_runtime(Some("hanzo-vm"), true, None).is_err());
+        assert_eq!(select_research_runtime(Some("workspace"), true, None).unwrap(), None);
+        let vm = PathBuf::from("hanzo-vm");
+        assert_eq!(select_research_runtime(None, false, Some(vm.clone())).unwrap(), Some(vm));
+    }
+
+    #[test]
+    fn research_sync_destination_is_not_request_controlled() {
+        assert!(validate_sync_destination(None, DEFAULT_CLOUD_API).is_ok());
+        assert!(validate_sync_destination(Some("https://api.hanzo.ai/"), DEFAULT_CLOUD_API).is_ok());
+        assert!(validate_sync_destination(Some("https://api.hanzo.ai.attacker.invalid"), DEFAULT_CLOUD_API).is_err());
+        assert!(validate_sync_destination(Some("http://127.0.0.1:9000"), DEFAULT_CLOUD_API).is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_vm_never_executes_on_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let vm = dir.path().join("missing-hanzo-vm");
+        let result = run_command_bounded(dir.path(), "echo unsafe > host-executed", Some(&vm), 5).await;
+        assert!(result.is_err());
+        assert!(!dir.path().join("host-executed").exists());
+    }
+
     #[tokio::test]
     async fn durable_execution_hashes_artifacts_enforces_budget_and_syncs_cloud() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("runs.sqlite");
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
-        let research = Research::with_db_path(db.clone(), ledger.clone());
+        let mut research = Research::with_db_path(db.clone(), ledger.clone());
+        research.allow_workspace = true;
 
         // Start a mock Cloud /v1/research HTTP server capturing artifact & run uploads.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        research.cloud_api = format!("http://{addr}");
         let received = Arc::new(Mutex::new(Vec::<String>::new()));
         let rec_clone = received.clone();
         let srv = tokio::spawn(async move {
@@ -986,7 +1049,8 @@ mod tests {
         assert!(hits[2].starts_with("POST /v1/research/runs "));
 
         // Re-open Research on the same SQLite file to prove restart durability!
-        let reopened = Research::with_db_path(db, ledger.clone());
+        let mut reopened = Research::with_db_path(db, ledger.clone());
+        reopened.allow_workspace = true;
         let persisted = reopened.get_run("exp-do-001").unwrap().expect("persisted across restart");
         assert_eq!(persisted.artifacts, run.artifacts);
         assert!(persisted.cloud_synced);
