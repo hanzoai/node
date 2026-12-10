@@ -1,0 +1,795 @@
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! In-memory MVCC B-tree index backed by ZAPDB v3 (`zapdb/`).
+//! Semantics match `pkg/drivers/quasar/store.go` with atomic LSM compaction.
+
+use crate::ha::backend::{key_in_range, BackendError, Event, EventBatch, KeyValue};
+use crate::ha::zapdb_store::ZapdbWal;
+use crate::ha::wal::ReplayStats;
+use crate::ha::zap::{SnapshotData, SyncResp, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use tokio::sync::watch;
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub term: u64,
+    pub revision: i64,
+    pub key: String,
+    pub value: Option<Vec<u8>>,
+    pub create_revision: i64,
+    pub version: i64,
+    pub lease: i64,
+    pub created: bool,
+    pub deleted: bool,
+    pub prev: Option<Weak<Entry>>,
+}
+
+impl Entry {
+    pub fn to_key_value(&self, keys_only: bool) -> KeyValue {
+        KeyValue {
+            key: self.key.clone(),
+            value: if keys_only {
+                Vec::new()
+            } else {
+                self.value.clone().unwrap_or_default()
+            },
+            create_revision: self.create_revision,
+            mod_revision: self.revision,
+            version: self.version,
+            lease: self.lease,
+        }
+    }
+
+    pub fn to_wal_record(&self) -> WalRecord {
+        WalRecord {
+            rec_type: MSG_LOG_ENTRY,
+            term: self.term,
+            revision: self.revision,
+            create_revision: self.create_revision,
+            version: self.version,
+            lease: self.lease,
+            created: self.created,
+            deleted: self.deleted,
+            key: self.key.clone(),
+            value: self.value.clone(),
+            compact_revision: 0,
+        }
+    }
+
+    fn from_record(rec: &WalRecord, prev: Option<Weak<Entry>>) -> Arc<Self> {
+        Arc::new(Self {
+            term: rec.term,
+            revision: rec.revision,
+            key: rec.key.clone(),
+            value: rec.value.clone(),
+            create_revision: rec.create_revision,
+            version: rec.version,
+            lease: rec.lease,
+            created: rec.created,
+            deleted: rec.deleted,
+            prev,
+        })
+    }
+}
+
+struct StoreInner {
+    log: Vec<Arc<Entry>>,
+    keys: BTreeMap<String, Vec<Arc<Entry>>>,
+}
+
+pub struct MvccStore {
+    commit_mu: Mutex<()>,
+    inner: RwLock<StoreInner>,
+    current_revision: AtomicI64,
+    compact_revision: AtomicI64,
+    term: AtomicU64,
+    last_entry_term: AtomicU64,
+    closed: AtomicBool,
+    wal: ZapdbWal,
+    notify_tx: watch::Sender<i64>,
+    pub replay_stats: ReplayStats,
+}
+
+impl MvccStore {
+    pub fn open(dir: &Path, sync_writes: bool) -> io::Result<Arc<Self>> {
+        let mut inner = StoreInner {
+            log: Vec::new(),
+            keys: BTreeMap::new(),
+        };
+        let mut cur_rev: i64 = 0;
+        let mut compact_rev: i64 = 0;
+        let mut term: u64 = 0;
+        let mut last_entry_term: u64 = 0;
+
+        let wal = ZapdbWal::open(dir, sync_writes)?;
+        let (snap, replay_stats) = wal.replay()?;
+        if snap.current_revision > 0 || !snap.floor_entries.is_empty() || !snap.log_entries.is_empty() || snap.term > 0 {
+            load_snapshot_into(
+                &mut inner,
+                &mut term,
+                &mut compact_rev,
+                &mut cur_rev,
+                &mut last_entry_term,
+                &snap,
+            );
+        }
+
+        let (notify_tx, _) = watch::channel(cur_rev);
+
+        Ok(Arc::new(Self {
+            commit_mu: Mutex::new(()),
+            inner: RwLock::new(inner),
+            current_revision: AtomicI64::new(cur_rev),
+            compact_revision: AtomicI64::new(compact_rev),
+            term: AtomicU64::new(term),
+            last_entry_term: AtomicU64::new(last_entry_term),
+            closed: AtomicBool::new(false),
+            wal,
+            notify_tx,
+            replay_stats,
+        }))
+    }
+
+    pub fn close(&self) -> io::Result<()> {
+        self.closed.store(true, Ordering::SeqCst);
+        let _guard = self.commit_mu.lock().unwrap();
+        self.wal.close()
+    }
+
+    pub fn db_size(&self) -> i64 {
+        self.wal.size()
+    }
+
+    pub fn current_revision(&self) -> i64 {
+        self.current_revision.load(Ordering::Acquire)
+    }
+
+    pub fn compact_revision(&self) -> i64 {
+        self.compact_revision.load(Ordering::Acquire)
+    }
+
+    pub fn meta(&self) -> (u64, i64, u64, i64) {
+        (
+            self.term.load(Ordering::Acquire),
+            self.current_revision.load(Ordering::Acquire),
+            self.last_entry_term.load(Ordering::Acquire),
+            self.compact_revision.load(Ordering::Acquire),
+        )
+    }
+
+    pub fn set_term(&self, new_term: u64) {
+        let mut cur = self.term.load(Ordering::Relaxed);
+        while new_term > cur {
+            match self.term.compare_exchange_weak(
+                cur,
+                new_term,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn subscribe_rev(&self) -> watch::Receiver<i64> {
+        self.notify_tx.subscribe()
+    }
+
+    // ── Write Preparation (caller holds cluster write_mu) ────────────────────
+
+    pub fn prepare_create(
+        &self,
+        term: u64,
+        key: &str,
+        value: Vec<u8>,
+        lease: i64,
+    ) -> Result<(WalRecord, i64, u64), (i64, BackendError)> {
+        let inner = self.inner.read().unwrap();
+        let cur_rev = self.current_revision.load(Ordering::Acquire);
+        let prev_term = self.last_entry_term.load(Ordering::Acquire);
+        if let Some(latest) = latest_in(&inner, key) {
+            if !latest.deleted {
+                return Err((cur_rev, BackendError::KeyExists));
+            }
+        }
+        let next_rev = cur_rev + 1;
+        let rec = WalRecord {
+            rec_type: MSG_LOG_ENTRY,
+            term,
+            revision: next_rev,
+            create_revision: next_rev,
+            version: 1,
+            lease,
+            created: true,
+            deleted: false,
+            key: key.to_string(),
+            value: Some(value),
+            compact_revision: 0,
+        };
+        Ok((rec, cur_rev, prev_term))
+    }
+
+    pub fn prepare_update(
+        &self,
+        term: u64,
+        key: &str,
+        value: Vec<u8>,
+        revision: i64,
+        lease: i64,
+    ) -> (Option<WalRecord>, i64, u64, Option<KeyValue>, bool) {
+        let inner = self.inner.read().unwrap();
+        let cur_rev = self.current_revision.load(Ordering::Acquire);
+        let prev_term = self.last_entry_term.load(Ordering::Acquire);
+        let Some(latest) = latest_in(&inner, key) else {
+            return (None, cur_rev, prev_term, None, false);
+        };
+        if latest.deleted {
+            return (None, cur_rev, prev_term, None, false);
+        }
+        if latest.revision != revision {
+            return (
+                None,
+                cur_rev,
+                prev_term,
+                Some(latest.to_key_value(false)),
+                false,
+            );
+        }
+        let next_rev = cur_rev + 1;
+        let rec = WalRecord {
+            rec_type: MSG_LOG_ENTRY,
+            term,
+            revision: next_rev,
+            create_revision: latest.create_revision,
+            version: latest.version + 1,
+            lease,
+            created: false,
+            deleted: false,
+            key: key.to_string(),
+            value: Some(value.clone()),
+            compact_revision: 0,
+        };
+        let new_kv = KeyValue {
+            key: rec.key.clone(),
+            value,
+            create_revision: rec.create_revision,
+            mod_revision: rec.revision,
+            version: rec.version,
+            lease: rec.lease,
+        };
+        (Some(rec), cur_rev, prev_term, Some(new_kv), true)
+    }
+
+    pub fn prepare_delete(
+        &self,
+        term: u64,
+        key: &str,
+        revision: i64,
+    ) -> (Option<WalRecord>, i64, u64, Option<KeyValue>, bool) {
+        let inner = self.inner.read().unwrap();
+        let cur_rev = self.current_revision.load(Ordering::Acquire);
+        let prev_term = self.last_entry_term.load(Ordering::Acquire);
+        let Some(latest) = latest_in(&inner, key) else {
+            return (None, cur_rev, prev_term, None, false);
+        };
+        if latest.deleted {
+            return (None, cur_rev, prev_term, None, false);
+        }
+        if revision != 0 && latest.revision != revision {
+            return (
+                None,
+                cur_rev,
+                prev_term,
+                Some(latest.to_key_value(false)),
+                false,
+            );
+        }
+        let next_rev = cur_rev + 1;
+        let rec = WalRecord {
+            rec_type: MSG_LOG_ENTRY,
+            term,
+            revision: next_rev,
+            create_revision: latest.create_revision,
+            version: latest.version,
+            lease: latest.lease,
+            created: false,
+            deleted: true,
+            key: key.to_string(),
+            value: None,
+            compact_revision: 0,
+        };
+        (
+            Some(rec),
+            cur_rev,
+            prev_term,
+            Some(latest.to_key_value(false)),
+            true,
+        )
+    }
+
+    pub fn prepare_compact(
+        &self,
+        term: u64,
+        target_rev: i64,
+    ) -> Result<(WalRecord, i64, u64), BackendError> {
+        let _inner = self.inner.read().unwrap();
+        let cur_rev = self.current_revision.load(Ordering::Acquire);
+        let prev_term = self.last_entry_term.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        if target_rev > cur_rev {
+            return Err(BackendError::FutureRev);
+        }
+        if target_rev <= compact_rev {
+            return Err(BackendError::Compacted { compact_rev });
+        }
+        let rec = WalRecord {
+            rec_type: MSG_COMPACT,
+            term,
+            revision: cur_rev,
+            compact_revision: target_rev,
+            ..Default::default()
+        };
+        Ok((rec, cur_rev, prev_term))
+    }
+
+    // ── Durable Commit & Snapshot Install ────────────────────────────────────
+
+    pub fn commit_records(self: &Arc<Self>, records: &[WalRecord]) -> Result<(), BackendError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let _cguard = self.commit_mu.lock().unwrap();
+        let mut expected_rev = self.current_revision.load(Ordering::Acquire);
+        let mut compact_rev = self.compact_revision.load(Ordering::Acquire);
+        let mut max_term = self.term.load(Ordering::Acquire);
+        let mut next_last_term = self.last_entry_term.load(Ordering::Acquire);
+        let mut max_compact_target = 0i64;
+        let mut log_to_apply = Vec::with_capacity(records.len());
+
+        for rec in records {
+            if rec.term > max_term {
+                max_term = rec.term;
+            }
+            match rec.rec_type {
+                MSG_LOG_ENTRY => {
+                    if rec.revision <= expected_rev {
+                        continue;
+                    }
+                    if rec.revision != expected_rev + 1 {
+                        return Err(BackendError::Internal(format!(
+                            "quasar store: non-contiguous revision {} (expected {})",
+                            rec.revision,
+                            expected_rev + 1
+                        )));
+                    }
+                    expected_rev = rec.revision;
+                    next_last_term = rec.term;
+                    log_to_apply.push(rec.clone());
+                }
+                MSG_COMPACT => {
+                    if rec.compact_revision <= compact_rev || rec.compact_revision > expected_rev {
+                        continue;
+                    }
+                    compact_rev = rec.compact_revision;
+                    max_compact_target = rec.compact_revision;
+                }
+                _ => {}
+            }
+        }
+
+        if log_to_apply.is_empty() && max_compact_target == 0 {
+            return Ok(());
+        }
+
+        if !log_to_apply.is_empty() {
+            self.wal
+                .append_records(&log_to_apply, max_term, expected_rev, next_last_term)
+                .map_err(|e| BackendError::Internal(format!("quasar zapdb append: {e}")))?;
+        }
+
+        let applied_entry = !log_to_apply.is_empty();
+        let mut final_rev = self.current_revision.load(Ordering::Acquire);
+        let mut compact_plan: Option<(i64, Vec<WalRecord>, Vec<String>)> = None;
+        {
+            let mut inner = self.inner.write().unwrap();
+            let mut cur_rev = final_rev;
+            let mut last_term = self.last_entry_term.load(Ordering::Acquire);
+            let mut crev = self.compact_revision.load(Ordering::Acquire);
+            self.set_term(max_term);
+            for rec in &log_to_apply {
+                apply_entry_into(&mut inner, &mut cur_rev, &mut last_term, rec);
+            }
+            if max_compact_target > crev && max_compact_target <= cur_rev {
+                let (promoted_floor, removed_floor_keys) =
+                    apply_compact_into(&mut inner, &mut crev, max_compact_target);
+                compact_plan = Some((crev, promoted_floor, removed_floor_keys));
+            }
+            self.current_revision.store(cur_rev, Ordering::Release);
+            self.last_entry_term.store(last_term, Ordering::Release);
+            self.compact_revision.store(crev, Ordering::Release);
+            final_rev = cur_rev;
+        }
+
+        if let Some((crev, promoted_floor, removed_floor_keys)) = compact_plan {
+            self.wal
+                .compact_prune(crev, &promoted_floor, &removed_floor_keys)
+                .map_err(|e| BackendError::Internal(format!("quasar zapdb compact_prune: {e}")))?;
+        }
+        drop(_cguard);
+
+        if applied_entry {
+            let _ = self.notify_tx.send(final_rev);
+        }
+        Ok(())
+    }
+
+    pub fn install_snapshot(&self, snap: &SnapshotData) -> Result<(), BackendError> {
+        let _cguard = self.commit_mu.lock().unwrap();
+        self.wal
+            .install_snapshot(snap)
+            .map_err(|e| BackendError::Internal(format!("quasar zapdb install_snapshot: {e}")))?;
+
+        let cur_rev = {
+            let mut inner = self.inner.write().unwrap();
+            let mut term = self.term.load(Ordering::Acquire);
+            let mut crev = 0i64;
+            let mut rev = 0i64;
+            let mut last_term = 0u64;
+            load_snapshot_into(&mut inner, &mut term, &mut crev, &mut rev, &mut last_term, snap);
+            self.set_term(term);
+            self.compact_revision.store(crev, Ordering::Release);
+            self.current_revision.store(rev, Ordering::Release);
+            self.last_entry_term.store(last_term, Ordering::Release);
+            rev
+        };
+        drop(_cguard);
+        let _ = self.notify_tx.send(cur_rev);
+        Ok(())
+    }
+
+    fn build_snapshot_locked(&self, inner: &StoreInner) -> SnapshotData {
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        let log_start_rev = if compact_rev == 0 { 1 } else { compact_rev };
+        let mut floor_entries = Vec::new();
+        if compact_rev > 0 {
+            for hist in inner.keys.values() {
+                for e in hist {
+                    if e.revision < log_start_rev {
+                        if !e.deleted {
+                            floor_entries.push(e.to_wal_record());
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let log_entries = inner.log.iter().map(|e| e.to_wal_record()).collect();
+        SnapshotData {
+            term: self.term.load(Ordering::Acquire),
+            compact_revision: compact_rev,
+            current_revision: self.current_revision.load(Ordering::Acquire),
+            last_entry_term: self.last_entry_term.load(Ordering::Acquire),
+            floor_entries,
+            log_entries,
+        }
+    }
+
+    pub fn sync_payload(&self, from_rev: i64, force_snapshot: bool) -> SyncResp {
+        let inner = self.inner.read().unwrap();
+        let cur_rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        let term = self.term.load(Ordering::Acquire);
+
+        if force_snapshot || (compact_rev > 0 && from_rev < compact_rev) {
+            return SyncResp {
+                term,
+                compact_revision: compact_rev,
+                current_revision: cur_rev,
+                is_snapshot: true,
+                snapshot: Some(self.build_snapshot_locked(&inner)),
+                entries: Vec::new(),
+            };
+        }
+
+        if from_rev >= cur_rev {
+            return SyncResp {
+                term,
+                compact_revision: compact_rev,
+                current_revision: cur_rev,
+                is_snapshot: false,
+                snapshot: None,
+                entries: Vec::new(),
+            };
+        }
+
+        match log_index_after(from_rev, compact_rev) {
+            Ok(start_idx) if start_idx <= inner.log.len() => {
+                let entries = inner.log[start_idx..]
+                    .iter()
+                    .map(|e| e.to_wal_record())
+                    .collect();
+                SyncResp {
+                    term,
+                    compact_revision: compact_rev,
+                    current_revision: cur_rev,
+                    is_snapshot: false,
+                    snapshot: None,
+                    entries,
+                }
+            }
+            _ => SyncResp {
+                term,
+                compact_revision: compact_rev,
+                current_revision: cur_rev,
+                is_snapshot: true,
+                snapshot: Some(self.build_snapshot_locked(&inner)),
+                entries: Vec::new(),
+            },
+        }
+    }
+
+    // ── MVCC Reads ───────────────────────────────────────────────────────────
+
+    pub fn get(
+        &self,
+        key: &str,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Option<KeyValue>), BackendError> {
+        let inner = self.inner.read().unwrap();
+        let rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        if revision > 0 {
+            if revision > rev {
+                return Err(BackendError::FutureRev);
+            }
+            if revision < compact_rev {
+                return Err(BackendError::Compacted { compact_rev });
+            }
+        }
+        let entry = if revision > 0 {
+            at_revision_in(&inner, key, revision)
+        } else {
+            latest_in(&inner, key)
+        };
+        let kv = entry.filter(|e| !e.deleted).map(|e| e.to_key_value(keys_only));
+        Ok((rev, kv))
+    }
+
+    pub fn list(
+        &self,
+        key: &str,
+        end: &str,
+        limit: i64,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Vec<KeyValue>), BackendError> {
+        let inner = self.inner.read().unwrap();
+        let rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        if revision > 0 {
+            if revision > rev {
+                return Err(BackendError::FutureRev);
+            }
+            if revision < compact_rev {
+                return Err(BackendError::Compacted { compact_rev });
+            }
+        }
+
+        let mut kvs = Vec::new();
+        let range = inner.keys.range::<str, _>((std::ops::Bound::Included(key), std::ops::Bound::Unbounded));
+        for (k, hist) in range {
+            if k.is_empty() {
+                continue;
+            }
+            if !key_in_range(k, key, end) {
+                break;
+            }
+            let e = if revision > 0 {
+                at_revision_hist(hist, revision)
+            } else {
+                hist.last()
+            };
+            if let Some(e) = e {
+                if !e.deleted {
+                    kvs.push(e.to_key_value(keys_only));
+                }
+            }
+            if limit > 0 && kvs.len() as i64 >= limit {
+                break;
+            }
+        }
+        Ok((rev, kvs))
+    }
+
+    pub fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
+        let (rev, kvs) = self.list(key, end, 0, revision, true)?;
+        Ok((rev, kvs.len() as i64))
+    }
+
+    pub fn after(&self, revision: i64) -> Result<(EventBatch, i64), (EventBatch, i64, BackendError)> {
+        let inner = self.inner.read().unwrap();
+        let cur_rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        let mut batch = EventBatch {
+            events: Vec::new(),
+            current_rev: cur_rev,
+        };
+        if revision > cur_rev {
+            return Ok((batch, compact_rev));
+        }
+        if revision < compact_rev - 1 {
+            return Err((batch, compact_rev, BackendError::Compacted { compact_rev }));
+        }
+        let idx = match log_index_after(revision, compact_rev) {
+            Ok(i) => i,
+            Err(e) => return Err((batch, compact_rev, e)),
+        };
+        for e in inner.log.iter().skip(idx) {
+            batch.events.push(Event {
+                create: e.created,
+                delete: e.deleted,
+                kv: e.to_key_value(false),
+                prev_kv: e.prev.as_ref().and_then(|w| w.upgrade()).map(|p| p.to_key_value(false)),
+            });
+            batch.current_rev = e.revision;
+        }
+        Ok((batch, compact_rev))
+    }
+}
+
+fn latest_in<'a>(inner: &'a StoreInner, key: &str) -> Option<&'a Arc<Entry>> {
+    inner.keys.get(key).and_then(|h| h.last())
+}
+
+fn at_revision_in<'a>(inner: &'a StoreInner, key: &str, revision: i64) -> Option<&'a Arc<Entry>> {
+    inner
+        .keys
+        .get(key)
+        .and_then(|h| at_revision_hist(h, revision))
+}
+
+fn at_revision_hist(hist: &[Arc<Entry>], revision: i64) -> Option<&Arc<Entry>> {
+    let mut res = None;
+    for e in hist {
+        if e.revision <= revision {
+            res = Some(e);
+        } else {
+            break;
+        }
+    }
+    res
+}
+
+fn log_index_after(mut rev: i64, compact_rev: i64) -> Result<usize, BackendError> {
+    if compact_rev != 0 {
+        rev -= compact_rev - 1;
+    }
+    if rev < 0 {
+        return Err(BackendError::Compacted { compact_rev });
+    }
+    Ok(rev as usize)
+}
+
+fn load_snapshot_into(
+    inner: &mut StoreInner,
+    term: &mut u64,
+    compact_rev: &mut i64,
+    cur_rev: &mut i64,
+    last_entry_term: &mut u64,
+    snap: &SnapshotData,
+) {
+    inner.keys.clear();
+    inner.log.clear();
+    if snap.term > *term {
+        *term = snap.term;
+    }
+    *compact_rev = snap.compact_revision;
+    *cur_rev = snap.current_revision;
+    *last_entry_term = snap.last_entry_term;
+
+    for rec in &snap.floor_entries {
+        let hist = inner.keys.entry(rec.key.clone()).or_default();
+        let prev = hist.last().map(Arc::downgrade);
+        let e = Entry::from_record(rec, prev);
+        hist.push(e);
+    }
+
+    inner.log.reserve(snap.log_entries.len());
+    for rec in &snap.log_entries {
+        let hist = inner.keys.entry(rec.key.clone()).or_default();
+        let prev = hist.last().map(Arc::downgrade);
+        let e = Entry::from_record(rec, prev);
+        if e.revision == snap.current_revision {
+            *last_entry_term = e.term;
+        }
+        hist.push(Arc::clone(&e));
+        inner.log.push(e);
+    }
+}
+
+fn apply_entry_into(
+    inner: &mut StoreInner,
+    cur_rev: &mut i64,
+    last_entry_term: &mut u64,
+    rec: &WalRecord,
+) {
+    let hist = inner.keys.entry(rec.key.clone()).or_default();
+    let prev = hist.last().map(Arc::downgrade);
+    let e = Entry::from_record(rec, prev);
+    *cur_rev = e.revision;
+    *last_entry_term = e.term;
+    hist.push(Arc::clone(&e));
+    inner.log.push(e);
+}
+
+fn apply_compact_into(
+    inner: &mut StoreInner,
+    compact_rev: &mut i64,
+    revision: i64,
+) -> (Vec<WalRecord>, Vec<String>) {
+    let old_compact_rev = *compact_rev;
+    let mut to_remove = Vec::new();
+    let mut promoted_floor = Vec::new();
+    let mut removed_floor_keys = Vec::new();
+
+    for (k, hist) in inner.keys.iter_mut() {
+        let mut floor_idx: Option<usize> = None;
+        for (i, e) in hist.iter().enumerate() {
+            if e.revision <= revision {
+                floor_idx = Some(i);
+            } else {
+                break;
+            }
+        }
+        let start = floor_idx.unwrap_or(0);
+        if start > 0 {
+            hist.drain(0..start);
+        }
+        if hist.is_empty()
+            || (hist.len() == 1 && hist[0].deleted && hist[0].revision < revision)
+        {
+            to_remove.push(k.clone());
+            removed_floor_keys.push(k.clone());
+        } else {
+            if start > 0 && hist[0].prev.is_some() {
+                let mut first = (*hist[0]).clone();
+                first.prev = None;
+                first.created = !first.deleted;
+                hist[0] = Arc::new(first);
+            }
+            let first = &hist[0];
+            if first.revision < revision {
+                if !first.deleted {
+                    if start > 0 || first.revision >= old_compact_rev {
+                        promoted_floor.push(first.to_wal_record());
+                    }
+                } else {
+                    removed_floor_keys.push(k.clone());
+                }
+            } else if start > 0 {
+                // Earliest surviving entry is now in `log` (>= revision); remove superseded floor entry.
+                removed_floor_keys.push(k.clone());
+            }
+        }
+    }
+    for k in to_remove {
+        inner.keys.remove(&k);
+    }
+
+    if let Ok(idx) = log_index_after(revision, *compact_rev) {
+        if idx > 1 {
+            let cut = (idx - 1).min(inner.log.len());
+            inner.log.drain(0..cut);
+        }
+    }
+    *compact_rev = revision;
+    (promoted_floor, removed_floor_keys)
+}

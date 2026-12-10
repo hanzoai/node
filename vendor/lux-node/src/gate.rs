@@ -1,49 +1,45 @@
 // Copyright (C) 2019-2026, Lux Industries, Inc. All rights reserved.
 // See the file LICENSE for licensing terms.
 
-//! The heights this node accepted without a certificate, kept on disk.
+//! The heights this node accepted without a certificate, kept on disk via ZAPDB v3.
 //!
 //! An RLP import accepts blocks no quorum spoke about. A node holding them may
 //! serve them, and may not build or sign on top of them until a peer's
 //! certificate anchors the imported tip ([`crate::engine::Engine`] builds
-//! nothing and signs nothing while this gate stands). That is a fact about the data
-//! directory, not about one run of the process, so it lives in the directory:
-//! a node restarted without `--import-chain-data` holds the same unagreed
-//! history it held with it.
-//!
-//! ONE FILE, ONE NUMBER. `<data>/uncertified` holds the first height accepted
-//! without a certificate, in decimal. While it stands, every height from there
-//! to the tip is history this node read rather than history it saw agreed: an
-//! import is the only way a block is accepted without a certificate, and the
-//! first block accepted ON one lifts the gate. So the file does not repeat the
-//! tip — the chain already states it, and a crash part-way through an import
-//! would leave a written copy behind it.
-//!
-//! WRITTEN BEFORE THE FIRST UNCERTIFIED BLOCK IS ACCEPTED, and removed only
-//! after a certified block on top of the imported tip is. A crash anywhere in
-//! between leaves the gate standing, which costs a wait for the next
-//! certificate; the other orders leave uncertified history with no gate, which
-//! costs a signature on a chain nobody agreed to.
-//!
-//! STATED, NEVER INFERRED. A chain with blocks and no certificates is also
-//! what every seat of a network that ran hanzod 0.2.2 holds — it recorded no
-//! certificates at all. Reading the gate off that shape would halt such a
-//! network on upgrade. The gate is what the import says, and nothing else.
+//! nothing and signs nothing while this gate stands).
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-/// The largest file this reads back. A height is at most twenty digits.
+use zapdb::{Database, Keyspace, PersistMode};
+
+use crate::storage::{zapdb_err, zapdb_sibling, legacy_backup, open_db, open_keyspace, sync_parent};
+
+/// The largest legacy file this reads back. A height is at most twenty digits.
 const LARGEST: u64 = 32;
+const KS_GATE: &str = "gate";
+const KEY_FROM: &[u8] = b"from";
+
+struct Store {
+    db: Database,
+    gate: Keyspace,
+}
+
+enum Backing {
+    Memory,
+    Zapdb {
+        db_path: PathBuf,
+        store: Mutex<Option<Store>>,
+    },
+    #[cfg(test)]
+    Failing,
+}
 
 /// Whether this node holds history no quorum certified, and from where.
 pub struct Gate {
-    /// Where the gate is kept. None for a node that keeps nothing across a
-    /// restart.
-    path: Option<PathBuf>,
+    backing: Backing,
     /// The heights held without a certificate, when there are any.
     held: Mutex<Option<(u64, u64)>>,
 }
@@ -52,32 +48,81 @@ impl Gate {
     /// A gate that is not kept across a restart. For a chain that keeps
     /// nothing either.
     pub fn memory() -> Gate {
-        Gate { path: None, held: Mutex::new(None) }
+        Gate { backing: Backing::Memory, held: Mutex::new(None) }
     }
 
     /// The gate kept at `path`, as it was left, on a chain whose tip is `tip`.
     ///
-    /// Absent is open. Present is closed, from the height it names to `tip`.
-    /// Present and not a height is refused: this node wrote nothing else
-    /// there, and a gate that could not be read is not one to guess open.
+    /// Backed by `<path>.zapdb` (`gate` keyspace, `PersistMode::SyncAll`).
+    /// Automatically imports a legacy flat file at `path` on first open and
+    /// preserves it as `<path>.pre-zapdb`.
     pub fn open(path: impl Into<PathBuf>, tip: u64) -> io::Result<Gate> {
         let path = path.into();
-        let held = match File::open(&path) {
-            Ok(f) => {
-                let mut text = String::new();
-                f.take(LARGEST).read_to_string(&mut text)?;
-                let from = height(&text).ok_or_else(|| {
+        let db_path = zapdb_sibling(&path);
+        crate::storage::migrate_legacy_fjall(&db_path)?;
+
+        // Validate and stage legacy flat file before creating the ZAPDB so
+        // corrupt legacy files are refused without leaving a partial DB.
+        let legacy_from = if !db_path.exists() {
+            match File::open(&path) {
+                Ok(f) => {
+                    let mut text = String::new();
+                    f.take(LARGEST).read_to_string(&mut text)?;
+                    let from = height(&text).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{} does not name a height", path.display()),
+                        )
+                    })?;
+                    Some(from)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+
+        if !db_path.exists() && legacy_from.is_none() {
+            return Ok(Gate {
+                backing: Backing::Zapdb { db_path, store: Mutex::new(None) },
+                held: Mutex::new(None),
+            });
+        }
+
+        let db = open_db(&db_path)?;
+        let gate = open_keyspace(&db, KS_GATE)?;
+
+        if let Some(from) = legacy_from {
+            gate.insert(KEY_FROM, format!("{from}\n").as_bytes()).map_err(zapdb_err)?;
+            db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
+            std::fs::rename(&path, legacy_backup(&path))?;
+            let _ = sync_parent(&path);
+        }
+
+        let held = match gate.get(KEY_FROM).map_err(zapdb_err)? {
+            Some(bytes) => {
+                let text = std::str::from_utf8(bytes.as_ref()).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("{} does not name a height", path.display()),
+                        format!("{} does not name a height", db_path.display()),
+                    )
+                })?;
+                let from = height(text).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{} does not name a height", db_path.display()),
                     )
                 })?;
                 Some((from, tip))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
+            None => None,
         };
-        Ok(Gate { path: Some(path), held: Mutex::new(held) })
+
+        Ok(Gate {
+            backing: Backing::Zapdb { db_path, store: Mutex::new(Some(Store { db, gate })) },
+            held: Mutex::new(held),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<(u64, u64)>> {
@@ -90,12 +135,6 @@ impl Gate {
     }
 
     /// Close the gate over heights `from` through `to`, or widen it to them.
-    ///
-    /// Returns once the gate is on the device. Call it BEFORE the block at
-    /// `from` is accepted: a block accepted with no gate behind it is one a
-    /// crash leaves this node free to sign on. Only a lower first height is a
-    /// write — the end of the run is the tip, which the chain keeps — so an
-    /// import pays for this once, not once a block.
     pub fn hold(&self, from: u64, to: u64) -> io::Result<()> {
         let mut held = self.lock();
         let was = *held;
@@ -106,31 +145,50 @@ impl Gate {
         // Closed in memory first, so a write that fails leaves this process
         // refusing too — whatever its caller then does.
         *held = Some(now);
-        if let Some(path) = &self.path {
-            if was.map(|(f, _)| f) != Some(now.0) {
-                write(path, now.0)?;
+        if was.map(|(f, _)| f) != Some(now.0) {
+            match &self.backing {
+                Backing::Memory => {}
+                Backing::Zapdb { db_path, store } => {
+                    let mut guard = store.lock().expect("gate store lock");
+                    if guard.is_none() {
+                        let db = open_db(db_path)?;
+                        let gate = open_keyspace(&db, KS_GATE)?;
+                        *guard = Some(Store { db, gate });
+                    }
+                    let st = guard.as_ref().unwrap();
+                    st.gate
+                        .insert(KEY_FROM, format!("{}\n", now.0).as_bytes())
+                        .map_err(zapdb_err)?;
+                    st.db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
+                }
+                #[cfg(test)]
+                Backing::Failing => {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "unwritable gate"));
+                }
             }
         }
         Ok(())
     }
 
     /// Open the gate: a certified block now stands on the history it covered.
-    ///
-    /// Returns once the removal is on the device, and leaves the gate closed
-    /// when it is not — a gate that reopens after a crash has only cost a
-    /// wait for the next certificate.
     pub fn lift(&self) -> io::Result<()> {
         let mut held = self.lock();
         if held.is_none() {
             return Ok(());
         }
-        if let Some(path) = &self.path {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+        match &self.backing {
+            Backing::Memory => {}
+            Backing::Zapdb { store, .. } => {
+                let guard = store.lock().expect("gate store lock");
+                if let Some(st) = guard.as_ref() {
+                    st.gate.remove(KEY_FROM).map_err(zapdb_err)?;
+                    st.db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
+                }
             }
-            sync_dir(path)?;
+            #[cfg(test)]
+            Backing::Failing => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "unwritable gate"));
+            }
         }
         *held = None;
         Ok(())
@@ -145,27 +203,6 @@ fn height(text: &str) -> Option<u64> {
         return None;
     }
     digits.parse().ok().filter(|h| *h > 0)
-}
-
-/// Put `from` at `path` whole or not at all: a new file, synced, renamed over
-/// the old one, and the rename synced. A reader finds the old gate or the new
-/// one, never a torn one.
-fn write(path: &Path, from: u64) -> io::Result<()> {
-    let next = path.with_extension("new");
-    let mut f =
-        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&next)?;
-    f.write_all(format!("{from}\n").as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&next, path)?;
-    sync_dir(path)
-}
-
-/// Sync the directory `path` is in, so a name created, renamed or removed
-/// there is on the device.
-fn sync_dir(path: &Path) -> io::Result<()> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    File::open(dir)?.sync_all()
 }
 
 #[cfg(test)]
@@ -191,16 +228,30 @@ mod tests {
         gate.hold(5, 5).expect("hold");
         gate.hold(5, 9).expect("widen");
         assert_eq!(gate.held(), Some((5, 9)));
-        assert_eq!(std::fs::read_to_string(&path).expect("kept"), "5\n");
         drop(gate);
 
-        // The tip is the end of the run, whatever the file was last told.
+        // The tip is the end of the run, whatever the store was last told.
         let again = Gate::open(&path, 12).expect("reopen");
         assert_eq!(again.held(), Some((5, 12)));
         again.lift().expect("lift");
         assert_eq!(again.held(), None);
-        assert!(!path.exists(), "lifted on the device, not only in memory");
+        drop(again);
         assert_eq!(Gate::open(&path, 12).expect("reopen").held(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_legacy_flat_gate_auto_migrates_to_zapdb() {
+        let dir = scratch("migrate");
+        let path = dir.join("uncertified");
+        std::fs::write(&path, "7\n").expect("legacy");
+        let gate = Gate::open(&path, 15).expect("migrate");
+        assert_eq!(gate.held(), Some((7, 15)));
+        assert!(!path.exists());
+        assert!(legacy_backup(&path).exists());
+        assert!(zapdb_sibling(&path).exists());
+        drop(gate);
+        assert_eq!(Gate::open(&path, 20).expect("reopen").held(), Some((7, 20)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -217,8 +268,7 @@ mod tests {
 
     #[test]
     fn a_gate_that_cannot_be_written_is_still_closed_here() {
-        let gate =
-            Gate { path: Some("/nonexistent/lux/uncertified".into()), held: Mutex::new(None) };
+        let gate = Gate { backing: Backing::Failing, held: Mutex::new(None) };
         assert!(gate.hold(1, 1).is_err(), "the write is reported");
         assert_eq!(gate.held(), Some((1, 1)), "and this process refuses anyway");
     }
