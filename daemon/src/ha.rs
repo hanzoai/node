@@ -34,6 +34,14 @@ mod ffi {
         ) -> c_int;
         pub fn hanzo_ha_stop();
         pub fn hanzo_ha_running() -> c_int;
+        pub fn hanzo_ha_proxy_start(
+            config_json: *const c_char,
+            err_buf: *mut c_char,
+            err_buf_len: c_int,
+        ) -> c_int;
+        pub fn hanzo_ha_proxy_stop();
+        pub fn hanzo_ha_proxy_running() -> c_int;
+        pub fn hanzo_ha_proxy_status_json(out_buf: *mut c_char, out_buf_len: c_int) -> c_int;
         pub fn hanzo_ha_version() -> *const c_char;
     }
 }
@@ -55,6 +63,8 @@ pub struct HaConfig {
     pub rpc_timeout: String,
     pub sync_writes: Option<bool>,
     pub endpoint_override: Option<String>,
+    pub proxy_enabled: bool,
+    pub proxy_config_json: Option<String>,
 }
 
 impl HaConfig {
@@ -186,6 +196,40 @@ impl HaConfig {
 
         let endpoint_override = str_opt("HANZO_HA_ENDPOINT", "HANZO_KINE_ENDPOINT", "endpoint");
 
+        let proxy_disabled = env_fn("HANZO_HA_PROXY_DISABLE")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let proxy_enabled = if proxy_disabled || disabled {
+            false
+        } else if let Some(v) = env_fn("HANZO_HA_PROXY") {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        } else if let Some(b) = json_cfg
+            .get("proxy")
+            .and_then(|p| p.get("enabled"))
+            .and_then(|v| v.as_bool())
+        {
+            b
+        } else {
+            clustered
+        };
+
+        let proxy_config_json = env_fn("HANZO_HA_PROXY_CONFIG")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                json_cfg
+                    .get("proxy")
+                    .filter(|v| v.is_object())
+                    .and_then(|v| serde_json::to_string(v).ok())
+            })
+            .or_else(|| {
+                if proxy_enabled && !node_id.is_empty() && node_id != "local" {
+                    Some(json!({ "node_id": node_id }).to_string())
+                } else {
+                    None
+                }
+            });
+
         Self {
             disabled,
             adapter,
@@ -202,6 +246,8 @@ impl HaConfig {
             rpc_timeout,
             sync_writes,
             endpoint_override,
+            proxy_enabled,
+            proxy_config_json,
         }
     }
 
@@ -235,6 +281,17 @@ impl HaConfig {
             .unwrap_or_else(|_| "127.0.0.1:2379".parse().unwrap())
     }
 
+    pub fn proxy_probe_addr(&self) -> Option<SocketAddr> {
+        let raw = self
+            .proxy_config_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.get("pg_listen").and_then(|p| p.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| "127.0.0.1:5435".to_string());
+        let addr: SocketAddr = raw.replace("0.0.0.0:", "127.0.0.1:").parse().ok()?;
+        (addr.port() != 0).then_some(addr)
+    }
+
     pub fn client_endpoint(&self) -> String {
         format!("http://{}", self.probe_addr())
     }
@@ -245,8 +302,11 @@ pub struct Ha {
     cfg: HaConfig,
     mode: StdMutex<String>,
     last_error: StdMutex<Option<String>>,
+    proxy_mode: StdMutex<String>,
+    proxy_last_error: StdMutex<Option<String>>,
     stopping: AtomicBool,
     embedded_started: AtomicBool,
+    proxy_started: AtomicBool,
 }
 
 impl Ha {
@@ -260,8 +320,11 @@ impl Ha {
             cfg,
             mode: StdMutex::new("stopped".into()),
             last_error: StdMutex::new(None),
+            proxy_mode: StdMutex::new("stopped".into()),
+            proxy_last_error: StdMutex::new(None),
             stopping: AtomicBool::new(false),
             embedded_started: AtomicBool::new(false),
+            proxy_started: AtomicBool::new(false),
         })
     }
 
@@ -306,45 +369,71 @@ impl Ha {
         }
     }
 
-    pub async fn ensure_running(&self) -> io::Result<bool> {
-        if self.cfg.disabled || self.stopping.load(Ordering::Relaxed) {
-            *self.mode.lock().unwrap() = "disabled".into();
+    fn is_embedded_proxy_running(&self) -> bool {
+        #[cfg(feature = "embedded-ha")]
+        {
+            self.proxy_started.load(Ordering::Relaxed)
+                && unsafe { ffi::hanzo_ha_proxy_running() == 1 }
+        }
+        #[cfg(not(feature = "embedded-ha"))]
+        {
+            let _ = &self.proxy_started;
+            false
+        }
+    }
+
+    fn embedded_proxy_status_detail(&self) -> Option<Value> {
+        #[cfg(feature = "embedded-ha")]
+        {
+            if !self.is_embedded_proxy_running() {
+                return None;
+            }
+            let mut buf = vec![0u8; 8192];
+            let n = unsafe {
+                ffi::hanzo_ha_proxy_status_json(
+                    buf.as_mut_ptr() as *mut std::ffi::c_char,
+                    buf.len() as std::ffi::c_int,
+                )
+            };
+            if n <= 0 {
+                return None;
+            }
+            let slice = &buf[..std::cmp::min(n as usize, buf.len())];
+            serde_json::from_slice::<Value>(slice).ok()
+        }
+        #[cfg(not(feature = "embedded-ha"))]
+        {
+            None
+        }
+    }
+
+    pub async fn ensure_proxy_running(&self) -> io::Result<bool> {
+        if !self.cfg.proxy_enabled || self.cfg.disabled || self.stopping.load(Ordering::Relaxed) {
+            *self.proxy_mode.lock().unwrap() = "disabled".into();
             return Ok(false);
         }
-        if self.is_embedded_running() {
-            *self.mode.lock().unwrap() = "embedded".into();
+        if self.is_embedded_proxy_running() {
+            *self.proxy_mode.lock().unwrap() = "embedded".into();
             return Ok(true);
         }
-        if Self::probe_addr_open(self.cfg.probe_addr()) {
-            *self.mode.lock().unwrap() = "external".into();
-            *self.last_error.lock().unwrap() = None;
-            return Ok(true);
+        if let Some(addr) = self.cfg.proxy_probe_addr() {
+            if Self::probe_addr_open(addr) {
+                *self.proxy_mode.lock().unwrap() = "external".into();
+                *self.proxy_last_error.lock().unwrap() = None;
+                return Ok(true);
+            }
         }
 
         #[cfg(feature = "embedded-ha")]
         {
-            std::fs::create_dir_all(&self.cfg.data_dir)?;
-            let adapter = self.cfg.adapter.clone();
-            let listen = self.cfg.listen_addr.clone();
-            let metrics = self.cfg.metrics_addr.clone();
-            let dsn = self.cfg.quasar_dsn();
-
+            let cfg_json = self.cfg.proxy_config_json.clone().unwrap_or_default();
             let res = tokio::task::spawn_blocking(move || -> io::Result<()> {
-                let c_adp = std::ffi::CString::new(adapter)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                let c_listen = std::ffi::CString::new(listen)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                let c_metrics = std::ffi::CString::new(metrics)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                let c_dsn = std::ffi::CString::new(dsn)
+                let c_cfg = std::ffi::CString::new(cfg_json)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 let mut err_buf = vec![0u8; 512];
                 let rc = unsafe {
-                    ffi::hanzo_ha_start(
-                        c_adp.as_ptr(),
-                        c_listen.as_ptr(),
-                        c_metrics.as_ptr(),
-                        c_dsn.as_ptr(),
+                    ffi::hanzo_ha_proxy_start(
+                        c_cfg.as_ptr(),
                         err_buf.as_mut_ptr() as *mut std::ffi::c_char,
                         err_buf.len() as std::ffi::c_int,
                     )
@@ -353,7 +442,7 @@ impl Ha {
                     let msg = std::ffi::CStr::from_bytes_until_nul(&err_buf)
                         .ok()
                         .and_then(|c| c.to_str().ok())
-                        .unwrap_or("hanzo_ha_start failed")
+                        .unwrap_or("hanzo_ha_proxy_start failed")
                         .to_string();
                     return Err(io::Error::other(msg));
                 }
@@ -364,20 +453,20 @@ impl Ha {
 
             match res {
                 Ok(()) => {
-                    self.embedded_started.store(true, Ordering::Relaxed);
-                    *self.mode.lock().unwrap() = "embedded".into();
-                    *self.last_error.lock().unwrap() = None;
+                    self.proxy_started.store(true, Ordering::Relaxed);
+                    *self.proxy_mode.lock().unwrap() = "embedded".into();
+                    *self.proxy_last_error.lock().unwrap() = None;
                     eprintln!(
-                        "hanzod: embedded hanzo-ha started (adapter={} listen={} metrics={})",
-                        self.cfg.adapter, self.cfg.listen_addr, self.cfg.metrics_addr
+                        "hanzod: embedded hanzo-ha-proxy started in-process (node={})",
+                        self.cfg.node_id
                     );
                     self.ledger
-                        .record("hanzod", "ha.start", &self.cfg.client_endpoint());
+                        .record("hanzod", "ha.proxy.start", &self.cfg.node_id);
                     Ok(true)
                 }
                 Err(e) => {
-                    *self.mode.lock().unwrap() = "error".into();
-                    *self.last_error.lock().unwrap() = Some(e.to_string());
+                    *self.proxy_mode.lock().unwrap() = "error".into();
+                    *self.proxy_last_error.lock().unwrap() = Some(e.to_string());
                     Err(e)
                 }
             }
@@ -385,9 +474,99 @@ impl Ha {
 
         #[cfg(not(feature = "embedded-ha"))]
         {
-            *self.mode.lock().unwrap() = "unavailable".into();
+            *self.proxy_mode.lock().unwrap() = "unavailable".into();
             Ok(false)
         }
+    }
+
+    pub async fn ensure_running(&self) -> io::Result<bool> {
+        if self.cfg.disabled || self.stopping.load(Ordering::Relaxed) {
+            *self.mode.lock().unwrap() = "disabled".into();
+            return Ok(false);
+        }
+        let ha_ok = if self.is_embedded_running() {
+            *self.mode.lock().unwrap() = "embedded".into();
+            true
+        } else if Self::probe_addr_open(self.cfg.probe_addr()) {
+            *self.mode.lock().unwrap() = "external".into();
+            *self.last_error.lock().unwrap() = None;
+            true
+        } else {
+            #[cfg(feature = "embedded-ha")]
+            {
+                std::fs::create_dir_all(&self.cfg.data_dir)?;
+                let adapter = self.cfg.adapter.clone();
+                let listen = self.cfg.listen_addr.clone();
+                let metrics = self.cfg.metrics_addr.clone();
+                let dsn = self.cfg.quasar_dsn();
+
+                let res = tokio::task::spawn_blocking(move || -> io::Result<()> {
+                    let c_adp = std::ffi::CString::new(adapter)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                    let c_listen = std::ffi::CString::new(listen)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                    let c_metrics = std::ffi::CString::new(metrics)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                    let c_dsn = std::ffi::CString::new(dsn)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                    let mut err_buf = vec![0u8; 512];
+                    let rc = unsafe {
+                        ffi::hanzo_ha_start(
+                            c_adp.as_ptr(),
+                            c_listen.as_ptr(),
+                            c_metrics.as_ptr(),
+                            c_dsn.as_ptr(),
+                            err_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                            err_buf.len() as std::ffi::c_int,
+                        )
+                    };
+                    if rc != 0 {
+                        let msg = std::ffi::CStr::from_bytes_until_nul(&err_buf)
+                            .ok()
+                            .and_then(|c| c.to_str().ok())
+                            .unwrap_or("hanzo_ha_start failed")
+                            .to_string();
+                        return Err(io::Error::other(msg));
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(io::Error::other)?;
+
+                match res {
+                    Ok(()) => {
+                        self.embedded_started.store(true, Ordering::Relaxed);
+                        *self.mode.lock().unwrap() = "embedded".into();
+                        *self.last_error.lock().unwrap() = None;
+                        eprintln!(
+                            "hanzod: embedded hanzo-ha started (adapter={} listen={} metrics={})",
+                            self.cfg.adapter, self.cfg.listen_addr, self.cfg.metrics_addr
+                        );
+                        self.ledger
+                            .record("hanzod", "ha.start", &self.cfg.client_endpoint());
+                        true
+                    }
+                    Err(e) => {
+                        *self.mode.lock().unwrap() = "error".into();
+                        *self.last_error.lock().unwrap() = Some(e.to_string());
+                        return Err(e);
+                    }
+                }
+            }
+
+            #[cfg(not(feature = "embedded-ha"))]
+            {
+                *self.mode.lock().unwrap() = "unavailable".into();
+                false
+            }
+        };
+
+        if ha_ok && self.cfg.proxy_enabled {
+            if let Err(e) = self.ensure_proxy_running().await {
+                eprintln!("hanzod: embedded hanzo-ha-proxy error: {e}");
+            }
+        }
+        Ok(ha_ok)
     }
 
     pub fn spawn_supervisor(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
@@ -417,6 +596,16 @@ impl Ha {
     pub async fn stop_embedded(&self) {
         self.stopping.store(true, Ordering::Relaxed);
         #[cfg(feature = "embedded-ha")]
+        if self.proxy_started.swap(false, Ordering::Relaxed) {
+            let _ = tokio::task::spawn_blocking(|| unsafe {
+                ffi::hanzo_ha_proxy_stop();
+            })
+            .await;
+            self.ledger
+                .record("hanzod", "ha.proxy.stop", &self.cfg.node_id);
+        }
+        *self.proxy_mode.lock().unwrap() = "stopped".into();
+        #[cfg(feature = "embedded-ha")]
         if self.embedded_started.swap(false, Ordering::Relaxed) {
             let _ = tokio::task::spawn_blocking(|| unsafe {
                 ffi::hanzo_ha_stop();
@@ -426,6 +615,32 @@ impl Ha {
                 .record("hanzod", "ha.stop", &self.cfg.client_endpoint());
         }
         *self.mode.lock().unwrap() = "stopped".into();
+    }
+
+    pub fn proxy_status(&self) -> Value {
+        let embedded = self.is_embedded_proxy_running();
+        let open = self
+            .cfg
+            .proxy_probe_addr()
+            .is_some_and(Self::probe_addr_open);
+        let mode = if !self.cfg.proxy_enabled || self.cfg.disabled {
+            "disabled".to_string()
+        } else if embedded {
+            "embedded".to_string()
+        } else if open {
+            "external".to_string()
+        } else {
+            self.proxy_mode.lock().unwrap().clone()
+        };
+        let running = embedded || open;
+        json!({
+            "ok": true,
+            "enabled": self.cfg.proxy_enabled,
+            "running": running,
+            "mode": mode,
+            "last_error": self.proxy_last_error.lock().unwrap().clone(),
+            "detail": self.embedded_proxy_status_detail(),
+        })
     }
 
     pub fn status(&self) -> Value {
@@ -454,6 +669,7 @@ impl Ha {
             "peers": self.cfg.peers,
             "quorum": self.cfg.quorum,
             "last_error": self.last_error.lock().unwrap().clone(),
+            "proxy": self.proxy_status(),
         })
     }
 }
@@ -484,6 +700,9 @@ impl Subsystem for Ha {
             match (req.method.as_str(), path) {
                 ("GET", "/v1/ha") | ("GET", "/v1/ha/health") => {
                     Ok(Reply::Whole(Response::json(200, &self.status())))
+                }
+                ("GET", "/v1/ha/proxy") => {
+                    Ok(Reply::Whole(Response::json(200, &self.proxy_status())))
                 }
                 _ => Ok(Reply::Whole(Response::error(404, "not found"))),
             }
@@ -521,6 +740,7 @@ mod tests {
         assert_eq!(cfg.node_id, "evo");
         assert_eq!(cfg.quorum, 2);
         assert_eq!(cfg.sync_writes, Some(false));
+        assert!(cfg.proxy_enabled, "clustered nodes enable embedded HA proxy by default");
         let dsn = cfg.quasar_dsn();
         assert!(dsn.starts_with("quasar:///tmp/ha-test?node-id=evo"));
         assert!(dsn.contains("quorum=2"));
@@ -529,18 +749,35 @@ mod tests {
 
     #[cfg(feature = "embedded-ha")]
     #[tokio::test]
-    async fn embedded_ha_starts_listens_and_stops_cleanly() {
+    async fn embedded_ha_and_proxy_start_report_status_and_stop_cleanly() {
         let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = ln.local_addr().unwrap();
         drop(ln);
 
         let tmp = tempfile::tempdir().unwrap();
+        let proxy_cfg = json!({
+            "node_id": "test-embed",
+            "peers": "test-embed=127.0.0.1",
+            "preferred_writer": "test-embed",
+            "kine_endpoints": [addr.to_string()],
+            "pg_listen": "127.0.0.1:0",
+            "pg_zap_listen": "127.0.0.1:0",
+            "pg_read_listen": "127.0.0.1:0",
+            "kv_listen": "127.0.0.1:0",
+            "s3_listen": "127.0.0.1:0",
+            "enso_listen": "",
+            "zen_listen": "",
+            "kai_listen": "",
+            "interval_secs": 1
+        });
         let mut env = HashMap::new();
         env.insert("HANZO_HA_ADAPTER", "kine".to_string());
         env.insert("HANZO_HA_NODE_ID", "test-embed".to_string());
         env.insert("HANZO_HA_LISTEN", addr.to_string());
         env.insert("HANZO_HA_METRICS", "0".to_string());
         env.insert("HANZO_HA_DATA_DIR", tmp.path().display().to_string());
+        env.insert("HANZO_HA_PROXY", "1".to_string());
+        env.insert("HANZO_HA_PROXY_CONFIG", proxy_cfg.to_string());
 
         let cfg = HaConfig::from_sources(&Value::Null, |k| env.get(k).cloned());
         let ledger = Arc::new(Ledger::open(tmp.path().join("ledger.jsonl")));
@@ -551,6 +788,9 @@ mod tests {
         assert_eq!(st["mode"], "embedded");
         assert_eq!(st["adapter"], "kine");
         assert_eq!(st["running"], true);
+        assert_eq!(st["proxy"]["mode"], "embedded");
+        assert_eq!(st["proxy"]["running"], true);
+        assert_eq!(st["proxy"]["detail"]["node"], "test-embed");
         ha.stop_embedded().await;
     }
 }
