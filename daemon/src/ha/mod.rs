@@ -288,11 +288,27 @@ impl HaConfig {
     }
 }
 
+struct DedicatedHaRuntime(Option<tokio::runtime::Runtime>);
+
+impl DedicatedHaRuntime {
+    fn take(&mut self) -> Option<tokio::runtime::Runtime> {
+        self.0.take()
+    }
+}
+
+impl Drop for DedicatedHaRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
 struct RunningHa {
     backend: Arc<dyn StorageBackend>,
     server: KineServerHandle,
     ha_handle: tokio::runtime::Handle,
-    dedicated_rt: Option<tokio::runtime::Runtime>,
+    dedicated_rt: DedicatedHaRuntime,
 }
 
 pub struct Ha {
@@ -438,7 +454,7 @@ impl Ha {
             backend,
             server,
             ha_handle,
-            dedicated_rt: Some(ha_rt),
+            dedicated_rt: DedicatedHaRuntime(Some(ha_rt)),
         });
         drop(rt);
         self.running_flag.store(true, Ordering::Release);
