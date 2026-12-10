@@ -76,6 +76,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+fn validate_run_id(id: &str) -> io::Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || id == "."
+        || id == ".."
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "research run ID must be a single safe path segment (1-128 ASCII characters)",
+        ));
+    }
+    Ok(())
+}
+
 fn next_run_id() -> String {
     let ts = now_secs();
     let seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -304,6 +319,22 @@ impl Research {
         f(guard.as_ref().unwrap())
     }
 
+    fn reserve_run(&self, run: &LocalResearchRun) -> io::Result<()> {
+        let payload = serde_json::to_string(run).map_err(io::Error::other)?;
+        self.with_db(|c| {
+            let changed = c.execute(
+                "INSERT INTO research_runs (id, seq, payload)
+                 VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM research_runs), ?2)
+                 ON CONFLICT(id) DO NOTHING",
+                params![run.id, payload],
+            ).map_err(io::Error::other)?;
+            if changed == 0 {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "research run ID already exists"));
+            }
+            Ok(())
+        })
+    }
+
     fn save_run(&self, run: &LocalResearchRun) -> io::Result<()> {
         let payload = serde_json::to_string(run).map_err(io::Error::other)?;
         self.with_db(|c| {
@@ -398,6 +429,7 @@ impl Research {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(next_run_id);
+        validate_run_id(&run_id)?;
 
         let workspace = match req.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(ws) => PathBuf::from(ws),
@@ -454,7 +486,7 @@ impl Research {
             cloud_synced: false,
             error: None,
         };
-        self.save_run(&record)?;
+        self.reserve_run(&record)?;
         self.ledger.record(
             who,
             "research.start",
@@ -604,6 +636,9 @@ impl Research {
                     let bearer = req.bearer().map(str::to_owned);
                     match self.execute(who, exec_req, bearer).await {
                         Ok(run) => Response::json(200, &json!(run)),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                            Response::error(409, &e.to_string())
+                        }
                         Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
                             Response::error(422, &e.to_string())
                         }
@@ -861,6 +896,16 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn research_run_ids_cannot_escape_workspace_paths() {
+        for id in ["", ".", "..", "../outside", "/tmp/run", "a/b", "a\\b", "C:run"] {
+            assert!(validate_run_id(id).is_err(), "{id}");
+        }
+        assert!(validate_run_id(&"x".repeat(129)).is_err());
+        assert!(validate_run_id("exp-do-001").is_ok());
+        assert!(validate_run_id(&next_run_id()).is_ok());
+    }
+
+    #[test]
     fn embedded_standard_manifest_satisfies_hip_1400() {
         let doc: Value = serde_json::from_str(STANDARD_JSON).expect("valid hanzo-standard.json");
         assert_eq!(doc["spec_version"], "1.0.0");
@@ -945,6 +990,31 @@ mod tests {
         let persisted = reopened.get_run("exp-do-001").unwrap().expect("persisted across restart");
         assert_eq!(persisted.artifacts, run.artifacts);
         assert!(persisted.cloud_synced);
+
+        let duplicate = reopened.execute(
+            "alice",
+            ExecuteResearchReq {
+                id: Some("exp-do-001".into()),
+                hypothesis_id: None,
+                candidate_id: None,
+                benchmark: "duplicate".into(),
+                split: "test".into(),
+                system: "gen-local".into(),
+                workspace: Some(ws.display().to_string()),
+                command: "echo overwritten > duplicate.txt".into(),
+                artifact_paths: vec![],
+                max_compute_seconds: Some(1),
+                questions: Some(1),
+                sandbox: Some("workspace".into()),
+                cloud_api: None,
+                project: None,
+                sync_cloud: false,
+            },
+            None,
+        ).await;
+        assert!(matches!(duplicate, Err(ref e) if e.kind() == io::ErrorKind::AlreadyExists));
+        assert!(!ws.join("duplicate.txt").exists());
+        assert_eq!(reopened.get_run("exp-do-001").unwrap().unwrap().artifacts, run.artifacts);
 
         // Verify HIP-1403 §2.2 budget timeout enforcement!
         let timed_out = reopened
