@@ -761,13 +761,40 @@ async fn run_command_bounded(
 }
 
 fn hash_workspace_artifact(workspace: &Path, rel: &str) -> Option<(ArtifactDigest, Vec<u8>)> {
-    let trimmed = rel.trim().trim_start_matches(['/', '\\']);
-    if trimmed.is_empty() || trimmed.contains("..") {
+    use std::io::Read;
+    use std::path::Component;
+    const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
+
+    let trimmed = rel.trim();
+    let relative = Path::new(trimmed);
+    if trimmed.is_empty() || trimmed.starts_with(['/', '\\']) {
         return None;
     }
-    let full = workspace.join(trimmed);
-    let bytes = std::fs::read(&full).ok()?;
-    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+    let root = workspace.canonicalize().ok()?;
+    let mut full = root.clone();
+    // Reject traversal and symlinks in each component, not just the final file.
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        full.push(name);
+        if std::fs::symlink_metadata(&full).ok()?.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let full = full.canonicalize().ok()?;
+    if !full.starts_with(&root) {
+        return None;
+    }
+    let metadata = std::fs::metadata(&full).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_ARTIFACT_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(&full).ok()?;
+    let mut bytes = Vec::new();
+    // Bound the read itself in case a file grows after the metadata check.
+    file.take(MAX_ARTIFACT_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_ARTIFACT_BYTES {
         return None;
     }
     let sha = sha256_hex(&bytes);
@@ -902,6 +929,37 @@ mod tests {
         assert!(hips.iter().any(|h| h["hip"] == "1400"));
         assert!(hips.iter().any(|h| h["hip"] == "1401"));
         assert!(hips.iter().any(|h| h["hip"] == "1403"));
+    }
+
+    #[test]
+    fn artifact_capture_rejects_traversal_absolute_paths_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("nested")).unwrap();
+        std::fs::write(ws.join("nested/result.txt"), b"evidence").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), b"private").unwrap();
+        let (artifact, bytes) = hash_workspace_artifact(&ws, "nested/result.txt").unwrap();
+        assert_eq!(artifact.sha256, sha256_hex(b"evidence"));
+        assert_eq!(bytes, b"evidence");
+        assert!(hash_workspace_artifact(&ws, "../outside.txt").is_none());
+        assert!(hash_workspace_artifact(&ws, &dir.path().join("outside.txt").display().to_string()).is_none());
+        assert!(hash_workspace_artifact(&ws, "nested").is_none());
+        let large = std::fs::File::create(ws.join("large.bin")).unwrap();
+        large.set_len(16 * 1024 * 1024 + 1).unwrap();
+        assert!(hash_workspace_artifact(&ws, "large.bin").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_capture_rejects_symlinks_to_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(dir.path().join("secret.txt"), b"private").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), ws.join("linked.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), ws.join("linked-dir")).unwrap();
+        assert!(hash_workspace_artifact(&ws, "linked.txt").is_none());
+        assert!(hash_workspace_artifact(&ws, "linked-dir/secret.txt").is_none());
     }
 
     #[test]
