@@ -624,24 +624,15 @@ async fn pick_read_replica(local_addr: &str, peers: &[NodePeer]) -> Option<Strin
     None
 }
 
-async fn pick_zap_for_writer(writer_ip: &str, peers: &[NodePeer]) -> Option<String> {
-    if !writer_ip.is_empty() {
-        let primary = format!("{writer_ip}:9651");
-        if check_tcp(&primary).await {
-            return Some(primary);
-        }
+async fn pick_zap_for_writer(writer_ip: &str) -> Option<String> {
+    if writer_ip.is_empty() {
+        return None;
     }
-    for p in peers {
-        let cand = format!("{}:9651", p.ip);
-        if check_tcp(&cand).await {
-            return Some(cand);
-        }
+    let primary = format!("{writer_ip}:9651");
+    if check_tcp(&primary).await {
+        return Some(primary);
     }
-    if !writer_ip.is_empty() {
-        Some(format!("{writer_ip}:9651"))
-    } else {
-        None
-    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -652,6 +643,7 @@ struct ElectorState {
     last_seen_epoch: u64,
     last_writer_node: String,
     last_writer_ip: String,
+    last_expires_at: Option<SystemTime>,
     local_unhealthy_hits: u32,
 }
 
@@ -689,6 +681,7 @@ impl WriterElector {
                 last_seen_epoch: 0,
                 last_writer_node: String::new(),
                 last_writer_ip: String::new(),
+                last_expires_at: None,
                 local_unhealthy_hits: 0,
             }),
         }
@@ -720,6 +713,7 @@ impl WriterElector {
             st.last_seen_epoch = l.epoch;
             st.last_writer_node = l.node.clone();
             st.last_writer_ip = l.ip.clone();
+            st.last_expires_at = parse_rfc3339_to_system_time(&l.expires_at);
         }
     }
 
@@ -737,16 +731,25 @@ impl WriterElector {
         }
     }
 
-    async fn fallback(&self) -> WriterDecision {
-        let (last_node, last_ip, last_epoch) = {
+    /// Fail-closed fallback when quorum / consensus storage is unavailable.
+    ///
+    /// Permits routing to the last authoritative writer ONLY while its
+    /// quorum-issued lease has not yet expired (`now < last_expires_at`).
+    /// Once the lease expires or no unexpired lease is known, returns an empty
+    /// target (`fenced-no-quorum`) so the forwarder severs stale connections
+    /// and never routes writes to an unverified peer.
+    async fn fallback(&self, now: SystemTime) -> WriterDecision {
+        let (last_node, last_ip, last_epoch, last_expires_at) = {
             let st = self.state.lock().unwrap();
             (
                 st.last_writer_node.clone(),
                 st.last_writer_ip.clone(),
                 st.last_seen_epoch,
+                st.last_expires_at,
             )
         };
-        if !last_ip.is_empty() {
+        let still_valid = last_expires_at.map(|exp| now < exp).unwrap_or(false);
+        if still_valid && !last_ip.is_empty() {
             let target = self.pg_target_for(&last_node, &last_ip);
             if check_pg(&target).await {
                 return WriterDecision {
@@ -754,34 +757,17 @@ impl WriterElector {
                     ip: last_ip,
                     target,
                     epoch: last_epoch,
-                    source: "fallback-held".into(),
+                    source: "fallback-held-in-lease".into(),
                     degraded: true,
                 };
             }
         }
-        for p in &self.peers {
-            let cand = p.pg_addr();
-            if check_pg(&cand).await {
-                let mut st = self.state.lock().unwrap();
-                st.last_writer_node = p.name.clone();
-                st.last_writer_ip = p.ip.clone();
-                return WriterDecision {
-                    node: p.name.clone(),
-                    ip: p.ip.clone(),
-                    target: cand,
-                    epoch: st.last_seen_epoch,
-                    source: "fallback-probe".into(),
-                    degraded: true,
-                };
-            }
-        }
-        let target = self.pg_target_for(&last_node, &last_ip);
         WriterDecision {
             node: last_node,
-            ip: last_ip,
-            target,
+            ip: String::new(),
+            target: String::new(),
             epoch: last_epoch,
-            source: "fallback-none".into(),
+            source: "fenced-no-quorum".into(),
             degraded: true,
         }
     }
@@ -798,7 +784,7 @@ impl WriterElector {
 
     async fn bootstrap(&self, now: SystemTime) -> WriterDecision {
         if !self.writer_candidate {
-            return self.fallback().await;
+            return self.fallback(now).await;
         }
         let mut cand: Option<NodePeer> = None;
         if !self.preferred_writer.is_empty() {
@@ -817,7 +803,7 @@ impl WriterElector {
             }
         }
         let Some(chosen) = cand else {
-            return self.fallback().await;
+            return self.fallback(now).await;
         };
 
         let next_epoch = self.state.lock().unwrap().last_seen_epoch.max(0) + 1;
@@ -830,7 +816,7 @@ impl WriterElector {
             expires_at: system_time_to_rfc3339(now + self.lease_ttl),
         };
         let Ok(payload) = serde_json::to_vec(&lease) else {
-            return self.fallback().await;
+            return self.fallback(now).await;
         };
         match self.backend.create(&self.key, payload, 0).await {
             Ok(_) => {
@@ -858,34 +844,46 @@ impl WriterElector {
                         degraded: false,
                     };
                 }
-                self.fallback().await
+                self.fallback(now).await
             }
-            Err(_) => self.fallback().await,
+            Err(_) => self.fallback(now).await,
         }
     }
 
     pub async fn reconcile(&self, now: SystemTime) -> WriterDecision {
         let rec = match self.get_lease().await {
             Ok(r) => r,
-            Err(_) => return self.fallback().await,
+            Err(_) => return self.fallback(now).await,
         };
 
         let Some((mod_rev, lease)) = rec else {
             return self.bootstrap(now).await;
         };
 
-        // Epoch regression fencing.
+        // Epoch regression fencing: reject any backend read older than the
+        // highest quorum-issued epoch already observed by this node.
         {
             let st = self.state.lock().unwrap();
             if lease.epoch < st.last_seen_epoch {
-                let target = self.pg_target_for(&st.last_writer_node, &st.last_writer_ip);
+                let still_valid = st.last_expires_at.map(|exp| now < exp).unwrap_or(false);
+                if still_valid && !st.last_writer_ip.is_empty() {
+                    let target = self.pg_target_for(&st.last_writer_node, &st.last_writer_ip);
+                    return WriterDecision {
+                        node: st.last_writer_node.clone(),
+                        ip: st.last_writer_ip.clone(),
+                        target,
+                        epoch: st.last_seen_epoch,
+                        source: "fenced-stale-read".into(),
+                        degraded: false,
+                    };
+                }
                 return WriterDecision {
                     node: st.last_writer_node.clone(),
-                    ip: st.last_writer_ip.clone(),
-                    target,
+                    ip: String::new(),
+                    target: String::new(),
                     epoch: st.last_seen_epoch,
-                    source: "fenced-stale-read".into(),
-                    degraded: false,
+                    source: "fenced-stale-read-expired".into(),
+                    degraded: true,
                 };
             }
         }
@@ -946,24 +944,22 @@ impl WriterElector {
             };
         }
 
-        // Expired lease: only healthy writer candidates may take over.
+        // Expired lease: fail closed for non-candidates / unhealthy nodes so no
+        // writes can be forwarded to an expired lease holder.
         if !self.self_healthy().await || self.self_node.is_empty() || self.self_ip.is_empty() {
             self.remember(&lease);
-            let target = self.pg_target_for(&lease.node, &lease.ip);
-            if !target.is_empty() && check_pg(&target).await {
-                return WriterDecision {
-                    node: lease.node,
-                    ip: lease.ip,
-                    target,
-                    epoch: lease.epoch,
-                    source: "kine-expired-awaiting-peer".into(),
-                    degraded: false,
-                };
-            }
-            return self.fallback().await;
+            return WriterDecision {
+                node: lease.node,
+                ip: String::new(),
+                target: String::new(),
+                epoch: lease.epoch,
+                source: "fenced-lease-expired".into(),
+                degraded: true,
+            };
         }
 
-        // Deterministic priority yield window to minimize CAS contention.
+        // Deterministic priority yield window to minimize CAS contention — fail
+        // closed during the yield window rather than forwarding to an expired writer.
         if lease.node != self.self_node
             && !self.takeover_jitter.is_zero()
             && now
@@ -977,14 +973,13 @@ impl WriterElector {
                     continue;
                 }
                 if check_pg(&p.pg_addr()).await {
-                    let target = self.pg_target_for(&lease.node, &lease.ip);
                     return WriterDecision {
                         node: lease.node,
-                        ip: lease.ip,
-                        target,
+                        ip: String::new(),
+                        target: String::new(),
                         epoch: lease.epoch,
-                        source: "kine-expired-yield".into(),
-                        degraded: false,
+                        source: "fenced-expired-yield".into(),
+                        degraded: true,
                     };
                 }
             }
@@ -1001,7 +996,7 @@ impl WriterElector {
             expires_at: system_time_to_rfc3339(now + self.lease_ttl),
         };
         let Ok(payload) = serde_json::to_vec(&takeover) else {
-            return self.fallback().await;
+            return self.fallback(now).await;
         };
         match self.backend.update(&self.key, payload, mod_rev, 0).await {
             Ok((_, _, true)) => {
@@ -1019,19 +1014,23 @@ impl WriterElector {
             Ok((_, Some(cur_kv), false)) => {
                 if let Ok(cur) = serde_json::from_slice::<WriterLease>(&cur_kv.value) {
                     self.remember(&cur);
-                    let target = self.pg_target_for(&cur.node, &cur.ip);
-                    return WriterDecision {
-                        node: cur.node,
-                        ip: cur.ip,
-                        target,
-                        epoch: cur.epoch,
-                        source: "kine-lease".into(),
-                        degraded: false,
-                    };
+                    let cur_exp =
+                        parse_rfc3339_to_system_time(&cur.expires_at).unwrap_or(UNIX_EPOCH);
+                    if now < cur_exp {
+                        let target = self.pg_target_for(&cur.node, &cur.ip);
+                        return WriterDecision {
+                            node: cur.node,
+                            ip: cur.ip,
+                            target,
+                            epoch: cur.epoch,
+                            source: "kine-lease".into(),
+                            degraded: false,
+                        };
+                    }
                 }
-                self.fallback().await
+                self.fallback(now).await
             }
-            _ => self.fallback().await,
+            _ => self.fallback(now).await,
         }
     }
 }
@@ -1075,6 +1074,21 @@ impl TcpForwarder {
         let old = std::mem::replace(&mut *guard, next.to_string());
         drop(guard);
         eprintln!("hanzod ha-proxy [{}]: target switched {} -> {}", self.name, old, next);
+        let cur_gen = *self.gen_tx.borrow();
+        let _ = self.gen_tx.send(cur_gen.wrapping_add(1));
+    }
+
+    fn clear_target(&self, reason: &str) {
+        let mut guard = self.target.write().unwrap();
+        if guard.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut *guard);
+        drop(guard);
+        eprintln!(
+            "hanzod ha-proxy [{}]: target cleared ({}) — severing active connections from {}",
+            self.name, reason, old
+        );
         let cur_gen = *self.gen_tx.borrow();
         let _ = self.gen_tx.send(cur_gen.wrapping_add(1));
     }
@@ -1207,25 +1221,11 @@ impl HaProxyHandle {
         let elector = Arc::new(WriterElector::new(backend, &cfg));
 
         let init_dec = elector.reconcile(SystemTime::now()).await;
-        let init_pg_ip = if !init_dec.ip.is_empty() {
-            init_dec.ip.clone()
-        } else {
-            cfg.peers.first().map(|p| p.ip.clone()).unwrap_or_default()
-        };
-        let init_pg_target = if !init_dec.target.is_empty() {
-            init_dec.target.clone()
-        } else {
-            elector.pg_target_for(&init_dec.node, &init_pg_ip)
-        };
-        let init_zap = pick_zap_for_writer(&init_pg_ip, &cfg.peers)
-            .await
-            .unwrap_or_else(|| {
-                if init_pg_ip.is_empty() {
-                    String::new()
-                } else {
-                    format!("{init_pg_ip}:9651")
-                }
-            });
+        // Fail closed at startup: never default to an arbitrary peer if no
+        // quorum-backed writer lease is active.
+        let init_pg_ip = init_dec.ip.clone();
+        let init_pg_target = init_dec.target.clone();
+        let init_zap = pick_zap_for_writer(&init_pg_ip).await.unwrap_or_default();
         let init_pg_read = pick_read_replica(&cfg.pg_local_addr, &cfg.peers)
             .await
             .unwrap_or_else(|| init_pg_target.clone());
@@ -1346,15 +1346,26 @@ impl HaProxyHandle {
                             if let Some(ref f) = pg_fwd {
                                 f.set_target(&dec.target);
                             }
-                            let zap_target = pick_zap_for_writer(&dec.ip, &rec_cfg.peers).await;
-                            if let (Some(ref f), Some(ref zt)) = (&pg_zap_fwd, &zap_target) {
-                                f.set_target(zt);
+                            let zap_target = pick_zap_for_writer(&dec.ip).await;
+                            if let Some(ref f) = pg_zap_fwd {
+                                match zap_target {
+                                    Some(ref zt) => f.set_target(zt),
+                                    None => f.clear_target("pg-zap-unreachable"),
+                                }
                             }
                             let mut snap = rec_snap.write().unwrap();
                             snap.pg_writer = dec.clone();
-                            if let Some(zt) = zap_target {
-                                snap.pg_zap = zt;
+                            snap.pg_zap = zap_target.unwrap_or_default();
+                        } else {
+                            if let Some(ref f) = pg_fwd {
+                                f.clear_target(&dec.source);
                             }
+                            if let Some(ref f) = pg_zap_fwd {
+                                f.clear_target(&dec.source);
+                            }
+                            let mut snap = rec_snap.write().unwrap();
+                            snap.pg_writer = dec.clone();
+                            snap.pg_zap.clear();
                         }
                         if let Some(read_target) =
                             pick_read_replica(&rec_cfg.pg_local_addr, &rec_cfg.peers).await
@@ -1604,5 +1615,130 @@ mod tests {
         let _ = srv.await;
         t1.abort();
         t2.abort();
+    }
+
+    #[tokio::test]
+    async fn fail_closed_when_quorum_lost_and_lease_expired() {
+        let (pg1, h1) = spawn_mock_pg().await;
+        let (pg2, h2) = spawn_mock_pg().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "quasar://{}?node-id=evo&quorum=1&sync=false",
+            dir.path().display()
+        );
+        let qcfg = parse_quasar_dsn(&dsn).unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(QuasarBackend::open(qcfg).await.unwrap());
+        backend.start().await.unwrap();
+
+        let peers_spec = format!("evo=127.0.0.1:{},dgx=127.0.0.1:{}", pg1.port(), pg2.port());
+        let mut cfg_evo = ProxyConfig::default();
+        cfg_evo.node_id = "evo".into();
+        cfg_evo.peers = parse_peers(&peers_spec);
+        cfg_evo.preferred_writer = "evo".into();
+        cfg_evo.writer_candidate = true;
+        cfg_evo.pg_lease_ttl_secs = 15;
+
+        let mut cfg_ro = cfg_evo.clone();
+        cfg_ro.node_id = "dgx".into();
+        cfg_ro.writer_candidate = false;
+
+        let elector_evo = WriterElector::new(Arc::clone(&backend), &cfg_evo);
+        let elector_ro = WriterElector::new(Arc::clone(&backend), &cfg_ro);
+
+        let t0 = SystemTime::now();
+
+        // Non-candidate before any lease exists MUST fail closed (never probe peers).
+        let d_empty = elector_ro.reconcile(t0).await;
+        assert!(d_empty.target.is_empty(), "expected empty target, got {d_empty:?}");
+        assert_eq!(d_empty.source, "fenced-no-quorum");
+        assert!(d_empty.degraded);
+
+        // Candidate bootstraps epoch=1 lease valid until t0+15s.
+        let d_boot = elector_evo.reconcile(t0).await;
+        assert_eq!(d_boot.source, "kine-bootstrap");
+        assert_eq!(d_boot.epoch, 1);
+        assert!(!d_boot.target.is_empty());
+
+        // Non-candidate observes active lease.
+        let d_obs = elector_ro.reconcile(t0 + Duration::from_secs(2)).await;
+        assert_eq!(d_obs.source, "kine-lease");
+        assert_eq!(d_obs.target, d_boot.target);
+
+        // Simulated quorum loss INSIDE lease window holds last authoritative writer.
+        let d_fb_ok = elector_ro.fallback(t0 + Duration::from_secs(5)).await;
+        assert_eq!(d_fb_ok.source, "fallback-held-in-lease");
+        assert_eq!(d_fb_ok.target, d_boot.target);
+
+        // Simulated quorum loss AFTER lease expiry MUST fail closed.
+        let d_fb_exp = elector_ro.fallback(t0 + Duration::from_secs(20)).await;
+        assert!(d_fb_exp.target.is_empty(), "expected fenced target, got {d_fb_exp:?}");
+        assert_eq!(d_fb_exp.source, "fenced-no-quorum");
+        assert!(d_fb_exp.degraded);
+
+        // Reconcile on non-candidate after lease expiry MUST fail closed.
+        let d_exp = elector_ro.reconcile(t0 + Duration::from_secs(20)).await;
+        assert!(d_exp.target.is_empty(), "expected fenced expired target, got {d_exp:?}");
+        assert_eq!(d_exp.source, "fenced-lease-expired");
+        assert!(d_exp.degraded);
+
+        backend.stop().await;
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn clear_target_severs_active_stale_writer_connections() {
+        // Hold-open backend that stays connected until severed by proxy.
+        let hold_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hold_addr = hold_ln.local_addr().unwrap();
+        let hold_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = hold_ln.accept().await else { break };
+                tokio::spawn(async move {
+                    let _ = s.write_all(b"ready").await;
+                    let mut sink = [0u8; 64];
+                    loop {
+                        match s.read(&mut sink).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = ln.local_addr().unwrap();
+        let fwd = TcpForwarder::new("pg-writer", proxy_addr.to_string(), hold_addr.to_string());
+        let (tx, rx) = watch::channel(false);
+        let srv = tokio::spawn(Arc::clone(&fwd).serve_listener(ln, rx));
+
+        // Open persistent client connection and confirm data flows.
+        let mut active_conn = TcpStream::connect(proxy_addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = active_conn.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ready");
+
+        // Fence the forwarder: active connection MUST receive EOF promptly.
+        fwd.clear_target("fenced-no-quorum");
+        assert!(fwd.target().is_empty());
+        let eof = tokio::time::timeout(Duration::from_secs(2), active_conn.read(&mut buf))
+            .await
+            .expect("active connection was not severed on clear_target")
+            .unwrap();
+        assert_eq!(eof, 0, "expected EOF on severed stale-writer connection");
+
+        // Subsequent new connections while fenced MUST be dropped immediately.
+        let mut blocked = TcpStream::connect(proxy_addr).await.unwrap();
+        let blocked_n = tokio::time::timeout(Duration::from_secs(2), blocked.read(&mut buf))
+            .await
+            .expect("fenced connection should close immediately")
+            .unwrap();
+        assert_eq!(blocked_n, 0);
+
+        let _ = tx.send(true);
+        let _ = srv.await;
+        hold_task.abort();
     }
 }
