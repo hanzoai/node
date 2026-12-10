@@ -596,8 +596,11 @@ impl Ha {
     pub async fn stop_embedded(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         self.shutdown_notify.notify_waiters();
-        if let Some(proxy) = self.proxy_handle.lock().unwrap().take() {
-            proxy.stop();
+        let proxy = self.proxy_handle.lock().unwrap().take();
+        if let Some(proxy) = proxy {
+            proxy
+                .stop_graceful(Duration::from_secs(self.cfg.proxy.drain_timeout_secs))
+                .await;
             self.ledger
                 .record("hanzod", "ha.proxy.stop", &self.cfg.node_id);
         }
