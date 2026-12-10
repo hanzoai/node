@@ -20,6 +20,7 @@ path = "src/main.rs"
 default = []
 # Compile the Hanzo validator (`hanzo-chain` / `lux-node`) directly into the single `hanzod` binary.
 embedded-chain = ["dep:hanzo-chain"]
+embedded-ha = []
 
 [dependencies]
 # Who the machine is: the CLI's identity store, shared by crate, not by copy.
