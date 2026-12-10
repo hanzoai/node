@@ -25,6 +25,7 @@ mod dev;
 mod dev_native;
 mod engine;
 mod gen_runner;
+mod ha;
 mod http;
 mod ledger;
 mod lifecycle;
@@ -154,7 +155,8 @@ fn main() -> ExitCode {
 
     proc::detach_standalone_console();
 
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
         .enable_all()
         .build()
         .expect("runtime");
@@ -200,6 +202,7 @@ async fn run() -> std::io::Result<()> {
     ));
     let bot_sub = Arc::new(bot::Bot::new(ledger.clone(), engine.clone()));
     let team_sub = Arc::new(team::Team::new(ledger.clone(), upstream.clone()));
+    let ha_sub = ha::Ha::new(ledger.clone());
     let cluster_core = cluster::ClusterCore::new(ledger.clone(), upstream.clone());
     let coding_core = coding::CodingCore::new(dev_sub.clone(), ledger.clone());
     let lifecycle_sub = Arc::new(lifecycle::Lifecycle::new(
@@ -266,6 +269,7 @@ async fn run() -> std::io::Result<()> {
         research_sub,
         bot_sub,
         team_sub,
+        ha_sub.clone(),
         Arc::new(cluster::ClusterSub {
             core: cluster_core.clone(),
             prefix: "/v1/cluster",
@@ -292,6 +296,7 @@ async fn run() -> std::io::Result<()> {
         ));
     }
     let _ = table_cell.set(table.clone());
+    let _ha_handle = ha_sub.spawn_supervisor();
     let _worker_handle = tasks_worker.spawn();
     let target_runner = gen_runner::maybe_spawn_target_runner();
 
@@ -368,8 +373,12 @@ async fn run() -> std::io::Result<()> {
     sync_core.stop();
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
-    table.stop_all().await;
-    engine.unload().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        ha_sub.stop_embedded().await;
+        table.stop_all().await;
+        engine.unload().await;
+    })
+    .await;
     let _ = std::fs::remove_file(paths::socket());
     let _ = std::fs::remove_file(pidfile);
     Ok(())

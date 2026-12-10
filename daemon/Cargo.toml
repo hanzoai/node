@@ -43,7 +43,7 @@ steward = { path = "../chain/steward" }
 hanzo-chain = { path = "../chain", optional = true }
 # ZAP-HTTP frames and the router envelope.
 zaphttp = { path = "../zap" }
-tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "process", "signal", "time", "sync", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "process", "signal", "time", "sync", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml = "0.9"
@@ -54,6 +54,13 @@ dirs = "5"
 toml = "0.8"
 jsonwebtoken = "9"
 ureq = "2"
+# Pure native Rust HA Quasar+ZAP consensus + etcd v3 gRPC adapter (zero Go FFI, zero protoc).
+crc32fast = "1"
+zapdb = { git = "https://github.com/lux-rs/zapdb.git", tag = "v3.1.13" }
+prost = "0.13"
+tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost"] }
+tokio-stream = { version = "0.1", features = ["sync", "net"] }
+bytes = "1"
 # The outbound WebTransport session to the cloud relay; aws-lc-rs carries the X25519MLKEM768 key exchange the edge pins.
 wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs"] }
 
