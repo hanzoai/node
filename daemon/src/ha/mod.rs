@@ -9,6 +9,7 @@ pub mod backend;
 pub mod cluster;
 pub mod etcd_proto;
 pub mod kine;
+pub mod proxy;
 pub mod store;
 pub mod zapdb_store;
 pub mod wal;
@@ -17,6 +18,7 @@ pub mod zap;
 use crate::ha::backend::{BackendKind, BackendStatus, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend};
 use crate::ha::kine::{KineAdapter, KineServerHandle};
+use crate::ha::proxy::{HaProxyHandle, ProxyConfig};
 use crate::ledger::Ledger;
 use crate::paths;
 use crate::table::{Fut, Reply, Subsystem};
@@ -50,6 +52,7 @@ pub struct HaConfig {
     pub rpc_timeout: String,
     pub sync_writes: Option<bool>,
     pub endpoint_override: Option<String>,
+    pub proxy: ProxyConfig,
 }
 
 impl HaConfig {
@@ -223,6 +226,8 @@ impl HaConfig {
             (node_id, quasar_listen, peers, quorum)
         };
 
+        let proxy = ProxyConfig::from_sources(json_cfg, &node_id, &env_fn);
+
         Self {
             disabled,
             backend,
@@ -240,6 +245,7 @@ impl HaConfig {
             rpc_timeout,
             sync_writes,
             endpoint_override,
+            proxy,
         }
     }
 
@@ -282,10 +288,27 @@ impl HaConfig {
     }
 }
 
+struct DedicatedHaRuntime(Option<tokio::runtime::Runtime>);
+
+impl DedicatedHaRuntime {
+    fn take(&mut self) -> Option<tokio::runtime::Runtime> {
+        self.0.take()
+    }
+}
+
+impl Drop for DedicatedHaRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
 struct RunningHa {
     backend: Arc<dyn StorageBackend>,
     server: KineServerHandle,
-    dedicated_rt: Option<tokio::runtime::Runtime>,
+    ha_handle: tokio::runtime::Handle,
+    dedicated_rt: DedicatedHaRuntime,
 }
 
 pub struct Ha {
@@ -298,6 +321,9 @@ pub struct Ha {
     last_error: StdMutex<Option<String>>,
     backend_ref: StdMutex<Option<Arc<dyn StorageBackend>>>,
     runtime: AsyncMutex<Option<RunningHa>>,
+    proxy_handle: StdMutex<Option<Arc<HaProxyHandle>>>,
+    proxy_mode: StdMutex<String>,
+    proxy_last_error: StdMutex<Option<String>>,
 }
 
 impl Ha {
@@ -307,6 +333,11 @@ impl Ha {
 
     pub fn with_config(ledger: Arc<Ledger>, cfg: HaConfig) -> Arc<Self> {
         let initial_mode = if cfg.disabled { "disabled" } else { "idle" };
+        let initial_proxy_mode = if cfg.disabled || !cfg.proxy.enabled {
+            "disabled"
+        } else {
+            "idle"
+        };
         Arc::new(Self {
             ledger,
             cfg,
@@ -317,6 +348,9 @@ impl Ha {
             last_error: StdMutex::new(None),
             backend_ref: StdMutex::new(None),
             runtime: AsyncMutex::new(None),
+            proxy_handle: StdMutex::new(None),
+            proxy_mode: StdMutex::new(initial_proxy_mode.to_string()),
+            proxy_last_error: StdMutex::new(None),
         })
     }
 
@@ -419,14 +453,76 @@ impl Ha {
         *rt = Some(RunningHa {
             backend,
             server,
-            dedicated_rt: Some(ha_rt),
+            ha_handle,
+            dedicated_rt: DedicatedHaRuntime(Some(ha_rt)),
         });
+        drop(rt);
         self.running_flag.store(true, Ordering::Release);
         *self.mode.lock().unwrap() = "native-rust".into();
         *self.last_error.lock().unwrap() = None;
         self.ledger
             .record("hanzod", "ha.start", &format!("native-rust {}", dsn));
+        if self.cfg.proxy.enabled {
+            if let Err(e) = self.ensure_proxy_running().await {
+                eprintln!("hanzod: native-rust ha-proxy start deferred: {e}");
+            }
+        }
         Ok(true)
+    }
+
+    pub fn is_proxy_running(&self) -> bool {
+        self.proxy_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|h| h.is_running())
+            .unwrap_or(false)
+    }
+
+    pub async fn ensure_proxy_running(&self) -> io::Result<bool> {
+        if self.cfg.disabled || !self.cfg.proxy.enabled || self.shutdown_flag.load(Ordering::Acquire) {
+            *self.proxy_mode.lock().unwrap() = "disabled".into();
+            return Ok(false);
+        }
+        if self.is_proxy_running() {
+            *self.proxy_mode.lock().unwrap() = "native-rust".into();
+            return Ok(true);
+        }
+        if let Some(addr) = self.cfg.proxy.probe_addr() {
+            if proxy::probe_addr_open(addr) {
+                *self.proxy_mode.lock().unwrap() = "external".into();
+                *self.proxy_last_error.lock().unwrap() = None;
+                return Ok(true);
+            }
+        }
+        let (backend, ha_handle) = {
+            let rt = self.runtime.lock().await;
+            let Some(ref running) = *rt else {
+                return Ok(false);
+            };
+            (Arc::clone(&running.backend), running.ha_handle.clone())
+        };
+        let pcfg = self.cfg.proxy.clone();
+        let res = ha_handle
+            .spawn(async move { HaProxyHandle::start(pcfg, backend).await })
+            .await
+            .map_err(|e| io::Error::other(format!("ha-proxy join: {e}")))?;
+
+        match res {
+            Ok(handle) => {
+                *self.proxy_handle.lock().unwrap() = Some(handle);
+                *self.proxy_mode.lock().unwrap() = "native-rust".into();
+                *self.proxy_last_error.lock().unwrap() = None;
+                self.ledger
+                    .record("hanzod", "ha.proxy.start", &self.cfg.node_id);
+                Ok(true)
+            }
+            Err(e) => {
+                *self.proxy_mode.lock().unwrap() = "error".into();
+                *self.proxy_last_error.lock().unwrap() = Some(e.to_string());
+                Err(e)
+            }
+        }
     }
 
     pub fn retry_backoff_with_jitter(attempt: u32, jitter_seed: u32) -> Duration {
@@ -473,6 +569,11 @@ impl Ha {
                     }
                 } else {
                     consecutive_failures = 0;
+                    if this.cfg.proxy.enabled && !this.is_proxy_running() {
+                        if let Err(e) = this.ensure_proxy_running().await {
+                            eprintln!("hanzod ha-proxy supervisor: {e}");
+                        }
+                    }
                     Duration::from_secs(5)
                 };
                 if this.shutdown_flag.load(Ordering::Acquire) {
@@ -495,6 +596,12 @@ impl Ha {
     pub async fn stop_embedded(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         self.shutdown_notify.notify_waiters();
+        if let Some(proxy) = self.proxy_handle.lock().unwrap().take() {
+            proxy.stop();
+            self.ledger
+                .record("hanzod", "ha.proxy.stop", &self.cfg.node_id);
+        }
+        *self.proxy_mode.lock().unwrap() = "stopped".into();
         self.running_flag.store(false, Ordering::SeqCst);
         *self.backend_ref.lock().unwrap() = None;
         let running = match tokio::time::timeout(Duration::from_secs(2), self.runtime.lock()).await {
@@ -522,6 +629,40 @@ impl Ha {
                 .record("hanzod", "ha.stop", &self.cfg.client_endpoint());
         }
         *self.mode.lock().unwrap() = "stopped".into();
+    }
+
+    pub fn proxy_status(&self) -> Value {
+        let native = self.is_proxy_running();
+        let detail = self
+            .proxy_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|h| h.status_detail());
+        let open = native
+            || self
+                .cfg
+                .proxy
+                .probe_addr()
+                .map(proxy::probe_addr_open)
+                .unwrap_or(false);
+        let mode = if self.cfg.disabled || !self.cfg.proxy.enabled {
+            "disabled".to_string()
+        } else if native {
+            "native-rust".to_string()
+        } else if open {
+            "external".to_string()
+        } else {
+            self.proxy_mode.lock().unwrap().clone()
+        };
+        json!({
+            "ok": true,
+            "enabled": self.cfg.proxy.enabled,
+            "running": open,
+            "mode": mode,
+            "last_error": self.proxy_last_error.lock().unwrap().clone(),
+            "detail": detail,
+        })
     }
 
     pub fn status(&self) -> Value {
@@ -570,6 +711,7 @@ impl Ha {
             "peers": self.cfg.peers,
             "quorum": self.cfg.quorum,
             "last_error": self.last_error.lock().unwrap().clone(),
+            "proxy": self.proxy_status(),
         })
     }
 }
@@ -600,6 +742,9 @@ impl Subsystem for Ha {
             match (req.method.as_str(), path) {
                 ("GET", "/v1/ha") | ("GET", "/v1/ha/health") => {
                     Ok(Reply::Whole(Response::json(200, &self.status())))
+                }
+                ("GET", "/v1/ha/proxy") => {
+                    Ok(Reply::Whole(Response::json(200, &self.proxy_status())))
                 }
                 _ => Ok(Reply::Whole(Response::error(404, "not found"))),
             }
@@ -1255,6 +1400,7 @@ mod tests {
             rpc_timeout: "2s".into(),
             sync_writes: Some(false),
             endpoint_override: None,
+            proxy: ProxyConfig::default(),
         };
 
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
