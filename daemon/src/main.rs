@@ -156,7 +156,7 @@ fn main() -> ExitCode {
     proc::detach_standalone_console();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(8)
         .enable_all()
         .build()
         .expect("runtime");

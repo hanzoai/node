@@ -284,6 +284,7 @@ impl HaConfig {
 struct RunningHa {
     backend: Arc<dyn StorageBackend>,
     server: KineServerHandle,
+    dedicated_rt: Option<tokio::runtime::Runtime>,
 }
 
 pub struct Ha {
@@ -361,38 +362,64 @@ impl Ha {
             io::Error::new(io::ErrorKind::InvalidInput, e)
         })?;
 
-        let quasar = QuasarBackend::open(qcfg).await.map_err(|e| {
-            let msg = e.to_string();
-            *self.last_error.lock().unwrap() = Some(msg.clone());
-            *self.mode.lock().unwrap() = "error".into();
-            io::Error::other(msg)
-        })?;
-        let backend: Arc<dyn StorageBackend> = Arc::new(quasar);
-
-        if let Err(e) = backend.start().await {
-            backend.stop().await;
-            let msg = e.to_string();
-            *self.last_error.lock().unwrap() = Some(msg.clone());
-            *self.mode.lock().unwrap() = "error".into();
-            return Err(io::Error::other(msg));
-        }
-
-        let adapter = KineAdapter::new(Arc::clone(&backend));
-        let server = match adapter
-            .serve(&self.cfg.listen_addr, &self.cfg.metrics_addr)
-            .await
-        {
-            Ok(h) => h,
-            Err(e) => {
-                backend.stop().await;
-                *self.last_error.lock().unwrap() = Some(e.clone());
+        // Run Quasar consensus + etcd v3 gRPC + metrics on a dedicated isolated Tokio
+        // runtime so blocking I/O in other hanzod subsystems can never starve HA.
+        let ha_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("hanzo-ha-rt")
+            .enable_all()
+            .build()
+            .map_err(|e| {
+                let msg = format!("ha runtime: {e}");
+                *self.last_error.lock().unwrap() = Some(msg.clone());
                 *self.mode.lock().unwrap() = "error".into();
-                return Err(io::Error::other(e));
+                io::Error::other(msg)
+            })?;
+        let ha_handle = ha_rt.handle().clone();
+        let listen_addr = self.cfg.listen_addr.clone();
+        let metrics_addr = self.cfg.metrics_addr.clone();
+
+        let boot_res: Result<(Arc<dyn StorageBackend>, KineServerHandle), String> = ha_handle
+            .spawn(async move {
+                let quasar = QuasarBackend::open(qcfg).await.map_err(|e| e.to_string())?;
+                let backend: Arc<dyn StorageBackend> = Arc::new(quasar);
+                if let Err(e) = backend.start().await {
+                    backend.stop().await;
+                    return Err(e.to_string());
+                }
+                let adapter = KineAdapter::new(Arc::clone(&backend));
+                let server = match adapter.serve(&listen_addr, &metrics_addr).await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        backend.stop().await;
+                        return Err(e);
+                    }
+                };
+                Ok((backend, server))
+            })
+            .await
+            .map_err(|e| format!("ha boot join: {e}"))
+            .and_then(|r| r);
+
+        let (backend, server) = match boot_res {
+            Ok(pair) => pair,
+            Err(msg) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    ha_rt.shutdown_timeout(Duration::from_secs(1));
+                })
+                .await;
+                *self.last_error.lock().unwrap() = Some(msg.clone());
+                *self.mode.lock().unwrap() = "error".into();
+                return Err(io::Error::other(msg));
             }
         };
 
         *self.backend_ref.lock().unwrap() = Some(Arc::clone(&backend));
-        *rt = Some(RunningHa { backend, server });
+        *rt = Some(RunningHa {
+            backend,
+            server,
+            dedicated_rt: Some(ha_rt),
+        });
         self.running_flag.store(true, Ordering::Release);
         *self.mode.lock().unwrap() = "native-rust".into();
         *self.last_error.lock().unwrap() = None;
@@ -447,8 +474,17 @@ impl Ha {
                     consecutive_failures = 0;
                     Duration::from_secs(5)
                 };
+                if this.shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let notified = this.shutdown_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if this.shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
                 tokio::select! {
-                    _ = this.shutdown_notify.notified() => return,
+                    _ = notified => return,
                     _ = tokio::time::sleep(sleep_dur) => {}
                 }
             }
@@ -464,9 +500,23 @@ impl Ha {
             Ok(mut guard) => guard.take(),
             Err(_) => None,
         };
-        if let Some(r) = running {
-            let _ = tokio::time::timeout(Duration::from_secs(2), r.server.stop()).await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), r.backend.stop()).await;
+        if let Some(mut r) = running {
+            if let Some(ha_rt) = r.dedicated_rt.take() {
+                let server = r.server;
+                let backend = r.backend;
+                let stop_fut = ha_rt.handle().spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), server.stop()).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), backend.stop()).await;
+                });
+                let _ = tokio::time::timeout(Duration::from_secs(4), stop_fut).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    ha_rt.shutdown_timeout(Duration::from_millis(200));
+                })
+                .await;
+            } else {
+                let _ = tokio::time::timeout(Duration::from_secs(2), r.server.stop()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), r.backend.stop()).await;
+            }
             self.ledger
                 .record("hanzod", "ha.stop", &self.cfg.client_endpoint());
         }
