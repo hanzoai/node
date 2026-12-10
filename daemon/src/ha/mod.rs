@@ -10,6 +10,7 @@ pub mod cluster;
 pub mod etcd_proto;
 pub mod kine;
 pub mod store;
+pub mod fjall_store;
 pub mod wal;
 pub mod zap;
 
@@ -548,6 +549,11 @@ impl Ha {
             "running": open,
             "mode": mode,
             "backend": self.cfg.backend.as_str(),
+            "storage_engine": if bstat.storage_engine.is_empty() {
+                self.cfg.backend.storage_engine().to_string()
+            } else {
+                bstat.storage_engine
+            },
             "adapter": self.cfg.adapter,
             "version": NATIVE_RUST_VERSION,
             "node_id": if bstat.node_id.is_empty() { self.cfg.node_id.clone() } else { bstat.node_id },

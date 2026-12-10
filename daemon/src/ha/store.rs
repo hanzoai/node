@@ -1,11 +1,12 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! In-memory MVCC B-tree index backed by the durable ZAP1 WAL (`kine.zap.log`).
-//! Semantics match `pkg/drivers/quasar/store.go`.
+//! In-memory MVCC B-tree index backed by Fjall v3 (`fjall/`).
+//! Semantics match `pkg/drivers/quasar/store.go` with atomic LSM compaction.
 
 use crate::ha::backend::{key_in_range, BackendError, Event, EventBatch, KeyValue};
-use crate::ha::wal::{ReplayStats, WalEvent, ZapWal};
+use crate::ha::fjall_store::FjallWal;
+use crate::ha::wal::ReplayStats;
 use crate::ha::zap::{SnapshotData, SyncResp, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY};
 use std::collections::BTreeMap;
 use std::io;
@@ -13,10 +14,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::watch;
-
-/// Minimum WAL byte growth since last snapshot before compaction triggers an
-/// async background snapshot rewrite.
-const MIN_COMPACT_REWRITE_DELTA: i64 = 64 << 20; // 64 MiB
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -85,23 +82,15 @@ struct StoreInner {
     keys: BTreeMap<String, Vec<Arc<Entry>>>,
 }
 
-struct CommitState {
-    capturing_tail: bool,
-    tail_aborted: bool,
-    tail_buf: Vec<WalRecord>,
-}
-
 pub struct MvccStore {
-    commit_mu: Mutex<CommitState>,
+    commit_mu: Mutex<()>,
     inner: RwLock<StoreInner>,
     current_revision: AtomicI64,
     compact_revision: AtomicI64,
     term: AtomicU64,
     last_entry_term: AtomicU64,
-    last_snapshot_bytes: AtomicI64,
-    rewrite_running: AtomicBool,
     closed: AtomicBool,
-    wal: ZapWal,
+    wal: FjallWal,
     notify_tx: watch::Sender<i64>,
     pub replay_stats: ReplayStats,
 }
@@ -117,70 +106,28 @@ impl MvccStore {
         let mut term: u64 = 0;
         let mut last_entry_term: u64 = 0;
 
-        let (wal, replay_stats) = ZapWal::open(dir, sync_writes, |ev| match ev {
-            WalEvent::Snapshot(snap) => {
-                load_snapshot_into(
-                    &mut inner,
-                    &mut term,
-                    &mut compact_rev,
-                    &mut cur_rev,
-                    &mut last_entry_term,
-                    &snap,
-                );
-                Ok(())
-            }
-            WalEvent::Record(rec) => {
-                if rec.term > term {
-                    term = rec.term;
-                }
-                match rec.rec_type {
-                    MSG_LOG_ENTRY => {
-                        if rec.revision <= cur_rev {
-                            return Ok(());
-                        }
-                        if rec.revision != cur_rev + 1 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "non-contiguous revision in WAL: got {}, want {}",
-                                    rec.revision,
-                                    cur_rev + 1
-                                ),
-                            ));
-                        }
-                        apply_entry_into(&mut inner, &mut cur_rev, &mut last_entry_term, &rec);
-                        Ok(())
-                    }
-                    MSG_COMPACT => {
-                        if rec.compact_revision > compact_rev && rec.compact_revision <= cur_rev {
-                            apply_compact_into(&mut inner, &mut compact_rev, rec.compact_revision);
-                        }
-                        Ok(())
-                    }
-                    other => Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unknown WAL record type 0x{other:02x}"),
-                    )),
-                }
-            }
-        })?;
+        let wal = FjallWal::open(dir, sync_writes)?;
+        let (snap, replay_stats) = wal.replay()?;
+        if snap.current_revision > 0 || !snap.floor_entries.is_empty() || !snap.log_entries.is_empty() || snap.term > 0 {
+            load_snapshot_into(
+                &mut inner,
+                &mut term,
+                &mut compact_rev,
+                &mut cur_rev,
+                &mut last_entry_term,
+                &snap,
+            );
+        }
 
-        let wal_size = wal.size();
         let (notify_tx, _) = watch::channel(cur_rev);
 
         Ok(Arc::new(Self {
-            commit_mu: Mutex::new(CommitState {
-                capturing_tail: false,
-                tail_aborted: false,
-                tail_buf: Vec::new(),
-            }),
+            commit_mu: Mutex::new(()),
             inner: RwLock::new(inner),
             current_revision: AtomicI64::new(cur_rev),
             compact_revision: AtomicI64::new(compact_rev),
             term: AtomicU64::new(term),
             last_entry_term: AtomicU64::new(last_entry_term),
-            last_snapshot_bytes: AtomicI64::new(wal_size),
-            rewrite_running: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             wal,
             notify_tx,
@@ -397,13 +344,18 @@ impl MvccStore {
         if records.is_empty() {
             return Ok(());
         }
-        let mut cstate = self.commit_mu.lock().unwrap();
+        let _cguard = self.commit_mu.lock().unwrap();
         let mut expected_rev = self.current_revision.load(Ordering::Acquire);
         let mut compact_rev = self.compact_revision.load(Ordering::Acquire);
+        let mut max_term = self.term.load(Ordering::Acquire);
+        let mut next_last_term = self.last_entry_term.load(Ordering::Acquire);
         let mut max_compact_target = 0i64;
-        let mut to_apply = Vec::with_capacity(records.len());
+        let mut log_to_apply = Vec::with_capacity(records.len());
 
         for rec in records {
+            if rec.term > max_term {
+                max_term = rec.term;
+            }
             match rec.rec_type {
                 MSG_LOG_ENTRY => {
                     if rec.revision <= expected_rev {
@@ -417,7 +369,8 @@ impl MvccStore {
                         )));
                     }
                     expected_rev = rec.revision;
-                    to_apply.push(rec.clone());
+                    next_last_term = rec.term;
+                    log_to_apply.push(rec.clone());
                 }
                 MSG_COMPACT => {
                     if rec.compact_revision <= compact_rev || rec.compact_revision > expected_rev {
@@ -425,137 +378,62 @@ impl MvccStore {
                     }
                     compact_rev = rec.compact_revision;
                     max_compact_target = rec.compact_revision;
-                    to_apply.push(rec.clone());
                 }
                 _ => {}
             }
         }
 
-        if to_apply.is_empty() {
+        if log_to_apply.is_empty() && max_compact_target == 0 {
             return Ok(());
         }
 
-        self.wal
-            .append(&to_apply)
-            .map_err(|e| BackendError::Internal(format!("quasar wal append: {e}")))?;
-
-        if cstate.capturing_tail {
-            cstate.tail_buf.extend(to_apply.iter().cloned());
+        if !log_to_apply.is_empty() {
+            self.wal
+                .append_records(&log_to_apply, max_term, expected_rev, next_last_term)
+                .map_err(|e| BackendError::Internal(format!("quasar fjall append: {e}")))?;
         }
 
-        let mut applied_entry = false;
+        let applied_entry = !log_to_apply.is_empty();
         let mut final_rev = self.current_revision.load(Ordering::Acquire);
+        let mut compact_plan: Option<(i64, Vec<WalRecord>, Vec<String>)> = None;
         {
             let mut inner = self.inner.write().unwrap();
             let mut cur_rev = final_rev;
             let mut last_term = self.last_entry_term.load(Ordering::Acquire);
             let mut crev = self.compact_revision.load(Ordering::Acquire);
-            for rec in &to_apply {
-                self.set_term(rec.term);
-                match rec.rec_type {
-                    MSG_LOG_ENTRY => {
-                        apply_entry_into(&mut inner, &mut cur_rev, &mut last_term, rec);
-                        applied_entry = true;
-                    }
-                    MSG_COMPACT => {
-                        apply_compact_into(&mut inner, &mut crev, rec.compact_revision);
-                    }
-                    _ => {}
-                }
+            self.set_term(max_term);
+            for rec in &log_to_apply {
+                apply_entry_into(&mut inner, &mut cur_rev, &mut last_term, rec);
+            }
+            if max_compact_target > crev && max_compact_target <= cur_rev {
+                let (promoted_floor, removed_floor_keys) =
+                    apply_compact_into(&mut inner, &mut crev, max_compact_target);
+                compact_plan = Some((crev, promoted_floor, removed_floor_keys));
             }
             self.current_revision.store(cur_rev, Ordering::Release);
             self.last_entry_term.store(last_term, Ordering::Release);
             self.compact_revision.store(crev, Ordering::Release);
             final_rev = cur_rev;
         }
-        drop(cstate);
+
+        if let Some((crev, promoted_floor, removed_floor_keys)) = compact_plan {
+            self.wal
+                .compact_prune(crev, &promoted_floor, &removed_floor_keys)
+                .map_err(|e| BackendError::Internal(format!("quasar fjall compact_prune: {e}")))?;
+        }
+        drop(_cguard);
 
         if applied_entry {
             let _ = self.notify_tx.send(final_rev);
         }
-
-        if max_compact_target > 0
-            && !self.closed.load(Ordering::Acquire)
-            && self.wal.size() - self.last_snapshot_bytes.load(Ordering::Acquire)
-                >= MIN_COMPACT_REWRITE_DELTA
-        {
-            self.trigger_async_snapshot_rewrite();
-        }
-        Ok(())
-    }
-
-    fn trigger_async_snapshot_rewrite(self: &Arc<Self>) {
-        if self
-            .rewrite_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let store = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("quasar-wal-rewrite".into())
-            .spawn(move || {
-                let _ = store.rewrite_compacted_wal();
-                store.rewrite_running.store(false, Ordering::Release);
-            })
-            .ok();
-    }
-
-    fn rewrite_compacted_wal(&self) -> io::Result<()> {
-        let snap = {
-            let mut cstate = self.commit_mu.lock().unwrap();
-            if self.closed.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let inner = self.inner.read().unwrap();
-            let snap = self.build_snapshot_locked(&inner);
-            drop(inner);
-            cstate.tail_buf.clear();
-            cstate.tail_aborted = false;
-            cstate.capturing_tail = true;
-            snap
-        };
-
-        let staged = self.wal.stage_snapshot_tmp(&snap);
-        let (tmp_file, tmp_path, base_bytes) = match staged {
-            Ok(v) => v,
-            Err(e) => {
-                let mut cstate = self.commit_mu.lock().unwrap();
-                cstate.capturing_tail = false;
-                cstate.tail_buf.clear();
-                return Err(e);
-            }
-        };
-
-        let mut cstate = self.commit_mu.lock().unwrap();
-        let tail = std::mem::take(&mut cstate.tail_buf);
-        let aborted = cstate.tail_aborted || self.closed.load(Ordering::Acquire);
-        cstate.capturing_tail = false;
-        if aborted {
-            drop(cstate);
-            drop(tmp_file);
-            let _ = std::fs::remove_file(tmp_path);
-            return Ok(());
-        }
-        let new_size = self
-            .wal
-            .commit_staged_snapshot(tmp_file, tmp_path, base_bytes, &tail)?;
-        self.last_snapshot_bytes.store(new_size, Ordering::Release);
         Ok(())
     }
 
     pub fn install_snapshot(&self, snap: &SnapshotData) -> Result<(), BackendError> {
-        let mut cstate = self.commit_mu.lock().unwrap();
-        if cstate.capturing_tail {
-            cstate.tail_aborted = true;
-            cstate.tail_buf.clear();
-        }
+        let _cguard = self.commit_mu.lock().unwrap();
         self.wal
-            .rewrite_snapshot(snap)
-            .map_err(|e| BackendError::Internal(format!("quasar wal rewrite snapshot: {e}")))?;
-        self.last_snapshot_bytes
-            .store(self.wal.size(), Ordering::Release);
+            .install_snapshot(snap)
+            .map_err(|e| BackendError::Internal(format!("quasar fjall install_snapshot: {e}")))?;
 
         let cur_rev = {
             let mut inner = self.inner.write().unwrap();
@@ -570,7 +448,7 @@ impl MvccStore {
             self.last_entry_term.store(last_term, Ordering::Release);
             rev
         };
-        drop(cstate);
+        drop(_cguard);
         let _ = self.notify_tx.send(cur_rev);
         Ok(())
     }
@@ -852,8 +730,16 @@ fn apply_entry_into(
     inner.log.push(e);
 }
 
-fn apply_compact_into(inner: &mut StoreInner, compact_rev: &mut i64, revision: i64) {
+fn apply_compact_into(
+    inner: &mut StoreInner,
+    compact_rev: &mut i64,
+    revision: i64,
+) -> (Vec<WalRecord>, Vec<String>) {
+    let old_compact_rev = *compact_rev;
     let mut to_remove = Vec::new();
+    let mut promoted_floor = Vec::new();
+    let mut removed_floor_keys = Vec::new();
+
     for (k, hist) in inner.keys.iter_mut() {
         let mut floor_idx: Option<usize> = None;
         for (i, e) in hist.iter().enumerate() {
@@ -871,11 +757,27 @@ fn apply_compact_into(inner: &mut StoreInner, compact_rev: &mut i64, revision: i
             || (hist.len() == 1 && hist[0].deleted && hist[0].revision < revision)
         {
             to_remove.push(k.clone());
-        } else if start > 0 && hist[0].prev.is_some() {
-            let mut first = (*hist[0]).clone();
-            first.prev = None;
-            first.created = !first.deleted;
-            hist[0] = Arc::new(first);
+            removed_floor_keys.push(k.clone());
+        } else {
+            if start > 0 && hist[0].prev.is_some() {
+                let mut first = (*hist[0]).clone();
+                first.prev = None;
+                first.created = !first.deleted;
+                hist[0] = Arc::new(first);
+            }
+            let first = &hist[0];
+            if first.revision < revision {
+                if !first.deleted {
+                    if start > 0 || first.revision >= old_compact_rev {
+                        promoted_floor.push(first.to_wal_record());
+                    }
+                } else {
+                    removed_floor_keys.push(k.clone());
+                }
+            } else if start > 0 {
+                // Earliest surviving entry is now in `log` (>= revision); remove superseded floor entry.
+                removed_floor_keys.push(k.clone());
+            }
         }
     }
     for k in to_remove {
@@ -889,4 +791,5 @@ fn apply_compact_into(inner: &mut StoreInner, compact_rev: &mut i64, revision: i
         }
     }
     *compact_rev = revision;
+    (promoted_floor, removed_floor_keys)
 }

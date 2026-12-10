@@ -162,11 +162,11 @@ mod tests {
         // validator forget what it already said, which is the whole defence
         // against equivocating.
         let _ = crate::journal::Journal::open(dir.join("votes")).expect("journal");
-        for name in ["identity.key", "consensus.key", "votes"] {
+        for (name, expected) in [("identity.key", 0o600), ("consensus.key", 0o600), ("votes.fjall", 0o700)] {
             let mode =
                 std::fs::metadata(dir.join(name)).expect("the key exists").permissions().mode()
                     & 0o777;
-            assert_eq!(mode, 0o600, "{name} is readable by someone else");
+            assert_eq!(mode, expected, "{name} is readable by someone else");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

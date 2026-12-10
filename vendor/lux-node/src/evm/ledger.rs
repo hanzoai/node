@@ -1,70 +1,62 @@
 // Copyright (C) 2019-2026, Lux Industries, Inc. All rights reserved.
 // See the file LICENSE for licensing terms.
 
-//! The accepted chain, on disk.
+//! The accepted chain, on disk via Fjall v3 (`dir/evm.fjall`).
 //!
-//! Two files in the chain's directory, both a run of records, each record four
-//! big-endian bytes of length and then that many bytes:
+//! Backed by three keyspaces:
+//! - `blocks`: 8-byte BE virtual offset (`Span::at`) -> block payload bytes
+//! - `receipts`: 8-byte BE virtual offset (`Span::at`) -> receipts payload bytes
+//! - `meta`: `"blocks.loose"` -> 8-byte BE virtual offset of an open unwaited run
 //!
-//! - `blocks` holds every accepted block after the genesis, in height order, as
-//!   the bytes [`Block::bytes`](crate::vm::Block::bytes) returns. It is the
-//!   chain: a record reaches the device before the block is accepted, so no
-//!   accepted block is missing from it. This is the format hanzod 0.2.2 writes,
-//!   so a directory it wrote opens here as it is.
-//!
-//!   History is the exception, and it says so on the device. A run of records
-//!   written without waiting — an import's, which nothing outside the process
-//!   sees until it is synced — begins by putting `blocks.loose` beside the file:
-//!   the offset the run starts at, synced before the first of its records is
-//!   written. The sync that ends the run removes it. So a reopen that finds it
-//!   knows where records may be torn or missing after a crash, and reads the
-//!   chain up to the first that is not whole; before that offset, as everywhere
-//!   without one, a damaged record is damage and refuses the chain.
-//! - `receipts` holds, per block, the RLP list of its receipts. It is DERIVED:
-//!   opening a chain re-executes every block, compares what execution produced
-//!   with what this file holds, and rewrites the file from the first record
-//!   that differs or is missing. So it is written without waiting for the
-//!   device, and losing it costs a rewrite, never a block.
-//!
-//! A record is written at the offset where the last whole record ends, never
-//! appended blind. A write that fails is cut back off, so the next record lands
-//! on a boundary; a sync that fails leaves the file refusing every later write,
-//! because after a failed `fsync` the kernel may report a later one clean for
-//! data that never arrived.
+//! On first open of a legacy directory containing flat `blocks`/`receipts` files
+//! (and no `evm.fjall`), `Ledger::open` auto-migrates all whole records into
+//! `evm.fjall` and renames the legacy files to `*.pre-fjall`.
 
-use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
+use std::fs::{DirBuilder, File};
+use std::io::{self, BufReader, Read};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
-/// Where a record is: the offset of its length prefix, and its payload's size.
+use fjall::{Database, Keyspace, PersistMode};
+
+use crate::storage::{fjall_err, legacy_backup, open_db, open_keyspace};
+
+const DB_DIR_NAME: &str = "evm.fjall";
+const KS_BLOCKS: &str = "blocks";
+const KS_RECEIPTS: &str = "receipts";
+const KS_META: &str = "meta";
+const META_BLOCKS_LOOSE: &[u8] = b"blocks.loose";
+
+/// Where a record is: the virtual offset of its length prefix, and its payload's size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Span {
     pub at: u64,
     pub len: u32,
 }
 
-/// One file of records, or the same held in memory for a chain that keeps
-/// nothing across a restart.
+struct FjallRecords {
+    db: Database,
+    ks: Keyspace,
+    meta: Keyspace,
+}
+
+enum Backing {
+    Fjall(FjallRecords),
+    Memory(Vec<u8>),
+}
+
+/// One record stream (`blocks` or `receipts`), or the same held in memory for a
+/// chain that keeps nothing across a restart.
 pub(super) struct Records {
     backing: Backing,
     /// Where the last whole record ends. The next one is written here.
     end: u64,
     /// Whether a write waits for the device before it counts.
     durable: bool,
-    /// A write could not be undone, or a sync failed. Nothing after it could be
-    /// trusted to read back, so nothing more is written until a reopen reads
-    /// the file again from the device.
+    /// A write or sync failed; nothing more is written until reopened.
     broken: bool,
-    /// Where the open run of unwaited writes begins, and the file beside this
-    /// one that says so. None for a file kept in memory.
-    loose: Option<(Option<u64>, std::path::PathBuf)>,
-}
-
-enum Backing {
-    Disk(File),
-    Memory(Vec<u8>),
+    /// Where the open run of unwaited writes begins, if any.
+    loose: Option<u64>,
 }
 
 impl Records {
@@ -78,89 +70,69 @@ impl Records {
         }
     }
 
-    /// Open the file at `path`, creating it if absent. Nothing is read yet:
-    /// [`Records::scan`] is how its records come back, and `end` stays at zero
-    /// until a scan has found where they stop.
-    fn open(path: &Path, durable: bool) -> io::Result<Self> {
-        // `truncate(false)` is stated because the other default empties a
-        // chain. 0600 because whoever can write this file chooses what this
-        // node replays.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)?;
-        let marker = path.with_extension("loose");
-        let from = match std::fs::read(&marker) {
-            Ok(b) => Some(u64::from_be_bytes(b.try_into().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} is not an offset", marker.display()),
-                )
-            })?)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        Ok(Self {
-            backing: Backing::Disk(file),
+    fn from_fjall(db: Database, ks: Keyspace, meta: Keyspace, durable: bool, loose: Option<u64>) -> Self {
+        Self {
+            backing: Backing::Fjall(FjallRecords { db, ks, meta }),
             end: 0,
             durable,
             broken: false,
-            loose: Some((from, marker)),
-        })
+            loose,
+        }
     }
 
     /// Where a run of records written without waiting began, if one was open
-    /// when the file was last written: past it, a crash may have left records
-    /// torn or missing.
+    /// when the store was last written.
     pub fn loose(&self) -> Option<u64> {
-        self.loose.as_ref().and_then(|(from, _)| *from)
+        self.loose
     }
 
     /// Wait for the device to hold every record written, and end the run of
     /// unwaited ones.
     pub fn sync(&mut self) -> io::Result<()> {
-        let (Backing::Disk(f), Some((from @ Some(_), marker))) = (&self.backing, &mut self.loose)
-        else {
+        let Backing::Fjall(fr) = &self.backing else {
             return Ok(());
         };
-        if let Err(e) = f.sync_data() {
+        if self.loose.is_none() {
+            return Ok(());
+        }
+        if let Err(e) = fr.db.persist(PersistMode::SyncData) {
             self.broken = true;
-            return Err(e);
+            return Err(fjall_err(e));
         }
-        match std::fs::remove_file(&*marker) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        fr.meta.remove(META_BLOCKS_LOOSE).map_err(fjall_err)?;
+        if let Err(e) = fr.db.persist(PersistMode::SyncAll) {
+            self.broken = true;
+            return Err(fjall_err(e));
         }
-        sync_dir(marker)?;
-        *from = None;
+        self.loose = None;
         Ok(())
     }
 
     /// Read the records from the start, one at a time.
     pub fn scan(&self) -> io::Result<Scan> {
         match &self.backing {
-            Backing::Disk(f) => {
-                let mut f = f.try_clone()?;
-                let size = f.seek(SeekFrom::End(0))?;
-                f.seek(SeekFrom::Start(0))?;
-                Ok(Scan { source: Some(BufReader::new(f)), size, at: 0 })
-            }
-            Backing::Memory(_) => Ok(Scan { source: None, size: 0, at: 0 }),
+            Backing::Fjall(fr) => Scan::from_keyspace(&fr.ks),
+            Backing::Memory(_) => Ok(Scan::empty()),
         }
     }
 
-    /// Cut the file at `at`, a record boundary, and write from there on.
+    /// Cut the stream at `at`, a record boundary, and write from there on.
     pub fn cut(&mut self, at: u64) -> io::Result<()> {
         match &mut self.backing {
-            Backing::Disk(f) => {
-                if f.metadata()?.len() != at {
-                    f.set_len(at)?;
+            Backing::Fjall(fr) => {
+                let mut to_remove = Vec::new();
+                for guard in fr.ks.range(at.to_be_bytes()..) {
+                    let k = guard.key().map_err(fjall_err)?;
+                    to_remove.push(k);
+                }
+                if !to_remove.is_empty() {
+                    let mut batch = fr.db.batch();
+                    for k in to_remove {
+                        batch.remove(&fr.ks, k);
+                    }
+                    batch.commit().map_err(fjall_err)?;
                     if self.durable {
-                        f.sync_data()?;
+                        fr.db.persist(PersistMode::SyncData).map_err(fjall_err)?;
                     }
                 }
             }
@@ -171,8 +143,9 @@ impl Records {
     }
 
     /// Write one record where the last whole one ends. With `wait`, and on a
-    /// durable file, it is on the device before this returns — and so is every
-    /// record before it. Without, it is part of a run [`Records::sync`] ends.
+    /// durable stream, it is on the device before this returns — and so is
+    /// every record before it. Without, it is part of a run [`Records::sync`]
+    /// ends.
     pub fn append(&mut self, payload: &[u8], wait: bool) -> io::Result<Span> {
         if self.broken {
             return Err(io::Error::other(
@@ -187,26 +160,17 @@ impl Records {
                 v.extend_from_slice(&len.to_be_bytes());
                 v.extend_from_slice(payload);
             }
-            Backing::Disk(f) => {
-                // The run is marked on the device before its first record is
-                // written, so no unwaited record can be on the device without
-                // the mark that says it may be torn.
-                if self.durable && !wait {
-                    if let Some((from @ None, marker)) = &mut self.loose {
-                        mark(marker, at)?;
-                        *from = Some(at);
-                    }
+            Backing::Fjall(fr) => {
+                if self.durable && !wait && self.loose.is_none() {
+                    fr.meta
+                        .insert(META_BLOCKS_LOOSE, at.to_be_bytes())
+                        .map_err(fjall_err)?;
+                    fr.db.persist(PersistMode::SyncAll).map_err(fjall_err)?;
+                    self.loose = Some(at);
                 }
-                let mut record = Vec::with_capacity(4 + payload.len());
-                record.extend_from_slice(&len.to_be_bytes());
-                record.extend_from_slice(payload);
-                if let Err(e) = f.write_all_at(&record, at) {
-                    // Part of it may be there. Cut it off so the next record
-                    // lands on a boundary; if even that fails, stop writing.
-                    if f.set_len(at).is_err() {
-                        self.broken = true;
-                    }
-                    return Err(e);
+                if let Err(e) = fr.ks.insert(at.to_be_bytes(), payload) {
+                    self.broken = true;
+                    return Err(fjall_err(e));
                 }
             }
         }
@@ -220,13 +184,13 @@ impl Records {
     /// A waited write: this record and every one before it on the device, and
     /// any open run ended by it.
     fn sync_all(&mut self) -> io::Result<()> {
-        if self.loose().is_some() {
+        if self.loose.is_some() {
             return self.sync();
         }
-        if let Backing::Disk(f) = &self.backing {
-            if let Err(e) = f.sync_data() {
+        if let Backing::Fjall(fr) = &self.backing {
+            if let Err(e) = fr.db.persist(PersistMode::SyncData) {
                 self.broken = true;
-                return Err(e);
+                return Err(fjall_err(e));
             }
         }
         Ok(())
@@ -241,89 +205,95 @@ impl Records {
         }
         match &self.backing {
             Backing::Memory(v) => Ok(v[from as usize..to as usize].to_vec()),
-            Backing::Disk(f) => {
-                let mut out = vec![0u8; span.len as usize];
-                f.read_exact_at(&mut out, from)?;
-                Ok(out)
-            }
+            Backing::Fjall(fr) => whole(&fr.ks, span),
         }
     }
 }
 
-/// Put `offset` at `marker`, whole and on the device, name and all.
-fn mark(marker: &Path, offset: u64) -> io::Result<()> {
-    let mut f =
-        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(marker)?;
-    std::io::Write::write_all(&mut f, &offset.to_be_bytes())?;
-    f.sync_all()?;
-    sync_dir(marker)
-}
-
-/// Sync the directory `path` is in, so a name created or removed there is on
-/// the device.
-fn sync_dir(path: &Path) -> io::Result<()> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    File::open(dir)?.sync_all()
-}
-
-/// A pass over a file's records, oldest first.
+/// A pass over a stream's records, oldest first.
 pub(super) struct Scan {
-    source: Option<BufReader<File>>,
-    size: u64,
-    at: u64,
+    iter: Option<fjall::Iter>,
+    peeked: Option<io::Result<(Span, Vec<u8>)>>,
 }
 
 impl Scan {
-    /// The next whole record, or `None` where the whole records stop — the end
-    /// of the file, or a record cut short by a crash.
+    fn empty() -> Self {
+        Self { iter: None, peeked: None }
+    }
+
+    fn from_keyspace(ks: &Keyspace) -> io::Result<Self> {
+        let mut iter = ks.iter();
+        let peeked = advance_iter(&mut iter);
+        Ok(Self { iter: Some(iter), peeked })
+    }
+
+    /// The next whole record, or `None` where the whole records stop.
     pub fn next(&mut self) -> io::Result<Option<(Span, Vec<u8>)>> {
-        let Some(source) = self.source.as_mut() else {
-            return Ok(None);
-        };
-        let left = self.size - self.at;
-        if left < 4 {
-            return Ok(None);
+        let current = self.peeked.take();
+        if let Some(iter) = self.iter.as_mut() {
+            self.peeked = advance_iter(iter);
+            if self.peeked.is_none() {
+                self.iter = None;
+            }
         }
-        let mut prefix = [0u8; 4];
-        source.read_exact(&mut prefix)?;
-        let len = u32::from_be_bytes(prefix);
-        // A length is four bytes read back from disk; allocating what it says
-        // before knowing the bytes are there would let a torn prefix ask for
-        // four gigabytes.
-        if left - 4 < u64::from(len) {
-            self.source = None;
-            return Ok(None);
+        match current {
+            Some(Ok(item)) => Ok(Some(item)),
+            Some(Err(e)) => {
+                self.iter = None;
+                self.peeked = None;
+                Err(e)
+            }
+            None => Ok(None),
         }
-        let mut payload = vec![0u8; len as usize];
-        source.read_exact(&mut payload)?;
-        let span = Span { at: self.at, len };
-        self.at += 4 + u64::from(len);
-        Ok(Some((span, payload)))
     }
 
-    /// Whether the record just returned is the last thing in the file.
+    /// Whether the record just returned is the last thing in the stream.
     pub fn at_end(&self) -> bool {
-        self.at == self.size
+        self.peeked.is_none()
     }
 
-    /// Stop reading, so the file can be cut and written from here.
+    /// Stop reading, so the stream can be cut and written from here.
     pub fn stop(&mut self) {
-        self.source = None;
+        self.iter = None;
+        self.peeked = None;
     }
 }
 
-/// The chain's two files.
+fn advance_iter(iter: &mut fjall::Iter) -> Option<io::Result<(Span, Vec<u8>)>> {
+    let guard = iter.next()?;
+    match guard.into_inner() {
+        Ok((k, v)) => {
+            let Ok(arr) = <[u8; 8]>::try_from(k.as_ref()) else {
+                return Some(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid record offset key in evm.fjall",
+                )));
+            };
+            let at = u64::from_be_bytes(arr);
+            let payload = v.to_vec();
+            let Ok(len) = u32::try_from(payload.len()) else {
+                return Some(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "record payload exceeds 4 GiB",
+                )));
+            };
+            Some(Ok((Span { at, len }, payload)))
+        }
+        Err(e) => Some(Err(fjall_err(e))),
+    }
+}
+
+/// The chain's two streams.
 pub(super) struct Ledger {
     pub blocks: Records,
     pub receipts: Records,
 }
 
-/// Second handles on the chain's two files, for reading records without the
-/// lock that guards writing them. A whole record never moves and never
-/// changes once written, so reading one by its span needs nothing else.
+/// Second handles on the chain's two keyspaces, for reading records without the
+/// lock that guards writing them.
 pub(super) struct Files {
-    blocks: File,
-    receipts: File,
+    blocks: Keyspace,
+    receipts: Keyspace,
 }
 
 impl Files {
@@ -338,17 +308,19 @@ impl Files {
     }
 
     /// `len` bytes of the block record at `span`, from `skip` bytes into its
-    /// payload — refused, before anything is allocated, past the record's end
-    /// or the file's.
+    /// payload — refused, before anything is allocated, past the record's end.
     pub fn block_part(&self, span: Span, skip: u64, len: usize) -> io::Result<Vec<u8>> {
         let end = skip.checked_add(len as u64).ok_or_else(past)?;
         if end > u64::from(span.len) {
             return Err(past());
         }
-        within(&self.blocks, span)?;
-        let mut out = vec![0u8; len];
-        self.blocks.read_exact_at(&mut out, span.at + 4 + skip)?;
-        Ok(out)
+        let payload = whole(&self.blocks, span)?;
+        let start = skip as usize;
+        let stop = end as usize;
+        if stop > payload.len() {
+            return Err(past());
+        }
+        Ok(payload[start..stop].to_vec())
     }
 }
 
@@ -356,30 +328,49 @@ fn past() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "past the record")
 }
 
-/// Refuse `span` unless the whole record is in `file`. A span is read back out
-/// of a length the file itself holds, so this is the file checked against
-/// itself — before a length from disk decides what is allocated.
-fn within(file: &File, span: Span) -> io::Result<()> {
-    let end = span.at.checked_add(4 + u64::from(span.len)).ok_or_else(past)?;
-    if end > file.metadata()?.len() {
+fn whole(ks: &Keyspace, span: Span) -> io::Result<Vec<u8>> {
+    let Some(val) = ks.get(span.at.to_be_bytes()).map_err(fjall_err)? else {
+        return Err(past());
+    };
+    if val.len() != span.len as usize {
         return Err(past());
     }
-    Ok(())
+    Ok(val.to_vec())
 }
 
-fn whole(file: &File, span: Span) -> io::Result<Vec<u8>> {
-    within(file, span)?;
-    let mut out = vec![0u8; span.len as usize];
-    file.read_exact_at(&mut out, span.at + 4)?;
+/// Parse a legacy flat record file (4-byte BE length + payload), stopping cleanly
+/// at a torn tail without allocating more than the remaining bytes.
+fn read_legacy_records(path: &Path) -> io::Result<Vec<(u64, Vec<u8>)>> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let mut at = 0u64;
+    let mut out = Vec::new();
+    while at < size {
+        let left = size - at;
+        if left < 4 {
+            break;
+        }
+        let mut prefix = [0u8; 4];
+        reader.read_exact(&mut prefix)?;
+        let len = u32::from_be_bytes(prefix);
+        if left - 4 < u64::from(len) {
+            break;
+        }
+        let mut payload = vec![0u8; len as usize];
+        reader.read_exact(&mut payload)?;
+        out.push((at, payload));
+        at += 4 + u64::from(len);
+    }
     Ok(out)
 }
 
 impl Ledger {
-    /// Second handles on both files, or none for a ledger kept in memory.
+    /// Second handles on both keyspaces, or none for a ledger kept in memory.
     pub fn files(&self) -> io::Result<Option<Files>> {
         match (&self.blocks.backing, &self.receipts.backing) {
-            (Backing::Disk(blocks), Backing::Disk(receipts)) => {
-                Ok(Some(Files { blocks: blocks.try_clone()?, receipts: receipts.try_clone()? }))
+            (Backing::Fjall(blocks), Backing::Fjall(receipts)) => {
+                Ok(Some(Files { blocks: blocks.ks.clone(), receipts: receipts.ks.clone() }))
             }
             _ => Ok(None),
         }
@@ -390,38 +381,89 @@ impl Ledger {
         Self { blocks: Records::memory(), receipts: Records::memory() }
     }
 
-    /// Open the ledger in `dir`, creating the directory and both files if
-    /// they are absent, and take the chain's lock.
+    /// Open the ledger in `dir`, backed by `dir/evm.fjall`.
     ///
-    /// THE LOCK. Two processes writing one ledger each write where THEY think
-    /// the last record ends, and the second overwrites the first without
-    /// either noticing. An exclusive `flock` on `blocks` makes the second open
-    /// fail instead. It is held by the open file, so it goes when the chain is
-    /// dropped or the process dies, and a crash never leaves it stuck.
+    /// Fjall's exclusive database lock refuses a second opener with `WouldBlock`.
+    /// Legacy `dir/blocks` and `dir/receipts` flat files are automatically
+    /// migrated on first open and preserved as `*.pre-fjall`.
     pub fn open(dir: &Path) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        let fresh = !dir.join("blocks").exists();
-        let blocks = Records::open(&dir.join("blocks"), true)?;
-        if let Backing::Disk(f) = &blocks.backing {
-            // SAFETY: flock on a descriptor this function owns; it reads no
-            // memory.
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                let e = io::Error::last_os_error();
-                return Err(if e.kind() == io::ErrorKind::WouldBlock {
+        let db_path = dir.join(DB_DIR_NAME);
+        let legacy_blocks_path = dir.join("blocks");
+        let legacy_receipts_path = dir.join("receipts");
+        let legacy_loose_path = dir.join("blocks.loose");
+
+        let needs_migration = !db_path.exists()
+            && (legacy_blocks_path.exists()
+                || legacy_receipts_path.exists()
+                || legacy_loose_path.exists());
+
+        let legacy_data = if needs_migration {
+            let loose = match std::fs::read(&legacy_loose_path) {
+                Ok(b) => Some(u64::from_be_bytes(b.try_into().map_err(|_| {
                     io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!("another process has the chain at {} open", dir.display()),
+                        io::ErrorKind::InvalidData,
+                        format!("{} is not an offset", legacy_loose_path.display()),
                     )
-                } else {
-                    e
-                });
+                })?)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            let blocks = if legacy_blocks_path.exists() {
+                read_legacy_records(&legacy_blocks_path)?
+            } else {
+                Vec::new()
+            };
+            let receipts = if legacy_receipts_path.exists() {
+                read_legacy_records(&legacy_receipts_path)?
+            } else {
+                Vec::new()
+            };
+            Some((blocks, receipts, loose))
+        } else {
+            None
+        };
+
+        let db = open_db(&db_path)?;
+        let blocks_ks = open_keyspace(&db, KS_BLOCKS)?;
+        let receipts_ks = open_keyspace(&db, KS_RECEIPTS)?;
+        let meta_ks = open_keyspace(&db, KS_META)?;
+
+        if let Some((legacy_blocks, legacy_receipts, legacy_loose)) = legacy_data {
+            let mut batch = db.batch();
+            for (at, payload) in &legacy_blocks {
+                batch.insert(&blocks_ks, at.to_be_bytes(), payload.as_slice());
             }
+            for (at, payload) in &legacy_receipts {
+                batch.insert(&receipts_ks, at.to_be_bytes(), payload.as_slice());
+            }
+            if let Some(off) = legacy_loose {
+                batch.insert(&meta_ks, META_BLOCKS_LOOSE, off.to_be_bytes());
+            }
+            batch.commit().map_err(fjall_err)?;
+            db.persist(PersistMode::SyncAll).map_err(fjall_err)?;
+
+            if legacy_blocks_path.exists() {
+                std::fs::rename(&legacy_blocks_path, legacy_backup(&legacy_blocks_path))?;
+            }
+            if legacy_receipts_path.exists() {
+                std::fs::rename(&legacy_receipts_path, legacy_backup(&legacy_receipts_path))?;
+            }
+            if legacy_loose_path.exists() {
+                std::fs::rename(&legacy_loose_path, legacy_backup(&legacy_loose_path))?;
+            }
+            let _ = File::open(dir).and_then(|f| f.sync_all());
         }
-        let receipts = Records::open(&dir.join("receipts"), false)?;
-        if fresh {
-            // A created file is only durable once its directory entry is.
-            File::open(dir)?.sync_all()?;
-        }
+
+        let loose = match meta_ks.get(META_BLOCKS_LOOSE).map_err(fjall_err)? {
+            Some(b) => Some(u64::from_be_bytes(b.as_ref().try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "blocks.loose in meta is not an offset")
+            })?)),
+            None => None,
+        };
+
+        let blocks = Records::from_fjall(db.clone(), blocks_ks, meta_ks.clone(), true, loose);
+        let receipts = Records::from_fjall(db, receipts_ks, meta_ks, false, None);
         Ok(Self { blocks, receipts })
     }
 }
@@ -459,30 +501,31 @@ mod tests {
     #[test]
     fn a_run_of_unwaited_records_is_marked_on_the_device_until_it_is_synced() {
         let dir = crate::evm::tests_support::scratch("loose");
-        let marker = dir.join("blocks.loose");
         let mut l = Ledger::open(&dir).expect("open");
-        l.blocks.append(b"one", true).expect("append");
-        assert_eq!((l.blocks.loose(), marker.exists()), (None, false), "a waited write is no run");
-        l.blocks.append(b"two", false).expect("append");
-        l.blocks.append(b"three", false).expect("append");
-        assert_eq!(l.blocks.loose(), Some(7), "the run starts where its first record does");
-        assert_eq!(std::fs::read(&marker).expect("marked"), 7u64.to_be_bytes());
+        let a = l.blocks.append(b"one", true).expect("append");
+        assert_eq!(l.blocks.loose(), None, "a waited write is no run");
+        let b = l.blocks.append(b"two", false).expect("append");
+        let c = l.blocks.append(b"three", false).expect("append");
+        let end = c.at + 4 + u64::from(c.len);
+        assert_eq!(l.blocks.loose(), Some(b.at), "the run starts where its first record does");
+        assert_eq!(a.at + 4 + u64::from(a.len), 7);
+        assert_eq!(l.blocks.loose(), Some(7));
         drop(l);
 
         // A crash is a reopen that finds the mark.
         let mut l = Ledger::open(&dir).expect("reopen");
         assert_eq!(l.blocks.loose(), Some(7));
         l.blocks.sync().expect("sync");
-        assert_eq!((l.blocks.loose(), marker.exists()), (None, false), "a sync ends the run");
+        assert_eq!(l.blocks.loose(), None, "a sync ends the run");
         drop(l);
 
         // A waited write after unwaited ones puts them all on the device.
         let mut l = Ledger::open(&dir).expect("reopen");
-        l.blocks.cut(std::fs::metadata(dir.join("blocks")).expect("blocks").len()).expect("end");
+        l.blocks.cut(end).expect("end");
         l.blocks.append(b"four", false).expect("append");
-        assert!(marker.exists());
+        assert_eq!(l.blocks.loose(), Some(end));
         l.blocks.append(b"five", true).expect("append");
-        assert_eq!((l.blocks.loose(), marker.exists()), (None, false));
+        assert_eq!(l.blocks.loose(), None);
     }
 
     #[test]
@@ -498,12 +541,11 @@ mod tests {
     #[test]
     fn a_torn_length_prefix_does_not_allocate_what_it_claims() {
         let dir = crate::evm::tests_support::scratch("prefix");
-        let l = Ledger::open(&dir).expect("open");
-        drop(l);
-        let mut f = OpenOptions::new().append(true).open(dir.join("blocks")).expect("raw");
+        let mut f = File::create(dir.join("blocks")).expect("legacy raw");
         f.write_all(&[0xff, 0xff, 0xff, 0xff, 1, 2, 3]).expect("a length promising 4 GiB");
         drop(f);
-        let l = Ledger::open(&dir).expect("reopen");
+        let l = Ledger::open(&dir).expect("migrate legacy with torn prefix");
+        assert!(dir.join("blocks.pre-fjall").exists());
         let mut s = l.blocks.scan().expect("scan");
         assert_eq!(s.next().expect("read"), None, "a torn record is where the records stop");
     }
