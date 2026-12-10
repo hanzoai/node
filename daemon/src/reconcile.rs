@@ -64,6 +64,93 @@ pub fn terraform_enabled() -> bool {
     terraform_enabled_from_val(std::env::var("HANZO_RECONCILE_TERRAFORM").ok().as_deref())
 }
 
+pub const DEFAULT_CHAIN_OPS_URL: &str = "http://127.0.0.1:2381/chain/ops";
+
+fn default_git_ref() -> String { DEFAULT_UNIVERSE_REF.into() }
+fn default_env() -> String { DEFAULT_UNIVERSE_ENV.into() }
+fn default_true() -> bool { true }
+fn default_chain_ops_url() -> String {
+    env_or("HANZO_KINE_CHAIN_URL", DEFAULT_CHAIN_OPS_URL)
+}
+
+/// One declared Universe managed by `hanzod` in a multi-universe sovereign cluster.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UniverseTarget {
+    pub id: String,
+    pub repo: String,
+    #[serde(default = "default_git_ref", alias = "ref")]
+    pub git_ref: String,
+    #[serde(default = "default_env")]
+    pub env: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub namespaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
+}
+
+/// Canonical 4-universe sovereign LAN topology:
+/// - `hanzo-inc/universe` (live local production Cloud + KMS/MPC + SQL/KV/Datastore/Ingress/Gateway + Hanzo chains)
+/// - `luxfi/universe` (live Lux chains, `api.lux.network`, `bridge.lux.network` pinned to `van`)
+/// - `zooai/universe` (live Zoo mainnet/testnet/devnet pinned to `van`)
+/// - `hanzoai/universe` (OSS reference edition, disabled in live production)
+pub fn default_sovereign_universes() -> Vec<UniverseTarget> {
+    vec![
+        UniverseTarget {
+            id: "hanzo-inc".into(),
+            repo: "https://github.com/hanzo-inc/universe".into(),
+            git_ref: "main".into(),
+            env: "production".into(),
+            enabled: true,
+            target_node: None,
+            namespaces: vec![
+                "hanzo".into(), "hanzo-mainnet".into(), "hanzo-testnet".into(),
+                "hanzo-devnet".into(), "hanzo-mpc".into(), "hanzo-cd".into(),
+            ],
+            services: vec![
+                "sql".into(), "kv".into(), "datastore".into(), "cloud".into(),
+                "ingress".into(), "gateway".into(), "kms".into(), "mpc".into(), "k3s".into(),
+            ],
+        },
+        UniverseTarget {
+            id: "luxfi".into(),
+            repo: "https://github.com/luxfi/universe".into(),
+            git_ref: "main".into(),
+            env: "production".into(),
+            enabled: true,
+            target_node: Some("van".into()),
+            namespaces: vec!["lux-mainnet".into(), "lux-testnet".into()],
+            services: vec![
+                "luxd".into(), "api.lux.network".into(), "bridge.lux.network".into(),
+                "exchange-api".into(), "explorer".into(), "safe".into(),
+            ],
+        },
+        UniverseTarget {
+            id: "zooai".into(),
+            repo: "https://github.com/zooai/universe".into(),
+            git_ref: "main".into(),
+            env: "production".into(),
+            enabled: true,
+            target_node: Some("van".into()),
+            namespaces: vec!["zoo-mainnet".into(), "zoo-testnet".into(), "zoo-devnet".into()],
+            services: vec!["zood".into(), "zoo-mainnet".into(), "zoo-testnet".into(), "zoo-devnet".into()],
+        },
+        UniverseTarget {
+            id: "hanzoai-oss".into(),
+            repo: DEFAULT_UNIVERSE_REPO.into(),
+            git_ref: "main".into(),
+            env: "local".into(),
+            enabled: false,
+            target_node: None,
+            namespaces: vec!["hanzo".into()],
+            services: vec!["cloud".into()],
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UniverseConfig {
     pub repo: String,
@@ -71,6 +158,10 @@ pub struct UniverseConfig {
     pub env: String,
     pub auto_reconcile: bool,
     pub interval_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub universes: Vec<UniverseTarget>,
+    #[serde(default = "default_chain_ops_url", skip_serializing_if = "String::is_empty")]
+    pub chain_ops_url: String,
 }
 
 impl Default for UniverseConfig {
@@ -78,6 +169,7 @@ impl Default for UniverseConfig {
         Self {
             repo: DEFAULT_UNIVERSE_REPO.into(), git_ref: DEFAULT_UNIVERSE_REF.into(),
             env: DEFAULT_UNIVERSE_ENV.into(), auto_reconcile: false, interval_secs: DEFAULT_INTERVAL_SECS,
+            universes: Vec::new(), chain_ops_url: default_chain_ops_url(),
         }
     }
 }
@@ -89,12 +181,32 @@ impl UniverseConfig {
         let auto_reconcile = std::env::var("HANZO_RECONCILE_AUTO").ok().is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
         let interval_secs = std::env::var("HANZO_RECONCILE_INTERVAL_SECS").ok()
             .and_then(|v| v.trim().parse::<u64>().ok()).map(|s| s.max(15)).unwrap_or(DEFAULT_INTERVAL_SECS);
+        let sovereign = std::env::var("HANZO_SOVEREIGN_UNIVERSES").ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
         Self {
             repo: env_or("HANZO_UNIVERSE", DEFAULT_UNIVERSE_REPO),
             git_ref: env_or("HANZO_UNIVERSE_REF", DEFAULT_UNIVERSE_REF),
             env: env_or("HANZO_UNIVERSE_ENV", DEFAULT_UNIVERSE_ENV),
             auto_reconcile, interval_secs,
+            universes: if sovereign { default_sovereign_universes() } else { Vec::new() },
+            chain_ops_url: default_chain_ops_url(),
         }
+    }
+
+    pub fn effective_universes(&self) -> Vec<UniverseTarget> {
+        if !self.universes.is_empty() {
+            return self.universes.clone();
+        }
+        vec![UniverseTarget {
+            id: "primary".into(),
+            repo: self.repo.clone(),
+            git_ref: self.git_ref.clone(),
+            env: self.env.clone(),
+            enabled: true,
+            target_node: None,
+            namespaces: Vec::new(),
+            services: Vec::new(),
+        }]
     }
 
     pub fn load_from_path(path: &Path) -> Self {
@@ -115,6 +227,8 @@ pub struct UniverseConfigPatch {
     pub env: Option<String>,
     pub auto_reconcile: Option<bool>,
     pub interval_secs: Option<u64>,
+    pub universes: Option<Vec<UniverseTarget>>,
+    pub chain_ops_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -254,6 +368,15 @@ impl PlaneStatus {
     fn error(d: impl Into<String>, n: usize) -> Self { Self::of("error", d, n) }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChainOpReceipt {
+    #[serde(default)] pub id: String,
+    #[serde(default, rename = "receiptHash")] pub receipt_hash: String,
+    #[serde(default, rename = "stateHash")] pub state_hash: String,
+    #[serde(default, rename = "kineRevision")] pub kine_revision: i64,
+    #[serde(default, rename = "quasarTerm")] pub quasar_term: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconcileState {
     pub revision: Option<String>,
@@ -262,6 +385,29 @@ pub struct ReconcileState {
     pub terraform: PlaneStatus,
     pub last_reconcile_unix: Option<u64>,
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub universes: BTreeMap<String, UniverseReconcileResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_chain_receipt: Option<ChainOpReceipt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UniverseReconcileResult {
+    pub id: String,
+    pub repo: String,
+    pub edition: String,
+    pub env: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
+    pub revision: Option<String>,
+    pub operator_crds: PlaneStatus,
+    pub helm_charts: PlaneStatus,
+    pub terraform: PlaneStatus,
+    pub last_reconcile_unix: Option<u64>,
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_receipt: Option<ChainOpReceipt>,
 }
 
 impl Default for ReconcileState {
@@ -273,8 +419,48 @@ impl Default for ReconcileState {
             terraform: PlaneStatus::skipped("gated: set HANZO_RECONCILE_TERRAFORM=1 to enable"),
             last_reconcile_unix: None,
             last_error: None,
+            universes: BTreeMap::new(),
+            last_chain_receipt: None,
         }
     }
+}
+
+/// Commit a cloud/universe orchestration operation to Quasar+ZAP kine's
+/// hash-chained `POST /chain/ops` ledger. Returns `None` gracefully if kine's
+/// chain endpoint is unreachable (e.g. standalone laptop dev).
+pub fn commit_chain_op(
+    url: &str,
+    org: &str,
+    actor: &str,
+    action: &str,
+    path: &str,
+    status: i32,
+    state_key: &str,
+    state_value: &str,
+) -> Option<ChainOpReceipt> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = json!({
+        "kind": "cloud.op",
+        "org": org,
+        "actor": actor,
+        "action": action,
+        "method": "POST",
+        "path": path,
+        "status": status,
+        "stateKey": state_key,
+        "stateValue": state_value,
+    });
+    let resp = ureq::post(trimmed)
+        .timeout(std::time::Duration::from_secs(2))
+        .set("Content-Type", "application/json")
+        .send_json(body)
+        .ok()?;
+    let val: Value = resp.into_json().ok()?;
+    let receipt_val = val.get("receipt").cloned().unwrap_or(val);
+    serde_json::from_value::<ChainOpReceipt>(receipt_val).ok()
 }
 
 pub struct UniverseReconciler {
@@ -298,6 +484,7 @@ impl UniverseReconciler {
     pub fn status_json(&self) -> Value {
         let cfg = self.config.lock().unwrap().clone();
         let st = self.state.lock().unwrap().clone();
+        let effective = cfg.effective_universes();
         json!({
             "edition": classify_edition(&cfg.repo),
             "repo": cfg.repo,
@@ -305,7 +492,11 @@ impl UniverseReconciler {
             "env": cfg.env,
             "auto_reconcile": cfg.auto_reconcile,
             "interval_secs": cfg.interval_secs,
+            "chain_ops_url": cfg.chain_ops_url,
             "config": cfg,
+            "universes": effective,
+            "universe_states": st.universes,
+            "last_chain_receipt": st.last_chain_receipt,
             "revision": st.revision,
             "terraform_enabled": terraform_enabled(),
             "planes": {
@@ -325,28 +516,58 @@ impl UniverseReconciler {
         if let Some(e) = patch.env.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) { cfg.env = e; }
         if let Some(auto) = patch.auto_reconcile { cfg.auto_reconcile = auto; }
         if let Some(secs) = patch.interval_secs { cfg.interval_secs = secs.max(15); }
+        if let Some(u) = patch.universes { cfg.universes = u; }
+        if let Some(c) = patch.chain_ops_url { cfg.chain_ops_url = c.trim().to_string(); }
         cfg.save_to_path(&self.config_path)?;
-        let summary = format!("{}@{} env={}", cfg.repo, cfg.git_ref, cfg.env);
+        let summary = format!("{}@{} env={} universes={}", cfg.repo, cfg.git_ref, cfg.env, cfg.effective_universes().len());
+        let chain_url = cfg.chain_ops_url.clone();
         drop(cfg);
         self.ledger.record(who, "reconcile.configure", &summary);
+        let who_owned = who.to_string();
+        let summary_owned = summary.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = commit_chain_op(
+                &chain_url, "hanzo", &who_owned, "universe.configure",
+                "/v1/reconcile", 200, "universe/config", &summary_owned,
+            );
+        });
         Ok(self.status_json())
     }
 
-    fn finish_err(&self, who: &str, mut next: ReconcileState, err: String, reason: &str) -> Value {
-        next.last_error = Some(err);
-        *self.state.lock().unwrap() = next;
-        self.ledger.record(who, "reconcile.error", reason);
-        self.status_json()
+    fn enable_sovereign_topology(&self, who: &str) -> io::Result<Value> {
+        self.apply_patch(who, UniverseConfigPatch {
+            repo: Some("https://github.com/hanzo-inc/universe".into()),
+            env: Some("production".into()),
+            universes: Some(default_sovereign_universes()),
+            ..UniverseConfigPatch::default()
+        })
     }
 
-    async fn reconcile_now(&self, who: &str) -> Value {
-        let _guard = self.run_lock.lock().await;
-        let cfg = self.config.lock().unwrap().clone();
-        let mut next = ReconcileState { last_reconcile_unix: Some(now_unix()), ..ReconcileState::default() };
-
-        let checkout = match sync_checkout(&cfg).await {
-            Ok((dir, rev)) => { next.revision = rev; dir }
-            Err(e) => return self.finish_err(who, next, e, "checkout failed"),
+    async fn reconcile_target(&self, who: &str, target: &UniverseTarget, chain_url: &str, kc: Option<&Path>) -> UniverseReconcileResult {
+        let ts = now_unix();
+        let mut res = UniverseReconcileResult {
+            id: target.id.clone(),
+            repo: target.repo.clone(),
+            edition: classify_edition(&target.repo).into(),
+            env: target.env.clone(),
+            enabled: target.enabled,
+            target_node: target.target_node.clone(),
+            revision: None,
+            operator_crds: PlaneStatus::idle(),
+            helm_charts: PlaneStatus::idle(),
+            terraform: PlaneStatus::skipped("gated: set HANZO_RECONCILE_TERRAFORM=1 to enable"),
+            last_reconcile_unix: Some(ts),
+            last_error: None,
+            chain_receipt: None,
+        };
+        if !target.enabled {
+            res.operator_crds = PlaneStatus::skipped("universe disabled (reference edition)");
+            res.helm_charts = PlaneStatus::skipped("universe disabled (reference edition)");
+            return res;
+        }
+        let checkout = match sync_checkout_for(&target.id, &target.repo, &target.git_ref).await {
+            Ok((dir, rev)) => { res.revision = rev; dir }
+            Err(e) => { res.last_error = Some(e); return res; }
         };
         let mp = checkout.join("universe.yaml");
         let manifest = match std::fs::read_to_string(&mp)
@@ -354,22 +575,71 @@ impl UniverseReconciler {
             .and_then(|raw| parse_universe_manifest(&raw))
         {
             Ok(m) => m,
-            Err(e) => return self.finish_err(who, next, e, "manifest parse failed"),
+            Err(e) => { res.last_error = Some(e); return res; }
         };
 
-        let kc = resolve_kubeconfig();
         let mut errs = Vec::new();
-        next.operator_crds = reconcile_operator_plane(&manifest.operator, &checkout, kc.as_deref()).await;
-        if next.operator_crds.state == "error" { errs.push(format!("operator_crds: {}", next.operator_crds.detail)); }
-        next.helm_charts = reconcile_helm_plane(&manifest.charts, &checkout, &cfg.env, kc.as_deref()).await;
-        if next.helm_charts.state == "error" { errs.push(format!("helm_charts: {}", next.helm_charts.detail)); }
-        next.terraform = reconcile_terraform_plane(manifest.terraform.as_ref(), &checkout, terraform_enabled()).await;
-        if next.terraform.state == "error" { errs.push(format!("terraform: {}", next.terraform.detail)); }
-        if !errs.is_empty() { next.last_error = Some(errs.join("; ")); }
+        res.operator_crds = reconcile_operator_plane(&manifest.operator, &checkout, kc).await;
+        if res.operator_crds.state == "error" { errs.push(format!("operator_crds: {}", res.operator_crds.detail)); }
+        res.helm_charts = reconcile_helm_plane(&manifest.charts, &checkout, &target.env, kc).await;
+        if res.helm_charts.state == "error" { errs.push(format!("helm_charts: {}", res.helm_charts.detail)); }
+        res.terraform = reconcile_terraform_plane(manifest.terraform.as_ref(), &checkout, terraform_enabled()).await;
+        if res.terraform.state == "error" { errs.push(format!("terraform: {}", res.terraform.detail)); }
+        if !errs.is_empty() { res.last_error = Some(errs.join("; ")); }
 
+        let status_code = if res.last_error.is_none() { 200 } else { 500 };
+        let chain_url_owned = chain_url.to_string();
+        let org = target.id.clone();
+        let actor = who.to_string();
+        let state_key = format!("universe/{}", target.id);
+        let state_val = json!({
+            "repo": target.repo,
+            "env": target.env,
+            "revision": res.revision,
+            "target_node": target.target_node,
+            "ok": res.last_error.is_none(),
+        }).to_string();
+        res.chain_receipt = tokio::task::spawn_blocking(move || {
+            commit_chain_op(
+                &chain_url_owned, &org, &actor, "universe.reconcile",
+                "/v1/reconcile", status_code, &state_key, &state_val,
+            )
+        }).await.ok().flatten();
+        res
+    }
+
+    async fn reconcile_now(&self, who: &str) -> Value {
+        let _guard = self.run_lock.lock().await;
+        let cfg = self.config.lock().unwrap().clone();
+        let targets = cfg.effective_universes();
+        let kc = resolve_kubeconfig();
+        let mut next = ReconcileState { last_reconcile_unix: Some(now_unix()), ..ReconcileState::default() };
+        let mut all_errs = Vec::new();
+        let mut first_active = false;
+
+        for target in &targets {
+            let res = self.reconcile_target(who, target, &cfg.chain_ops_url, kc.as_deref()).await;
+            if let Some(ref receipt) = res.chain_receipt {
+                next.last_chain_receipt = Some(receipt.clone());
+            }
+            if target.enabled && !first_active {
+                first_active = true;
+                next.revision = res.revision.clone();
+                next.operator_crds = res.operator_crds.clone();
+                next.helm_charts = res.helm_charts.clone();
+                next.terraform = res.terraform.clone();
+            }
+            if let Some(ref e) = res.last_error {
+                all_errs.push(format!("{}: {e}", target.id));
+            }
+            next.universes.insert(target.id.clone(), res);
+        }
+        if !all_errs.is_empty() {
+            next.last_error = Some(all_errs.join("; "));
+        }
         let rev = next.revision.as_deref().unwrap_or("unknown").to_string();
         *self.state.lock().unwrap() = next;
-        self.ledger.record(who, "reconcile.run", &format!("env={} rev={rev}", cfg.env));
+        self.ledger.record(who, "reconcile.run", &format!("env={} rev={} universes={}", cfg.env, rev, targets.len()));
         self.status_json()
     }
 }
@@ -393,20 +663,29 @@ async fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<Vec
 }
 
 async fn sync_checkout(cfg: &UniverseConfig) -> Result<(PathBuf, Option<String>), String> {
-    let dir = if classify_edition(&cfg.repo) == "local" {
-        let raw = cfg.repo.strip_prefix("file://").unwrap_or(&cfg.repo);
+    sync_checkout_for("primary", &cfg.repo, &cfg.git_ref).await
+}
+
+async fn sync_checkout_for(id: &str, repo: &str, git_ref: &str) -> Result<(PathBuf, Option<String>), String> {
+    let dir = if classify_edition(repo) == "local" {
+        let raw = repo.strip_prefix("file://").unwrap_or(repo);
         let p = raw.strip_prefix("~/").map(|r| dirs::home_dir().unwrap_or_default().join(r)).unwrap_or_else(|| PathBuf::from(raw));
         if !p.is_dir() { return Err(format!("local universe directory missing: {}", p.display())); }
         p
     } else {
-        let target = paths::data().join("universe");
+        let safe_id: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let target = if safe_id == "primary" {
+            paths::data().join("universe")
+        } else {
+            paths::data().join("universes").join(safe_id)
+        };
         let t = target.to_string_lossy().into_owned();
         if target.join(".git").exists() {
-            run_cmd("git", &["-C", &t, "fetch", "--depth=1", "origin", &cfg.git_ref], None).await?;
-            run_cmd("git", &["-C", &t, "checkout", "-B", &cfg.git_ref, "FETCH_HEAD"], None).await?;
+            run_cmd("git", &["-C", &t, "fetch", "--depth=1", "origin", git_ref], None).await?;
+            run_cmd("git", &["-C", &t, "checkout", "-B", git_ref, "FETCH_HEAD"], None).await?;
         } else {
             let _ = std::fs::create_dir_all(target.parent().unwrap_or_else(|| Path::new(".")));
-            run_cmd("git", &["clone", "--depth=1", "--branch", &cfg.git_ref, &cfg.repo, &t], None).await?;
+            run_cmd("git", &["clone", "--depth=1", "--branch", git_ref, repo, &t], None).await?;
         }
         target
     };
@@ -545,6 +824,31 @@ impl Subsystem for UniverseReconciler {
     fn stop(&self) -> Fut<'_, ()> { Box::pin(async {}) }
     fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
         Box::pin(async move {
+            if req.path() == "/v1/reconcile/universes" {
+                let reply = match req.method.as_str() {
+                    "GET" => {
+                        let cfg = self.config.lock().unwrap().clone();
+                        Response::json(200, &json!({
+                            "ok": true,
+                            "universes": cfg.effective_universes(),
+                            "sovereign_defaults": default_sovereign_universes(),
+                            "chain_ops_url": cfg.chain_ops_url,
+                        }))
+                    }
+                    _ => Response::error(405, "GET /v1/reconcile/universes"),
+                };
+                return Ok(Reply::Whole(reply));
+            }
+            if req.path() == "/v1/reconcile/sovereign" {
+                let reply = match req.method.as_str() {
+                    "POST" => match self.enable_sovereign_topology(who) {
+                        Ok(st) => Response::json(200, &st),
+                        Err(e) => Response::error(500, &format!("enable sovereign topology: {e}")),
+                    },
+                    _ => Response::error(405, "POST /v1/reconcile/sovereign"),
+                };
+                return Ok(Reply::Whole(reply));
+            }
             if req.path() == "/v1/reconcile/e2e" {
                 let reply = match req.method.as_str() {
                     "POST" => {
@@ -637,9 +941,73 @@ mod tests {
         let cfg = UniverseConfig {
             repo: "https://github.com/hanzo-inc/universe".into(), git_ref: "release/2026.12".into(),
             env: "production".into(), auto_reconcile: true, interval_secs: 120,
+            universes: default_sovereign_universes(),
+            chain_ops_url: DEFAULT_CHAIN_OPS_URL.into(),
         };
         cfg.save_to_path(&path).expect("save universe.json");
         assert_eq!(UniverseConfig::load_from_path(&path), cfg);
+    }
+
+    #[test]
+    fn sovereign_multi_universe_defaults_cover_hanzo_lux_zoo_and_oss_disabled() {
+        let us = default_sovereign_universes();
+        assert_eq!(us.len(), 4);
+        let by_id: BTreeMap<_, _> = us.iter().map(|u| (u.id.as_str(), u)).collect();
+        assert!(by_id["hanzo-inc"].enabled);
+        assert!(by_id["hanzo-inc"].services.iter().any(|s| s == "kms"));
+        assert!(by_id["hanzo-inc"].services.iter().any(|s| s == "mpc"));
+        assert!(by_id["hanzo-inc"].services.iter().any(|s| s == "sql"));
+        assert!(by_id["luxfi"].enabled);
+        assert_eq!(by_id["luxfi"].target_node.as_deref(), Some("van"));
+        assert!(by_id["luxfi"].services.iter().any(|s| s == "bridge.lux.network"));
+        assert!(by_id["luxfi"].services.iter().any(|s| s == "api.lux.network"));
+        assert!(by_id["zooai"].enabled);
+        assert_eq!(by_id["zooai"].target_node.as_deref(), Some("van"));
+        assert!(!by_id["hanzoai-oss"].enabled);
+    }
+
+    #[test]
+    fn chain_op_commit_posts_valid_cloud_chain_op_and_parses_receipt() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 { break; }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdrs = String::from_utf8_lossy(&raw[..hdr_end]).to_ascii_lowercase();
+                    let cl = hdrs.lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= hdr_end + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw).to_string();
+            assert!(req.contains("POST /chain/ops"), "req={req}");
+            assert!(req.contains("\"kind\":\"cloud.op\""), "req={req}");
+            assert!(req.contains("\"action\":\"universe.reconcile\""), "req={req}");
+            let body = r#"{"ok":true,"receipt":{"id":"op-1","receiptHash":"0xabc123","stateHash":"0xdef456","kineRevision":42,"quasarTerm":7}}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            let _ = sock.write_all(resp.as_bytes());
+        });
+
+        let url = format!("http://{addr}/chain/ops");
+        let rec = commit_chain_op(&url, "hanzo-inc", "hanzod", "universe.reconcile", "/v1/reconcile", 200, "universe/hanzo-inc", "{}")
+            .expect("expected parsed ChainOpReceipt");
+        srv.join().unwrap();
+        assert_eq!(rec.id, "op-1");
+        assert_eq!(rec.receipt_hash, "0xabc123");
+        assert_eq!(rec.kine_revision, 42);
+        assert_eq!(rec.quasar_term, 7);
     }
 
     #[test]

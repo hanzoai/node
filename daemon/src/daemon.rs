@@ -218,6 +218,8 @@ impl Daemon {
                     | "/v1/research/runs"
                     | "/v1/bot/health"
                     | "/v1/team/health"
+                    | "/v1/ha"
+                    | "/v1/ha/health"
                     | "/v1/cluster"
                     | "/v1/cluster/health"
                     | "/v1/k3s"

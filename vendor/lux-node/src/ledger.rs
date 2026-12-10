@@ -45,11 +45,14 @@
 //! a crash, it is corruption, and the file is refused rather than half-believed.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::fs::File;
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+
+use zapdb::{Database, Keyspace, PersistMode};
+
+use crate::storage::{zapdb_err, zapdb_sibling, legacy_backup, open_db, open_keyspace, sync_parent};
 
 use lux_consensus::cert::{NodeId, QuorumCert, Vote};
 use lux_consensus::finality::{Finality, Position};
@@ -191,66 +194,97 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Where one certificate sits in the file.
-#[derive(Clone, Copy, Debug)]
-struct Entry {
-    id: Id,
-    at: u64,
-    len: u32,
-}
+const KS_CERTS: &str = "certs";
 
 struct Held {
-    file: File,
-    /// The end of the last whole record — where the next one goes.
-    end: u64,
-    index: BTreeMap<u64, Entry>,
+    db: Database,
+    certs: Keyspace,
+    index: BTreeMap<u64, Id>,
 }
 
-/// The certificates this node accepted blocks on, durable.
+/// The certificates this node accepted blocks on, durable (ZAPDB v3).
 pub struct Ledger {
     held: Mutex<Held>,
 }
 
 impl Ledger {
     /// Open the ledger at `path`, reading back what is already there.
+    ///
+    /// Backed by `<path>.zapdb` (`certs` keyspace). If a legacy flat file exists
+    /// at `path` and `<path>.zapdb` does not, valid records are auto-imported
+    /// (preserving torn-tail truncation and mid-file corruption rejection) and
+    /// the legacy file is renamed to `<path>.pre-zapdb`.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Ledger> {
-        // 0600 and `truncate(false)` for the journal's reasons: whoever can
-        // write this file can make the node serve a certificate it never saw,
-        // and the default of the other flag empties it.
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)?;
-        let size = file.metadata()?.len();
+        let path = path.as_ref();
+        let db_path = zapdb_sibling(path);
+        crate::storage::migrate_legacy_fjall(&db_path)?;
 
-        let mut index: BTreeMap<u64, Entry> = BTreeMap::new();
-        let mut reader = BufReader::new(&file);
-        let mut at = 0u64;
-        while at < size {
-            match next(&mut reader, at, size)? {
-                Found::Whole { height, id, len, end } => {
-                    // Two blocks certified at one height cannot both be right,
-                    // and the file does not get to choose which to serve.
-                    if let Some(e) = index.get(&height) {
-                        if e.id != id {
-                            return Err(corrupt("the ledger holds two blocks at one height"));
+        // Parse & validate legacy flat file before creating the ZAPDB.
+        let legacy: Option<Vec<(u64, Id, Vec<u8>)>> = if !db_path.exists() && path.exists() {
+            let file = File::open(path)?;
+            let size = file.metadata()?.len();
+            let mut reader = BufReader::new(&file);
+            let mut seen: BTreeMap<u64, Id> = BTreeMap::new();
+            let mut out = Vec::new();
+            let mut at = 0u64;
+            while at < size {
+                match next(&mut reader, at, size)? {
+                    Found::Whole { height, id, cert, end } => {
+                        if let Some(prev) = seen.get(&height) {
+                            if *prev != id {
+                                return Err(corrupt("the ledger holds two blocks at one height"));
+                            }
+                        } else {
+                            seen.insert(height, id);
+                            out.push((height, id, cert));
                         }
-                    } else {
-                        index.insert(height, Entry { id, at: at + 4 + KEY as u64, len });
+                        at = end;
                     }
-                    at = end;
+                    Found::Torn => break,
                 }
-                Found::Torn => break,
             }
+            Some(out)
+        } else {
+            None
+        };
+
+        let db = open_db(&db_path)?;
+        let certs = open_keyspace(&db, KS_CERTS)?;
+
+        if let Some(entries) = legacy {
+            if !entries.is_empty() {
+                let mut batch = db.batch();
+                for (height, id, cert) in &entries {
+                    let mut val = Vec::with_capacity(32 + cert.len());
+                    val.extend_from_slice(id);
+                    val.extend_from_slice(cert);
+                    batch.insert(&certs, height.to_be_bytes(), val);
+                }
+                batch.commit().map_err(zapdb_err)?;
+                db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
+            }
+            std::fs::rename(path, legacy_backup(path))?;
+            let _ = sync_parent(path);
         }
-        drop(reader);
-        if at < size {
-            file.set_len(at)?;
+
+        let mut index: BTreeMap<u64, Id> = BTreeMap::new();
+        for guard in certs.iter() {
+            let (k, v) = guard.into_inner().map_err(zapdb_err)?;
+            let h_arr: [u8; 8] = k
+                .as_ref()
+                .try_into()
+                .map_err(|_| corrupt("a key in the ledger is not a height"))?;
+            let height = u64::from_be_bytes(h_arr);
+            let raw = v.as_ref();
+            if raw.len() < 32 {
+                return Err(corrupt("a record in the ledger is truncated"));
+            }
+            let id: Id = raw[..32].try_into().expect("32 bytes");
+            decode(&raw[32..]).map_err(|_| corrupt("a record in the ledger is not a certificate"))?;
+            index.insert(height, id);
         }
-        Ok(Ledger { held: Mutex::new(Held { file, end: at, index }) })
+
+        Ok(Ledger { held: Mutex::new(Held { db, certs, index }) })
     }
 
     fn lock(&self) -> MutexGuard<'_, Held> {
@@ -259,27 +293,17 @@ impl Ledger {
 
     /// Record the certificates blocks were accepted on: each entry is a
     /// height, the block accepted there, and its certificate.
-    ///
-    /// Returns once every record is on the device — one write and one sync for
-    /// the lot, so a run of blocks taken together costs the device once. All or
-    /// nothing: if any entry is refused, none is written.
-    ///
-    /// The same block again is not an error and writes nothing — a node that
-    /// restarts re-accepts what it already holds proof of. A DIFFERENT block at
-    /// a recorded height is refused: two certificates at one height is a fork,
-    /// and this file is the last place that should paper over one.
     pub fn record(&self, entries: &[(u64, Id, &QuorumCert)]) -> io::Result<()> {
         let mut held = self.lock();
-        let at = held.end;
-        let mut out = Vec::new();
-        let mut added: Vec<(u64, Entry)> = Vec::new();
+        let mut staged: Vec<(u64, Id, Vec<u8>)> = Vec::new();
         for (height, block, cert) in entries {
             let already = held
                 .index
                 .get(height)
-                .or_else(|| added.iter().find(|(h, _)| h == height).map(|(_, e)| e));
-            if let Some(e) = already {
-                if e.id == *block {
+                .copied()
+                .or_else(|| staged.iter().find(|(h, _, _)| h == height).map(|(_, id, _)| *id));
+            if let Some(existing_id) = already {
+                if existing_id == *block {
                     continue;
                 }
                 return Err(io::Error::new(
@@ -287,35 +311,27 @@ impl Ledger {
                     "a different block is already certified at this height",
                 ));
             }
-            let cert = encode(cert);
-            if cert.len() > CERT_MAX {
+            let cert_bytes = encode(cert);
+            if cert_bytes.len() > CERT_MAX {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "certificate too large"));
             }
-            let start = at + out.len() as u64;
-            let mut body = Vec::with_capacity(KEY + cert.len());
-            body.extend_from_slice(&height.to_be_bytes());
-            body.extend_from_slice(block);
-            body.extend_from_slice(&cert);
-            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            out.extend_from_slice(&body);
-            out.extend_from_slice(&check(&body));
-            added.push((
-                *height,
-                Entry { id: *block, at: start + 4 + KEY as u64, len: cert.len() as u32 },
-            ));
+            staged.push((*height, *block, cert_bytes));
         }
-        if out.is_empty() {
+        if staged.is_empty() {
             return Ok(());
         }
-        let wrote = held.file.write_all(&out).and_then(|_| held.file.sync_data());
-        if let Err(e) = wrote {
-            // A write that did not reach the device leaves nothing behind, so
-            // the next record lands on a boundary and not after a fragment.
-            let _ = held.file.set_len(at);
-            return Err(e);
+        let mut batch = held.db.batch();
+        for (height, block, cert_bytes) in &staged {
+            let mut val = Vec::with_capacity(32 + cert_bytes.len());
+            val.extend_from_slice(block);
+            val.extend_from_slice(cert_bytes);
+            batch.insert(&held.certs, height.to_be_bytes(), val);
         }
-        held.index.extend(added);
-        held.end = at + out.len() as u64;
+        batch.commit().map_err(zapdb_err)?;
+        held.db.persist(PersistMode::SyncData).map_err(zapdb_err)?;
+        for (height, block, _) in staged {
+            held.index.insert(height, block);
+        }
         Ok(())
     }
 
@@ -323,10 +339,16 @@ impl Ledger {
     /// as `cert_codec.go` bytes.
     pub fn get(&self, height: u64) -> Option<(Id, Vec<u8>)> {
         let held = self.lock();
-        let e = *held.index.get(&height)?;
-        let mut cert = vec![0u8; e.len as usize];
-        held.file.read_exact_at(&mut cert, e.at).ok()?;
-        Some((e.id, cert))
+        if !held.index.contains_key(&height) {
+            return None;
+        }
+        let raw = held.certs.get(height.to_be_bytes()).ok()??;
+        let bytes = raw.as_ref();
+        if bytes.len() < 32 {
+            return None;
+        }
+        let id: Id = bytes[..32].try_into().ok()?;
+        Some((id, bytes[32..].to_vec()))
     }
 
     /// The highest height a certificate is recorded at.
@@ -356,14 +378,14 @@ enum Found {
     Whole {
         height: u64,
         id: Id,
-        len: u32,
+        cert: Vec<u8>,
         end: u64,
     },
     /// The last write, cut short.
     Torn,
 }
 
-/// Read the record at `at`.
+/// Read the legacy flat-file record at `at`.
 fn next(r: &mut impl Read, at: u64, size: u64) -> io::Result<Found> {
     let rest = size - at;
     if rest < 4 {
@@ -373,9 +395,6 @@ fn next(r: &mut impl Read, at: u64, size: u64) -> io::Result<Found> {
     r.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as u64;
 
-    // Zero is no record anyone wrote, and a filesystem that persisted a size
-    // before the data shows exactly that. It is a torn tail only if it runs
-    // to the end of the file, which is what a tail of zeros does.
     if len == 0 {
         let mut tail = Vec::new();
         r.read_to_end(&mut tail)?;
@@ -385,8 +404,6 @@ fn next(r: &mut impl Read, at: u64, size: u64) -> io::Result<Found> {
             Err(corrupt("a record of no length inside the ledger"))
         };
     }
-    // Longer than any certificate is not a write that was cut short — a
-    // prefix of a real record carries a real length.
     if len > (KEY + CERT_MAX) as u64 || (len as usize) < KEY + CERT_HEADER {
         return Err(corrupt("a record length no writer produces"));
     }
@@ -399,8 +416,6 @@ fn next(r: &mut impl Read, at: u64, size: u64) -> io::Result<Found> {
     let mut sum = [0u8; CHECK];
     r.read_exact(&mut sum)?;
     if sum != check(&body) {
-        // The last record is the only one a crash can reach, because each is
-        // on the device before the next is begun.
         return if end == size {
             Ok(Found::Torn)
         } else {
@@ -409,8 +424,9 @@ fn next(r: &mut impl Read, at: u64, size: u64) -> io::Result<Found> {
     }
     let height = u64::from_be_bytes(body[..8].try_into().expect("8 bytes"));
     let id: Id = body[8..KEY].try_into().expect("32 bytes");
-    decode(&body[KEY..]).map_err(|_| corrupt("a record in the ledger is not a certificate"))?;
-    Ok(Found::Whole { height, id, len: (len as usize - KEY) as u32, end })
+    let cert = body[KEY..].to_vec();
+    decode(&cert).map_err(|_| corrupt("a record in the ledger is not a certificate"))?;
+    Ok(Found::Whole { height, id, cert, end })
 }
 
 #[cfg(test)]
@@ -464,27 +480,38 @@ mod tests {
         }
     }
 
+    fn legacy_record(height: u64, block: Id, c: &QuorumCert) -> Vec<u8> {
+        let cert_bytes = encode(c);
+        let mut body = Vec::with_capacity(KEY + cert_bytes.len());
+        body.extend_from_slice(&height.to_be_bytes());
+        body.extend_from_slice(&block);
+        body.extend_from_slice(&cert_bytes);
+        let mut out = Vec::with_capacity(4 + body.len() + CHECK);
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&check(&body));
+        out
+    }
+
     #[test]
     fn the_encoding_is_the_one_go_writes() {
-        // Written out field by field from cert_codec.go's layout comment, not
-        // by calling `encode`, so a drift in the body fails here.
         let c = cert(9, 0xb1, 2);
         let mut want = Vec::new();
-        want.extend_from_slice(&3u16.to_be_bytes()); // version
-        want.push(1); // type
-        want.push(3); // tier: Quasar
-        want.extend_from_slice(&[0xc1; 32]); // chain
-        want.extend_from_slice(&9u64.to_be_bytes()); // height
-        want.extend_from_slice(&0u32.to_be_bytes()); // round
-        want.extend_from_slice(&[0xb1; 32]); // block id
-        want.extend_from_slice(&[0xb2; 32]); // parent id
-        want.extend_from_slice(&[0xb1; 32]); // canonical id
-        want.extend_from_slice(&[0xb2; 32]); // parent canonical id
-        want.extend_from_slice(&[0xe5; 32]); // state root
-        want.extend_from_slice(&[0x70; 32]); // payload root
-        want.extend_from_slice(&[0x88; 32]); // set root
-        want.extend_from_slice(&3u32.to_be_bytes()); // threshold
-        want.extend_from_slice(&2u32.to_be_bytes()); // votes
+        want.extend_from_slice(&3u16.to_be_bytes());
+        want.push(1);
+        want.push(3);
+        want.extend_from_slice(&[0xc1; 32]);
+        want.extend_from_slice(&9u64.to_be_bytes());
+        want.extend_from_slice(&0u32.to_be_bytes());
+        want.extend_from_slice(&[0xb1; 32]);
+        want.extend_from_slice(&[0xb2; 32]);
+        want.extend_from_slice(&[0xb1; 32]);
+        want.extend_from_slice(&[0xb2; 32]);
+        want.extend_from_slice(&[0xe5; 32]);
+        want.extend_from_slice(&[0x70; 32]);
+        want.extend_from_slice(&[0x88; 32]);
+        want.extend_from_slice(&3u32.to_be_bytes());
+        want.extend_from_slice(&2u32.to_be_bytes());
         for i in 0..2u8 {
             want.extend_from_slice(&[i; 20]);
             want.push(1);
@@ -509,8 +536,6 @@ mod tests {
         let mut tier = good.clone();
         tier[3] = 9;
         assert!(decode(&tier).is_err(), "a tier no rung carries");
-        // A header announcing four billion votes over a buffer holding none:
-        // refused before anything is reserved for them.
         let mut greedy = good[..CERT_HEADER].to_vec();
         greedy[CERT_HEADER - 4..].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(decode(&greedy), Err(Malformed("more votes than bytes to hold them")));
@@ -540,10 +565,9 @@ mod tests {
         let s = Scratch::new();
         let l = Ledger::open(s.path()).expect("open");
         l.record(&[(1, [0xb1; 32], &cert(1, 0xb1, 3))]).expect("record");
-        let size = std::fs::metadata(s.path()).expect("stat").len();
         l.record(&[(1, [0xb1; 32], &cert(1, 0xb1, 3))])
             .expect("the same block again is not an error");
-        assert_eq!(std::fs::metadata(s.path()).expect("stat").len(), size, "and writes nothing");
+        assert_eq!(l.len(), 1);
         assert!(
             l.record(&[(1, [0xee; 32], &cert(1, 0xee, 3))]).is_err(),
             "a second block is a fork"
@@ -556,7 +580,6 @@ mod tests {
         let s = Scratch::new();
         let l = Ledger::open(s.path()).expect("open");
         l.record(&[(1, [0xb1; 32], &cert(1, 0xb1, 3))]).expect("record");
-        let size = std::fs::metadata(s.path()).expect("stat").len();
         let (c2, c3, fork) = (cert(2, 0xb2, 3), cert(3, 0xb3, 3), cert(1, 0xee, 3));
         assert!(
             l.record(&[(2, [0xb2; 32], &c2), (3, [0xb3; 32], &c3), (1, [0xee; 32], &fork)])
@@ -564,7 +587,6 @@ mod tests {
             "one fork in a run refuses the run"
         );
         assert_eq!(l.len(), 1, "and nothing of it is kept");
-        assert_eq!(std::fs::metadata(s.path()).expect("stat").len(), size, "or written");
         assert!(
             l.record(&[(2, [0xb2; 32], &c2), (2, [0xee; 32], &fork)]).is_err(),
             "nor two blocks at one height inside a run"
@@ -577,47 +599,38 @@ mod tests {
 
     #[test]
     fn a_torn_last_record_is_dropped_and_the_file_cut_back() {
-        let s = Scratch::new();
-        {
-            let l = Ledger::open(s.path()).expect("open");
-            l.record(&[(1, [0xb1; 32], &cert(1, 0xb1, 3))]).expect("record");
-            l.record(&[(2, [0xb2; 32], &cert(2, 0xb2, 3))]).expect("record");
-        }
-        let whole = std::fs::metadata(s.path()).expect("stat").len();
-        let one = {
-            let raw = std::fs::read(s.path()).expect("read");
-            4 + u32::from_be_bytes(raw[..4].try_into().expect("4")) as u64 + CHECK as u64
-        };
-        // Every prefix of the second record reads back as the first alone.
+        let r1 = legacy_record(1, [0xb1; 32], &cert(1, 0xb1, 3));
+        let r2 = legacy_record(2, [0xb2; 32], &cert(2, 0xb2, 3));
+        let mut full = r1.clone();
+        full.extend_from_slice(&r2);
+        let one = r1.len();
+        let whole = full.len();
+
+        // Every prefix of the second record migrates as the first alone.
         for cut in [one + 1, one + 3, one + 40, whole - 1] {
-            let f = OpenOptions::new().write(true).open(s.path()).expect("open");
-            f.set_len(cut).expect("cut");
-            drop(f);
+            let s = Scratch::new();
+            std::fs::write(s.path(), &full[..cut]).expect("write legacy");
             let l = Ledger::open(s.path()).expect("a torn tail is not corruption");
             assert_eq!(l.len(), 1, "cut at {cut}");
-            assert_eq!(std::fs::metadata(s.path()).expect("stat").len(), one, "cut back");
-            // and the next record lands on the boundary
+            assert!(legacy_backup(&s.path()).exists());
             l.record(&[(2, [0xb2; 32], &cert(2, 0xb2, 3))]).expect("record");
             drop(l);
             assert_eq!(Ledger::open(s.path()).expect("reopen").len(), 2);
         }
+
         // A tail of zeros — a size persisted ahead of its data — is torn too.
-        let f = OpenOptions::new().append(true).open(s.path()).expect("open");
-        (&f).write_all(&[0u8; 700]).expect("zeros");
-        drop(f);
+        let s = Scratch::new();
+        let mut with_zeros = full.clone();
+        with_zeros.extend_from_slice(&[0u8; 700]);
+        std::fs::write(s.path(), &with_zeros).expect("write zeros");
         assert_eq!(Ledger::open(s.path()).expect("zeros are a torn tail").len(), 2);
-        assert_eq!(std::fs::metadata(s.path()).expect("stat").len(), whole);
     }
 
     #[test]
     fn a_damaged_record_with_records_after_it_is_refused() {
         let s = Scratch::new();
-        {
-            let l = Ledger::open(s.path()).expect("open");
-            l.record(&[(1, [0xb1; 32], &cert(1, 0xb1, 3))]).expect("record");
-            l.record(&[(2, [0xb2; 32], &cert(2, 0xb2, 3))]).expect("record");
-        }
-        let mut raw = std::fs::read(s.path()).expect("read");
+        let mut raw = legacy_record(1, [0xb1; 32], &cert(1, 0xb1, 3));
+        raw.extend_from_slice(&legacy_record(2, [0xb2; 32], &cert(2, 0xb2, 3)));
         raw[60] ^= 0xff; // inside the first record's certificate
         std::fs::write(s.path(), &raw).expect("write");
         let refused = Ledger::open(s.path()).err().expect("corruption is not a crash");

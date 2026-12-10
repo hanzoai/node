@@ -3119,25 +3119,39 @@ mod durable {
         Evm::open(genesis(), &dir).expect("and allowed once the first is gone");
     }
 
+    fn read_all_records(dir: &std::path::Path, keyspace: &str) -> Vec<(u64, Vec<u8>)> {
+        let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("open evm.zapdb");
+        let ks = db.keyspace(keyspace, zapdb::KeyspaceCreateOptions::default).expect("ks");
+        let mut out = Vec::new();
+        for g in ks.iter() {
+            let (k, v) = g.into_inner().expect("kv");
+            let at = u64::from_be_bytes(k.as_ref().try_into().expect("u64"));
+            out.push((at, v.to_vec()));
+        }
+        out
+    }
+
     #[test]
     fn a_torn_last_record_is_dropped_and_the_chain_goes_on() {
-        let dir = scratch("torn");
-        let c = Evm::open(genesis(), &dir).expect("open");
+        let lived = Evm::new(genesis());
         for n in 0..3 {
-            land(&c, &[raw_transfer(n, c.chain_id(), who(9), U256::from(1u64))]);
+            land(&lived, &[raw_transfer(n, lived.chain_id(), who(9), U256::from(1u64))]);
         }
-        let head = c.last_accepted();
-        drop(c);
-        let whole = std::fs::metadata(dir.join("blocks")).expect("blocks").len();
+        let head = lived.last_accepted();
+        let raws: Vec<Vec<u8>> = (1..=3)
+            .map(|h| lived.get(&lived.block_id_at(h).expect("id")).expect("b").bytes())
+            .collect();
 
-        // A crash mid-write: a length promising more bytes than follow it.
+        // Legacy blocks log with a crash mid-write: a length promising more bytes than follow it.
+        let dir = scratch("torn");
+        write_hanzod(&dir, &raws);
         let mut f = OpenOptions::new().append(true).open(dir.join("blocks")).expect("raw");
         f.write_all(&[0, 0, 0, 90, 0xf9, 0x02]).expect("tear");
         drop(f);
 
         let c = Evm::open(genesis(), &dir).expect("reopen");
         assert_eq!(c.last_accepted(), head, "the torn record was never accepted");
-        assert_eq!(std::fs::metadata(dir.join("blocks")).expect("blocks").len(), whole, "cut");
+        assert!(dir.join("blocks.pre-zapdb").exists(), "legacy migrated");
         let next = land(&c, &[raw_transfer(3, c.chain_id(), who(9), U256::from(1u64))]);
         drop(c);
 
@@ -3148,16 +3162,23 @@ mod durable {
 
     #[test]
     fn a_last_record_whose_bytes_never_arrived_is_a_torn_write() {
-        // The length reached the device and the bytes did not: a file extended
-        // with zeros. It is the last write, so it is the one that was never
-        // accepted.
         let dir = scratch("zeros");
         let c = Evm::open(genesis(), &dir).expect("open");
         let head = land(&c, &[raw_transfer(0, c.chain_id(), who(9), U256::from(1u64))]);
         drop(c);
-        let mut f = OpenOptions::new().append(true).open(dir.join("blocks")).expect("raw");
-        f.write_all(&[0, 0, 0, 4, 0, 0, 0, 0]).expect("zeros");
-        drop(f);
+
+        // Append a zeroed final record in evm.zapdb.
+        {
+            let mut l = Ledger::open(&dir).expect("ledger");
+            let mut scan = l.blocks.scan().expect("scan");
+            let mut end = 0u64;
+            while let Some((span, _)) = scan.next().expect("next") {
+                end = span.at + 4 + u64::from(span.len);
+            }
+            drop(scan);
+            l.blocks.cut(end).expect("cut");
+            l.blocks.append(&[0, 0, 0, 0], true).expect("zeros");
+        }
 
         let c = Evm::open(genesis(), &dir).expect("reopen");
         assert_eq!(c.last_accepted(), head);
@@ -3175,31 +3196,34 @@ mod durable {
     #[test]
     fn a_run_of_history_a_crash_cut_short_ends_where_it_is_whole() {
         // Two blocks accepted and waited for, then three of history nobody
-        // synced. A crash that wrote the first and zeroed the rest — what an
-        // unsynced tail can look like — reopens at the first, and goes on.
+        // synced. A crash that zeroed blocks 4 & 5 reopens at block 3 and goes on.
         let dir = scratch("history");
-        let blocks = dir.join("blocks");
         let c = Evm::open(genesis(), &dir).expect("open");
         for n in 0..2 {
             land(&c, &[raw_transfer(n, c.chain_id(), who(9), U256::from(1u64))]);
         }
         let third = imported(&c, raw_transfer(2, c.chain_id(), who(9), U256::from(1u64)));
-        let whole = std::fs::metadata(&blocks).expect("blocks").len();
         for n in 3..5 {
             imported(&c, raw_transfer(n, c.chain_id(), who(9), U256::from(1u64)));
         }
-        assert!(dir.join("blocks.loose").exists(), "the run is marked");
+        assert!(c.lock().ledger.blocks.loose().is_some(), "the run is marked");
         drop(c);
-        let len = std::fs::metadata(&blocks).expect("blocks").len();
-        let f = OpenOptions::new().write(true).open(&blocks).expect("raw");
-        let zeros = vec![0u8; (len - whole) as usize];
-        std::os::unix::fs::FileExt::write_all_at(&f, &zeros, whole).expect("a zeroed tail");
-        drop(f);
+
+        // Overwrite records 4 & 5 in evm.zapdb with zeros.
+        {
+            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
+            let ks = db.keyspace("blocks", zapdb::KeyspaceCreateOptions::default).expect("ks");
+            let keys: Vec<Vec<u8>> = ks.iter().map(|g| g.key().unwrap().to_vec()).collect();
+            assert_eq!(keys.len(), 5);
+            for k in &keys[3..] {
+                ks.insert(k.as_slice(), &[0u8; 32]).expect("zero tail");
+            }
+            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
+        }
 
         let c = Evm::open(genesis(), &dir).expect("reopen");
         assert_eq!((c.last_accepted(), c.height()), (third, 3), "the whole records, and no more");
-        assert_eq!(std::fs::metadata(&blocks).expect("blocks").len(), whole, "cut");
-        assert!(!dir.join("blocks.loose").exists(), "and the run is over");
+        assert!(c.lock().ledger.blocks.loose().is_none(), "and the run is over");
         let next = land(&c, &[raw_transfer(3, c.chain_id(), who(9), U256::from(1u64))]);
         drop(c);
         let c = Evm::open(genesis(), &dir).expect("reopen after writing past it");
@@ -3215,14 +3239,20 @@ mod durable {
             tip = imported(&c, raw_transfer(n, c.chain_id(), who(9), U256::from(1u64)));
         }
         c.sync().expect("sync");
-        assert!(!dir.join("blocks.loose").exists());
+        assert!(c.lock().ledger.blocks.loose().is_none());
         drop(c);
         // Damage before the end is damage again once the run is synced.
-        let f = OpenOptions::new().write(true).open(dir.join("blocks")).expect("raw");
         let c = Evm::open(genesis(), &dir).expect("reopen");
         assert_eq!((c.last_accepted(), c.height()), (tip, 3));
         drop(c);
-        std::os::unix::fs::FileExt::write_all_at(&f, &[0x00], 4).expect("damage block 1");
+        {
+            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
+            let ks = db.keyspace("blocks", zapdb::KeyspaceCreateOptions::default).expect("ks");
+            let mut b1 = ks.get(0u64.to_be_bytes()).unwrap().unwrap().to_vec();
+            b1[0] = 0x00;
+            ks.insert(0u64.to_be_bytes(), b1).expect("damage block 1");
+            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
+        }
         let refused = Evm::open(genesis(), &dir).err().expect("refused");
         assert!(refused.contains("block 1 is not a block"), "{refused}");
     }
@@ -3237,9 +3267,14 @@ mod durable {
             land(&c, &[raw_transfer(n, c.chain_id(), who(9), U256::from(1u64))]);
         }
         drop(c);
-        let f = OpenOptions::new().write(true).open(dir.join("blocks")).expect("raw");
-        std::os::unix::fs::FileExt::write_all_at(&f, &[0x00], 4).expect("damage block 1");
-        drop(f);
+        {
+            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
+            let ks = db.keyspace("blocks", zapdb::KeyspaceCreateOptions::default).expect("ks");
+            let mut b1 = ks.get(0u64.to_be_bytes()).unwrap().unwrap().to_vec();
+            b1[0] = 0x00;
+            ks.insert(0u64.to_be_bytes(), b1).expect("damage block 1");
+            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
+        }
 
         let refused = Evm::open(genesis(), &dir).err().expect("refused");
         assert!(refused.contains("block 1 is not a block"), "{refused}");
@@ -3315,17 +3350,20 @@ mod durable {
 
         let c = Evm::open(genesis(), &dir).expect("open");
         assert_eq!(c.last_accepted(), lived.last_accepted());
+        assert!(dir.join("blocks.pre-zapdb").exists(), "legacy blocks migrated");
         forget(&c);
         assert_eq!(picture(&c, &hashes), picture(&lived, &hashes));
-        let written = std::fs::read(dir.join("receipts")).expect("rebuilt");
         drop(c);
+        let written = read_all_records(&dir, "receipts");
+        assert_eq!(written.len(), 4);
 
-        // And the file it wrote is the one it keeps: a second open agrees with
-        // every record and rewrites nothing.
+        // And the receipts it wrote are the ones it keeps: a second open agrees
+        // with every record and rewrites nothing.
         let c = Evm::open(genesis(), &dir).expect("reopen");
-        assert_eq!(std::fs::read(dir.join("receipts")).expect("receipts"), written);
         forget(&c);
         assert_eq!(picture(&c, &hashes), picture(&lived, &hashes));
+        drop(c);
+        assert_eq!(read_all_records(&dir, "receipts"), written);
     }
 
     #[test]
@@ -3335,18 +3373,25 @@ mod durable {
         let hashes = history(&c);
         let before = picture(&c, &hashes);
         drop(c);
-        let good = std::fs::read(dir.join("receipts")).expect("receipts");
+        let good = read_all_records(&dir, "receipts");
+        assert!(good.len() >= 2);
 
-        // Keep the first record, then garbage in the shape of a record.
-        let first = 4 + u32::from_be_bytes(good[..4].try_into().expect("four")) as usize;
-        let mut bad = good[..first].to_vec();
-        bad.extend_from_slice(&[0, 0, 0, 3, 0xc2, 0xc0, 0xc0]);
-        std::fs::write(dir.join("receipts"), &bad).expect("damage");
+        // Keep the first record, replace the second with garbage, drop the rest.
+        {
+            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
+            let ks = db.keyspace("receipts", zapdb::KeyspaceCreateOptions::default).expect("ks");
+            for (at, _) in &good[1..] {
+                ks.remove(at.to_be_bytes()).expect("remove");
+            }
+            ks.insert(good[1].0.to_be_bytes(), &[0xc2, 0xc0, 0xc0]).expect("damage");
+            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
+        }
 
         let c = Evm::open(genesis(), &dir).expect("reopen");
         forget(&c);
         assert_eq!(picture(&c, &hashes), before);
-        assert_eq!(std::fs::read(dir.join("receipts")).expect("receipts"), good, "rewritten");
+        drop(c);
+        assert_eq!(read_all_records(&dir, "receipts"), good, "rewritten");
     }
 
     #[test]

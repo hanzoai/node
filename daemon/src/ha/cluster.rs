@@ -1,0 +1,2402 @@
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! Pure native Rust Quasar+ZAP TCP peer mesh (`:2380`) and `QuasarBackend`.
+//! Wire-compatible with `pkg/drivers/quasar/{config,transport,cluster,quasar}.go`.
+
+use crate::ha::backend::{
+    BackendError, BackendStatus, EventBatch, KeyValue, StorageBackend, WatchResult,
+};
+use crate::ha::store::MvccStore;
+use crate::ha::zap::{
+    code_to_error, decode_append_req, decode_append_resp, decode_forward_write_req,
+    decode_forward_write_resp, decode_heartbeat, decode_read_index_resp, decode_snapshot_payload,
+    decode_sync_req, decode_sync_resp, encode_append_req, encode_append_resp,
+    encode_forward_write_req, encode_forward_write_resp, encode_heartbeat, encode_read_index_resp,
+    encode_snapshot_payload, encode_sync_req, encode_sync_resp, error_to_code, read_frame_async,
+    write_frame_async, AppendReq, AppendResp, ForwardWriteReq, ForwardWriteResp, HeartbeatMsg,
+    ReadIndexResp, SyncReq, SyncResp, WalRecord, ZapFrame, ERR_CODE_NONE, ERR_CODE_NO_LEADER,
+    MSG_APPEND_REQ, MSG_APPEND_RESP, MSG_COMPACT, MSG_FORWARD_WRITE_REQ, MSG_FORWARD_WRITE_RESP,
+    MSG_HEARTBEAT_REQ, MSG_HEARTBEAT_RESP, MSG_READ_INDEX_REQ, MSG_READ_INDEX_RESP, MSG_SNAPSHOT,
+    MSG_SYNC_REQ, MSG_SYNC_RESP, WRITE_OP_COMPACT, WRITE_OP_CREATE, WRITE_OP_DELETE,
+    WRITE_OP_UPDATE,
+};
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
+use tokio::io::BufReader;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::task::JoinHandle;
+
+pub const HEALTH_KEY: &str = "/registry/health";
+pub const HEALTH_VAL: &[u8] = br#"{"health":"true"}"#;
+
+const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_POOL_IDLE: Duration = Duration::from_secs(20);
+const PEER_POOL_SIZE: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerInfo {
+    pub id: String,
+    pub addr: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuasarConfig {
+    pub data_dir: PathBuf,
+    pub node_id: String,
+    pub listen_addr: String,
+    pub advertise_addr: String,
+    pub peers: Vec<PeerInfo>,
+    pub quorum: usize,
+    pub heartbeat_interval: Duration,
+    pub lease_timeout: Duration,
+    pub rpc_timeout: Duration,
+    pub sync_writes: bool,
+}
+
+impl QuasarConfig {
+    pub fn is_clustered(&self) -> bool {
+        self.peers.len() > 1 || !self.listen_addr.is_empty()
+    }
+
+    pub fn remote_peers(&self) -> Vec<PeerInfo> {
+        self.peers
+            .iter()
+            .filter(|p| p.id != self.node_id)
+            .cloned()
+            .collect()
+    }
+
+    pub fn peer_addr(&self, id: &str) -> Option<String> {
+        self.peers
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.addr.clone())
+    }
+}
+
+pub fn parse_go_duration(raw: &str) -> Result<Duration, String> {
+    let s = raw.trim();
+    if let Some(v) = s.strip_suffix("ms") {
+        let n: u64 = v.parse().map_err(|_| format!("invalid duration: {raw}"))?;
+        return Ok(Duration::from_millis(n));
+    }
+    if let Some(v) = s.strip_suffix("us") {
+        let n: u64 = v.parse().map_err(|_| format!("invalid duration: {raw}"))?;
+        return Ok(Duration::from_micros(n));
+    }
+    if let Some(v) = s.strip_suffix('s') {
+        let n: f64 = v.parse().map_err(|_| format!("invalid duration: {raw}"))?;
+        if n <= 0.0 {
+            return Err(format!("invalid duration: {raw}"));
+        }
+        return Ok(Duration::from_secs_f64(n));
+    }
+    if let Some(v) = s.strip_suffix('m') {
+        let n: u64 = v.parse().map_err(|_| format!("invalid duration: {raw}"))?;
+        return Ok(Duration::from_secs(n * 60));
+    }
+    if let Some(v) = s.strip_suffix('h') {
+        let n: u64 = v.parse().map_err(|_| format!("invalid duration: {raw}"))?;
+        return Ok(Duration::from_secs(n * 3600));
+    }
+    let secs: u64 = s.parse().map_err(|_| format!("invalid duration: {raw}"))?;
+    Ok(Duration::from_secs(secs))
+}
+
+/// Parses a `quasar:///path/to/dir?node-id=...&listen=...&advertise=...&peers=...` DSN.
+pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
+    let rest = dsn
+        .strip_prefix("quasar://")
+        .ok_or_else(|| format!("invalid quasar endpoint: {dsn}"))?;
+    let (path_part, query_part) = match rest.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (rest, ""),
+    };
+    let data_dir = if path_part.is_empty() {
+        PathBuf::from("./db/quasar")
+    } else {
+        PathBuf::from(path_part)
+    };
+
+    let mut params: HashMap<String, String> = HashMap::new();
+    for pair in query_part.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            params.insert(k.trim().to_string(), percent_decode(v.trim()));
+        }
+    }
+
+    let node_id = params
+        .get("node-id")
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "node-1".to_string());
+
+    let listen_addr = params.get("listen").cloned().unwrap_or_default();
+    let mut advertise_addr = params.get("advertise").cloned().unwrap_or_default();
+
+    let mut peer_map: HashMap<String, String> = HashMap::new();
+    if let Some(raw_peers) = params.get("peers") {
+        for item in raw_peers.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let Some((id, addr)) = item.split_once('@') else {
+                return Err(format!(
+                    "quasar: invalid peer entry {item:?} (expected id@host:port)"
+                ));
+            };
+            let id = id.trim();
+            let addr = addr.trim();
+            if id.is_empty() || addr.is_empty() {
+                return Err(format!("quasar: invalid peer entry {item:?}"));
+            }
+            peer_map.insert(id.to_string(), addr.to_string());
+        }
+    }
+
+    if advertise_addr.is_empty() {
+        if let Some(self_addr) = peer_map.get(&node_id) {
+            advertise_addr = self_addr.clone();
+        } else {
+            advertise_addr = listen_addr.clone();
+        }
+    }
+
+    if !listen_addr.is_empty() || !peer_map.is_empty() {
+        peer_map
+            .entry(node_id.clone())
+            .or_insert_with(|| advertise_addr.clone());
+    }
+
+    let mut peers: Vec<PeerInfo> = peer_map
+        .into_iter()
+        .map(|(id, addr)| PeerInfo { id, addr })
+        .collect();
+    peers.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut quorum = if peers.len() > 1 {
+        peers.len() / 2 + 1
+    } else {
+        1
+    };
+    if let Some(raw_q) = params.get("quorum").filter(|s| !s.is_empty()) {
+        let q: usize = raw_q
+            .parse()
+            .map_err(|_| format!("quasar: invalid quorum {raw_q:?}"))?;
+        if q < 1 {
+            return Err(format!("quasar: quorum must be >= 1, got {q}"));
+        }
+        quorum = q;
+    }
+    let max_nodes = peers.len().max(1);
+    if quorum > max_nodes {
+        return Err(format!(
+            "quasar: quorum {quorum} exceeds cluster size {max_nodes}"
+        ));
+    }
+
+    let heartbeat_interval = match params.get("heartbeat-interval").filter(|s| !s.is_empty()) {
+        Some(v) => parse_go_duration(v)?,
+        None => Duration::from_millis(500),
+    };
+    let lease_timeout = match params.get("lease-timeout").filter(|s| !s.is_empty()) {
+        Some(v) => parse_go_duration(v)?,
+        None => heartbeat_interval * 6,
+    };
+    let rpc_timeout = match params.get("rpc-timeout").filter(|s| !s.is_empty()) {
+        Some(v) => parse_go_duration(v)?,
+        None => Duration::from_secs(5),
+    };
+    let sync_writes = match params.get("sync").filter(|s| !s.is_empty()) {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        None => true,
+    };
+
+    Ok(QuasarConfig {
+        data_dir,
+        node_id,
+        listen_addr,
+        advertise_addr,
+        peers,
+        quorum,
+        heartbeat_interval,
+        lease_timeout,
+        rpc_timeout,
+        sync_writes,
+    })
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ── Async ZAP TCP Transport ──────────────────────────────────────────────────
+
+/// Binds a TCP listener with `SO_REUSEADDR=1` so rapid restarts after crash or
+/// SIGTERM never fail with `EADDRINUSE` due to peer connections in `TIME_WAIT`.
+async fn bind_reuseaddr_listener(listen_addr: &str) -> io::Result<TcpListener> {
+    let mut addrs = tokio::net::lookup_host(listen_addr).await?;
+    let addr = addrs
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("unresolvable bind address {listen_addr:?}")))?;
+    let sock = if addr.is_ipv6() {
+        TcpSocket::new_v6()?
+    } else {
+        TcpSocket::new_v4()?
+    };
+    sock.set_reuseaddr(true)?;
+    sock.bind(addr)?;
+    sock.listen(1024)
+}
+
+struct PooledConn {
+    stream: BufReader<TcpStream>,
+    last_used: Instant,
+}
+
+struct ZapTransport {
+    rpc_timeout: Duration,
+    pools: StdMutex<HashMap<String, Vec<PooledConn>>>,
+    req_seq: AtomicU32,
+    closed: AtomicBool,
+    bound_addr: StdMutex<Option<SocketAddr>>,
+    accept_task: StdMutex<Option<JoinHandle<()>>>,
+}
+
+impl ZapTransport {
+    fn new(rpc_timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            rpc_timeout,
+            pools: StdMutex::new(HashMap::new()),
+            req_seq: AtomicU32::new(1),
+            closed: AtomicBool::new(false),
+            bound_addr: StdMutex::new(None),
+            accept_task: StdMutex::new(None),
+        })
+    }
+
+    async fn start_listener(
+        self: &Arc<Self>,
+        listen_addr: &str,
+        backend: Arc<QuasarBackend>,
+    ) -> io::Result<SocketAddr> {
+        let ln = bind_reuseaddr_listener(listen_addr).await?;
+        let local = ln.local_addr()?;
+        *self.bound_addr.lock().unwrap() = Some(local);
+        let tr = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            loop {
+                if tr.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                match ln.accept().await {
+                    Ok((stream, _peer)) => {
+                        let _ = stream.set_nodelay(true);
+                        let tr_conn = Arc::clone(&tr);
+                        let b_conn = Arc::clone(&backend);
+                        tokio::spawn(async move {
+                            tr_conn.serve_conn(stream, b_conn).await;
+                        });
+                    }
+                    Err(_) => {
+                        if tr.closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        });
+        *self.accept_task.lock().unwrap() = Some(handle);
+        Ok(local)
+    }
+
+    async fn serve_conn(&self, stream: TcpStream, backend: Arc<QuasarBackend>) {
+        let mut br = BufReader::with_capacity(64 * 1024, stream);
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let frame_res =
+                tokio::time::timeout(SERVER_IDLE_TIMEOUT, read_frame_async(&mut br)).await;
+            let req = match frame_res {
+                Ok(Ok(Some((f, _)))) => f,
+                _ => return,
+            };
+            let mut resp = backend.handle_frame(req.clone()).await;
+            resp.req_id = req.req_id;
+            let write_res = tokio::time::timeout(
+                self.rpc_timeout,
+                write_frame_async(br.get_mut(), &resp),
+            )
+            .await;
+            if !matches!(write_res, Ok(Ok(_))) {
+                return;
+            }
+        }
+    }
+
+    fn take_pooled(&self, addr: &str) -> Option<PooledConn> {
+        let mut pools = self.pools.lock().unwrap();
+        let list = pools.get_mut(addr)?;
+        while let Some(pc) = list.pop() {
+            if pc.last_used.elapsed() <= MAX_POOL_IDLE {
+                return Some(pc);
+            }
+        }
+        None
+    }
+
+    fn put_pooled(&self, addr: &str, mut pc: PooledConn) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        pc.last_used = Instant::now();
+        let mut pools = self.pools.lock().unwrap();
+        let list = pools.entry(addr.to_string()).or_default();
+        if list.len() < PEER_POOL_SIZE {
+            list.push(pc);
+        }
+    }
+
+    async fn call(
+        &self,
+        addr: &str,
+        msg_type: u8,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<ZapFrame> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "quasar transport closed",
+            ));
+        }
+        let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let frame = ZapFrame {
+            msg_type,
+            flags: 0,
+            req_id,
+            payload,
+        };
+
+        let mut last_err = None;
+        for attempt in 0..2 {
+            let mut pc = if attempt == 0 {
+                if let Some(c) = self.take_pooled(addr) {
+                    c
+                } else {
+                    match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+                        Ok(Ok(s)) => {
+                            let _ = s.set_nodelay(true);
+                            PooledConn {
+                                stream: BufReader::with_capacity(64 * 1024, s),
+                                last_used: Instant::now(),
+                            }
+                        }
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("quasar dial {addr} timed out"),
+                            ))
+                        }
+                    }
+                }
+            } else {
+                match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+                    Ok(Ok(s)) => {
+                        let _ = s.set_nodelay(true);
+                        PooledConn {
+                            stream: BufReader::with_capacity(64 * 1024, s),
+                            last_used: Instant::now(),
+                        }
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("quasar dial {addr} timed out"),
+                        ))
+                    }
+                }
+            };
+
+            let io_res = tokio::time::timeout(timeout, async {
+                write_frame_async(pc.stream.get_mut(), &frame).await?;
+                match read_frame_async(&mut pc.stream).await? {
+                    Some((resp, _)) => Ok(resp),
+                    None => Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "quasar: peer closed connection",
+                    )),
+                }
+            })
+            .await;
+
+            match io_res {
+                Ok(Ok(resp)) => {
+                    if resp.req_id != req_id {
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "quasar: mismatched req_id (got {}, want {})",
+                                resp.req_id, req_id
+                            ),
+                        ));
+                        continue;
+                    }
+                    self.put_pooled(addr, pc);
+                    return Ok(resp);
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(e);
+                }
+                Err(_) => {
+                    last_err = Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("quasar rpc to {addr} timed out"),
+                    ));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("quasar rpc failed")))
+    }
+
+    async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let h = self.accept_task.lock().unwrap().take();
+        if let Some(h) = h {
+            h.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+        }
+        self.pools.lock().unwrap().clear();
+    }
+}
+
+// ── Quasar Cluster State & Backend ───────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct PeerState {
+    id: String,
+    addr: String,
+    last_seen: Instant,
+    term: u64,
+    revision: i64,
+    last_entry_term: u64,
+    compact_revision: i64,
+}
+
+struct ClusterState {
+    term: u64,
+    alive: HashMap<String, PeerState>,
+    peer_fail: HashMap<String, Instant>,
+    peer_probing: HashSet<String>,
+    current_writer: String,
+    writer_synced_term: u64,
+}
+
+pub struct QuasarBackend {
+    cfg: QuasarConfig,
+    store: Arc<MvccStore>,
+    transport: Arc<ZapTransport>,
+    state: StdRwLock<ClusterState>,
+    write_mu: AsyncMutex<()>,
+    sync_mu: AsyncMutex<()>,
+    probe_mu: AsyncMutex<()>,
+    peer_rep_sem: HashMap<String, Arc<Semaphore>>,
+    closed: AtomicBool,
+    stop_notify: Notify,
+    bg_tasks: StdMutex<Vec<JoinHandle<()>>>,
+}
+
+impl QuasarBackend {
+    pub async fn open(mut cfg: QuasarConfig) -> Result<Arc<Self>, BackendError> {
+        let store = MvccStore::open(&cfg.data_dir, cfg.sync_writes)
+            .map_err(|e| BackendError::Internal(format!("quasar open store: {e}")))?;
+        let (term, rev, last_term, compact_rev) = store.meta();
+        let now = Instant::now();
+
+        let mut peer_rep_sem = HashMap::new();
+        for p in cfg.remote_peers() {
+            peer_rep_sem.insert(p.id, Arc::new(Semaphore::new(1)));
+        }
+
+        let mut alive = HashMap::new();
+        alive.insert(
+            cfg.node_id.clone(),
+            PeerState {
+                id: cfg.node_id.clone(),
+                addr: cfg.advertise_addr.clone(),
+                last_seen: now,
+                term,
+                revision: rev,
+                last_entry_term: last_term,
+                compact_revision: compact_rev,
+            },
+        );
+
+        let transport = ZapTransport::new(cfg.rpc_timeout);
+        let listen_addr = cfg.listen_addr.clone();
+
+        // Placeholder before listener binds if port 0 was requested.
+        let backend = Arc::new(Self {
+            cfg: cfg.clone(),
+            store,
+            transport: Arc::clone(&transport),
+            state: StdRwLock::new(ClusterState {
+                term,
+                alive,
+                peer_fail: HashMap::new(),
+                peer_probing: HashSet::new(),
+                current_writer: String::new(),
+                writer_synced_term: 0,
+            }),
+            write_mu: AsyncMutex::new(()),
+            sync_mu: AsyncMutex::new(()),
+            probe_mu: AsyncMutex::new(()),
+            peer_rep_sem,
+            closed: AtomicBool::new(false),
+            stop_notify: Notify::new(),
+            bg_tasks: StdMutex::new(Vec::new()),
+        });
+
+        if cfg.is_clustered() && !listen_addr.is_empty() {
+            let local = transport
+                .start_listener(&listen_addr, Arc::clone(&backend))
+                .await
+                .map_err(|e| BackendError::Internal(format!("quasar listen {listen_addr}: {e}")))?;
+            if cfg.advertise_addr.is_empty() {
+                cfg.advertise_addr = local.to_string();
+                let mut st = backend.state.write().unwrap();
+                if let Some(me) = st.alive.get_mut(&cfg.node_id) {
+                    me.addr = cfg.advertise_addr.clone();
+                }
+            }
+        }
+
+        if backend.cfg.is_clustered() {
+            let b_hb = Arc::clone(&backend);
+            let h = tokio::spawn(async move {
+                b_hb.heartbeat_loop().await;
+            });
+            backend.bg_tasks.lock().unwrap().push(h);
+        }
+
+        Ok(backend)
+    }
+
+    pub fn store(&self) -> &Arc<MvccStore> {
+        &self.store
+    }
+
+    pub fn bound_peer_addr(&self) -> Option<SocketAddr> {
+        *self.transport.bound_addr.lock().unwrap()
+    }
+
+    fn update_self_alive_locked(&self, st: &mut ClusterState) {
+        let (term, rev, last_term, compact_rev) = self.store.meta();
+        if term > st.term {
+            st.term = term;
+        }
+        st.alive.insert(
+            self.cfg.node_id.clone(),
+            PeerState {
+                id: self.cfg.node_id.clone(),
+                addr: self.cfg.advertise_addr.clone(),
+                last_seen: Instant::now(),
+                term: st.term,
+                revision: rev,
+                last_entry_term: last_term,
+                compact_revision: compact_rev,
+            },
+        );
+    }
+
+    pub fn cluster_role(&self) -> (bool, String, String, u64, Vec<String>) {
+        if !self.cfg.is_clustered() {
+            let (t, _, _, _) = self.store.meta();
+            return (
+                true,
+                self.cfg.node_id.clone(),
+                String::new(),
+                t,
+                vec![self.cfg.node_id.clone()],
+            );
+        }
+        let st = self.state.read().unwrap();
+        let now = Instant::now();
+        let mut ids: Vec<String> = st
+            .alive
+            .iter()
+            .filter(|(id, ps)| {
+                *id == &self.cfg.node_id || now.duration_since(ps.last_seen) <= self.cfg.lease_timeout
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            ids.push(self.cfg.node_id.clone());
+        }
+        ids.sort();
+        let writer_id = ids[0].clone();
+        let writer_addr = st
+            .alive
+            .get(&writer_id)
+            .map(|p| p.addr.clone())
+            .filter(|a| !a.is_empty())
+            .or_else(|| self.cfg.peer_addr(&writer_id))
+            .unwrap_or_default();
+        let has_quorum = ids.len() >= self.cfg.quorum;
+        (has_quorum, writer_id, writer_addr, st.term, ids)
+    }
+
+    fn is_peer_alive(&self, id: &str) -> bool {
+        let st = self.state.read().unwrap();
+        st.alive
+            .get(id)
+            .is_some_and(|ps| ps.last_seen.elapsed() <= self.cfg.lease_timeout)
+    }
+
+    fn mark_peer_failed(&self, id: &str) {
+        let mut st = self.state.write().unwrap();
+        st.peer_fail.insert(id.to_string(), Instant::now());
+    }
+
+    fn clear_peer_failed(&self, id: &str) {
+        let mut st = self.state.write().unwrap();
+        st.peer_fail.remove(id);
+    }
+
+    fn is_peer_failing(&self, id: &str) -> bool {
+        let st = self.state.read().unwrap();
+        let Some(&fail_at) = st.peer_fail.get(id) else {
+            return false;
+        };
+        match st.alive.get(id) {
+            None => true,
+            Some(ps) => ps.last_seen <= fail_at,
+        }
+    }
+
+    fn ingest_heartbeat(&self, msg: HeartbeatMsg) {
+        if msg.node_id.is_empty() || msg.node_id == self.cfg.node_id {
+            return;
+        }
+        let addr = if msg.addr.is_empty() {
+            self.cfg.peer_addr(&msg.node_id).unwrap_or_default()
+        } else {
+            msg.addr
+        };
+        let mut st = self.state.write().unwrap();
+        if msg.term > st.term {
+            st.term = msg.term;
+            self.store.set_term(msg.term);
+        }
+        st.alive.insert(
+            msg.node_id.clone(),
+            PeerState {
+                id: msg.node_id.clone(),
+                addr,
+                last_seen: Instant::now(),
+                term: msg.term,
+                revision: msg.revision,
+                last_entry_term: msg.last_entry_term,
+                compact_revision: msg.compact_revision,
+            },
+        );
+        st.peer_fail.remove(&msg.node_id);
+    }
+
+    async fn heartbeat_loop(self: Arc<Self>) {
+        self.probe_peers().await;
+        let mut interval = tokio::time::interval(self.cfg.heartbeat_interval);
+        loop {
+            tokio::select! {
+                _ = self.stop_notify.notified() => return,
+                _ = interval.tick() => {
+                    if self.closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    self.probe_peers().await;
+                }
+            }
+        }
+    }
+
+    pub async fn probe_peers(self: &Arc<Self>) {
+        let _probe_guard = self.probe_mu.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+
+        let payload = {
+            let mut st = self.state.write().unwrap();
+            self.update_self_alive_locked(&mut st);
+            let (_, local_rev, local_last_term, local_compact) = self.store.meta();
+            encode_heartbeat(&HeartbeatMsg {
+                node_id: self.cfg.node_id.clone(),
+                addr: self.cfg.advertise_addr.clone(),
+                term: st.term,
+                revision: local_rev,
+                last_entry_term: local_last_term,
+                compact_revision: local_compact,
+                writer_id: st.current_writer.clone(),
+                alive_count: st.alive.len() as u32,
+            })
+        };
+
+        let remotes = self.cfg.remote_peers();
+        let mut probe_timeout = self.cfg.heartbeat_interval * 4;
+        let max_probe = self.cfg.lease_timeout / 3;
+        if !max_probe.is_zero() && probe_timeout > max_probe {
+            probe_timeout = max_probe;
+        }
+        if probe_timeout > self.cfg.rpc_timeout {
+            probe_timeout = self.cfg.rpc_timeout;
+        }
+        if probe_timeout < Duration::from_millis(100) {
+            probe_timeout = Duration::from_millis(100).min(self.cfg.lease_timeout);
+        }
+        let bg_fail_timeout = probe_timeout.min(Duration::from_millis(500));
+
+        let mut sync_peers = Vec::new();
+        let mut bg_peers = Vec::new();
+        for p in &remotes {
+            if self.is_peer_failing(&p.id) {
+                bg_peers.push(p.clone());
+            } else {
+                sync_peers.push(p.clone());
+            }
+        }
+        if sync_peers.len() + 1 < self.cfg.quorum {
+            sync_peers = remotes.clone();
+            bg_peers.clear();
+        }
+
+        for peer in bg_peers {
+            let should_spawn = {
+                let mut st = self.state.write().unwrap();
+                st.peer_probing.insert(peer.id.clone())
+            };
+            if should_spawn {
+                let this = Arc::clone(self);
+                let pl = payload.clone();
+                tokio::spawn(async move {
+                    this.probe_one(&peer, pl, bg_fail_timeout).await;
+                    let mut st = this.state.write().unwrap();
+                    st.peer_probing.remove(&peer.id);
+                });
+            }
+        }
+
+        let mut handles = Vec::with_capacity(sync_peers.len());
+        for peer in sync_peers {
+            let this = Arc::clone(self);
+            let pl = payload.clone();
+            handles.push(tokio::spawn(async move {
+                this.probe_one(&peer, pl, probe_timeout).await;
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+
+        let best_peer: Option<(PeerState, bool)> = {
+            let mut st = self.state.write().unwrap();
+            self.update_self_alive_locked(&mut st);
+            let now = Instant::now();
+            let (_, cur_rev, cur_last_term, _) = self.store.meta();
+            let mut alive_ids = Vec::new();
+            let mut max_term = st.term;
+            let mut best: Option<PeerState> = None;
+
+            for (id, ps) in &st.alive {
+                if id != &self.cfg.node_id && now.duration_since(ps.last_seen) > self.cfg.lease_timeout {
+                    continue;
+                }
+                alive_ids.push(id.clone());
+                if ps.term > max_term {
+                    max_term = ps.term;
+                }
+                if id != &self.cfg.node_id {
+                    let ahead = ps.revision > cur_rev
+                        || (ps.revision == cur_rev
+                            && ps.term > st.term
+                            && ps.last_entry_term != cur_last_term);
+                    if ahead
+                        && best.as_ref().is_none_or(|b| {
+                            ps.revision > b.revision
+                                || (ps.revision == b.revision && ps.term > b.term)
+                        })
+                    {
+                        best = Some(ps.clone());
+                    }
+                }
+            }
+            alive_ids.sort();
+            let new_writer = alive_ids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.cfg.node_id.clone());
+            if new_writer != st.current_writer {
+                eprintln!(
+                    "quasar[{}]: writer changed {:?} -> {:?} (alive={:?} quorum={})",
+                    self.cfg.node_id, st.current_writer, new_writer, alive_ids, self.cfg.quorum
+                );
+                st.current_writer = new_writer.clone();
+                if new_writer == self.cfg.node_id && alive_ids.len() >= self.cfg.quorum {
+                    st.term = max_term + 1;
+                    self.store.set_term(st.term);
+                    st.writer_synced_term = 0;
+                }
+            }
+            best.map(|bp| {
+                let force_snap = bp.revision == cur_rev && bp.last_entry_term != cur_last_term;
+                (bp, force_snap)
+            })
+        };
+
+        if let Some((bp, force_snap)) = best_peer {
+            let _ = self
+                .catch_up_from(&bp.addr, bp.revision, force_snap)
+                .await;
+        }
+    }
+
+    async fn probe_one(&self, peer: &PeerInfo, payload: Vec<u8>, timeout: Duration) {
+        match self
+            .transport
+            .call(&peer.addr, MSG_HEARTBEAT_REQ, payload, timeout)
+            .await
+        {
+            Ok(resp_frame) if resp_frame.msg_type == MSG_HEARTBEAT_RESP => {
+                if let Ok(mut resp) = decode_heartbeat(&resp_frame.payload) {
+                    if resp.addr.is_empty() {
+                        resp.addr = peer.addr.clone();
+                    }
+                    self.ingest_heartbeat(resp);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.mark_peer_failed(&peer.id);
+    }
+
+    async fn catch_up_from(
+        &self,
+        peer_addr: &str,
+        min_rev: i64,
+        force_snapshot: bool,
+    ) -> Result<(), BackendError> {
+        if peer_addr.is_empty() {
+            return Ok(());
+        }
+        let _sync_guard = self.sync_mu.lock().await;
+        let (_, local_rev, _, local_compact) = self.store.meta();
+        if !force_snapshot && min_rev > 0 && local_rev >= min_rev {
+            return Ok(());
+        }
+
+        let req = SyncReq {
+            from_rev: local_rev,
+            force_snapshot,
+        };
+        let resp_frame = self
+            .transport
+            .call(
+                peer_addr,
+                MSG_SYNC_REQ,
+                encode_sync_req(&req),
+                self.cfg.rpc_timeout,
+            )
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar sync rpc: {e}")))?;
+        if resp_frame.msg_type != MSG_SYNC_RESP {
+            return Err(BackendError::Internal(
+                "quasar: unexpected sync response frame type".into(),
+            ));
+        }
+        let resp = decode_sync_resp(&resp_frame.payload)
+            .map_err(|e| BackendError::Internal(format!("quasar decode sync resp: {e}")))?;
+
+        if resp.term > 0 {
+            let mut st = self.state.write().unwrap();
+            if resp.term > st.term {
+                st.term = resp.term;
+                self.store.set_term(resp.term);
+            }
+        }
+
+        if resp.is_snapshot {
+            if let Some(snap) = resp.snapshot {
+                return self.store.install_snapshot(&snap);
+            }
+        }
+
+        if !resp.entries.is_empty() {
+            if let Err(commit_err) = self.store.commit_records(&resp.entries) {
+                let snap_req = SyncReq {
+                    from_rev: local_rev,
+                    force_snapshot: true,
+                };
+                if let Ok(snap_frame) = self
+                    .transport
+                    .call(
+                        peer_addr,
+                        MSG_SYNC_REQ,
+                        encode_sync_req(&snap_req),
+                        self.cfg.rpc_timeout,
+                    )
+                    .await
+                {
+                    if let Ok(snap_resp) = decode_sync_resp(&snap_frame.payload) {
+                        if let Some(snap) = snap_resp.snapshot {
+                            return self.store.install_snapshot(&snap);
+                        }
+                    }
+                }
+                return Err(commit_err);
+            }
+        }
+
+        let cur_rev = self.store.current_revision();
+        if resp.compact_revision > local_compact && resp.compact_revision <= cur_rev {
+            let _ = self.store.commit_records(&[WalRecord {
+                rec_type: MSG_COMPACT,
+                term: resp.term,
+                compact_revision: resp.compact_revision,
+                revision: cur_rev,
+                ..Default::default()
+            }]);
+        }
+        Ok(())
+    }
+
+    async fn ensure_writer_synced(self: &Arc<Self>) -> Result<u64, BackendError> {
+        {
+            let st = self.state.read().unwrap();
+            if st.writer_synced_term != 0 && st.writer_synced_term == st.term {
+                return Ok(st.term);
+            }
+        }
+
+        self.probe_peers().await;
+
+        let (alive_count, max_term, best_peer) = {
+            let st = self.state.read().unwrap();
+            let now = Instant::now();
+            let (_, local_rev, local_last_term, _) = self.store.meta();
+            let mut alive_count = 0usize;
+            let mut max_term = st.term;
+            let mut best: Option<(PeerState, bool)> = None;
+            for (id, ps) in &st.alive {
+                if id != &self.cfg.node_id && now.duration_since(ps.last_seen) > self.cfg.lease_timeout {
+                    continue;
+                }
+                alive_count += 1;
+                if ps.term > max_term {
+                    max_term = ps.term;
+                }
+                if id != &self.cfg.node_id {
+                    let ahead = ps.revision > local_rev
+                        || (ps.revision == local_rev
+                            && ps.term > st.term
+                            && ps.last_entry_term != local_last_term);
+                    if ahead
+                        && best.as_ref().is_none_or(|(b, _)| {
+                            ps.revision > b.revision
+                                || (ps.revision == b.revision && ps.term > b.term)
+                        })
+                    {
+                        let force_snap =
+                            ps.revision == local_rev && ps.last_entry_term != local_last_term;
+                        best = Some((ps.clone(), force_snap));
+                    }
+                }
+            }
+            (alive_count, max_term, best)
+        };
+
+        if alive_count < self.cfg.quorum {
+            return Err(BackendError::NoLeader);
+        }
+
+        if let Some((bp, force_snap)) = best_peer {
+            self.catch_up_from(&bp.addr, bp.revision, force_snap).await?;
+        }
+
+        let mut st = self.state.write().unwrap();
+        if max_term >= st.term {
+            st.term = max_term + 1;
+        } else if st.term == 0 {
+            st.term = 1;
+        }
+        self.store.set_term(st.term);
+        st.writer_synced_term = st.term;
+        Ok(st.term)
+    }
+
+    async fn replicate_to_quorum(
+        self: &Arc<Self>,
+        term: u64,
+        prev_rev: i64,
+        prev_term: u64,
+        rec: WalRecord,
+    ) -> Result<(), BackendError> {
+        let needed_remote = self.cfg.quorum.saturating_sub(1);
+        if needed_remote == 0 || !self.cfg.is_clustered() {
+            return Ok(());
+        }
+        let remotes = self.cfg.remote_peers();
+        if remotes.len() < needed_remote {
+            return Err(BackendError::NoLeader);
+        }
+
+        let (tx, mut rx) = mpsc::channel::<(bool, u64)>(remotes.len());
+        for peer in remotes.iter().cloned() {
+            let this = Arc::clone(self);
+            let rec_clone = rec.clone();
+            let tx_clone = tx.clone();
+            tokio::spawn(async move {
+                let timeout = this.cfg.rpc_timeout.min(Duration::from_secs(2));
+                let res = this
+                    .replicate_one_peer(&peer, term, prev_rev, prev_term, rec_clone, timeout)
+                    .await;
+                let _ = tx_clone.send(res).await;
+            });
+        }
+        drop(tx);
+
+        let mut acks = 0usize;
+        while let Some((ok, stale_term)) = rx.recv().await {
+            if stale_term > 0 {
+                let mut st = self.state.write().unwrap();
+                if stale_term > st.term {
+                    st.term = stale_term;
+                    self.store.set_term(stale_term);
+                }
+                st.writer_synced_term = 0;
+                return Err(BackendError::NoLeader);
+            }
+            if ok {
+                acks += 1;
+                if acks >= needed_remote {
+                    return Ok(());
+                }
+            }
+        }
+        Err(BackendError::NoLeader)
+    }
+
+    async fn replicate_one_peer(
+        &self,
+        peer: &PeerInfo,
+        term: u64,
+        prev_rev: i64,
+        prev_term: u64,
+        rec: WalRecord,
+        timeout: Duration,
+    ) -> (bool, u64) {
+        let _permit = if let Some(sem) = self.peer_rep_sem.get(&peer.id) {
+            if self.is_peer_alive(&peer.id) && !self.is_peer_failing(&peer.id) {
+                match tokio::time::timeout(timeout, sem.acquire()).await {
+                    Ok(Ok(p)) => Some(p),
+                    _ => return (false, 0),
+                }
+            } else {
+                match sem.try_acquire() {
+                    Ok(p) => Some(p),
+                    Err(_) => return (false, 0),
+                }
+            }
+        } else {
+            None
+        };
+
+        let req = AppendReq {
+            writer_id: self.cfg.node_id.clone(),
+            term,
+            prev_rev,
+            prev_term,
+            records: vec![rec.clone()],
+        };
+        let resp_frame = match self
+            .transport
+            .call(&peer.addr, MSG_APPEND_REQ, encode_append_req(&req), timeout)
+            .await
+        {
+            Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
+            _ => {
+                self.mark_peer_failed(&peer.id);
+                return (false, 0);
+            }
+        };
+        let Ok(resp) = decode_append_resp(&resp_frame.payload) else {
+            self.mark_peer_failed(&peer.id);
+            return (false, 0);
+        };
+        self.clear_peer_failed(&peer.id);
+        if resp.stale_term {
+            return (false, resp.term);
+        }
+        if resp.ok {
+            return (true, 0);
+        }
+        if !resp.need_sync {
+            return (false, 0);
+        }
+
+        let sync_payload = self.store.sync_payload(resp.revision, false);
+        if sync_payload.is_snapshot {
+            if let Some(snap) = sync_payload.snapshot {
+                let snap_resp = match self
+                    .transport
+                    .call(
+                        &peer.addr,
+                        MSG_SNAPSHOT,
+                        encode_snapshot_payload(&snap),
+                        timeout,
+                    )
+                    .await
+                {
+                    Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
+                    _ => return (false, 0),
+                };
+                let Ok(sr) = decode_append_resp(&snap_resp.payload) else {
+                    return (false, 0);
+                };
+                if !sr.ok {
+                    return (false, if sr.stale_term { sr.term } else { 0 });
+                }
+                let retry_frame = match self
+                    .transport
+                    .call(&peer.addr, MSG_APPEND_REQ, encode_append_req(&req), timeout)
+                    .await
+                {
+                    Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
+                    _ => return (false, 0),
+                };
+                let Ok(rr) = decode_append_resp(&retry_frame.payload) else {
+                    return (false, 0);
+                };
+                if rr.stale_term {
+                    return (false, rr.term);
+                }
+                return (rr.ok, 0);
+            }
+        }
+
+        let mut batch = sync_payload.entries;
+        batch.push(rec);
+        let retry_req = AppendReq {
+            writer_id: self.cfg.node_id.clone(),
+            term,
+            prev_rev: resp.revision,
+            prev_term: 0,
+            records: batch,
+        };
+        let retry_frame = match self
+            .transport
+            .call(
+                &peer.addr,
+                MSG_APPEND_REQ,
+                encode_append_req(&retry_req),
+                timeout,
+            )
+            .await
+        {
+            Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
+            _ => return (false, 0),
+        };
+        let Ok(rr) = decode_append_resp(&retry_frame.payload) else {
+            return (false, 0);
+        };
+        if rr.stale_term {
+            return (false, rr.term);
+        }
+        (rr.ok, 0)
+    }
+
+    async fn ensure_linearizable_read(self: &Arc<Self>) -> Result<(), BackendError> {
+        if !self.cfg.is_clustered() {
+            return Ok(());
+        }
+        for _ in 0..4 {
+            let (mut has_quorum, mut writer_id, mut writer_addr, _, _) = self.cluster_role();
+            if !has_quorum {
+                self.probe_peers().await;
+                let r = self.cluster_role();
+                has_quorum = r.0;
+                writer_id = r.1;
+                writer_addr = r.2;
+                if !has_quorum {
+                    return Err(BackendError::NoLeader);
+                }
+            }
+            if writer_id == self.cfg.node_id {
+                return Ok(());
+            }
+            match self
+                .transport
+                .call(
+                    &writer_addr,
+                    MSG_READ_INDEX_REQ,
+                    Vec::new(),
+                    self.cfg.rpc_timeout,
+                )
+                .await
+            {
+                Ok(frame) if frame.msg_type == MSG_READ_INDEX_RESP => {
+                    let resp = decode_read_index_resp(&frame.payload)
+                        .map_err(|e| BackendError::Internal(format!("decode read_index: {e}")))?;
+                    if !resp.ok {
+                        tokio::time::sleep(self.cfg.heartbeat_interval / 2).await;
+                        self.probe_peers().await;
+                        continue;
+                    }
+                    if resp.revision > self.store.current_revision() {
+                        self.catch_up_from(&writer_addr, resp.revision, false)
+                            .await?;
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    tokio::time::sleep(self.cfg.heartbeat_interval / 2).await;
+                    self.probe_peers().await;
+                }
+            }
+        }
+        Err(BackendError::NoLeader)
+    }
+
+    async fn ensure_revision(&self, min_rev: i64) -> Result<(), BackendError> {
+        if !self.cfg.is_clustered() || min_rev <= 0 || self.store.current_revision() >= min_rev {
+            return Ok(());
+        }
+        let (has_quorum, writer_id, writer_addr, _, _) = self.cluster_role();
+        if !has_quorum || writer_id == self.cfg.node_id || writer_addr.is_empty() {
+            return Ok(());
+        }
+        self.catch_up_from(&writer_addr, min_rev, false).await
+    }
+
+    async fn forward_write(
+        &self,
+        writer_addr: &str,
+        req: ForwardWriteReq,
+    ) -> Result<ForwardWriteResp, BackendError> {
+        let frame = self
+            .transport
+            .call(
+                writer_addr,
+                MSG_FORWARD_WRITE_REQ,
+                encode_forward_write_req(&req),
+                self.cfg.rpc_timeout,
+            )
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar forward write: {e}")))?;
+        if frame.msg_type != MSG_FORWARD_WRITE_RESP {
+            return Err(BackendError::Internal(
+                "quasar: unexpected forward-write response frame".into(),
+            ));
+        }
+        let resp = decode_forward_write_resp(&frame.payload)
+            .map_err(|e| BackendError::Internal(format!("decode forward write resp: {e}")))?;
+        if resp.err_code == ERR_CODE_NONE && resp.rev > self.store.current_revision() {
+            let _ = self.catch_up_from(writer_addr, resp.rev, false).await;
+        }
+        Ok(resp)
+    }
+
+    async fn wait_retry(self: &Arc<Self>) -> Result<(), BackendError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(BackendError::NoLeader);
+        }
+        let delay = self.cfg.heartbeat_interval.min(Duration::from_millis(200));
+        tokio::time::sleep(delay).await;
+        self.probe_peers().await;
+        Ok(())
+    }
+
+    // ── Write Implementations (local or forwarded) ───────────────────────────
+
+    async fn create_inner(
+        self: &Arc<Self>,
+        key: &str,
+        value: Vec<u8>,
+        lease: i64,
+        allow_forward: bool,
+    ) -> Result<i64, BackendError> {
+        if !self.cfg.is_clustered() {
+            let _wg = self.write_mu.lock().await;
+            let term = self.store.meta().0.max(1);
+            let (rec, _, _) = self
+                .store
+                .prepare_create(term, key, value, lease)
+                .map_err(|(_, e)| e)?;
+            self.store.commit_records(&[rec.clone()])?;
+            return Ok(rec.revision);
+        }
+
+        let max_attempts = if allow_forward { 6 } else { 1 };
+        for _ in 0..max_attempts {
+            let (mut has_quorum, mut writer_id, mut writer_addr, _, _) = self.cluster_role();
+            if !has_quorum {
+                self.probe_peers().await;
+                let r = self.cluster_role();
+                has_quorum = r.0;
+                writer_id = r.1;
+                writer_addr = r.2;
+                if !has_quorum {
+                    return Err(BackendError::NoLeader);
+                }
+            }
+            if writer_id != self.cfg.node_id {
+                if !allow_forward {
+                    return Err(BackendError::NoLeader);
+                }
+                match self
+                    .forward_write(
+                        &writer_addr,
+                        ForwardWriteReq {
+                            op: WRITE_OP_CREATE,
+                            key: key.to_string(),
+                            value: Some(value.clone()),
+                            revision: 0,
+                            lease,
+                        },
+                    )
+                    .await
+                {
+                    Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                        if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
+                            return Err(err);
+                        }
+                        return Ok(resp.rev);
+                    }
+                    _ => {
+                        self.wait_retry().await?;
+                        continue;
+                    }
+                }
+            }
+
+            let _wg = self.write_mu.lock().await;
+            let term = match self.ensure_writer_synced().await {
+                Ok(t) => t,
+                Err(BackendError::NoLeader) if allow_forward => {
+                    drop(_wg);
+                    self.wait_retry().await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let (rec, prev_rev, prev_term) = self
+                .store
+                .prepare_create(term, key, value.clone(), lease)
+                .map_err(|(_, e)| e)?;
+            match self
+                .replicate_to_quorum(term, prev_rev, prev_term, rec.clone())
+                .await
+            {
+                Ok(()) => {
+                    self.store.commit_records(&[rec.clone()])?;
+                    return Ok(rec.revision);
+                }
+                Err(BackendError::NoLeader) if allow_forward => {
+                    drop(_wg);
+                    self.wait_retry().await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(BackendError::NoLeader)
+    }
+
+    async fn update_inner(
+        self: &Arc<Self>,
+        key: &str,
+        value: Vec<u8>,
+        revision: i64,
+        lease: i64,
+        allow_forward: bool,
+    ) -> Result<(i64, Option<KeyValue>, bool), BackendError> {
+        if !self.cfg.is_clustered() {
+            let _wg = self.write_mu.lock().await;
+            let term = self.store.meta().0.max(1);
+            let (rec_opt, cur_rev, _, kv, ok) =
+                self.store.prepare_update(term, key, value, revision, lease);
+            if !ok {
+                return Ok((cur_rev, kv, false));
+            }
+            let rec = rec_opt.unwrap();
+            self.store.commit_records(&[rec.clone()])?;
+            return Ok((rec.revision, kv, true));
+        }
+
+        let max_attempts = if allow_forward { 6 } else { 1 };
+        for _ in 0..max_attempts {
+            let (mut has_quorum, mut writer_id, mut writer_addr, _, _) = self.cluster_role();
+            if !has_quorum {
+                self.probe_peers().await;
+                let r = self.cluster_role();
+                has_quorum = r.0;
+                writer_id = r.1;
+                writer_addr = r.2;
+                if !has_quorum {
+                    return Err(BackendError::NoLeader);
+                }
+            }
+            if writer_id != self.cfg.node_id {
+                if !allow_forward {
+                    return Err(BackendError::NoLeader);
+                }
+                match self
+                    .forward_write(
+                        &writer_addr,
+                        ForwardWriteReq {
+                            op: WRITE_OP_UPDATE,
+                            key: key.to_string(),
+                            value: Some(value.clone()),
+                            revision,
+                            lease,
+                        },
+                    )
+                    .await
+                {
+                    Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                        if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
+                            return Err(err);
+                        }
+                        return Ok((resp.rev, resp.kv, resp.ok));
+                    }
+                    _ => {
+                        self.wait_retry().await?;
+                        continue;
+                    }
+                }
+            }
+
+            let _wg = self.write_mu.lock().await;
+            let term = match self.ensure_writer_synced().await {
+                Ok(t) => t,
+                Err(BackendError::NoLeader) if allow_forward => {
+                    drop(_wg);
+                    self.wait_retry().await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let (rec_opt, prev_rev, prev_term, kv, ok) =
+                self.store
+                    .prepare_update(term, key, value.clone(), revision, lease);
+            if !ok {
+                return Ok((prev_rev, kv, false));
+            }
+            let rec = rec_opt.unwrap();
+            match self
+                .replicate_to_quorum(term, prev_rev, prev_term, rec.clone())
+                .await
+            {
+                Ok(()) => {
+                    self.store.commit_records(&[rec.clone()])?;
+                    return Ok((rec.revision, kv, true));
+                }
+                Err(BackendError::NoLeader) if allow_forward => {
+                    drop(_wg);
+                    self.wait_retry().await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(BackendError::NoLeader)
+    }
+
+    async fn delete_inner(
+        self: &Arc<Self>,
+        key: &str,
+        revision: i64,
+        allow_forward: bool,
+    ) -> Result<(i64, Option<KeyValue>, bool), BackendError> {
+        if !self.cfg.is_clustered() {
+            let _wg = self.write_mu.lock().await;
+            let term = self.store.meta().0.max(1);
+            let (rec_opt, cur_rev, _, kv, ok) = self.store.prepare_delete(term, key, revision);
+            if !ok {
+                return Ok((cur_rev, kv, false));
+            }
+            let rec = rec_opt.unwrap();
+            self.store.commit_records(&[rec.clone()])?;
+            return Ok((rec.revision, kv, true));
+        }
+
+        let max_attempts = if allow_forward { 6 } else { 1 };
+        for _ in 0..max_attempts {
+            let (mut has_quorum, mut writer_id, mut writer_addr, _, _) = self.cluster_role();
+            if !has_quorum {
+                self.probe_peers().await;
+                let r = self.cluster_role();
+                has_quorum = r.0;
+                writer_id = r.1;
+                writer_addr = r.2;
+                if !has_quorum {
+                    return Err(BackendError::NoLeader);
+                }
+            }
+            if writer_id != self.cfg.node_id {
+                if !allow_forward {
+                    return Err(BackendError::NoLeader);
+                }
+                match self
+                    .forward_write(
+                        &writer_addr,
+                        ForwardWriteReq {
+                            op: WRITE_OP_DELETE,
+                            key: key.to_string(),
+                            value: None,
+                            revision,
+                            lease: 0,
+                        },
+                    )
+                    .await
+                {
+                    Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                        if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
+                            return Err(err);
+                        }
+                        return Ok((resp.rev, resp.kv, resp.ok));
+                    }
+                    _ => {
+                        self.wait_retry().await?;
+                        continue;
+                    }
+                }
+            }
+
+            let _wg = self.write_mu.lock().await;
+            let term = match self.ensure_writer_synced().await {
+                Ok(t) => t,
+                Err(BackendError::NoLeader) if allow_forward => {
+                    drop(_wg);
+                    self.wait_retry().await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let (rec_opt, prev_rev, prev_term, kv, ok) =
+                self.store.prepare_delete(term, key, revision);
+            if !ok {
+                return Ok((prev_rev, kv, false));
+            }
+            let rec = rec_opt.unwrap();
+            match self
+                .replicate_to_quorum(term, prev_rev, prev_term, rec.clone())
+                .await
+            {
+                Ok(()) => {
+                    self.store.commit_records(&[rec.clone()])?;
+                    return Ok((rec.revision, kv, true));
+                }
+                Err(BackendError::NoLeader) if allow_forward => {
+                    drop(_wg);
+                    self.wait_retry().await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(BackendError::NoLeader)
+    }
+
+    async fn compact_inner(
+        self: &Arc<Self>,
+        revision: i64,
+        allow_forward: bool,
+    ) -> Result<i64, BackendError> {
+        if !self.cfg.is_clustered() {
+            let _wg = self.write_mu.lock().await;
+            let term = self.store.meta().0.max(1);
+            let (rec, cur_rev, _) = self.store.prepare_compact(term, revision)?;
+            self.store.commit_records(&[rec])?;
+            return Ok(cur_rev);
+        }
+
+        let max_attempts = if allow_forward { 6 } else { 1 };
+        for _ in 0..max_attempts {
+            let (mut has_quorum, mut writer_id, mut writer_addr, _, _) = self.cluster_role();
+            if !has_quorum {
+                self.probe_peers().await;
+                let r = self.cluster_role();
+                has_quorum = r.0;
+                writer_id = r.1;
+                writer_addr = r.2;
+                if !has_quorum {
+                    return Err(BackendError::NoLeader);
+                }
+            }
+            if writer_id != self.cfg.node_id {
+                if !allow_forward {
+                    return Err(BackendError::NoLeader);
+                }
+                match self
+                    .forward_write(
+                        &writer_addr,
+                        ForwardWriteReq {
+                            op: WRITE_OP_COMPACT,
+                            key: String::new(),
+                            value: None,
+                            revision,
+                            lease: 0,
+                        },
+                    )
+                    .await
+                {
+                    Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                        if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
+                            return Err(err);
+                        }
+                        return Ok(resp.rev);
+                    }
+                    _ => {
+                        self.wait_retry().await?;
+                        continue;
+                    }
+                }
+            }
+
+            let _wg = self.write_mu.lock().await;
+            let term = match self.ensure_writer_synced().await {
+                Ok(t) => t,
+                Err(BackendError::NoLeader) if allow_forward => {
+                    drop(_wg);
+                    self.wait_retry().await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let (rec, cur_rev, prev_term) = self.store.prepare_compact(term, revision)?;
+            match self
+                .replicate_to_quorum(term, cur_rev, prev_term, rec.clone())
+                .await
+            {
+                Ok(()) => {
+                    self.store.commit_records(&[rec])?;
+                    return Ok(cur_rev);
+                }
+                Err(BackendError::NoLeader) if allow_forward => {
+                    drop(_wg);
+                    self.wait_retry().await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(BackendError::NoLeader)
+    }
+
+    // ── Inbound ZAP Peer RPC Handlers ────────────────────────────────────────
+
+    async fn handle_frame(self: &Arc<Self>, req: ZapFrame) -> ZapFrame {
+        match req.msg_type {
+            MSG_HEARTBEAT_REQ => self.handle_heartbeat(&req.payload),
+            MSG_APPEND_REQ => self.handle_append(&req.payload).await,
+            MSG_SNAPSHOT => self.handle_install_snapshot(&req.payload).await,
+            MSG_SYNC_REQ => self.handle_sync(&req.payload),
+            MSG_FORWARD_WRITE_REQ => self.handle_forward_write(&req.payload).await,
+            MSG_READ_INDEX_REQ => self.handle_read_index(),
+            _ => ZapFrame {
+                msg_type: MSG_APPEND_RESP,
+                flags: 0,
+                req_id: req.req_id,
+                payload: encode_append_resp(&AppendResp {
+                    err_msg: format!("quasar: unsupported msg type 0x{:02x}", req.msg_type),
+                    ..Default::default()
+                }),
+            },
+        }
+    }
+
+    fn handle_heartbeat(&self, payload: &[u8]) -> ZapFrame {
+        if let Ok(msg) = decode_heartbeat(payload) {
+            self.ingest_heartbeat(msg);
+        }
+        let (_, writer_id, _, term, alive) = self.cluster_role();
+        let (_, rev, last_term, compact_rev) = self.store.meta();
+        ZapFrame {
+            msg_type: MSG_HEARTBEAT_RESP,
+            flags: 0,
+            req_id: 0,
+            payload: encode_heartbeat(&HeartbeatMsg {
+                node_id: self.cfg.node_id.clone(),
+                addr: self.cfg.advertise_addr.clone(),
+                term,
+                revision: rev,
+                last_entry_term: last_term,
+                compact_revision: compact_rev,
+                writer_id,
+                alive_count: alive.len() as u32,
+            }),
+        }
+    }
+
+    async fn handle_append(&self, payload: &[u8]) -> ZapFrame {
+        let req = match decode_append_req(payload) {
+            Ok(r) => r,
+            Err(e) => {
+                return ZapFrame {
+                    msg_type: MSG_APPEND_RESP,
+                    flags: 0,
+                    req_id: 0,
+                    payload: encode_append_resp(&AppendResp {
+                        err_msg: e.to_string(),
+                        ..Default::default()
+                    }),
+                };
+            }
+        };
+
+        let local_term = {
+            let mut st = self.state.write().unwrap();
+            if !req.writer_id.is_empty() && req.writer_id != self.cfg.node_id {
+                let fallback_addr = self.cfg.peer_addr(&req.writer_id).unwrap_or_default();
+                let entry = st
+                    .alive
+                    .entry(req.writer_id.clone())
+                    .or_insert_with(|| PeerState {
+                        id: req.writer_id.clone(),
+                        addr: fallback_addr.clone(),
+                        last_seen: Instant::now(),
+                        term: req.term,
+                        revision: 0,
+                        last_entry_term: 0,
+                        compact_revision: 0,
+                    });
+                if entry.addr.is_empty() {
+                    entry.addr = fallback_addr;
+                }
+                entry.last_seen = Instant::now();
+                if req.term > entry.term {
+                    entry.term = req.term;
+                }
+            }
+            if req.term < st.term {
+                return ZapFrame {
+                    msg_type: MSG_APPEND_RESP,
+                    flags: 0,
+                    req_id: 0,
+                    payload: encode_append_resp(&AppendResp {
+                        stale_term: true,
+                        term: st.term,
+                        revision: self.store.current_revision(),
+                        ..Default::default()
+                    }),
+                };
+            }
+            if req.term > st.term {
+                st.term = req.term;
+                self.store.set_term(req.term);
+            }
+            st.term
+        };
+
+        let _sync_guard = self.sync_mu.lock().await;
+        let (_, local_rev, local_last_term, _) = self.store.meta();
+        if req.prev_rev > local_rev {
+            return ZapFrame {
+                msg_type: MSG_APPEND_RESP,
+                flags: 0,
+                req_id: 0,
+                payload: encode_append_resp(&AppendResp {
+                    need_sync: true,
+                    term: local_term,
+                    revision: local_rev,
+                    ..Default::default()
+                }),
+            };
+        }
+        if req.prev_rev == local_rev
+            && local_rev > 0
+            && req.prev_term != 0
+            && req.prev_term != local_last_term
+        {
+            return ZapFrame {
+                msg_type: MSG_APPEND_RESP,
+                flags: 0,
+                req_id: 0,
+                payload: encode_append_resp(&AppendResp {
+                    need_sync: true,
+                    term: local_term,
+                    revision: 0,
+                    ..Default::default()
+                }),
+            };
+        }
+
+        if let Err(e) = self.store.commit_records(&req.records) {
+            return ZapFrame {
+                msg_type: MSG_APPEND_RESP,
+                flags: 0,
+                req_id: 0,
+                payload: encode_append_resp(&AppendResp {
+                    need_sync: true,
+                    term: local_term,
+                    revision: self.store.current_revision(),
+                    err_msg: e.to_string(),
+                    ..Default::default()
+                }),
+            };
+        }
+
+        ZapFrame {
+            msg_type: MSG_APPEND_RESP,
+            flags: 0,
+            req_id: 0,
+            payload: encode_append_resp(&AppendResp {
+                ok: true,
+                term: local_term,
+                revision: self.store.current_revision(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    async fn handle_install_snapshot(&self, payload: &[u8]) -> ZapFrame {
+        let snap = match decode_snapshot_payload(payload) {
+            Ok(s) => s,
+            Err(e) => {
+                return ZapFrame {
+                    msg_type: MSG_APPEND_RESP,
+                    flags: 0,
+                    req_id: 0,
+                    payload: encode_append_resp(&AppendResp {
+                        err_msg: e.to_string(),
+                        ..Default::default()
+                    }),
+                };
+            }
+        };
+
+        let local_term = {
+            let mut st = self.state.write().unwrap();
+            if snap.term < st.term {
+                return ZapFrame {
+                    msg_type: MSG_APPEND_RESP,
+                    flags: 0,
+                    req_id: 0,
+                    payload: encode_append_resp(&AppendResp {
+                        stale_term: true,
+                        term: st.term,
+                        revision: self.store.current_revision(),
+                        ..Default::default()
+                    }),
+                };
+            }
+            if snap.term > st.term {
+                st.term = snap.term;
+            }
+            st.term
+        };
+
+        let _sync_guard = self.sync_mu.lock().await;
+        if let Err(e) = self.store.install_snapshot(&snap) {
+            return ZapFrame {
+                msg_type: MSG_APPEND_RESP,
+                flags: 0,
+                req_id: 0,
+                payload: encode_append_resp(&AppendResp {
+                    err_msg: e.to_string(),
+                    ..Default::default()
+                }),
+            };
+        }
+
+        ZapFrame {
+            msg_type: MSG_APPEND_RESP,
+            flags: 0,
+            req_id: 0,
+            payload: encode_append_resp(&AppendResp {
+                ok: true,
+                term: local_term,
+                revision: self.store.current_revision(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn handle_sync(&self, payload: &[u8]) -> ZapFrame {
+        let req = match decode_sync_req(payload) {
+            Ok(r) => r,
+            Err(_) => {
+                return ZapFrame {
+                    msg_type: MSG_SYNC_RESP,
+                    flags: 0,
+                    req_id: 0,
+                    payload: encode_sync_resp(&SyncResp::default()),
+                };
+            }
+        };
+        let mut resp = self.store.sync_payload(req.from_rev, req.force_snapshot);
+        let term = self.state.read().unwrap().term;
+        if term > resp.term {
+            resp.term = term;
+        }
+        ZapFrame {
+            msg_type: MSG_SYNC_RESP,
+            flags: 0,
+            req_id: 0,
+            payload: encode_sync_resp(&resp),
+        }
+    }
+
+    fn handle_read_index(&self) -> ZapFrame {
+        let (has_quorum, writer_id, _, term, _) = self.cluster_role();
+        if !has_quorum || writer_id != self.cfg.node_id {
+            return ZapFrame {
+                msg_type: MSG_READ_INDEX_RESP,
+                flags: 0,
+                req_id: 0,
+                payload: encode_read_index_resp(&ReadIndexResp {
+                    ok: false,
+                    term,
+                    revision: 0,
+                    writer_id,
+                }),
+            };
+        }
+        ZapFrame {
+            msg_type: MSG_READ_INDEX_RESP,
+            flags: 0,
+            req_id: 0,
+            payload: encode_read_index_resp(&ReadIndexResp {
+                ok: true,
+                term,
+                revision: self.store.current_revision(),
+                writer_id,
+            }),
+        }
+    }
+
+    async fn handle_forward_write(self: &Arc<Self>, payload: &[u8]) -> ZapFrame {
+        let req = match decode_forward_write_req(payload) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = BackendError::Internal(e.to_string());
+                let (code, msg) = error_to_code(Some(&err));
+                return ZapFrame {
+                    msg_type: MSG_FORWARD_WRITE_RESP,
+                    flags: 0,
+                    req_id: 0,
+                    payload: encode_forward_write_resp(&ForwardWriteResp {
+                        err_code: code,
+                        err_msg: msg,
+                        ..Default::default()
+                    }),
+                };
+            }
+        };
+
+        let mut resp = ForwardWriteResp::default();
+        let op_err: Option<BackendError> = match req.op {
+            WRITE_OP_CREATE => {
+                match self
+                    .create_inner(&req.key, req.value.unwrap_or_default(), req.lease, false)
+                    .await
+                {
+                    Ok(rev) => {
+                        resp.rev = rev;
+                        resp.ok = true;
+                        None
+                    }
+                    Err(e) => Some(e),
+                }
+            }
+            WRITE_OP_UPDATE => {
+                match self
+                    .update_inner(
+                        &req.key,
+                        req.value.unwrap_or_default(),
+                        req.revision,
+                        req.lease,
+                        false,
+                    )
+                    .await
+                {
+                    Ok((rev, kv, ok)) => {
+                        resp.rev = rev;
+                        resp.kv = kv;
+                        resp.ok = ok;
+                        None
+                    }
+                    Err(e) => Some(e),
+                }
+            }
+            WRITE_OP_DELETE => match self.delete_inner(&req.key, req.revision, false).await {
+                Ok((rev, kv, ok)) => {
+                    resp.rev = rev;
+                    resp.kv = kv;
+                    resp.ok = ok;
+                    None
+                }
+                Err(e) => Some(e),
+            },
+            WRITE_OP_COMPACT => match self.compact_inner(req.revision, false).await {
+                Ok(rev) => {
+                    resp.rev = rev;
+                    resp.ok = true;
+                    None
+                }
+                Err(e) => Some(e),
+            },
+            _ => Some(BackendError::Internal(
+                "quasar: unknown forwarded write op".into(),
+            )),
+        };
+
+        let (code, msg) = error_to_code(op_err.as_ref());
+        resp.err_code = code;
+        resp.err_msg = msg;
+        ZapFrame {
+            msg_type: MSG_FORWARD_WRITE_RESP,
+            flags: 0,
+            req_id: 0,
+            payload: encode_forward_write_resp(&resp),
+        }
+    }
+
+    // ── Background Lease TTL Sweeper ─────────────────────────────────────────
+
+    fn spawn_ttl_sweeper(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        let h = tokio::spawn(async move {
+            let mut leases: HashMap<String, (i64, Instant)> = HashMap::new();
+            let mut last_rev = 0i64;
+            // Seed existing keys with lease > 0.
+            if let Ok((rev, kvs)) = this.store.list("", "", 0, 0, true) {
+                last_rev = rev;
+                let now = Instant::now();
+                for kv in kvs {
+                    if kv.lease > 0 {
+                        leases.insert(
+                            kv.key,
+                            (kv.mod_revision, now + Duration::from_secs(kv.lease as u64)),
+                        );
+                    }
+                }
+            }
+
+            let mut rev_rx = this.store.subscribe_rev();
+            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    _ = this.stop_notify.notified() => return,
+                    _ = rev_rx.changed() => {}
+                    _ = tick.tick() => {}
+                }
+                if this.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                // Process any new events to track leases.
+                if let Ok((batch, _)) = this.store.after(last_rev) {
+                    let now = Instant::now();
+                    for ev in batch.events {
+                        if ev.delete || ev.kv.lease <= 0 {
+                            leases.remove(&ev.kv.key);
+                        } else {
+                            let deadline = now + Duration::from_secs(ev.kv.lease as u64);
+                            leases
+                                .entry(ev.kv.key)
+                                .and_modify(|(mr, dl)| {
+                                    if *mr != ev.kv.mod_revision {
+                                        *mr = ev.kv.mod_revision;
+                                        *dl = deadline;
+                                    }
+                                })
+                                .or_insert((ev.kv.mod_revision, deadline));
+                        }
+                    }
+                    if batch.current_rev > last_rev {
+                        last_rev = batch.current_rev;
+                    }
+                }
+
+                // Expire any keys whose deadline has passed.
+                let now = Instant::now();
+                let expired: Vec<(String, i64)> = leases
+                    .iter()
+                    .filter(|(_, (_, dl))| *dl <= now)
+                    .map(|(k, (mr, _))| (k.clone(), *mr))
+                    .collect();
+                for (key, mod_rev) in expired {
+                    // Only the writer (or standalone node) needs to trigger TTL deletes.
+                    let (has_quorum, writer_id, _, _, _) = this.cluster_role();
+                    if has_quorum && writer_id == this.cfg.node_id {
+                        if this.delete_inner(&key, mod_rev, true).await.is_ok() {
+                            leases.remove(&key);
+                        }
+                    }
+                }
+            }
+        });
+        self.bg_tasks.lock().unwrap().push(h);
+    }
+}
+
+#[tonic::async_trait]
+impl StorageBackend for Arc<QuasarBackend> {
+    async fn start(&self) -> Result<(), BackendError> {
+        if self.cfg.is_clustered() {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                self.probe_peers().await;
+                if self.cluster_role().0 {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(BackendError::Internal(format!(
+                        "quasar[{}]: quorum ({}) not reached within 60s",
+                        self.cfg.node_id, self.cfg.quorum
+                    )));
+                }
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(BackendError::Internal("quasar: backend closed".into()));
+                }
+                tokio::time::sleep(self.cfg.heartbeat_interval).await;
+            }
+        }
+
+        // Seed /registry/health on brand-new datastores (matching Kine rev=2 convention).
+        if self.store.current_revision() == 0 {
+            match self
+                .create_inner(HEALTH_KEY, HEALTH_VAL.to_vec(), 0, true)
+                .await
+            {
+                Ok(rev) if rev == 1 => {
+                    let _ = self
+                        .update_inner(HEALTH_KEY, HEALTH_VAL.to_vec(), rev, 0, true)
+                        .await;
+                }
+                Ok(_) | Err(BackendError::KeyExists) => {}
+                Err(e) => {
+                    eprintln!(
+                        "quasar[{}]: failed to seed health check key: {e}",
+                        self.cfg.node_id
+                    );
+                }
+            }
+        }
+
+        self.spawn_ttl_sweeper();
+        Ok(())
+    }
+
+    async fn stop(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
+        let tasks = std::mem::take(&mut *self.bg_tasks.lock().unwrap());
+        for t in tasks {
+            t.abort();
+        }
+        self.transport.close().await;
+        let _ = self.store.close();
+    }
+
+    async fn current_revision(&self) -> Result<i64, BackendError> {
+        self.ensure_linearizable_read().await?;
+        Ok(self.store.current_revision())
+    }
+
+    async fn get(
+        &self,
+        key: &str,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Option<KeyValue>), BackendError> {
+        if revision == 0 {
+            self.ensure_linearizable_read().await?;
+        } else {
+            self.ensure_revision(revision).await?;
+        }
+        self.store.get(key, revision, keys_only)
+    }
+
+    async fn list(
+        &self,
+        key: &str,
+        end: &str,
+        limit: i64,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Vec<KeyValue>), BackendError> {
+        if revision == 0 {
+            self.ensure_linearizable_read().await?;
+        } else {
+            self.ensure_revision(revision).await?;
+        }
+        self.store.list(key, end, limit, revision, keys_only)
+    }
+
+    async fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
+        if revision == 0 {
+            self.ensure_linearizable_read().await?;
+        } else {
+            self.ensure_revision(revision).await?;
+        }
+        self.store.count(key, end, revision)
+    }
+
+    async fn create(&self, key: &str, value: Vec<u8>, lease: i64) -> Result<i64, BackendError> {
+        self.create_inner(key, value, lease, true).await
+    }
+
+    async fn update(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        revision: i64,
+        lease: i64,
+    ) -> Result<(i64, Option<KeyValue>, bool), BackendError> {
+        self.update_inner(key, value, revision, lease, true).await
+    }
+
+    async fn delete(
+        &self,
+        key: &str,
+        revision: i64,
+    ) -> Result<(i64, Option<KeyValue>, bool), BackendError> {
+        self.delete_inner(key, revision, true).await
+    }
+
+    async fn compact(&self, revision: i64) -> Result<i64, BackendError> {
+        self.compact_inner(revision, true).await
+    }
+
+    async fn watch(&self, revision: i64) -> WatchResult {
+        if self.cfg.is_clustered() && (revision == 0 || revision > self.store.current_revision()) {
+            let _ = self.ensure_linearizable_read().await;
+        }
+
+        let (tx, rx) = mpsc::channel::<EventBatch>(100);
+        let (init_batch, current_rev, compact_rev, init_err) = if revision == 0 {
+            let cur = self.store.current_revision();
+            (
+                EventBatch {
+                    events: Vec::new(),
+                    current_rev: cur,
+                },
+                cur,
+                0,
+                None,
+            )
+        } else {
+            match self.store.after(revision - 1) {
+                Ok((batch, _)) => {
+                    let cur = batch.current_rev;
+                    (batch, cur, 0, None)
+                }
+                Err((batch, crev, err)) => {
+                    let cur = batch.current_rev;
+                    let is_compacted = matches!(err, BackendError::Compacted { .. });
+                    (batch, cur, if is_compacted { crev } else { 0 }, Some(err))
+                }
+            }
+        };
+
+        let _ = tx.try_send(init_batch);
+        if init_err.is_none() {
+            let store = Arc::clone(&self.store);
+            let mut rev_rx = store.subscribe_rev();
+            let mut polled_rev = current_rev;
+            tokio::spawn(async move {
+                loop {
+                    if store.current_revision() <= polled_rev {
+                        tokio::select! {
+                            res = rev_rx.changed() => {
+                                if res.is_err() {
+                                    return;
+                                }
+                            }
+                            _ = tx.closed() => return,
+                        }
+                    }
+                    match store.after(polled_rev) {
+                        Ok((batch, _)) => {
+                            if batch.current_rev > polled_rev {
+                                polled_rev = batch.current_rev;
+                                if tx.send(batch).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err((_, crev, BackendError::Compacted { .. })) => {
+                            polled_rev = if crev > 0 {
+                                crev - 1
+                            } else {
+                                store.current_revision()
+                            };
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+        }
+
+        WatchResult {
+            current_revision: current_rev,
+            compact_revision: compact_rev,
+            events: rx,
+            error: init_err,
+        }
+    }
+
+    async fn db_size(&self) -> Result<i64, BackendError> {
+        Ok(self.store.db_size())
+    }
+
+    fn status(&self) -> BackendStatus {
+        let (has_quorum, writer_id, _, term, alive_peers) = self.cluster_role();
+        let (_, current_revision, _, compact_revision) = self.store.meta();
+        BackendStatus {
+            backend: "quasar".to_string(),
+            storage_engine: "zapdb-3".to_string(),
+            node_id: self.cfg.node_id.clone(),
+            writer_id,
+            has_quorum,
+            term,
+            current_revision,
+            compact_revision,
+            alive_peers,
+            db_size: self.store.db_size(),
+        }
+    }
+}

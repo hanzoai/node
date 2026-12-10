@@ -16,6 +16,7 @@ mod dev;
 mod dev_native;
 mod engine;
 mod gen_runner;
+mod ha;
 mod http;
 mod ledger;
 mod lifecycle;
@@ -150,6 +151,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 ));
                 let bot_sub = Arc::new(bot::Bot::new(ledger.clone(), engine.clone()));
                 let team_sub = Arc::new(team::Team::new(ledger.clone(), upstream.clone()));
+                let ha_sub = ha::Ha::new(ledger.clone());
                 let cluster_core = cluster::ClusterCore::new(ledger.clone(), upstream.clone());
                 let coding_core = coding::CodingCore::new(dev_sub.clone(), ledger.clone());
                 let lifecycle_sub = Arc::new(lifecycle::Lifecycle::new(
@@ -216,6 +218,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     research_sub,
                     bot_sub,
                     team_sub,
+                    ha_sub.clone(),
                     Arc::new(cluster::ClusterSub {
                         core: cluster_core.clone(),
                         prefix: "/v1/cluster",
@@ -240,6 +243,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     return;
                 }
                 let _ = table_cell.set(table.clone());
+                let _ha_handle = ha_sub.spawn_supervisor();
                 let _worker_handle = tasks_worker.spawn();
                 let target_runner = gen_runner::maybe_spawn_target_runner();
 
