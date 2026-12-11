@@ -23,9 +23,9 @@ embedded-chain = ["dep:hanzo-chain"]
 
 [dependencies]
 # Who the machine is: the CLI's identity store, shared by crate, not by copy.
-hanzo-identity = { git = "https://github.com/hanzoai/cli", rev = "287bcbd78185b382a4561eabaccf620d7c05781f" }
+hanzo-identity = { git = "https://github.com/hanzoai/cli", rev = "ad261f22320f29526395b5801f4dfca86314c2a7" }
 # Canonical in-process agentic harness: MCP + hanzoskills + gateway/local routing + target runner.
-hanzo-gen = { git = "https://github.com/hanzoai/gen", rev = "be1946c17b05d7beb97e9768345b5969455d67dc" }
+hanzo-gen = { git = "https://github.com/hanzoai/gen", rev = "23b7d735db6f061a9e9429e2a2007e9550bfb6f8" }
 # Native desktop control for /v1/computer. The computer tool is already public in
 # hanzo-mcp; hanzod reuses that exact backend and adds policy and audit around it.
 hanzo-mcp = { git = "https://github.com/hanzoai/mcp.git", rev = "5ac75825bbdbce909f89abc3793d981ca0535b5d", default-features = false }
