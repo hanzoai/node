@@ -212,7 +212,7 @@ impl Table {
 
     pub async fn stop_all(&self) {
         for s in &self.slots {
-            if !s.sub.resident() && s.running.swap(false, Ordering::SeqCst) {
+            if s.sub.resident() || s.running.swap(false, Ordering::SeqCst) {
                 s.sub.stop().await;
             }
         }

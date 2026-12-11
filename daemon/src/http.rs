@@ -27,7 +27,17 @@ const TRUSTED_HANZO_DOMAINS: &[&str] = &[
 
 pub async fn serve(l: TcpListener, d: Arc<Daemon>) {
     loop {
-        let Ok((conn, peer)) = l.accept().await else { continue };
+        let (conn, peer) = match l.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::proc::rate_limited_eprintln(
+                    "http.accept",
+                    &format!("hanzod http accept error: {e}"),
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         if !peer.ip().is_loopback() {
             continue;
         }

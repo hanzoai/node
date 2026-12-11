@@ -320,8 +320,17 @@ impl Ha {
         })
     }
 
-    fn probe_addr_open(addr: SocketAddr) -> bool {
-        TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+    async fn probe_addr_open(addr: SocketAddr) -> bool {
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
+    }
+
+    fn probe_addr_open_sync(addr: SocketAddr) -> bool {
+        TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
     }
 
     pub fn is_native_running(&self) -> bool {
@@ -342,7 +351,7 @@ impl Ha {
             return Ok(true);
         }
 
-        if Self::probe_addr_open(self.cfg.probe_addr()) {
+        if Self::probe_addr_open(self.cfg.probe_addr()).await {
             *self.mode.lock().unwrap() = "external".into();
             return Ok(true);
         }
@@ -464,9 +473,12 @@ impl Ha {
                                 .unwrap_or(consecutive_failures);
                             let wait = Self::retry_backoff_with_jitter(consecutive_failures, seed);
                             consecutive_failures = consecutive_failures.saturating_add(1);
-                            eprintln!(
-                                "hanzod ha supervisor: {e} (attempt {consecutive_failures}, retry in {}ms)",
-                                wait.as_millis()
+                            crate::proc::rate_limited_eprintln(
+                                "ha.supervisor",
+                                &format!(
+                                    "hanzod ha supervisor: {e} (attempt {consecutive_failures}, retry in {}ms)",
+                                    wait.as_millis()
+                                ),
                             );
                             wait
                         }
@@ -526,7 +538,7 @@ impl Ha {
 
     pub fn status(&self) -> Value {
         let native = self.is_native_running();
-        let open = native || Self::probe_addr_open(self.cfg.probe_addr());
+        let open = native || Self::probe_addr_open_sync(self.cfg.probe_addr());
         let mode = if self.cfg.disabled {
             "disabled".to_string()
         } else if native {
@@ -1271,5 +1283,117 @@ mod tests {
         let ha2 = Ha::with_config(ledger, make_cfg());
         assert!(ha2.ensure_running().await.unwrap());
         ha2.stop_embedded().await;
+    }
+
+    #[tokio::test]
+    async fn grpc_health_reflects_quorum_and_peer_probes_backoff() {
+        use crate::ha::etcd_proto::{
+            GrpcHealthService, HealthCheckRequest, HEALTH_NOT_SERVING, HEALTH_SERVING,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        // Bind a listener that counts incoming TCP connection attempts and immediately
+        // closes them (simulating a peer failing RPC/handshake) so we can prove
+        // exponential backoff bounds probe amplification during an outage.
+        let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = blackhole.local_addr().unwrap();
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&probe_count);
+        let bh_task = tokio::spawn(async move {
+            loop {
+                match blackhole.accept().await {
+                    Ok((sock, _)) => {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        drop(sock);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let addr_a = free_addr();
+        let addr_b = free_addr();
+        let peers = vec![
+            PeerInfo {
+                id: "node-a".into(),
+                addr: addr_a.clone(),
+            },
+            PeerInfo {
+                id: "node-b".into(),
+                addr: addr_b.clone(),
+            },
+            PeerInfo {
+                id: "node-c".into(),
+                addr: dead_addr.to_string(),
+            },
+        ];
+
+        let mk_cfg = |id: &str, dir: PathBuf, addr: String| QuasarConfig {
+            data_dir: dir,
+            node_id: id.into(),
+            listen_addr: addr.clone(),
+            advertise_addr: addr,
+            peers: peers.clone(),
+            quorum: 2,
+            heartbeat_interval: Duration::from_millis(50),
+            lease_timeout: Duration::from_millis(300),
+            rpc_timeout: Duration::from_millis(100),
+            sync_writes: false,
+        };
+
+        let backend_a: Arc<dyn StorageBackend> = Arc::new(
+            QuasarBackend::open(mk_cfg("node-a", dir_a.path().to_path_buf(), addr_a))
+                .await
+                .unwrap(),
+        );
+        let backend_b: Arc<dyn StorageBackend> = Arc::new(
+            QuasarBackend::open(mk_cfg("node-b", dir_b.path().to_path_buf(), addr_b))
+                .await
+                .unwrap(),
+        );
+
+        let (ra, rb) = tokio::join!(backend_a.start(), backend_b.start());
+        ra.unwrap();
+        rb.unwrap();
+
+        // With 2 of 3 nodes alive (quorum=2), gRPC health must report HEALTH_SERVING.
+        let adapter_a = KineAdapter::new(Arc::clone(&backend_a));
+        let health_ok = adapter_a
+            .check(tonic::Request::new(HealthCheckRequest {
+                service: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(health_ok.status, HEALTH_SERVING);
+
+        // Stop node-b so node-a loses quorum (1 of 3 alive, quorum=2).
+        backend_b.stop().await;
+        // Wait past lease_timeout (300ms) so node-a marks node-b down, and also observe
+        // probe count to dead node-c over ~1.0s (~20 heartbeat ticks at 50ms).
+        probe_count.store(0, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+
+        let health_lost = adapter_a
+            .check(tonic::Request::new(HealthCheckRequest {
+                service: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(health_lost.status, HEALTH_NOT_SERVING);
+
+        // With exponential backoff, probe count to dead node-c over 1s (20 ticks)
+        // must stay sharply bounded (<= 8 probes instead of ~20).
+        let probes = probe_count.load(Ordering::Relaxed);
+        assert!(
+            probes <= 8,
+            "expected bounded exponential backoff probes to dead peer over 1s, got {probes}"
+        );
+
+        backend_a.stop().await;
+        bh_task.abort();
     }
 }

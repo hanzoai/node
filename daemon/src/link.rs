@@ -68,15 +68,24 @@ pub async fn serve(mux: Arc<Mux>, mut announced: watch::Receiver<Option<String>>
     }
 }
 
-/// Dials, serves and re-dials with backoff; never returns.
+/// Dials, serves and re-dials with jittered exponential backoff; never returns.
 async fn hold(url: &str, mux: &Arc<Mux>) {
     let mut wait = FIRST_RETRY;
+    let sig = format!("dev.link.{url}");
     loop {
         match once(url, mux).await {
             Ok(()) => wait = FIRST_RETRY,
-            Err(e) => eprintln!("hanzod: dev link {url}: {e}"),
+            Err(e) => crate::proc::rate_limited_eprintln(&sig, &format!("hanzod: dev link {url}: {e}")),
         }
-        tokio::time::sleep(wait).await;
+        let base_ms = wait.as_millis().max(1) as u64;
+        let span = ((base_ms * 2) / 5).max(1);
+        let jitter = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0)
+            % span;
+        let sleep_ms = base_ms.saturating_sub(base_ms / 5) + jitter;
+        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         wait = (wait * 2).min(LAST_RETRY);
     }
 }

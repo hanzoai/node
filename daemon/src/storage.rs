@@ -150,37 +150,77 @@ impl StorageCore {
                 .ok()
                 .and_then(|s| s.trim().parse::<u16>().ok())
                 .unwrap_or(DEFAULT_S3_PORT);
+            let mut fail_streak: u32 = 0;
+            let mut disk_paused = false;
             while !me.stopped.load(Ordering::Relaxed) {
                 let running_managed = matches!(
                     me.child.lock().await.as_mut().map(|c| c.try_wait()),
                     Some(Ok(None))
                 );
-                if !running_managed {
-                    if let Some(detected) = me.detect_local_s3(port) {
-                        me.mesh.set_local_s3(Some(detected));
-                    } else if auto_s3
-                        && !me.explicitly_stopped.load(Ordering::Relaxed)
-                        && Self::find_s3_bin().is_some()
-                    {
-                        let (free, _) = disk_space(&paths::data().join("s3"));
-                        if free >= me.mesh.min_free_bytes() {
-                            let _ = me
-                                .up(
-                                    "hanzod/auto",
-                                    StorageUpReq {
-                                        s3_port: Some(port),
-                                        ..StorageUpReq::default()
-                                    },
-                                )
-                                .await;
+                let mut wait = Duration::from_secs(10);
+                if running_managed {
+                    fail_streak = 0;
+                    disk_paused = false;
+                } else if let Some(detected) = me.detect_local_s3(port) {
+                    me.mesh.set_local_s3(Some(detected));
+                    fail_streak = 0;
+                    disk_paused = false;
+                } else if auto_s3
+                    && !me.explicitly_stopped.load(Ordering::Relaxed)
+                    && Self::find_s3_bin().is_some()
+                {
+                    let (free, _) = disk_space(&paths::data().join("s3"));
+                    let min_free = me.mesh.min_free_bytes();
+                    // Hysteresis: once paused for low disk, require +10% headroom above
+                    // min_free_bytes before auto-restarting S3 so boundary disk levels
+                    // never cause a start/stop flap storm.
+                    let resume_threshold = if disk_paused {
+                        min_free.saturating_add(min_free / 10)
+                    } else {
+                        min_free
+                    };
+                    if free >= resume_threshold {
+                        disk_paused = false;
+                        let resp = me
+                            .up(
+                                "hanzod/auto",
+                                StorageUpReq {
+                                    s3_port: Some(port),
+                                    ..StorageUpReq::default()
+                                },
+                            )
+                            .await;
+                        if resp.status >= 400 {
+                            fail_streak = fail_streak.saturating_add(1);
+                            let base_secs = (10u64 << fail_streak.min(5)).min(300);
+                            let jitter_ms = (std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.subsec_nanos() as u64)
+                                .unwrap_or(fail_streak as u64))
+                                % ((base_secs * 400).max(1));
+                            let base_ms = base_secs * 1000;
+                            wait = Duration::from_millis(base_ms - base_ms / 5 + jitter_ms);
+                            crate::proc::rate_limited_eprintln(
+                                "storage.auto_s3",
+                                &format!(
+                                    "hanzod storage: auto-start s3 failed (status={}, streak={}, retry in {}s)",
+                                    resp.status,
+                                    fail_streak,
+                                    wait.as_secs()
+                                ),
+                            );
                         } else {
-                            me.mesh.set_local_s3(None);
+                            fail_streak = 0;
                         }
                     } else {
+                        disk_paused = true;
                         me.mesh.set_local_s3(None);
+                        wait = Duration::from_secs(30);
                     }
+                } else {
+                    me.mesh.set_local_s3(None);
                 }
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::time::sleep(wait).await;
             }
         });
     }
