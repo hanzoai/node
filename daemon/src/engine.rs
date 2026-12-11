@@ -129,6 +129,13 @@ impl ModelLaunchSpec {
         }
     }
 
+    pub fn estimated_weights_bytes(&self) -> usize {
+        match self {
+            ModelLaunchSpec::Catalog(e) => usize::try_from(e.bytes).unwrap_or(usize::MAX),
+            ModelLaunchSpec::Local(m) => usize::try_from(m.size_bytes).unwrap_or(usize::MAX),
+        }
+    }
+
     fn args(&self, port: u16) -> Vec<String> {
         let mut a: Vec<String> = [
             "--token-source",
@@ -379,6 +386,13 @@ impl Engine {
                 "no compatible local model found; pull one via POST /v1/engine/catalog/pull or place weights in ~/.hanzo/models",
             )
         })?;
+        if let Err(err) = crate::memory_admission::check_spawn_admission(
+            spec.id(),
+            spec.estimated_weights_bytes(),
+        ) {
+            self.logs.push("ERROR", format!("unified-memory admission denied: {err}"));
+            return Err(err);
+        }
         let port = proc::free_port()?;
         let launch_args = spec.args(port);
         self.logs.push(
@@ -387,13 +401,27 @@ impl Engine {
         );
 
         let active_profile = paths::data().join("profiles").join("active.json");
+        let ledger_path = crate::memory_admission::default_ledger_path();
         let mut cmd = proc::bg_tokio_cmd(&bin);
         cmd.args(&launch_args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", dirs::home_dir().unwrap_or_default())
             .env("HF_HUB_OFFLINE", "1")
-            .envs(["HF_HOME", "HF_HUB_CACHE"].iter().filter_map(|k| std::env::var_os(k).map(|v| (*k, v))));
+            .env("HANZO_MEMORY_ADMISSION_PATH", &ledger_path)
+            .envs(
+                [
+                    "HF_HOME",
+                    "HF_HUB_CACHE",
+                    "XDG_RUNTIME_DIR",
+                    "HANZO_INFRA_RESERVE_GIB",
+                    "HANZO_INFRA_RESERVE_MIB",
+                    "HANZO_MAX_CONCURRENT_LARGE_MODELS",
+                    "IGPU_MEMORY_FRACTION",
+                ]
+                .iter()
+                .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
+            );
         if active_profile.is_file() {
             self.logs.push(
                 "INFO",
@@ -842,6 +870,7 @@ impl Engine {
         all_runtimes.extend(ext_runtimes);
 
         let mem = memory_snapshot(*self.child_pid.lock().unwrap());
+        let admission = crate::memory_admission::snapshot().ok();
         let status_label = if native_running || !active_models.is_empty() {
             "running"
         } else {
@@ -870,6 +899,7 @@ impl Engine {
                     "wired_limit_bytes": mem.wired_limit_bytes,
                     "engine_rss_bytes": mem.engine_rss_bytes,
                 },
+                "memory_admission": admission,
                 "metrics": live_stats,
                 "prefix_cache": prefix_cache,
                 // Top-level convenience mirrors for dashboard cards.

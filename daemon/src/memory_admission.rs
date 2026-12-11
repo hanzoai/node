@@ -1,0 +1,584 @@
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! Shared atomic physical-memory admission contract between `hanzod` and `hanzo-engine`.
+//!
+//! Uses the exact same `flock(2)`-serialized JSON ledger (`memory-admission.json`) as
+//! `hanzo-engine` (zero extra daemons):
+//! - Accounts for **physical RAM only** (never treats swap as available model capacity).
+//! - Reserves an infrastructure floor (`infra_reserve_bytes`) for OS, `sshd`, `k3s`, `sqld`,
+//!   and `hanzod`.
+//! - Auto-reaps dead PIDs (verifying Linux `/proc/<pid>/stat` start ticks against PID reuse).
+//! - Used by `hanzod` both for pre-spawn admission checks and live `/v1/engine/status` telemetry,
+//!   while forwarding `HANZO_MEMORY_ADMISSION_PATH` to child `hanzo-engine` processes so all
+//!   inference engines (daemon-managed or shell-launched) share ONE enforceable ledger.
+
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+const GIB: usize = 1024 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+const MIN_INFRA_RESERVE_BYTES: usize = 2 * GIB;
+
+/// Models with weight footprint >= 8 GiB count as a "large inference instance".
+/// By default, at most 1 large inference instance may run concurrently on a unified-memory node
+/// (small sidecars such as 2 GiB classifiers still coexist cleanly within the physical budget).
+pub const LARGE_MODEL_THRESHOLD_BYTES: usize = 8 * GIB;
+
+/// Default runtime/activation overhead added on top of model weight bytes for pre-spawn admission.
+pub const DEFAULT_RUNTIME_OVERHEAD_BYTES: usize = 2 * GIB;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalMemory {
+    pub total_bytes: usize,
+    pub available_bytes: usize,
+    pub swap_used_bytes: usize,
+}
+
+impl PhysicalMemory {
+    pub fn read_host() -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let content = fs::read_to_string("/proc/meminfo")?;
+            Self::parse_linux_meminfo(&content)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::read_macos_physical()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Ok(Self {
+                total_bytes: 0,
+                available_bytes: 0,
+                swap_used_bytes: 0,
+            })
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn parse_linux_meminfo(content: &str) -> io::Result<Self> {
+        let mut mem_total_kb: Option<u64> = None;
+        let mut mem_avail_kb: Option<u64> = None;
+        let mut mem_free_kb: Option<u64> = None;
+        let mut swap_total_kb: u64 = 0;
+        let mut swap_free_kb: u64 = 0;
+
+        for line in content.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(key) = parts.next() else { continue };
+            let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+                continue;
+            };
+            match key {
+                "MemTotal:" => mem_total_kb = Some(val),
+                "MemAvailable:" => mem_avail_kb = Some(val),
+                "MemFree:" => mem_free_kb = Some(val),
+                "SwapTotal:" => swap_total_kb = val,
+                "SwapFree:" => swap_free_kb = val,
+                _ => {}
+            }
+        }
+        let total_kb = mem_total_kb
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing MemTotal"))?;
+        let avail_kb = mem_avail_kb.or(mem_free_kb).unwrap_or(0);
+        let swap_used_kb = swap_total_kb.saturating_sub(swap_free_kb);
+        Ok(Self {
+            total_bytes: usize::try_from(total_kb.saturating_mul(1024)).unwrap_or(usize::MAX),
+            available_bytes: usize::try_from(avail_kb.saturating_mul(1024)).unwrap_or(usize::MAX),
+            swap_used_bytes: usize::try_from(swap_used_kb.saturating_mul(1024))
+                .unwrap_or(usize::MAX),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_macos_physical() -> io::Result<Self> {
+        let total_out = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()?;
+        let total_bytes = String::from_utf8_lossy(&total_out.stdout)
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0);
+
+        let vm_out = std::process::Command::new("vm_stat").output()?;
+        let text = String::from_utf8_lossy(&vm_out.stdout);
+        let page_size = text
+            .lines()
+            .next()
+            .and_then(|l| l.split("page size of ").nth(1))
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(16384);
+
+        let parse_pages = |prefix: &str| -> usize {
+            text.lines()
+                .find(|l| l.starts_with(prefix))
+                .and_then(|l| l.split(':').nth(1))
+                .map(|s| s.trim().trim_end_matches('.'))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        let free_pages = parse_pages("Pages free")
+            + parse_pages("Pages inactive")
+            + parse_pages("Pages speculative")
+            + parse_pages("Pages purgeable");
+        let available_bytes = free_pages.saturating_mul(page_size).min(total_bytes);
+
+        let swap_out = std::process::Command::new("sysctl")
+            .args(["-n", "vm.swapusage"])
+            .output()
+            .ok();
+        let swap_used_bytes = swap_out
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| {
+                let used = s.split("used = ").nth(1)?.split_whitespace().next()?;
+                if let Some(m) = used.strip_suffix('M') {
+                    m.parse::<f64>().ok().map(|v| (v * MIB as f64) as usize)
+                } else if let Some(g) = used.strip_suffix('G') {
+                    g.parse::<f64>().ok().map(|v| (v * GIB as f64) as usize)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        Ok(Self {
+            total_bytes,
+            available_bytes,
+            swap_used_bytes,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionPolicy {
+    pub infra_reserve_bytes: usize,
+    pub host_budget_bytes: usize,
+    pub max_concurrent_large_models: usize,
+}
+
+impl AdmissionPolicy {
+    pub fn for_host(phys: PhysicalMemory) -> Self {
+        let default_reserve = if phys.total_bytes >= 64 * GIB {
+            (24 * GIB).max(phys.total_bytes / 5)
+        } else if phys.total_bytes >= 16 * GIB {
+            (4 * GIB).max(phys.total_bytes / 4)
+        } else {
+            phys.total_bytes / 4
+        };
+
+        let env_reserve = std::env::var("HANZO_INFRA_RESERVE_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|mib| mib.saturating_mul(MIB))
+            .or_else(|| {
+                std::env::var("HANZO_INFRA_RESERVE_GIB")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|g| g.is_finite() && *g >= 0.0)
+                    .map(|g| (g * GIB as f64) as usize)
+            });
+
+        let floor = if phys.total_bytes >= 16 * GIB {
+            MIN_INFRA_RESERVE_BYTES
+        } else {
+            0
+        };
+        let infra_reserve_bytes = env_reserve
+            .unwrap_or(default_reserve)
+            .max(floor)
+            .min(phys.total_bytes);
+
+        let fraction = std::env::var("IGPU_MEMORY_FRACTION")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0)
+            .unwrap_or(0.85);
+
+        let frac_budget = (phys.total_bytes as f64 * fraction) as usize;
+        let host_budget_bytes = frac_budget.min(phys.total_bytes.saturating_sub(infra_reserve_bytes));
+
+        let max_concurrent_large_models = std::env::var("HANZO_MAX_CONCURRENT_LARGE_MODELS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(1);
+
+        Self {
+            infra_reserve_bytes,
+            host_budget_bytes,
+            max_concurrent_large_models,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryLeaseRecord {
+    pub lease_id: String,
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_ticks: Option<u64>,
+    pub model_id: String,
+    pub weights_bytes: usize,
+    pub kv_bytes: usize,
+    pub overhead_bytes: usize,
+    pub total_bytes: usize,
+    pub updated_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AdmissionLedgerFile {
+    version: u32,
+    host_total_bytes: usize,
+    host_budget_bytes: usize,
+    infra_reserve_bytes: usize,
+    leases: Vec<MemoryLeaseRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdmissionSnapshot {
+    pub ledger_path: String,
+    pub physical_total_bytes: usize,
+    pub physical_available_bytes: usize,
+    pub swap_used_bytes: usize,
+    pub infra_reserve_bytes: usize,
+    pub host_budget_bytes: usize,
+    pub reserved_total_bytes: usize,
+    pub active_leases: Vec<MemoryLeaseRecord>,
+}
+
+/// Canonical shared ledger path used identically by `hanzod` and `hanzo-engine`.
+pub fn default_ledger_path() -> PathBuf {
+    if let Ok(p) = std::env::var("HANZO_MEMORY_ADMISSION_PATH") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let system_dir = Path::new("/run/hanzo");
+    if system_dir.is_dir() && is_dir_writable(system_dir) {
+        return system_dir.join("memory-admission.json");
+    }
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        let p = PathBuf::from(&xdg);
+        if !xdg.trim().is_empty() && p.is_dir() && is_dir_writable(&p) {
+            return p.join("hanzo-memory-admission.json");
+        }
+    }
+    std::env::temp_dir().join("hanzo-memory-admission.json")
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c) = CString::new(dir.as_os_str().as_bytes()) {
+            return unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 };
+        }
+    }
+    dir.metadata()
+        .map(|m| !m.permissions().readonly())
+        .unwrap_or(false)
+}
+
+fn is_pid_alive(pid: u32, expected_start_ticks: Option<u64>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return false;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(expected) = expected_start_ticks {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(rparen) = stat.rfind(')') {
+                if let Some(actual) = stat
+                    .get(rparen + 2..)
+                    .and_then(|rest| rest.split_whitespace().nth(19))
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    if actual != expected {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = expected_start_ticks;
+    true
+}
+
+fn live_pid_rss_bytes(pid: u32) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+            return 0;
+        };
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    return usize::try_from(kb.saturating_mul(1024)).unwrap_or(0);
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        0
+    }
+}
+
+struct FlockGuard {
+    _file: File,
+}
+
+impl FlockGuard {
+    fn lock(ledger_path: &Path) -> io::Result<Self> {
+        if let Some(parent) = ledger_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut lock_os = ledger_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(PathBuf::from(lock_os))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+fn to_gib(bytes: usize) -> f64 {
+    bytes as f64 / GIB as f64
+}
+
+fn read_live_leases_locked(ledger_path: &Path) -> Vec<MemoryLeaseRecord> {
+    let mut ledger: AdmissionLedgerFile = fs::read_to_string(ledger_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    ledger
+        .leases
+        .retain(|l| is_pid_alive(l.pid, l.process_start_ticks));
+    ledger.leases
+}
+
+/// Returns a live snapshot of host physical RAM, policy, and active engine reservations.
+pub fn snapshot() -> io::Result<AdmissionSnapshot> {
+    let ledger_path = default_ledger_path();
+    let phys = PhysicalMemory::read_host()?;
+    let policy = AdmissionPolicy::for_host(phys);
+    let _guard = FlockGuard::lock(&ledger_path)?;
+    let active_leases = read_live_leases_locked(&ledger_path);
+    let reserved_total_bytes = active_leases
+        .iter()
+        .map(|l| l.total_bytes)
+        .fold(0usize, usize::saturating_add);
+    Ok(AdmissionSnapshot {
+        ledger_path: ledger_path.display().to_string(),
+        physical_total_bytes: phys.total_bytes,
+        physical_available_bytes: phys.available_bytes,
+        swap_used_bytes: phys.swap_used_bytes,
+        infra_reserve_bytes: policy.infra_reserve_bytes,
+        host_budget_bytes: policy.host_budget_bytes,
+        reserved_total_bytes,
+        active_leases,
+    })
+}
+
+/// Pre-spawn admission check executed by `hanzod` before spawning `hanzo-engine`.
+///
+/// The child `hanzo-engine` also atomically acquires its own `flock(2)` lease before loading
+/// weights, so even direct shell invocations outside `hanzod` cannot bypass enforcement.
+pub fn check_spawn_admission(model_id: &str, estimated_weights_bytes: usize) -> io::Result<()> {
+    if estimated_weights_bytes == 0 {
+        return Ok(());
+    }
+    let ledger_path = default_ledger_path();
+    let phys = PhysicalMemory::read_host()?;
+    if phys.total_bytes == 0 {
+        return Ok(());
+    }
+    let policy = AdmissionPolicy::for_host(phys);
+    let _guard = FlockGuard::lock(&ledger_path)?;
+    let active_leases = read_live_leases_locked(&ledger_path);
+    check_admission_math(
+        model_id,
+        estimated_weights_bytes,
+        estimated_weights_bytes.saturating_add(DEFAULT_RUNTIME_OVERHEAD_BYTES),
+        phys,
+        policy,
+        &active_leases,
+        live_pid_rss_bytes,
+    )
+}
+
+fn check_admission_math<FRss>(
+    model_id: &str,
+    weights_bytes: usize,
+    requested_total: usize,
+    phys: PhysicalMemory,
+    policy: AdmissionPolicy,
+    active_leases: &[MemoryLeaseRecord],
+    mut rss_fn: FRss,
+) -> io::Result<()>
+where
+    FRss: FnMut(u32) -> usize,
+{
+    if weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES {
+        let active_large: Vec<&MemoryLeaseRecord> = active_leases
+            .iter()
+            .filter(|l| l.weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES)
+            .collect();
+        if active_large.len() >= policy.max_concurrent_large_models {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: refusing to spawn large model '{model_id}' ({:.2} GiB weights) — \
+                     {} large inference instance(s) already active (max_concurrent_large_models={}); stop/unload the existing model first",
+                    to_gib(weights_bytes),
+                    active_large.len(),
+                    policy.max_concurrent_large_models,
+                ),
+            ));
+        }
+    }
+    let active_reserved: usize = active_leases
+        .iter()
+        .map(|l| l.total_bytes)
+        .fold(0usize, usize::saturating_add);
+    let projected = active_reserved.saturating_add(requested_total);
+    if projected > policy.host_budget_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: refusing to spawn '{model_id}' ({:.2} GiB) — \
+                 active leases ({:.2} GiB) + requested reaches {:.2} GiB > host physical budget {:.2} GiB \
+                 (infra reserve {:.2} GiB; swap {:.2} GiB excluded)",
+                to_gib(requested_total),
+                to_gib(active_reserved),
+                to_gib(projected),
+                to_gib(policy.host_budget_bytes),
+                to_gib(policy.infra_reserve_bytes),
+                to_gib(phys.swap_used_bytes),
+            ),
+        ));
+    }
+
+    let unmaterialized: usize = active_leases
+        .iter()
+        .map(|l| l.total_bytes.saturating_sub(rss_fn(l.pid)))
+        .fold(0usize, usize::saturating_add);
+    let effective_avail = phys.available_bytes.saturating_sub(unmaterialized);
+    let required_avail = requested_total.saturating_add(policy.infra_reserve_bytes);
+    if effective_avail < required_avail {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: refusing to spawn '{model_id}' — needs {:.2} GiB + \
+                 {:.2} GiB infra reserve ({:.2} GiB), but only {:.2} GiB physical RAM is available \
+                 (swap {:.2} GiB excluded)",
+                to_gib(requested_total),
+                to_gib(policy.infra_reserve_bytes),
+                to_gib(required_avail),
+                to_gib(effective_avail),
+                to_gib(phys.swap_used_bytes),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hanzod_denies_duplicate_model_spawn_when_physical_headroom_insufficient() {
+        let phys = PhysicalMemory {
+            total_bytes: 121 * GIB,
+            available_bytes: 48 * GIB,
+            swap_used_bytes: 26 * GIB,
+        };
+        let policy = AdmissionPolicy {
+            infra_reserve_bytes: 24 * GIB,
+            host_budget_bytes: 96 * GIB,
+            max_concurrent_large_models: 1,
+        };
+        let active = vec![MemoryLeaseRecord {
+            lease_id: "prod-1234".into(),
+            pid: 1001,
+            process_start_ticks: Some(11),
+            model_id: "Qwen4-35B-A3B".into(),
+            weights_bytes: 32 * GIB,
+            kv_bytes: 4 * GIB,
+            overhead_bytes: 2 * GIB,
+            total_bytes: 38 * GIB,
+            updated_at_unix: 1,
+        }];
+        let err = check_admission_math(
+            "Qwen4-35B-A3B-bench",
+            32 * GIB,
+            34 * GIB,
+            phys,
+            policy,
+            &active,
+            |_| 38 * GIB,
+        )
+        .expect_err("duplicate 34 GiB spawn must be denied")
+        .to_string();
+        assert!(err.contains("ERR_UNIFIED_MEMORY_ADMISSION_DENIED"), "{err}");
+
+        // Small sidecar (2 GiB < 8 GiB threshold) still coexists cleanly when physical headroom allows.
+        check_admission_math(
+            "kai-sidecar",
+            2 * GIB,
+            4 * GIB,
+            phys,
+            policy,
+            &active,
+            |_| 38 * GIB,
+        )
+        .expect("small 2 GiB sidecar must coexist cleanly alongside 1 large model");
+    }
+
+    #[test]
+    fn hanzod_allows_spawn_within_physical_budget_and_reserve() {
+        let phys = PhysicalMemory {
+            total_bytes: 121 * GIB,
+            available_bytes: 80 * GIB,
+            swap_used_bytes: 0,
+        };
+        let policy = AdmissionPolicy {
+            infra_reserve_bytes: 24 * GIB,
+            host_budget_bytes: 96 * GIB,
+            max_concurrent_large_models: 1,
+        };
+        check_admission_math("Qwen4-35B-A3B", 32 * GIB, 34 * GIB, phys, policy, &[], |_| 0)
+            .expect("single 34 GiB model fits cleanly in 80 GiB available");
+    }
+}
