@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
 //! Pure native Rust local-loopback HA failover proxy embedded directly inside
-//! `hanzod`'s isolated `hanzo-ha-rt` Tokio runtime (zero Go FFI, zero separate
-//! `hanzo-ha-proxy` daemon).
+//! `hanzod`'s isolated `hanzo-ha-proxy-rt` Tokio runtime (zero Go FFI, zero separate
+//! `hanzo-ha-proxy` daemon, decoupled from `hanzo-ha-rt` consensus/disk I/O).
 //!
 //! Wire- and lease-compatible with the 3-node Sovereign Production cluster
 //! (`evo=10.0.0.57`, `dgx=10.0.0.19`, `van=10.0.0.235:5433`):
@@ -1880,6 +1880,22 @@ struct ProxySnapshot {
     kai: String,
 }
 
+struct DedicatedProxyRuntime(Option<tokio::runtime::Runtime>);
+
+impl DedicatedProxyRuntime {
+    fn take(&mut self) -> Option<tokio::runtime::Runtime> {
+        self.0.take()
+    }
+}
+
+impl Drop for DedicatedProxyRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
 pub struct HaProxyHandle {
     running: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
@@ -1887,6 +1903,7 @@ pub struct HaProxyHandle {
     health_cache: Arc<HealthCache>,
     listeners: Vec<(String, Arc<TcpForwarder>)>,
     tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    dedicated_rt: StdMutex<Option<DedicatedProxyRuntime>>,
     jitter_pct: u8,
     drain_timeout_secs: u64,
 }
@@ -1905,10 +1922,48 @@ async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>
 }
 
 impl HaProxyHandle {
-    /// Start the pure-Rust HA failover proxy on the caller's Tokio runtime
-    /// (intended to be `hanzo-ha-rt`). Fails fast if any required core port
-    /// (`pg_listen`, `pg_zap_listen`, `kv_listen`, `s3_listen`) cannot bind.
+    /// Start the pure-Rust HA failover proxy on its own dedicated isolated Tokio
+    /// runtime (`hanzo-ha-proxy-rt`) so Quasar consensus or ZAPDB disk I/O on
+    /// `hanzo-ha-rt` can never stall TCP packet forwarding. Fails fast if any
+    /// required core port (`pg_listen`, `pg_zap_listen`, `kv_listen`, `s3_listen`)
+    /// cannot bind.
     pub async fn start(
+        cfg: ProxyConfig,
+        backend: Arc<dyn StorageBackend>,
+    ) -> io::Result<Arc<Self>> {
+        let proxy_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("hanzo-ha-proxy-rt")
+            .enable_all()
+            .build()
+            .map_err(|e| io::Error::other(format!("ha-proxy runtime: {e}")))?;
+        let mut rt_guard = DedicatedProxyRuntime(Some(proxy_rt));
+        let proxy_handle = rt_guard.0.as_ref().unwrap().handle().clone();
+
+        let boot_res = proxy_handle
+            .spawn(async move { Self::start_on_current_runtime(cfg, backend).await })
+            .await
+            .map_err(|e| io::Error::other(format!("ha-proxy boot join: {e}")))
+            .and_then(|r| r);
+
+        match boot_res {
+            Ok(handle) => {
+                *handle.dedicated_rt.lock().unwrap() = Some(rt_guard);
+                Ok(handle)
+            }
+            Err(err) => {
+                if let Some(rt) = rt_guard.take() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        rt.shutdown_timeout(Duration::from_secs(1));
+                    })
+                    .await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn start_on_current_runtime(
         cfg: ProxyConfig,
         backend: Arc<dyn StorageBackend>,
     ) -> io::Result<Arc<Self>> {
@@ -2255,6 +2310,7 @@ impl HaProxyHandle {
             health_cache,
             listeners,
             tasks: StdMutex::new(tasks),
+            dedicated_rt: StdMutex::new(None),
             jitter_pct,
             drain_timeout_secs: cfg.drain_timeout_secs,
         }))
@@ -2282,6 +2338,16 @@ impl HaProxyHandle {
                 h.abort();
             }
         }
+        let proxy_rt = {
+            let mut guard = self.dedicated_rt.lock().unwrap();
+            guard.take().and_then(|mut w| w.take())
+        };
+        if let Some(proxy_rt) = proxy_rt {
+            let _ = tokio::task::spawn_blocking(move || {
+                proxy_rt.shutdown_timeout(Duration::from_millis(200));
+            })
+            .await;
+        }
     }
 
     #[allow(dead_code)]
@@ -2294,6 +2360,7 @@ impl HaProxyHandle {
         for h in handles {
             h.abort();
         }
+        let _ = self.dedicated_rt.lock().unwrap().take();
     }
 
     pub fn status_detail(&self) -> Value {
@@ -2304,6 +2371,7 @@ impl HaProxyHandle {
         }
         json!({
             "running": self.is_running(),
+            "runtime": "hanzo-ha-proxy-rt",
             "node": snap.node,
             "ip": snap.ip,
             "pg_writer": snap.pg_writer,

@@ -542,7 +542,11 @@ pub struct QuasarBackend {
 
 impl QuasarBackend {
     pub async fn open(mut cfg: QuasarConfig) -> Result<Arc<Self>, BackendError> {
-        let store = MvccStore::open(&cfg.data_dir, cfg.sync_writes)
+        let data_dir = cfg.data_dir.clone();
+        let sync_writes = cfg.sync_writes;
+        let store = tokio::task::spawn_blocking(move || MvccStore::open(&data_dir, sync_writes))
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar open store join: {e}")))?
             .map_err(|e| BackendError::Internal(format!("quasar open store: {e}")))?;
         let (term, rev, last_term, compact_rev) = store.meta();
         let now = Instant::now();
@@ -1007,12 +1011,12 @@ impl QuasarBackend {
 
         if resp.is_snapshot {
             if let Some(snap) = resp.snapshot {
-                return self.store.install_snapshot(&snap);
+                return self.store.install_snapshot_async(snap).await;
             }
         }
 
         if !resp.entries.is_empty() {
-            if let Err(commit_err) = self.store.commit_records(&resp.entries) {
+            if let Err(commit_err) = self.store.commit_records_async(resp.entries).await {
                 let snap_req = SyncReq {
                     from_rev: local_rev,
                     force_snapshot: true,
@@ -1029,7 +1033,7 @@ impl QuasarBackend {
                 {
                     if let Ok(snap_resp) = decode_sync_resp(&snap_frame.payload) {
                         if let Some(snap) = snap_resp.snapshot {
-                            return self.store.install_snapshot(&snap);
+                            return self.store.install_snapshot_async(snap).await;
                         }
                     }
                 }
@@ -1039,13 +1043,16 @@ impl QuasarBackend {
 
         let cur_rev = self.store.current_revision();
         if resp.compact_revision > local_compact && resp.compact_revision <= cur_rev {
-            let _ = self.store.commit_records(&[WalRecord {
-                rec_type: MSG_COMPACT,
-                term: resp.term,
-                compact_revision: resp.compact_revision,
-                revision: cur_rev,
-                ..Default::default()
-            }]);
+            let _ = self
+                .store
+                .commit_records_async(vec![WalRecord {
+                    rec_type: MSG_COMPACT,
+                    term: resp.term,
+                    compact_revision: resp.compact_revision,
+                    revision: cur_rev,
+                    ..Default::default()
+                }])
+                .await;
         }
         Ok(())
     }
@@ -1418,8 +1425,9 @@ impl QuasarBackend {
                 .store
                 .prepare_create(term, key, value, lease)
                 .map_err(|(_, e)| e)?;
-            self.store.commit_records(&[rec.clone()])?;
-            return Ok(rec.revision);
+            let rev = rec.revision;
+            self.store.commit_records_async(vec![rec]).await?;
+            return Ok(rev);
         }
 
         let max_attempts = if allow_forward { 6 } else { 1 };
@@ -1484,8 +1492,9 @@ impl QuasarBackend {
                 .await
             {
                 Ok(()) => {
-                    self.store.commit_records(&[rec.clone()])?;
-                    return Ok(rec.revision);
+                    let rev = rec.revision;
+                    self.store.commit_records_async(vec![rec]).await?;
+                    return Ok(rev);
                 }
                 Err(BackendError::NoLeader) if allow_forward => {
                     drop(_wg);
@@ -1515,8 +1524,9 @@ impl QuasarBackend {
                 return Ok((cur_rev, kv, false));
             }
             let rec = rec_opt.unwrap();
-            self.store.commit_records(&[rec.clone()])?;
-            return Ok((rec.revision, kv, true));
+            let rev = rec.revision;
+            self.store.commit_records_async(vec![rec]).await?;
+            return Ok((rev, kv, true));
         }
 
         let max_attempts = if allow_forward { 6 } else { 1 };
@@ -1584,8 +1594,9 @@ impl QuasarBackend {
                 .await
             {
                 Ok(()) => {
-                    self.store.commit_records(&[rec.clone()])?;
-                    return Ok((rec.revision, kv, true));
+                    let rev = rec.revision;
+                    self.store.commit_records_async(vec![rec]).await?;
+                    return Ok((rev, kv, true));
                 }
                 Err(BackendError::NoLeader) if allow_forward => {
                     drop(_wg);
@@ -1612,8 +1623,9 @@ impl QuasarBackend {
                 return Ok((cur_rev, kv, false));
             }
             let rec = rec_opt.unwrap();
-            self.store.commit_records(&[rec.clone()])?;
-            return Ok((rec.revision, kv, true));
+            let rev = rec.revision;
+            self.store.commit_records_async(vec![rec]).await?;
+            return Ok((rev, kv, true));
         }
 
         let max_attempts = if allow_forward { 6 } else { 1 };
@@ -1680,8 +1692,9 @@ impl QuasarBackend {
                 .await
             {
                 Ok(()) => {
-                    self.store.commit_records(&[rec.clone()])?;
-                    return Ok((rec.revision, kv, true));
+                    let rev = rec.revision;
+                    self.store.commit_records_async(vec![rec]).await?;
+                    return Ok((rev, kv, true));
                 }
                 Err(BackendError::NoLeader) if allow_forward => {
                     drop(_wg);
@@ -1703,7 +1716,7 @@ impl QuasarBackend {
             let _wg = self.write_mu.lock().await;
             let term = self.store.meta().0.max(1);
             let (rec, cur_rev, _) = self.store.prepare_compact(term, revision)?;
-            self.store.commit_records(&[rec])?;
+            self.store.commit_records_async(vec![rec]).await?;
             return Ok(cur_rev);
         }
 
@@ -1766,7 +1779,7 @@ impl QuasarBackend {
                 .await
             {
                 Ok(()) => {
-                    self.store.commit_records(&[rec])?;
+                    self.store.commit_records_async(vec![rec]).await?;
                     return Ok(cur_rev);
                 }
                 Err(BackendError::NoLeader) if allow_forward => {
@@ -1918,7 +1931,7 @@ impl QuasarBackend {
             };
         }
 
-        if let Err(e) = self.store.commit_records(&req.records) {
+        if let Err(e) = self.store.commit_records_async(req.records).await {
             return ZapFrame {
                 msg_type: MSG_APPEND_RESP,
                 flags: 0,
@@ -1984,7 +1997,7 @@ impl QuasarBackend {
         };
 
         let _sync_guard = self.sync_mu.lock().await;
-        if let Err(e) = self.store.install_snapshot(&snap) {
+        if let Err(e) = self.store.install_snapshot_async(snap).await {
             return ZapFrame {
                 msg_type: MSG_APPEND_RESP,
                 flags: 0,
@@ -2294,7 +2307,7 @@ impl StorageBackend for Arc<QuasarBackend> {
             t.abort();
         }
         self.transport.close().await;
-        let _ = self.store.close();
+        let _ = self.store.close_async().await;
     }
 
     async fn current_revision(&self) -> Result<i64, BackendError> {
