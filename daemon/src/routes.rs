@@ -1,6 +1,6 @@
 //! The canonical subsystems `hanzod` answers itself, with no process behind them:
 //! - `/v1/platform` (`/v1/platform/health`, `/v1/platform/capabilities`)
-//! - `/v1/node` (`/v1/node`, `/v1/node/health`, `/v1/node/worker`, `/v1/node/upstream`, `/v1/node/tee`)
+//! - `/v1/node` (`/v1/node`, `/v1/node/health`, `/v1/node/inventory`, `/v1/node/worker`, `/v1/node/upstream`, `/v1/node/tee`)
 //! - `/v1/iam` (`/v1/iam`, `/v1/iam/list`, `/v1/iam/token`)
 
 use crate::me;
@@ -156,6 +156,7 @@ pub struct Hanzod {
     pub tasks_worker: Arc<crate::tasks_worker::TasksWorker>,
     pub mesh: Arc<crate::mesh::MeshFabric>,
     pub sync: Arc<crate::sync::SyncCore>,
+    pub ha: Option<Arc<crate::ha::Ha>>,
 }
 
 impl Hanzod {
@@ -215,6 +216,22 @@ impl Subsystem for Hanzod {
                         }),
                     ))),
                     _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/health"))),
+                };
+            }
+            if req.path() == "/v1/node/inventory" {
+                return match req.method.as_str() {
+                    "GET" => {
+                        let cfg = crate::inventory::InventoryConfig::from_env();
+                        let ha_status = self.ha.as_ref().map(|h| h.status());
+                        let inv = crate::inventory::collect_inventory(
+                            &cfg,
+                            &local_hostname(),
+                            ha_status,
+                        )
+                        .await;
+                        Ok(Reply::Whole(Response::json(200, &inv)))
+                    }
+                    _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/inventory"))),
                 };
             }
             if req.path() == "/v1/node/upstream" {

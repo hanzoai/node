@@ -27,6 +27,7 @@ mod engine;
 mod gen_runner;
 mod ha;
 mod http;
+mod inventory;
 mod ledger;
 mod lifecycle;
 mod link;
@@ -239,6 +240,7 @@ async fn run() -> std::io::Result<()> {
             tasks_worker: tasks_worker.clone(),
             mesh: mesh_fabric.clone(),
             sync: sync_core.clone(),
+            ha: Some(ha_sub.clone()),
         }),
         Arc::new(routes::Iam),
         Arc::new(mesh::MeshSub {
