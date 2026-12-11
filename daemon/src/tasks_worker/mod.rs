@@ -336,11 +336,18 @@ impl TasksWorker {
             "team.task".to_string(),
             "fn.run".to_string(),
         ];
+        let has_kai2 = std::path::Path::new("/data/models/kai-models/kai-2.0/kai.json").is_file();
+        if has_kai2 {
+            caps.push("kai2.serve".to_string());
+        }
         if self.engine.port().is_some() {
             caps.push("engine.serve".to_string());
             if let Some(m) = self.engine.active_model_id() {
                 if m.to_ascii_lowercase().contains("zen7") {
                     caps.push("zen7.serve".to_string());
+                    if has_kai2 {
+                        caps.push("zen7+kai2.serve".to_string());
+                    }
                 }
             }
         }

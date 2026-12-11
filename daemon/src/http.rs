@@ -217,7 +217,7 @@ fn cors_preflight_for(origin: Option<&str>) -> Response {
     headers.push(("Access-Control-Allow-Methods".into(), "GET, POST, PUT, DELETE, OPTIONS".into()));
     headers.push((
         "Access-Control-Allow-Headers".into(),
-        "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, Accept, Cache-Control".into(),
+        "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, Accept, Cache-Control, X-Hanzo-Guard, X-Hanzo-Guard-Mode".into(),
     ));
     headers.push(("Access-Control-Allow-Private-Network".into(), "true".into()));
     headers.push(("Access-Control-Max-Age".into(), "86400".into()));
@@ -229,29 +229,40 @@ fn cors_preflight_response() -> Response {
     cors_preflight_for(None)
 }
 
-fn ensure_cors_in_response_head_for(head: &[u8], origin: Option<&str>) -> Vec<u8> {
+fn ensure_cors_and_extra_in_response_head(
+    head: &[u8],
+    origin: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> Vec<u8> {
     let text = String::from_utf8_lossy(head);
     let has_cors = text
         .lines()
         .skip(1)
         .any(|line| line.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("access-control-allow-origin")));
-    if has_cors {
-        let mut out = Vec::with_capacity(head.len() + 4);
-        out.extend_from_slice(head);
-        out.extend_from_slice(b"\r\n\r\n");
-        out
-    } else {
-        let extra = match origin {
-            Some(o) if local_origin(o) => format!(
-                "\r\nAccess-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n\r\n"
-            ),
-            _ => "\r\nAccess-Control-Allow-Origin: *\r\n\r\n".into(),
-        };
-        let mut out = Vec::with_capacity(head.len() + extra.len());
-        out.extend_from_slice(head);
-        out.extend_from_slice(extra.as_bytes());
-        out
+    let mut out = Vec::with_capacity(head.len() + 256);
+    out.extend_from_slice(head);
+    for (k, v) in extra_headers {
+        if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
+            out.extend_from_slice(format!("\r\n{k}: {v}").as_bytes());
+        }
     }
+    if !has_cors {
+        match origin {
+            Some(o) if local_origin(o) => out.extend_from_slice(
+                format!(
+                    "\r\nAccess-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin"
+                )
+                .as_bytes(),
+            ),
+            _ => out.extend_from_slice(b"\r\nAccess-Control-Allow-Origin: *"),
+        }
+    }
+    out.extend_from_slice(b"\r\n\r\n");
+    out
+}
+
+fn ensure_cors_in_response_head_for(head: &[u8], origin: Option<&str>) -> Vec<u8> {
+    ensure_cors_and_extra_in_response_head(head, origin, &[])
 }
 
 #[allow(dead_code)]
@@ -291,11 +302,74 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
     }
     body.truncate(want);
 
-    // Streamed inference endpoints (OpenAI chat/completions, completions, responses,
-    // Anthropic /v1/messages, and their /v1/engine/* equivalents) are proxied byte-for-byte
-    // so SSE streaming stays live with zero buffering.
     let path = head.target.split('?').next().unwrap_or("");
+    if path == "/v1/decisions" || path.starts_with("/v1/decisions/") {
+        let r = crate::kai_guard::proxy_decisions(&head.method, &head.target, &body).await;
+        return respond(&mut c, &r, origin.as_deref()).await;
+    }
+
+    // Streamed inference endpoints (OpenAI chat/completions, completions, responses,
+    // Anthropic /v1/messages, and their /v1/engine/* equivalents).
     if crate::engine::is_streamed_inference(&head.method, path) {
+        if let Some((guard_mode, req_json)) = crate::kai_guard::detect_guard_request(&head.headers, &body) {
+            let pre = match crate::kai_guard::evaluate_preflight(&req_json, guard_mode).await {
+                Ok(a) => a,
+                Err(r) => return respond(&mut c, &r, origin.as_deref()).await,
+            };
+            if guard_mode == crate::kai_guard::GuardMode::Enforce
+                && pre.verdict == crate::kai_guard::Verdict::Deny
+            {
+                let denied = crate::kai_guard::build_denied_completion_response(&req_json, &pre);
+                return respond(&mut c, &denied, origin.as_deref()).await;
+            }
+            let is_stream = req_json
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let rewritten = crate::kai_guard::rewrite_zen7_request_body(req_json.clone(), &pre);
+            let model_hint = crate::engine::extract_model_from_body(&rewritten);
+            return match d.engine.resolve_inference_target(model_hint.as_deref()).await {
+                Ok((port, runtime)) => {
+                    let auth = runtimes::upstream_auth_header(&runtime);
+                    let out_body = if runtime == "hanzo-engine" {
+                        d.engine.normalize_body_for_active(rewritten)
+                    } else {
+                        rewritten
+                    };
+                    if is_stream {
+                        let extra = pre.response_headers();
+                        proxy(
+                            c,
+                            head.method,
+                            head.target,
+                            head.headers,
+                            out_body,
+                            port,
+                            auth.as_deref(),
+                            origin.as_deref(),
+                            &extra,
+                        )
+                        .await
+                    } else {
+                        let r = proxy_guarded_json(
+                            &head.method,
+                            &head.target,
+                            &head.headers,
+                            &out_body,
+                            port,
+                            auth.as_deref(),
+                            &req_json,
+                            &pre,
+                            guard_mode,
+                        )
+                        .await;
+                        respond(&mut c, &r, origin.as_deref()).await
+                    }
+                }
+                Err(r) => respond(&mut c, &r, origin.as_deref()).await,
+            };
+        }
+
         let model_hint = crate::engine::extract_model_from_body(&body);
         return match d.engine.resolve_inference_target(model_hint.as_deref()).await {
             Ok((port, runtime)) => {
@@ -305,7 +379,7 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
                 } else {
                     body
                 };
-                proxy(c, head.method, head.target, head.headers, out_body, port, auth.as_deref(), origin.as_deref()).await
+                proxy(c, head.method, head.target, head.headers, out_body, port, auth.as_deref(), origin.as_deref(), &[]).await
             }
             Err(r) => respond(&mut c, &r, origin.as_deref()).await,
         };
@@ -343,6 +417,108 @@ async fn collect(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Response {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn proxy_guarded_json(
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    port: u16,
+    upstream_auth: Option<&str>,
+    orig_req_json: &serde_json::Value,
+    pre: &crate::kai_guard::Kai2Assessment,
+    guard_mode: crate::kai_guard::GuardMode,
+) -> Response {
+    let Ok(mut up) = TcpStream::connect(("127.0.0.1", port)).await else {
+        return Response::error(502, "upstream inference engine unreachable");
+    };
+    let mut out = format!(
+        "{method} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        crate::engine::upstream(target),
+        body.len()
+    );
+    if let Some(auth) = upstream_auth {
+        if !auth.contains(['\r', '\n']) {
+            out.push_str(&format!("Authorization: {auth}\r\n"));
+        }
+    }
+    for (k, v) in headers {
+        if !matches!(
+            k.to_ascii_lowercase().as_str(),
+            "host" | "content-length" | "connection" | "authorization" | "origin" | "accept-encoding"
+        ) {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    out.push_str("\r\n");
+    if up.write_all(out.as_bytes()).await.is_err()
+        || up.write_all(body).await.is_err()
+        || up.flush().await.is_err()
+    {
+        return Response::error(502, "failed writing request to upstream engine");
+    }
+    let mut raw = Vec::with_capacity(4096);
+    if up.read_to_end(&mut raw).await.is_err() {
+        return Response::error(502, "failed reading response from upstream engine");
+    }
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Response::error(502, "malformed HTTP response from upstream engine");
+    };
+    let head_str = String::from_utf8_lossy(&raw[..split]);
+    let status = head_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(502);
+    let resp_body = &raw[split + 4..];
+
+    let mut resp_headers = pre.response_headers();
+    resp_headers.push(("Content-Type".into(), "application/json".into()));
+
+    if status == 200 {
+        if let Ok(mut resp_json) = serde_json::from_slice::<serde_json::Value>(resp_body) {
+            let post = crate::kai_guard::evaluate_postflight(&resp_json, guard_mode).await;
+            if let Some(ref post_a) = post {
+                if guard_mode == crate::kai_guard::GuardMode::Enforce
+                    && post_a.verdict == crate::kai_guard::Verdict::Deny
+                {
+                    return crate::kai_guard::build_denied_completion_response(orig_req_json, post_a);
+                }
+            }
+            if let Some(obj) = resp_json.as_object_mut() {
+                if let Some(req_m) = orig_req_json.get("model").and_then(|v| v.as_str()) {
+                    obj.insert("model".into(), serde_json::json!(req_m));
+                }
+                let mut guard_meta = serde_json::json!({ "pre": pre.to_json() });
+                if let Some(post_a) = post {
+                    let final_verdict = pre.verdict.max(post_a.verdict);
+                    resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-hanzo-kai2-verdict"));
+                    resp_headers.push(("X-Hanzo-Kai2-Verdict".into(), final_verdict.as_str().into()));
+                    guard_meta["post"] = post_a.to_json();
+                    guard_meta["verdict"] = serde_json::json!(final_verdict.as_str());
+                } else {
+                    guard_meta["verdict"] = serde_json::json!(pre.verdict.as_str());
+                }
+                obj.insert("kai2_guard".into(), guard_meta);
+            }
+            if let Ok(encoded) = serde_json::to_vec(&resp_json) {
+                return Response {
+                    status: 200,
+                    headers: resp_headers,
+                    body: encoded,
+                };
+            }
+        }
+    }
+
+    Response {
+        status,
+        headers: resp_headers,
+        body: resp_body.to_vec(),
+    }
+}
+
 /// Forward the request to an upstream HTTP server and relay both directions.
 /// `Connection: close` is forced so a second request on the socket cannot skip
 /// the checks made on the first.
@@ -356,6 +532,7 @@ async fn proxy(
     port: u16,
     upstream_auth: Option<&str>,
     origin: Option<&str>,
+    extra_resp_headers: &[(String, String)],
 ) -> io::Result<()> {
     let mut up = TcpStream::connect(("127.0.0.1", port)).await?;
     let mut out = format!(
@@ -398,7 +575,7 @@ async fn proxy(
         head_buf.extend_from_slice(&chunk[..n]);
     };
     if let Some(end) = head_end {
-        let rewritten = ensure_cors_in_response_head_for(&head_buf[..end], origin);
+        let rewritten = ensure_cors_and_extra_in_response_head(&head_buf[..end], origin, extra_resp_headers);
         c.write_all(&rewritten).await?;
         if end + 4 < head_buf.len() {
             c.write_all(&head_buf[end + 4..]).await?;

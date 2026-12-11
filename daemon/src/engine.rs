@@ -761,7 +761,7 @@ impl Engine {
                 .strip_prefix("zenlm/")
                 .or_else(|| req_low.strip_prefix("hanzo/"))
                 .unwrap_or(&req_low);
-            if matches!(
+                if matches!(
                 norm,
                 "zen7"
                     | "zen-7"
@@ -770,7 +770,8 @@ impl Engine {
                     | "zen7-coder"
                     | "zen7-cyber"
                     | "zen/zen7"
-            ) {
+            ) || crate::kai_guard::is_zen7_kai2_model(&req_low)
+            {
                 return true;
             }
         }
@@ -985,6 +986,49 @@ impl Engine {
                     "runtime": rt.id,
                     "is_drafter": local_models::is_drafter_model(&id, None),
                     "loaded": is_loaded,
+                }));
+            }
+        }
+
+        if crate::kai_guard::kai2_online().await {
+            let zen7_loaded = active
+                .as_deref()
+                .is_some_and(|a| a.to_ascii_lowercase().contains("zen7"))
+                || seen.iter().any(|s| s.to_ascii_lowercase().contains("zen7"));
+            if !seen.contains("zen7+kai2") {
+                seen.insert("zen7+kai2".into());
+                data.push(json!({
+                    "id": "zen7+kai2",
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "hanzo",
+                    "title": "Zen7 + Kai 2.0 (Native Safety & Adaptive Compute)",
+                    "repo": "zenlm/zen7+kai2",
+                    "format": "gguf+safetensors",
+                    "model_type": "llm+guard",
+                    "size_bytes": 0,
+                    "source": "runtime:hanzo-engine+kai-2",
+                    "runtime": "hanzo-engine+kai-2",
+                    "is_drafter": false,
+                    "loaded": zen7_loaded,
+                }));
+            }
+            if !seen.contains("kai-2") {
+                seen.insert("kai-2".into());
+                data.push(json!({
+                    "id": "kai-2",
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "hanzo",
+                    "title": "Kai 2.0 (UltraBERT-380M 32K Decision & Safety Engine)",
+                    "repo": "hanzoai/kai-2.0",
+                    "format": "safetensors",
+                    "model_type": "decision",
+                    "size_bytes": 0,
+                    "source": "runtime:kai",
+                    "runtime": "kai",
+                    "is_drafter": false,
+                    "loaded": true,
                 }));
             }
         }
