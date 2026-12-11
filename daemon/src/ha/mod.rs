@@ -10,7 +10,6 @@ pub mod cluster;
 pub mod etcd_proto;
 pub mod kine;
 pub mod lease_coordinator;
-pub mod proxy;
 pub mod store;
 pub mod zapdb_store;
 pub mod wal;
@@ -20,7 +19,6 @@ use crate::ha::backend::{BackendKind, BackendStatus, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend};
 use crate::ha::kine::{KineAdapter, KineServerHandle};
 use crate::ha::lease_coordinator::{LeaseCoordinatorConfig, LeaseCoordinatorHandle};
-use crate::ha::proxy::{HaProxyHandle, ProxyConfig};
 use crate::ledger::Ledger;
 use crate::paths;
 use crate::table::{Fut, Reply, Subsystem};
@@ -54,7 +52,6 @@ pub struct HaConfig {
     pub rpc_timeout: String,
     pub sync_writes: Option<bool>,
     pub endpoint_override: Option<String>,
-    pub proxy: ProxyConfig,
 }
 
 impl HaConfig {
@@ -228,7 +225,27 @@ impl HaConfig {
             (node_id, quasar_listen, peers, quorum)
         };
 
-        let proxy = ProxyConfig::from_sources(json_cfg, &node_id, &env_fn);
+        // Backward-compatible no-op deprecation notice if existing systemd units or
+        // hanzod.json still enable the retired embedded HA proxy. Canonical
+        // `hanzoai/ingress` (quasarHA) owns all HA L4/L7 proxy listeners.
+        let legacy_proxy_env = env_fn("HANZO_HA_PROXY")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false);
+        let legacy_proxy_json = json_cfg
+            .get("proxy")
+            .and_then(|p| p.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if legacy_proxy_env || legacy_proxy_json {
+            eprintln!(
+                "hanzod: HANZO_HA_PROXY / ha.proxy.enabled is deprecated and ignored; canonical hanzoai/ingress (quasarHA) owns HA proxy listeners"
+            );
+        }
 
         Self {
             disabled,
@@ -247,7 +264,6 @@ impl HaConfig {
             rpc_timeout,
             sync_writes,
             endpoint_override,
-            proxy,
         }
     }
 
@@ -325,9 +341,6 @@ pub struct Ha {
     last_error: StdMutex<Option<String>>,
     backend_ref: StdMutex<Option<Arc<dyn StorageBackend>>>,
     runtime: AsyncMutex<Option<RunningHa>>,
-    proxy_handle: StdMutex<Option<Arc<HaProxyHandle>>>,
-    proxy_mode: StdMutex<String>,
-    proxy_last_error: StdMutex<Option<String>>,
 }
 
 impl Ha {
@@ -337,11 +350,6 @@ impl Ha {
 
     pub fn with_config(ledger: Arc<Ledger>, cfg: HaConfig) -> Arc<Self> {
         let initial_mode = if cfg.disabled { "disabled" } else { "idle" };
-        let initial_proxy_mode = if cfg.disabled || !cfg.proxy.enabled {
-            "disabled"
-        } else {
-            "idle"
-        };
         Arc::new(Self {
             ledger,
             cfg,
@@ -352,9 +360,6 @@ impl Ha {
             last_error: StdMutex::new(None),
             backend_ref: StdMutex::new(None),
             runtime: AsyncMutex::new(None),
-            proxy_handle: StdMutex::new(None),
-            proxy_mode: StdMutex::new(initial_proxy_mode.to_string()),
-            proxy_last_error: StdMutex::new(None),
         })
     }
 
@@ -490,66 +495,7 @@ impl Ha {
         *self.last_error.lock().unwrap() = None;
         self.ledger
             .record("hanzod", "ha.start", &format!("native-rust {}", dsn));
-        if self.cfg.proxy.enabled {
-            if let Err(e) = self.ensure_proxy_running().await {
-                eprintln!("hanzod: native-rust ha-proxy start deferred: {e}");
-            }
-        }
         Ok(true)
-    }
-
-    pub fn is_proxy_running(&self) -> bool {
-        self.proxy_handle
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|h| h.is_running())
-            .unwrap_or(false)
-    }
-
-    pub async fn ensure_proxy_running(&self) -> io::Result<bool> {
-        if self.cfg.disabled || !self.cfg.proxy.enabled || self.shutdown_flag.load(Ordering::Acquire) {
-            *self.proxy_mode.lock().unwrap() = "disabled".into();
-            return Ok(false);
-        }
-        if self.is_proxy_running() {
-            *self.proxy_mode.lock().unwrap() = "native-rust".into();
-            return Ok(true);
-        }
-        if let Some(addr) = self.cfg.proxy.probe_addr() {
-            if proxy::probe_addr_open(addr) {
-                *self.proxy_mode.lock().unwrap() = "external".into();
-                *self.proxy_last_error.lock().unwrap() = None;
-                return Ok(true);
-            }
-        }
-        let backend = {
-            let rt = self.runtime.lock().await;
-            let Some(ref running) = *rt else {
-                return Ok(false);
-            };
-            Arc::clone(&running.backend)
-        };
-        let pcfg = self.cfg.proxy.clone();
-        // HaProxyHandle::start creates and owns its own isolated `hanzo-ha-proxy-rt`
-        // Tokio runtime so proxy listeners never share worker threads with `hanzo-ha-rt`.
-        let res = HaProxyHandle::start(pcfg, backend).await;
-
-        match res {
-            Ok(handle) => {
-                *self.proxy_handle.lock().unwrap() = Some(handle);
-                *self.proxy_mode.lock().unwrap() = "native-rust".into();
-                *self.proxy_last_error.lock().unwrap() = None;
-                self.ledger
-                    .record("hanzod", "ha.proxy.start", &self.cfg.node_id);
-                Ok(true)
-            }
-            Err(e) => {
-                *self.proxy_mode.lock().unwrap() = "error".into();
-                *self.proxy_last_error.lock().unwrap() = Some(e.to_string());
-                Err(e)
-            }
-        }
     }
 
     pub fn retry_backoff_with_jitter(attempt: u32, jitter_seed: u32) -> Duration {
@@ -599,11 +545,6 @@ impl Ha {
                     }
                 } else {
                     consecutive_failures = 0;
-                    if this.cfg.proxy.enabled && !this.is_proxy_running() {
-                        if let Err(e) = this.ensure_proxy_running().await {
-                            eprintln!("hanzod ha-proxy supervisor: {e}");
-                        }
-                    }
                     Duration::from_secs(5)
                 };
                 if this.shutdown_flag.load(Ordering::Acquire) {
@@ -626,15 +567,6 @@ impl Ha {
     pub async fn stop_embedded(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         self.shutdown_notify.notify_waiters();
-        let proxy = self.proxy_handle.lock().unwrap().take();
-        if let Some(proxy) = proxy {
-            proxy
-                .stop_graceful(Duration::from_secs(self.cfg.proxy.drain_timeout_secs))
-                .await;
-            self.ledger
-                .record("hanzod", "ha.proxy.stop", &self.cfg.node_id);
-        }
-        *self.proxy_mode.lock().unwrap() = "stopped".into();
         self.running_flag.store(false, Ordering::SeqCst);
         *self.backend_ref.lock().unwrap() = None;
         let running = match tokio::time::timeout(Duration::from_secs(2), self.runtime.lock()).await {
@@ -665,49 +597,6 @@ impl Ha {
                 .record("hanzod", "ha.stop", &self.cfg.client_endpoint());
         }
         *self.mode.lock().unwrap() = "stopped".into();
-    }
-
-    #[cfg(test)]
-    async fn ha_runtime_handle(&self) -> Option<tokio::runtime::Handle> {
-        self.runtime
-            .lock()
-            .await
-            .as_ref()
-            .map(|r| r.ha_handle.clone())
-    }
-
-    pub fn proxy_status(&self) -> Value {
-        let native = self.is_proxy_running();
-        let detail = self
-            .proxy_handle
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|h| h.status_detail());
-        let open = native
-            || self
-                .cfg
-                .proxy
-                .probe_addr()
-                .map(proxy::probe_addr_open)
-                .unwrap_or(false);
-        let mode = if self.cfg.disabled || !self.cfg.proxy.enabled {
-            "disabled".to_string()
-        } else if native {
-            "native-rust".to_string()
-        } else if open {
-            "external".to_string()
-        } else {
-            self.proxy_mode.lock().unwrap().clone()
-        };
-        json!({
-            "ok": true,
-            "enabled": self.cfg.proxy.enabled,
-            "running": open,
-            "mode": mode,
-            "last_error": self.proxy_last_error.lock().unwrap().clone(),
-            "detail": detail,
-        })
     }
 
     pub fn status(&self) -> Value {
@@ -756,7 +645,6 @@ impl Ha {
             "peers": self.cfg.peers,
             "quorum": self.cfg.quorum,
             "last_error": self.last_error.lock().unwrap().clone(),
-            "proxy": self.proxy_status(),
         })
     }
 }
@@ -787,9 +675,6 @@ impl Subsystem for Ha {
             match (req.method.as_str(), path) {
                 ("GET", "/v1/ha") | ("GET", "/v1/ha/health") => {
                     Ok(Reply::Whole(Response::json(200, &self.status())))
-                }
-                ("GET", "/v1/ha/proxy") => {
-                    Ok(Reply::Whole(Response::json(200, &self.proxy_status())))
                 }
                 _ => Ok(Reply::Whole(Response::error(404, "not found"))),
             }
@@ -1445,7 +1330,6 @@ mod tests {
             rpc_timeout: "2s".into(),
             sync_writes: Some(false),
             endpoint_override: None,
-            proxy: ProxyConfig::default(),
         };
 
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
@@ -1576,207 +1460,15 @@ mod tests {
         bh_task.abort();
     }
 
-    #[tokio::test]
-    async fn kv_proxy_forwarding_isolated_from_hanzo_ha_rt_disk_stall() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-        // Mock KV backend answering Redis PING -> +PONG on each accepted socket.
-        let kv_backend_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let kv_backend_port = kv_backend_ln.local_addr().unwrap().port();
-        let kv_backend_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = kv_backend_ln.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let _ = s.set_nodelay(true);
-                    let mut buf = [0u8; 256];
-                    loop {
-                        match s.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                if s.write_all(b"+PONG\r\n").await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        });
-
-        // Mock Redis Sentinel replying with 127.0.0.1:<kv_backend_port>.
-        let sentinel_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let sentinel_addr = sentinel_ln.local_addr().unwrap();
-        let sentinel_task = tokio::spawn(async move {
-            let port_s = kv_backend_port.to_string();
-            let resp = format!(
-                "*2\r\n$9\r\n127.0.0.1\r\n${}\r\n{}\r\n",
-                port_s.len(),
-                port_s
-            );
-            loop {
-                let Ok((mut s, _)) = sentinel_ln.accept().await else {
-                    break;
-                };
-                let reply = resp.clone();
-                tokio::spawn(async move {
-                    let mut r = BufReader::new(&mut s);
-                    let mut line = String::new();
-                    // Read "*3\r\n$8\r\nSENTINEL\r\n$23\r\nget-master-addr-by-name\r\n$<len>\r\n<name>\r\n"
-                    for _ in 0..7 {
-                        line.clear();
-                        if r.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            return;
-                        }
-                    }
-                    let _ = s.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-
-        // Mock local PostgreSQL answering SSLRequest with 'N'.
-        let mock_pg_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mock_pg_port = mock_pg_ln.local_addr().unwrap().port();
-        let mock_pg_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = mock_pg_ln.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 8];
-                    if s.read_exact(&mut buf).await.is_ok() {
-                        let _ = s.write_all(b"N").await;
-                    }
-                });
-            }
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let grpc_port = crate::proc::free_port().unwrap();
-        let quasar_port = crate::proc::free_port().unwrap();
-        let metrics_port = crate::proc::free_port().unwrap();
-        let pg_proxy_port = crate::proc::free_port().unwrap();
-        let kv_proxy_port = crate::proc::free_port().unwrap();
-        let kv_proxy_addr: SocketAddr = format!("127.0.0.1:{kv_proxy_port}").parse().unwrap();
-
-        let mut proxy_cfg = ProxyConfig::default();
-        proxy_cfg.enabled = true;
-        proxy_cfg.node_id = "evo".into();
-        proxy_cfg.peers = crate::ha::proxy::parse_peers(&format!("evo=127.0.0.1:{mock_pg_port}"));
-        proxy_cfg.preferred_writer = "evo".into();
-        proxy_cfg.writer_candidate = true;
-        proxy_cfg.pg_local_addr = format!("127.0.0.1:{mock_pg_port}");
-        proxy_cfg.pg_listen = format!("127.0.0.1:{pg_proxy_port}");
-        proxy_cfg.pg_zap_listen = String::new();
-        proxy_cfg.pg_read_listen = String::new();
-        proxy_cfg.sentinels = vec![sentinel_addr.to_string()];
-        proxy_cfg.kv_listen = kv_proxy_addr.to_string();
-        proxy_cfg.s3_listen = String::new();
-        proxy_cfg.s3_hosts = Vec::new();
-        proxy_cfg.enso_listen = String::new();
-        proxy_cfg.enso_hosts = Vec::new();
-        proxy_cfg.zen_listen = String::new();
-        proxy_cfg.zen_hosts = Vec::new();
-        proxy_cfg.kai_listen = String::new();
-        proxy_cfg.kai_hosts = Vec::new();
-
-        let cfg = HaConfig {
-            disabled: false,
-            backend: BackendKind::Quasar,
-            adapter: "kine".into(),
-            node_id: "evo".into(),
-            listen_addr: format!("127.0.0.1:{grpc_port}"),
-            metrics_addr: format!("127.0.0.1:{metrics_port}"),
-            data_dir: dir.path().to_path_buf(),
-            quasar_listen: format!("127.0.0.1:{quasar_port}"),
-            quasar_advertise: format!("127.0.0.1:{quasar_port}"),
-            peers: format!("evo@127.0.0.1:{quasar_port}"),
-            quorum: 1,
-            heartbeat_interval: "200ms".into(),
-            lease_timeout: "2s".into(),
-            rpc_timeout: "2s".into(),
-            sync_writes: Some(false),
-            endpoint_override: None,
-            proxy: proxy_cfg,
-        };
-
-        let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
-        let ha = Ha::with_config(ledger, cfg);
-        assert!(ha.ensure_running().await.unwrap());
-        assert!(ha.is_proxy_running());
-        assert_eq!(
-            ha.proxy_status()["detail"]["runtime"],
-            Value::String("hanzo-ha-proxy-rt".into())
-        );
-
-        // Warm up KV forwarding once before stalling hanzo-ha-rt.
-        {
-            let mut s = tokio::net::TcpStream::connect(kv_proxy_addr).await.unwrap();
-            s.write_all(b"*1\r\n$4\r\nPING\r\n").await.unwrap();
-            let mut resp = [0u8; 7];
-            s.read_exact(&mut resp).await.unwrap();
-            assert_eq!(&resp, b"+PONG\r\n");
-        }
-
-        // Saturate ALL 4 worker threads of `hanzo-ha-rt` with a deterministic >500ms
-        // synchronous blocking stall (simulating slow NVMe/SATA commit/sync_all).
-        let ha_rt_handle = ha
-            .ha_runtime_handle()
-            .await
-            .expect("hanzo-ha-rt handle must exist");
-        let barrier = Arc::new(std::sync::Barrier::new(5));
-        let mut stall_tasks = Vec::with_capacity(4);
-        for _ in 0..4 {
-            let b = Arc::clone(&barrier);
-            stall_tasks.push(ha_rt_handle.spawn(async move {
-                b.wait();
-                std::thread::sleep(Duration::from_millis(650));
-            }));
-        }
-        // Wait until all 4 `hanzo-ha-rt` worker threads are simultaneously inside the 650ms stall.
-        let stall_start = std::time::Instant::now();
-        tokio::task::spawn_blocking(move || barrier.wait())
-            .await
-            .unwrap();
-
-        // While every `hanzo-ha-rt` worker thread is blocked (>500ms), :6381 KV forwarding
-        // on `hanzo-ha-proxy-rt` MUST complete in <50ms with zero timeout.
-        for i in 0..5 {
-            let t0 = std::time::Instant::now();
-            let res = tokio::time::timeout(Duration::from_millis(50), async {
-                let mut s = tokio::net::TcpStream::connect(kv_proxy_addr).await?;
-                s.set_nodelay(true)?;
-                s.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
-                let mut resp = [0u8; 7];
-                s.read_exact(&mut resp).await?;
-                Ok::<_, io::Error>(resp)
-            })
-            .await;
-            let elapsed = t0.elapsed();
-            let resp = res
-                .unwrap_or_else(|_| panic!("kv :6381 forwarding timed out (>50ms) on iter {i} while hanzo-ha-rt stalled"))
-                .unwrap_or_else(|e| panic!("kv :6381 io error on iter {i}: {e}"));
-            assert_eq!(&resp, b"+PONG\r\n");
-            assert!(
-                elapsed < Duration::from_millis(50),
-                "kv :6381 forwarding took {elapsed:?} (>=50ms) on iter {i}"
-            );
-        }
-
-        for t in stall_tasks {
-            t.await.unwrap();
-        }
-        assert!(
-            stall_start.elapsed() >= Duration::from_millis(500),
-            "simulated hanzo-ha-rt stall finished too early: {:?}",
-            stall_start.elapsed()
-        );
-
-        ha.stop_embedded().await;
-        kv_backend_task.abort();
-        sentinel_task.abort();
-        mock_pg_task.abort();
+    #[test]
+    fn deprecated_ha_proxy_env_and_json_parse_as_noop() {
+        let mut env = HashMap::new();
+        env.insert("HANZO_HA_PROXY", "1");
+        env.insert("HANZO_HA_NODE_ID", "evo");
+        let json_cfg = serde_json::json!({ "proxy": { "enabled": true } });
+        let cfg = HaConfig::from_sources(&json_cfg, |k| env.get(k).map(|v| v.to_string()));
+        assert!(!cfg.disabled);
+        assert_eq!(cfg.node_id, "evo");
     }
 
     #[tokio::test]

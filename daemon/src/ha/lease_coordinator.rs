@@ -3,16 +3,12 @@
 
 //! Authoritative Hanzo HA writer-lease coordinator (`hanzoai/ha@v1.0.0` wire format).
 //!
-//! Pure coordination (zero TCP proxy sockets, zero `hanzo-ha-proxy-rt` threads):
+//! Pure coordination (zero TCP proxy sockets, zero embedded proxy runtime threads):
 //! maintains Quasar-backed `/hanzo/ha/pg/writer` and `/hanzo/ha/kv/master` leases
 //! in `StorageBackend` so canonical `hanzoai/ingress` (`quasarha.Provider`) owns all
 //! L4/L7 listeners, epoch fencing, and active stale-connection draining.
 
 use crate::ha::backend::{BackendError, StorageBackend};
-use crate::ha::proxy::{
-    parse_peers, system_time_to_rfc3339, NodePeer, DEFAULT_LEASE_TTL_SECS, DEFAULT_PEERS,
-    DEFAULT_RENEW_INTERVAL_SECS, DEFAULT_SENTINELS,
-};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -23,6 +19,84 @@ use tokio::sync::Notify;
 
 pub const CANONICAL_PG_WRITER_KEY: &str = "/hanzo/ha/pg/writer";
 pub const CANONICAL_KV_MASTER_KEY: &str = "/hanzo/ha/kv/master";
+
+pub const DEFAULT_LEASE_TTL_SECS: u64 = 15;
+pub const DEFAULT_RENEW_INTERVAL_SECS: u64 = 4;
+pub const DEFAULT_PEERS: &str = "evo=10.0.0.57,dgx=10.0.0.19,van=10.0.0.235:5433";
+pub const DEFAULT_SENTINELS: &str = "10.0.0.57:26379,10.0.0.19:26379,10.0.0.235:26379";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodePeer {
+    pub name: String,
+    pub ip: String,
+    pub pg_port: u16,
+}
+
+impl NodePeer {
+    pub fn pg_addr(&self) -> String {
+        format!("{}:{}", self.ip, self.pg_port)
+    }
+}
+
+pub fn parse_peers(spec: &str) -> Vec<NodePeer> {
+    let mut out = Vec::new();
+    for raw in spec.split(',') {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let (name, target) = match raw.split_once('=') {
+            Some((n, t)) => (n.trim().to_string(), t.trim()),
+            None => (raw.to_string(), raw),
+        };
+        let (ip, pg_port) = if let Some((h, p)) = target.rsplit_once(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                (h.trim().to_string(), port)
+            } else {
+                (target.to_string(), 5432)
+            }
+        } else {
+            (target.to_string(), 5432)
+        };
+        if !name.is_empty() && !ip.is_empty() {
+            out.push(NodePeer { name, ip, pg_port });
+        }
+    }
+    out
+}
+
+pub fn system_time_to_rfc3339(t: SystemTime) -> String {
+    let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    let nanos = dur.subsec_nanos();
+    let days = secs.div_euclid(86_400);
+    let sec_of_day = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = sec_of_day / 3600;
+    let minute = (sec_of_day % 3600) / 60;
+    let second = sec_of_day % 60;
+    if nanos == 0 {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    } else {
+        let frac = format!("{nanos:09}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{trimmed}Z")
+    }
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
@@ -78,11 +152,11 @@ pub struct LeaseCoordinatorConfig {
 
 impl LeaseCoordinatorConfig {
     pub fn from_env(node_id: &str) -> Self {
-        let peers_raw = std::env::var("HANZO_HA_PROXY_PEERS")
-            .or_else(|_| std::env::var("HANZO_HA_PEERS_PG"))
+        let peers_raw = std::env::var("HANZO_HA_PEERS_PG")
+            .or_else(|_| std::env::var("HANZO_HA_PROXY_PEERS"))
             .unwrap_or_else(|_| DEFAULT_PEERS.to_string());
-        let sentinels_raw = std::env::var("HANZO_HA_PROXY_SENTINELS")
-            .or_else(|_| std::env::var("HANZO_KV_SENTINELS"))
+        let sentinels_raw = std::env::var("HANZO_KV_SENTINELS")
+            .or_else(|_| std::env::var("HANZO_HA_PROXY_SENTINELS"))
             .unwrap_or_else(|_| DEFAULT_SENTINELS.to_string());
         let sentinels = sentinels_raw
             .split(',')
@@ -90,7 +164,8 @@ impl LeaseCoordinatorConfig {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        let sentinel_name = std::env::var("HANZO_HA_PROXY_SENTINEL_NAME")
+        let sentinel_name = std::env::var("HANZO_KV_SENTINEL_NAME")
+            .or_else(|_| std::env::var("HANZO_HA_PROXY_SENTINEL_NAME"))
             .unwrap_or_else(|_| "hanzo-kv".to_string());
         Self {
             node_id: node_id.to_string(),
@@ -469,5 +544,17 @@ mod tests {
         assert_eq!(upgraded.key, CANONICAL_PG_WRITER_KEY);
         assert_eq!(upgraded.addr, format!("127.0.0.1:{port}"));
         assert_eq!(upgraded.epoch, 2);
+    }
+
+    #[test]
+    fn parse_peers_and_rfc3339_roundtrip() {
+        let peers = parse_peers(DEFAULT_PEERS);
+        assert_eq!(peers.len(), 3);
+        assert_eq!(peers[0].pg_addr(), "10.0.0.57:5432");
+        assert_eq!(peers[2].pg_addr(), "10.0.0.235:5433");
+
+        let ts = UNIX_EPOCH + Duration::from_secs(1_797_026_400);
+        let formatted = system_time_to_rfc3339(ts);
+        assert_eq!(parse_rfc3339_utc(&formatted), Some(ts));
     }
 }
