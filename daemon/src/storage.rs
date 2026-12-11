@@ -118,8 +118,9 @@ impl StorageCore {
         let s3_dir = paths::data().join("s3");
         let (free, total) = disk_space(&s3_dir);
         let min_free = self.mesh.min_free_bytes();
-        let writable = free >= min_free;
-        let rec_vols = if writable {
+        let pressure = self.mesh.assess_storage_pressure(free, total);
+        let writable = free >= min_free && pressure.existing_writes_allowed();
+        let rec_vols = if writable && pressure.new_allocs_allowed() {
             ((free.saturating_sub(min_free)) / (8 * 1024 * 1024 * 1024)).clamp(1, 64) as u32
         } else {
             0
@@ -264,8 +265,9 @@ impl StorageCore {
 
         let (free, total) = disk_space(&dir);
         let min_free = self.mesh.min_free_bytes();
-        let writable = free >= min_free;
-        let max_vols = if writable {
+        let pressure = self.mesh.assess_storage_pressure(free, total);
+        let writable = free >= min_free && pressure.existing_writes_allowed();
+        let max_vols = if writable && pressure.new_allocs_allowed() {
             ((free.saturating_sub(min_free)) / (8 * 1024 * 1024 * 1024)).clamp(1, 64) as u32
         } else {
             0
@@ -386,11 +388,14 @@ impl StorageCore {
             Some(Ok(None))
         );
         let plan = self.mesh.placement_plan();
+        let (free, total) = disk_space(&paths::data().join("s3"));
+        let pressure = self.mesh.assess_storage_pressure(free, total);
         json!({
             "ok": true,
             "managed_running": managed_running,
             "binary_installed": Self::find_s3_bin().is_some(),
             "placement": plan,
+            "storage_pressure": pressure,
             "metrics": {
                 "proxied_reads": self.proxied_reads.load(Ordering::Relaxed),
                 "proxied_writes": self.proxied_writes.load(Ordering::Relaxed),
