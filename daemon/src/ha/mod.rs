@@ -9,6 +9,7 @@ pub mod backend;
 pub mod cluster;
 pub mod etcd_proto;
 pub mod kine;
+pub mod lease_coordinator;
 pub mod proxy;
 pub mod store;
 pub mod zapdb_store;
@@ -18,6 +19,7 @@ pub mod zap;
 use crate::ha::backend::{BackendKind, BackendStatus, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend};
 use crate::ha::kine::{KineAdapter, KineServerHandle};
+use crate::ha::lease_coordinator::{LeaseCoordinatorConfig, LeaseCoordinatorHandle};
 use crate::ha::proxy::{HaProxyHandle, ProxyConfig};
 use crate::ledger::Ledger;
 use crate::paths;
@@ -307,6 +309,7 @@ impl Drop for DedicatedHaRuntime {
 struct RunningHa {
     backend: Arc<dyn StorageBackend>,
     server: KineServerHandle,
+    lease_coord: Option<LeaseCoordinatorHandle>,
     #[allow(dead_code)]
     ha_handle: tokio::runtime::Handle,
     dedicated_rt: DedicatedHaRuntime,
@@ -459,10 +462,25 @@ impl Ha {
             }
         };
 
+        let lease_coord = if std::env::var("HANZO_HA_LEASE_COORDINATOR")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+        {
+            let lcfg = LeaseCoordinatorConfig::from_env(&self.cfg.node_id);
+            Some(LeaseCoordinatorHandle::start(
+                lcfg,
+                Arc::clone(&backend),
+                &ha_handle,
+            ))
+        } else {
+            None
+        };
+
         *self.backend_ref.lock().unwrap() = Some(Arc::clone(&backend));
         *rt = Some(RunningHa {
             backend,
             server,
+            lease_coord,
             ha_handle,
             dedicated_rt: DedicatedHaRuntime(Some(ha_rt)),
         });
@@ -624,6 +642,9 @@ impl Ha {
             Err(_) => None,
         };
         if let Some(mut r) = running {
+            if let Some(lc) = r.lease_coord.take() {
+                lc.stop();
+            }
             if let Some(ha_rt) = r.dedicated_rt.take() {
                 let server = r.server;
                 let backend = r.backend;
