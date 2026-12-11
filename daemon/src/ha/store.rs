@@ -141,6 +141,15 @@ impl MvccStore {
         self.wal.close()
     }
 
+    /// Offload synchronous `PersistMode::SyncAll` close onto Tokio's blocking pool
+    /// so async runtime worker threads never stall on slow NVMe/SATA flushes.
+    pub async fn close_async(self: &Arc<Self>) -> io::Result<()> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.close())
+            .await
+            .map_err(io::Error::other)?
+    }
+
     pub fn db_size(&self) -> i64 {
         self.wal.size()
     }
@@ -429,6 +438,21 @@ impl MvccStore {
         Ok(())
     }
 
+    /// Offload synchronous `zapdb_store` commit/compaction disk I/O onto
+    /// Tokio's blocking thread pool so `hanzo-ha-rt` workers never stall on disk.
+    pub async fn commit_records_async(
+        self: &Arc<Self>,
+        records: Vec<WalRecord>,
+    ) -> Result<(), BackendError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.commit_records(&records))
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar commit join: {e}")))?
+    }
+
     pub fn install_snapshot(&self, snap: &SnapshotData) -> Result<(), BackendError> {
         let _cguard = self.commit_mu.lock().unwrap();
         self.wal
@@ -451,6 +475,18 @@ impl MvccStore {
         drop(_cguard);
         let _ = self.notify_tx.send(cur_rev);
         Ok(())
+    }
+
+    /// Offload synchronous `zapdb_store` snapshot installation (`SyncAll`) onto
+    /// Tokio's blocking thread pool.
+    pub async fn install_snapshot_async(
+        self: &Arc<Self>,
+        snap: SnapshotData,
+    ) -> Result<(), BackendError> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.install_snapshot(&snap))
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar install_snapshot join: {e}")))?
     }
 
     fn build_snapshot_locked(&self, inner: &StoreInner) -> SnapshotData {

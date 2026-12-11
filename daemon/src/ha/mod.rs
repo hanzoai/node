@@ -307,6 +307,7 @@ impl Drop for DedicatedHaRuntime {
 struct RunningHa {
     backend: Arc<dyn StorageBackend>,
     server: KineServerHandle,
+    #[allow(dead_code)]
     ha_handle: tokio::runtime::Handle,
     dedicated_rt: DedicatedHaRuntime,
 }
@@ -504,18 +505,17 @@ impl Ha {
                 return Ok(true);
             }
         }
-        let (backend, ha_handle) = {
+        let backend = {
             let rt = self.runtime.lock().await;
             let Some(ref running) = *rt else {
                 return Ok(false);
             };
-            (Arc::clone(&running.backend), running.ha_handle.clone())
+            Arc::clone(&running.backend)
         };
         let pcfg = self.cfg.proxy.clone();
-        let res = ha_handle
-            .spawn(async move { HaProxyHandle::start(pcfg, backend).await })
-            .await
-            .map_err(|e| io::Error::other(format!("ha-proxy join: {e}")))?;
+        // HaProxyHandle::start creates and owns its own isolated `hanzo-ha-proxy-rt`
+        // Tokio runtime so proxy listeners never share worker threads with `hanzo-ha-rt`.
+        let res = HaProxyHandle::start(pcfg, backend).await;
 
         match res {
             Ok(handle) => {
@@ -644,6 +644,15 @@ impl Ha {
                 .record("hanzod", "ha.stop", &self.cfg.client_endpoint());
         }
         *self.mode.lock().unwrap() = "stopped".into();
+    }
+
+    #[cfg(test)]
+    async fn ha_runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime
+            .lock()
+            .await
+            .as_ref()
+            .map(|r| r.ha_handle.clone())
     }
 
     pub fn proxy_status(&self) -> Value {
@@ -1544,5 +1553,262 @@ mod tests {
 
         backend_a.stop().await;
         bh_task.abort();
+    }
+
+    #[tokio::test]
+    async fn kv_proxy_forwarding_isolated_from_hanzo_ha_rt_disk_stall() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        // Mock KV backend answering Redis PING -> +PONG on each accepted socket.
+        let kv_backend_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kv_backend_port = kv_backend_ln.local_addr().unwrap().port();
+        let kv_backend_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = kv_backend_ln.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = s.set_nodelay(true);
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if s.write_all(b"+PONG\r\n").await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // Mock Redis Sentinel replying with 127.0.0.1:<kv_backend_port>.
+        let sentinel_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sentinel_addr = sentinel_ln.local_addr().unwrap();
+        let sentinel_task = tokio::spawn(async move {
+            let port_s = kv_backend_port.to_string();
+            let resp = format!(
+                "*2\r\n$9\r\n127.0.0.1\r\n${}\r\n{}\r\n",
+                port_s.len(),
+                port_s
+            );
+            loop {
+                let Ok((mut s, _)) = sentinel_ln.accept().await else {
+                    break;
+                };
+                let reply = resp.clone();
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(&mut s);
+                    let mut line = String::new();
+                    // Read "*3\r\n$8\r\nSENTINEL\r\n$23\r\nget-master-addr-by-name\r\n$<len>\r\n<name>\r\n"
+                    for _ in 0..7 {
+                        line.clear();
+                        if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    let _ = s.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        // Mock local PostgreSQL answering SSLRequest with 'N'.
+        let mock_pg_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_pg_port = mock_pg_ln.local_addr().unwrap().port();
+        let mock_pg_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = mock_pg_ln.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        let _ = s.write_all(b"N").await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let grpc_port = crate::proc::free_port().unwrap();
+        let quasar_port = crate::proc::free_port().unwrap();
+        let metrics_port = crate::proc::free_port().unwrap();
+        let pg_proxy_port = crate::proc::free_port().unwrap();
+        let kv_proxy_port = crate::proc::free_port().unwrap();
+        let kv_proxy_addr: SocketAddr = format!("127.0.0.1:{kv_proxy_port}").parse().unwrap();
+
+        let mut proxy_cfg = ProxyConfig::default();
+        proxy_cfg.enabled = true;
+        proxy_cfg.node_id = "evo".into();
+        proxy_cfg.peers = crate::ha::proxy::parse_peers(&format!("evo=127.0.0.1:{mock_pg_port}"));
+        proxy_cfg.preferred_writer = "evo".into();
+        proxy_cfg.writer_candidate = true;
+        proxy_cfg.pg_local_addr = format!("127.0.0.1:{mock_pg_port}");
+        proxy_cfg.pg_listen = format!("127.0.0.1:{pg_proxy_port}");
+        proxy_cfg.pg_zap_listen = String::new();
+        proxy_cfg.pg_read_listen = String::new();
+        proxy_cfg.sentinels = vec![sentinel_addr.to_string()];
+        proxy_cfg.kv_listen = kv_proxy_addr.to_string();
+        proxy_cfg.s3_listen = String::new();
+        proxy_cfg.s3_hosts = Vec::new();
+        proxy_cfg.enso_listen = String::new();
+        proxy_cfg.enso_hosts = Vec::new();
+        proxy_cfg.zen_listen = String::new();
+        proxy_cfg.zen_hosts = Vec::new();
+        proxy_cfg.kai_listen = String::new();
+        proxy_cfg.kai_hosts = Vec::new();
+
+        let cfg = HaConfig {
+            disabled: false,
+            backend: BackendKind::Quasar,
+            adapter: "kine".into(),
+            node_id: "evo".into(),
+            listen_addr: format!("127.0.0.1:{grpc_port}"),
+            metrics_addr: format!("127.0.0.1:{metrics_port}"),
+            data_dir: dir.path().to_path_buf(),
+            quasar_listen: format!("127.0.0.1:{quasar_port}"),
+            quasar_advertise: format!("127.0.0.1:{quasar_port}"),
+            peers: format!("evo@127.0.0.1:{quasar_port}"),
+            quorum: 1,
+            heartbeat_interval: "200ms".into(),
+            lease_timeout: "2s".into(),
+            rpc_timeout: "2s".into(),
+            sync_writes: Some(false),
+            endpoint_override: None,
+            proxy: proxy_cfg,
+        };
+
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
+        let ha = Ha::with_config(ledger, cfg);
+        assert!(ha.ensure_running().await.unwrap());
+        assert!(ha.is_proxy_running());
+        assert_eq!(
+            ha.proxy_status()["detail"]["runtime"],
+            Value::String("hanzo-ha-proxy-rt".into())
+        );
+
+        // Warm up KV forwarding once before stalling hanzo-ha-rt.
+        {
+            let mut s = tokio::net::TcpStream::connect(kv_proxy_addr).await.unwrap();
+            s.write_all(b"*1\r\n$4\r\nPING\r\n").await.unwrap();
+            let mut resp = [0u8; 7];
+            s.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp, b"+PONG\r\n");
+        }
+
+        // Saturate ALL 4 worker threads of `hanzo-ha-rt` with a deterministic >500ms
+        // synchronous blocking stall (simulating slow NVMe/SATA commit/sync_all).
+        let ha_rt_handle = ha
+            .ha_runtime_handle()
+            .await
+            .expect("hanzo-ha-rt handle must exist");
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut stall_tasks = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            stall_tasks.push(ha_rt_handle.spawn(async move {
+                b.wait();
+                std::thread::sleep(Duration::from_millis(650));
+            }));
+        }
+        // Wait until all 4 `hanzo-ha-rt` worker threads are simultaneously inside the 650ms stall.
+        let stall_start = std::time::Instant::now();
+        tokio::task::spawn_blocking(move || barrier.wait())
+            .await
+            .unwrap();
+
+        // While every `hanzo-ha-rt` worker thread is blocked (>500ms), :6381 KV forwarding
+        // on `hanzo-ha-proxy-rt` MUST complete in <50ms with zero timeout.
+        for i in 0..5 {
+            let t0 = std::time::Instant::now();
+            let res = tokio::time::timeout(Duration::from_millis(50), async {
+                let mut s = tokio::net::TcpStream::connect(kv_proxy_addr).await?;
+                s.set_nodelay(true)?;
+                s.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+                let mut resp = [0u8; 7];
+                s.read_exact(&mut resp).await?;
+                Ok::<_, io::Error>(resp)
+            })
+            .await;
+            let elapsed = t0.elapsed();
+            let resp = res
+                .unwrap_or_else(|_| panic!("kv :6381 forwarding timed out (>50ms) on iter {i} while hanzo-ha-rt stalled"))
+                .unwrap_or_else(|e| panic!("kv :6381 io error on iter {i}: {e}"));
+            assert_eq!(&resp, b"+PONG\r\n");
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "kv :6381 forwarding took {elapsed:?} (>=50ms) on iter {i}"
+            );
+        }
+
+        for t in stall_tasks {
+            t.await.unwrap();
+        }
+        assert!(
+            stall_start.elapsed() >= Duration::from_millis(500),
+            "simulated hanzo-ha-rt stall finished too early: {:?}",
+            stall_start.elapsed()
+        );
+
+        ha.stop_embedded().await;
+        kv_backend_task.abort();
+        sentinel_task.abort();
+        mock_pg_task.abort();
+    }
+
+    #[tokio::test]
+    async fn quasar_commit_and_snapshot_offload_does_not_starve_worker_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+
+        // Run QuasarBackend on a 1-worker Tokio runtime to prove open/commit/snapshot/close
+        // disk I/O runs on Tokio's blocking pool rather than the async worker thread.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("test-ha-1w")
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut rt_guard = DedicatedHaRuntime(Some(rt));
+        let handle = rt_guard.0.as_ref().unwrap().handle().clone();
+
+        handle
+            .spawn(async move {
+                let cfg = QuasarConfig {
+                    data_dir,
+                    node_id: "offload-test".into(),
+                    listen_addr: String::new(),
+                    advertise_addr: String::new(),
+                    peers: Vec::new(),
+                    quorum: 1,
+                    heartbeat_interval: Duration::from_millis(100),
+                    lease_timeout: Duration::from_secs(2),
+                    rpc_timeout: Duration::from_secs(2),
+                    sync_writes: false,
+                };
+                let backend = QuasarBackend::open(cfg).await.unwrap();
+                let r1 = backend.create("/offload/k1", b"v1".to_vec(), 0).await.unwrap();
+                assert_eq!(r1, 1);
+                let (rev, kv, ok) = backend
+                    .update("/offload/k1", b"v2".to_vec(), r1, 0)
+                    .await
+                    .unwrap();
+                assert!(ok);
+                assert_eq!(rev, 2);
+                assert_eq!(kv.unwrap().value, b"v2");
+                let snap = backend.store().sync_payload(0, true).snapshot.unwrap();
+                backend.store().install_snapshot_async(snap).await.unwrap();
+                backend.stop().await;
+            })
+            .await
+            .unwrap();
+
+        if let Some(rt) = rt_guard.take() {
+            tokio::task::spawn_blocking(move || rt.shutdown_timeout(Duration::from_secs(1)))
+                .await
+                .unwrap();
+        }
     }
 }
