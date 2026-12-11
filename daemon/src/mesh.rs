@@ -33,6 +33,255 @@ const OFFLINE_AFTER_MS: u64 = 120_000;
 const MAX_GOSSIP_PEERS: usize = 64;
 const MAX_WIRE_BYTES: usize = 256 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StoragePressureTier {
+    #[default]
+    Normal = 0,
+    Monitor = 1,
+    Elevate = 2,
+    Warning = 3,
+    Critical = 4,
+    Emergency = 5,
+}
+
+impl StoragePressureTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Monitor => "monitor",
+            Self::Elevate => "elevate",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+            Self::Emergency => "emergency",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StoragePolicy {
+    pub monitor_used_pct: f64,
+    pub elevate_used_pct: f64,
+    pub warn_used_pct: f64,
+    pub critical_used_pct: f64,
+    pub emergency_used_pct: f64,
+    pub hysteresis_pct: f64,
+    pub warn_reserve_bytes: u64,
+    pub emergency_reserve_bytes: u64,
+    pub warn_tte_secs: f64,
+    pub critical_tte_secs: f64,
+    pub emergency_tte_secs: f64,
+}
+
+impl Default for StoragePolicy {
+    fn default() -> Self {
+        Self {
+            monitor_used_pct: 85.0,
+            elevate_used_pct: 90.0,
+            warn_used_pct: 95.0,
+            critical_used_pct: 97.0,
+            emergency_used_pct: 99.0,
+            hysteresis_pct: 2.0,
+            warn_reserve_bytes: 50 * 1024 * 1024 * 1024,
+            emergency_reserve_bytes: 20 * 1024 * 1024 * 1024,
+            warn_tte_secs: 2.0 * 3600.0,
+            critical_tte_secs: 30.0 * 60.0,
+            emergency_tte_secs: 15.0 * 60.0,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct StorageGrowthTracker {
+    initialized: bool,
+    last_free: u64,
+    last_time_secs: f64,
+    bytes_per_sec: f64,
+}
+
+impl StorageGrowthTracker {
+    pub fn update(&mut self, free_bytes: u64, now_secs: f64) -> f64 {
+        if !self.initialized {
+            self.initialized = true;
+            self.last_free = free_bytes;
+            self.last_time_secs = now_secs;
+            return self.bytes_per_sec;
+        }
+        let dt = now_secs - self.last_time_secs;
+        if dt <= 0.0 {
+            return self.bytes_per_sec;
+        }
+        const ALPHA: f64 = 0.35;
+        let sample = if free_bytes < self.last_free {
+            (self.last_free - free_bytes) as f64 / dt
+        } else {
+            0.0
+        };
+        if self.bytes_per_sec == 0.0 {
+            self.bytes_per_sec = sample;
+        } else {
+            self.bytes_per_sec = ALPHA * sample + (1.0 - ALPHA) * self.bytes_per_sec;
+            if self.bytes_per_sec < 1.0 {
+                self.bytes_per_sec = 0.0;
+            }
+        }
+        self.last_free = free_bytes;
+        self.last_time_secs = now_secs;
+        self.bytes_per_sec
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StoragePressureAssessment {
+    pub tier: StoragePressureTier,
+    pub used_percent: f64,
+    pub free_percent: f64,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub growth_bytes_per_sec: f64,
+    pub tte_seconds: Option<f64>,
+    pub restrict_new_alloc: bool,
+    pub throttle_nonessential: bool,
+    pub force_read_only: bool,
+}
+
+impl StoragePressureAssessment {
+    pub fn existing_writes_allowed(&self) -> bool {
+        self.tier < StoragePressureTier::Emergency
+    }
+
+    pub fn new_allocs_allowed(&self) -> bool {
+        self.tier < StoragePressureTier::Warning
+    }
+}
+
+impl StoragePolicy {
+    fn reserves_for(&self, total_bytes: u64) -> (u64, u64) {
+        let mut warn = self.warn_reserve_bytes;
+        let mut emerg = self.emergency_reserve_bytes;
+        const SMALL_VOL: u64 = 256 * 1024 * 1024 * 1024;
+        if total_bytes > 0 && total_bytes <= SMALL_VOL {
+            warn = warn.min(total_bytes / 20);
+            emerg = emerg.min(total_bytes / 100);
+        }
+        (warn, emerg)
+    }
+
+    pub fn evaluate(
+        &self,
+        free_bytes: u64,
+        total_bytes: u64,
+        prev_tier: StoragePressureTier,
+        tracker: Option<&mut StorageGrowthTracker>,
+        now_secs: f64,
+    ) -> StoragePressureAssessment {
+        let free_pct = if total_bytes > 0 {
+            ((free_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        let used_pct = 100.0 - free_pct;
+        let (warn_res, emerg_res) = self.reserves_for(total_bytes);
+        let rate = tracker.map(|t| t.update(free_bytes, now_secs)).unwrap_or(0.0);
+        let tte = if rate > 0.0 {
+            Some(free_bytes as f64 / rate)
+        } else {
+            None
+        };
+
+        let mut raw = if used_pct >= self.emergency_used_pct
+            || (emerg_res > 0 && free_bytes < emerg_res)
+        {
+            StoragePressureTier::Emergency
+        } else if used_pct >= self.critical_used_pct {
+            StoragePressureTier::Critical
+        } else if used_pct >= self.warn_used_pct || (warn_res > 0 && free_bytes < warn_res) {
+            StoragePressureTier::Warning
+        } else if used_pct >= self.elevate_used_pct {
+            StoragePressureTier::Elevate
+        } else if used_pct >= self.monitor_used_pct {
+            StoragePressureTier::Monitor
+        } else {
+            StoragePressureTier::Normal
+        };
+
+        if let Some(secs) = tte {
+            if self.emergency_tte_secs > 0.0
+                && secs <= self.emergency_tte_secs
+                && raw < StoragePressureTier::Emergency
+            {
+                raw = StoragePressureTier::Emergency;
+            } else if self.critical_tte_secs > 0.0
+                && secs <= self.critical_tte_secs
+                && raw < StoragePressureTier::Critical
+            {
+                raw = StoragePressureTier::Critical;
+            } else if self.warn_tte_secs > 0.0
+                && secs <= self.warn_tte_secs
+                && raw < StoragePressureTier::Warning
+            {
+                raw = StoragePressureTier::Warning;
+            }
+        }
+
+        let mut tier = raw;
+        if prev_tier > raw {
+            let h = self.hysteresis_pct;
+            let emerg_rec = emerg_res.saturating_add(emerg_res / 20);
+            let warn_rec = warn_res.saturating_add(warn_res / 20);
+            let mut cur = prev_tier;
+            while cur > raw {
+                let cleared = match cur {
+                    StoragePressureTier::Emergency => {
+                        used_pct < (self.emergency_used_pct - h)
+                            && (emerg_res == 0 || free_bytes >= emerg_rec)
+                    }
+                    StoragePressureTier::Critical => used_pct < (self.critical_used_pct - h),
+                    StoragePressureTier::Warning => {
+                        used_pct < (self.warn_used_pct - h)
+                            && (warn_res == 0 || free_bytes >= warn_rec)
+                    }
+                    StoragePressureTier::Elevate => used_pct < (self.elevate_used_pct - h),
+                    StoragePressureTier::Monitor => used_pct < (self.monitor_used_pct - h),
+                    StoragePressureTier::Normal => true,
+                };
+                if !cleared {
+                    break;
+                }
+                cur = match cur {
+                    StoragePressureTier::Emergency => StoragePressureTier::Critical,
+                    StoragePressureTier::Critical => StoragePressureTier::Warning,
+                    StoragePressureTier::Warning => StoragePressureTier::Elevate,
+                    StoragePressureTier::Elevate => StoragePressureTier::Monitor,
+                    StoragePressureTier::Monitor | StoragePressureTier::Normal => {
+                        StoragePressureTier::Normal
+                    }
+                };
+            }
+            tier = cur;
+        }
+
+        StoragePressureAssessment {
+            tier,
+            used_percent: used_pct,
+            free_percent: free_pct,
+            free_bytes,
+            total_bytes,
+            growth_bytes_per_sec: rate,
+            tte_seconds: tte,
+            restrict_new_alloc: tier >= StoragePressureTier::Warning,
+            throttle_nonessential: tier >= StoragePressureTier::Critical,
+            force_read_only: tier >= StoragePressureTier::Emergency,
+        }
+    }
+}
+
+#[derive(Default)]
+struct StoragePressureState {
+    tier: StoragePressureTier,
+    tracker: StorageGrowthTracker,
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -380,6 +629,7 @@ pub struct MeshFabric {
     ci_labels: Mutex<Vec<String>>,
     peers: Mutex<HashMap<String, PeerEntry>>,
     seeds: Mutex<BTreeSet<String>>,
+    storage_pressure: Mutex<StoragePressureState>,
     ledger: Arc<Ledger>,
     wake: Notify,
     stopped: AtomicBool,
@@ -423,6 +673,7 @@ impl MeshFabric {
             ci_labels: Mutex::new(default_labels),
             peers: Mutex::new(HashMap::new()),
             seeds: Mutex::new(seeds),
+            storage_pressure: Mutex::new(StoragePressureState::default()),
             ledger,
             wake: Notify::new(),
             stopped: AtomicBool::new(false),
@@ -454,14 +705,30 @@ impl MeshFabric {
         self.wake.notify_waiters();
     }
 
+    pub fn assess_storage_pressure(&self, free_bytes: u64, total_bytes: u64) -> StoragePressureAssessment {
+        let now_secs = now_ms() as f64 / 1000.0;
+        let mut st = self.storage_pressure.lock().unwrap();
+        let prev = st.tier;
+        let assessment = StoragePolicy::default().evaluate(
+            free_bytes,
+            total_bytes,
+            prev,
+            Some(&mut st.tracker),
+            now_secs,
+        );
+        st.tier = assessment.tier;
+        assessment
+    }
+
     pub fn self_card(&self) -> NodeCard {
         let cfg = self.cfg.lock().unwrap();
         let port = self.mesh_port();
         let mesh_addr = SocketAddr::new(cfg.advertise_ip, port).to_string();
         let s3_dir = paths::data().join("s3");
         let (free_disk, total_disk) = disk_space(&s3_dir);
-        let writable = free_disk >= cfg.min_free_bytes;
-        let rec_vols = if writable {
+        let pressure = self.assess_storage_pressure(free_disk, total_disk);
+        let writable = free_disk >= cfg.min_free_bytes && pressure.existing_writes_allowed();
+        let rec_vols = if writable && pressure.new_allocs_allowed() {
             ((free_disk.saturating_sub(cfg.min_free_bytes)) / (8 * 1024 * 1024 * 1024)).clamp(1, 64) as u32
         } else {
             0
@@ -990,5 +1257,65 @@ mod tests {
         n1.shutdown();
         n2.shutdown();
         n3.shutdown();
+    }
+
+    #[test]
+    fn storage_pressure_tiers_85_to_99_and_reserves() {
+        let pol = StoragePolicy::default();
+        let total: u64 = 4 * 1024 * 1024 * 1024 * 1024; // 4 TiB
+        let mut tracker = StorageGrowthTracker::default();
+        let mut now = 1_700_000_000.0;
+
+        for (pct_used, want_tier, want_write, want_alloc, want_throttle) in [
+            (84u64, StoragePressureTier::Normal, true, true, false),
+            (86, StoragePressureTier::Monitor, true, true, false),
+            (92, StoragePressureTier::Elevate, true, true, false),
+            (96, StoragePressureTier::Warning, true, false, false),
+            (98, StoragePressureTier::Critical, true, false, true),
+            (99, StoragePressureTier::Emergency, false, false, true),
+        ] {
+            let free = total * (100 - pct_used) / 100;
+            now += 24.0 * 3600.0;
+            let got = pol.evaluate(free, total, StoragePressureTier::Normal, Some(&mut tracker), now);
+            assert_eq!(got.tier, want_tier, "pct_used={pct_used}");
+            assert_eq!(got.existing_writes_allowed(), want_write, "pct_used={pct_used}");
+            assert_eq!(got.new_allocs_allowed(), want_alloc, "pct_used={pct_used}");
+            assert_eq!(got.throttle_nonessential, want_throttle, "pct_used={pct_used}");
+        }
+    }
+
+    #[test]
+    fn storage_pressure_growth_tte_escalation() {
+        let pol = StoragePolicy::default();
+        let total: u64 = 4 * 1024 * 1024 * 1024 * 1024; // 4 TiB
+        let mut tracker = StorageGrowthTracker::default();
+        let t0 = 1_700_000_000.0;
+        // 80% used (~819.2 GiB free), losing 1 GiB/s -> TTE ~719s <= 15 min -> Emergency via TTE
+        let f0 = total / 5;
+        let f1 = f0 - 100 * 1024 * 1024 * 1024; // 100 GiB lost in 100s = 1 GiB/s
+        let _ = pol.evaluate(f0, total, StoragePressureTier::Normal, Some(&mut tracker), t0);
+        let got = pol.evaluate(f1, total, StoragePressureTier::Normal, Some(&mut tracker), t0 + 100.0);
+        assert_eq!(got.tier, StoragePressureTier::Emergency);
+        assert!(got.force_read_only);
+    }
+
+    #[test]
+    fn storage_pressure_hysteresis_prevents_flapping() {
+        let pol = StoragePolicy::default();
+        let total: u64 = 4 * 1024 * 1024 * 1024 * 1024; // 4 TiB
+        let now = 1_700_000_000.0;
+
+        // 99.5% -> Emergency
+        let a = pol.evaluate(total * 5 / 1000, total, StoragePressureTier::Normal, None, now);
+        assert_eq!(a.tier, StoragePressureTier::Emergency);
+        // 98.5% -> stays Emergency due to 2% hysteresis (exit <97%)
+        let b = pol.evaluate(total * 15 / 1000, total, a.tier, None, now + 60.0);
+        assert_eq!(b.tier, StoragePressureTier::Emergency);
+        // 94.5% -> exits Emergency (<97%) and Critical (<95%), lands in Warning (exit <93%)
+        let c = pol.evaluate(total * 55 / 1000, total, b.tier, None, now + 120.0);
+        assert_eq!(c.tier, StoragePressureTier::Warning);
+        // 92% -> exits Warning cleanly
+        let d = pol.evaluate(total * 80 / 1000, total, c.tier, None, now + 180.0);
+        assert_eq!(d.tier, StoragePressureTier::Elevate);
     }
 }

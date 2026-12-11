@@ -519,6 +519,8 @@ struct ClusterState {
     term: u64,
     alive: HashMap<String, PeerState>,
     peer_fail: HashMap<String, Instant>,
+    peer_fail_streak: HashMap<String, u32>,
+    peer_next_probe: HashMap<String, Instant>,
     peer_probing: HashSet<String>,
     current_writer: String,
     writer_synced_term: u64,
@@ -576,6 +578,8 @@ impl QuasarBackend {
                 term,
                 alive,
                 peer_fail: HashMap::new(),
+                peer_fail_streak: HashMap::new(),
+                peer_next_probe: HashMap::new(),
                 peer_probing: HashSet::new(),
                 current_writer: String::new(),
                 writer_synced_term: 0,
@@ -686,13 +690,45 @@ impl QuasarBackend {
     }
 
     fn mark_peer_failed(&self, id: &str) {
+        let now = Instant::now();
         let mut st = self.state.write().unwrap();
-        st.peer_fail.insert(id.to_string(), Instant::now());
+        st.peer_fail.insert(id.to_string(), now);
+        let streak = {
+            let e = st.peer_fail_streak.entry(id.to_string()).or_insert(0);
+            *e = e.saturating_add(1);
+            *e
+        };
+        let shift = (streak.saturating_sub(1)).min(5);
+        let base_ms = self.cfg.heartbeat_interval.as_millis().max(50) as u64;
+        let cap_ms = self
+            .cfg
+            .lease_timeout
+            .min(Duration::from_secs(10))
+            .as_millis()
+            .max(base_ms as u128) as u64;
+        let exp_ms = base_ms.saturating_mul(1u64 << shift).min(cap_ms);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        let hash = id
+            .bytes()
+            .fold(nanos ^ (streak as u64).wrapping_mul(0x9e3779b9), |acc, b| {
+                acc.wrapping_mul(31).wrapping_add(b as u64)
+            });
+        let jitter_range = (exp_ms / 5).max(1);
+        let jittered = exp_ms
+            .saturating_sub(jitter_range / 2)
+            .saturating_add(hash % jitter_range);
+        st.peer_next_probe
+            .insert(id.to_string(), now + Duration::from_millis(jittered));
     }
 
     fn clear_peer_failed(&self, id: &str) {
         let mut st = self.state.write().unwrap();
         st.peer_fail.remove(id);
+        st.peer_fail_streak.remove(id);
+        st.peer_next_probe.remove(id);
     }
 
     fn is_peer_failing(&self, id: &str) -> bool {
@@ -704,6 +740,11 @@ impl QuasarBackend {
             None => true,
             Some(ps) => ps.last_seen <= fail_at,
         }
+    }
+
+    fn peer_probe_due(&self, id: &str, now: Instant) -> bool {
+        let st = self.state.read().unwrap();
+        st.peer_next_probe.get(id).is_none_or(|&next| now >= next)
     }
 
     fn ingest_heartbeat(&self, msg: HeartbeatMsg) {
@@ -733,11 +774,14 @@ impl QuasarBackend {
             },
         );
         st.peer_fail.remove(&msg.node_id);
+        st.peer_fail_streak.remove(&msg.node_id);
+        st.peer_next_probe.remove(&msg.node_id);
     }
 
     async fn heartbeat_loop(self: Arc<Self>) {
         self.probe_peers().await;
         let mut interval = tokio::time::interval(self.cfg.heartbeat_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = self.stop_notify.notified() => return,
@@ -787,18 +831,20 @@ impl QuasarBackend {
         }
         let bg_fail_timeout = probe_timeout.min(Duration::from_millis(500));
 
+        let now_probe = Instant::now();
         let mut sync_peers = Vec::new();
         let mut bg_peers = Vec::new();
         for p in &remotes {
             if self.is_peer_failing(&p.id) {
-                bg_peers.push(p.clone());
+                if self.peer_probe_due(&p.id, now_probe) {
+                    bg_peers.push(p.clone());
+                }
             } else {
                 sync_peers.push(p.clone());
             }
         }
         if sync_peers.len() + 1 < self.cfg.quorum {
-            sync_peers = remotes.clone();
-            bg_peers.clear();
+            sync_peers.extend(bg_peers.drain(..));
         }
 
         for peer in bg_peers {
@@ -867,9 +913,12 @@ impl QuasarBackend {
                 .cloned()
                 .unwrap_or_else(|| self.cfg.node_id.clone());
             if new_writer != st.current_writer {
-                eprintln!(
-                    "quasar[{}]: writer changed {:?} -> {:?} (alive={:?} quorum={})",
-                    self.cfg.node_id, st.current_writer, new_writer, alive_ids, self.cfg.quorum
+                crate::proc::rate_limited_eprintln(
+                    "quasar.writer_changed",
+                    &format!(
+                        "quasar[{}]: writer changed {:?} -> {:?} (alive={:?} quorum={})",
+                        self.cfg.node_id, st.current_writer, new_writer, alive_ids, self.cfg.quorum
+                    ),
                 );
                 st.current_writer = new_writer.clone();
                 if new_writer == self.cfg.node_id && alive_ids.len() >= self.cfg.quorum {
@@ -1341,7 +1390,13 @@ impl QuasarBackend {
         if self.closed.load(Ordering::Acquire) {
             return Err(BackendError::NoLeader);
         }
-        let delay = self.cfg.heartbeat_interval.min(Duration::from_millis(200));
+        let base_ms = self.cfg.heartbeat_interval.min(Duration::from_millis(200)).as_millis().max(20) as u64;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        let jitter = (base_ms / 2).max(1);
+        let delay = Duration::from_millis(base_ms.saturating_sub(jitter / 2).saturating_add(nanos % jitter));
         tokio::time::sleep(delay).await;
         self.probe_peers().await;
         Ok(())
@@ -2117,6 +2172,8 @@ impl QuasarBackend {
 
             let mut rev_rx = this.store.subscribe_rev();
             let mut tick = tokio::time::interval(Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut fail_streaks: HashMap<String, u32> = HashMap::new();
             loop {
                 tokio::select! {
                     _ = this.stop_notify.notified() => return,
@@ -2132,6 +2189,7 @@ impl QuasarBackend {
                     for ev in batch.events {
                         if ev.delete || ev.kv.lease <= 0 {
                             leases.remove(&ev.kv.key);
+                            fail_streaks.remove(&ev.kv.key);
                         } else {
                             let deadline = now + Duration::from_secs(ev.kv.lease as u64);
                             leases
@@ -2163,6 +2221,14 @@ impl QuasarBackend {
                     if has_quorum && writer_id == this.cfg.node_id {
                         if this.delete_inner(&key, mod_rev, true).await.is_ok() {
                             leases.remove(&key);
+                            fail_streaks.remove(&key);
+                        } else {
+                            let streak = fail_streaks.entry(key.clone()).or_insert(0);
+                            *streak = streak.saturating_add(1);
+                            let backoff_secs = (1u64 << (*streak - 1).min(4)).min(15);
+                            if let Some((_, dl)) = leases.get_mut(&key) {
+                                *dl = Instant::now() + Duration::from_secs(backoff_secs);
+                            }
                         }
                     }
                 }

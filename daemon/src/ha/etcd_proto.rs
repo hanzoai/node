@@ -441,6 +441,7 @@ pub struct HealthCheckResponse {
 }
 
 pub const HEALTH_SERVING: i32 = 1;
+pub const HEALTH_NOT_SERVING: i32 = 2;
 
 // ── Tonic Service Traits & Routers ───────────────────────────────────────────
 

@@ -52,7 +52,17 @@ pub async fn bind() -> io::Result<Listener> {
 pub async fn serve(l: Listener, d: Arc<Daemon>) {
     let me = unsafe { libc::geteuid() };
     loop {
-        let Ok((conn, _)) = l.accept().await else { continue };
+        let (conn, _) = match l.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::proc::rate_limited_eprintln(
+                    "socket.accept",
+                    &format!("hanzod socket accept error: {e}"),
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         // Belt over the 0600 mode: only this user's processes are served.
         if conn.peer_cred().map(|c| c.uid() != me).unwrap_or(true) {
             continue;
@@ -67,7 +77,17 @@ pub async fn serve(l: Listener, d: Arc<Daemon>) {
 #[cfg(not(unix))]
 pub async fn serve(l: Listener, d: Arc<Daemon>) {
     loop {
-        let Ok((conn, _)) = l.accept().await else { continue };
+        let (conn, _) = match l.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::proc::rate_limited_eprintln(
+                    "socket.accept",
+                    &format!("hanzod socket accept error: {e}"),
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let d = d.clone();
         tokio::spawn(async move {
             let _ = connection(conn, d).await;

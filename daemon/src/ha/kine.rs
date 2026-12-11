@@ -16,7 +16,7 @@ use crate::ha::etcd_proto::{
     RequestOpKind, ResponseHeader, ResponseOp, ResponseOpKind, StatusRequest, StatusResponse,
     TxnRequest, TxnResponse, WatchCreateRequest, WatchRequest, WatchRequestUnion, WatchResponse,
     WatchServer, WatchService, COMPARE_EQUAL, COMPARE_MOD, COMPARE_VERSION, EVENT_TYPE_DELETE,
-    EVENT_TYPE_PUT, HEALTH_SERVING,
+    EVENT_TYPE_PUT, HEALTH_NOT_SERVING, HEALTH_SERVING,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -1426,8 +1426,11 @@ impl GrpcHealthService for KineAdapter {
         &self,
         _req: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
-        Ok(Response::new(HealthCheckResponse {
-            status: HEALTH_SERVING,
-        }))
+        let status = if self.backend.status().has_quorum {
+            HEALTH_SERVING
+        } else {
+            HEALTH_NOT_SERVING
+        };
+        Ok(Response::new(HealthCheckResponse { status }))
     }
 }
