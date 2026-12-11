@@ -18,6 +18,7 @@ mod engine;
 mod gen_runner;
 mod ha;
 mod http;
+mod inventory;
 mod ledger;
 mod lifecycle;
 mod link;
@@ -188,6 +189,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         tasks_worker: tasks_worker.clone(),
                         mesh: mesh_fabric.clone(),
                         sync: sync_core.clone(),
+                        ha: Some(ha_sub.clone()),
                     }),
                     Arc::new(routes::Iam),
                     Arc::new(mesh::MeshSub {
@@ -448,6 +450,7 @@ mod route_conformance_tests {
                 tasks_worker,
                 mesh: mesh_fabric.clone(),
                 sync: sync_core.clone(),
+                ha: None,
             }),
             Arc::new(routes::Iam),
             Arc::new(mesh::MeshSub { fabric: mesh_fabric }),

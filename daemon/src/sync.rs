@@ -1103,9 +1103,39 @@ mod tests {
 
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 8192];
-            let n = stream.read(&mut req_buf).unwrap();
-            let raw = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdrs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().ok();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len.unwrap_or(0) {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let raw = String::from_utf8_lossy(&buf).to_string();
             let resp_body = "{\"accepted\":true,\"ok\":1}";
             let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp_body.len(), resp_body);
             let _ = stream.write_all(resp.as_bytes());

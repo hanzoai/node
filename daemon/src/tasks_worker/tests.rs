@@ -154,11 +154,14 @@ fn build_test_worker(
         Some(engine.clone()),
         notify.clone(),
     ));
-    let research = Arc::new(Research::with_db_path_and_notify(
-        dir.join("research.sqlite"),
-        ledger.clone(),
-        notify.clone(),
-    ));
+    let research = Arc::new(
+        Research::with_db_path_and_notify(
+            dir.join("research.sqlite"),
+            ledger.clone(),
+            notify.clone(),
+        )
+        .allow_workspace_for_test(),
+    );
     let bot = Arc::new(Bot::with_db_path(
         dir.join("bot.sqlite"),
         ledger.clone(),

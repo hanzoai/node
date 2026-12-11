@@ -280,6 +280,12 @@ impl Research {
         }
     }
 
+    #[cfg(test)]
+    pub fn allow_workspace_for_test(mut self) -> Self {
+        self.allow_workspace = true;
+        self
+    }
+
     pub fn active_runs(&self) -> usize {
         self.active.load(Ordering::SeqCst)
     }

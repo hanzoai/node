@@ -208,6 +208,7 @@ impl Daemon {
                     | "/v1/platform/capabilities"
                     | "/v1/node"
                     | "/v1/node/health"
+                    | "/v1/node/inventory"
                     | "/v1/node/worker"
                     | "/v1/node/tee"
                     | "/v1/dev/health"
@@ -405,7 +406,7 @@ mod tests {
         let d = test_daemon();
 
         // Open probes over HTTP
-        for open in ["/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/worker", "/v1/ai/models"] {
+        for open in ["/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/inventory", "/v1/node/worker", "/v1/ai/models"] {
             let (Reply::Whole(r), _) = d.handle(Via::Http, req("GET", open)).await else {
                 panic!("expected response for {open}");
             };
