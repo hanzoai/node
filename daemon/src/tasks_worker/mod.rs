@@ -424,6 +424,9 @@ impl TasksWorker {
         if let Some(forced) = cfg.force_busy_reason.filter(|s| !s.trim().is_empty()) {
             return (Some(forced), None);
         }
+        if let Err(reason) = crate::storage_admission::check_workload_admission("tasks_worker_claim", 0) {
+            return (Some(format!("storage_admission: {reason}")), None);
+        }
         if !cfg.when_idle_only {
             let util = self.sample_gpu_util(cfg.probe_gpu_util).await;
             return (None, util);

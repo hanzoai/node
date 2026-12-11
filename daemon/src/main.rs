@@ -34,6 +34,7 @@ mod link;
 mod local_models;
 mod me;
 mod memory_admission;
+mod storage_admission;
 mod mesh;
 mod mesh_cloud;
 mod paths;

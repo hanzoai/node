@@ -871,6 +871,7 @@ impl Engine {
 
         let mem = memory_snapshot(*self.child_pid.lock().unwrap());
         let admission = crate::memory_admission::snapshot().ok();
+        let storage_admission = crate::storage_admission::snapshot().ok();
         let status_label = if native_running || !active_models.is_empty() {
             "running"
         } else {
@@ -900,6 +901,7 @@ impl Engine {
                     "engine_rss_bytes": mem.engine_rss_bytes,
                 },
                 "memory_admission": admission,
+                "storage_admission": storage_admission,
                 "metrics": live_stats,
                 "prefix_cache": prefix_cache,
                 // Top-level convenience mirrors for dashboard cards.
