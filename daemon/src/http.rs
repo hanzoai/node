@@ -300,7 +300,12 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
         return match d.engine.resolve_inference_target(model_hint.as_deref()).await {
             Ok((port, runtime)) => {
                 let auth = runtimes::upstream_auth_header(&runtime);
-                proxy(c, head.method, head.target, head.headers, body, port, auth.as_deref(), origin.as_deref()).await
+                let out_body = if runtime == "hanzo-engine" {
+                    d.engine.normalize_body_for_active(body)
+                } else {
+                    body
+                };
+                proxy(c, head.method, head.target, head.headers, out_body, port, auth.as_deref(), origin.as_deref()).await
             }
             Err(r) => respond(&mut c, &r, origin.as_deref()).await,
         };

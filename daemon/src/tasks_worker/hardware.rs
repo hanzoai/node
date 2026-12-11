@@ -353,14 +353,44 @@ pub fn detect_hardware() -> HardwareInventory {
                 if !s.starts_with("card") || s.contains('-') {
                     continue;
                 }
-                let vendor = std::fs::read_to_string(entry.path().join("device/vendor"))
+                let dev_dir = entry.path().join("device");
+                let vendor = std::fs::read_to_string(dev_dir.join("vendor"))
                     .unwrap_or_default();
                 if vendor.trim() == "0x1002" {
+                    let vram_bytes = std::fs::read_to_string(dev_dir.join("mem_info_vram_total"))
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let gtt_bytes = std::fs::read_to_string(dev_dir.join("mem_info_gtt_total"))
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let unified = gtt_bytes > 0 && (vram_bytes == 0 || gtt_bytes >= vram_bytes.saturating_mul(4));
+                    let total_gpu_bytes = if unified {
+                        gtt_bytes.max(memory_bytes)
+                    } else if vram_bytes > 0 {
+                        vram_bytes
+                    } else {
+                        gtt_bytes
+                    };
+                    let memory_total = if total_gpu_bytes > 0 {
+                        format!("{} MiB", total_gpu_bytes >> 20)
+                    } else {
+                        String::new()
+                    };
+                    let (rocm_name, rocm_arch) = probe_rocminfo_gpu();
+                    let gpu_name = if let Some(n) = rocm_name {
+                        n
+                    } else if unified && !cpu_model.is_empty() {
+                        cpu_model.clone()
+                    } else {
+                        "AMD Radeon / Instinct GPU".to_string()
+                    };
                     gpus.push(GpuInventory {
-                        name: "AMD Radeon / Instinct GPU".to_string(),
-                        memory_total: String::new(),
-                        arch: "rocm".to_string(),
-                        unified: false,
+                        name: gpu_name,
+                        memory_total,
+                        arch: rocm_arch.unwrap_or_else(|| "rocm".to_string()),
+                        unified,
                     });
                     rocm = std::fs::read_to_string("/opt/rocm/.info/version")
                         .ok()
@@ -446,4 +476,67 @@ pub fn detect_hardware() -> HardwareInventory {
         gpus,
         backends,
     }
+}
+
+fn probe_rocminfo_gpu() -> (Option<String>, Option<String>) {
+    for bin in ["/opt/rocm/bin/rocminfo", "rocminfo"] {
+        let Ok(o) = silent_cmd(bin).output() else {
+            continue;
+        };
+        if !o.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&o.stdout);
+        let mut last_name: Option<String> = None;
+        let mut cur_marketing: Option<String> = None;
+        let mut found_arch: Option<String> = None;
+        let mut found_name: Option<String> = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("Name:") {
+                let v = rest.trim();
+                if v.starts_with("gfx") && v[3..].chars().all(|c| c.is_ascii_alphanumeric()) {
+                    found_arch = Some(v.to_string());
+                    last_name = Some(v.to_string());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("Marketing Name:") {
+                let v = rest.trim();
+                if !v.is_empty() {
+                    cur_marketing = Some(v.to_string());
+                    if last_name.as_deref().is_some_and(|n| n.starts_with("gfx")) {
+                        found_name = cur_marketing.clone();
+                        break;
+                    }
+                }
+            }
+        }
+        if found_arch.is_some() || found_name.is_some() {
+            return (found_name.or(cur_marketing), found_arch);
+        }
+    }
+    (None, None)
+}
+
+pub fn read_rocm_gpu_busy_pct() -> Option<f64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut max_busy: Option<f64> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if !s.starts_with("card") || s.contains('-') {
+            continue;
+        }
+        let busy_path = entry.path().join("device/gpu_busy_percent");
+        if let Ok(raw) = std::fs::read_to_string(busy_path) {
+            if let Ok(pct) = raw.trim().parse::<f64>() {
+                if (0.0..=100.0).contains(&pct) {
+                    max_busy = Some(max_busy.map_or(pct, |m| m.max(pct)));
+                }
+            }
+        }
+    }
+    max_busy
 }

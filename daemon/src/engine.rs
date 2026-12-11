@@ -136,42 +136,120 @@ impl ModelLaunchSpec {
         }
     }
 
-    fn args(&self, port: u16) -> Vec<String> {
-        let mut a: Vec<String> = [
-            "--token-source",
-            "none",
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--no-ui",
-            "--no-advertise",
-            "--port",
-        ]
-        .map(String::from)
-        .into();
-        a.push(port.to_string());
+    fn args(&self, bind_host: &str, port: u16, ecfg: &Value) -> Vec<String> {
+        let max_seqs = ecfg.get("max_seqs").and_then(|v| v.as_u64()).unwrap_or(4);
+        let prefix_cache_n = ecfg.get("prefix_cache_n").and_then(|v| v.as_u64()).unwrap_or(8);
+        let ctx_len = ecfg.get("context_len").and_then(|v| v.as_u64()).unwrap_or(131072);
+        let lsa = ecfg.get("lsa").and_then(|v| v.as_bool()).unwrap_or(false);
+        let paged_attn = ecfg.get("paged_attn").and_then(|v| v.as_bool()).unwrap_or(true);
+
+        let mut a: Vec<String> = vec![
+            "serve".into(),
+            "--port".into(),
+            port.to_string(),
+            "--host".into(),
+            bind_host.to_string(),
+            "--token-source".into(),
+            "none".into(),
+            "--no-ui".into(),
+            "--no-advertise".into(),
+            "--served-model-name".into(),
+            self.id().to_string(),
+            "--max-seqs".into(),
+            max_seqs.to_string(),
+            "--prefix-cache-n".into(),
+            prefix_cache_n.to_string(),
+        ];
+        if lsa {
+            a.push("--lsa".into());
+        }
+
+        let model_dir_opt = match self {
+            ModelLaunchSpec::Catalog(_) => None,
+            ModelLaunchSpec::Local(m) => Some(m.path.clone()),
+        };
+
+        let chat_tmpl = ecfg
+            .get("chat_template")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let d = model_dir_opt.as_ref()?;
+                [
+                    d.join("tokenizer-compat").join("chat_template.jinja"),
+                    d.join("chat_template.jinja"),
+                    d.join("hf-ref").join("tokenizer-compat").join("chat_template.jinja"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            });
+        if let Some(tmpl) = chat_tmpl {
+            a.push("-c".into());
+            a.push(tmpl.to_string_lossy().to_string());
+        }
+
+        if let Some(extra) = ecfg.get("extra_serve_args").and_then(|v| v.as_array()) {
+            for item in extra.iter().filter_map(|x| x.as_str()) {
+                a.push(item.to_string());
+            }
+        }
+
         match self {
             ModelLaunchSpec::Catalog(e) => {
-                for s in ["--served-model-name", e.id, "--format", "gguf", "-m", e.repo, "-f", e.file] {
+                for s in ["text", "--format", "gguf", "-m", e.repo, "-f", e.file] {
                     a.push(s.to_string());
                 }
             }
             ModelLaunchSpec::Local(m) => {
-                a.push("--served-model-name".into());
-                a.push(m.id.clone());
-                if let Some(ref gfile) = m.gguf_file {
+                a.push("text".into());
+                let gfile_override = ecfg
+                    .get("gguf_files")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .or_else(|| m.gguf_file.clone());
+                if let Some(gfile) = gfile_override {
                     a.push("--format".into());
                     a.push("gguf".into());
                     a.push("-m".into());
                     a.push(m.path.to_string_lossy().to_string());
                     a.push("-f".into());
-                    a.push(gfile.clone());
+                    a.push(gfile);
                 } else {
                     a.push("-m".into());
                     a.push(m.path.to_string_lossy().to_string());
                 }
+
+                let tok_path = ecfg
+                    .get("tokenizer")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        [
+                            m.path.join("tokenizer-compat").join("tokenizer.json"),
+                            m.path.join("tokenizer.json"),
+                            m.path.join("hf-ref").join("tokenizer-compat").join("tokenizer.json"),
+                        ]
+                        .into_iter()
+                        .find(|p| p.is_file())
+                    });
+                if let Some(tok) = tok_path {
+                    a.push("-t".into());
+                    a.push(tok.to_string_lossy().to_string());
+                }
             }
         }
+
+        if paged_attn {
+            a.push("--paged-attn".into());
+            a.push("on".into());
+            a.push("--pa-context-len".into());
+            a.push(ctx_len.to_string());
+        }
+        a.push("--max-seq-len".into());
+        a.push(ctx_len.to_string());
         a
     }
 }
@@ -364,12 +442,23 @@ impl Engine {
         *self.engine_started.lock().unwrap() = None;
         *self.active_model.lock().unwrap() = None;
 
-        let bin = proc::find("hanzo-engine")
+        let full_cfg = config();
+        let ecfg = full_cfg.get("engine").cloned().unwrap_or_default();
+
+        let bin = ecfg
+            .get("bin")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| proc::find("hanzo-engine"))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hanzo-engine (Hanzo Engine) is not installed"))?;
         proc::owned_by_us_alone(&bin)?;
         if let Err(why) = self.pins.verify("hanzo-engine", &bin) {
             let strict = std::env::var("HANZOD_STRICT_PINS").as_deref() == Ok("1");
-            let in_user_bin = bin.starts_with(paths::bin());
+            let home = dirs::home_dir().unwrap_or_default();
+            let in_user_bin = bin.starts_with(paths::bin()) || bin.starts_with(home.join(".local").join("bin"));
             if strict || !in_user_bin {
                 self.logs.push("ERROR", format!("refused hanzo-engine: {why}"));
                 return Err(proc::refuse(why));
@@ -383,7 +472,7 @@ impl Engine {
         let spec = self.resolve_launch_spec(model_hint).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "no compatible local model found; pull one via POST /v1/engine/catalog/pull or place weights in ~/.hanzo/models",
+                "no compatible local model found; pull one via POST /v1/engine/catalog/pull or place weights in /data/models",
             )
         })?;
         if let Err(err) = crate::memory_admission::check_spawn_admission(
@@ -393,35 +482,95 @@ impl Engine {
             self.logs.push("ERROR", format!("unified-memory admission denied: {err}"));
             return Err(err);
         }
-        let port = proc::free_port()?;
-        let launch_args = spec.args(port);
+
+        let bind_host = ecfg
+            .get("bind_host")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1");
+        let port = match ecfg
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+        {
+            Some(cfg_port) => cfg_port,
+            None => proc::free_port()?,
+        };
+        let launch_args = spec.args(bind_host, port, &ecfg);
         self.logs.push(
             "INFO",
-            format!("starting hanzo-engine on 127.0.0.1:{port} with model `{}`", spec.id()),
+            format!("starting hanzo-engine on {bind_host}:{port} with model `{}`", spec.id()),
         );
+
+        let home = dirs::home_dir().unwrap_or_default();
+        let default_path = format!(
+            "{}:{}:/usr/local/cuda/bin:/opt/rocm/bin:/usr/local/bin:/usr/bin:/bin",
+            paths::bin().display(),
+            home.join(".local").join("bin").display(),
+        );
+        let default_ld = [
+            "/usr/local/cuda/targets/sbsa-linux/lib",
+            "/usr/local/cuda/lib64",
+            "/opt/rocm/core-7.13/lib",
+            "/opt/rocm/lib",
+        ]
+        .into_iter()
+        .filter(|p| std::path::Path::new(p).is_dir())
+        .collect::<Vec<_>>()
+        .join(":");
 
         let active_profile = paths::data().join("profiles").join("active.json");
         let ledger_path = crate::memory_admission::default_ledger_path();
         let mut cmd = proc::bg_tokio_cmd(&bin);
         cmd.args(&launch_args)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", dirs::home_dir().unwrap_or_default())
+            .env("PATH", std::env::var("PATH").unwrap_or(default_path))
+            .env("HOME", &home)
             .env("HF_HUB_OFFLINE", "1")
-            .env("HANZO_MEMORY_ADMISSION_PATH", &ledger_path)
-            .envs(
-                [
-                    "HF_HOME",
-                    "HF_HUB_CACHE",
-                    "XDG_RUNTIME_DIR",
-                    "HANZO_INFRA_RESERVE_GIB",
-                    "HANZO_INFRA_RESERVE_MIB",
-                    "HANZO_MAX_CONCURRENT_LARGE_MODELS",
-                    "IGPU_MEMORY_FRACTION",
-                ]
-                .iter()
-                .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
-            );
+            .env("HANZO_MEMORY_ADMISSION_PATH", &ledger_path);
+        if let Ok(ld) = std::env::var("LD_LIBRARY_PATH") {
+            if !ld.is_empty() {
+                let merged = if default_ld.is_empty() { ld } else { format!("{default_ld}:{ld}") };
+                cmd.env("LD_LIBRARY_PATH", merged);
+            } else if !default_ld.is_empty() {
+                cmd.env("LD_LIBRARY_PATH", &default_ld);
+            }
+        } else if !default_ld.is_empty() {
+            cmd.env("LD_LIBRARY_PATH", &default_ld);
+        }
+        if std::path::Path::new("/usr/local/cuda").is_dir() {
+            cmd.env("CUDA_HOME", "/usr/local/cuda");
+        }
+        if std::path::Path::new("/opt/rocm").is_dir() {
+            cmd.env("ROCBLAS_USE_HIPBLASLT", "1");
+            cmd.env("HSA_XNACK", "1");
+        }
+        cmd.envs(
+            [
+                "HF_HOME",
+                "HF_HUB_CACHE",
+                "XDG_RUNTIME_DIR",
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+                "ROCR_VISIBLE_DEVICES",
+                "HSA_OVERRIDE_GFX_VERSION",
+                "HANZO_INFRA_RESERVE_GIB",
+                "HANZO_INFRA_RESERVE_MIB",
+                "HANZO_MAX_CONCURRENT_LARGE_MODELS",
+                "IGPU_MEMORY_FRACTION",
+            ]
+            .iter()
+            .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
+        );
+        if let Some(env_map) = ecfg.get("env").and_then(|v| v.as_object()) {
+            for (k, v) in env_map {
+                if let Some(s) = v.as_str() {
+                    cmd.env(k, s);
+                }
+            }
+        }
         if active_profile.is_file() {
             self.logs.push(
                 "INFO",
@@ -457,7 +606,7 @@ impl Engine {
         }
 
         *slot = Some(child);
-        let up = proc::until(Duration::from_secs(180), || async {
+        let up = proc::until(Duration::from_secs(240), || async {
             matches!(
                 fetch(
                     ([127, 0, 0, 1], port).into(),
@@ -487,7 +636,7 @@ impl Engine {
         *self.active_model.lock().unwrap() = Some(spec.id().to_string());
         *self.engine_started.lock().unwrap() = Some(Instant::now());
         *self.last_used.lock().unwrap() = Instant::now();
-        self.logs.push("INFO", format!("hanzo-engine ready on 127.0.0.1:{port} serving `{}`", spec.id()));
+        self.logs.push("INFO", format!("hanzo-engine ready on {bind_host}:{port} serving `{}`", spec.id()));
         Ok(port)
     }
 
@@ -531,7 +680,20 @@ impl Engine {
         was_running
     }
 
-    /// Start the idle reaper once per daemon lifetime (sleeps gently; stops engine when idle >= 900s).
+    /// Configured idle timeout (`0` disables idle unloading for resident server GPUs).
+    fn configured_idle_timeout() -> Option<Duration> {
+        match config()
+            .get("engine")
+            .and_then(|c| c.get("idle_timeout_secs"))
+            .and_then(|v| v.as_u64())
+        {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+            None => Some(IDLE_TIMEOUT),
+        }
+    }
+
+    /// Start the idle reaper once per daemon lifetime (skips unload when `engine.idle_timeout_secs == 0`).
     pub fn spawn_idle_reaper(self: &Arc<Self>) {
         let mut active = self.reaper_active.lock().unwrap();
         if *active {
@@ -542,15 +704,98 @@ impl Engine {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
+                let Some(timeout) = Self::configured_idle_timeout() else {
+                    continue;
+                };
                 if engine.port().is_some() {
                     let idle = engine.last_used.lock().unwrap().elapsed();
-                    if idle >= IDLE_TIMEOUT {
+                    if idle >= timeout {
                         engine.logs.push("INFO", "hanzo-engine idle timeout reached; unloading");
                         engine.unload().await;
                     }
                 }
             }
         });
+    }
+
+    /// Supervise resident `hanzo-engine` when `engine.autostart == true` in `hanzod.json`:
+    /// boots `engine.model` (e.g. `zen7-35b-a3b`) on `hanzod` startup and restarts it cleanly
+    /// if the process ever exits, while strictly respecting `memory_admission`.
+    pub fn spawn_autostart_supervisor(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let ecfg = config().get("engine").cloned().unwrap_or_default();
+                let autostart = ecfg.get("autostart").and_then(|v| v.as_bool()).unwrap_or(false);
+                if autostart {
+                    if engine.refresh_liveness().await.is_none() {
+                        let model = ecfg
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        if let Err(e) = engine.start_model(model.as_deref()).await {
+                            engine.logs.push(
+                                "WARN",
+                                format!("resident hanzo-engine autostart failed ({e}); will retry"),
+                            );
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+    }
+
+    /// True if `requested` refers to `active` directly or via canonical Zen7/default aliases.
+    pub fn matches_active_or_alias(active: &str, requested: &str) -> bool {
+        if active.eq_ignore_ascii_case(requested) {
+            return true;
+        }
+        let req_low = requested.trim().to_ascii_lowercase();
+        if req_low == "default" {
+            return true;
+        }
+        let act_low = active.to_ascii_lowercase();
+        if act_low.contains("zen7") {
+            let norm = req_low
+                .strip_prefix("zenlm/")
+                .or_else(|| req_low.strip_prefix("hanzo/"))
+                .unwrap_or(&req_low);
+            if matches!(
+                norm,
+                "zen7"
+                    | "zen-7"
+                    | "zen7-35b"
+                    | "zen7-35b-a3b"
+                    | "zen7-coder"
+                    | "zen7-cyber"
+                    | "zen/zen7"
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Rewrite `"model"` in a JSON inference payload to `active_model_id` when the caller asked
+    /// for a Zen7 alias (`zen7`, `zen7-coder`, `zen7-cyber`, `default`).
+    pub fn normalize_body_for_active(&self, body: Vec<u8>) -> Vec<u8> {
+        let Some(active) = self.active_model_id() else {
+            return body;
+        };
+        let Ok(mut val) = serde_json::from_slice::<Value>(&body) else {
+            return body;
+        };
+        let Some(req_m) = val.get("model").and_then(|v| v.as_str()) else {
+            return body;
+        };
+        if req_m != active && Self::matches_active_or_alias(&active, req_m) {
+            val["model"] = json!(active);
+            if let Ok(encoded) = serde_json::to_vec(&val) {
+                return encoded;
+            }
+        }
+        body
     }
 
     /// Resolve the loopback `(port, runtime_id)` to proxy an inference request to.
@@ -560,6 +805,17 @@ impl Engine {
     /// - native `hanzo-engine` has no compatible model and an external runtime is running (fallback).
     pub async fn resolve_inference_target(&self, model_hint: Option<&str>) -> Result<(u16, String), Response> {
         let default_rt = runtimes::default_runtime_id();
+
+        // 0. Fast-path: if our native managed `hanzo-engine` is already running and serves
+        //    `model_hint` (or its canonical Zen7/default alias), route straight to it with zero external probes!
+        if default_rt == "hanzo-engine" {
+            if let (Some(port), Some(active)) = (self.refresh_liveness().await, self.active_model_id()) {
+                if model_hint.map_or(true, |m| Self::matches_active_or_alias(&active, m)) {
+                    self.touch();
+                    return Ok((port, "hanzo-engine".into()));
+                }
+            }
+        }
 
         // 1. If the user explicitly selected an external runtime as default, try it first.
         if default_rt != "hanzo-engine" {
@@ -572,7 +828,10 @@ impl Engine {
         //    route to that runtime cleanly (e.g., MLX 4-bit on oMLX or Ollama model).
         if let Some(m) = model_hint {
             let active = self.active_model_id();
-            if active.as_deref() != Some(m) {
+            let covered_by_active = active
+                .as_deref()
+                .is_some_and(|act| Self::matches_active_or_alias(act, m));
+            if !covered_by_active {
                 let probed = runtimes::probe_external().await;
                 let picked = probed
                     .iter()
@@ -588,7 +847,7 @@ impl Engine {
             }
         }
 
-        // 3. Default path: native `hanzo-engine` (Metal/Rust).
+        // 3. Default path: native `hanzo-engine` (Metal/CUDA/ROCm/Rust).
         match self.ensure_native(model_hint).await {
             Ok(port) => Ok((port, "hanzo-engine".into())),
             Err(native_err) => {
@@ -1272,7 +1531,12 @@ impl Engine {
             Err(r) => return Ok(Reply::Whole(r)),
         };
         let upstream_auth = runtimes::upstream_auth_header(&rt);
-        let upstream_req = Request { target: upstream(&req.target), ..req };
+        let body = if rt == "hanzo-engine" {
+            self.normalize_body_for_active(req.body)
+        } else {
+            req.body
+        };
+        let upstream_req = Request { target: upstream(&req.target), body, ..req };
         let resp = fetch_with_auth(([127, 0, 0, 1], port).into(), &upstream_req, upstream_auth.as_deref()).await?;
         self.record_usage_from_response(&resp);
         Ok(Reply::Whole(resp))

@@ -193,6 +193,7 @@ async fn run() -> std::io::Result<()> {
 
     let engine = Arc::new(engine::Engine::new(pins.clone()));
     engine.spawn_idle_reaper();
+    engine.spawn_autostart_supervisor();
     let idle_notify = Arc::new(tokio::sync::Notify::new());
     let dev_sub = Arc::new(dev::Dev::with_notify(
         ledger.clone(),
@@ -240,6 +241,7 @@ async fn run() -> std::io::Result<()> {
             upstream: upstream.clone(),
             ledger: ledger.clone(),
             tasks_worker: tasks_worker.clone(),
+            engine: Some(engine.clone()),
             mesh: mesh_fabric.clone(),
             sync: sync_core.clone(),
             ha: Some(ha_sub.clone()),

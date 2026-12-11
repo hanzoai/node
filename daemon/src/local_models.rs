@@ -58,6 +58,7 @@ pub struct LocalModel {
 #[derive(Debug, Clone)]
 pub struct ModelStores {
     pub hanzo: PathBuf,
+    pub data_models: Option<PathBuf>,
     pub lmstudio: Vec<PathBuf>,
     pub ollama: PathBuf,
     pub omlx: Vec<PathBuf>,
@@ -73,8 +74,15 @@ impl ModelStores {
                 omlx.push(extra);
             }
         }
+        let data_root = std::env::var("HANZO_MODELS_ROOT")
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from("/data/models"));
+        let data_models = data_root.is_dir().then_some(data_root);
         Self {
             hanzo: hanzo_models_dir(),
+            data_models,
             lmstudio: vec![
                 home.join(".lmstudio").join("models"),
                 home.join(".cache").join("lm-studio").join("models"),
@@ -91,7 +99,7 @@ pub fn hanzo_models_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".hanzo").join("models")
 }
 
-/// Discover all locally cached models across Hanzo, LM Studio, Ollama, oMLX,
+/// Discover all locally cached models across Hanzo, `/data/models`, LM Studio, Ollama, oMLX,
 /// Hugging Face hub, and the built-in catalog.
 pub fn discover() -> Vec<LocalModel> {
     discover_in_stores(&ModelStores::default_system())
@@ -102,6 +110,7 @@ pub fn discover() -> Vec<LocalModel> {
 pub fn discover_in(hanzo_dir: &Path, hf_hub: &Path) -> Vec<LocalModel> {
     discover_in_stores(&ModelStores {
         hanzo: hanzo_dir.to_path_buf(),
+        data_models: None,
         lmstudio: Vec::new(),
         ollama: PathBuf::new(),
         omlx: Vec::new(),
@@ -145,6 +154,11 @@ pub fn discover_in_stores(stores: &ModelStores) -> Vec<LocalModel> {
                 });
             }
         }
+    }
+
+    // 1b. Canonical `/data/models` store root (unified non-duplicated server model root).
+    if let Some(ref data_dir) = stores.data_models {
+        scan_store_root(data_dir, "hanzo", "hanzo-engine", &mut out, &mut seen_ids, &mut seen_paths);
     }
 
     // 2. `~/.hanzo/models/*` (standalone .gguf files, 1-level model dirs, or 2-level owner/model dirs).
@@ -252,36 +266,43 @@ pub fn find_in_list(all: &[LocalModel], id: &str) -> Option<LocalModel> {
         None
     };
     if let Some(v) = variant {
-        let mut candidates: Vec<&LocalModel> = all
-            .iter()
-            .filter(|m| !m.is_drafter)
-            .filter(|m| {
-                let low = m.id.to_ascii_lowercase();
-                if !low.contains("zen7") {
-                    return false;
-                }
-                match v {
-                    "coder" => low.contains("zen7-coder"),
-                    "cyber" => low.contains("zen7-cyber"),
-                    "mini" => low.contains("zen7-mini"),
-                    "flagship" => {
-                        !low.contains("zen7-coder")
-                            && !low.contains("zen7-cyber")
-                            && !low.contains("zen7-mini")
-                            && !low.contains("zen7-nano")
+        let pick = |target_v: &str| -> Option<LocalModel> {
+            let mut candidates: Vec<&LocalModel> = all
+                .iter()
+                .filter(|m| !m.is_drafter)
+                .filter(|m| {
+                    let low = m.id.to_ascii_lowercase();
+                    if !low.contains("zen7") {
+                        return false;
                     }
-                    _ => false,
-                }
-            })
-            .collect();
-        // Prefer non-experimental / higher-recency flagship builds (e.g. `Zen7-35B-A3B-mlx-4bit-v6`).
-        candidates.sort_by(|a, b| {
-            let a_exp = a.id.to_ascii_lowercase().contains("-exp");
-            let b_exp = b.id.to_ascii_lowercase().contains("-exp");
-            a_exp.cmp(&b_exp).then_with(|| b.created.cmp(&a.created)).then_with(|| a.id.cmp(&b.id))
-        });
-        if let Some(best) = candidates.first() {
-            return Some((*best).clone());
+                    match target_v {
+                        "coder" => low.contains("zen7-coder"),
+                        "cyber" => low.contains("zen7-cyber"),
+                        "mini" => low.contains("zen7-mini"),
+                        "flagship" => {
+                            !low.contains("zen7-coder")
+                                && !low.contains("zen7-cyber")
+                                && !low.contains("zen7-mini")
+                                && !low.contains("zen7-nano")
+                        }
+                        _ => false,
+                    }
+                })
+                .collect();
+            candidates.sort_by(|a, b| {
+                let a_exp = a.id.to_ascii_lowercase().contains("-exp");
+                let b_exp = b.id.to_ascii_lowercase().contains("-exp");
+                a_exp.cmp(&b_exp).then_with(|| b.created.cmp(&a.created)).then_with(|| a.id.cmp(&b.id))
+            });
+            candidates.first().map(|m| (*m).clone())
+        };
+        if let Some(best) = pick(v) {
+            return Some(best);
+        }
+        if matches!(v, "coder" | "cyber") {
+            if let Some(flagship) = pick("flagship") {
+                return Some(flagship);
+            }
         }
     }
     None
@@ -598,8 +619,16 @@ fn scan_model_dir(
     let is_mlx_weights = is_mlx(base_id, dir, cfg.as_ref());
     let drafter = is_drafter_model(base_id, cfg.as_ref());
 
-    // Emit safetensors / MLX model entry if weights exist in this directory.
-    if has_safetensors && safetensors_bytes > 0 {
+    // Group sharded GGUFs (`model-Q4_K_M-00001-of-00002.gguf` + `00002-of-00002`)
+    // and companion PLE GGUFs (`Zen7-35B-A3B-Q4_K_M.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf`) into one entry.
+    let grouped_ggufs = group_sharded_ggufs(ggufs);
+    let has_ple_gguf_bundle = grouped_ggufs.len() == 1
+        && grouped_ggufs[0].1.contains(';')
+        && grouped_ggufs[0].1.to_ascii_uppercase().contains("-PLE-");
+
+    // Emit safetensors / MLX model entry if weights exist in this directory
+    // (skipping auxiliary loop/adapter safetensors when a full PLE GGUF bundle is the primary model).
+    if has_safetensors && safetensors_bytes > 0 && !has_ple_gguf_bundle {
         let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         if !seen_ids.contains(base_id) && !seen_paths.contains(&canon) {
             seen_ids.insert(base_id.to_string());
@@ -634,11 +663,9 @@ fn scan_model_dir(
         }
     }
 
-    // Group sharded GGUFs (`model-Q4_K_M-00001-of-00002.gguf` + `00002-of-00002`) into one entry.
-    let grouped_ggufs = group_sharded_ggufs(ggufs);
-    let single_gguf_only = grouped_ggufs.len() == 1 && !has_safetensors;
-    for (gpath, gsize) in grouped_ggufs {
-        let gfile = gpath.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let single_gguf_only = grouped_ggufs.len() == 1 && (!has_safetensors || has_ple_gguf_bundle);
+    for (gpath, gfile_spec, gsize) in grouped_ggufs {
+        let first_gfile = gfile_spec.split(';').next().unwrap_or(&gfile_spec);
         let canon = fs::canonicalize(&gpath).unwrap_or_else(|_| gpath.clone());
         if seen_paths.contains(&canon) {
             continue;
@@ -646,7 +673,7 @@ fn scan_model_dir(
         let gid = if single_gguf_only && !seen_ids.contains(base_id) {
             base_id.to_string()
         } else {
-            let stem = strip_gguf_shard_suffix(gfile.trim_end_matches(".gguf"));
+            let stem = strip_gguf_shard_suffix(first_gfile.trim_end_matches(".gguf"));
             if seen_ids.contains(stem) {
                 format!("{base_id}/{stem}")
             } else {
@@ -658,7 +685,7 @@ fn scan_model_dir(
         }
         seen_ids.insert(gid.clone());
         seen_paths.insert(canon);
-        let g_drafter = drafter || is_drafter_model(&gfile, cfg.as_ref());
+        let g_drafter = drafter || is_drafter_model(first_gfile, cfg.as_ref());
         out.push(LocalModel {
             id: gid.clone(),
             object: "model",
@@ -666,12 +693,12 @@ fn scan_model_dir(
             owned_by: owner_for(base_id, source),
             title: derive_title(&gid),
             path: dir.to_path_buf(),
-            gguf_file: Some(gfile.clone()),
+            gguf_file: Some(gfile_spec.clone()),
             repo: repo.clone(),
             format: "gguf",
-            model_type: infer_model_type(&gfile, cfg.as_ref(), has_vision_preproc),
+            model_type: infer_model_type(first_gfile, cfg.as_ref(), has_vision_preproc),
             architecture: arch.clone(),
-            quantization: infer_quantization(&gfile, cfg.as_ref()),
+            quantization: infer_quantization(first_gfile, cfg.as_ref()),
             size_bytes: gsize,
             source,
             runtime: default_runtime,
@@ -721,19 +748,46 @@ fn strip_gguf_shard_suffix(stem: &str) -> &str {
     stem
 }
 
-fn group_sharded_ggufs(mut ggufs: Vec<(PathBuf, u64)>) -> Vec<(PathBuf, u64)> {
+fn group_sharded_ggufs(mut ggufs: Vec<(PathBuf, u64)>) -> Vec<(PathBuf, String, u64)> {
     ggufs.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut groups: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+    let mut groups: BTreeMap<String, (PathBuf, Vec<String>, u64)> = BTreeMap::new();
     for (p, sz) in ggufs {
-        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
         let stem = fname.trim_end_matches(".gguf");
         let key = strip_gguf_shard_suffix(stem).to_string();
         groups
             .entry(key)
-            .and_modify(|(_, total)| *total = total.saturating_add(sz))
-            .or_insert((p, sz));
+            .and_modify(|(_, files, total)| {
+                files.push(fname.clone());
+                *total = total.saturating_add(sz);
+            })
+            .or_insert_with(|| (p, vec![fname], sz));
     }
-    groups.into_values().collect()
+    let collected: Vec<(PathBuf, Vec<String>, u64)> = groups.into_values().collect();
+    // Collapse primary + `-PLE-` companion GGUF pair (e.g. `Zen7-35B-A3B-Q4_K_M.gguf` + `Zen7-35B-A3B-PLE-Q8_0.gguf`)
+    // so `hanzo-engine` receives `-f <primary>;<ple>` in canonical load order.
+    if collected.len() == 2 {
+        let is_ple0 = collected[0].1.iter().any(|f| f.to_ascii_uppercase().contains("-PLE-"));
+        let is_ple1 = collected[1].1.iter().any(|f| f.to_ascii_uppercase().contains("-PLE-"));
+        if is_ple0 ^ is_ple1 {
+            let (prim, ple) = if is_ple0 {
+                (&collected[1], &collected[0])
+            } else {
+                (&collected[0], &collected[1])
+            };
+            let mut merged_files = prim.1.clone();
+            merged_files.extend(ple.1.clone());
+            return vec![(
+                prim.0.clone(),
+                merged_files.join(";"),
+                prim.2.saturating_add(ple.2),
+            )];
+        }
+    }
+    collected
+        .into_iter()
+        .map(|(p, files, sz)| (p, files.join(";"), sz))
+        .collect()
 }
 
 fn read_pull_meta_repo(dir: &Path) -> Option<String> {
@@ -1738,6 +1792,7 @@ mod tests {
 
         let found = discover_in_stores(&ModelStores {
             hanzo: hanzo_dir,
+            data_models: None,
             lmstudio: vec![lms_dir, lms_cache_dir],
             ollama: ollama_dir,
             omlx: vec![omlx_dir],
@@ -1881,6 +1936,7 @@ mod tests {
         // Completed fast model is immediately discoverable in `~/.hanzo/models` with canonical repo.
         let found = discover_in_stores(&ModelStores {
             hanzo: models_dir,
+            data_models: None,
             lmstudio: Vec::new(),
             ollama: PathBuf::new(),
             omlx: Vec::new(),

@@ -338,6 +338,11 @@ impl TasksWorker {
         ];
         if self.engine.port().is_some() {
             caps.push("engine.serve".to_string());
+            if let Some(m) = self.engine.active_model_id() {
+                if m.to_ascii_lowercase().contains("zen7") {
+                    caps.push("zen7.serve".to_string());
+                }
+            }
         }
         if self.cluster.is_ready() {
             caps.push("k3s.ready".to_string());
@@ -389,7 +394,12 @@ impl TasksWorker {
     }
 
     async fn sample_gpu_util(&self, enabled: bool) -> Option<f64> {
-        if !enabled || !self.hw.backends.iter().any(|b| b == "CUDA") {
+        if !enabled {
+            return None;
+        }
+        let has_cuda = self.hw.backends.iter().any(|b| b == "CUDA");
+        let has_rocm = self.hw.backends.iter().any(|b| b == "ROCM");
+        if !has_cuda && !has_rocm {
             return None;
         }
         if let Some((at, cached)) = *self.gpu_util_cache.lock().unwrap() {
@@ -397,24 +407,28 @@ impl TasksWorker {
                 return cached;
             }
         }
-        let out = tokio::time::timeout(
-            Duration::from_secs(2),
-            crate::proc::bg_tokio_cmd("nvidia-smi")
-                .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .filter(|o| o.status.success());
+        let parsed = if has_cuda {
+            let out = tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::proc::bg_tokio_cmd("nvidia-smi")
+                    .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .filter(|o| o.status.success());
 
-        let parsed = out.and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter_map(|l| l.trim().parse::<f64>().ok())
-                .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |m| m.max(v))))
-        });
+            out.and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| l.trim().parse::<f64>().ok())
+                    .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |m| m.max(v))))
+            })
+        } else {
+            hardware::read_rocm_gpu_busy_pct()
+        };
         *self.gpu_util_cache.lock().unwrap() = Some((Instant::now(), parsed));
         parsed
     }
@@ -469,6 +483,11 @@ impl TasksWorker {
             "memory": self.hw.memory_bytes,
             "gpus": self.hw.gpus,
             "backends": self.hw.backends,
+            "engine": {
+                "running": self.engine.port().is_some(),
+                "port": self.engine.port(),
+                "active_model": self.engine.active_model_id(),
+            },
             "busy": st.busy,
             "busy_reason": st.busy_reason,
             "gpu_util_pct": st.gpu_util_pct,
@@ -504,6 +523,7 @@ impl TasksWorker {
             "busy": st.busy,
             "busy_reason": st.busy_reason,
             "capabilities": self.capabilities(),
+            "active_model": self.engine.active_model_id(),
         })
     }
 
@@ -565,7 +585,8 @@ impl TasksWorker {
             reg["engine"] = json!({
                 "url": format!("http://127.0.0.1:{port}"),
                 "apis": ["openai"],
-                "status": "ready"
+                "status": "ready",
+                "model": self.engine.active_model_id(),
             });
         }
         reg

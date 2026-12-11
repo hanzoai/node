@@ -154,6 +154,7 @@ pub struct Hanzod {
     pub upstream: crate::cloud::Upstream,
     pub ledger: Arc<crate::ledger::Ledger>,
     pub tasks_worker: Arc<crate::tasks_worker::TasksWorker>,
+    pub engine: Option<Arc<crate::engine::Engine>>,
     pub mesh: Arc<crate::mesh::MeshFabric>,
     pub sync: Arc<crate::sync::SyncCore>,
     pub ha: Option<Arc<crate::ha::Ha>>,
@@ -223,12 +224,32 @@ impl Subsystem for Hanzod {
                     "GET" => {
                         let cfg = crate::inventory::InventoryConfig::from_env();
                         let ha_status = self.ha.as_ref().map(|h| h.status());
-                        let inv = crate::inventory::collect_inventory(
+                        let mut inv = crate::inventory::collect_inventory(
                             &cfg,
                             &local_hostname(),
                             ha_status,
                         )
                         .await;
+                        let worker = self.tasks_worker.status_json();
+                        inv["hardware"] = json!({
+                            "cpus": worker.get("cpus"),
+                            "cpu_model": worker.get("cpu_model"),
+                            "memory_bytes": worker.get("memory"),
+                            "gpus": worker.get("gpus"),
+                            "backends": worker.get("backends"),
+                            "gpu_util_pct": worker.get("gpu_util_pct"),
+                        });
+                        if let Some(ref eng) = self.engine {
+                            let port = eng.refresh_liveness().await;
+                            inv["engine"] = json!({
+                                "managed_by": "hanzod",
+                                "runtime": "hanzo-engine",
+                                "running": port.is_some(),
+                                "port": port,
+                                "active_model": eng.active_model_id(),
+                                "memory_admission": crate::memory_admission::snapshot().ok(),
+                            });
+                        }
                         Ok(Reply::Whole(Response::json(200, &inv)))
                     }
                     _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/inventory"))),
