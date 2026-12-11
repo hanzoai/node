@@ -1,0 +1,20 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, fix/ha-proxy-dedicated-rt]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  cicd:
+    uses: hanzoai/ci/.github/workflows/build.yml@v2
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    secrets: inherit
+    with:
+      mode: delegate
+      gates: build,smoke
