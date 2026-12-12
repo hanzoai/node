@@ -1,6 +1,6 @@
 [package]
 name = "hanzo-chain"
-version = "0.2.6"
+version = "0.2.7"
 edition.workspace = true
 description = "The Hanzo network validator"
 authors.workspace = true

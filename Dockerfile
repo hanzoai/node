@@ -26,17 +26,16 @@ COPY zap zap
 COPY vendor vendor
 
 # Locked, and the lockfile ships: a resolver left free to drift builds a tree
-# nobody ran.
-#
-# lux-node is a git dependency on a private repository, named by an ssh:// URL
-# that Cargo.lock records, so the credential arrives here and the URL is
-# rewritten rather than edited — editing it would invalidate the lock. The
-# secret is readable only by this command and lands in no layer. Without it
-# cargo stops at "failed to authenticate when downloading repository".
-RUN --mount=type=secret,id=gh_token \
-    export GIT_CONFIG_GLOBAL=/tmp/gitcred && \
-    tok=$(cat /run/secrets/gh_token) && \
-    printf '[url "https://x-access-token:%s@github.com/"]\n\tinsteadOf = https://github.com/\n\tinsteadOf = ssh://git@github.com/\n' "$tok" > "$GIT_CONFIG_GLOBAL" && \
+# nobody ran. lux-node and lux-evm are vendored; every remaining git dependency
+# is public. A gh_token secret, when given, is used for the fetch (rate limits)
+# through a rewrite rather than an edit, so the lock stays valid; it is
+# readable only by this command and lands in no layer.
+RUN --mount=type=secret,id=gh_token,required=false \
+    export GIT_CONFIG_GLOBAL=/tmp/gitcred && : > "$GIT_CONFIG_GLOBAL" && \
+    if [ -s /run/secrets/gh_token ]; then \
+      printf '[url "https://x-access-token:%s@github.com/"]\n\tinsteadOf = https://github.com/\n' "$(cat /run/secrets/gh_token)" > "$GIT_CONFIG_GLOBAL"; \
+    fi && \
+    git config --global --add url.https://github.com/.insteadOf ssh://git@github.com/ && \
     cargo build --release --locked -p hanzo-chain \
  && test -s target/release/hanzo-chain \
  && rm -f /tmp/gitcred
