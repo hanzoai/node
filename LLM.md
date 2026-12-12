@@ -36,19 +36,25 @@ Everything else — flags, keys, committee, mesh, the chain on disk, catch-up an
 JSON-RPC — is `lux_node::run`. The chain answers at `/v1/chain/hanzo` and
 `/v1/chain/hanzo/rpc`; the C-Chain name belongs to Lux alone.
 
-## Two numbers, not one
+## One number per network
 
-A validator joins a NETWORK. A transaction is signed against a CHAIN. They are
-different numbers and collapsing them is how a wallet and a validator come to
-disagree about what they are on — visible only after something has been signed
-for the wrong thing.
+A validator joins a NETWORK. A transaction is signed against a CHAIN. Each Hanzo
+network is a sovereign chain, so its network id IS its chain id (owner,
+2026-12-12): a wallet and a validator cannot disagree about which one they are on.
 
-    network id    1 mainnet     2 testnet     3 devnet
-    chain id      36963         36962         36964
+    network id = chain id    36963 mainnet     36962 testnet     36964 devnet
 
-The chain ids are LP-018's canonical map for this brand. The network ids are the
-network whose validator set carries the chain: an operator running `hanzod`
-holds a seat in that set and serves this chain on it.
+The chain ids are LP-018's canonical map for this brand.
+
+## Genesis
+
+`chain/genesis/build.py` builds `testnet.json` and `devnet.json` from
+`chain/genesis/inputs/` and writes `ACCOUNTING.md` and `accounting.json`;
+`build.py --check` fails when a committed genesis differs from a rebuild. AI is a
+fair launch: a 1T hard cap, all of it mined through PoAI, no premine. Genesis
+carries the governance predeploys (luxfi/standard poai-params) at zero AI, and
+testnet/devnet one TEST-ONLY faucet line each. Mainnet is built only once the
+replay ledger (`inputs/replay/`) arrives; `mainnet.json` is unchanged until then.
 
 The SDK's default ports are 9650 (RPC) and 9651 (mesh); a deployment passes
 `--rpc` and `--mesh`. The data directory is `~/.hanzod`.

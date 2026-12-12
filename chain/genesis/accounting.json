@@ -1,0 +1,162 @@
+{
+  "builder": "d79a704e59ce7dfb9b2add2405f8ee0e30f6a779953e98cf28e2c10271c8d9d6",
+  "inputs": {
+    "inputs/config.json": "1c0d7a1c3cafa42feb00dbb3fea2dabbc4ad25d8ef4e0584befd5d3683c5b369",
+    "inputs/header.json": "268c09cb5276d6c509e9106c6d3b6b000ec10e58b47720108942ae8d9942ae1b",
+    "inputs/networks.json": "b8230c300c809b30be027e216e643599a5ac9cb6c46da63d65609f3f0ee7034a",
+    "inputs/poai-params/hanzo-genesis-addresses.json": "3c3616fe2d6ac9858c8df54248d49d126bf8e94fc22c2c0e44912b4128aa8797",
+    "inputs/poai-params/hanzo-genesis-state.json": "a204a7fdc7f0a04e591984f596311683987dff7140f93f53e9c0d32b609476b2",
+    "inputs/source.json": "65aca2bd1f21780d1c1b8c308e47432d6ff9ef19e482011dc399f1fd9cece8eb"
+  },
+  "networks": {
+    "devnet": {
+      "allocations": [
+        {
+          "address": "0x0200000000000000000000000000000000000005",
+          "purpose": "warp precompile marker",
+          "wei": "0"
+        },
+        {
+          "address": "0x000000000000000000000000000000000000a100",
+          "purpose": "governance predeploy deployer",
+          "wei": "0"
+        },
+        {
+          "address": "0x0167d15ba5fafb7138047963ae17bada3b4a0a06",
+          "purpose": "governance predeploy WAI",
+          "wei": "0"
+        },
+        {
+          "address": "0x2ff919bef0b21db5f727c8b3689b3ef4a1b9a7a3",
+          "purpose": "governance predeploy xSI",
+          "wei": "0"
+        },
+        {
+          "address": "0x65ab6ab13aa15cf5f6be54c8659ae458b00fc82f",
+          "purpose": "governance predeploy AIMinter_WAI",
+          "wei": "0"
+        },
+        {
+          "address": "0x940fdfaef5707529f868c777352917850a5f7339",
+          "purpose": "governance predeploy Timelock",
+          "wei": "0"
+        },
+        {
+          "address": "0x97a6462572afbe1efb95e1ba45475b7417301621",
+          "purpose": "governance predeploy Governor",
+          "wei": "0"
+        },
+        {
+          "address": "0xdbcb89907934670b3f88efc815bc51ae0a132e1b",
+          "purpose": "governance predeploy veSI",
+          "wei": "0"
+        },
+        {
+          "address": "0xeaf28177c267b0c989e41c07794def7a6d8b62fc",
+          "purpose": "governance predeploy PoAIParams",
+          "wei": "0"
+        },
+        {
+          "address": "0xeec3aa8ab4656e06e1bd0824c2e2d33929973709",
+          "purpose": "governance predeploy SI",
+          "wei": "0"
+        },
+        {
+          "address": "0x0b53b4cecb1a11fff696cfaaac4907ecc5ca4f10",
+          "purpose": "TEST-ONLY faucet; mainnet never has one",
+          "wei": "10000000000000000000000"
+        }
+      ],
+      "chainId": 36964,
+      "file": "chain/genesis/devnet.json",
+      "genesisHash": "0x5337e3683663bcd6fbc3407e28154067d2d56d7b37c9c0d7848fa002330240b3",
+      "networkId": 36964,
+      "sha256": "f05a174bdc7b943e7ed95cdfa8600373627aeb345cb58caae91fa719d15ef805",
+      "stateRoot": "0x6e6bc9ef2e9edc0ceaaa6047708d44f23620b4b1af866777bcfff0c5bb6d727f",
+      "supply": {
+        "genesisSupplyWei": "10000000000000000000000",
+        "hardCapWei": "1000000000000000000000000000000",
+        "remainingMineableWei": "1000000000000000000000000000000",
+        "replayMintedWei": "0",
+        "testOnlyWei": "10000000000000000000000"
+      },
+      "timestamp": 1797120000
+    },
+    "mainnet": {
+      "held": "genesis supply is the replay ledger (inputs/replay/) \u2014 not yet delivered"
+    },
+    "testnet": {
+      "allocations": [
+        {
+          "address": "0x0200000000000000000000000000000000000005",
+          "purpose": "warp precompile marker",
+          "wei": "0"
+        },
+        {
+          "address": "0x000000000000000000000000000000000000a100",
+          "purpose": "governance predeploy deployer",
+          "wei": "0"
+        },
+        {
+          "address": "0x0167d15ba5fafb7138047963ae17bada3b4a0a06",
+          "purpose": "governance predeploy WAI",
+          "wei": "0"
+        },
+        {
+          "address": "0x2ff919bef0b21db5f727c8b3689b3ef4a1b9a7a3",
+          "purpose": "governance predeploy xSI",
+          "wei": "0"
+        },
+        {
+          "address": "0x65ab6ab13aa15cf5f6be54c8659ae458b00fc82f",
+          "purpose": "governance predeploy AIMinter_WAI",
+          "wei": "0"
+        },
+        {
+          "address": "0x940fdfaef5707529f868c777352917850a5f7339",
+          "purpose": "governance predeploy Timelock",
+          "wei": "0"
+        },
+        {
+          "address": "0x97a6462572afbe1efb95e1ba45475b7417301621",
+          "purpose": "governance predeploy Governor",
+          "wei": "0"
+        },
+        {
+          "address": "0xdbcb89907934670b3f88efc815bc51ae0a132e1b",
+          "purpose": "governance predeploy veSI",
+          "wei": "0"
+        },
+        {
+          "address": "0xeaf28177c267b0c989e41c07794def7a6d8b62fc",
+          "purpose": "governance predeploy PoAIParams",
+          "wei": "0"
+        },
+        {
+          "address": "0xeec3aa8ab4656e06e1bd0824c2e2d33929973709",
+          "purpose": "governance predeploy SI",
+          "wei": "0"
+        },
+        {
+          "address": "0xde965e1bbde0519c640826d660a94fa7a87d0017",
+          "purpose": "TEST-ONLY faucet; mainnet never has one",
+          "wei": "10000000000000000000000"
+        }
+      ],
+      "chainId": 36962,
+      "file": "chain/genesis/testnet.json",
+      "genesisHash": "0x3bba7e559281bd9fdfc932cf9556ff142677278269a3b04c5a3ca1456e6a29e3",
+      "networkId": 36962,
+      "sha256": "29c7f786a8ff053cbd3bd048a4967d0ff69a5792dbdb346fab8ec5de129243b2",
+      "stateRoot": "0x3fd9f0084aeec8df4247bdd45e2e3c84374abc6f22d4b0e91e46312ccc90898b",
+      "supply": {
+        "genesisSupplyWei": "10000000000000000000000",
+        "hardCapWei": "1000000000000000000000000000000",
+        "remainingMineableWei": "1000000000000000000000000000000",
+        "replayMintedWei": "0",
+        "testOnlyWei": "10000000000000000000000"
+      },
+      "timestamp": 1797120000
+    }
+  }
+}
