@@ -1,7 +1,53 @@
 {
-  "mainnet": {"chainId": 36963, "networkId": 36963, "held": "genesis supply is the replay ledger (inputs/replay/) — not yet delivered"},
-  "testnet": {"chainId": 36962, "networkId": 36962, "timestamp": 1797120000,
-              "faucet": {"address": "0xdE965E1Bbde0519c640826d660a94Fa7a87d0017", "amount_ai": "10000", "kms": "/faucet PRIVATE_KEY env testnet", "purpose": "TEST-ONLY faucet; mainnet never has one"}},
-  "devnet":  {"chainId": 36964, "networkId": 36964, "timestamp": 1797120000,
-              "faucet": {"address": "0x0B53B4ceCB1A11FFf696cfaAaC4907ECc5cA4f10", "amount_ai": "10000", "kms": "/faucet PRIVATE_KEY env devnet", "purpose": "TEST-ONLY faucet; mainnet never has one"}}
+  "mainnet": {
+    "chainId": 36963,
+    "networkId": 36963,
+    "held": "replay ledger is in inputs/replay/; mainnet waits for the claim contract, the KMS-held provider address and the Rust PoAI release"
+  },
+  "testnet": {
+    "chainId": 36962,
+    "networkId": 36962,
+    "timestamp": 1797120000,
+    "faucet": {
+      "address": "0xdE965E1Bbde0519c640826d660a94Fa7a87d0017",
+      "amount_ai": "10000",
+      "kms": "/faucet PRIVATE_KEY env testnet",
+      "purpose": "TEST-ONLY faucet; mainnet never has one"
+    },
+    "replay": {
+      "ledger": "inputs/replay/ (hanzoai/emission-replay feat/epoch-pool-model @ cc283e8, ledger/)",
+      "epochs": 85,
+      "claims": {
+        "address": "0x4c86029c07cdc56ec02e43057952af0571e6e7e2",
+        "label": "keccak256('hanzo.replay.claims.placeholder.v1')[12:] \u2014 no key, no code: replay user claims held until the claim contract lands (rehearsal)"
+      },
+      "provider": {
+        "address": "0xfec04beae54421a83ce53847efc5c4c33f45300d",
+        "label": "keccak256('hanzo.replay.provider.placeholder.v1')[12:] \u2014 no key: Hanzo provider share held until its KMS-held address is named (rehearsal)"
+      }
+    }
+  },
+  "devnet": {
+    "chainId": 36964,
+    "networkId": 36964,
+    "timestamp": 1797120000,
+    "faucet": {
+      "address": "0x0B53B4ceCB1A11FFf696cfaAaC4907ECc5cA4f10",
+      "amount_ai": "10000",
+      "kms": "/faucet PRIVATE_KEY env devnet",
+      "purpose": "TEST-ONLY faucet; mainnet never has one"
+    },
+    "replay": {
+      "ledger": "inputs/replay/ (hanzoai/emission-replay feat/epoch-pool-model @ cc283e8, ledger/)",
+      "epochs": 85,
+      "claims": {
+        "address": "0x4c86029c07cdc56ec02e43057952af0571e6e7e2",
+        "label": "keccak256('hanzo.replay.claims.placeholder.v1')[12:] \u2014 no key, no code: replay user claims held until the claim contract lands (rehearsal)"
+      },
+      "provider": {
+        "address": "0xfec04beae54421a83ce53847efc5c4c33f45300d",
+        "label": "keccak256('hanzo.replay.provider.placeholder.v1')[12:] \u2014 no key: Hanzo provider share held until its KMS-held address is named (rehearsal)"
+      }
+    }
+  }
 }
