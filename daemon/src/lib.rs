@@ -3,6 +3,7 @@
 
 //! In-process C-ABI library entry points for embedding `hanzod` inside iOS / mobile / desktop apps.
 
+mod app_services;
 mod auth;
 mod bot;
 mod catalog;
@@ -179,6 +180,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
                 let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
                 let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone());
+                let apps_sub = Arc::new(app_services::AppServices::new());
                 let subs: Vec<Arc<dyn table::Subsystem>> = vec![
                     Arc::new(routes::Platform {
                         table: table_cell.clone(),
@@ -208,6 +210,8 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     }),
                     reconcile::UniverseReconciler::new(ledger.clone()),
                     Arc::new(computer::Computer::new()),
+                    apps_sub.clone(),
+                    Arc::new(app_services::McpSub::new(apps_sub.clone())),
                     lifecycle_sub,
                     Arc::new(cloud::Cloud::new(pins.clone(), upstream)),
                     dev_sub,
@@ -262,6 +266,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     table: table.clone(),
                     verifier: Arc::new(auth::Verifier::new(origin)),
                     engine: engine.clone(),
+                    apps: apps_sub,
                 });
 
                 if let Ok(sock) = socket::bind().await {
@@ -367,9 +372,10 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "chain": if cfg!(feature = "embedded-chain") { "embedded" } else { "steward" },
             "engine": "managed",
             "cloud": true,
+            "apps": "dir+zip+mcp",
             "zap": true
         },
-        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/worker", "/v1/iam", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles"],
+        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/worker", "/v1/iam", "/v1/apps", "/v1/mcp", "/apps/{id}/", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles"],
     });
     match CString::new(payload.to_string()) {
         Ok(cs) => cs.into_raw(),
@@ -440,6 +446,7 @@ mod route_conformance_tests {
             mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
         let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
         let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone());
+        let apps_sub = Arc::new(app_services::AppServices::new());
 
         let subs: Vec<Arc<dyn table::Subsystem>> = vec![
             Arc::new(routes::Platform {
@@ -463,6 +470,8 @@ mod route_conformance_tests {
             Arc::new(sync::SyncSub { core: sync_core, ledger: ledger.clone() }),
             reconcile::UniverseReconciler::new(ledger.clone()),
             Arc::new(computer::Computer::new()),
+            apps_sub.clone(),
+            Arc::new(app_services::McpSub::new(apps_sub)),
             lifecycle_sub,
             Arc::new(cloud::Cloud::new(pins, upstream)),
             dev_sub,

@@ -150,6 +150,8 @@ impl Table {
             "sync",
             "reconcile",
             "computer",
+            "apps",
+            "mcp",
         ];
 
         let mut violations = Vec::new();

@@ -12,6 +12,7 @@
 //!
 //! Owns `<data>/hanzo/hanzod.zap.sock` (0600) and loopback view `127.0.0.1:3690`.
 
+mod app_services;
 mod auth;
 mod bot;
 mod catalog;
@@ -259,6 +260,7 @@ async fn run() -> std::io::Result<()> {
     let mesh_fabric = mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
     let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
     let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone());
+    let apps_sub = Arc::new(app_services::AppServices::new());
 
     let subs: Vec<Arc<dyn table::Subsystem>> = vec![
         Arc::new(routes::Platform {
@@ -289,6 +291,8 @@ async fn run() -> std::io::Result<()> {
         }),
         reconcile::UniverseReconciler::new(ledger.clone()),
         Arc::new(computer::Computer::new()),
+        apps_sub.clone(),
+        Arc::new(app_services::McpSub::new(apps_sub.clone())),
         lifecycle_sub,
         Arc::new(cloud::Cloud::new(pins.clone(), upstream)),
         dev_sub,
@@ -345,6 +349,7 @@ async fn run() -> std::io::Result<()> {
         table: table.clone(),
         verifier: Arc::new(auth::Verifier::new(origin)),
         engine: engine.clone(),
+        apps: apps_sub,
     });
 
     let sock = socket::bind().await?;
