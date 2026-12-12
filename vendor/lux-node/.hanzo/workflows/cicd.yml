@@ -1,0 +1,84 @@
+name: CI/CD
+# The one pipeline for luxd. It runs on our own runners against git.hanzo.ai;
+# there is no GitHub CI. Each architecture is built on a runner of that
+# architecture from the same commit, never emulated or cross-compiled.
+#
+#   gate ─→ build (linux-amd64 | linux-arm64) ─→ release (v* tags only)
+#
+# A job must name a label a registered runner carries, or the forge fails it
+# unstarted. Pull requests build and test; they publish nothing.
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: cicd-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  RUSTC_WRAPPER: ""
+  CARGO_BUILD_RUSTC_WRAPPER: ""
+
+jobs:
+  gate:
+    runs-on: [linux-any]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: fmt, clippy, tests
+        run: |
+          set -euo pipefail
+          . .hanzo/scripts/cargo-env.sh
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          # Suites that compare against Go's corpora (LUX_CONFORMANCE) are skipped
+          # here: a runner does not carry them.
+          cargo test --locked --lib -- --skip every_header_shape_go_reads_is_read_as_go_reads_it
+
+  build:
+    needs: gate
+    name: build linux-${{ matrix.arch }}
+    runs-on: ["linux-${{ matrix.arch }}"]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          [ "v$v" = "${{ github.ref_name }}" ] || { echo "::error::tag ${{ github.ref_name }} != Cargo.toml v$v"; exit 1; }
+      - name: Build and package
+        run: bash .hanzo/scripts/build.sh ${{ matrix.arch }}
+      - name: Publish to the draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: bash .hanzo/scripts/publish.sh dist/${{ matrix.arch }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: [linux-amd64]
+    steps:
+      - name: Publish the draft
+        env:
+          TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          api=https://api.github.com/repos/${{ github.repository }}
+          auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
+          id=$(curl -fsS "${auth[@]}" "$api/releases?per_page=100" | jq -r --arg t "${{ github.ref_name }}" 'first(.[]|select(.tag_name==$t)|.id)//empty')
+          [ -n "$id" ] || { echo "::error::no release for ${{ github.ref_name }}"; exit 1; }
+          curl -fsS -X PATCH "${auth[@]}" -d '{"draft":false}' "$api/releases/$id" | jq -r '"published \(.tag_name)"'

@@ -1,0 +1,48 @@
+name: CI/CD
+# lux-evm is a library: its release is its tag. The gate runs on every push and
+# pull request; a v* tag must match Cargo.toml. Nothing is published from a PR.
+#
+#   gate ─→ tag (v* tags only)
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: cicd-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: [linux-any]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: fmt, clippy, tests, shared PoAI vectors
+        run: |
+          set -euo pipefail
+          . .hanzo/scripts/cargo-env.sh
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          # The header/genesis suites compare against Go's corpus (LUX_VECTORS), which
+          # a runner does not carry; the lib, gate and PoAI conformance suites run here.
+          cargo test --locked --lib
+          cargo test --locked --test gate --test poai_vectors
+
+  tag:
+    needs: gate
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: [linux-any]
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Tag matches Cargo.toml
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          [ "v$v" = "${{ github.ref_name }}" ] || { echo "::error::tag ${{ github.ref_name }} != Cargo.toml v$v"; exit 1; }

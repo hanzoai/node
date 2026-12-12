@@ -1,6 +1,6 @@
 [package]
 name = "lux-node"
-version = "0.2.2"
+version = "0.2.5"
 edition = "2021"
 description = "A running Lux consensus node in Rust — a validator mesh over ZAP, driving the finality rule"
 license-file = "LICENSE"
@@ -29,12 +29,12 @@ lux-consensus = "1.23.1"
 # the same domain tag — a second BLS in one process is a second network.
 blst = "0.3"
 
-# The EVM, at one release: lux-evm 0.1.2, the header rule Go derives. The node
+# The EVM, at one release: lux-evm 0.1.6, the header rule Go derives. The node
 # and the chain it runs move together, so the pin is what says which chain this
 # node is: two nodes on one network resolve the same one or they do not agree
 # about what a block means. A pin is also what lets a downstream network take
 # this crate as a dependency instead of a path.
-lux-evm = { git = "ssh://git@github.com/lux-rs/evm.git", tag = "v0.1.2" }
+lux-evm = { git = "ssh://git@github.com/lux-rs/evm.git", tag = "v0.1.6" }
 
 # The encodings a chain is defined over, named here so this crate can say
 # `Address` and `B256` without going through the EVM for them.
@@ -91,7 +91,9 @@ bs58 = "0.5"
 
 # JSON-RPC is a boundary, and a hand-written parser at a boundary is a
 # vulnerability with a schedule. serde_json is the one that is already in this
-# workspace's tree.
+# workspace's tree; serde's traits read a document member by member, as Go
+# reads one (`document`).
+serde = "1"
 serde_json = "1"
 
 # Signals, and `flock`. `SIGTERM` has to reach a flag the loops can read, and a

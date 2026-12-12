@@ -1890,20 +1890,22 @@ dependencies = [
 
 [[package]]
 name = "lux-evm"
-version = "0.1.2"
-source = "git+ssh://git@github.com/lux-rs/evm.git?tag=v0.1.2#1f54eeec53b24887c349c89d73347c8e4ab59cad"
+version = "0.1.6"
+source = "git+ssh://git@github.com/lux-rs/evm.git?tag=v0.1.6#debbce1d1a384b94d7b31df9deaef739894048e5"
 dependencies = [
  "alloy-consensus",
  "alloy-eips 2.4.1",
  "alloy-primitives",
  "alloy-rlp",
  "alloy-trie",
+ "ml-dsa",
  "revm",
+ "sha3 0.10.9",
 ]
 
 [[package]]
 name = "lux-node"
-version = "0.2.2"
+version = "0.2.5"
 dependencies = [
  "alloy-consensus",
  "alloy-eips 2.4.1",
@@ -1923,6 +1925,7 @@ dependencies = [
  "revm",
  "ripemd",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "sha3 0.10.9",
@@ -1941,6 +1944,7 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "add6b9d92e496f16f4526d68ff29da1483aba4b119baeab8bed3b9e3544a6f3d"
 dependencies = [
+ "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
  "hybrid-array",
