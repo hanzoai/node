@@ -9,6 +9,8 @@ balance. What genesis does carry:
   - the governance predeploys (luxfi/standard poai-params): Timelock, Governor,
     PoAIParams, WAI, SI, xSI, veSI, AIMinter — code and storage, zero AI;
   - the warp precompile marker every Lux-family chain carries;
+  - Proof-of-AI (`aiMiningConfig`, HIP-1479): the A-chain and the attester
+    set whose quorum signs every mined credit — the only way AI is issued;
   - on testnet and devnet only, one TEST-ONLY faucet line;
   - on mainnet, the replay ledger's lines (inputs/replay/), which are mined
     supply. Until they arrive mainnet is not built.
@@ -108,6 +110,31 @@ def build(name, net):
             lines.append((a, f"{label} — {who['label']}", wei))
         replay_wei = claims_wei + provider_wei
 
+    poai = net.get("poai")
+    if poai:
+        # Proof-of-AI (HIP-1479) at 0x0300..00, in Go's ai.Config shape: the
+        # activation under `upgrade`, the A-chain it trusts, and the ML-DSA-65
+        # attester set whose more-than-two-thirds quorum signs every credit.
+        keys = load(IN / poai["attesters"])
+        n, t = len(keys), poai["threshold"]
+        if n < 1 or len(set(keys)) != n or any(len(bytes.fromhex(k[2:])) != 1952 for k in keys):
+            raise SystemExit(f"{name}: attesters must be distinct ML-DSA-65 public keys")
+        if 3 * t <= 2 * n or t > n:
+            raise SystemExit(f"{name}: threshold {t} of {n} is not more than two thirds")
+        if len(bytes.fromhex(poai["aChainId"][2:])) != 32:
+            raise SystemExit(f"{name}: aChainId is not 32 bytes")
+        config["aiMiningConfig"] = {
+            "upgrade": {"blockTimestamp": 0},
+            "chainId": net["chainId"],
+            "networkId": net["networkId"],
+            "aChainId": poai["aChainId"],
+            "generation": poai["generation"],
+            "attesters": keys,
+            "threshold": t,
+            "asset": "native",
+            "genesisStart": poai["genesisStart"],
+        }
+
     doc["alloc"] = alloc
     supply = sum(w for _, _, w in lines)
     test = sum(w for a, p, w in lines if p.startswith("TEST-ONLY"))
@@ -125,6 +152,11 @@ def build(name, net):
         table.update(claimsRoot=summ["merkle"]["root"], epochsRoot=summ["merkle"]["epochs_root"],
                      genesisEmissionRoot=summ["merkle"]["genesis_emission_root"], replayEpochs=str(rp["epochs"]),
                      era0CapWei=str(HARD_CAP // 2), era0UsedWei=str(replay_wei), era0RemainingWei=str(HARD_CAP // 2 - replay_wei))
+    if poai:
+        m = config["aiMiningConfig"]
+        table.update(poaiAChainId=m["aChainId"], poaiGeneration=str(m["generation"]),
+                     poaiAttesters=str(len(m["attesters"])), poaiThreshold=str(m["threshold"]),
+                     poaiGenesisStart=str(m["genesisStart"]))
     return doc, lines, table
 
 
