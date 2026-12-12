@@ -156,6 +156,8 @@ pub struct HaWriterLease {
     pub ip: String,
     pub epoch: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub highest_epoch: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ttl_seconds: u64,
     pub expires_at: String,
     pub updated_at: String,
@@ -172,6 +174,10 @@ impl HaWriterLease {
         String::new()
     }
 
+    pub fn monotonic_floor(&self) -> u64 {
+        self.highest_epoch.max(self.epoch).max(1)
+    }
+
     pub fn is_expired(&self, now: SystemTime) -> bool {
         match parse_rfc3339_utc(&self.expires_at) {
             Some(exp) => now >= exp,
@@ -186,6 +192,7 @@ pub enum DataServiceProbe {
     PgSsl,
     KvSentinelOrRole,
     DatastorePing,
+    S3MasterQuorum,
     HttpHealth { path: String },
     Tcp,
 }
@@ -196,6 +203,7 @@ impl DataServiceProbe {
             Self::PgSsl => "pg_ssl".to_string(),
             Self::KvSentinelOrRole => "kv_sentinel_or_role".to_string(),
             Self::DatastorePing => "datastore_ping".to_string(),
+            Self::S3MasterQuorum => "s3_master_quorum".to_string(),
             Self::HttpHealth { path } => format!("http:{path}"),
             Self::Tcp => "tcp".to_string(),
         }
@@ -246,6 +254,18 @@ pub struct HaServiceMember {
     pub node: String,
     pub addr: String,
     pub healthy: bool,
+    #[serde(default)]
+    pub reachable: bool,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub replication_healthy: bool,
+    #[serde(default)]
+    pub writer_eligible: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub fencing_epoch: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub eligibility_reason: String,
     #[serde(default)]
     pub is_master: bool,
 }
@@ -316,6 +336,7 @@ fn parse_probe_spec(raw: &str) -> DataServiceProbe {
         "pg" | "pg_ssl" | "postgres" => DataServiceProbe::PgSsl,
         "kv" | "redis" | "resp" => DataServiceProbe::KvSentinelOrRole,
         "datastore" | "datastore_ping" | "ping" => DataServiceProbe::DatastorePing,
+        "s3" | "s3_master" | "s3_master_quorum" => DataServiceProbe::S3MasterQuorum,
         "http" => DataServiceProbe::HttpHealth {
             path: "/health".to_string(),
         },
@@ -343,7 +364,14 @@ where
         .map(|s| parse_peers_with_default_port(&s, 8090))
         .unwrap_or_else(|| peers_with_port(base_peers, 8090));
 
+    // Keep Datastore and Base fail-closed until native replication and writer fencing are active.
     let datastore_auto_elect = non_empty(env_fn("HANZO_HA_DATASTORE_AUTO_ELECT"))
+        .map(|v| parse_bool_str(&v))
+        .unwrap_or(false);
+    let base_auto_elect = non_empty(env_fn("HANZO_HA_BASE_AUTO_ELECT"))
+        .map(|v| parse_bool_str(&v))
+        .unwrap_or(false);
+    let s3_auto_elect = non_empty(env_fn("HANZO_HA_S3_AUTO_ELECT"))
         .map(|v| parse_bool_str(&v))
         .unwrap_or(true);
 
@@ -392,10 +420,8 @@ where
             mode: "pinned_writer".to_string(),
             default_port: 9000,
             ingress_port: 9005,
-            probe: DataServiceProbe::HttpHealth {
-                path: "/healthz".to_string(),
-            },
-            auto_elect: true,
+            probe: DataServiceProbe::S3MasterQuorum,
+            auto_elect: s3_auto_elect,
             pinned_writer: non_empty(env_fn("HANZO_HA_S3_WRITER")),
             peers: s3_peers,
         },
@@ -405,11 +431,12 @@ where
             lease_key: CANONICAL_BASE_WRITER_KEY.to_string(),
             mode: "pinned_writer".to_string(),
             default_port: 8090,
-            ingress_port: 8095,
+            // :8095/:8096 are occupied by hanzo-status on DGX/EVO; :8097 is free fleet-wide.
+            ingress_port: 8097,
             probe: DataServiceProbe::HttpHealth {
                 path: "/api/health".to_string(),
             },
-            auto_elect: true,
+            auto_elect: base_auto_elect,
             pinned_writer: non_empty(env_fn("HANZO_HA_BASE_WRITER")),
             peers: base_svc_peers,
         },
@@ -442,6 +469,10 @@ where
                 .map(|s| parse_peers_with_default_port(&s, port))
                 .unwrap_or_else(|| peers_with_port(base_peers, port));
             let pinned = non_empty(env_fn(&format!("HANZO_HA_{upper}_WRITER")));
+            let auto_elect = matches!(
+                probe,
+                DataServiceProbe::KvSentinelOrRole | DataServiceProbe::S3MasterQuorum
+            );
             seen.insert(name.clone());
             services.push(DataServiceSpec {
                 domain: format!("data.{name}"),
@@ -450,7 +481,7 @@ where
                 default_port: port,
                 ingress_port,
                 probe,
-                auto_elect: true,
+                auto_elect,
                 pinned_writer: pinned,
                 peers: svc_peers,
                 name,
@@ -574,6 +605,11 @@ pub async fn reconcile_once(cfg: &LeaseCoordinatorConfig, backend: &Arc<dyn Stor
 struct PeerProbeOutcome {
     peer: NodePeer,
     healthy: bool,
+    reachable: bool,
+    ready: bool,
+    replication_healthy: bool,
+    writer_eligible: bool,
+    eligibility_reason: String,
     is_master: bool,
 }
 
@@ -589,6 +625,11 @@ async fn probe_peers(cfg: &LeaseCoordinatorConfig, svc: &DataServiceSpec) -> Vec
                     out.push(PeerProbeOutcome {
                         peer: p.clone(),
                         healthy: true,
+                        reachable: true,
+                        ready: true,
+                        replication_healthy: true,
+                        writer_eligible: true,
+                        eligibility_reason: "kv_sentinel_master".to_string(),
                         is_master: true,
                     });
                 } else {
@@ -596,6 +637,15 @@ async fn probe_peers(cfg: &LeaseCoordinatorConfig, svc: &DataServiceSpec) -> Vec
                     out.push(PeerProbeOutcome {
                         peer: p.clone(),
                         healthy: h,
+                        reachable: h,
+                        ready: h,
+                        replication_healthy: h,
+                        writer_eligible: false,
+                        eligibility_reason: if h {
+                            "kv_replica_not_master".to_string()
+                        } else {
+                            "kv_unreachable".to_string()
+                        },
                         is_master: false,
                     });
                 }
@@ -618,6 +668,11 @@ async fn probe_peers(cfg: &LeaseCoordinatorConfig, svc: &DataServiceSpec) -> Vec
                         pg_port: p_port,
                     },
                     healthy: true,
+                    reachable: true,
+                    ready: true,
+                    replication_healthy: true,
+                    writer_eligible: true,
+                    eligibility_reason: "kv_sentinel_master".to_string(),
                     is_master: true,
                 });
             }
@@ -625,26 +680,131 @@ async fn probe_peers(cfg: &LeaseCoordinatorConfig, svc: &DataServiceSpec) -> Vec
         }
     }
 
-    let mut handles = Vec::with_capacity(svc.peers.len());
+    let peer_count = svc.peers.len();
+    let mut handles = Vec::with_capacity(peer_count);
     for peer in svc.peers.iter().cloned() {
         let probe = svc.probe.clone();
         handles.push(tokio::spawn(async move {
             let addr = peer.addr();
-            let (healthy, is_master) = match &probe {
-                DataServiceProbe::PgSsl => (probe_pg_ssl(&addr).await, false),
+            match &probe {
+                DataServiceProbe::PgSsl => {
+                    let ok = probe_pg_ssl(&addr).await;
+                    PeerProbeOutcome {
+                        peer,
+                        healthy: ok,
+                        reachable: ok,
+                        ready: ok,
+                        replication_healthy: false,
+                        writer_eligible: false,
+                        eligibility_reason: if ok {
+                            "sql_fail_closed_requires_seeded_replication_lease".to_string()
+                        } else {
+                            "sql_unreachable".to_string()
+                        },
+                        is_master: false,
+                    }
+                }
                 DataServiceProbe::KvSentinelOrRole => match probe_kv_role(&addr).await {
-                    KvRoleStatus::Master => (true, true),
-                    KvRoleStatus::Replica => (true, false),
-                    KvRoleStatus::Down => (false, false),
+                    KvRoleStatus::Master => PeerProbeOutcome {
+                        peer,
+                        healthy: true,
+                        reachable: true,
+                        ready: true,
+                        replication_healthy: true,
+                        writer_eligible: true,
+                        eligibility_reason: "kv_role_master".to_string(),
+                        is_master: true,
+                    },
+                    KvRoleStatus::Replica => PeerProbeOutcome {
+                        peer,
+                        healthy: true,
+                        reachable: true,
+                        ready: true,
+                        replication_healthy: true,
+                        writer_eligible: false,
+                        eligibility_reason: "kv_replica_not_master".to_string(),
+                        is_master: false,
+                    },
+                    KvRoleStatus::Down => PeerProbeOutcome {
+                        peer,
+                        healthy: false,
+                        reachable: false,
+                        ready: false,
+                        replication_healthy: false,
+                        writer_eligible: false,
+                        eligibility_reason: "kv_unreachable".to_string(),
+                        is_master: false,
+                    },
                 },
-                DataServiceProbe::DatastorePing => (probe_datastore_ping(&addr).await, false),
-                DataServiceProbe::HttpHealth { path } => (probe_http_or_tcp(&addr, path).await, false),
-                DataServiceProbe::Tcp => (probe_tcp(&addr).await, false),
-            };
-            PeerProbeOutcome {
-                peer,
-                healthy,
-                is_master,
+                DataServiceProbe::DatastorePing => {
+                    let (reachable, ready) = probe_datastore_ping_status(&addr).await;
+                    PeerProbeOutcome {
+                        peer,
+                        healthy: ready,
+                        reachable,
+                        ready,
+                        replication_healthy: false,
+                        // HTTP /ping verifies reachability only, never writer or replication safety.
+                        writer_eligible: false,
+                        eligibility_reason: if ready {
+                            "datastore_ping_reachability_only_no_replication_fence".to_string()
+                        } else if reachable {
+                            "datastore_http_unhealthy".to_string()
+                        } else {
+                            "datastore_unreachable".to_string()
+                        },
+                        is_master: false,
+                    }
+                }
+                DataServiceProbe::S3MasterQuorum => {
+                    let s3 = probe_s3_master(&addr, peer_count).await;
+                    PeerProbeOutcome {
+                        peer,
+                        healthy: s3.ready,
+                        reachable: s3.reachable,
+                        ready: s3.ready,
+                        replication_healthy: s3.replication_healthy,
+                        writer_eligible: s3.writer_eligible,
+                        eligibility_reason: s3.reason,
+                        is_master: s3.is_master,
+                    }
+                }
+                DataServiceProbe::HttpHealth { path } => {
+                    let (reachable, ready) = probe_http_status(&addr, path).await;
+                    PeerProbeOutcome {
+                        peer,
+                        healthy: ready,
+                        reachable,
+                        ready,
+                        replication_healthy: false,
+                        writer_eligible: false,
+                        eligibility_reason: if ready {
+                            "http_health_reachability_only".to_string()
+                        } else if reachable {
+                            "http_health_unhealthy".to_string()
+                        } else {
+                            "http_unreachable".to_string()
+                        },
+                        is_master: false,
+                    }
+                }
+                DataServiceProbe::Tcp => {
+                    let ok = probe_tcp(&addr).await;
+                    PeerProbeOutcome {
+                        peer,
+                        healthy: ok,
+                        reachable: ok,
+                        ready: ok,
+                        replication_healthy: false,
+                        writer_eligible: false,
+                        eligibility_reason: if ok {
+                            "tcp_reachability_only".to_string()
+                        } else {
+                            "tcp_unreachable".to_string()
+                        },
+                        is_master: false,
+                    }
+                }
             }
         }));
     }
@@ -666,18 +826,15 @@ fn select_candidate<'a>(
     if let Some(ref pin) = svc.pinned_writer {
         return outcomes
             .iter()
-            .find(|o| o.healthy && (o.peer.name == *pin || o.peer.ip == *pin || o.peer.addr() == *pin));
+            .find(|o| o.reachable && o.ready && (o.peer.name == *pin || o.peer.ip == *pin || o.peer.addr() == *pin));
     }
-    if matches!(svc.probe, DataServiceProbe::KvSentinelOrRole) {
-        if let Some(m) = outcomes.iter().find(|o| o.healthy && o.is_master && o.peer.name == cfg.node_id) {
-            return Some(m);
-        }
-        return outcomes.iter().find(|o| o.healthy && o.is_master);
-    }
-    if let Some(self_peer) = outcomes.iter().find(|o| o.healthy && o.peer.name == cfg.node_id) {
+    if let Some(self_peer) = outcomes
+        .iter()
+        .find(|o| o.writer_eligible && o.peer.name == cfg.node_id)
+    {
         return Some(self_peer);
     }
-    outcomes.iter().find(|o| o.healthy)
+    outcomes.iter().find(|o| o.writer_eligible)
 }
 
 pub async fn reconcile_dataservice(
@@ -705,6 +862,7 @@ pub async fn reconcile_dataservice(
                         addr: cand.peer.addr(),
                         ip: cand.peer.ip.clone(),
                         epoch: 1,
+                        highest_epoch: 1,
                         ttl_seconds: cfg.lease_ttl.as_secs(),
                         updated_at: system_time_to_rfc3339(now),
                         expires_at: system_time_to_rfc3339(now + cfg.lease_ttl),
@@ -739,6 +897,8 @@ pub async fn reconcile_dataservice(
                     .map(|o| {
                         if matches!(svc.probe, DataServiceProbe::KvSentinelOrRole) {
                             o.healthy && (o.is_master || cfg.sentinels.is_empty() && !outcomes.iter().any(|x| x.is_master))
+                        } else if matches!(svc.probe, DataServiceProbe::S3MasterQuorum) {
+                            o.healthy && (o.is_master || !outcomes.iter().any(|x| x.is_master))
                         } else {
                             o.healthy
                         }
@@ -747,15 +907,18 @@ pub async fn reconcile_dataservice(
 
                 // Never preempt an unexpired lease held by another healthy node.
                 // Take over only when expired, current holder is unhealthy (and cannot serve),
-                // or Sentinel/ROLE reports a new authoritative master for KV.
-                let new_kv_master = matches!(svc.probe, DataServiceProbe::KvSentinelOrRole)
-                    && candidate
-                        .map(|c| c.peer.addr() != cur.effective_addr(svc.default_port))
-                        .unwrap_or(false);
-                let holder_healthy_unexpired = !expired && cur_healthy && !new_kv_master;
+                // or Sentinel/ROLE reports a new authoritative master for KV/S3.
+                let new_authoritative_master = matches!(
+                    svc.probe,
+                    DataServiceProbe::KvSentinelOrRole | DataServiceProbe::S3MasterQuorum
+                ) && candidate
+                    .map(|c| c.is_master && c.peer.addr() != cur.effective_addr(svc.default_port))
+                    .unwrap_or(false);
+                let holder_healthy_unexpired = !expired && cur_healthy && !new_authoritative_master;
+                let floor = cur.monotonic_floor();
 
                 if holder_healthy_unexpired {
-                    if (is_owner || needs_schema_upgrade) && cur.node == cfg.node_id || needs_schema_upgrade {
+                    if is_owner || needs_schema_upgrade {
                         let desired_addr = cur_outcome
                             .map(|o| o.peer.addr())
                             .unwrap_or_else(|| cur.effective_addr(svc.default_port));
@@ -765,7 +928,8 @@ pub async fn reconcile_dataservice(
                                 node: cur.node.clone(),
                                 addr: desired_addr,
                                 ip: cur.ip.clone(),
-                                epoch: cur.epoch.max(1),
+                                epoch: cur.epoch.max(floor),
+                                highest_epoch: floor,
                                 ttl_seconds: cfg.lease_ttl.as_secs(),
                                 updated_at: system_time_to_rfc3339(now),
                                 expires_at: system_time_to_rfc3339(now + cfg.lease_ttl),
@@ -785,9 +949,9 @@ pub async fn reconcile_dataservice(
                         let master_changed = cand.peer.name != cur.node
                             || cand.peer.addr() != cur.effective_addr(svc.default_port);
                         let next_epoch = if expired || master_changed {
-                            cur.epoch.saturating_add(1).max(1)
+                            floor.saturating_add(1)
                         } else {
-                            cur.epoch.max(1)
+                            floor
                         };
                         let updated = HaWriterLease {
                             key: svc.lease_key.clone(),
@@ -795,6 +959,7 @@ pub async fn reconcile_dataservice(
                             addr: cand.peer.addr(),
                             ip: cand.peer.ip.clone(),
                             epoch: next_epoch,
+                            highest_epoch: next_epoch.max(floor),
                             ttl_seconds: cfg.lease_ttl.as_secs(),
                             updated_at: system_time_to_rfc3339(now),
                             expires_at: system_time_to_rfc3339(now + cfg.lease_ttl),
@@ -809,17 +974,18 @@ pub async fn reconcile_dataservice(
                         }
                     }
                 } else if expired && cur_healthy {
-                    // auto_elect == false (fail-closed SQL semantics): renew only if current writer is healthy.
+                    // auto_elect == false (fail-closed SQL/Datastore/Base semantics): renew only if current writer is healthy.
                     let desired_addr = cur_outcome
                         .map(|o| o.peer.addr())
                         .unwrap_or_else(|| cur.effective_addr(svc.default_port));
-                    if !desired_addr.is_empty() && (is_owner || expired) {
+                    if !desired_addr.is_empty() {
                         let updated = HaWriterLease {
                             key: svc.lease_key.clone(),
                             node: cur.node.clone(),
                             addr: desired_addr,
                             ip: cur.ip.clone(),
-                            epoch: cur.epoch.max(1),
+                            epoch: cur.epoch.max(floor),
+                            highest_epoch: floor,
                             ttl_seconds: cfg.lease_ttl.as_secs(),
                             updated_at: system_time_to_rfc3339(now),
                             expires_at: system_time_to_rfc3339(now + cfg.lease_ttl),
@@ -861,17 +1027,29 @@ async fn publish_service_descriptor(
     backend: &Arc<dyn StorageBackend>,
     now: SystemTime,
 ) -> Result<(), BackendError> {
+    let fencing_epoch = active_writer
+        .as_ref()
+        .map(HaWriterLease::monotonic_floor)
+        .unwrap_or(0);
     let members: Vec<HaServiceMember> = outcomes
         .iter()
-        .map(|o| HaServiceMember {
-            node: o.peer.name.clone(),
-            addr: o.peer.addr(),
-            healthy: o.healthy,
-            is_master: o.is_master
-                || active_writer
-                    .as_ref()
-                    .map(|w| w.node == o.peer.name || w.addr == o.peer.addr())
-                    .unwrap_or(false),
+        .map(|o| {
+            let is_lease_holder = active_writer
+                .as_ref()
+                .map(|w| w.node == o.peer.name || w.addr == o.peer.addr())
+                .unwrap_or(false);
+            HaServiceMember {
+                node: o.peer.name.clone(),
+                addr: o.peer.addr(),
+                healthy: o.healthy,
+                reachable: o.reachable,
+                ready: o.ready,
+                replication_healthy: o.replication_healthy,
+                writer_eligible: o.writer_eligible,
+                fencing_epoch: if is_lease_holder { fencing_epoch } else { 0 },
+                eligibility_reason: o.eligibility_reason.clone(),
+                is_master: o.is_master || is_lease_holder,
+            }
         })
         .collect();
     let healthy_members = members.iter().filter(|m| m.healthy).count();
@@ -987,12 +1165,14 @@ pub async fn reconcile_pg_writer(
         return Ok(());
     }
 
+    let floor = cur.monotonic_floor();
     let updated = HaWriterLease {
         key: CANONICAL_PG_WRITER_KEY.to_string(),
         node: cur.node.clone(),
         addr: desired_addr,
         ip: cur.ip.clone(),
-        epoch: cur.epoch.max(1),
+        epoch: cur.epoch.max(floor),
+        highest_epoch: floor,
         ttl_seconds: cfg.lease_ttl.as_secs(),
         updated_at: system_time_to_rfc3339(now),
         expires_at: system_time_to_rfc3339(now + cfg.lease_ttl),
@@ -1086,74 +1266,162 @@ async fn probe_kv_role(addr: &str) -> KvRoleStatus {
     }
 }
 
-async fn probe_datastore_ping(addr: &str) -> bool {
-    let Ok(Ok(mut stream)) =
-        tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await
-    else {
-        return false;
-    };
-    let req = format!(
-        "GET /ping HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-    );
-    if stream.write_all(req.as_bytes()).await.is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 512];
-    let Ok(Ok(n)) = tokio::time::timeout(PROBE_TIMEOUT, stream.read(&mut buf)).await else {
-        return false;
-    };
-    if n == 0 {
-        return false;
-    }
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    let status_ok = resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200");
-    let body_ok = resp
-        .split("\r\n\r\n")
-        .nth(1)
-        .map(|b| b.trim_start().starts_with("Ok."))
-        .unwrap_or(false);
-    status_ok && body_ok
+struct S3ProbeOutcome {
+    reachable: bool,
+    ready: bool,
+    replication_healthy: bool,
+    writer_eligible: bool,
+    is_master: bool,
+    reason: String,
 }
 
-async fn probe_http_or_tcp(addr: &str, path: &str) -> bool {
+async fn probe_http_get(addr: &str, path: &str) -> (bool, Option<u16>, Option<String>) {
     let Ok(Ok(mut stream)) =
         tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await
     else {
-        return false;
+        return (false, None, None);
     };
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).await.is_err() {
-        return false;
+        return (true, None, None);
     }
-    let mut buf = [0u8; 256];
-    match tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => {
-            let line = String::from_utf8_lossy(&buf[..n]);
-            if let Some(status_line) = line.lines().next() {
-                if status_line.starts_with("HTTP/") {
-                    let code = status_line
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .unwrap_or(0);
-                    if (200..400).contains(&code) {
-                        return true;
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    loop {
+        if total >= buf.len() {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf[total..])).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                total += n;
+                let s = String::from_utf8_lossy(&buf[..total]);
+                if let Some((hdr, body)) = s.split_once("\r\n\r\n") {
+                    // Stop early if Content-Length is already satisfied or body looks complete.
+                    let has_len = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        });
+                    if let Some(len) = has_len {
+                        if body.len() >= len {
+                            break;
+                        }
+                    } else if total >= 512 {
+                        break;
                     }
-                    if code >= 500 {
-                        return false;
-                    }
-                    // 404/405: HTTP listener is alive even if custom health path differs.
-                    return true;
                 }
             }
-            // Non-HTTP peer responded after TCP connect: treat TCP accept as healthy.
-            true
+            _ => break,
         }
-        // TCP handshake succeeded; fall back to TCP liveness when peer stays silent.
-        _ => true,
     }
+    if total == 0 {
+        return (true, None, None);
+    }
+    let resp = String::from_utf8_lossy(&buf[..total]);
+    let status = resp
+        .lines()
+        .next()
+        .filter(|l| l.starts_with("HTTP/"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok());
+    let body = resp.split_once("\r\n\r\n").map(|(_, b)| b.to_string());
+    (true, status, body)
+}
+
+async fn probe_datastore_ping_status(addr: &str) -> (bool, bool) {
+    let (reachable, status, body) = probe_http_get(addr, "/ping").await;
+    if !reachable {
+        return (false, false);
+    }
+    let status_ok = matches!(status, Some(200));
+    let body_ok = body
+        .as_deref()
+        .map(|b| b.trim_start().starts_with("Ok."))
+        .unwrap_or(false);
+    (true, status_ok && body_ok)
+}
+
+async fn probe_s3_master(addr: &str, peer_count: usize) -> S3ProbeOutcome {
+    let (reachable, filer_status, _) = probe_http_get(addr, "/healthz").await;
+    let master_addr = match addr.rsplit_once(':') {
+        Some((host, port)) if port == "9000" => format!("{host}:9333"),
+        _ => addr.to_string(),
+    };
+    let (m_reach, m_status, m_body) = probe_http_get(&master_addr, "/cluster/status").await;
+    let any_reachable = reachable || m_reach;
+    if !any_reachable {
+        return S3ProbeOutcome {
+            reachable: false,
+            ready: false,
+            replication_healthy: false,
+            writer_eligible: false,
+            is_master: false,
+            reason: "s3_unreachable".to_string(),
+        };
+    }
+
+    let filer_ok = matches!(filer_status, Some(c) if (200..400).contains(&c));
+    let master_ok = matches!(m_status, Some(c) if (200..400).contains(&c));
+    let ready = filer_ok || master_ok;
+    let parsed = m_body
+        .as_deref()
+        .and_then(|b| serde_json::from_str::<serde_json::Value>(b.trim()).ok());
+    let is_writer = parsed
+        .as_ref()
+        .and_then(|v| v.get("IsWriter"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let members_len = parsed
+        .as_ref()
+        .and_then(|v| v.get("Members"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let has_quorum = if peer_count >= 3 {
+        members_len >= 2
+    } else {
+        members_len >= 1 || is_writer
+    };
+    let replication_healthy = master_ok && has_quorum;
+    let writer_eligible = ready && is_writer && has_quorum;
+    let reason = if writer_eligible {
+        "s3_master_quorum".to_string()
+    } else if !master_ok {
+        "s3_master_status_unavailable".to_string()
+    } else if !is_writer {
+        "s3_standby_not_master".to_string()
+    } else {
+        "s3_insufficient_quorum".to_string()
+    };
+
+    S3ProbeOutcome {
+        reachable: any_reachable,
+        ready,
+        replication_healthy,
+        writer_eligible,
+        is_master: is_writer,
+        reason,
+    }
+}
+
+async fn probe_http_status(addr: &str, path: &str) -> (bool, bool) {
+    let (reachable, status, _) = probe_http_get(addr, path).await;
+    if !reachable {
+        return (false, false);
+    }
+    let ready = match status {
+        Some(c) if (200..400).contains(&c) => true,
+        Some(c) if c >= 500 => false,
+        Some(_) => true,
+        None => true,
+    };
+    (true, ready)
 }
 
 async fn probe_tcp(addr: &str) -> bool {
@@ -1268,6 +1536,7 @@ mod tests {
             addr: "10.0.0.19:5432".to_string(),
             ip: "10.0.0.19".to_string(),
             epoch: 3,
+            highest_epoch: 3,
             ttl_seconds: 15,
             expires_at: "2026-12-11T22:00:00Z".to_string(),
             updated_at: "2026-12-11T21:59:45Z".to_string(),
@@ -1277,6 +1546,7 @@ mod tests {
         assert_eq!(v["node"], "dgx");
         assert_eq!(v["addr"], "10.0.0.19:5432");
         assert_eq!(v["epoch"], 3);
+        assert_eq!(v["highest_epoch"], 3);
         assert_eq!(v["ttl_seconds"], 15);
     }
 
@@ -1296,7 +1566,7 @@ mod tests {
         assert_eq!(ds.domain, "data.datastore");
         assert_eq!(ds.default_port, 8123);
         assert_eq!(ds.ingress_port, 8125);
-        assert!(ds.auto_elect);
+        assert!(!ds.auto_elect, "Datastore auto_elect must default to false until replicated/fenced");
         assert_eq!(ds.probe, DataServiceProbe::DatastorePing);
 
         let sql = cfg.dataservices.iter().find(|s| s.name == "sql").unwrap();
@@ -1305,20 +1575,31 @@ mod tests {
         let s3 = cfg.dataservices.iter().find(|s| s.name == "s3").unwrap();
         assert_eq!(s3.lease_key, CANONICAL_S3_FILER_KEY);
         assert_eq!(s3.ingress_port, 9005);
+        assert_eq!(s3.probe, DataServiceProbe::S3MasterQuorum);
+        assert!(s3.auto_elect);
 
         let base = cfg.dataservices.iter().find(|s| s.name == "base").unwrap();
         assert_eq!(base.lease_key, CANONICAL_BASE_WRITER_KEY);
-        assert_eq!(base.ingress_port, 8095);
+        assert_eq!(base.ingress_port, 8097);
+        assert!(!base.auto_elect, "Base auto_elect must default to false until replicated/fenced");
 
         let search = cfg.dataservices.iter().find(|s| s.name == "search").unwrap();
         assert_eq!(search.lease_key, "/hanzo/ha/search/writer");
         assert_eq!(search.ingress_port, 7705);
+        assert!(!search.auto_elect);
         assert_eq!(
             search.probe,
             DataServiceProbe::HttpHealth {
                 path: "/health".to_string()
             }
         );
+
+        // Explicit opt-in still enables flags cleanly without touching defaults.
+        env.insert("HANZO_HA_DATASTORE_AUTO_ELECT", "true");
+        env.insert("HANZO_HA_BASE_AUTO_ELECT", "true");
+        let cfg_opt = LeaseCoordinatorConfig::from_env_with("dgx", |k| env.get(k).map(|s| s.to_string()));
+        assert!(cfg_opt.dataservices.iter().find(|s| s.name == "datastore").unwrap().auto_elect);
+        assert!(cfg_opt.dataservices.iter().find(|s| s.name == "base").unwrap().auto_elect);
     }
 
     #[tokio::test]
@@ -1499,23 +1780,37 @@ mod tests {
         let svcs = list_services(&store).await;
         assert_eq!(svcs.len(), 1);
         assert_eq!(svcs[0].healthy_members, 1);
+        assert!(svcs[0].members[0].reachable);
+        assert!(svcs[0].members[0].ready);
+        assert!(!svcs[0].members[0].writer_eligible);
         assert!(svcs[0].active_writer.is_none());
 
-        // 2. Enable auto_elect=true -> elects writer epoch=1.
+        // 2. HTTP /ping alone must STILL refuse unpinned writer election even when auto_elect=true.
         cfg.dataservices[0].auto_elect = true;
+        reconcile_once(&cfg, &store).await;
+        let (_, still_none) = store.get(CANONICAL_DATASTORE_WRITER_KEY, 0, false).await.unwrap();
+        assert!(
+            still_none.is_none(),
+            "HTTP /ping verifies reachability only and must never auto-elect an unpinned writer"
+        );
+
+        // 3. Operator-pinned writer with healthy/ready /ping elects epoch=1, highest_epoch=1.
+        cfg.dataservices[0].pinned_writer = Some("dgx".into());
         reconcile_once(&cfg, &store).await;
         let (_, kv1) = store.get(CANONICAL_DATASTORE_WRITER_KEY, 0, false).await.unwrap();
         let lease1: HaWriterLease = serde_json::from_slice(&kv1.clone().unwrap().value).unwrap();
         assert_eq!(lease1.node, "dgx");
         assert_eq!(lease1.epoch, 1);
+        assert_eq!(lease1.highest_epoch, 1);
 
-        // 3. Expired lease held by another node triggers monotonic epoch=2 takeover.
+        // 4. Expired lease carrying highest_epoch=6 > epoch=4 triggers monotonic epoch=7 takeover.
         let stale = HaWriterLease {
             key: CANONICAL_DATASTORE_WRITER_KEY.to_string(),
             node: "evo".to_string(),
             addr: "127.0.0.1:9999".to_string(),
             ip: "127.0.0.1".to_string(),
             epoch: 4,
+            highest_epoch: 6,
             ttl_seconds: 15,
             updated_at: "2020-01-01T00:00:00Z".to_string(),
             expires_at: "2020-01-01T00:00:15Z".to_string(),
@@ -1534,7 +1829,8 @@ mod tests {
         let (_, kv2) = store.get(CANONICAL_DATASTORE_WRITER_KEY, 0, false).await.unwrap();
         let lease2: HaWriterLease = serde_json::from_slice(&kv2.unwrap().value).unwrap();
         assert_eq!(lease2.node, "dgx");
-        assert_eq!(lease2.epoch, 5);
+        assert_eq!(lease2.epoch, 7);
+        assert_eq!(lease2.highest_epoch, 7);
 
         let leases = list_leases(&store).await;
         assert_eq!(leases.len(), 1);
@@ -1543,14 +1839,42 @@ mod tests {
 
     #[tokio::test]
     async fn unified_reconcile_covers_s3_base_and_custom_service() {
-        let s3_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let s3_port = s3_ln.local_addr().unwrap().port();
+        let s3_master_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_master_port = s3_master_ln.local_addr().unwrap().port();
         tokio::spawn(async move {
-            while let Ok((mut s, _)) = s3_ln.accept().await {
+            while let Ok((mut s, _)) = s3_master_ln.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 256];
                     let _ = s.read(&mut buf).await;
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    let body = format!(
+                        "{{\"IsWriter\":true,\"Writer\":\"127.0.0.1:{s3_master_port}\",\"Members\":[\"127.0.0.1:{s3_master_port}\",\"10.0.0.57:9333\"]}}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let s3_standby_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_standby_port = s3_standby_ln.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = s3_standby_ln.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    let _ = s.read(&mut buf).await;
+                    let body = format!(
+                        "{{\"IsWriter\":false,\"Writer\":\"127.0.0.1:{s3_master_port}\",\"Members\":[\"127.0.0.1:{s3_master_port}\",\"127.0.0.1:{s3_standby_port}\"]}}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
                 });
             }
         });
@@ -1573,9 +1897,9 @@ mod tests {
             while let Ok((_s, _)) = custom_ln.accept().await {}
         });
 
-        let (_dir, store) = open_test_store("dgx").await;
+        let (_dir, store) = open_test_store("evo").await;
         let cfg = LeaseCoordinatorConfig {
-            node_id: "dgx".into(),
+            node_id: "evo".into(),
             peers: Vec::new(),
             sentinels: Vec::new(),
             sentinel_name: "hanzo-kv".into(),
@@ -1589,10 +1913,13 @@ mod tests {
                     mode: "pinned_writer".into(),
                     default_port: 9000,
                     ingress_port: 9005,
-                    probe: DataServiceProbe::HttpHealth { path: "/healthz".into() },
+                    probe: DataServiceProbe::S3MasterQuorum,
                     auto_elect: true,
                     pinned_writer: None,
-                    peers: vec![NodePeer { name: "dgx".into(), ip: "127.0.0.1".into(), pg_port: s3_port }],
+                    peers: vec![
+                        NodePeer { name: "evo".into(), ip: "127.0.0.1".into(), pg_port: s3_standby_port },
+                        NodePeer { name: "dgx".into(), ip: "127.0.0.1".into(), pg_port: s3_master_port },
+                    ],
                 },
                 DataServiceSpec {
                     name: "base".into(),
@@ -1600,7 +1927,7 @@ mod tests {
                     lease_key: CANONICAL_BASE_WRITER_KEY.into(),
                     mode: "pinned_writer".into(),
                     default_port: 8090,
-                    ingress_port: 8095,
+                    ingress_port: 8097,
                     probe: DataServiceProbe::HttpHealth { path: "/api/health".into() },
                     auto_elect: true,
                     pinned_writer: None,
@@ -1615,7 +1942,7 @@ mod tests {
                     ingress_port: 7705,
                     probe: DataServiceProbe::Tcp,
                     auto_elect: true,
-                    pinned_writer: None,
+                    pinned_writer: Some("dgx".into()),
                     peers: vec![NodePeer { name: "dgx".into(), ip: "127.0.0.1".into(), pg_port: custom_port }],
                 },
             ],
@@ -1625,11 +1952,18 @@ mod tests {
 
         let svcs = list_services(&store).await;
         assert_eq!(svcs.len(), 3);
+        let s3_desc = svcs.iter().find(|s| s.name == "s3").unwrap();
+        assert_eq!(s3_desc.active_writer.as_ref().unwrap().node, "dgx", "S3 must elect IsWriter=true master, never standby evo");
+        assert!(s3_desc.members.iter().find(|m| m.node == "dgx").unwrap().writer_eligible);
+        assert!(!s3_desc.members.iter().find(|m| m.node == "evo").unwrap().writer_eligible);
+
+        let base_desc = svcs.iter().find(|s| s.name == "base").unwrap();
+        assert!(base_desc.active_writer.is_none(), "Unpinned HTTP health must not auto-elect base");
+
         let leases = list_leases(&store).await;
-        assert_eq!(leases.len(), 3);
-        assert!(leases.iter().any(|l| l.key == CANONICAL_S3_FILER_KEY && l.epoch == 1));
-        assert!(leases.iter().any(|l| l.key == CANONICAL_BASE_WRITER_KEY && l.epoch == 1));
-        assert!(leases.iter().any(|l| l.key == "/hanzo/ha/search/writer" && l.epoch == 1));
+        assert_eq!(leases.len(), 2);
+        assert!(leases.iter().any(|l| l.key == CANONICAL_S3_FILER_KEY && l.epoch == 1 && l.node == "dgx"));
+        assert!(leases.iter().any(|l| l.key == "/hanzo/ha/search/writer" && l.epoch == 1 && l.node == "dgx"));
     }
 
     #[test]

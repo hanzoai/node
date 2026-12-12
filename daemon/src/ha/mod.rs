@@ -1601,6 +1601,7 @@ mod tests {
                     addr: "127.0.0.1:8123".into(),
                     ip: "127.0.0.1".into(),
                     epoch: 2,
+                    highest_epoch: 2,
                     ttl_seconds: 15,
                     expires_at: "2099-01-01T00:00:00Z".into(),
                     updated_at: "2026-12-12T00:00:00Z".into(),
