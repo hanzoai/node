@@ -152,21 +152,21 @@ pub struct LeaseCoordinatorConfig {
 
 impl LeaseCoordinatorConfig {
     pub fn from_env(node_id: &str) -> Self {
-        let peers_raw = std::env::var("HANZO_HA_PEERS_PG")
-            .or_else(|_| std::env::var("HANZO_HA_PROXY_PEERS"))
-            .unwrap_or_else(|_| DEFAULT_PEERS.to_string());
-        let sentinels_raw = std::env::var("HANZO_KV_SENTINELS")
-            .or_else(|_| std::env::var("HANZO_HA_PROXY_SENTINELS"))
-            .unwrap_or_else(|_| DEFAULT_SENTINELS.to_string());
+        Self::from_lookup(node_id, |k| std::env::var(k).ok())
+    }
+
+    pub fn from_lookup(node_id: &str, env: impl Fn(&str) -> Option<String>) -> Self {
+        let peers_raw = env("HANZO_HA_PEERS_PG").unwrap_or_else(|| DEFAULT_PEERS.to_string());
+        let sentinels_raw =
+            env("HANZO_KV_SENTINELS").unwrap_or_else(|| DEFAULT_SENTINELS.to_string());
         let sentinels = sentinels_raw
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        let sentinel_name = std::env::var("HANZO_KV_SENTINEL_NAME")
-            .or_else(|_| std::env::var("HANZO_HA_PROXY_SENTINEL_NAME"))
-            .unwrap_or_else(|_| "hanzo-kv".to_string());
+        let sentinel_name =
+            env("HANZO_KV_SENTINEL_NAME").unwrap_or_else(|| "hanzo-kv".to_string());
         Self {
             node_id: node_id.to_string(),
             peers: parse_peers(&peers_raw),
@@ -556,5 +556,162 @@ mod tests {
         let ts = UNIX_EPOCH + Duration::from_secs(1_797_026_400);
         let formatted = system_time_to_rfc3339(ts);
         assert_eq!(parse_rfc3339_utc(&formatted), Some(ts));
+    }
+
+    #[test]
+    fn from_lookup_reads_only_canonical_names() {
+        let retired = |k: &str| match k {
+            "HANZO_HA_PROXY_PEERS" => Some("x=192.0.2.1".to_string()),
+            "HANZO_HA_PROXY_SENTINELS" => Some("192.0.2.1:26379".to_string()),
+            "HANZO_HA_PROXY_SENTINEL_NAME" => Some("stale".to_string()),
+            _ => None,
+        };
+        let cfg = LeaseCoordinatorConfig::from_lookup("dgx", retired);
+        assert_eq!(cfg.peers, parse_peers(DEFAULT_PEERS));
+        assert_eq!(cfg.sentinel_name, "hanzo-kv");
+        assert_eq!(cfg.sentinels.len(), 3);
+
+        let canonical = |k: &str| match k {
+            "HANZO_HA_PEERS_PG" => Some("dgx=192.0.2.9:5433".to_string()),
+            "HANZO_KV_SENTINELS" => Some("192.0.2.9:26379".to_string()),
+            "HANZO_KV_SENTINEL_NAME" => Some("kv".to_string()),
+            _ => None,
+        };
+        let cfg = LeaseCoordinatorConfig::from_lookup("dgx", canonical);
+        assert_eq!(cfg.peers[0].pg_addr(), "192.0.2.9:5433");
+        assert_eq!(cfg.sentinels, vec!["192.0.2.9:26379".to_string()]);
+        assert_eq!(cfg.sentinel_name, "kv");
+    }
+
+    async fn lease_store(dir: &std::path::Path) -> Arc<dyn StorageBackend> {
+        let qcfg = QuasarConfig {
+            data_dir: dir.to_path_buf(),
+            node_id: "dgx".into(),
+            listen_addr: String::new(),
+            advertise_addr: String::new(),
+            peers: Vec::new(),
+            quorum: 1,
+            heartbeat_interval: Duration::from_millis(100),
+            lease_timeout: Duration::from_secs(2),
+            rpc_timeout: Duration::from_secs(2),
+            sync_writes: false,
+        };
+        Arc::new(QuasarBackend::open(qcfg).await.unwrap())
+    }
+
+    /// A Postgres that answers every SSLRequest with `N`.
+    async fn healthy_pg() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8];
+                    let _ = s.read_exact(&mut buf).await;
+                    let _ = s.write_all(b"N").await;
+                });
+            }
+        });
+        port
+    }
+
+    fn closed_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn coordinator(node: &str, peers: Vec<NodePeer>) -> LeaseCoordinatorConfig {
+        LeaseCoordinatorConfig {
+            node_id: node.into(),
+            peers,
+            sentinels: vec![],
+            sentinel_name: "hanzo-kv".into(),
+            lease_ttl: Duration::from_secs(15),
+            renew_interval: Duration::from_secs(4),
+        }
+    }
+
+    fn peer(name: &str, port: u16) -> NodePeer {
+        NodePeer { name: name.into(), ip: "127.0.0.1".into(), pg_port: port }
+    }
+
+    async fn seed(store: &Arc<dyn StorageBackend>, node: &str, port: u16, expires_at: &str) -> i64 {
+        let lease = HaWriterLease {
+            key: CANONICAL_PG_WRITER_KEY.into(),
+            node: node.into(),
+            addr: format!("127.0.0.1:{port}"),
+            ip: String::new(),
+            epoch: 7,
+            ttl_seconds: 15,
+            expires_at: expires_at.into(),
+            updated_at: "2026-12-11T21:00:00Z".into(),
+        };
+        store
+            .create(CANONICAL_PG_WRITER_KEY, serde_json::to_vec(&lease).unwrap(), 0)
+            .await
+            .unwrap()
+    }
+
+    async fn current(store: &Arc<dyn StorageBackend>) -> (i64, HaWriterLease) {
+        let (_, kv) = store.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap();
+        let kv = kv.unwrap();
+        (kv.mod_revision, serde_json::from_slice(&kv.value).unwrap())
+    }
+
+    #[tokio::test]
+    async fn unexpired_lease_of_another_node_is_never_preempted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lease_store(dir.path()).await;
+        let evo = healthy_pg().await;
+        let dgx = healthy_pg().await;
+        seed(&store, "evo", evo, "2099-01-01T00:00:00Z").await;
+        let (rev, before) = current(&store).await;
+
+        let cfg = coordinator("dgx", vec![peer("evo", evo), peer("dgx", dgx)]);
+        reconcile_pg_writer(&cfg, &store, SystemTime::now()).await.unwrap();
+
+        let (rev_after, after) = current(&store).await;
+        assert_eq!(rev_after, rev, "a healthy non-holder must not write the lease");
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn expired_lease_on_unreachable_writer_is_not_renewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lease_store(dir.path()).await;
+        let dead = closed_port();
+        seed(&store, "evo", dead, "2000-01-01T00:00:00Z").await;
+        let (rev, before) = current(&store).await;
+
+        let cfg = coordinator("evo", vec![peer("evo", dead)]);
+        reconcile_pg_writer(&cfg, &store, SystemTime::now()).await.unwrap();
+
+        let (rev_after, after) = current(&store).await;
+        assert_eq!(rev_after, rev, "a dead writer's lease must stay expired");
+        assert!(after.is_expired(SystemTime::now()));
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn expired_lease_on_healthy_writer_renews_holder_and_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lease_store(dir.path()).await;
+        let evo = healthy_pg().await;
+        seed(&store, "evo", evo, "2000-01-01T00:00:00Z").await;
+
+        // dgx renews on evo's behalf: holder and epoch are preserved, only the
+        // expiry moves, so ingress keeps pinning the same writer.
+        let cfg = coordinator("dgx", vec![peer("evo", evo)]);
+        let now = SystemTime::now();
+        reconcile_pg_writer(&cfg, &store, now).await.unwrap();
+
+        let (_, after) = current(&store).await;
+        assert_eq!(after.node, "evo");
+        assert_eq!(after.epoch, 7);
+        assert_eq!(after.addr, format!("127.0.0.1:{evo}"));
+        assert!(!after.is_expired(now + Duration::from_secs(10)));
     }
 }

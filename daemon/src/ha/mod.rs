@@ -24,6 +24,7 @@ use crate::paths;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -52,6 +53,57 @@ pub struct HaConfig {
     pub rpc_timeout: String,
     pub sync_writes: Option<bool>,
     pub endpoint_override: Option<String>,
+    /// Set when the environment or hanzod.json carries a retired setting. HA
+    /// refuses to start rather than run with a configuration the operator did
+    /// not mean.
+    pub config_error: Option<String>,
+}
+
+/// Names retired with the embedded HA proxy and the Go kine sidecar. The outer
+/// `Some` marks a key as retired; the inner value is its replacement, `None`
+/// where the setting has no successor.
+fn retired_setting(key: &str) -> Option<Option<String>> {
+    match key {
+        "HANZO_HA_PROXY_PEERS" => Some(Some("HANZO_HA_PEERS_PG".into())),
+        "HANZO_HA_PROXY_SENTINELS" => Some(Some("HANZO_KV_SENTINELS".into())),
+        "HANZO_HA_PROXY_SENTINEL_NAME" => Some(Some("HANZO_KV_SENTINEL_NAME".into())),
+        "HANZO_KINE_LISTEN" => Some(Some("HANZO_HA_LISTEN_ADDRESS".into())),
+        "HANZO_KINE_METRICS" => Some(Some("HANZO_HA_METRICS_BIND_ADDRESS".into())),
+        k if k.starts_with("HANZO_HA_PROXY") => Some(None),
+        k => k
+            .strip_prefix("HANZO_KINE_")
+            .map(|rest| Some(format!("HANZO_HA_{rest}"))),
+    }
+}
+
+/// One line naming every retired setting present and what replaces it.
+fn retired_settings_error<'a>(
+    root: &Value,
+    env_keys: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    const NO_SUCCESSOR: &str = "remove it: hanzoai/ingress quasarHA owns HA listeners";
+    let mut found: Vec<String> = env_keys
+        .filter_map(|k| {
+            retired_setting(k).map(|r| match r {
+                Some(new) => format!("{k} (rename to {new})"),
+                None => format!("{k} ({NO_SUCCESSOR})"),
+            })
+        })
+        .collect();
+    if root.get("kine").is_some() {
+        found.push("hanzod.json `kine` (rename to `ha`)".into());
+    }
+    if root.get("ha").and_then(|h| h.get("proxy")).is_some() {
+        found.push(format!("hanzod.json `ha.proxy` ({NO_SUCCESSOR})"));
+    }
+    if found.is_empty() {
+        return None;
+    }
+    found.sort();
+    Some(format!(
+        "hanzod HA refuses retired settings: {}",
+        found.join("; ")
+    ))
 }
 
 impl HaConfig {
@@ -60,18 +112,14 @@ impl HaConfig {
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or_default();
-        let json_cfg = raw
-            .get("ha")
-            .or_else(|| raw.get("kine"))
-            .cloned()
-            .unwrap_or_default();
-        Self::from_sources(&json_cfg, |k| std::env::var(k).ok())
+        let env: HashMap<String, String> = std::env::vars().collect();
+        Self::from_sources(&raw, &env)
     }
 
-    pub fn from_sources<F>(json_cfg: &Value, env_fn: F) -> Self
-    where
-        F: Fn(&str) -> Option<String>,
-    {
+    /// `root` is the whole hanzod.json; HA settings live under its `ha` key.
+    pub fn from_sources(root: &Value, env: &HashMap<String, String>) -> Self {
+        let json_cfg = root.get("ha").cloned().unwrap_or(Value::Null);
+        let env_fn = |k: &str| env.get(k).cloned();
         let str_opt = |keys: &[&str], json_key: &str| -> Option<String> {
             for k in keys {
                 if let Some(v) = env_fn(k) {
@@ -91,7 +139,7 @@ impl HaConfig {
         let disabled = if let Some(v) = str_opt(&["HANZO_HA_ENABLED"], "enabled") {
             matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no")
         } else {
-            str_opt(&["HANZO_HA_DISABLE", "HANZO_KINE_DISABLE"], "disabled")
+            str_opt(&["HANZO_HA_DISABLE"], "disabled")
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                 .unwrap_or_else(|| {
                     json_cfg
@@ -107,21 +155,20 @@ impl HaConfig {
 
         let adapter =
             str_opt(&["HANZO_HA_ADAPTER"], "adapter").unwrap_or_else(|| "kine".to_string());
-        let peers = str_opt(&["HANZO_HA_PEERS", "HANZO_KINE_PEERS"], "peers").unwrap_or_default();
+        let peers = str_opt(&["HANZO_HA_PEERS"], "peers").unwrap_or_default();
         let clustered = !peers.is_empty();
 
         let default_node_id = std::env::var("HOSTNAME")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "local".to_string());
-        let node_id = str_opt(&["HANZO_HA_NODE_ID", "HANZO_KINE_NODE_ID"], "node_id")
+        let node_id = str_opt(&["HANZO_HA_NODE_ID"], "node_id")
             .unwrap_or(default_node_id);
 
         let listen_addr = str_opt(
             &[
                 "HANZO_HA_LISTEN_ADDRESS",
                 "HANZO_HA_LISTEN",
-                "HANZO_KINE_LISTEN",
             ],
             "listen",
         )
@@ -137,18 +184,17 @@ impl HaConfig {
             &[
                 "HANZO_HA_METRICS_BIND_ADDRESS",
                 "HANZO_HA_METRICS",
-                "HANZO_KINE_METRICS",
             ],
             "metrics",
         )
         .unwrap_or_else(|| "127.0.0.1:2381".to_string());
 
-        let data_dir = str_opt(&["HANZO_HA_DATA_DIR", "HANZO_KINE_DATA_DIR"], "data_dir")
+        let data_dir = str_opt(&["HANZO_HA_DATA_DIR"], "data_dir")
             .map(PathBuf::from)
             .unwrap_or_else(|| paths::data().join("ha"));
 
         let quasar_listen = str_opt(
-            &["HANZO_HA_QUASAR_LISTEN", "HANZO_KINE_QUASAR_LISTEN"],
+            &["HANZO_HA_QUASAR_LISTEN"],
             "quasar_listen",
         )
         .unwrap_or_else(|| {
@@ -160,12 +206,12 @@ impl HaConfig {
         });
 
         let quasar_advertise = str_opt(
-            &["HANZO_HA_ADVERTISE", "HANZO_KINE_ADVERTISE"],
+            &["HANZO_HA_ADVERTISE"],
             "advertise",
         )
         .unwrap_or_default();
 
-        let quorum = str_opt(&["HANZO_HA_QUORUM", "HANZO_KINE_QUORUM"], "quorum")
+        let quorum = str_opt(&["HANZO_HA_QUORUM"], "quorum")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or_else(|| {
                 if clustered {
@@ -182,28 +228,27 @@ impl HaConfig {
         let heartbeat_interval = str_opt(
             &[
                 "HANZO_HA_HEARTBEAT_INTERVAL",
-                "HANZO_KINE_HEARTBEAT_INTERVAL",
             ],
             "heartbeat_interval",
         )
         .unwrap_or_else(|| "500ms".to_string());
 
         let lease_timeout = str_opt(
-            &["HANZO_HA_LEASE_TIMEOUT", "HANZO_KINE_LEASE_TIMEOUT"],
+            &["HANZO_HA_LEASE_TIMEOUT"],
             "lease_timeout",
         )
         .unwrap_or_else(|| "15s".to_string());
 
         let rpc_timeout = str_opt(
-            &["HANZO_HA_RPC_TIMEOUT", "HANZO_KINE_RPC_TIMEOUT"],
+            &["HANZO_HA_RPC_TIMEOUT"],
             "rpc_timeout",
         )
         .unwrap_or_else(|| "15s".to_string());
 
-        let sync_writes = str_opt(&["HANZO_HA_SYNC", "HANZO_KINE_SYNC"], "sync")
+        let sync_writes = str_opt(&["HANZO_HA_SYNC"], "sync")
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
-        let endpoint_override = str_opt(&["HANZO_HA_ENDPOINT", "HANZO_KINE_ENDPOINT"], "endpoint");
+        let endpoint_override = str_opt(&["HANZO_HA_ENDPOINT"], "endpoint");
         let (node_id, quasar_listen, peers, quorum) = if let Some(ref ep) = endpoint_override {
             if let Ok(parsed) = parse_quasar_dsn(ep) {
                 let p_str = parsed
@@ -225,27 +270,7 @@ impl HaConfig {
             (node_id, quasar_listen, peers, quorum)
         };
 
-        // Backward-compatible no-op deprecation notice if existing systemd units or
-        // hanzod.json still enable the retired embedded HA proxy. Canonical
-        // `hanzoai/ingress` (quasarHA) owns all HA L4/L7 proxy listeners.
-        let legacy_proxy_env = env_fn("HANZO_HA_PROXY")
-            .map(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-            .unwrap_or(false);
-        let legacy_proxy_json = json_cfg
-            .get("proxy")
-            .and_then(|p| p.get("enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if legacy_proxy_env || legacy_proxy_json {
-            eprintln!(
-                "hanzod: HANZO_HA_PROXY / ha.proxy.enabled is deprecated and ignored; canonical hanzoai/ingress (quasarHA) owns HA proxy listeners"
-            );
-        }
+        let config_error = retired_settings_error(root, env.keys().map(String::as_str));
 
         Self {
             disabled,
@@ -264,6 +289,7 @@ impl HaConfig {
             rpc_timeout,
             sync_writes,
             endpoint_override,
+            config_error,
         }
     }
 
@@ -349,7 +375,17 @@ impl Ha {
     }
 
     pub fn with_config(ledger: Arc<Ledger>, cfg: HaConfig) -> Arc<Self> {
-        let initial_mode = if cfg.disabled { "disabled" } else { "idle" };
+        if let Some(e) = &cfg.config_error {
+            eprintln!("{e}");
+        }
+        let initial_mode = if cfg.config_error.is_some() {
+            "error"
+        } else if cfg.disabled {
+            "disabled"
+        } else {
+            "idle"
+        };
+        let config_error = cfg.config_error.clone();
         Arc::new(Self {
             ledger,
             cfg,
@@ -357,7 +393,7 @@ impl Ha {
             shutdown_flag: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
             mode: StdMutex::new(initial_mode.to_string()),
-            last_error: StdMutex::new(None),
+            last_error: StdMutex::new(config_error),
             backend_ref: StdMutex::new(None),
             runtime: AsyncMutex::new(None),
         })
@@ -381,6 +417,11 @@ impl Ha {
     }
 
     pub async fn ensure_running(&self) -> io::Result<bool> {
+        if let Some(e) = &self.cfg.config_error {
+            *self.last_error.lock().unwrap() = Some(e.clone());
+            *self.mode.lock().unwrap() = "error".into();
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, e.clone()));
+        }
         if self.cfg.disabled {
             *self.mode.lock().unwrap() = "disabled".into();
             return Ok(false);
@@ -512,7 +553,7 @@ impl Ha {
     pub fn spawn_supervisor(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            if this.cfg.disabled {
+            if this.cfg.disabled || this.cfg.config_error.is_some() {
                 return;
             }
             let mut consecutive_failures: u32 = 0;
@@ -602,7 +643,9 @@ impl Ha {
     pub fn status(&self) -> Value {
         let native = self.is_native_running();
         let open = native || Self::probe_addr_open_sync(self.cfg.probe_addr());
-        let mode = if self.cfg.disabled {
+        let mode = if self.cfg.config_error.is_some() {
+            "error".to_string()
+        } else if self.cfg.disabled {
             "disabled".to_string()
         } else if native {
             "native-rust".to_string()
@@ -812,32 +855,141 @@ mod tests {
         handle.stop().await;
     }
 
-    #[test]
-    fn config_prefers_hanzo_ha_over_legacy_kine_env() {
-        let mut env = HashMap::new();
-        env.insert("HANZO_HA_ENABLED", "1");
-        env.insert("HANZO_HA_BACKEND", "quasar");
-        env.insert("HANZO_HA_ADAPTER", "kine");
-        env.insert("HANZO_HA_NODE_ID", "evo");
-        env.insert("HANZO_KINE_NODE_ID", "stale");
-        env.insert("HANZO_HA_LISTEN_ADDRESS", "0.0.0.0:2379");
-        env.insert("HANZO_HA_METRICS_BIND_ADDRESS", "127.0.0.1:2381");
-        env.insert(
-            "HANZO_HA_PEERS",
-            "dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380",
-        );
-        env.insert("HANZO_HA_ADVERTISE", "10.0.0.57:2380");
-        env.insert("HANZO_HA_SYNC", "false");
-        env.insert("HANZO_HA_DATA_DIR", "/tmp/ha-test");
+    fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
 
-        let cfg = HaConfig::from_sources(&Value::Null, |k| env.get(k).map(|v| v.to_string()));
+    /// The canonical settings the three production units carry, verbatim.
+    const LIVE_UNIT_ENV: &[(&str, &str)] = &[
+        ("HANZO_HA_ENABLED", "1"),
+        ("HANZO_HA_BACKEND", "quasar"),
+        ("HANZO_HA_ADAPTER", "kine"),
+        ("HANZO_HA_LISTEN_ADDRESS", "0.0.0.0:2379"),
+        ("HANZO_HA_METRICS_BIND_ADDRESS", "127.0.0.1:2381"),
+        (
+            "HANZO_HA_ENDPOINT",
+            "quasar:///tmp/quasar-kine-data?node-id=evo&listen=0.0.0.0:2380&advertise=10.0.0.57:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&quorum=2&heartbeat-interval=500ms&lease-timeout=15s&rpc-timeout=15s&sync=false",
+        ),
+    ];
+
+    #[test]
+    fn live_unit_canonical_env_parses_unchanged() {
+        let cfg = HaConfig::from_sources(&Value::Null, &env_of(LIVE_UNIT_ENV));
+        assert_eq!(cfg.config_error, None);
         assert!(!cfg.disabled);
         assert_eq!(cfg.backend, BackendKind::Quasar);
         assert_eq!(cfg.node_id, "evo");
         assert_eq!(cfg.quorum, 2);
         assert_eq!(cfg.listen_addr, "0.0.0.0:2379");
         assert_eq!(cfg.metrics_addr, "127.0.0.1:2381");
-        assert_eq!(cfg.sync_writes, Some(false));
+        assert_eq!(cfg.client_endpoint(), LIVE_UNIT_ENV[5].1);
+    }
+
+    #[test]
+    fn canonical_env_without_endpoint_derives_quorum() {
+        let env = env_of(&[
+            ("HANZO_HA_NODE_ID", "evo"),
+            ("HANZO_HA_PEERS", "dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380"),
+            ("HANZO_HA_SYNC", "true"),
+        ]);
+        let cfg = HaConfig::from_sources(&Value::Null, &env);
+        assert_eq!(cfg.config_error, None);
+        assert_eq!(cfg.node_id, "evo");
+        assert_eq!(cfg.quorum, 2);
+        assert_eq!(cfg.listen_addr, "0.0.0.0:2379");
+        assert_eq!(cfg.sync_writes, Some(true));
+        assert!(cfg.client_endpoint().contains("sync=true"));
+    }
+
+    #[test]
+    fn retired_proxy_names_in_live_units_are_refused() {
+        // Every retired name the dgx, evo and van units still set on 2026-12-11.
+        let retired = [
+            ("HANZO_HA_PROXY", "0"),
+            ("HANZO_HA_PROXY_PEERS", "evo=10.0.0.57,dgx=10.0.0.19,van=10.0.0.235:5433"),
+            ("HANZO_HA_PROXY_PG_LOCAL_ADDR", "127.0.0.1:5433"),
+            ("HANZO_HA_PROXY_WRITER_CANDIDATE", "false"),
+            ("HANZO_HA_PROXY_ENSO_HOSTS", "10.0.0.19:8080"),
+            ("HANZO_HA_PROXY_ZEN_HOSTS", "10.0.0.19:8081"),
+            ("HANZO_HA_PROXY_KAI_HOSTS", "10.0.0.19:8082"),
+        ];
+        let mut env = env_of(LIVE_UNIT_ENV);
+        env.extend(env_of(&retired));
+        let cfg = HaConfig::from_sources(&Value::Null, &env);
+        let err = cfg.config_error.expect("retired names must be refused");
+        for (k, _) in retired {
+            assert!(err.contains(k), "{k} missing from: {err}");
+        }
+        assert!(err.contains("HANZO_HA_PROXY_PEERS (rename to HANZO_HA_PEERS_PG)"));
+        assert!(err.contains("HANZO_HA_PROXY (remove it"));
+    }
+
+    #[test]
+    fn retired_kine_aliases_name_replacement_and_are_not_applied() {
+        let env = env_of(&[
+            ("HANZO_HA_NODE_ID", "evo"),
+            ("HANZO_KINE_NODE_ID", "stale"),
+            ("HANZO_KINE_LISTEN", "0.0.0.0:9999"),
+            ("HANZO_KINE_METRICS", "0.0.0.0:9998"),
+            ("HANZO_KINE_SENTINEL_NAME", "x"),
+            ("HANZO_KINE_CHAIN_URL", "http://127.0.0.1:2381/chain/ops"),
+        ]);
+        let cfg = HaConfig::from_sources(&Value::Null, &env);
+        assert_eq!(cfg.node_id, "evo");
+        assert_eq!(cfg.listen_addr, "127.0.0.1:2379");
+        assert_eq!(cfg.metrics_addr, "127.0.0.1:2381");
+        let err = cfg.config_error.unwrap();
+        assert!(err.contains("HANZO_KINE_NODE_ID (rename to HANZO_HA_NODE_ID)"));
+        assert!(err.contains("HANZO_KINE_LISTEN (rename to HANZO_HA_LISTEN_ADDRESS)"));
+        assert!(err.contains("HANZO_KINE_METRICS (rename to HANZO_HA_METRICS_BIND_ADDRESS)"));
+        assert!(err.contains("HANZO_KINE_CHAIN_URL (rename to HANZO_HA_CHAIN_URL)"));
+    }
+
+    #[test]
+    fn retired_json_keys_are_refused() {
+        let cfg = HaConfig::from_sources(
+            &serde_json::json!({ "kine": { "node_id": "evo" } }),
+            &HashMap::new(),
+        );
+        assert!(cfg.config_error.unwrap().contains("`kine` (rename to `ha`)"));
+
+        let cfg = HaConfig::from_sources(
+            &serde_json::json!({ "ha": { "node_id": "evo", "proxy": { "enabled": false } } }),
+            &HashMap::new(),
+        );
+        assert_eq!(cfg.node_id, "evo");
+        assert!(cfg.config_error.unwrap().contains("`ha.proxy`"));
+    }
+
+    #[tokio::test]
+    async fn retired_setting_keeps_ha_from_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = crate::proc::free_port().unwrap();
+        let mut env = env_of(&[
+            ("HANZO_HA_LISTEN_ADDRESS", "127.0.0.1:0"),
+            ("HANZO_HA_PROXY_PEERS", "evo=10.0.0.57"),
+        ]);
+        env.insert("HANZO_HA_LISTEN_ADDRESS".into(), format!("127.0.0.1:{port}"));
+        env.insert("HANZO_HA_DATA_DIR".into(), dir.path().display().to_string());
+        let cfg = HaConfig::from_sources(&Value::Null, &env);
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
+        let ha = Ha::with_config(ledger, cfg);
+
+        assert_eq!(ha.status()["mode"], "error");
+        let err = ha.ensure_running().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!ha.is_native_running());
+        assert!(TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_millis(200)
+        )
+        .is_err());
+        let st = ha.status();
+        assert_eq!(st["mode"], "error");
+        assert!(st["last_error"].as_str().unwrap().contains("HANZO_HA_PEERS_PG"));
     }
 
     #[tokio::test]
@@ -1330,6 +1482,7 @@ mod tests {
             rpc_timeout: "2s".into(),
             sync_writes: Some(false),
             endpoint_override: None,
+            config_error: None,
         };
 
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
@@ -1458,17 +1611,6 @@ mod tests {
 
         backend_a.stop().await;
         bh_task.abort();
-    }
-
-    #[test]
-    fn deprecated_ha_proxy_env_and_json_parse_as_noop() {
-        let mut env = HashMap::new();
-        env.insert("HANZO_HA_PROXY", "1");
-        env.insert("HANZO_HA_NODE_ID", "evo");
-        let json_cfg = serde_json::json!({ "proxy": { "enabled": true } });
-        let cfg = HaConfig::from_sources(&json_cfg, |k| env.get(k).map(|v| v.to_string()));
-        assert!(!cfg.disabled);
-        assert_eq!(cfg.node_id, "evo");
     }
 
     #[tokio::test]
