@@ -297,13 +297,13 @@ mod tests {
         name: "mainnet",
         id: 7,
         chain: 7777,
-        genesis: r#"{"config":{"chainId":7777},"gasLimit":"0xb71b00"}"#,
+        genesis: r#"{"config":{"chainId":7777},"gasLimit":"0xb71b00","difficulty":"0x0","alloc":{}}"#,
     };
     const TWO: Network = Network {
         name: "testnet",
         id: 8,
         chain: 7778,
-        genesis: r#"{"config":{"chainId":7778},"gasLimit":"0xb71b00"}"#,
+        genesis: r#"{"config":{"chainId":7778},"gasLimit":"0xb71b00","difficulty":"0x0","alloc":{}}"#,
     };
 
     fn net(chain: u64) -> Network {
@@ -418,18 +418,18 @@ mod tests {
     #[test]
     fn a_document_with_this_networks_numbers_and_another_body_is_refused() {
         // The ids agree and the allocation does not: another block zero.
-        let other = r#"{"config":{"chainId":7777},"gasLimit":"0xb71b00",
+        let other = r#"{"config":{"chainId":7777},"gasLimit":"0xb71b00","difficulty":"0x0",
             "alloc":{"0x9011E888251AB053B7bD1cdB598Db4f9DEd94714":{"balance":"0x1"}}}"#;
         let err = ONE.check(other).expect_err("another genesis block");
         assert!(err.contains("not mainnet's block zero"), "{err}");
-        let other = r#"{"config":{"chainId":7777},"gasLimit":"0xb71b01"}"#;
+        let other =
+            r#"{"config":{"chainId":7777},"gasLimit":"0xb71b01","difficulty":"0x0","alloc":{}}"#;
         assert!(ONE.check(other).is_err(), "a gas limit is part of block zero");
 
         // The same block zero, written the other way it comes: accepted.
-        let wrapped =
-            r#"{"networkID":7,"cChainGenesis":{"config":{"chainId":7777},"gasLimit":"0xb71b00"}}"#;
+        let wrapped = r#"{"networkID":7,"cChainGenesis":{"config":{"chainId":7777},"gasLimit":"0xb71b00","difficulty":"0x0","alloc":{}}}"#;
         ONE.check(wrapped).expect("the same genesis, in the network's wrapper");
-        let text = r#"{"networkID":7,"cChainGenesis":"{\"config\":{\"chainId\":7777},\"gasLimit\":\"0xb71b00\"}"}"#;
+        let text = r#"{"networkID":7,"cChainGenesis":"{\"config\":{\"chainId\":7777},\"gasLimit\":\"0xb71b00\",\"difficulty\":\"0x0\",\"alloc\":{}}"}"#;
         ONE.check(text).expect("and as the string Go writes it as");
     }
 

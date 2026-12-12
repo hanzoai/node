@@ -1,0 +1,11 @@
+# lux-evm: library, no images. The pipeline is .hanzo/workflows/cicd.yml and runs
+# natively on git.hanzo.ai runners; there is no GitHub CI.
+test:
+  - name: gate
+    run: |
+      set -e
+      . .hanzo/scripts/cargo-env.sh
+      cargo fmt --check
+      cargo clippy --locked --all-targets -- -D warnings
+      cargo test --locked --lib
+      cargo test --locked --test gate --test poai_vectors

@@ -1783,7 +1783,7 @@ fn red5_heavy(gas_limit: u64) -> (Vec<u8>, [u8; 32]) {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_secs();
-    let honest = g.env().next(&parent, None, now.max(parent.header.timestamp)).expect("env");
+    let honest = g.env().next(&parent, 0, now.max(parent.header.timestamp)).expect("env");
     let env = lux_evm::block::Env { gas_limit, ..honest };
     let t = TxEip1559 {
         chain_id: g.chain_id,

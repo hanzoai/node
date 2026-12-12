@@ -38,6 +38,7 @@
 //! The finality rule stays in `lux-consensus`. A node holding its own copy of
 //! the rule would be a second implementation of it.
 
+pub mod document;
 pub mod engine;
 pub mod evm;
 pub mod gate;

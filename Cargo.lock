@@ -1515,7 +1515,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
 dependencies = [
  "lazy_static",
- "windows-sys 0.52.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -3961,19 +3961,21 @@ dependencies = [
 
 [[package]]
 name = "lux-evm"
-version = "0.1.2"
+version = "0.1.6"
 dependencies = [
  "alloy-consensus",
  "alloy-eips 2.4.2",
  "alloy-primitives",
  "alloy-rlp",
  "alloy-trie",
+ "ml-dsa",
  "revm",
+ "sha3 0.10.9",
 ]
 
 [[package]]
 name = "lux-node"
-version = "0.2.2"
+version = "0.2.5"
 dependencies = [
  "alloy-consensus",
  "alloy-eips 2.4.2",
@@ -3993,6 +3995,7 @@ dependencies = [
  "revm",
  "ripemd",
  "rustls 0.23.44",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "sha3 0.10.9",
@@ -4152,6 +4155,7 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "add6b9d92e496f16f4526d68ff29da1483aba4b119baeab8bed3b9e3544a6f3d"
 dependencies = [
+ "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
  "hybrid-array",
@@ -4932,7 +4936,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools 0.11.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -7647,7 +7651,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
