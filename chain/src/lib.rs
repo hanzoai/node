@@ -9,9 +9,9 @@
 
 use lux_node::spec::{Network, Spec};
 
-/// Hanzo's three networks. The network id is what validators greet each other
-/// under; the chain id is what a transaction is signed against. The genesis
-/// each starts from is compiled in.
+/// Hanzo's three networks. Each is a sovereign chain, so its network id — what
+/// validators greet each other under — is its chain id, what a transaction is
+/// signed against. The genesis each starts from is compiled in.
 pub const HANZO: Spec = Spec::new(
     "hanzo",
     "hanzod",
@@ -19,19 +19,19 @@ pub const HANZO: Spec = Spec::new(
     &[
         Network {
             name: "mainnet",
-            id: 1,
+            id: 36963,
             chain: 36963,
             genesis: include_str!("../genesis/mainnet.json"),
         },
         Network {
             name: "testnet",
-            id: 2,
+            id: 36962,
             chain: 36962,
             genesis: include_str!("../genesis/testnet.json"),
         },
         Network {
             name: "devnet",
-            id: 3,
+            id: 36964,
             chain: 36964,
             genesis: include_str!("../genesis/devnet.json"),
         },

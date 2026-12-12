@@ -16,12 +16,13 @@ for a state it has not computed and never holds a state nobody agreed to.
 
 | network | network id | chain id |
 | ------- | ---------- | -------- |
-| mainnet | 1          | 36963    |
-| testnet | 2          | 36962    |
-| devnet  | 3          | 36964    |
+| mainnet | 36963      | 36963    |
+| testnet | 36962      | 36962    |
+| devnet  | 36964      | 36964    |
 
-Two numbers, because there are two questions. The network id is what validators
-greet each other under. The chain id is what a transaction is signed against.
+Two questions, one answer. The network id is what validators greet each other
+under; the chain id is what a transaction is signed against. Each network is a
+sovereign chain, so the two are the same number.
 Both are compiled in, with the genesis each network starts from. A name that is
 not one of the three is an error, never a default.
 
@@ -62,7 +63,7 @@ to someone else is refused rather than believed.
 ```
 hanzo-chain 0.2.0
 network     devnet
-network id  3
+network id  36964
 chain id    36964
 chain       3e093f8f46050497aa2585a4aa902700617ff3c843d52d3f80c168dfc1d87084  (derived from the genesis; none was issued)
 genesis     this network's own, 3 accounts
