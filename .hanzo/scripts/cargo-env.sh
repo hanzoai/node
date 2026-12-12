@@ -10,6 +10,6 @@ export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_TERMINAL_PROMPT=0
 # ~/.cargo/config.toml names rustc-wrapper; a workflow-level empty value does
 # not survive the runner's env merge, so it is cleared here, in the shell that
 # runs cargo. An empty CARGO_BUILD_RUSTC_WRAPPER overrides the config file.
-export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
+export RUSTC_WRAPPER="" CARGO_BUILD_RUSTC_WRAPPER=""
 git config --global --add url.https://github.com/.insteadOf ssh://git@github.com/
 git config --global --add url.https://github.com/.insteadOf git@github.com:
