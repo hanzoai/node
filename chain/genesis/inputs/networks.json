@@ -19,12 +19,21 @@
       "epochs": 85,
       "claims": {
         "address": "0x4c86029c07cdc56ec02e43057952af0571e6e7e2",
-        "label": "keccak256('hanzo.replay.claims.placeholder.v1')[12:] \u2014 no key, no code: replay user claims held until the claim contract lands (rehearsal)"
+        "label": "keccak256('hanzo.replay.claims.placeholder.v1')[12:] — no key, no code: replay user claims held until the claim contract lands (rehearsal)"
       },
       "provider": {
         "address": "0xfec04beae54421a83ce53847efc5c4c33f45300d",
-        "label": "keccak256('hanzo.replay.provider.placeholder.v1')[12:] \u2014 no key: Hanzo provider share held until its KMS-held address is named (rehearsal)"
+        "label": "keccak256('hanzo.replay.provider.placeholder.v1')[12:] — no key: Hanzo provider share held until its KMS-held address is named (rehearsal)"
       }
+    },
+    "poai": {
+      "aChainId": "0xfc8913d6d9d5fcb51bf3dc104c86def9a89135fb0d520103c1bce879b16344e5",
+      "aChainLabel": "keccak256('hanzo.testnet.rehearsal.a-chain.v1') — rehearsal A-chain identity; replaced by the A-chain lane's id before testnet goes public",
+      "generation": 1,
+      "attesters": "poai-testnet-attesters.json",
+      "attestersKms": "/poai attester-0..3 env testnet (ML-DSA-65 seeds)",
+      "threshold": 3,
+      "genesisStart": 1789776000
     }
   },
   "devnet": {
@@ -42,12 +51,21 @@
       "epochs": 85,
       "claims": {
         "address": "0x4c86029c07cdc56ec02e43057952af0571e6e7e2",
-        "label": "keccak256('hanzo.replay.claims.placeholder.v1')[12:] \u2014 no key, no code: replay user claims held until the claim contract lands (rehearsal)"
+        "label": "keccak256('hanzo.replay.claims.placeholder.v1')[12:] — no key, no code: replay user claims held until the claim contract lands (rehearsal)"
       },
       "provider": {
         "address": "0xfec04beae54421a83ce53847efc5c4c33f45300d",
-        "label": "keccak256('hanzo.replay.provider.placeholder.v1')[12:] \u2014 no key: Hanzo provider share held until its KMS-held address is named (rehearsal)"
+        "label": "keccak256('hanzo.replay.provider.placeholder.v1')[12:] — no key: Hanzo provider share held until its KMS-held address is named (rehearsal)"
       }
+    },
+    "poai": {
+      "aChainId": "0xd5108165f99cbc3cafbd1168abd8d991945986ed917574f4e479774ff7b15952",
+      "aChainLabel": "keccak256('hanzo.devnet.rehearsal.a-chain.v1') — rehearsal A-chain identity; replaced by the A-chain lane's id before devnet goes public",
+      "generation": 1,
+      "attesters": "poai-devnet-attesters.json",
+      "attestersKms": "/poai attester-0..3 env devnet (ML-DSA-65 seeds)",
+      "threshold": 3,
+      "genesisStart": 1789776000
     }
   }
 }

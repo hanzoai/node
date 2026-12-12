@@ -10,9 +10,9 @@ Not built: replay ledger is in inputs/replay/; mainnet waits for the claim contr
 
 ## testnet — chain 36962, network 36962
 
-`testnet.json` sha256 `ab940c7132426192e4d5f1fa5e81e61e524bb844efe3dbe6c53433a0e0a2dbad`, genesis time 1797120000.
+`testnet.json` sha256 `6176c27a18ce6805a50ced7e2a4c727925b9e3ada6bbc22a494c2b5c22763767`, genesis time 1797120000.
 
-Genesis hash `0xe4caaed31574f5f44d59fb673270e41f0cafcc268bbc5c43309e62b8faa4c6bf`, state root `0xc3db3ba7c83f6acf0cac6f346855c18fbe880d486e912dd3ce48a0f435f30c48` (roots.json: read from a booted node).
+Genesis hash and state root: not yet recorded for this file (roots.json).
 
 | address | purpose | AI |
 |---|---|---|
@@ -44,12 +44,17 @@ Genesis hash `0xe4caaed31574f5f44d59fb673270e41f0cafcc268bbc5c43309e62b8faa4c6bf
 | era0CapWei | 500000000000000000000000000000 |
 | era0UsedWei | 81314000000000000000000 |
 | era0RemainingWei | 499999918686000000000000000000 |
+| poaiAChainId | 0xfc8913d6d9d5fcb51bf3dc104c86def9a89135fb0d520103c1bce879b16344e5 |
+| poaiGeneration | 1 |
+| poaiAttesters | 4 |
+| poaiThreshold | 3 |
+| poaiGenesisStart | 1789776000 |
 
 ## devnet — chain 36964, network 36964
 
-`devnet.json` sha256 `8ae58274aa21d523570534b94015ff47f51e26870fcb51c9c3f3b4acd7251787`, genesis time 1797120000.
+`devnet.json` sha256 `a61d136a6050f38ec525029f2e5f7843d6f803e347b7bfb0e572dae717321913`, genesis time 1797120000.
 
-Genesis hash `0x7ee9ed54ae1dc80a956566df69411741ad4eb94fc88deffeb333ce0b05130226`, state root `0x92a7c44e9e76d506878748609ff3050d8638dc019c8bf0c7e503bd5388c9fd4a` (roots.json: read from a booted node).
+Genesis hash and state root: not yet recorded for this file (roots.json).
 
 | address | purpose | AI |
 |---|---|---|
@@ -81,6 +86,11 @@ Genesis hash `0x7ee9ed54ae1dc80a956566df69411741ad4eb94fc88deffeb333ce0b05130226
 | era0CapWei | 500000000000000000000000000000 |
 | era0UsedWei | 81314000000000000000000 |
 | era0RemainingWei | 499999918686000000000000000000 |
+| poaiAChainId | 0xd5108165f99cbc3cafbd1168abd8d991945986ed917574f4e479774ff7b15952 |
+| poaiGeneration | 1 |
+| poaiAttesters | 4 |
+| poaiThreshold | 3 |
+| poaiGenesisStart | 1789776000 |
 
 ## Inputs
 
@@ -88,9 +98,11 @@ Genesis hash `0x7ee9ed54ae1dc80a956566df69411741ad4eb94fc88deffeb333ce0b05130226
 |---|---|
 | `inputs/config.json` | `1c0d7a1c3cafa42feb00dbb3fea2dabbc4ad25d8ef4e0584befd5d3683c5b369` |
 | `inputs/header.json` | `268c09cb5276d6c509e9106c6d3b6b000ec10e58b47720108942ae8d9942ae1b` |
-| `inputs/networks.json` | `b68a3b935ec7549b6a02748181076c68b552208debda5b9061171cc44d6663e7` |
+| `inputs/networks.json` | `e22e48527646dbc53f8385da751ff95efccf7d4d40c2e84c7271e7fd2d3e9e2e` |
+| `inputs/poai-devnet-attesters.json` | `860512a6f48672ebed5cdf1b5174bdc9a17d73b369eaffa20bd9019df68c7973` |
 | `inputs/poai-params/hanzo-genesis-addresses.json` | `3c3616fe2d6ac9858c8df54248d49d126bf8e94fc22c2c0e44912b4128aa8797` |
 | `inputs/poai-params/hanzo-genesis-state.json` | `404b9deee11b268ec6d560b7cb188dcc1fbb5a91a32c8b875cdafebc429f5fa7` |
+| `inputs/poai-testnet-attesters.json` | `6895945d71b2d1cb8af2740d82c9e50f020025e9d751da12cdd51631151e1fcf` |
 | `inputs/replay/attestations.json` | `4469ae53d71d65c9f8f312417cd436f38658e73620d4e5bf8f5c648ccfca0775` |
 | `inputs/replay/genesis-fragment.json` | `bb923a661500e187a5ade69b8c6f63b9ba5724368c87523a1c8c6f955a2f199f` |
 | `inputs/replay/summary.json` | `0fdbb9bb47702d93ae70cc57155fe26a96aeca4dd4a891f428476b5697b41a35` |
