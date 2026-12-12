@@ -6,7 +6,8 @@ name: CI/CD
 #   gate ─→ build (linux-amd64 | linux-arm64) ─→ release (tags only)
 #
 # A job must name a label a registered runner carries, or the forge fails it
-# unstarted. linux-amd64 and linux-arm64 are those labels.
+# unstarted. linux-amd64 and linux-arm64 are those labels; linux-any is carried by
+# every runner, for arch-neutral work such as the gate.
 on:
   push:
     branches: [main]
@@ -31,7 +32,7 @@ env:
 
 jobs:
   gate:
-    runs-on: [linux-amd64]
+    runs-on: [linux-any]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
