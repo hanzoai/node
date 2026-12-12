@@ -12,7 +12,7 @@ Not built: replay ledger is in inputs/replay/; mainnet waits for the claim contr
 
 `testnet.json` sha256 `6176c27a18ce6805a50ced7e2a4c727925b9e3ada6bbc22a494c2b5c22763767`, genesis time 1797120000.
 
-Genesis hash and state root: not yet recorded for this file (roots.json).
+Genesis hash `0xfd432e3aaecaf43adb9d47c7d53fe901cbd28ca965a3914354ca496ac497da15`, state root `0x9505dfa674f15112df6072abf3f4ba98bc8988f7f885720d8946b3037bbe7bd0` (roots.json: read from a booted node).
 
 | address | purpose | AI |
 |---|---|---|
@@ -54,7 +54,7 @@ Genesis hash and state root: not yet recorded for this file (roots.json).
 
 `devnet.json` sha256 `a61d136a6050f38ec525029f2e5f7843d6f803e347b7bfb0e572dae717321913`, genesis time 1797120000.
 
-Genesis hash and state root: not yet recorded for this file (roots.json).
+Genesis hash `0x231b099ca31c038e88c411205827a5e008acddf1b620f865bd4d84b1de8885c2`, state root `0xd5c7942189ec58c46ba2a705992b010ae668b341a0631d3ff77337bde6dee9b2` (roots.json: read from a booted node).
 
 | address | purpose | AI |
 |---|---|---|

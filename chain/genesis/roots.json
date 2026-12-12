@@ -1,13 +1,13 @@
 {
   "how": "booted hanzo-chain (this commit, genesis compiled in) and read block 0 over /v1/chain/hanzo/rpc",
   "testnet": {
-    "sha256": "ab940c7132426192e4d5f1fa5e81e61e524bb844efe3dbe6c53433a0e0a2dbad",
-    "genesisHash": "0xe4caaed31574f5f44d59fb673270e41f0cafcc268bbc5c43309e62b8faa4c6bf",
-    "stateRoot": "0xc3db3ba7c83f6acf0cac6f346855c18fbe880d486e912dd3ce48a0f435f30c48"
+    "sha256": "6176c27a18ce6805a50ced7e2a4c727925b9e3ada6bbc22a494c2b5c22763767",
+    "genesisHash": "0xfd432e3aaecaf43adb9d47c7d53fe901cbd28ca965a3914354ca496ac497da15",
+    "stateRoot": "0x9505dfa674f15112df6072abf3f4ba98bc8988f7f885720d8946b3037bbe7bd0"
   },
   "devnet": {
-    "sha256": "8ae58274aa21d523570534b94015ff47f51e26870fcb51c9c3f3b4acd7251787",
-    "genesisHash": "0x7ee9ed54ae1dc80a956566df69411741ad4eb94fc88deffeb333ce0b05130226",
-    "stateRoot": "0x92a7c44e9e76d506878748609ff3050d8638dc019c8bf0c7e503bd5388c9fd4a"
+    "sha256": "a61d136a6050f38ec525029f2e5f7843d6f803e347b7bfb0e572dae717321913",
+    "genesisHash": "0x231b099ca31c038e88c411205827a5e008acddf1b620f865bd4d84b1de8885c2",
+    "stateRoot": "0xd5c7942189ec58c46ba2a705992b010ae668b341a0631d3ff77337bde6dee9b2"
   }
 }
