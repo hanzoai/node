@@ -619,6 +619,7 @@ impl Ha {
             .map(|b| b.status())
             .unwrap_or_default();
 
+        let lcfg = LeaseCoordinatorConfig::from_env(&self.cfg.node_id);
         json!({
             "ok": true,
             "running": open,
@@ -644,6 +645,7 @@ impl Ha {
             "quasar_listen": self.cfg.quasar_listen,
             "peers": self.cfg.peers,
             "quorum": self.cfg.quorum,
+            "dataservices": lcfg.dataservices_summary(),
             "last_error": self.last_error.lock().unwrap().clone(),
         })
     }
@@ -675,6 +677,38 @@ impl Subsystem for Ha {
             match (req.method.as_str(), path) {
                 ("GET", "/v1/ha") | ("GET", "/v1/ha/health") => {
                     Ok(Reply::Whole(Response::json(200, &self.status())))
+                }
+                ("GET", "/v1/ha/services") => {
+                    let b = self.backend_ref.lock().unwrap().clone();
+                    match b {
+                        Some(backend) => {
+                            let services = crate::ha::lease_coordinator::list_services(&backend).await;
+                            Ok(Reply::Whole(Response::json(
+                                200,
+                                &json!({ "ok": true, "services": services }),
+                            )))
+                        }
+                        None => Ok(Reply::Whole(Response::json(
+                            503,
+                            &json!({ "ok": false, "error": "ha backend not running", "services": [] }),
+                        ))),
+                    }
+                }
+                ("GET", "/v1/ha/leases") => {
+                    let b = self.backend_ref.lock().unwrap().clone();
+                    match b {
+                        Some(backend) => {
+                            let leases = crate::ha::lease_coordinator::list_leases(&backend).await;
+                            Ok(Reply::Whole(Response::json(
+                                200,
+                                &json!({ "ok": true, "leases": leases }),
+                            )))
+                        }
+                        None => Ok(Reply::Whole(Response::json(
+                            503,
+                            &json!({ "ok": false, "error": "ha backend not running", "leases": [] }),
+                        ))),
+                    }
                 }
                 _ => Ok(Reply::Whole(Response::error(404, "not found"))),
             }
@@ -1523,5 +1557,115 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn ha_subsystem_exposes_services_and_leases_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let mut cfg = HaConfig::from_sources(&Value::Null, |_| None);
+        cfg.node_id = "route-test".into();
+        cfg.data_dir = data_dir.clone();
+
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let ha = Ha::with_config(ledger, cfg);
+
+        let qcfg = QuasarConfig {
+            data_dir,
+            node_id: "route-test".into(),
+            listen_addr: String::new(),
+            advertise_addr: String::new(),
+            peers: Vec::new(),
+            quorum: 1,
+            heartbeat_interval: Duration::from_millis(100),
+            lease_timeout: Duration::from_secs(2),
+            rpc_timeout: Duration::from_secs(2),
+            sync_writes: false,
+        };
+        let backend: Arc<dyn StorageBackend> = Arc::new(QuasarBackend::open(qcfg).await.unwrap());
+        backend.start().await.unwrap();
+
+        let mut lcfg = LeaseCoordinatorConfig::from_env_with("route-test", |_| None);
+        // Isolate unit test from live host sentinels and network peers.
+        lcfg.sentinels.clear();
+        for svc in &mut lcfg.dataservices {
+            svc.peers.clear();
+        }
+        crate::ha::lease_coordinator::reconcile_once(&lcfg, &backend).await;
+        backend
+            .create(
+                crate::ha::lease_coordinator::CANONICAL_DATASTORE_WRITER_KEY,
+                serde_json::to_vec(&crate::ha::lease_coordinator::HaWriterLease {
+                    key: crate::ha::lease_coordinator::CANONICAL_DATASTORE_WRITER_KEY.into(),
+                    node: "route-test".into(),
+                    addr: "127.0.0.1:8123".into(),
+                    ip: "127.0.0.1".into(),
+                    epoch: 2,
+                    ttl_seconds: 15,
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    updated_at: "2026-12-12T00:00:00Z".into(),
+                })
+                .unwrap(),
+                0,
+            )
+            .await
+            .unwrap();
+
+        *ha.backend_ref.lock().unwrap() = Some(Arc::clone(&backend));
+
+        // 1. status() includes all 5 dataservices by default.
+        let status = ha.status();
+        let ds_arr = status["dataservices"].as_array().unwrap();
+        assert!(ds_arr.len() >= 5);
+
+        // 2. GET /v1/ha/services
+        let Reply::Whole(svc_resp) = ha
+            .frame(
+                "test",
+                Request {
+                    method: "GET".into(),
+                    target: "/v1/ha/services".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(svc_resp.status, 200);
+        let svc_json: Value = serde_json::from_slice(&svc_resp.body).unwrap();
+        assert_eq!(svc_json["ok"], true);
+        assert_eq!(svc_json["services"].as_array().unwrap().len(), 5);
+
+        // 3. GET /v1/ha/leases
+        let Reply::Whole(lease_resp) = ha
+            .frame(
+                "test",
+                Request {
+                    method: "GET".into(),
+                    target: "/v1/ha/leases".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(lease_resp.status, 200);
+        let lease_json: Value = serde_json::from_slice(&lease_resp.body).unwrap();
+        assert_eq!(lease_json["ok"], true);
+        let leases = lease_json["leases"].as_array().unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(
+            leases[0]["key"],
+            crate::ha::lease_coordinator::CANONICAL_DATASTORE_WRITER_KEY
+        );
+
+        *ha.backend_ref.lock().unwrap() = None;
+        backend.stop().await;
     }
 }
