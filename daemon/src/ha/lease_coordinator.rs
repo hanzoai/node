@@ -1,68 +1,636 @@
-// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause-Eco
-
-//! Authoritative Hanzo HA writer-lease coordinator (`hanzoai/ha@v1.0.0` wire format).
+//! Writer-lease coordinator, `hanzoai/ha@v1` `WriterLease` wire format.
 //!
-//! Pure coordination (zero TCP proxy sockets, zero embedded proxy runtime threads):
-//! maintains Quasar-backed `/hanzo/ha/pg/writer` and `/hanzo/ha/kv/master` leases
-//! in `StorageBackend` so canonical `hanzoai/ingress` (`quasarha.Provider`) owns all
-//! L4/L7 listeners, epoch fencing, and active stale-connection draining.
+//! Each hanzod speaks only for itself. It writes a lease naming its own node,
+//! and only after verifying that its local server is the primary: an
+//! authenticated query showing `pg_is_in_recovery()` false and
+//! `transaction_read_only` off, or KV `ROLE`
+//! answering `master`. Answering the protocol is not authority.
+//!
+//! The rules follow `hanzoai/ha` `lease.Elector`:
+//! - an unexpired lease held by another node is never preempted;
+//! - the holder renews at the same epoch while it stays a verified primary,
+//!   and withholds renewal the moment it is not, so the lease expires;
+//! - an expired lease is reacquired by its former holder, or taken over by
+//!   another node only when that domain's takeover is enabled, always at an
+//!   epoch above every epoch this node has seen, so ingress drains the old
+//!   writer's connections;
+//! - a missing lease is never created by the loop: an operator grants it
+//!   (`POST /v1/ha/grant`), which still requires a verified primary and still
+//!   cannot preempt;
+//! - a read whose epoch is below this node's high-water mark is stale and
+//!   authorizes nothing;
+//! - every write is a compare-and-swap on the record's mod revision, and any
+//!   storage error fails closed.
+//!
+//! Promotion stays an operator action: demote or stop the old primary (its
+//! hanzod stops renewing), promote the new one, let the lease expire, then
+//! grant on the new primary. Takeover is off by default for both domains.
 
 use crate::ha::backend::{BackendError, StorageBackend};
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 pub const CANONICAL_PG_WRITER_KEY: &str = "/hanzo/ha/pg/writer";
 pub const CANONICAL_KV_MASTER_KEY: &str = "/hanzo/ha/kv/master";
 
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 15;
 pub const DEFAULT_RENEW_INTERVAL_SECS: u64 = 4;
-pub const DEFAULT_PEERS: &str = "evo=10.0.0.57,dgx=10.0.0.19,van=10.0.0.235:5433";
-pub const DEFAULT_SENTINELS: &str = "10.0.0.57:26379,10.0.0.19:26379,10.0.0.235:26379";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What this node's local writer is, as verified just now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Primary,
+    NotPrimary,
+    Unreachable,
+}
+
+/// How to verify that the local server is the primary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// Authenticated `SELECT pg_is_in_recovery()`. The libpq conninfo is read
+    /// from the file on every probe, so a rotated credential needs no restart.
+    Pg { conninfo_file: PathBuf },
+    /// RESP `ROLE`, after `AUTH` with the password file's contents when given.
+    Kv {
+        addr: String,
+        password_file: Option<PathBuf>,
+    },
+}
+
+impl Probe {
+    pub async fn verify(&self) -> Verdict {
+        let fut = async {
+            match self {
+                Probe::Pg { conninfo_file } => verify_pg(conninfo_file).await,
+                Probe::Kv {
+                    addr,
+                    password_file,
+                } => verify_kv(addr, password_file.as_deref()).await,
+            }
+        };
+        tokio::time::timeout(PROBE_TIMEOUT, fut)
+            .await
+            .unwrap_or(Verdict::Unreachable)
+    }
+}
+
+async fn verify_pg(conninfo_file: &std::path::Path) -> Verdict {
+    let Ok(conninfo) = std::fs::read_to_string(conninfo_file) else {
+        return Verdict::Unreachable;
+    };
+    let Ok((client, conn)) = tokio_postgres::connect(conninfo.trim(), tokio_postgres::NoTls).await
+    else {
+        return Verdict::Unreachable;
+    };
+    let driver = tokio::spawn(conn);
+    // A primary is out of recovery AND accepts writes: a primary forced
+    // read-only (default_transaction_read_only) is no writer either.
+    let sql = "SELECT pg_is_in_recovery(), current_setting('transaction_read_only')";
+    let verdict = match client.query_one(sql, &[]).await {
+        Ok(row) => match (row.try_get::<_, bool>(0), row.try_get::<_, String>(1)) {
+            (Ok(false), Ok(ro)) if ro == "off" => Verdict::Primary,
+            (Ok(_), Ok(_)) => Verdict::NotPrimary,
+            _ => Verdict::Unreachable,
+        },
+        Err(_) => Verdict::Unreachable,
+    };
+    drop(client);
+    driver.abort();
+    verdict
+}
+
+async fn verify_kv(addr: &str, password_file: Option<&std::path::Path>) -> Verdict {
+    let Ok(stream) = TcpStream::connect(addr).await else {
+        return Verdict::Unreachable;
+    };
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let mut line = String::new();
+    if let Some(path) = password_file {
+        let Ok(password) = std::fs::read_to_string(path) else {
+            return Verdict::Unreachable;
+        };
+        let password = password.trim();
+        let auth = format!("*2\r\n$4\r\nAUTH\r\n${}\r\n{}\r\n", password.len(), password);
+        if w.write_all(auth.as_bytes()).await.is_err()
+            || reader.read_line(&mut line).await.is_err()
+            || !line.starts_with("+OK")
+        {
+            return Verdict::Unreachable;
+        }
+        line.clear();
+    }
+    if w.write_all(b"*1\r\n$4\r\nROLE\r\n").await.is_err() {
+        return Verdict::Unreachable;
+    }
+    // *N\r\n $len\r\n <role>\r\n ...
+    for _ in 0..3 {
+        line.clear();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return Verdict::Unreachable;
+        }
+    }
+    match line.trim() {
+        "master" => Verdict::Primary,
+        "slave" | "replica" | "sentinel" => Verdict::NotPrimary,
+        _ => Verdict::Unreachable,
+    }
+}
+
+/// One writer-authority domain this node may hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Domain {
+    /// `pg` or `kv`; the name `POST /v1/ha/grant` takes.
+    pub name: &'static str,
+    pub key: &'static str,
+    /// The address published in the lease: where ingress sends writers.
+    pub addr: String,
+    /// Port assumed for a legacy lease that carries only `ip`.
+    pub default_port: u16,
+    pub probe: Probe,
+    /// Take over another node's expired lease without an operator grant.
+    pub takeover: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodePeer {
-    pub name: String,
-    pub ip: String,
-    pub pg_port: u16,
+pub struct LeaseCoordinatorConfig {
+    pub node_id: String,
+    pub domains: Vec<Domain>,
+    pub lease_ttl: Duration,
+    pub renew_interval: Duration,
 }
 
-impl NodePeer {
-    pub fn pg_addr(&self) -> String {
-        format!("{}:{}", self.ip, self.pg_port)
+fn flag(v: Option<String>) -> bool {
+    matches!(
+        v.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn host_port(name: &str, v: &str) -> Result<String, String> {
+    let v = v.trim();
+    match v.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.parse::<u16>().map(|p| p > 0).unwrap_or(false) => {
+            Ok(v.to_string())
+        }
+        _ => Err(format!("{name}={v:?} is not host:port")),
     }
 }
 
-pub fn parse_peers(spec: &str) -> Vec<NodePeer> {
-    let mut out = Vec::new();
-    for raw in spec.split(',') {
-        let raw = raw.trim();
-        if raw.is_empty() {
-            continue;
-        }
-        let (name, target) = match raw.split_once('=') {
-            Some((n, t)) => (n.trim().to_string(), t.trim()),
-            None => (raw.to_string(), raw),
-        };
-        let (ip, pg_port) = if let Some((h, p)) = target.rsplit_once(':') {
-            if let Ok(port) = p.parse::<u16>() {
-                (h.trim().to_string(), port)
-            } else {
-                (target.to_string(), 5432)
+impl LeaseCoordinatorConfig {
+    /// Topology comes from configuration, never from built-in addresses:
+    /// `HANZO_HA_PG_ADDR` + `HANZO_HA_PG_CONNINFO_FILE` enable the SQL writer
+    /// domain, `HANZO_HA_KV_ADDR` (+ optional `HANZO_HA_KV_PROBE_ADDR`,
+    /// `HANZO_HA_KV_PASSWORD_FILE`) the KV domain; `HANZO_HA_{PG,KV}_TAKEOVER`
+    /// opt in to automatic takeover. `members` are the quorum's member ids
+    /// (empty for a single node); this node must be one of them.
+    ///
+    /// `Ok(None)` when no domain is configured.
+    pub fn from_lookup(
+        node_id: &str,
+        members: &[String],
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, String> {
+        let get = |k: &str| env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let mut domains = Vec::new();
+
+        match (get("HANZO_HA_PG_ADDR"), get("HANZO_HA_PG_CONNINFO_FILE")) {
+            (Some(addr), Some(file)) => domains.push(Domain {
+                name: "pg",
+                key: CANONICAL_PG_WRITER_KEY,
+                addr: host_port("HANZO_HA_PG_ADDR", &addr)?,
+                default_port: 5432,
+                probe: Probe::Pg {
+                    conninfo_file: PathBuf::from(file),
+                },
+                takeover: flag(get("HANZO_HA_PG_TAKEOVER")),
+            }),
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "HANZO_HA_PG_ADDR and HANZO_HA_PG_CONNINFO_FILE must be set together".into(),
+                )
             }
-        } else {
-            (target.to_string(), 5432)
-        };
-        if !name.is_empty() && !ip.is_empty() {
-            out.push(NodePeer { name, ip, pg_port });
+        }
+
+        if let Some(addr) = get("HANZO_HA_KV_ADDR") {
+            let addr = host_port("HANZO_HA_KV_ADDR", &addr)?;
+            let probe_addr = match get("HANZO_HA_KV_PROBE_ADDR") {
+                Some(a) => host_port("HANZO_HA_KV_PROBE_ADDR", &a)?,
+                None => addr.clone(),
+            };
+            domains.push(Domain {
+                name: "kv",
+                key: CANONICAL_KV_MASTER_KEY,
+                addr,
+                default_port: 6380,
+                probe: Probe::Kv {
+                    addr: probe_addr,
+                    password_file: get("HANZO_HA_KV_PASSWORD_FILE").map(PathBuf::from),
+                },
+                takeover: flag(get("HANZO_HA_KV_TAKEOVER")),
+            });
+        }
+
+        if domains.is_empty() {
+            return Ok(None);
+        }
+        if !members.is_empty() && !members.iter().any(|m| m == node_id) {
+            return Err(format!(
+                "node {node_id:?} is not a quorum member ({}); it may not hold a writer lease",
+                members.join(",")
+            ));
+        }
+        Ok(Some(Self {
+            node_id: node_id.to_string(),
+            domains,
+            lease_ttl: Duration::from_secs(DEFAULT_LEASE_TTL_SECS),
+            renew_interval: Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS),
+        }))
+    }
+}
+
+/// What one step decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// No lease exists; only an operator grant creates one.
+    NoGrant,
+    /// The stored record is not a valid lease for this key.
+    InvalidGrant,
+    /// The read epoch is below this node's high-water mark.
+    StaleRead,
+    /// Another node holds an unexpired lease.
+    Follower,
+    /// This node holds the lease; no renewal due yet.
+    Held,
+    /// Renewed at the same epoch.
+    Renewed,
+    /// This node holds the lease but its local writer failed verification
+    /// (or the lease names another address): renewal withheld.
+    Withheld,
+    /// This node re-took its own expired lease at a higher epoch.
+    Reacquired,
+    /// This node took another node's expired lease at a higher epoch.
+    TookOver,
+    /// Another node's lease expired and takeover is disabled.
+    AwaitingGrant,
+    /// The lease expired and the local writer is not a verified primary.
+    Expired,
+    /// A concurrent writer changed the record first.
+    Lost,
+    /// Storage refused or failed; nothing authorized.
+    QuorumLost,
+    /// An operator grant created or re-granted the lease.
+    Granted,
+    /// An operator grant was refused.
+    Refused,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Decision {
+    pub domain: &'static str,
+    pub outcome: Outcome,
+    /// This node holds a valid unexpired lease after the step.
+    pub authorized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease: Option<HaWriterLease>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+type Verifier = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Verdict> + Send>> + Send + Sync>;
+
+/// The fenced writer-lease state machine for one domain on this node.
+pub struct Elector {
+    node_id: String,
+    domain: Domain,
+    lease_ttl: Duration,
+    renew_interval: Duration,
+    verify: Verifier,
+    /// Highest epoch observed; held across a whole step so a reconcile and a
+    /// grant on this node never interleave.
+    high_water: AsyncMutex<u64>,
+}
+
+enum Read {
+    Absent,
+    Invalid(String),
+    Valid(i64, HaWriterLease),
+}
+
+impl Elector {
+    pub fn new(cfg: &LeaseCoordinatorConfig, domain: Domain) -> Self {
+        let probe = domain.probe.clone();
+        let verify: Verifier = Arc::new(move || {
+            let p = probe.clone();
+            Box::pin(async move { p.verify().await })
+        });
+        Self::with_verifier(cfg, domain, verify)
+    }
+
+    fn with_verifier(cfg: &LeaseCoordinatorConfig, domain: Domain, verify: Verifier) -> Self {
+        Self {
+            node_id: cfg.node_id.clone(),
+            domain,
+            lease_ttl: cfg.lease_ttl,
+            renew_interval: cfg.renew_interval,
+            verify,
+            high_water: AsyncMutex::new(0),
         }
     }
-    out
+
+    pub fn domain(&self) -> &Domain {
+        &self.domain
+    }
+
+    fn decide(&self, outcome: Outcome, lease: Option<HaWriterLease>, detail: String) -> Decision {
+        Decision {
+            domain: self.domain.name,
+            outcome,
+            authorized: false,
+            lease,
+            detail,
+        }
+    }
+
+    async fn read(&self, backend: &Arc<dyn StorageBackend>) -> Result<Read, BackendError> {
+        let (_, kv) = backend.get(self.domain.key, 0, false).await?;
+        let Some(kv) = kv else {
+            return Ok(Read::Absent);
+        };
+        let rev = kv.mod_revision;
+        let lease = match serde_json::from_slice::<HaWriterLease>(&kv.value) {
+            Ok(l) => l,
+            Err(e) => return Ok(Read::Invalid(format!("unparseable lease: {e}"))),
+        };
+        if !lease.key.is_empty() && lease.key != self.domain.key {
+            return Ok(Read::Invalid(format!("lease key {:?}", lease.key)));
+        }
+        if lease.node.trim().is_empty() || lease.epoch == 0 {
+            return Ok(Read::Invalid("lease has no holder or epoch 0".into()));
+        }
+        if parse_rfc3339_utc(&lease.expires_at).is_none() {
+            return Ok(Read::Invalid(format!("expires_at {:?}", lease.expires_at)));
+        }
+        Ok(Read::Valid(rev, lease))
+    }
+
+    fn mint(&self, epoch: u64, now: SystemTime) -> HaWriterLease {
+        HaWriterLease {
+            key: self.domain.key.to_string(),
+            node: self.node_id.clone(),
+            addr: self.domain.addr.clone(),
+            ip: String::new(),
+            epoch,
+            ttl_seconds: self.lease_ttl.as_secs(),
+            updated_at: system_time_to_rfc3339(now),
+            expires_at: system_time_to_rfc3339(now + self.lease_ttl),
+        }
+    }
+
+    async fn swap(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        high_water: &mut u64,
+        rev: Option<i64>,
+        next: HaWriterLease,
+        won: Outcome,
+    ) -> Decision {
+        let payload = match serde_json::to_vec(&next) {
+            Ok(p) => p,
+            Err(e) => return self.decide(Outcome::QuorumLost, None, format!("marshal: {e}")),
+        };
+        let result = match rev {
+            None => match backend.create(self.domain.key, payload, 0).await {
+                Ok(_) => Ok(true),
+                Err(BackendError::KeyExists) => Ok(false),
+                Err(e) => Err(e),
+            },
+            Some(rev) => backend
+                .update(self.domain.key, payload, rev, 0)
+                .await
+                .map(|(_, _, ok)| ok),
+        };
+        match result {
+            Ok(true) => {
+                *high_water = (*high_water).max(next.epoch);
+                Decision {
+                    domain: self.domain.name,
+                    outcome: won,
+                    authorized: true,
+                    lease: Some(next),
+                    detail: String::new(),
+                }
+            }
+            Ok(false) => self.decide(
+                Outcome::Lost,
+                None,
+                "the record changed first; re-read next step".into(),
+            ),
+            Err(e) => self.decide(Outcome::QuorumLost, None, e.to_string()),
+        }
+    }
+
+    /// One step of the loop. Never creates a missing lease.
+    pub async fn reconcile(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
+        let mut hw = self.high_water.lock().await;
+        let (rev, lease) = match self.read(backend).await {
+            Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
+            Ok(Read::Absent) => return self.decide(Outcome::NoGrant, None, String::new()),
+            Ok(Read::Invalid(why)) => return self.decide(Outcome::InvalidGrant, None, why),
+            Ok(Read::Valid(rev, lease)) => (rev, lease),
+        };
+        if lease.epoch < *hw {
+            let detail = format!("epoch {} below high water {}", lease.epoch, *hw);
+            return self.decide(Outcome::StaleRead, Some(lease), detail);
+        }
+        *hw = lease.epoch;
+        let mine = lease.node == self.node_id;
+
+        if !lease.is_expired(now) {
+            if !mine {
+                return self.decide(Outcome::Follower, Some(lease), String::new());
+            }
+            let verdict = (self.verify)().await;
+            if verdict != Verdict::Primary {
+                let detail = format!("local writer is {verdict:?}; letting the lease expire");
+                return self.decide(Outcome::Withheld, Some(lease), detail);
+            }
+            let published = lease.effective_addr(self.domain.default_port);
+            if published != self.domain.addr {
+                let detail = format!(
+                    "lease names {published}, this node serves {}; a new address needs a new epoch",
+                    self.domain.addr
+                );
+                return self.decide(Outcome::Withheld, Some(lease), detail);
+            }
+            let updated = parse_rfc3339_utc(&lease.updated_at).unwrap_or(UNIX_EPOCH);
+            let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+            let due = now.duration_since(updated).unwrap_or_default() >= self.renew_interval
+                || expires.duration_since(now).unwrap_or_default() <= self.lease_ttl / 2
+                || lease.key.is_empty()
+                || lease.addr.trim().is_empty();
+            if !due {
+                return Decision {
+                    domain: self.domain.name,
+                    outcome: Outcome::Held,
+                    authorized: true,
+                    lease: Some(lease),
+                    detail: String::new(),
+                };
+            }
+            let next = self.mint(lease.epoch, now);
+            return self.swap(backend, &mut hw, Some(rev), next, Outcome::Renewed).await;
+        }
+
+        let verdict = (self.verify)().await;
+        if verdict != Verdict::Primary {
+            let detail = format!("local writer is {verdict:?}");
+            return self.decide(Outcome::Expired, Some(lease), detail);
+        }
+        let epoch = lease.epoch.max(*hw) + 1;
+        if mine {
+            let next = self.mint(epoch, now);
+            return self.swap(backend, &mut hw, Some(rev), next, Outcome::Reacquired).await;
+        }
+        if self.domain.takeover {
+            let next = self.mint(epoch, now);
+            return self.swap(backend, &mut hw, Some(rev), next, Outcome::TookOver).await;
+        }
+        let detail = format!(
+            "{}'s lease expired; takeover is disabled, an operator grant is required",
+            lease.node
+        );
+        self.decide(Outcome::AwaitingGrant, Some(lease), detail)
+    }
+
+    /// Operator grant: creates the lease, or re-grants an expired one, to this
+    /// node. Requires a verified primary; never preempts an unexpired lease.
+    pub async fn grant(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
+        let mut hw = self.high_water.lock().await;
+        let current = match self.read(backend).await {
+            Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
+            Ok(r) => r,
+        };
+        let (rev, floor) = match current {
+            Read::Absent => (None, 0),
+            Read::Invalid(why) => {
+                let detail = format!("existing record is not a valid lease ({why}); remove it explicitly first");
+                return self.decide(Outcome::Refused, None, detail);
+            }
+            Read::Valid(rev, lease) => {
+                if lease.epoch < *hw {
+                    let detail = format!("epoch {} below high water {}", lease.epoch, *hw);
+                    return self.decide(Outcome::StaleRead, Some(lease), detail);
+                }
+                *hw = lease.epoch;
+                if !lease.is_expired(now) {
+                    let mine = lease.node == self.node_id;
+                    let detail = if mine {
+                        String::new()
+                    } else {
+                        format!("{} holds an unexpired lease; grants never preempt", lease.node)
+                    };
+                    return Decision {
+                        domain: self.domain.name,
+                        outcome: if mine { Outcome::Held } else { Outcome::Refused },
+                        authorized: mine,
+                        lease: Some(lease),
+                        detail,
+                    };
+                }
+                (Some(rev), lease.epoch)
+            }
+        };
+        let verdict = (self.verify)().await;
+        if verdict != Verdict::Primary {
+            let detail = format!("local writer is {verdict:?}; only a verified primary is granted");
+            return self.decide(Outcome::Refused, None, detail);
+        }
+        let next = self.mint(floor.max(*hw) + 1, now);
+        self.swap(backend, &mut hw, rev, next, Outcome::Granted).await
+    }
+}
+
+pub struct LeaseCoordinatorHandle {
+    shutdown: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    electors: Vec<Arc<Elector>>,
+    backend: Arc<dyn StorageBackend>,
+    last: Arc<StdMutex<Vec<Decision>>>,
+}
+
+impl LeaseCoordinatorHandle {
+    pub fn start(
+        cfg: LeaseCoordinatorConfig,
+        backend: Arc<dyn StorageBackend>,
+        ha_handle: &tokio::runtime::Handle,
+    ) -> Self {
+        let electors: Vec<Arc<Elector>> = cfg
+            .domains
+            .iter()
+            .cloned()
+            .map(|d| Arc::new(Elector::new(&cfg, d)))
+            .collect();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let last = Arc::new(StdMutex::new(Vec::new()));
+        let (s, n, e, b, l) = (
+            Arc::clone(&shutdown),
+            Arc::clone(&notify),
+            electors.clone(),
+            Arc::clone(&backend),
+            Arc::clone(&last),
+        );
+        let every = cfg.renew_interval;
+        ha_handle.spawn(async move {
+            while !s.load(Ordering::Acquire) {
+                let mut step = Vec::with_capacity(e.len());
+                for elector in &e {
+                    step.push(elector.reconcile(&b, SystemTime::now()).await);
+                }
+                *l.lock().unwrap() = step;
+                tokio::select! {
+                    _ = tokio::time::sleep(every) => {}
+                    _ = n.notified() => {}
+                }
+            }
+        });
+        Self {
+            shutdown,
+            notify,
+            electors,
+            backend,
+            last,
+        }
+    }
+
+    /// The decisions of the latest step, for `/v1/ha` status.
+    pub fn decisions(&self) -> Vec<Decision> {
+        self.last.lock().unwrap().clone()
+    }
+
+    /// `POST /v1/ha/grant`: `None` when this node does not serve `domain`.
+    pub async fn grant(&self, domain: &str) -> Option<Decision> {
+        let elector = self.electors.iter().find(|e| e.domain().name == domain)?;
+        Some(elector.grant(&self.backend, SystemTime::now()).await)
+    }
+
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
 }
 
 pub fn system_time_to_rfc3339(t: SystemTime) -> String {
@@ -140,295 +708,6 @@ impl HaWriterLease {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct LeaseCoordinatorConfig {
-    pub node_id: String,
-    pub peers: Vec<NodePeer>,
-    pub sentinels: Vec<String>,
-    pub sentinel_name: String,
-    pub lease_ttl: Duration,
-    pub renew_interval: Duration,
-}
-
-impl LeaseCoordinatorConfig {
-    pub fn from_env(node_id: &str) -> Self {
-        Self::from_lookup(node_id, |k| std::env::var(k).ok())
-    }
-
-    pub fn from_lookup(node_id: &str, env: impl Fn(&str) -> Option<String>) -> Self {
-        let peers_raw = env("HANZO_HA_PEERS_PG").unwrap_or_else(|| DEFAULT_PEERS.to_string());
-        let sentinels_raw =
-            env("HANZO_KV_SENTINELS").unwrap_or_else(|| DEFAULT_SENTINELS.to_string());
-        let sentinels = sentinels_raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        let sentinel_name =
-            env("HANZO_KV_SENTINEL_NAME").unwrap_or_else(|| "hanzo-kv".to_string());
-        Self {
-            node_id: node_id.to_string(),
-            peers: parse_peers(&peers_raw),
-            sentinels,
-            sentinel_name,
-            lease_ttl: Duration::from_secs(DEFAULT_LEASE_TTL_SECS),
-            renew_interval: Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS),
-        }
-    }
-}
-
-pub struct LeaseCoordinatorHandle {
-    shutdown: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-}
-
-impl LeaseCoordinatorHandle {
-    pub fn start(
-        cfg: LeaseCoordinatorConfig,
-        backend: Arc<dyn StorageBackend>,
-        ha_handle: &tokio::runtime::Handle,
-    ) -> Self {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(Notify::new());
-        let s = Arc::clone(&shutdown);
-        let n = Arc::clone(&notify);
-        ha_handle.spawn(async move {
-            run_loop(cfg, backend, s, n).await;
-        });
-        Self { shutdown, notify }
-    }
-
-    pub fn stop(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.notify.notify_waiters();
-    }
-}
-
-async fn run_loop(
-    cfg: LeaseCoordinatorConfig,
-    backend: Arc<dyn StorageBackend>,
-    shutdown: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-) {
-    // Immediate initial tick so leases are fresh right after boot.
-    reconcile_once(&cfg, &backend).await;
-    while !shutdown.load(Ordering::Acquire) {
-        tokio::select! {
-            _ = tokio::time::sleep(cfg.renew_interval) => {}
-            _ = notify.notified() => {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-            }
-        }
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        reconcile_once(&cfg, &backend).await;
-    }
-}
-
-pub async fn reconcile_once(cfg: &LeaseCoordinatorConfig, backend: &Arc<dyn StorageBackend>) {
-    let now = SystemTime::now();
-    let _ = reconcile_pg_writer(cfg, backend, now).await;
-    let _ = reconcile_kv_master(cfg, backend, now).await;
-}
-
-/// Ensures `/hanzo/ha/pg/writer` holds a valid `hanzoai/ha@v1.0.0` `WriterLease` with
-/// `key` and `addr` (`ip:port`). Never preempts an unexpired lease held by another node;
-/// upgrades legacy `ip`-only leases in-place via atomic `mod_revision` CAS.
-pub async fn reconcile_pg_writer(
-    cfg: &LeaseCoordinatorConfig,
-    backend: &Arc<dyn StorageBackend>,
-    now: SystemTime,
-) -> Result<(), BackendError> {
-    let (_rev, cur_opt) = backend.get(CANONICAL_PG_WRITER_KEY, 0, false).await?;
-    let Some(kv) = cur_opt else {
-        return Ok(());
-    };
-    let Ok(cur) = serde_json::from_slice::<HaWriterLease>(&kv.value) else {
-        return Ok(());
-    };
-
-    let peer_for = |node: &str, ip: &str| -> String {
-        if let Some(p) = cfg.peers.iter().find(|p| p.name == node || p.ip == ip) {
-            return p.pg_addr();
-        }
-        cur.effective_addr(5432)
-    };
-
-    let desired_addr = peer_for(&cur.node, &cur.ip);
-    if desired_addr.is_empty() {
-        return Ok(());
-    }
-
-    let is_owner = cur.node == cfg.node_id;
-    let needs_schema_upgrade = cur.addr.trim().is_empty() || cur.key.trim().is_empty();
-    let expired = cur.is_expired(now);
-
-    if !is_owner && !needs_schema_upgrade && !expired {
-        return Ok(());
-    }
-
-    // Only renew/upgrade if the target PG endpoint responds cleanly to SSLRequest.
-    if !probe_pg_ssl(&desired_addr).await {
-        return Ok(());
-    }
-
-    let updated = HaWriterLease {
-        key: CANONICAL_PG_WRITER_KEY.to_string(),
-        node: cur.node.clone(),
-        addr: desired_addr,
-        ip: cur.ip.clone(),
-        epoch: cur.epoch.max(1),
-        ttl_seconds: cfg.lease_ttl.as_secs(),
-        updated_at: system_time_to_rfc3339(now),
-        expires_at: system_time_to_rfc3339(now + cfg.lease_ttl),
-    };
-    let payload = serde_json::to_vec(&updated)
-        .map_err(|e| BackendError::Internal(format!("marshal pg lease: {e}")))?;
-    let _ = backend
-        .update(CANONICAL_PG_WRITER_KEY, payload, kv.mod_revision, 0)
-        .await;
-    Ok(())
-}
-
-/// Discovers the authoritative KV master via Sentinel (`get-master-addr-by-name`)
-/// or direct `ROLE` probe and publishes/renews `/hanzo/ha/kv/master` in `StorageBackend`.
-pub async fn reconcile_kv_master(
-    cfg: &LeaseCoordinatorConfig,
-    backend: &Arc<dyn StorageBackend>,
-    now: SystemTime,
-) -> Result<(), BackendError> {
-    let Some((master_ip, master_port)) = discover_kv_master(cfg).await else {
-        return Ok(());
-    };
-    let master_addr = format!("{master_ip}:{master_port}");
-    let master_node = cfg
-        .peers
-        .iter()
-        .find(|p| p.ip == master_ip)
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| master_ip.clone());
-
-    let (_rev, cur_opt) = backend.get(CANONICAL_KV_MASTER_KEY, 0, false).await?;
-    match cur_opt {
-        None => {
-            let lease = HaWriterLease {
-                key: CANONICAL_KV_MASTER_KEY.to_string(),
-                node: master_node,
-                addr: master_addr,
-                ip: master_ip,
-                epoch: 1,
-                ttl_seconds: cfg.lease_ttl.as_secs(),
-                updated_at: system_time_to_rfc3339(now),
-                expires_at: system_time_to_rfc3339(now + cfg.lease_ttl),
-            };
-            let payload = serde_json::to_vec(&lease)
-                .map_err(|e| BackendError::Internal(format!("marshal kv lease: {e}")))?;
-            let _ = backend.create(CANONICAL_KV_MASTER_KEY, payload, 0).await;
-        }
-        Some(kv) => {
-            let cur = serde_json::from_slice::<HaWriterLease>(&kv.value).ok();
-            let (next_epoch, same_holder) = match &cur {
-                Some(c) => {
-                    let same = c.effective_addr(6380) == master_addr;
-                    let ep = if same { c.epoch.max(1) } else { c.epoch.saturating_add(1) };
-                    (ep, same)
-                }
-                None => (1, false),
-            };
-            // Only the master node itself (or any node on master change / expiry / schema upgrade) updates.
-            let should_write = master_node == cfg.node_id
-                || !same_holder
-                || cur
-                    .as_ref()
-                    .map(|c| c.is_expired(now) || c.addr.trim().is_empty())
-                    .unwrap_or(true);
-            if !should_write {
-                return Ok(());
-            }
-            let lease = HaWriterLease {
-                key: CANONICAL_KV_MASTER_KEY.to_string(),
-                node: master_node,
-                addr: master_addr,
-                ip: master_ip,
-                epoch: next_epoch,
-                ttl_seconds: cfg.lease_ttl.as_secs(),
-                updated_at: system_time_to_rfc3339(now),
-                expires_at: system_time_to_rfc3339(now + cfg.lease_ttl),
-            };
-            let payload = serde_json::to_vec(&lease)
-                .map_err(|e| BackendError::Internal(format!("marshal kv lease: {e}")))?;
-            let _ = backend
-                .update(CANONICAL_KV_MASTER_KEY, payload, kv.mod_revision, 0)
-                .await;
-        }
-    }
-    Ok(())
-}
-
-async fn probe_pg_ssl(addr: &str) -> bool {
-    let Ok(Ok(mut stream)) =
-        tokio::time::timeout(Duration::from_millis(1200), TcpStream::connect(addr)).await
-    else {
-        return false;
-    };
-    let ssl_req: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
-    if stream.write_all(&ssl_req).await.is_err() {
-        return false;
-    }
-    let mut b = [0u8; 1];
-    matches!(
-        tokio::time::timeout(Duration::from_millis(1200), stream.read_exact(&mut b)).await,
-        Ok(Ok(_)) if b[0] == b'N' || b[0] == b'S'
-    )
-}
-
-async fn discover_kv_master(cfg: &LeaseCoordinatorConfig) -> Option<(String, u16)> {
-    for sentinel in &cfg.sentinels {
-        if let Some(pair) = query_sentinel_master(sentinel, &cfg.sentinel_name).await {
-            return Some(pair);
-        }
-    }
-    None
-}
-
-async fn query_sentinel_master(sentinel: &str, name: &str) -> Option<(String, u16)> {
-    let stream = tokio::time::timeout(Duration::from_millis(900), TcpStream::connect(sentinel))
-        .await
-        .ok()?
-        .ok()?;
-    let (r, mut w) = stream.into_split();
-    let cmd = format!(
-        "*3\r\n$8\r\nSENTINEL\r\n$23\r\nget-master-addr-by-name\r\n${}\r\n{}\r\n",
-        name.len(),
-        name
-    );
-    w.write_all(cmd.as_bytes()).await.ok()?;
-    let mut reader = BufReader::new(r);
-    let mut line = String::new();
-    tokio::time::timeout(Duration::from_millis(900), reader.read_line(&mut line))
-        .await
-        .ok()?
-        .ok()?;
-    if !line.starts_with("*2") {
-        return None;
-    }
-    // $len\r\n<ip>\r\n$len\r\n<port>\r\n
-    let mut vals = Vec::with_capacity(2);
-    for _ in 0..2 {
-        line.clear();
-        reader.read_line(&mut line).await.ok()?;
-        line.clear();
-        reader.read_line(&mut line).await.ok()?;
-        vals.push(line.trim().to_string());
-    }
-    let port: u16 = vals[1].parse().ok()?;
-    Some((vals[0].clone(), port))
-}
-
 fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
     let s = s.trim();
     if s.len() < 20 || !s.ends_with('Z') {
@@ -461,16 +740,22 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ha::cluster::{QuasarBackend, QuasarConfig};
+    use crate::ha::cluster::{PeerInfo, QuasarBackend, QuasarConfig};
+    use std::sync::atomic::AtomicU8;
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+
+    // Documentation addresses (RFC 5737) only: no real topology in fixtures.
+    const A_PG: &str = "192.0.2.1:5432";
+    const B_PG: &str = "192.0.2.2:5432";
 
     #[test]
     fn writer_lease_json_matches_hanzoai_ha_v1_schema() {
         let l = HaWriterLease {
             key: CANONICAL_PG_WRITER_KEY.to_string(),
-            node: "dgx".to_string(),
-            addr: "10.0.0.19:5432".to_string(),
-            ip: "10.0.0.19".to_string(),
+            node: "a".to_string(),
+            addr: A_PG.to_string(),
+            ip: "192.0.2.1".to_string(),
             epoch: 3,
             ttl_seconds: 15,
             expires_at: "2026-12-11T22:00:00Z".to_string(),
@@ -478,115 +763,262 @@ mod tests {
         };
         let v: serde_json::Value = serde_json::to_value(&l).unwrap();
         assert_eq!(v["key"], "/hanzo/ha/pg/writer");
-        assert_eq!(v["node"], "dgx");
-        assert_eq!(v["addr"], "10.0.0.19:5432");
+        assert_eq!(v["node"], "a");
+        assert_eq!(v["addr"], A_PG);
         assert_eq!(v["epoch"], 3);
         assert_eq!(v["ttl_seconds"], 15);
     }
 
+    #[test]
+    fn rfc3339_roundtrip() {
+        let ts = UNIX_EPOCH + Duration::from_secs(1_797_026_400);
+        assert_eq!(parse_rfc3339_utc(&system_time_to_rfc3339(ts)), Some(ts));
+    }
+
+    // ---- configuration ------------------------------------------------------
+
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    fn members(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn coordinator_is_off_without_declared_domains() {
+        let cfg = LeaseCoordinatorConfig::from_lookup("a", &members(&["a", "b"]), env_of(&[]));
+        assert_eq!(cfg, Ok(None));
+    }
+
+    #[test]
+    fn declared_domains_parse_with_takeover_off_by_default() {
+        let cfg = LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &members(&["a", "b", "c"]),
+            env_of(&[
+                ("HANZO_HA_PG_ADDR", "192.0.2.1:5432"),
+                ("HANZO_HA_PG_CONNINFO_FILE", "/run/hanzo/pg-probe"),
+                ("HANZO_HA_KV_ADDR", "192.0.2.1:6380"),
+                ("HANZO_HA_KV_PROBE_ADDR", "127.0.0.1:6380"),
+                ("HANZO_HA_KV_TAKEOVER", "1"),
+            ]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.domains.len(), 2);
+        let pg = &cfg.domains[0];
+        assert_eq!((pg.name, pg.key, pg.addr.as_str()), ("pg", CANONICAL_PG_WRITER_KEY, A_PG));
+        assert!(!pg.takeover);
+        let kv = &cfg.domains[1];
+        assert_eq!(kv.key, CANONICAL_KV_MASTER_KEY);
+        assert!(kv.takeover);
+        assert_eq!(
+            kv.probe,
+            Probe::Kv { addr: "127.0.0.1:6380".into(), password_file: None }
+        );
+    }
+
+    #[test]
+    fn incomplete_or_foreign_declarations_are_refused() {
+        let m = members(&["a", "b", "c"]);
+        let half = LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &m,
+            env_of(&[("HANZO_HA_PG_ADDR", "192.0.2.1:5432")]),
+        );
+        assert!(half.unwrap_err().contains("set together"));
+        let bad = LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &m,
+            env_of(&[("HANZO_HA_KV_ADDR", "192.0.2.1")]),
+        );
+        assert!(bad.unwrap_err().contains("host:port"));
+        let outsider = LeaseCoordinatorConfig::from_lookup(
+            "z",
+            &m,
+            env_of(&[("HANZO_HA_KV_ADDR", "192.0.2.9:6380")]),
+        );
+        assert!(outsider.unwrap_err().contains("not a quorum member"));
+    }
+
+    #[test]
+    fn ha_sources_carry_no_private_topology() {
+        for (name, src) in [
+            ("lease_coordinator.rs", include_str!("lease_coordinator.rs")),
+            ("mod.rs", include_str!("mod.rs")),
+        ] {
+            // Spelled in pieces so this list does not match itself.
+            for prefix in [concat!("1", "0."), concat!("192", ".168."), concat!("172", ".16.")] {
+                let needle = format!("\"{prefix}");
+                assert!(!src.contains(&needle), "{name} contains a literal {prefix}x address");
+                let needle = format!("@{prefix}");
+                assert!(!src.contains(&needle), "{name} contains a literal {prefix}x peer");
+                let needle = format!("={prefix}");
+                assert!(!src.contains(&needle), "{name} contains a literal {prefix}x value");
+            }
+        }
+    }
+
+    // ---- probes ---------------------------------------------------------------
+
+    async fn fake_kv(role: &'static str, password: Option<&'static str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = s.into_split();
+                    let mut r = BufReader::new(r);
+                    let mut authed = password.is_none();
+                    loop {
+                        let mut head = String::new();
+                        if r.read_line(&mut head).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let n: usize = head.trim().trim_start_matches('*').parse().unwrap_or(0);
+                        let mut args = Vec::new();
+                        for _ in 0..n {
+                            let mut l = String::new();
+                            r.read_line(&mut l).await.unwrap();
+                            l.clear();
+                            r.read_line(&mut l).await.unwrap();
+                            args.push(l.trim().to_string());
+                        }
+                        let reply = match args.first().map(String::as_str) {
+                            Some("AUTH") if Some(args[1].as_str()) == password => {
+                                authed = true;
+                                "+OK\r\n".to_string()
+                            }
+                            Some("AUTH") => "-WRONGPASS\r\n".to_string(),
+                            Some("ROLE") if !authed => "-NOAUTH\r\n".to_string(),
+                            Some("ROLE") => {
+                                format!("*3\r\n${}\r\n{}\r\n:0\r\n*0\r\n", role.len(), role)
+                            }
+                            _ => "-ERR\r\n".to_string(),
+                        };
+                        if w.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    fn closed_addr() -> String {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string()
+    }
+
     #[tokio::test]
-    async fn upgrades_legacy_ip_only_pg_lease_to_canonical_addr() {
+    async fn kv_probe_reads_role_and_honours_auth() {
+        let kv = |addr: String, pw: Option<PathBuf>| Probe::Kv { addr, password_file: pw };
+        assert_eq!(kv(fake_kv("master", None).await, None).verify().await, Verdict::Primary);
+        assert_eq!(kv(fake_kv("slave", None).await, None).verify().await, Verdict::NotPrimary);
+        assert_eq!(kv(closed_addr(), None).verify().await, Verdict::Unreachable);
+
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good");
+        let bad = dir.path().join("bad");
+        std::fs::write(&good, "s3cret\n").unwrap();
+        std::fs::write(&bad, "nope").unwrap();
+        let addr = fake_kv("master", Some("s3cret")).await;
+        assert_eq!(kv(addr.clone(), Some(good)).verify().await, Verdict::Primary);
+        assert_eq!(kv(addr.clone(), Some(bad)).verify().await, Verdict::Unreachable);
+        assert_eq!(kv(addr, None).verify().await, Verdict::Unreachable);
+    }
+
+    #[tokio::test]
+    async fn pg_probe_without_a_verified_answer_is_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Probe::Pg { conninfo_file: dir.path().join("absent") };
+        assert_eq!(missing.verify().await, Verdict::Unreachable);
+
+        // A port that accepts and answers SSLRequest-style bytes is not a primary.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            if let Ok((mut s, _)) = listener.accept().await {
+            while let Ok((mut s, _)) = listener.accept().await {
                 let mut buf = [0u8; 8];
                 let _ = s.read_exact(&mut buf).await;
                 let _ = s.write_all(b"N").await;
             }
         });
+        let file = dir.path().join("conninfo");
+        std::fs::write(&file, format!("host=127.0.0.1 port={port} user=probe dbname=postgres")).unwrap();
+        let fake = Probe::Pg { conninfo_file: file };
+        assert_eq!(fake.verify().await, Verdict::Unreachable);
+    }
 
+    /// Runs against a real server when `HANZO_HA_TEST_PG_CONNINFO` names one.
+    #[tokio::test]
+    #[ignore]
+    async fn pg_probe_against_real_server() {
+        let conninfo = std::env::var("HANZO_HA_TEST_PG_CONNINFO").expect("set HANZO_HA_TEST_PG_CONNINFO");
+        let expect = std::env::var("HANZO_HA_TEST_PG_EXPECT").unwrap_or_else(|_| "primary".into());
         let dir = tempfile::tempdir().unwrap();
-        let qcfg = QuasarConfig {
-            data_dir: dir.path().to_path_buf(),
-            node_id: "dgx".into(),
-            listen_addr: String::new(),
-            advertise_addr: String::new(),
-            peers: Vec::new(),
-            quorum: 1,
-            heartbeat_interval: Duration::from_millis(100),
-            lease_timeout: Duration::from_secs(2),
-            rpc_timeout: Duration::from_secs(2),
-            sync_writes: false,
-        };
-        let store: Arc<dyn StorageBackend> = Arc::new(QuasarBackend::open(qcfg).await.unwrap());
-        let legacy = serde_json::json!({
-            "node": "dgx",
-            "ip": "127.0.0.1",
-            "epoch": 2,
-            "ttl_seconds": 15,
-            "expires_at": "2099-01-01T00:00:00Z",
-            "updated_at": "2026-12-11T21:00:00Z"
-        });
-        store
-            .create(CANONICAL_PG_WRITER_KEY, serde_json::to_vec(&legacy).unwrap(), 0)
-            .await
-            .unwrap();
+        let file = dir.path().join("conninfo");
+        std::fs::write(&file, conninfo).unwrap();
+        let got = Probe::Pg { conninfo_file: file.clone() }.verify().await;
+        let want = if expect == "replica" { Verdict::NotPrimary } else { Verdict::Primary };
+        assert_eq!(got, want);
 
+        // The same server forced read-only is not a writer.
+        let ro = dir.path().join("ro");
+        std::fs::write(&ro, format!("{} options='-c default_transaction_read_only=on'", std::fs::read_to_string(&file).unwrap().trim())).unwrap();
+        assert_eq!(Probe::Pg { conninfo_file: ro }.verify().await, Verdict::NotPrimary);
+    }
+
+    // ---- state machine ----------------------------------------------------------
+
+    struct Local {
+        verdict: Arc<AtomicU8>,
+        elector: Elector,
+    }
+
+    impl Local {
+        fn set(&self, v: Verdict) {
+            self.verdict.store(v as u8, Ordering::SeqCst);
+        }
+    }
+
+    fn local(node: &str, addr: &str, takeover: bool, v: Verdict) -> Local {
+        let verdict = Arc::new(AtomicU8::new(v as u8));
+        let cell = Arc::clone(&verdict);
+        let verify: Verifier = Arc::new(move || {
+            let v = match cell.load(Ordering::SeqCst) {
+                0 => Verdict::Primary,
+                1 => Verdict::NotPrimary,
+                _ => Verdict::Unreachable,
+            };
+            Box::pin(async move { v })
+        });
+        let domain = Domain {
+            name: "pg",
+            key: CANONICAL_PG_WRITER_KEY,
+            addr: addr.into(),
+            default_port: 5432,
+            probe: Probe::Pg { conninfo_file: PathBuf::from("/unused") },
+            takeover,
+        };
         let cfg = LeaseCoordinatorConfig {
-            node_id: "dgx".into(),
-            peers: vec![NodePeer {
-                name: "dgx".into(),
-                ip: "127.0.0.1".into(),
-                pg_port: port,
-            }],
-            sentinels: vec![],
-            sentinel_name: "hanzo-kv".into(),
+            node_id: node.into(),
+            domains: vec![domain.clone()],
             lease_ttl: Duration::from_secs(15),
             renew_interval: Duration::from_secs(4),
         };
-        reconcile_pg_writer(&cfg, &store, SystemTime::now())
-            .await
-            .unwrap();
-
-        let (_, kv) = store.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap();
-        let upgraded: HaWriterLease = serde_json::from_slice(&kv.unwrap().value).unwrap();
-        assert_eq!(upgraded.key, CANONICAL_PG_WRITER_KEY);
-        assert_eq!(upgraded.addr, format!("127.0.0.1:{port}"));
-        assert_eq!(upgraded.epoch, 2);
+        Local { verdict, elector: Elector::with_verifier(&cfg, domain, verify) }
     }
 
-    #[test]
-    fn parse_peers_and_rfc3339_roundtrip() {
-        let peers = parse_peers(DEFAULT_PEERS);
-        assert_eq!(peers.len(), 3);
-        assert_eq!(peers[0].pg_addr(), "10.0.0.57:5432");
-        assert_eq!(peers[2].pg_addr(), "10.0.0.235:5433");
-
-        let ts = UNIX_EPOCH + Duration::from_secs(1_797_026_400);
-        let formatted = system_time_to_rfc3339(ts);
-        assert_eq!(parse_rfc3339_utc(&formatted), Some(ts));
-    }
-
-    #[test]
-    fn from_lookup_reads_only_canonical_names() {
-        let retired = |k: &str| match k {
-            "HANZO_HA_PROXY_PEERS" => Some("x=192.0.2.1".to_string()),
-            "HANZO_HA_PROXY_SENTINELS" => Some("192.0.2.1:26379".to_string()),
-            "HANZO_HA_PROXY_SENTINEL_NAME" => Some("stale".to_string()),
-            _ => None,
-        };
-        let cfg = LeaseCoordinatorConfig::from_lookup("dgx", retired);
-        assert_eq!(cfg.peers, parse_peers(DEFAULT_PEERS));
-        assert_eq!(cfg.sentinel_name, "hanzo-kv");
-        assert_eq!(cfg.sentinels.len(), 3);
-
-        let canonical = |k: &str| match k {
-            "HANZO_HA_PEERS_PG" => Some("dgx=192.0.2.9:5433".to_string()),
-            "HANZO_KV_SENTINELS" => Some("192.0.2.9:26379".to_string()),
-            "HANZO_KV_SENTINEL_NAME" => Some("kv".to_string()),
-            _ => None,
-        };
-        let cfg = LeaseCoordinatorConfig::from_lookup("dgx", canonical);
-        assert_eq!(cfg.peers[0].pg_addr(), "192.0.2.9:5433");
-        assert_eq!(cfg.sentinels, vec!["192.0.2.9:26379".to_string()]);
-        assert_eq!(cfg.sentinel_name, "kv");
-    }
-
-    async fn lease_store(dir: &std::path::Path) -> Arc<dyn StorageBackend> {
+    async fn single(dir: &std::path::Path) -> Arc<dyn StorageBackend> {
         let qcfg = QuasarConfig {
             data_dir: dir.to_path_buf(),
-            node_id: "dgx".into(),
+            node_id: "a".into(),
             listen_addr: String::new(),
             advertise_addr: String::new(),
             peers: Vec::new(),
@@ -599,119 +1031,374 @@ mod tests {
         Arc::new(QuasarBackend::open(qcfg).await.unwrap())
     }
 
-    /// A Postgres that answers every SSLRequest with `N`.
-    async fn healthy_pg() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 8];
-                    let _ = s.read_exact(&mut buf).await;
-                    let _ = s.write_all(b"N").await;
-                });
-            }
-        });
-        port
+    fn at(secs_from_now: i64) -> String {
+        let now = SystemTime::now();
+        let t = if secs_from_now >= 0 {
+            now + Duration::from_secs(secs_from_now as u64)
+        } else {
+            now - Duration::from_secs((-secs_from_now) as u64)
+        };
+        system_time_to_rfc3339(t)
     }
 
-    fn closed_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
-    fn coordinator(node: &str, peers: Vec<NodePeer>) -> LeaseCoordinatorConfig {
-        LeaseCoordinatorConfig {
-            node_id: node.into(),
-            peers,
-            sentinels: vec![],
-            sentinel_name: "hanzo-kv".into(),
-            lease_ttl: Duration::from_secs(15),
-            renew_interval: Duration::from_secs(4),
-        }
-    }
-
-    fn peer(name: &str, port: u16) -> NodePeer {
-        NodePeer { name: name.into(), ip: "127.0.0.1".into(), pg_port: port }
-    }
-
-    async fn seed(store: &Arc<dyn StorageBackend>, node: &str, port: u16, expires_at: &str) -> i64 {
+    async fn seed(store: &Arc<dyn StorageBackend>, node: &str, addr: &str, epoch: u64, expires: String) {
         let lease = HaWriterLease {
             key: CANONICAL_PG_WRITER_KEY.into(),
             node: node.into(),
-            addr: format!("127.0.0.1:{port}"),
+            addr: addr.into(),
             ip: String::new(),
-            epoch: 7,
+            epoch,
             ttl_seconds: 15,
-            expires_at: expires_at.into(),
-            updated_at: "2026-12-11T21:00:00Z".into(),
+            expires_at: expires,
+            updated_at: at(-1),
         };
         store
             .create(CANONICAL_PG_WRITER_KEY, serde_json::to_vec(&lease).unwrap(), 0)
             .await
-            .unwrap()
+            .unwrap();
     }
 
-    async fn current(store: &Arc<dyn StorageBackend>) -> (i64, HaWriterLease) {
+    async fn stored(store: &Arc<dyn StorageBackend>) -> Option<(i64, HaWriterLease)> {
         let (_, kv) = store.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap();
-        let kv = kv.unwrap();
-        (kv.mod_revision, serde_json::from_slice(&kv.value).unwrap())
+        kv.map(|kv| (kv.mod_revision, serde_json::from_slice(&kv.value).unwrap()))
+    }
+
+    async fn rewrite(store: &Arc<dyn StorageBackend>, lease: &HaWriterLease) {
+        let (rev, _) = stored(store).await.unwrap();
+        let (_, _, ok) = store
+            .update(CANONICAL_PG_WRITER_KEY, serde_json::to_vec(lease).unwrap(), rev, 0)
+            .await
+            .unwrap();
+        assert!(ok);
+    }
+
+    #[tokio::test]
+    async fn the_loop_never_creates_a_missing_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let a = local("a", A_PG, true, Verdict::Primary);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!(d.outcome, Outcome::NoGrant);
+        assert!(!d.authorized);
+        assert!(stored(&store).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn grant_requires_a_verified_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let a = local("a", A_PG, false, Verdict::NotPrimary);
+        assert_eq!(a.elector.grant(&store, SystemTime::now()).await.outcome, Outcome::Refused);
+        a.set(Verdict::Unreachable);
+        assert_eq!(a.elector.grant(&store, SystemTime::now()).await.outcome, Outcome::Refused);
+        assert!(stored(&store).await.is_none());
+
+        a.set(Verdict::Primary);
+        let d = a.elector.grant(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Granted, true));
+        let (_, l) = stored(&store).await.unwrap();
+        assert_eq!((l.node.as_str(), l.addr.as_str(), l.epoch), ("a", A_PG, 1));
+    }
+
+    #[tokio::test]
+    async fn grant_never_preempts_an_unexpired_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "b", B_PG, 4, at(60)).await;
+        let before = stored(&store).await.unwrap();
+        let a = local("a", A_PG, true, Verdict::Primary);
+        let d = a.elector.grant(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Refused, false));
+        assert_eq!(stored(&store).await.unwrap().0, before.0);
     }
 
     #[tokio::test]
     async fn unexpired_lease_of_another_node_is_never_preempted() {
         let dir = tempfile::tempdir().unwrap();
-        let store = lease_store(dir.path()).await;
-        let evo = healthy_pg().await;
-        let dgx = healthy_pg().await;
-        seed(&store, "evo", evo, "2099-01-01T00:00:00Z").await;
-        let (rev, before) = current(&store).await;
-
-        let cfg = coordinator("dgx", vec![peer("evo", evo), peer("dgx", dgx)]);
-        reconcile_pg_writer(&cfg, &store, SystemTime::now()).await.unwrap();
-
-        let (rev_after, after) = current(&store).await;
-        assert_eq!(rev_after, rev, "a healthy non-holder must not write the lease");
-        assert_eq!(after, before);
+        let store = single(dir.path()).await;
+        seed(&store, "b", B_PG, 7, at(60)).await;
+        let before = stored(&store).await.unwrap();
+        let a = local("a", A_PG, true, Verdict::Primary);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Follower, false));
+        assert_eq!(stored(&store).await.unwrap().0, before.0);
     }
 
     #[tokio::test]
-    async fn expired_lease_on_unreachable_writer_is_not_renewed() {
+    async fn holder_renews_at_the_same_epoch_only_while_primary() {
         let dir = tempfile::tempdir().unwrap();
-        let store = lease_store(dir.path()).await;
-        let dead = closed_port();
-        seed(&store, "evo", dead, "2000-01-01T00:00:00Z").await;
-        let (rev, before) = current(&store).await;
+        let store = single(dir.path()).await;
+        // Updated a second ago, 60 s left: nothing due.
+        seed(&store, "a", A_PG, 5, at(60)).await;
+        let a = local("a", A_PG, false, Verdict::Primary);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Held, true));
 
-        let cfg = coordinator("evo", vec![peer("evo", dead)]);
-        reconcile_pg_writer(&cfg, &store, SystemTime::now()).await.unwrap();
-
-        let (rev_after, after) = current(&store).await;
-        assert_eq!(rev_after, rev, "a dead writer's lease must stay expired");
-        assert!(after.is_expired(SystemTime::now()));
-        assert_eq!(after, before);
+        // Within half a TTL of expiry: renew, same holder, same epoch.
+        let (_, mut l) = stored(&store).await.unwrap();
+        l.expires_at = at(5);
+        rewrite(&store, &l).await;
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Renewed, true));
+        let (_, l) = stored(&store).await.unwrap();
+        assert_eq!((l.node.as_str(), l.epoch), ("a", 5));
+        assert!(!l.is_expired(SystemTime::now() + Duration::from_secs(10)));
     }
 
     #[tokio::test]
-    async fn expired_lease_on_healthy_writer_renews_holder_and_epoch() {
+    async fn a_read_only_replica_withholds_renewal_of_its_own_lease() {
         let dir = tempfile::tempdir().unwrap();
-        let store = lease_store(dir.path()).await;
-        let evo = healthy_pg().await;
-        seed(&store, "evo", evo, "2000-01-01T00:00:00Z").await;
+        let store = single(dir.path()).await;
+        seed(&store, "a", A_PG, 5, at(5)).await;
+        let before = stored(&store).await.unwrap();
+        let a = local("a", A_PG, false, Verdict::NotPrimary);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false));
+        assert_eq!(stored(&store).await.unwrap().0, before.0);
+        a.set(Verdict::Unreachable);
+        assert_eq!(a.elector.reconcile(&store, SystemTime::now()).await.outcome, Outcome::Withheld);
+        assert_eq!(stored(&store).await.unwrap().0, before.0);
+    }
 
-        // dgx renews on evo's behalf: holder and epoch are preserved, only the
-        // expiry moves, so ingress keeps pinning the same writer.
-        let cfg = coordinator("dgx", vec![peer("evo", evo)]);
-        let now = SystemTime::now();
-        reconcile_pg_writer(&cfg, &store, now).await.unwrap();
+    #[tokio::test]
+    async fn an_address_change_is_never_a_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "a", "192.0.2.77:5432", 5, at(5)).await;
+        let before = stored(&store).await.unwrap();
+        let a = local("a", A_PG, false, Verdict::Primary);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false));
+        assert_eq!(stored(&store).await.unwrap().0, before.0);
+    }
 
-        let (_, after) = current(&store).await;
-        assert_eq!(after.node, "evo");
-        assert_eq!(after.epoch, 7);
-        assert_eq!(after.addr, format!("127.0.0.1:{evo}"));
-        assert!(!after.is_expired(now + Duration::from_secs(10)));
+    #[tokio::test]
+    async fn legacy_ip_only_lease_upgrades_on_holder_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let legacy = serde_json::json!({
+            "node": "a", "ip": "192.0.2.1", "epoch": 2, "ttl_seconds": 15,
+            "expires_at": at(60), "updated_at": at(-1)
+        });
+        store
+            .create(CANONICAL_PG_WRITER_KEY, serde_json::to_vec(&legacy).unwrap(), 0)
+            .await
+            .unwrap();
+        let a = local("a", A_PG, false, Verdict::Primary);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!(d.outcome, Outcome::Renewed);
+        let (_, l) = stored(&store).await.unwrap();
+        assert_eq!((l.key.as_str(), l.addr.as_str(), l.epoch), (CANONICAL_PG_WRITER_KEY, A_PG, 2));
+    }
+
+    #[tokio::test]
+    async fn reacquisition_after_expiry_raises_the_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "a", A_PG, 5, at(-30)).await;
+        let a = local("a", A_PG, false, Verdict::NotPrimary);
+        assert_eq!(a.elector.reconcile(&store, SystemTime::now()).await.outcome, Outcome::Expired);
+        assert_eq!(stored(&store).await.unwrap().1.epoch, 5);
+
+        a.set(Verdict::Primary);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Reacquired, true));
+        let (_, l) = stored(&store).await.unwrap();
+        assert_eq!((l.node.as_str(), l.epoch), ("a", 6));
+    }
+
+    #[tokio::test]
+    async fn takeover_of_an_expired_lease_needs_opt_in_or_a_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "b", B_PG, 5, at(-30)).await;
+
+        let a = local("a", A_PG, false, Verdict::Primary);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::AwaitingGrant, false));
+        assert_eq!(stored(&store).await.unwrap().1.node, "b");
+
+        let replica = local("c", "192.0.2.3:5432", true, Verdict::NotPrimary);
+        assert_eq!(replica.elector.reconcile(&store, SystemTime::now()).await.outcome, Outcome::Expired);
+        assert_eq!(stored(&store).await.unwrap().1.node, "b");
+
+        // Operator promotion: grant on the verified new primary.
+        let d = a.elector.grant(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Granted, true));
+        let (_, l) = stored(&store).await.unwrap();
+        assert_eq!((l.node.as_str(), l.addr.as_str(), l.epoch), ("a", A_PG, 6));
+    }
+
+    #[tokio::test]
+    async fn opted_in_takeover_raises_the_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "b", B_PG, 5, at(-30)).await;
+        let a = local("a", A_PG, true, Verdict::Primary);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::TookOver, true));
+        assert_eq!(stored(&store).await.unwrap().1.epoch, 6);
+    }
+
+    #[tokio::test]
+    async fn a_regressed_epoch_is_a_stale_read_that_authorizes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "a", A_PG, 9, at(60)).await;
+        let a = local("a", A_PG, true, Verdict::Primary);
+        assert!(a.elector.reconcile(&store, SystemTime::now()).await.authorized);
+
+        // The store now shows an older epoch (a stale replica or a rollback).
+        let (_, mut l) = stored(&store).await.unwrap();
+        l.epoch = 3;
+        rewrite(&store, &l).await;
+        let before = stored(&store).await.unwrap();
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::StaleRead, false));
+        let d = a.elector.grant(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::StaleRead, false));
+        assert_eq!(stored(&store).await.unwrap().0, before.0);
+    }
+
+    #[tokio::test]
+    async fn a_takeover_never_reuses_an_epoch_seen_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "b", B_PG, 9, at(60)).await;
+        let a = local("a", A_PG, true, Verdict::Primary);
+        assert_eq!(a.elector.reconcile(&store, SystemTime::now()).await.outcome, Outcome::Follower);
+        // Expired, and its epoch regressed to 9 again: next must be 10, not reused.
+        let (_, mut l) = stored(&store).await.unwrap();
+        l.expires_at = at(-30);
+        rewrite(&store, &l).await;
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!(d.outcome, Outcome::TookOver);
+        assert_eq!(stored(&store).await.unwrap().1.epoch, 10);
+    }
+
+    #[tokio::test]
+    async fn concurrent_takeovers_elect_exactly_one_writer() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = single(dir.path()).await;
+            seed(&store, "c", "192.0.2.3:5432", 5, at(-30)).await;
+            let a = local("a", A_PG, true, Verdict::Primary);
+            let b = local("b", B_PG, true, Verdict::Primary);
+            let now = SystemTime::now();
+            let (da, db) = tokio::join!(
+                a.elector.reconcile(&store, now),
+                b.elector.reconcile(&store, now)
+            );
+            let winners = [&da, &db].iter().filter(|d| d.authorized).count();
+            assert_eq!(winners, 1, "{da:?} / {db:?}");
+            let loser = if da.authorized { &db } else { &da };
+            assert!(matches!(loser.outcome, Outcome::Lost | Outcome::Follower));
+            let (_, l) = stored(&store).await.unwrap();
+            assert_eq!(l.epoch, 6);
+            let winner = if da.authorized { "a" } else { "b" };
+            assert_eq!(l.node, winner);
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_rejects_a_write_prepared_against_a_superseded_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "a", A_PG, 5, at(-30)).await;
+        let (old_rev, _) = stored(&store).await.unwrap();
+        let b = local("b", B_PG, true, Verdict::Primary);
+        assert_eq!(b.elector.reconcile(&store, SystemTime::now()).await.outcome, Outcome::TookOver);
+
+        // a's renewal, computed before b's takeover, is refused at the boundary.
+        let stale = HaWriterLease {
+            key: CANONICAL_PG_WRITER_KEY.into(),
+            node: "a".into(),
+            addr: A_PG.into(),
+            ip: String::new(),
+            epoch: 5,
+            ttl_seconds: 15,
+            expires_at: at(15),
+            updated_at: at(0),
+        };
+        let (_, _, ok) = store
+            .update(CANONICAL_PG_WRITER_KEY, serde_json::to_vec(&stale).unwrap(), old_rev, 0)
+            .await
+            .unwrap();
+        assert!(!ok);
+        let (_, l) = stored(&store).await.unwrap();
+        assert_eq!((l.node.as_str(), l.epoch), ("b", 6));
+
+        // And a, still believing itself primary, now follows.
+        let a = local("a", A_PG, true, Verdict::Primary);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Follower, false));
+    }
+
+    fn free_addr() -> String {
+        closed_addr()
+    }
+
+    #[tokio::test]
+    async fn a_partitioned_minority_cannot_write_a_lease() {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let addrs: Vec<String> = (0..3).map(|_| free_addr()).collect();
+        let ids = ["a", "b", "c"];
+        let peers: Vec<PeerInfo> = ids
+            .iter()
+            .zip(&addrs)
+            .map(|(id, addr)| PeerInfo { id: id.to_string(), addr: addr.clone() })
+            .collect();
+        let mut nodes = Vec::new();
+        for i in 0..3 {
+            let cfg = QuasarConfig {
+                data_dir: dirs[i].path().to_path_buf(),
+                node_id: ids[i].into(),
+                listen_addr: addrs[i].clone(),
+                advertise_addr: addrs[i].clone(),
+                peers: peers.clone(),
+                quorum: 2,
+                heartbeat_interval: Duration::from_millis(80),
+                lease_timeout: Duration::from_millis(600),
+                rpc_timeout: Duration::from_millis(800),
+                sync_writes: false,
+            };
+            nodes.push(Arc::new(QuasarBackend::open(cfg).await.unwrap()));
+        }
+        let (r0, r1, r2) = tokio::join!(nodes[0].start(), nodes[1].start(), nodes[2].start());
+        r0.unwrap();
+        r1.unwrap();
+        r2.unwrap();
+        let backends: Vec<Arc<dyn StorageBackend>> =
+            nodes.iter().map(|n| Arc::clone(n) as Arc<dyn StorageBackend>).collect();
+
+        // With quorum, a verified primary on "c" is granted.
+        let c = local("c", "192.0.2.3:5432", true, Verdict::Primary);
+        let mut granted = None;
+        for _ in 0..50 {
+            let d = c.elector.grant(&backends[2], SystemTime::now()).await;
+            if d.authorized {
+                granted = Some(d);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let granted = granted.expect("grant with a healthy quorum");
+        assert_eq!(granted.outcome, Outcome::Granted);
+
+        // Partition "c" away from both peers.
+        nodes[0].stop().await;
+        nodes[1].stop().await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        // Force the renewal path: rewrite is impossible now, so present an
+        // expired view by asking for a re-grant and a reconcile far in the future.
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let d = c.elector.reconcile(&backends[2], later).await;
+        assert!(!d.authorized, "minority reconcile authorized: {d:?}");
+        assert!(matches!(d.outcome, Outcome::QuorumLost | Outcome::Lost), "{d:?}");
+        let d = c.elector.grant(&backends[2], later).await;
+        assert!(!d.authorized, "minority grant authorized: {d:?}");
+
+        nodes[2].stop().await;
     }
 }

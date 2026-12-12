@@ -60,6 +60,8 @@ zapdb = { git = "https://github.com/lux-rs/zapdb.git", tag = "v3.1.13" }
 prost = "0.13"
 tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost"] }
 tokio-stream = { version = "0.1", features = ["sync", "net"] }
+# HA writer leases verify `pg_is_in_recovery()` with an authenticated query.
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 bytes = "1"
 # The outbound WebTransport session to the cloud relay; aws-lc-rs carries the X25519MLKEM768 key exchange the edge pins.
 wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs"] }
