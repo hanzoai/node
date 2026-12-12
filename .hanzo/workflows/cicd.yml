@@ -21,6 +21,14 @@ concurrency:
 permissions:
   contents: read
 
+# Release bytes come from this checkout and the pinned toolchain alone. A runner
+# may carry a shared compile cache for its other work (RUSTC_WRAPPER in its
+# config, rustc-wrapper in ~/.cargo/config.toml); an empty value disables both,
+# so an artifact never depends on what an earlier build on that host left behind.
+env:
+  RUSTC_WRAPPER: ""
+  CARGO_BUILD_RUSTC_WRAPPER: ""
+
 jobs:
   gate:
     runs-on: [linux-amd64]
