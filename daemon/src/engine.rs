@@ -1552,13 +1552,13 @@ impl Engine {
             ("GET" | "POST" | "PUT", _, Some("/runtimes")) => {
                 return Ok(Reply::Whole(self.handle_runtimes(&req).await));
             }
-            ("POST", _, Some("/pull")) => {
+            ("POST", _, Some("/pull" | "/pulls")) => {
                 return Ok(Reply::Whole(self.handle_pull(&req)));
             }
             ("GET", _, Some("/pulls")) => {
                 return Ok(Reply::Whole(self.handle_pulls()));
             }
-            ("POST", _, Some("/pull/cancel")) => {
+            ("POST", _, Some("/pull/cancel" | "/pulls/cancel")) => {
                 return Ok(Reply::Whole(self.handle_pull_cancel(&req)));
             }
             ("GET", p, Some(s)) if s.starts_with("/pulls/") => {
