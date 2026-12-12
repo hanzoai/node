@@ -1550,14 +1550,25 @@ fn fetch_hf_file_list(
     Ok(select_repo_files(raw_files))
 }
 
-/// Filter HF repo files cleanly: skip redundant `.bin` when `.safetensors` exist,
-/// and for multi-quant GGUF-only repos pick the best default quantization (Q4_K_M -> Q5_K_M -> Q8_0 -> first)
-/// plus any mmproj & config files so we don't download 100GB+ of duplicate quants.
+/// Filter HF repo files cleanly: skip redundant `.bin` when backbone `.safetensors` exist,
+/// and for multi-quant GGUF repos (ignoring companion `*loop_weights*.safetensors`) pick the
+/// best default quantization (Q4_K_M -> Q5_K_M -> Q8_0 -> first) plus any mmproj / PLE companion
+/// GGUF shards, companion loop weights, and config files so we don't download 100GB+ of duplicate quants.
 fn select_repo_files(files: Vec<(String, u64)>) -> Vec<(String, u64)> {
-    let has_safetensors = files.iter().any(|(p, _)| p.ends_with(".safetensors"));
+    let is_ple_file = |base: &str| {
+        let low = base.to_ascii_lowercase();
+        low.contains("-ple-") || low.contains("_ple_")
+    };
+    let has_safetensors = files.iter().any(|(p, _)| {
+        let low = p.to_ascii_lowercase();
+        low.ends_with(".safetensors") && !low.contains("loop_weights")
+    });
     let gguf_files: Vec<&(String, u64)> = files
         .iter()
-        .filter(|(p, _)| p.ends_with(".gguf") && !is_mmproj_file(p.rsplit('/').next().unwrap_or(p)))
+        .filter(|(p, _)| {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            p.ends_with(".gguf") && !is_mmproj_file(base) && !is_ple_file(base)
+        })
         .collect();
 
     if has_safetensors {
@@ -1587,7 +1598,7 @@ fn select_repo_files(files: Vec<(String, u64)>) -> Vec<(String, u64)> {
             .filter(|(p, _)| {
                 if p.ends_with(".gguf") {
                     let base = p.rsplit('/').next().unwrap_or(p);
-                    if is_mmproj_file(base) {
+                    if is_mmproj_file(base) || is_ple_file(base) {
                         return true;
                     }
                     strip_gguf_shard_suffix(p.trim_end_matches(".gguf")) == chosen_stem
@@ -1997,5 +2008,25 @@ mod tests {
             infer_quantization("Zen7-Mini-35B-A3B-mlx-2bit-exp", Some(&mixed_cfg)).as_deref(),
             Some("2bit")
         );
+    }
+
+    #[test]
+    fn select_repo_files_picks_zen7_q4_k_m_plus_ple_and_loop_weights() {
+        let files = vec![
+            ("README.md".into(), 3597),
+            ("Zen7-35B-A3B-PLE-Q8_0.gguf".into(), 21_760_490_368),
+            ("Zen7-35B-A3B-Q2_K.gguf".into(), 13_456_001_664),
+            ("Zen7-35B-A3B-Q3_K_M.gguf".into(), 17_393_463_424),
+            ("Zen7-35B-A3B-Q4_K_M.gguf".into(), 21_984_360_064),
+            ("Zen7-35B-A3B-Q6_K.gguf".into(), 29_534_751_616),
+            ("Zen7-35B-A3B-Q8_0.gguf".into(), 38_219_227_840),
+            ("zen7_loop_weights.safetensors".into(), 24_549_787),
+        ];
+        let picked: Vec<String> = select_repo_files(files).into_iter().map(|(p, _)| p).collect();
+        assert!(picked.contains(&"Zen7-35B-A3B-Q4_K_M.gguf".to_string()), "{picked:?}");
+        assert!(picked.contains(&"Zen7-35B-A3B-PLE-Q8_0.gguf".to_string()), "{picked:?}");
+        assert!(picked.contains(&"zen7_loop_weights.safetensors".to_string()), "{picked:?}");
+        assert!(!picked.contains(&"Zen7-35B-A3B-Q2_K.gguf".to_string()), "{picked:?}");
+        assert!(!picked.contains(&"Zen7-35B-A3B-Q8_0.gguf".to_string()), "{picked:?}");
     }
 }
