@@ -21,6 +21,9 @@ COPY LICENSE README.md ./
 COPY chain chain
 COPY daemon daemon
 COPY zap zap
+# lux-node and lux-evm are vendored and patched in by path (Cargo.toml [patch]);
+# without them the workspace does not resolve.
+COPY vendor vendor
 
 # Locked, and the lockfile ships: a resolver left free to drift builds a tree
 # nobody ran.
