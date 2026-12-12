@@ -1,0 +1,5 @@
+{
+  "poai-params": {"repo": "luxfi/standard", "ref": "poai-params", "commit": "09096429094a0dacccbaabfd56e913ad83cef948", "regenerate": "forge script script/HanzoGenesis.s.sol --sig 'run(uint64)' 1789776000"},
+  "config.json": "feeConfig/warpConfig/forks of chain/genesis/testnet.json at hanzo-chain 0.2.6",
+  "header.json": "header fields of chain/genesis/testnet.json at hanzo-chain 0.2.6; timestamp is set per network"
+}

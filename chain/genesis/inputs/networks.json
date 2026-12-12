@@ -1,0 +1,7 @@
+{
+  "mainnet": {"chainId": 36963, "networkId": 36963, "held": "genesis supply is the replay ledger (inputs/replay/) — not yet delivered"},
+  "testnet": {"chainId": 36962, "networkId": 36962, "timestamp": 1797120000,
+              "faucet": {"address": "0xdE965E1Bbde0519c640826d660a94Fa7a87d0017", "amount_ai": "10000", "kms": "/faucet PRIVATE_KEY env testnet", "purpose": "TEST-ONLY faucet; mainnet never has one"}},
+  "devnet":  {"chainId": 36964, "networkId": 36964, "timestamp": 1797120000,
+              "faucet": {"address": "0x0B53B4ceCB1A11FFf696cfaAaC4907ECc5cA4f10", "amount_ai": "10000", "kms": "/faucet PRIVATE_KEY env devnet", "purpose": "TEST-ONLY faucet; mainnet never has one"}}
+}
