@@ -7,9 +7,26 @@
 //! maintains Quasar-backed `/hanzo/ha/pg/writer` and `/hanzo/ha/kv/master` leases
 //! in `StorageBackend` so canonical `hanzoai/ingress` (`quasarha.Provider`) owns all
 //! L4/L7 listeners, epoch fencing, and active stale-connection draining.
+//!
+//! Security & fencing contract for SQL writer leases (`/hanzo/ha/pg/writer`):
+//! - Explicit declarative peer configuration (`HANZO_HA_PEERS_PG`) is required;
+//!   empty configuration fails closed and never falls back to unrelated hosts.
+//! - A node ONLY proves authority for its own declared local PostgreSQL endpoint.
+//!   A non-holder NEVER renews another node's unexpired or expired grant at the
+//!   existing epoch.
+//! - Unexpired same-holder renewal verifies BOTH writable primary role
+//!   (`NOT pg_is_in_recovery()` AND `transaction_read_only = 'off'`) AND a matching
+//!   storage-boundary fence epoch in `hanzo_ha_fence`.
+//! - An expired grant is NEVER renewed at the same epoch. Reacquisition (whether
+//!   by the prior holder or a newly promoted primary) MUST verify writable primary
+//!   role, advance the epoch monotonically (`cur.epoch + 1`), commit the new epoch
+//!   at the storage boundary (`hanzo_ha_fence`), and win the atomic `mod_revision`
+//!   CAS in `StorageBackend`.
 
 use crate::ha::backend::{BackendError, StorageBackend};
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,8 +39,13 @@ pub const CANONICAL_KV_MASTER_KEY: &str = "/hanzo/ha/kv/master";
 
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 15;
 pub const DEFAULT_RENEW_INTERVAL_SECS: u64 = 4;
-pub const DEFAULT_PEERS: &str = "evo=10.0.0.57,dgx=10.0.0.19,van=10.0.0.235:5433";
-pub const DEFAULT_SENTINELS: &str = "10.0.0.57:26379,10.0.0.19:26379,10.0.0.235:26379";
+/// Empty by default: explicit declarative configuration via `HANZO_HA_PEERS_PG`
+/// is mandatory so the coordinator fails closed rather than silently probing
+/// unrelated or estate-specific hosts.
+pub const DEFAULT_PEERS: &str = "";
+/// Empty by default: explicit declarative configuration via `HANZO_KV_SENTINELS`
+/// is mandatory.
+pub const DEFAULT_SENTINELS: &str = "";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodePeer {
@@ -146,6 +168,8 @@ pub struct LeaseCoordinatorConfig {
     pub peers: Vec<NodePeer>,
     pub sentinels: Vec<String>,
     pub sentinel_name: String,
+    pub pg_user: String,
+    pub pg_database: String,
     pub lease_ttl: Duration,
     pub renew_interval: Duration,
 }
@@ -167,15 +191,339 @@ impl LeaseCoordinatorConfig {
             .collect();
         let sentinel_name =
             env("HANZO_KV_SENTINEL_NAME").unwrap_or_else(|| "hanzo-kv".to_string());
+        let pg_user = env("HANZO_HA_PG_USER").unwrap_or_else(|| "hanzo".to_string());
+        let pg_database = env("HANZO_HA_PG_DATABASE").unwrap_or_else(|| "postgres".to_string());
         Self {
             node_id: node_id.to_string(),
             peers: parse_peers(&peers_raw),
             sentinels,
             sentinel_name,
+            pg_user,
+            pg_database,
             lease_ttl: Duration::from_secs(DEFAULT_LEASE_TTL_SECS),
             renew_interval: Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS),
         }
     }
+}
+
+/// Errors returned by SQL writer-authority and storage-boundary fencing checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgAuthorityError {
+    Unreachable(String),
+    Protocol(String),
+    ReadOnlyReplica,
+    FenceMismatch { expected: u64, observed: u64 },
+    FenceRejected,
+}
+
+pub type AuthorityFut<'a> =
+    Pin<Box<dyn Future<Output = Result<(), PgAuthorityError>> + Send + 'a>>;
+
+/// Verifies writable primary role and storage-boundary fencing (`hanzo_ha_fence`)
+/// before renewing or reacquiring `/hanzo/ha/pg/writer`.
+pub trait PgWriterAuthority: Send + Sync {
+    /// Verifies an active holder's local PostgreSQL instance is a writable primary
+    /// (`NOT pg_is_in_recovery()` AND `transaction_read_only = 'off'`) and that its
+    /// storage-boundary fence (`hanzo_ha_fence`) still matches `expected_epoch`.
+    fn verify_renewal<'a>(
+        &'a self,
+        addr: &'a str,
+        holder: &'a str,
+        expected_epoch: u64,
+    ) -> AuthorityFut<'a>;
+
+    /// Verifies writable primary role AND atomically advances the storage-boundary
+    /// fence (`hanzo_ha_fence`) to `next_epoch` (`WHERE epoch < next_epoch`) before
+    /// reacquiring an expired lease.
+    fn acquire_fenced<'a>(
+        &'a self,
+        addr: &'a str,
+        holder: &'a str,
+        next_epoch: u64,
+    ) -> AuthorityFut<'a>;
+}
+
+/// Real PostgreSQL v3 wire-protocol authority verifier (zero external crates).
+///
+/// Opens a PG v3 session, verifies `NOT pg_is_in_recovery()` and
+/// `current_setting('transaction_read_only') = 'off'`, and validates or advances
+/// the `hanzo_ha_fence` storage-boundary epoch row (`domain = 'sql'`).
+#[derive(Debug, Clone)]
+pub struct WirePgWriterAuthority {
+    pub user: String,
+    pub database: String,
+    pub timeout: Duration,
+}
+
+impl WirePgWriterAuthority {
+    pub fn from_config(cfg: &LeaseCoordinatorConfig) -> Self {
+        Self {
+            user: cfg.pg_user.clone(),
+            database: cfg.pg_database.clone(),
+            timeout: Duration::from_millis(1500),
+        }
+    }
+
+    async fn query_single_row(
+        &self,
+        addr: &str,
+        sql: &str,
+    ) -> Result<Option<Vec<String>>, PgAuthorityError> {
+        let mut stream = tokio::time::timeout(self.timeout, TcpStream::connect(addr))
+            .await
+            .map_err(|_| PgAuthorityError::Unreachable(format!("connect timeout {addr}")))?
+            .map_err(|e| PgAuthorityError::Unreachable(e.to_string()))?;
+
+        // Build PG v3 StartupMessage (protocol 3.0 = 196608).
+        let mut startup_body = Vec::new();
+        startup_body.extend_from_slice(&196608u32.to_be_bytes());
+        startup_body.extend_from_slice(b"user\0");
+        startup_body.extend_from_slice(self.user.as_bytes());
+        startup_body.push(0);
+        startup_body.extend_from_slice(b"database\0");
+        startup_body.extend_from_slice(self.database.as_bytes());
+        startup_body.push(0);
+        startup_body.push(0);
+
+        let total_len = (startup_body.len() + 4) as u32;
+        let mut startup = Vec::with_capacity(startup_body.len() + 4);
+        startup.extend_from_slice(&total_len.to_be_bytes());
+        startup.extend_from_slice(&startup_body);
+
+        tokio::time::timeout(self.timeout, stream.write_all(&startup))
+            .await
+            .map_err(|_| PgAuthorityError::Unreachable("startup write timeout".into()))?
+            .map_err(|e| PgAuthorityError::Unreachable(e.to_string()))?;
+
+        // Read until ReadyForQuery ('Z'). Require AuthenticationOk ('R', code 0).
+        let mut authed = false;
+        loop {
+            let (tag, body) = read_pg_message(&mut stream, self.timeout).await?;
+            match tag {
+                b'R' => {
+                    if body.len() >= 4 {
+                        let code = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                        if code == 0 {
+                            authed = true;
+                        } else {
+                            return Err(PgAuthorityError::Protocol(format!(
+                                "unsupported pg auth method {code}"
+                            )));
+                        }
+                    }
+                }
+                b'E' => {
+                    return Err(PgAuthorityError::Protocol("pg error during startup".into()));
+                }
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        if !authed {
+            return Err(PgAuthorityError::Protocol("pg startup did not authenticate".into()));
+        }
+
+        // Send SimpleQuery ('Q').
+        let qlen = (sql.len() + 5) as u32;
+        let mut qmsg = Vec::with_capacity(sql.len() + 6);
+        qmsg.push(b'Q');
+        qmsg.extend_from_slice(&qlen.to_be_bytes());
+        qmsg.extend_from_slice(sql.as_bytes());
+        qmsg.push(0);
+        tokio::time::timeout(self.timeout, stream.write_all(&qmsg))
+            .await
+            .map_err(|_| PgAuthorityError::Unreachable("query write timeout".into()))?
+            .map_err(|e| PgAuthorityError::Unreachable(e.to_string()))?;
+
+        let mut first_row: Option<Vec<String>> = None;
+        loop {
+            let (tag, body) = read_pg_message(&mut stream, self.timeout).await?;
+            match tag {
+                b'D' => {
+                    if first_row.is_none() {
+                        first_row = Some(parse_pg_data_row(&body)?);
+                    }
+                }
+                b'E' => {
+                    let msg = parse_pg_error_message(&body);
+                    if msg.to_ascii_lowercase().contains("read-only") {
+                        return Err(PgAuthorityError::ReadOnlyReplica);
+                    }
+                    return Err(PgAuthorityError::Protocol(msg));
+                }
+                b'Z' => break,
+                _ => {}
+            }
+        }
+
+        // Best-effort clean Terminate ('X').
+        let _ = stream.write_all(&[b'X', 0, 0, 0, 4]).await;
+        Ok(first_row)
+    }
+}
+
+fn sql_quote_ident_value(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+impl PgWriterAuthority for WirePgWriterAuthority {
+    fn verify_renewal<'a>(
+        &'a self,
+        addr: &'a str,
+        holder: &'a str,
+        expected_epoch: u64,
+    ) -> AuthorityFut<'a> {
+        Box::pin(async move {
+            let sql = "SELECT pg_is_in_recovery()::text, current_setting('transaction_read_only'), \
+                       COALESCE((SELECT epoch::text FROM hanzo_ha_fence WHERE domain = 'sql' LIMIT 1), '0'), \
+                       COALESCE((SELECT holder::text FROM hanzo_ha_fence WHERE domain = 'sql' LIMIT 1), '')";
+            let row = self
+                .query_single_row(addr, sql)
+                .await?
+                .ok_or_else(|| PgAuthorityError::Protocol("empty role/fence result".into()))?;
+            if row.len() < 4 {
+                return Err(PgAuthorityError::Protocol("malformed role/fence row".into()));
+            }
+            let in_recovery = row[0] != "false" && row[0] != "f";
+            let read_only = row[1] != "off";
+            if in_recovery || read_only {
+                return Err(PgAuthorityError::ReadOnlyReplica);
+            }
+            let observed: u64 = row[2]
+                .parse()
+                .map_err(|_| PgAuthorityError::Protocol("invalid fence epoch".into()))?;
+            let fence_holder = row[3].trim();
+            if observed != expected_epoch {
+                return Err(PgAuthorityError::FenceMismatch {
+                    expected: expected_epoch,
+                    observed,
+                });
+            }
+            if !fence_holder.is_empty() && fence_holder != holder {
+                return Err(PgAuthorityError::FenceRejected);
+            }
+            Ok(())
+        })
+    }
+
+    fn acquire_fenced<'a>(
+        &'a self,
+        addr: &'a str,
+        holder: &'a str,
+        next_epoch: u64,
+    ) -> AuthorityFut<'a> {
+        Box::pin(async move {
+            let role_row = self
+                .query_single_row(
+                    addr,
+                    "SELECT pg_is_in_recovery()::text, current_setting('transaction_read_only')",
+                )
+                .await?
+                .ok_or_else(|| PgAuthorityError::Protocol("empty role result".into()))?;
+            if role_row.len() < 2 {
+                return Err(PgAuthorityError::Protocol("malformed role row".into()));
+            }
+            let in_recovery = role_row[0] != "false" && role_row[0] != "f";
+            let read_only = role_row[1] != "off";
+            if in_recovery || read_only {
+                return Err(PgAuthorityError::ReadOnlyReplica);
+            }
+
+            let qholder = sql_quote_ident_value(holder);
+            let fence_sql = format!(
+                "UPDATE hanzo_ha_fence SET epoch = {next_epoch}, holder = '{qholder}', updated_at = NOW() \
+                 WHERE domain = 'sql' AND epoch < {next_epoch} RETURNING epoch::text"
+            );
+            let Some(row) = self.query_single_row(addr, &fence_sql).await? else {
+                return Err(PgAuthorityError::FenceRejected);
+            };
+            let committed: u64 = row
+                .first()
+                .and_then(|v| v.parse().ok())
+                .ok_or(PgAuthorityError::FenceRejected)?;
+            if committed != next_epoch {
+                return Err(PgAuthorityError::FenceMismatch {
+                    expected: next_epoch,
+                    observed: committed,
+                });
+            }
+            Ok(())
+        })
+    }
+}
+
+async fn read_pg_message(
+    stream: &mut TcpStream,
+    timeout: Duration,
+) -> Result<(u8, Vec<u8>), PgAuthorityError> {
+    let mut hdr = [0u8; 5];
+    tokio::time::timeout(timeout, stream.read_exact(&mut hdr))
+        .await
+        .map_err(|_| PgAuthorityError::Unreachable("pg read header timeout".into()))?
+        .map_err(|e| PgAuthorityError::Unreachable(e.to_string()))?;
+    let tag = hdr[0];
+    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    if len < 4 || len > 1024 * 1024 {
+        return Err(PgAuthorityError::Protocol(format!(
+            "invalid pg message length {len}"
+        )));
+    }
+    let mut body = vec![0u8; len - 4];
+    if !body.is_empty() {
+        tokio::time::timeout(timeout, stream.read_exact(&mut body))
+            .await
+            .map_err(|_| PgAuthorityError::Unreachable("pg read body timeout".into()))?
+            .map_err(|e| PgAuthorityError::Unreachable(e.to_string()))?;
+    }
+    Ok((tag, body))
+}
+
+fn parse_pg_data_row(body: &[u8]) -> Result<Vec<String>, PgAuthorityError> {
+    if body.len() < 2 {
+        return Err(PgAuthorityError::Protocol("short DataRow".into()));
+    }
+    let ncols = u16::from_be_bytes([body[0], body[1]]) as usize;
+    let mut pos = 2;
+    let mut cols = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        if pos + 4 > body.len() {
+            return Err(PgAuthorityError::Protocol("truncated DataRow col len".into()));
+        }
+        let clen = i32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
+        pos += 4;
+        if clen < 0 {
+            cols.push(String::new());
+            continue;
+        }
+        let clen = clen as usize;
+        if pos + clen > body.len() {
+            return Err(PgAuthorityError::Protocol("truncated DataRow col data".into()));
+        }
+        cols.push(String::from_utf8_lossy(&body[pos..pos + clen]).to_string());
+        pos += clen;
+    }
+    Ok(cols)
+}
+
+fn parse_pg_error_message(body: &[u8]) -> String {
+    let mut pos = 0;
+    while pos < body.len() {
+        let code = body[pos];
+        pos += 1;
+        if code == 0 {
+            break;
+        }
+        let end = body[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|i| pos + i)
+            .unwrap_or(body.len());
+        if code == b'M' {
+            return String::from_utf8_lossy(&body[pos..end]).to_string();
+        }
+        pos = (end + 1).min(body.len());
+    }
+    "pg query error".to_string()
 }
 
 pub struct LeaseCoordinatorHandle {
@@ -211,7 +559,6 @@ async fn run_loop(
     shutdown: Arc<AtomicBool>,
     notify: Arc<Notify>,
 ) {
-    // Immediate initial tick so leases are fresh right after boot.
     reconcile_once(&cfg, &backend).await;
     while !shutdown.load(Ordering::Acquire) {
         tokio::select! {
@@ -235,14 +582,39 @@ pub async fn reconcile_once(cfg: &LeaseCoordinatorConfig, backend: &Arc<dyn Stor
     let _ = reconcile_kv_master(cfg, backend, now).await;
 }
 
-/// Ensures `/hanzo/ha/pg/writer` holds a valid `hanzoai/ha@v1.0.0` `WriterLease` with
-/// `key` and `addr` (`ip:port`). Never preempts an unexpired lease held by another node;
-/// upgrades legacy `ip`-only leases in-place via atomic `mod_revision` CAS.
+/// Reconciles `/hanzo/ha/pg/writer` using the production PG v3 wire-protocol
+/// writer-authority and storage-boundary fence verifier.
 pub async fn reconcile_pg_writer(
     cfg: &LeaseCoordinatorConfig,
     backend: &Arc<dyn StorageBackend>,
     now: SystemTime,
 ) -> Result<(), BackendError> {
+    let authority = WirePgWriterAuthority::from_config(cfg);
+    reconcile_pg_writer_with(cfg, backend, &authority, now).await
+}
+
+/// Enforces the strict SQL writer-lease renewal vs. reacquisition contract:
+///
+/// 1. Explicit declarative `cfg.peers` must contain `cfg.node_id`; otherwise fail closed.
+/// 2. Unexpired lease held by another node -> NEVER renew, NEVER preempt.
+/// 3. Unexpired lease held by `cfg.node_id` -> renew at the SAME `epoch` ONLY if
+///    `authority.verify_renewal` proves writable primary role AND matching
+///    storage-boundary fence epoch. Committed via atomic `mod_revision` CAS.
+/// 4. Expired lease (whether prior holder was `cfg.node_id` or another node) ->
+///    NEVER renew at `cur.epoch`. Reacquisition MUST advance `epoch = cur.epoch + 1`,
+///    prove writable primary role and commit `next_epoch` at the storage boundary
+///    via `authority.acquire_fenced`, and win the atomic `mod_revision` CAS.
+pub async fn reconcile_pg_writer_with(
+    cfg: &LeaseCoordinatorConfig,
+    backend: &Arc<dyn StorageBackend>,
+    authority: &dyn PgWriterAuthority,
+    now: SystemTime,
+) -> Result<(), BackendError> {
+    let Some(local_peer) = cfg.peers.iter().find(|p| p.name == cfg.node_id) else {
+        return Ok(());
+    };
+    let local_addr = local_peer.pg_addr();
+
     let (_rev, cur_opt) = backend.get(CANONICAL_PG_WRITER_KEY, 0, false).await?;
     let Some(kv) = cur_opt else {
         return Ok(());
@@ -251,42 +623,62 @@ pub async fn reconcile_pg_writer(
         return Ok(());
     };
 
-    let peer_for = |node: &str, ip: &str| -> String {
-        if let Some(p) = cfg.peers.iter().find(|p| p.name == node || p.ip == ip) {
-            return p.pg_addr();
-        }
-        cur.effective_addr(5432)
-    };
-
-    let desired_addr = peer_for(&cur.node, &cur.ip);
-    if desired_addr.is_empty() {
-        return Ok(());
-    }
-
     let is_owner = cur.node == cfg.node_id;
-    let needs_schema_upgrade = cur.addr.trim().is_empty() || cur.key.trim().is_empty();
     let expired = cur.is_expired(now);
 
-    if !is_owner && !needs_schema_upgrade && !expired {
+    if !expired {
+        if !is_owner {
+            // Never preempt or renew another node's active grant.
+            return Ok(());
+        }
+        let expected_epoch = cur.epoch.max(1);
+        if authority
+            .verify_renewal(&local_addr, &cfg.node_id, expected_epoch)
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        let renewed = HaWriterLease {
+            key: CANONICAL_PG_WRITER_KEY.to_string(),
+            node: cfg.node_id.clone(),
+            addr: local_addr,
+            ip: local_peer.ip.clone(),
+            epoch: expected_epoch,
+            ttl_seconds: cfg.lease_ttl.as_secs(),
+            updated_at: system_time_to_rfc3339(now),
+            expires_at: system_time_to_rfc3339(now + cfg.lease_ttl),
+        };
+        let payload = serde_json::to_vec(&renewed)
+            .map_err(|e| BackendError::Internal(format!("marshal pg lease: {e}")))?;
+        let _ = backend
+            .update(CANONICAL_PG_WRITER_KEY, payload, kv.mod_revision, 0)
+            .await;
         return Ok(());
     }
 
-    // Only renew/upgrade if the target PG endpoint responds cleanly to SSLRequest.
-    if !probe_pg_ssl(&desired_addr).await {
+    // Expired grant: NEVER renew at the stale epoch. Reacquire with strictly
+    // monotonic epoch and storage-boundary fence commit before CAS.
+    let next_epoch = cur.epoch.saturating_add(1).max(1);
+    if authority
+        .acquire_fenced(&local_addr, &cfg.node_id, next_epoch)
+        .await
+        .is_err()
+    {
         return Ok(());
     }
 
-    let updated = HaWriterLease {
+    let reacquired = HaWriterLease {
         key: CANONICAL_PG_WRITER_KEY.to_string(),
-        node: cur.node.clone(),
-        addr: desired_addr,
-        ip: cur.ip.clone(),
-        epoch: cur.epoch.max(1),
+        node: cfg.node_id.clone(),
+        addr: local_addr,
+        ip: local_peer.ip.clone(),
+        epoch: next_epoch,
         ttl_seconds: cfg.lease_ttl.as_secs(),
         updated_at: system_time_to_rfc3339(now),
         expires_at: system_time_to_rfc3339(now + cfg.lease_ttl),
     };
-    let payload = serde_json::to_vec(&updated)
+    let payload = serde_json::to_vec(&reacquired)
         .map_err(|e| BackendError::Internal(format!("marshal pg lease: {e}")))?;
     let _ = backend
         .update(CANONICAL_PG_WRITER_KEY, payload, kv.mod_revision, 0)
@@ -295,12 +687,15 @@ pub async fn reconcile_pg_writer(
 }
 
 /// Discovers the authoritative KV master via Sentinel (`get-master-addr-by-name`)
-/// or direct `ROLE` probe and publishes/renews `/hanzo/ha/kv/master` in `StorageBackend`.
+/// and publishes/renews `/hanzo/ha/kv/master` in `StorageBackend`.
 pub async fn reconcile_kv_master(
     cfg: &LeaseCoordinatorConfig,
     backend: &Arc<dyn StorageBackend>,
     now: SystemTime,
 ) -> Result<(), BackendError> {
+    if cfg.sentinels.is_empty() {
+        return Ok(());
+    }
     let Some((master_ip, master_port)) = discover_kv_master(cfg).await else {
         return Ok(());
     };
@@ -333,13 +728,12 @@ pub async fn reconcile_kv_master(
             let cur = serde_json::from_slice::<HaWriterLease>(&kv.value).ok();
             let (next_epoch, same_holder) = match &cur {
                 Some(c) => {
-                    let same = c.effective_addr(6380) == master_addr;
+                    let same = c.effective_addr(6380) == master_addr && !c.is_expired(now);
                     let ep = if same { c.epoch.max(1) } else { c.epoch.saturating_add(1) };
                     (ep, same)
                 }
                 None => (1, false),
             };
-            // Only the master node itself (or any node on master change / expiry / schema upgrade) updates.
             let should_write = master_node == cfg.node_id
                 || !same_holder
                 || cur
@@ -367,23 +761,6 @@ pub async fn reconcile_kv_master(
         }
     }
     Ok(())
-}
-
-async fn probe_pg_ssl(addr: &str) -> bool {
-    let Ok(Ok(mut stream)) =
-        tokio::time::timeout(Duration::from_millis(1200), TcpStream::connect(addr)).await
-    else {
-        return false;
-    };
-    let ssl_req: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
-    if stream.write_all(&ssl_req).await.is_err() {
-        return false;
-    }
-    let mut b = [0u8; 1];
-    matches!(
-        tokio::time::timeout(Duration::from_millis(1200), stream.read_exact(&mut b)).await,
-        Ok(Ok(_)) if b[0] == b'N' || b[0] == b'S'
-    )
 }
 
 async fn discover_kv_master(cfg: &LeaseCoordinatorConfig) -> Option<(String, u16)> {
@@ -416,7 +793,6 @@ async fn query_sentinel_master(sentinel: &str, name: &str) -> Option<(String, u1
     if !line.starts_with("*2") {
         return None;
     }
-    // $len\r\n<ip>\r\n$len\r\n<port>\r\n
     let mut vals = Vec::with_capacity(2);
     for _ in 0..2 {
         line.clear();
@@ -462,131 +838,104 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 mod tests {
     use super::*;
     use crate::ha::cluster::{QuasarBackend, QuasarConfig};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
     use tokio::net::TcpListener;
 
-    #[test]
-    fn writer_lease_json_matches_hanzoai_ha_v1_schema() {
-        let l = HaWriterLease {
-            key: CANONICAL_PG_WRITER_KEY.to_string(),
-            node: "dgx".to_string(),
-            addr: "10.0.0.19:5432".to_string(),
-            ip: "10.0.0.19".to_string(),
-            epoch: 3,
-            ttl_seconds: 15,
-            expires_at: "2026-12-11T22:00:00Z".to_string(),
-            updated_at: "2026-12-11T21:59:45Z".to_string(),
-        };
-        let v: serde_json::Value = serde_json::to_value(&l).unwrap();
-        assert_eq!(v["key"], "/hanzo/ha/pg/writer");
-        assert_eq!(v["node"], "dgx");
-        assert_eq!(v["addr"], "10.0.0.19:5432");
-        assert_eq!(v["epoch"], 3);
-        assert_eq!(v["ttl_seconds"], 15);
+    #[derive(Debug, Clone)]
+    struct MockNodeState {
+        writable: bool,
+        fence_epoch: u64,
+        fence_holder: String,
     }
 
-    #[tokio::test]
-    async fn upgrades_legacy_ip_only_pg_lease_to_canonical_addr() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            if let Ok((mut s, _)) = listener.accept().await {
-                let mut buf = [0u8; 8];
-                let _ = s.read_exact(&mut buf).await;
-                let _ = s.write_all(b"N").await;
+    /// In-memory storage-boundary authority simulator modelling writable vs.
+    /// read-only PostgreSQL nodes and atomic `hanzo_ha_fence` epoch guards.
+    struct MockPgAuthority {
+        nodes: Mutex<HashMap<String, MockNodeState>>,
+    }
+
+    impl MockPgAuthority {
+        fn new(entries: Vec<(&str, bool, u64, &str)>) -> Self {
+            let mut m = HashMap::new();
+            for (addr, writable, fence_epoch, holder) in entries {
+                m.insert(
+                    addr.to_string(),
+                    MockNodeState {
+                        writable,
+                        fence_epoch,
+                        fence_holder: holder.to_string(),
+                    },
+                );
             }
-        });
+            Self {
+                nodes: Mutex::new(m),
+            }
+        }
 
-        let dir = tempfile::tempdir().unwrap();
-        let qcfg = QuasarConfig {
-            data_dir: dir.path().to_path_buf(),
-            node_id: "dgx".into(),
-            listen_addr: String::new(),
-            advertise_addr: String::new(),
-            peers: Vec::new(),
-            quorum: 1,
-            heartbeat_interval: Duration::from_millis(100),
-            lease_timeout: Duration::from_secs(2),
-            rpc_timeout: Duration::from_secs(2),
-            sync_writes: false,
-        };
-        let store: Arc<dyn StorageBackend> = Arc::new(QuasarBackend::open(qcfg).await.unwrap());
-        let legacy = serde_json::json!({
-            "node": "dgx",
-            "ip": "127.0.0.1",
-            "epoch": 2,
-            "ttl_seconds": 15,
-            "expires_at": "2099-01-01T00:00:00Z",
-            "updated_at": "2026-12-11T21:00:00Z"
-        });
-        store
-            .create(CANONICAL_PG_WRITER_KEY, serde_json::to_vec(&legacy).unwrap(), 0)
-            .await
-            .unwrap();
-
-        let cfg = LeaseCoordinatorConfig {
-            node_id: "dgx".into(),
-            peers: vec![NodePeer {
-                name: "dgx".into(),
-                ip: "127.0.0.1".into(),
-                pg_port: port,
-            }],
-            sentinels: vec![],
-            sentinel_name: "hanzo-kv".into(),
-            lease_ttl: Duration::from_secs(15),
-            renew_interval: Duration::from_secs(4),
-        };
-        reconcile_pg_writer(&cfg, &store, SystemTime::now())
-            .await
-            .unwrap();
-
-        let (_, kv) = store.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap();
-        let upgraded: HaWriterLease = serde_json::from_slice(&kv.unwrap().value).unwrap();
-        assert_eq!(upgraded.key, CANONICAL_PG_WRITER_KEY);
-        assert_eq!(upgraded.addr, format!("127.0.0.1:{port}"));
-        assert_eq!(upgraded.epoch, 2);
+        fn fence_state(&self, addr: &str) -> (u64, String) {
+            let g = self.nodes.lock().unwrap();
+            let s = &g[addr];
+            (s.fence_epoch, s.fence_holder.clone())
+        }
     }
 
-    #[test]
-    fn parse_peers_and_rfc3339_roundtrip() {
-        let peers = parse_peers(DEFAULT_PEERS);
-        assert_eq!(peers.len(), 3);
-        assert_eq!(peers[0].pg_addr(), "10.0.0.57:5432");
-        assert_eq!(peers[2].pg_addr(), "10.0.0.235:5433");
+    impl PgWriterAuthority for MockPgAuthority {
+        fn verify_renewal<'a>(
+            &'a self,
+            addr: &'a str,
+            holder: &'a str,
+            expected_epoch: u64,
+        ) -> AuthorityFut<'a> {
+            Box::pin(async move {
+                let g = self.nodes.lock().unwrap();
+                let Some(st) = g.get(addr) else {
+                    return Err(PgAuthorityError::Unreachable(addr.to_string()));
+                };
+                if !st.writable {
+                    return Err(PgAuthorityError::ReadOnlyReplica);
+                }
+                if st.fence_epoch != expected_epoch {
+                    return Err(PgAuthorityError::FenceMismatch {
+                        expected: expected_epoch,
+                        observed: st.fence_epoch,
+                    });
+                }
+                if !st.fence_holder.is_empty() && st.fence_holder != holder {
+                    return Err(PgAuthorityError::FenceRejected);
+                }
+                Ok(())
+            })
+        }
 
-        let ts = UNIX_EPOCH + Duration::from_secs(1_797_026_400);
-        let formatted = system_time_to_rfc3339(ts);
-        assert_eq!(parse_rfc3339_utc(&formatted), Some(ts));
-    }
-
-    #[test]
-    fn from_lookup_reads_only_canonical_names() {
-        let retired = |k: &str| match k {
-            "HANZO_HA_PROXY_PEERS" => Some("x=192.0.2.1".to_string()),
-            "HANZO_HA_PROXY_SENTINELS" => Some("192.0.2.1:26379".to_string()),
-            "HANZO_HA_PROXY_SENTINEL_NAME" => Some("stale".to_string()),
-            _ => None,
-        };
-        let cfg = LeaseCoordinatorConfig::from_lookup("dgx", retired);
-        assert_eq!(cfg.peers, parse_peers(DEFAULT_PEERS));
-        assert_eq!(cfg.sentinel_name, "hanzo-kv");
-        assert_eq!(cfg.sentinels.len(), 3);
-
-        let canonical = |k: &str| match k {
-            "HANZO_HA_PEERS_PG" => Some("dgx=192.0.2.9:5433".to_string()),
-            "HANZO_KV_SENTINELS" => Some("192.0.2.9:26379".to_string()),
-            "HANZO_KV_SENTINEL_NAME" => Some("kv".to_string()),
-            _ => None,
-        };
-        let cfg = LeaseCoordinatorConfig::from_lookup("dgx", canonical);
-        assert_eq!(cfg.peers[0].pg_addr(), "192.0.2.9:5433");
-        assert_eq!(cfg.sentinels, vec!["192.0.2.9:26379".to_string()]);
-        assert_eq!(cfg.sentinel_name, "kv");
+        fn acquire_fenced<'a>(
+            &'a self,
+            addr: &'a str,
+            holder: &'a str,
+            next_epoch: u64,
+        ) -> AuthorityFut<'a> {
+            Box::pin(async move {
+                let mut g = self.nodes.lock().unwrap();
+                let Some(st) = g.get_mut(addr) else {
+                    return Err(PgAuthorityError::Unreachable(addr.to_string()));
+                };
+                if !st.writable {
+                    return Err(PgAuthorityError::ReadOnlyReplica);
+                }
+                if st.fence_epoch >= next_epoch {
+                    return Err(PgAuthorityError::FenceRejected);
+                }
+                st.fence_epoch = next_epoch;
+                st.fence_holder = holder.to_string();
+                Ok(())
+            })
+        }
     }
 
     async fn lease_store(dir: &std::path::Path) -> Arc<dyn StorageBackend> {
         let qcfg = QuasarConfig {
             data_dir: dir.to_path_buf(),
-            node_id: "dgx".into(),
+            node_id: "node-a".into(),
             listen_addr: String::new(),
             advertise_addr: String::new(),
             peers: Vec::new(),
@@ -599,52 +948,40 @@ mod tests {
         Arc::new(QuasarBackend::open(qcfg).await.unwrap())
     }
 
-    /// A Postgres that answers every SSLRequest with `N`.
-    async fn healthy_pg() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 8];
-                    let _ = s.read_exact(&mut buf).await;
-                    let _ = s.write_all(b"N").await;
-                });
-            }
-        });
-        port
-    }
-
-    fn closed_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     fn coordinator(node: &str, peers: Vec<NodePeer>) -> LeaseCoordinatorConfig {
         LeaseCoordinatorConfig {
             node_id: node.into(),
             peers,
             sentinels: vec![],
             sentinel_name: "hanzo-kv".into(),
+            pg_user: "hanzo".into(),
+            pg_database: "postgres".into(),
             lease_ttl: Duration::from_secs(15),
             renew_interval: Duration::from_secs(4),
         }
     }
 
-    fn peer(name: &str, port: u16) -> NodePeer {
-        NodePeer { name: name.into(), ip: "127.0.0.1".into(), pg_port: port }
+    fn peer(name: &str, ip: &str, port: u16) -> NodePeer {
+        NodePeer {
+            name: name.into(),
+            ip: ip.into(),
+            pg_port: port,
+        }
     }
 
-    async fn seed(store: &Arc<dyn StorageBackend>, node: &str, port: u16, expires_at: &str) -> i64 {
+    async fn seed(
+        store: &Arc<dyn StorageBackend>,
+        node: &str,
+        addr: &str,
+        epoch: u64,
+        expires_at: &str,
+    ) -> i64 {
         let lease = HaWriterLease {
             key: CANONICAL_PG_WRITER_KEY.into(),
             node: node.into(),
-            addr: format!("127.0.0.1:{port}"),
+            addr: addr.into(),
             ip: String::new(),
-            epoch: 7,
+            epoch,
             ttl_seconds: 15,
             expires_at: expires_at.into(),
             updated_at: "2026-12-11T21:00:00Z".into(),
@@ -661,57 +998,292 @@ mod tests {
         (kv.mod_revision, serde_json::from_slice(&kv.value).unwrap())
     }
 
-    #[tokio::test]
-    async fn unexpired_lease_of_another_node_is_never_preempted() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = lease_store(dir.path()).await;
-        let evo = healthy_pg().await;
-        let dgx = healthy_pg().await;
-        seed(&store, "evo", evo, "2099-01-01T00:00:00Z").await;
-        let (rev, before) = current(&store).await;
+    #[test]
+    fn writer_lease_json_matches_hanzoai_ha_v1_schema() {
+        let l = HaWriterLease {
+            key: CANONICAL_PG_WRITER_KEY.to_string(),
+            node: "node-a".to_string(),
+            addr: "192.0.2.10:5432".to_string(),
+            ip: "192.0.2.10".to_string(),
+            epoch: 3,
+            ttl_seconds: 15,
+            expires_at: "2026-12-11T22:00:00Z".to_string(),
+            updated_at: "2026-12-11T21:59:45Z".to_string(),
+        };
+        let v: serde_json::Value = serde_json::to_value(&l).unwrap();
+        assert_eq!(v["key"], "/hanzo/ha/pg/writer");
+        assert_eq!(v["node"], "node-a");
+        assert_eq!(v["addr"], "192.0.2.10:5432");
+        assert_eq!(v["epoch"], 3);
+        assert_eq!(v["ttl_seconds"], 15);
+    }
 
-        let cfg = coordinator("dgx", vec![peer("evo", evo), peer("dgx", dgx)]);
-        reconcile_pg_writer(&cfg, &store, SystemTime::now()).await.unwrap();
+    #[test]
+    fn parse_peers_and_rfc3339_roundtrip() {
+        let peers = parse_peers("node-a=192.0.2.10,node-b=192.0.2.11,node-c=192.0.2.12:5433");
+        assert_eq!(peers.len(), 3);
+        assert_eq!(peers[0].pg_addr(), "192.0.2.10:5432");
+        assert_eq!(peers[2].pg_addr(), "192.0.2.12:5433");
 
-        let (rev_after, after) = current(&store).await;
-        assert_eq!(rev_after, rev, "a healthy non-holder must not write the lease");
-        assert_eq!(after, before);
+        let ts = UNIX_EPOCH + Duration::from_secs(1_797_026_400);
+        let formatted = system_time_to_rfc3339(ts);
+        assert_eq!(parse_rfc3339_utc(&formatted), Some(ts));
+    }
+
+    #[test]
+    fn from_lookup_fails_closed_without_explicit_declarative_config() {
+        let retired = |k: &str| match k {
+            "HANZO_HA_PROXY_PEERS" => Some("x=192.0.2.1".to_string()),
+            "HANZO_HA_PROXY_SENTINELS" => Some("192.0.2.1:26379".to_string()),
+            "HANZO_HA_PROXY_SENTINEL_NAME" => Some("stale".to_string()),
+            _ => None,
+        };
+        let cfg = LeaseCoordinatorConfig::from_lookup("node-a", retired);
+        assert!(cfg.peers.is_empty(), "unset HANZO_HA_PEERS_PG must fail closed");
+        assert!(cfg.sentinels.is_empty(), "unset HANZO_KV_SENTINELS must fail closed");
+        assert_eq!(cfg.sentinel_name, "hanzo-kv");
+
+        let canonical = |k: &str| match k {
+            "HANZO_HA_PEERS_PG" => Some("node-a=192.0.2.10:5433".to_string()),
+            "HANZO_KV_SENTINELS" => Some("192.0.2.10:26379".to_string()),
+            "HANZO_KV_SENTINEL_NAME" => Some("kv".to_string()),
+            _ => None,
+        };
+        let cfg = LeaseCoordinatorConfig::from_lookup("node-a", canonical);
+        assert_eq!(cfg.peers[0].pg_addr(), "192.0.2.10:5433");
+        assert_eq!(cfg.sentinels, vec!["192.0.2.10:26379".to_string()]);
+        assert_eq!(cfg.sentinel_name, "kv");
     }
 
     #[tokio::test]
-    async fn expired_lease_on_unreachable_writer_is_not_renewed() {
+    async fn unexpired_same_holder_renewal_requires_writable_primary_and_matching_fence() {
         let dir = tempfile::tempdir().unwrap();
         let store = lease_store(dir.path()).await;
-        let dead = closed_port();
-        seed(&store, "evo", dead, "2000-01-01T00:00:00Z").await;
-        let (rev, before) = current(&store).await;
+        seed(&store, "node-a", "192.0.2.10:5432", 7, "2099-01-01T00:00:00Z").await;
 
-        let cfg = coordinator("evo", vec![peer("evo", dead)]);
-        reconcile_pg_writer(&cfg, &store, SystemTime::now()).await.unwrap();
-
-        let (rev_after, after) = current(&store).await;
-        assert_eq!(rev_after, rev, "a dead writer's lease must stay expired");
-        assert!(after.is_expired(SystemTime::now()));
-        assert_eq!(after, before);
-    }
-
-    #[tokio::test]
-    async fn expired_lease_on_healthy_writer_renews_holder_and_epoch() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = lease_store(dir.path()).await;
-        let evo = healthy_pg().await;
-        seed(&store, "evo", evo, "2000-01-01T00:00:00Z").await;
-
-        // dgx renews on evo's behalf: holder and epoch are preserved, only the
-        // expiry moves, so ingress keeps pinning the same writer.
-        let cfg = coordinator("dgx", vec![peer("evo", evo)]);
+        let auth = MockPgAuthority::new(vec![("192.0.2.10:5432", true, 7, "node-a")]);
+        let cfg = coordinator("node-a", vec![peer("node-a", "192.0.2.10", 5432)]);
         let now = SystemTime::now();
-        reconcile_pg_writer(&cfg, &store, now).await.unwrap();
+        reconcile_pg_writer_with(&cfg, &store, &auth, now).await.unwrap();
 
         let (_, after) = current(&store).await;
-        assert_eq!(after.node, "evo");
-        assert_eq!(after.epoch, 7);
-        assert_eq!(after.addr, format!("127.0.0.1:{evo}"));
+        assert_eq!(after.node, "node-a");
+        assert_eq!(after.epoch, 7, "unexpired same-holder renewal preserves epoch");
+        assert_eq!(after.addr, "192.0.2.10:5432");
         assert!(!after.is_expired(now + Duration::from_secs(10)));
+    }
+
+    #[tokio::test]
+    async fn responsive_readonly_replica_cannot_renew_or_acquire_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lease_store(dir.path()).await;
+        // Expired lease previously held by node-a; node-b is a responsive read-only replica.
+        seed(&store, "node-a", "192.0.2.10:5432", 7, "2000-01-01T00:00:00Z").await;
+        let (rev_before, before) = current(&store).await;
+
+        let auth = MockPgAuthority::new(vec![
+            ("192.0.2.10:5432", false, 7, "node-a"),
+            ("192.0.2.11:5432", false, 7, "node-a"),
+        ]);
+
+        // Neither demoted read-only node-a nor read-only replica node-b may renew or acquire.
+        for node_id in ["node-a", "node-b"] {
+            let cfg = coordinator(
+                node_id,
+                vec![
+                    peer("node-a", "192.0.2.10", 5432),
+                    peer("node-b", "192.0.2.11", 5432),
+                ],
+            );
+            reconcile_pg_writer_with(&cfg, &store, &auth, SystemTime::now())
+                .await
+                .unwrap();
+        }
+
+        let (rev_after, after) = current(&store).await;
+        assert_eq!(rev_after, rev_before, "read-only replicas must never modify lease");
+        assert_eq!(after, before);
+        assert!(after.is_expired(SystemTime::now()));
+    }
+
+    #[tokio::test]
+    async fn non_holder_cannot_renew_unexpired_or_expired_lease_at_same_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lease_store(dir.path()).await;
+        seed(&store, "node-a", "192.0.2.10:5432", 7, "2099-01-01T00:00:00Z").await;
+        let (rev, before) = current(&store).await;
+
+        let auth = MockPgAuthority::new(vec![
+            ("192.0.2.10:5432", true, 7, "node-a"),
+            ("192.0.2.11:5432", true, 7, "node-b"),
+        ]);
+        let cfg = coordinator(
+            "node-b",
+            vec![
+                peer("node-a", "192.0.2.10", 5432),
+                peer("node-b", "192.0.2.11", 5432),
+            ],
+        );
+        reconcile_pg_writer_with(&cfg, &store, &auth, SystemTime::now())
+            .await
+            .unwrap();
+
+        let (rev_after, after) = current(&store).await;
+        assert_eq!(rev_after, rev, "non-holder must not preempt unexpired grant");
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn expired_lease_reacquisition_bumps_epoch_and_fences_storage_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lease_store(dir.path()).await;
+        seed(&store, "node-a", "192.0.2.10:5432", 7, "2000-01-01T00:00:00Z").await;
+
+        // Even when prior holder node-a is still writable, an expired grant MUST NOT
+        // be renewed at epoch 7 — reacquisition bumps to epoch 8 and advances the
+        // storage-boundary fence first.
+        let auth = MockPgAuthority::new(vec![("192.0.2.10:5432", true, 7, "node-a")]);
+        let cfg = coordinator("node-a", vec![peer("node-a", "192.0.2.10", 5432)]);
+        let now = SystemTime::now();
+        reconcile_pg_writer_with(&cfg, &store, &auth, now).await.unwrap();
+
+        let (_, after) = current(&store).await;
+        assert_eq!(after.node, "node-a");
+        assert_eq!(after.epoch, 8, "expired reacquisition MUST advance epoch monotonically");
+        assert_eq!(auth.fence_state("192.0.2.10:5432"), (8, "node-a".to_string()));
+        assert!(!after.is_expired(now + Duration::from_secs(10)));
+    }
+
+    #[tokio::test]
+    async fn stale_storage_fence_epoch_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lease_store(dir.path()).await;
+        seed(&store, "node-a", "192.0.2.10:5432", 7, "2099-01-01T00:00:00Z").await;
+        let (rev_before, before) = current(&store).await;
+
+        // Storage boundary already fenced at epoch 9 by a newer writer -> node-a at epoch 7 fails closed.
+        let auth = MockPgAuthority::new(vec![("192.0.2.10:5432", true, 9, "node-b")]);
+        let cfg = coordinator("node-a", vec![peer("node-a", "192.0.2.10", 5432)]);
+        reconcile_pg_writer_with(&cfg, &store, &auth, SystemTime::now())
+            .await
+            .unwrap();
+
+        let (rev_after, after) = current(&store).await;
+        assert_eq!(rev_after, rev_before, "stale epoch must fail closed");
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn concurrent_cas_reacquisition_admits_exactly_one_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lease_store(dir.path()).await;
+        seed(&store, "node-a", "192.0.2.10:5432", 7, "2000-01-01T00:00:00Z").await;
+
+        let auth = Arc::new(MockPgAuthority::new(vec![
+            ("192.0.2.10:5432", true, 7, "node-a"),
+            ("192.0.2.11:5432", true, 7, "node-a"),
+        ]));
+        let peers = vec![
+            peer("node-a", "192.0.2.10", 5432),
+            peer("node-b", "192.0.2.11", 5432),
+        ];
+        let cfg_a = coordinator("node-a", peers.clone());
+        let cfg_b = coordinator("node-b", peers);
+        let now = SystemTime::now();
+
+        let (r1, r2) = tokio::join!(
+            reconcile_pg_writer_with(&cfg_a, &store, auth.as_ref(), now),
+            reconcile_pg_writer_with(&cfg_b, &store, auth.as_ref(), now),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        let (_, winner) = current(&store).await;
+        assert_eq!(winner.epoch, 8, "exactly one CAS winner must advance epoch 7 -> 8");
+        assert!(winner.node == "node-a" || winner.node == "node-b");
+        assert!(!winner.is_expired(now + Duration::from_secs(10)));
+    }
+
+    /// Minimal PG v3 wire-protocol mock server answering Startup + SimpleQuery
+    /// with configurable `pg_is_in_recovery` and `hanzo_ha_fence` epoch.
+    async fn spawn_mock_pg_v3(in_recovery: bool, fence_epoch: u64, holder: &'static str) -> u16 {
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ln.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = ln.accept().await {
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 4];
+                    if s.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut startup = vec![0u8; len.saturating_sub(4)];
+                    if s.read_exact(&mut startup).await.is_err() {
+                        return;
+                    }
+                    // AuthenticationOk ('R', len=8, code=0) + ReadyForQuery ('Z', len=5, 'I')
+                    let _ = s.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']).await;
+
+                    let mut hdr = [0u8; 5];
+                    if s.read_exact(&mut hdr).await.is_err() || hdr[0] != b'Q' {
+                        return;
+                    }
+                    let qlen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                    let mut qbody = vec![0u8; qlen.saturating_sub(4)];
+                    let _ = s.read_exact(&mut qbody).await;
+
+                    let cols: Vec<String> = vec![
+                        if in_recovery { "true".into() } else { "false".into() },
+                        "off".into(),
+                        fence_epoch.to_string(),
+                        holder.into(),
+                    ];
+                    let mut row_body = Vec::new();
+                    row_body.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+                    for c in &cols {
+                        row_body.extend_from_slice(&(c.len() as i32).to_be_bytes());
+                        row_body.extend_from_slice(c.as_bytes());
+                    }
+                    let mut resp = Vec::new();
+                    resp.push(b'D');
+                    resp.extend_from_slice(&((row_body.len() + 4) as u32).to_be_bytes());
+                    resp.extend_from_slice(&row_body);
+                    resp.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                    let _ = s.write_all(&resp).await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn wire_pg_authority_probe_distinguishes_primary_from_readonly_replica() {
+        let primary_port = spawn_mock_pg_v3(false, 7, "node-a").await;
+        let replica_port = spawn_mock_pg_v3(true, 7, "node-a").await;
+
+        let wire = WirePgWriterAuthority {
+            user: "hanzo".into(),
+            database: "postgres".into(),
+            timeout: Duration::from_secs(2),
+        };
+
+        assert_eq!(
+            wire.verify_renewal(&format!("127.0.0.1:{primary_port}"), "node-a", 7)
+                .await,
+            Ok(())
+        );
+        assert_eq!(
+            wire.verify_renewal(&format!("127.0.0.1:{replica_port}"), "node-a", 7)
+                .await,
+            Err(PgAuthorityError::ReadOnlyReplica)
+        );
+        assert_eq!(
+            wire.verify_renewal(&format!("127.0.0.1:{primary_port}"), "node-a", 6)
+                .await,
+            Err(PgAuthorityError::FenceMismatch {
+                expected: 6,
+                observed: 7
+            })
+        );
     }
 }

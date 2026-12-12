@@ -871,7 +871,7 @@ mod tests {
         ("HANZO_HA_METRICS_BIND_ADDRESS", "127.0.0.1:2381"),
         (
             "HANZO_HA_ENDPOINT",
-            "quasar:///tmp/quasar-kine-data?node-id=evo&listen=0.0.0.0:2380&advertise=10.0.0.57:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&quorum=2&heartbeat-interval=500ms&lease-timeout=15s&rpc-timeout=15s&sync=false",
+            "quasar:///tmp/quasar-kine-data?node-id=node-b&listen=0.0.0.0:2380&advertise=192.0.2.11:2380&peers=node-a@192.0.2.10:2380,node-b@192.0.2.11:2380,node-c@192.0.2.12:2380&quorum=2&heartbeat-interval=500ms&lease-timeout=15s&rpc-timeout=15s&sync=true",
         ),
     ];
 
@@ -881,7 +881,7 @@ mod tests {
         assert_eq!(cfg.config_error, None);
         assert!(!cfg.disabled);
         assert_eq!(cfg.backend, BackendKind::Quasar);
-        assert_eq!(cfg.node_id, "evo");
+        assert_eq!(cfg.node_id, "node-b");
         assert_eq!(cfg.quorum, 2);
         assert_eq!(cfg.listen_addr, "0.0.0.0:2379");
         assert_eq!(cfg.metrics_addr, "127.0.0.1:2381");
@@ -891,13 +891,13 @@ mod tests {
     #[test]
     fn canonical_env_without_endpoint_derives_quorum() {
         let env = env_of(&[
-            ("HANZO_HA_NODE_ID", "evo"),
-            ("HANZO_HA_PEERS", "dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380"),
+            ("HANZO_HA_NODE_ID", "node-b"),
+            ("HANZO_HA_PEERS", "node-a@192.0.2.10:2380,node-b@192.0.2.11:2380,node-c@192.0.2.12:2380"),
             ("HANZO_HA_SYNC", "true"),
         ]);
         let cfg = HaConfig::from_sources(&Value::Null, &env);
         assert_eq!(cfg.config_error, None);
-        assert_eq!(cfg.node_id, "evo");
+        assert_eq!(cfg.node_id, "node-b");
         assert_eq!(cfg.quorum, 2);
         assert_eq!(cfg.listen_addr, "0.0.0.0:2379");
         assert_eq!(cfg.sync_writes, Some(true));
@@ -906,15 +906,14 @@ mod tests {
 
     #[test]
     fn retired_proxy_names_in_live_units_are_refused() {
-        // Every retired name the dgx, evo and van units still set on 2026-12-11.
         let retired = [
             ("HANZO_HA_PROXY", "0"),
-            ("HANZO_HA_PROXY_PEERS", "evo=10.0.0.57,dgx=10.0.0.19,van=10.0.0.235:5433"),
+            ("HANZO_HA_PROXY_PEERS", "node-b=192.0.2.11,node-a=192.0.2.10,node-c=192.0.2.12:5433"),
             ("HANZO_HA_PROXY_PG_LOCAL_ADDR", "127.0.0.1:5433"),
             ("HANZO_HA_PROXY_WRITER_CANDIDATE", "false"),
-            ("HANZO_HA_PROXY_ENSO_HOSTS", "10.0.0.19:8080"),
-            ("HANZO_HA_PROXY_ZEN_HOSTS", "10.0.0.19:8081"),
-            ("HANZO_HA_PROXY_KAI_HOSTS", "10.0.0.19:8082"),
+            ("HANZO_HA_PROXY_ENSO_HOSTS", "192.0.2.10:8080"),
+            ("HANZO_HA_PROXY_ZEN_HOSTS", "192.0.2.10:8081"),
+            ("HANZO_HA_PROXY_KAI_HOSTS", "192.0.2.10:8082"),
         ];
         let mut env = env_of(LIVE_UNIT_ENV);
         env.extend(env_of(&retired));
@@ -930,7 +929,7 @@ mod tests {
     #[test]
     fn retired_kine_aliases_name_replacement_and_are_not_applied() {
         let env = env_of(&[
-            ("HANZO_HA_NODE_ID", "evo"),
+            ("HANZO_HA_NODE_ID", "node-b"),
             ("HANZO_KINE_NODE_ID", "stale"),
             ("HANZO_KINE_LISTEN", "0.0.0.0:9999"),
             ("HANZO_KINE_METRICS", "0.0.0.0:9998"),
@@ -938,7 +937,7 @@ mod tests {
             ("HANZO_KINE_CHAIN_URL", "http://127.0.0.1:2381/chain/ops"),
         ]);
         let cfg = HaConfig::from_sources(&Value::Null, &env);
-        assert_eq!(cfg.node_id, "evo");
+        assert_eq!(cfg.node_id, "node-b");
         assert_eq!(cfg.listen_addr, "127.0.0.1:2379");
         assert_eq!(cfg.metrics_addr, "127.0.0.1:2381");
         let err = cfg.config_error.unwrap();
@@ -951,16 +950,16 @@ mod tests {
     #[test]
     fn retired_json_keys_are_refused() {
         let cfg = HaConfig::from_sources(
-            &serde_json::json!({ "kine": { "node_id": "evo" } }),
+            &serde_json::json!({ "kine": { "node_id": "node-b" } }),
             &HashMap::new(),
         );
         assert!(cfg.config_error.unwrap().contains("`kine` (rename to `ha`)"));
 
         let cfg = HaConfig::from_sources(
-            &serde_json::json!({ "ha": { "node_id": "evo", "proxy": { "enabled": false } } }),
+            &serde_json::json!({ "ha": { "node_id": "node-b", "proxy": { "enabled": false } } }),
             &HashMap::new(),
         );
-        assert_eq!(cfg.node_id, "evo");
+        assert_eq!(cfg.node_id, "node-b");
         assert!(cfg.config_error.unwrap().contains("`ha.proxy`"));
     }
 
@@ -970,7 +969,7 @@ mod tests {
         let port = crate::proc::free_port().unwrap();
         let mut env = env_of(&[
             ("HANZO_HA_LISTEN_ADDRESS", "127.0.0.1:0"),
-            ("HANZO_HA_PROXY_PEERS", "evo=10.0.0.57"),
+            ("HANZO_HA_PROXY_PEERS", "node-b=192.0.2.11"),
         ]);
         env.insert("HANZO_HA_LISTEN_ADDRESS".into(), format!("127.0.0.1:{port}"));
         env.insert("HANZO_HA_DATA_DIR".into(), dir.path().display().to_string());
