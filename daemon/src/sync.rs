@@ -629,17 +629,45 @@ impl SyncCore {
         let core_hb = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
+            let mut unsupported_logged = false;
             while !core_hb.is_stopped() {
                 let cfg = core_hb.config();
+                let base_secs = cfg.heartbeat_interval_secs.max(10);
+                let mut sleep_secs = base_secs;
                 if cfg.compute_mining {
                     let c = core_hb.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = c.send_compute_heartbeat();
+                    let status = tokio::task::spawn_blocking(move || {
+                        c.send_compute_heartbeat()
+                            .ok()
+                            .and_then(|v| v.get("status").and_then(Value::as_u64))
+                            .map(|n| n as u16)
                     })
-                    .await;
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if let Some(code) = status {
+                        if is_unsupported_heartbeat_status(code) {
+                            if !unsupported_logged {
+                                unsupported_logged = true;
+                                eprintln!(
+                                    "hanzod sync: {}/v1/compute/nodes/heartbeat returned HTTP {code} (unsupported); backing off to {}s",
+                                    cfg.cloud_api.trim_end_matches('/'),
+                                    UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
+                                );
+                            }
+                        } else if (200..300).contains(&code) {
+                            unsupported_logged = false;
+                        }
+                        sleep_secs = next_heartbeat_sleep_secs(base_secs, Some(code));
+                    }
                 }
-                let sleep_secs = core_hb.config().heartbeat_interval_secs.max(10);
-                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+                let mut remaining = sleep_secs;
+                while remaining > 0 && !core_hb.is_stopped() {
+                    let chunk = remaining.min(5);
+                    tokio::time::sleep(Duration::from_secs(chunk)).await;
+                    remaining -= chunk;
+                }
             }
         });
     }
@@ -961,6 +989,21 @@ fn build_compute_heartbeat_payload(
     })
 }
 
+const UNSUPPORTED_HEARTBEAT_BACKOFF_SECS: u64 = 3600;
+
+fn is_unsupported_heartbeat_status(status: u16) -> bool {
+    matches!(status, 404 | 405 | 501)
+}
+
+fn next_heartbeat_sleep_secs(base_interval_secs: u64, status: Option<u16>) -> u64 {
+    let base = base_interval_secs.max(10);
+    if status.is_some_and(is_unsupported_heartbeat_status) {
+        base.max(UNSUPPORTED_HEARTBEAT_BACKOFF_SECS)
+    } else {
+        base
+    }
+}
+
 fn post_heartbeat(
     endpoint: &str,
     payload: &Value,
@@ -1168,5 +1211,15 @@ mod tests {
         assert!(received.contains("Authorization: Bearer test-token"));
         assert!(received.contains("\"network\":\"mainnet\""));
         assert!(received.contains("\"mining_enabled\":true"));
+    }
+
+    #[test]
+    fn compute_heartbeat_backs_off_to_1h_on_404_405_501() {
+        assert_eq!(next_heartbeat_sleep_secs(30, Some(404)), UNSUPPORTED_HEARTBEAT_BACKOFF_SECS);
+        assert_eq!(next_heartbeat_sleep_secs(30, Some(405)), UNSUPPORTED_HEARTBEAT_BACKOFF_SECS);
+        assert_eq!(next_heartbeat_sleep_secs(30, Some(501)), UNSUPPORTED_HEARTBEAT_BACKOFF_SECS);
+        assert_eq!(next_heartbeat_sleep_secs(30, Some(200)), 30);
+        assert_eq!(next_heartbeat_sleep_secs(30, Some(503)), 30);
+        assert_eq!(next_heartbeat_sleep_secs(30, None), 30);
     }
 }

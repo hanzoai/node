@@ -2802,6 +2802,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "hanzo-gen"
+version = "0.2.3"
+source = "git+https://github.com/hanzoai/gen?rev=5ab99a30a2e6cc3e0394f6ce245b423cdc54f96a#5ab99a30a2e6cc3e0394f6ce245b423cdc54f96a"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "colored",
+ "flate2",
+ "hanzo-client",
+ "libc",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "which",
+]
+
+[[package]]
 name = "hanzo-identity"
 version = "0.1.0"
 source = "git+https://github.com/hanzoai/cli?rev=ad261f22320f29526395b5801f4dfca86314c2a7#ad261f22320f29526395b5801f4dfca86314c2a7"
@@ -2809,7 +2835,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "dirs",
- "hanzo-gen",
+ "hanzo-gen 0.2.3 (git+https://github.com/hanzoai/gen?rev=23b7d735db6f061a9e9429e2a2007e9550bfb6f8)",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2911,7 +2937,7 @@ dependencies = [
  "dev-protocol",
  "dirs",
  "hanzo-chain",
- "hanzo-gen",
+ "hanzo-gen 0.2.3 (git+https://github.com/hanzoai/gen?rev=5ab99a30a2e6cc3e0394f6ce245b423cdc54f96a)",
  "hanzo-identity",
  "hanzo-mcp",
  "jsonwebtoken",
