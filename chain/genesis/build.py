@@ -78,18 +78,53 @@ def build(name, net):
         alloc[a] = {"balance": hex(wei)}
         lines.append((a, faucet["purpose"], wei))
 
+    replay_wei = 0
+    rp = net.get("replay")
+    if rp:
+        R = IN / "replay"
+        sums = dict(reversed(l.split("  ", 1)) for l in (R / "SHA256SUMS").read_text().splitlines() if "  " in l)
+        for f in ("genesis-fragment.json", "claims.csv", "attestations.json", "summary.json"):
+            if sums.get(f) != sha(R / f):
+                raise SystemExit(f"{name}: replay {f} does not match the ledger's SHA256SUMS")
+        frag = load(R / "genesis-fragment.json")
+        summ = load(R / "summary.json")
+        claims_wei = int(frag["alloc"]["CLAIM_CONTRACT_ADDRESS_PLACEHOLDER"]["balance"], 16)
+        provider_wei = int(frag["alloc"]["PROVIDER_ADDRESS_PLACEHOLDER"]["balance"], 16)
+        rows = (R / "claims.csv").read_text().splitlines()[1:]
+        if sum(int(r.split(",")[1]) for r in rows) != claims_wei or int(frag["claims"]["total_wei"]) != claims_wei:
+            raise SystemExit(f"{name}: sum of claims.csv is not the claims balance")
+        if len(rows) != frag["claims"]["leaves"] or frag["claims"]["merkle_root"] != summ["merkle"]["root"]:
+            raise SystemExit(f"{name}: claims leaves or root disagree between fragment and summary")
+        if summ["merkle"]["epochs"] != rp["epochs"]:
+            raise SystemExit(f"{name}: ledger has {summ['merkle']['epochs']} epochs, genesis expects {rp['epochs']}")
+        era0_cap = HARD_CAP // 2
+        if claims_wei + provider_wei > era0_cap:
+            raise SystemExit(f"{name}: replay exceeds the era-0 cap")
+        for who, wei, label in ((rp["claims"], claims_wei, "replay user claims"), (rp["provider"], provider_wei, "replay Hanzo provider share")):
+            a = addr(who["address"])
+            if a in alloc:
+                raise SystemExit(f"{name}: {a} collides with another line")
+            alloc[a] = {"balance": hex(wei)}
+            lines.append((a, f"{label} — {who['label']}", wei))
+        replay_wei = claims_wei + provider_wei
+
     doc["alloc"] = alloc
     supply = sum(w for _, _, w in lines)
     test = sum(w for a, p, w in lines if p.startswith("TEST-ONLY"))
     mined = supply - test
     # Supply invariant: genesis supply = replay minted (+ test-only faucet on
     # test networks); remaining mineable = hard cap - replay minted.
-    if mined != 0:
-        raise SystemExit(f"{name}: {mined} wei of non-test supply without a replay ledger")
+    if mined != replay_wei:
+        raise SystemExit(f"{name}: non-test supply {mined} wei is not the replay ledger's {replay_wei} wei")
     if supply > HARD_CAP:
         raise SystemExit(f"{name}: genesis supply exceeds the hard cap")
     table = {"hardCapWei": str(HARD_CAP), "genesisSupplyWei": str(supply), "testOnlyWei": str(test),
-             "replayMintedWei": "0", "remainingMineableWei": str(HARD_CAP - mined)}
+             "replayMintedWei": str(replay_wei), "remainingMineableWei": str(HARD_CAP - mined)}
+    if rp:
+        summ = load(IN / "replay/summary.json")
+        table.update(claimsRoot=summ["merkle"]["root"], epochsRoot=summ["merkle"]["epochs_root"],
+                     genesisEmissionRoot=summ["merkle"]["genesis_emission_root"], replayEpochs=str(rp["epochs"]),
+                     era0CapWei=str(HARD_CAP // 2), era0UsedWei=str(replay_wei), era0RemainingWei=str(HARD_CAP // 2 - replay_wei))
     return doc, lines, table
 
 
