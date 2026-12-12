@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by every job step that runs cargo. All locked git dependencies are
 # public, so cargo fetches over https with the git CLI and no inherited
 # workstation rewrite or ssh agent. The config is private to the job and is

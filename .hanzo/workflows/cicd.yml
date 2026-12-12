@@ -39,7 +39,7 @@ jobs:
   build:
     needs: gate
     name: build linux-${{ matrix.arch }}
-    runs-on: [linux-${{ matrix.arch }}]
+    runs-on: ["linux-${{ matrix.arch }}"]
     timeout-minutes: 90
     strategy:
       fail-fast: false

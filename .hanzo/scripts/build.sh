@@ -26,7 +26,7 @@ rm -rf "$out"; mkdir -p "$out"
 . "$here/cargo-env.sh"
 
 # Reproducibility inputs, recorded in the provenance below.
-export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src"
 export CARGO_INCREMENTAL=0
 
