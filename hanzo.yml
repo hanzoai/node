@@ -1,5 +1,5 @@
-# Hanzo CI/CD — hanzo-chain and hanzod. All real config is here; .github/workflows/cicd.yml is
-# triggers and an import of hanzoai/ci.
+# Hanzo CI/CD — hanzo-chain and hanzod images. Test gate and per-arch release binaries are
+# .hanzo/workflows/cicd.yml, which runs natively on git.hanzo.ai runners; there is no GitHub CI.
 
 test:
   # All locked git dependencies are public. Do not inherit workstation

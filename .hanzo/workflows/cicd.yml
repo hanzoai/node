@@ -1,0 +1,81 @@
+name: CI/CD
+# The one pipeline for hanzod and hanzo-chain. It runs on our own runners against
+# git.hanzo.ai; there is no GitHub CI. Each architecture is built on a runner of
+# that architecture from the same commit, never emulated or cross-compiled.
+#
+#   gate ─→ build (linux-amd64 | linux-arm64) ─→ release (tags only)
+#
+# A job must name a label a registered runner carries, or the forge fails it
+# unstarted. linux-amd64 and linux-arm64 are those labels.
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: cicd-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: [linux-amd64]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Tests
+        run: |
+          set -euo pipefail
+          . .hanzo/scripts/cargo-env.sh
+          # Compilation alone proves neither the research security boundary nor the HA proxy invariants.
+          cargo test --release --locked -p hanzod --bin hanzod research::tests
+          cargo test --release --locked -p hanzod --lib ha::
+
+  build:
+    needs: gate
+    name: build linux-${{ matrix.arch }}
+    runs-on: [linux-${{ matrix.arch }}]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Tag matches the daemon crate
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v=$(grep -m1 '^version' daemon/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          [ "v$v" = "${{ github.ref_name }}" ] || { echo "::error::tag ${{ github.ref_name }} != daemon version v$v"; exit 1; }
+      - name: Build, smoke, package, SBOM, provenance, sign
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: bash .hanzo/scripts/build.sh ${{ matrix.arch }}
+      - name: Publish to the draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: bash .hanzo/scripts/publish.sh dist/${{ matrix.arch }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: [linux-amd64]
+    steps:
+      - name: Publish the draft
+        env:
+          TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          api=https://api.github.com/repos/${{ github.repository }}
+          auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
+          id=$(curl -fsS "${auth[@]}" "$api/releases?per_page=100" | jq -r --arg t "${{ github.ref_name }}" 'first(.[]|select(.tag_name==$t)|.id)//empty')
+          [ -n "$id" ] || { echo "::error::no release for ${{ github.ref_name }}"; exit 1; }
+          curl -fsS -X PATCH "${auth[@]}" -d '{"draft":false}' "$api/releases/$id" | jq -r '"published \(.tag_name)"'
