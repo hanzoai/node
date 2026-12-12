@@ -364,7 +364,17 @@ pub async fn probe_one_with_key(spec: RuntimeSpec, is_default: bool, api_key: Op
 }
 
 async fn probe_omlx(port: u16, api_key: Option<&str>) -> Option<(Vec<String>, Vec<String>)> {
-    let (status, val) = http_get_json(port, "/v1/models", api_key).await?;
+    // Verify the listener on `:8000` is actually oMLX (answers 200/401/403 on `/api/status`)
+    // rather than an unrelated OpenAI-compatible gateway such as `hanzo-local-cloud` (404).
+    let (status_res, models_res) = tokio::join!(
+        http_get_json(port, "/api/status", api_key),
+        http_get_json(port, "/v1/models", api_key),
+    );
+    let omlx_status_ok = matches!(status_res, Some((200 | 401 | 403, _)));
+    if !omlx_status_ok {
+        return None;
+    }
+    let (status, val) = models_res?;
     if status == 200 {
         let ids = parse_model_ids(&val);
         return Some((ids.clone(), ids));
@@ -447,22 +457,26 @@ async fn probe_llamacpp(port: u16) -> Option<(Vec<String>, Vec<String>)> {
         http_get_json(port, "/props", None),
     );
 
-    let mut any_ok = false;
-    let mut all = Vec::new();
+    // Require a valid llama.cpp `/props` response so unrelated HTTP services on :8080/:8081
+    // (e.g. cloud gateways returning 404 on `/props`) are never misidentified as llama-server.
+    let Some((200, props_val)) = props_res else {
+        return None;
+    };
+    let is_llamacpp_props = props_val.get("default_generation_settings").is_some()
+        || props_val.get("model_path").is_some()
+        || props_val.get("model_alias").is_some()
+        || props_val.get("total_slots").is_some()
+        || props_val.get("chat_template").is_some();
+    if !is_llamacpp_props {
+        return None;
+    }
 
+    let mut all = Vec::new();
     if let Some((200, val)) = v1_res {
-        any_ok = true;
         extend_unique(&mut all, parse_model_ids(&val));
     }
-    if let Some((200, val)) = props_res {
-        any_ok = true;
-        if let Some(m) = parse_llamacpp_props(&val) {
-            extend_unique(&mut all, vec![m]);
-        }
-    }
-
-    if !any_ok {
-        return None;
+    if let Some(m) = parse_llamacpp_props(&props_val) {
+        extend_unique(&mut all, vec![m]);
     }
     let loaded = all.clone();
     Some((all, loaded))
@@ -858,5 +872,42 @@ mod tests {
         let vllm = results.iter().find(|r| r.id == "vllm").unwrap();
         assert!(!vllm.running);
         assert!(vllm.models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_non_engine_gateways_on_omlx_and_llamacpp_ports() {
+        // Cloud gateway answering /v1/models with 200 but 404 on /api/status and /props.
+        let gateway_port = spawn_mock_http(|path, _| match path {
+            "/v1/models" => (
+                200,
+                json!({ "data": [{ "id": "aion-labs/aion-2.0" }, { "id": "enso-pro" }] }).to_string(),
+            ),
+            _ => (404, json!({ "error": "not found" }).to_string()),
+        })
+        .await;
+
+        let specs = vec![
+            RuntimeSpec {
+                id: "omlx".into(),
+                name: "oMLX".into(),
+                host: "127.0.0.1".into(),
+                port: gateway_port,
+                anthropic_supported: true,
+                kind: RuntimeKind::Omlx,
+            },
+            RuntimeSpec {
+                id: "llamacpp".into(),
+                name: "llama.cpp (:8080)".into(),
+                host: "127.0.0.1".into(),
+                port: gateway_port,
+                anthropic_supported: true,
+                kind: RuntimeKind::LlamaCpp,
+            },
+        ];
+        let results = probe_specs(specs, "hanzo-engine", None).await;
+        for rt in results {
+            assert!(!rt.running, "{} must not misidentify a cloud gateway", rt.id);
+            assert!(rt.loaded_models.is_empty());
+        }
     }
 }

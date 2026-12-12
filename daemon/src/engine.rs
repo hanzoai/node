@@ -1115,10 +1115,12 @@ impl Engine {
             }
         }
 
-        // Build active_models array across native + running external runtimes.
+        // Build active_models array across native + running external runtimes (deduped by id).
         let mut active_models = Vec::new();
+        let mut seen_active = HashSet::new();
         if let Some(ref mid) = active_model {
             let meta = local_list.iter().find(|m| &m.id == mid);
+            seen_active.insert(mid.to_ascii_lowercase());
             active_models.push(json!({
                 "id": mid,
                 "runtime": "hanzo-engine",
@@ -1131,6 +1133,9 @@ impl Engine {
         }
         for rt in ext_runtimes.iter().filter(|r| r.running) {
             for mid in &rt.loaded_models {
+                if !seen_active.insert(mid.to_ascii_lowercase()) {
+                    continue;
+                }
                 active_models.push(json!({
                     "id": mid,
                     "runtime": rt.id,
