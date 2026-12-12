@@ -536,18 +536,49 @@ impl Elector {
                 }
                 *hw = lease.epoch;
                 if !lease.is_expired(now) {
-                    let mine = lease.node == self.node_id;
-                    let detail = if mine {
-                        String::new()
-                    } else {
-                        format!("{} holds an unexpired lease; grants never preempt", lease.node)
-                    };
+                    if lease.node != self.node_id {
+                        let detail = format!("{} holds an unexpired lease; grants never preempt", lease.node);
+                        return Decision {
+                            domain: self.domain.name,
+                            outcome: Outcome::Refused,
+                            authorized: false,
+                            lease: Some(lease),
+                            detail,
+                        };
+                    }
+                    let held_addr = lease.effective_addr(self.domain.default_port);
+                    if held_addr != self.domain.addr {
+                        let detail = format!(
+                            "held lease points at {held_addr} rather than local {}; cannot authorize address change via grant",
+                            self.domain.addr
+                        );
+                        return Decision {
+                            domain: self.domain.name,
+                            outcome: Outcome::Refused,
+                            authorized: false,
+                            lease: Some(lease),
+                            detail,
+                        };
+                    }
+                    let verdict = (self.verify)().await;
+                    if verdict != Verdict::Primary {
+                        let detail = format!(
+                            "local writer is {verdict:?}; unexpired lease holder is no longer primary"
+                        );
+                        return Decision {
+                            domain: self.domain.name,
+                            outcome: Outcome::Refused,
+                            authorized: false,
+                            lease: Some(lease),
+                            detail,
+                        };
+                    }
                     return Decision {
                         domain: self.domain.name,
-                        outcome: if mine { Outcome::Held } else { Outcome::Refused },
-                        authorized: mine,
+                        outcome: Outcome::Held,
+                        authorized: true,
                         lease: Some(lease),
-                        detail,
+                        detail: String::new(),
                     };
                 }
                 (Some(rev), lease.epoch)
@@ -1110,6 +1141,35 @@ mod tests {
         let d = a.elector.grant(&store, SystemTime::now()).await;
         assert_eq!((d.outcome, d.authorized), (Outcome::Refused, false));
         assert_eq!(stored(&store).await.unwrap().0, before.0);
+    }
+
+    #[tokio::test]
+    async fn repeated_grant_refuses_demoted_holder_before_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let a = local("node-a", "192.0.2.10:5432", false, Verdict::Primary);
+        let d1 = a.elector.grant(&store, SystemTime::now()).await;
+        assert_eq!(d1.outcome, Outcome::Granted);
+        assert!(d1.authorized);
+
+        // Holder is demoted to a read-only replica while its lease is still unexpired.
+        a.set(Verdict::NotPrimary);
+        let d2 = a.elector.grant(&store, SystemTime::now()).await;
+        assert_eq!(d2.outcome, Outcome::Refused);
+        assert!(!d2.authorized, "demoted holder must not receive authorized=true on repeated grant");
+        assert!(d2.detail.contains("no longer primary"), "detail: {}", d2.detail);
+    }
+
+    #[tokio::test]
+    async fn repeated_grant_refuses_holder_on_address_change_before_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "node-a", "192.0.2.10:5432", 5, at(60)).await;
+        let moved = local("node-a", "192.0.2.10:5433", false, Verdict::Primary);
+        let d = moved.elector.grant(&store, SystemTime::now()).await;
+        assert_eq!(d.outcome, Outcome::Refused);
+        assert!(!d.authorized, "address-changed holder must not receive authorized=true");
+        assert!(d.detail.contains("192.0.2.10:5432"), "detail: {}", d.detail);
     }
 
     #[tokio::test]
