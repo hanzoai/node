@@ -1,0 +1,16 @@
+{
+  "alloc": {
+    "CLAIM_CONTRACT_ADDRESS_PLACEHOLDER": {
+      "balance": "0xda0a0618af465340000"
+    },
+    "PROVIDER_ADDRESS_PLACEHOLDER": {
+      "balance": "0x3976a0e89025c140000"
+    }
+  },
+  "claims": {
+    "leaves": 1254,
+    "merkle_root": "0xc08cb4d9c8ca3b2a39f3f71a4765a41caa598c94c9ca9a46494a73e560aa40dc",
+    "rolled_back_to_pool_wei_not_allocated": "29089583299278576317590691225",
+    "total_wei": "64353800000000000000000"
+  }
+}

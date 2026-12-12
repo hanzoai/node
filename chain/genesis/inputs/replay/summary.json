@@ -1,0 +1,121 @@
+{
+  "coverage": {
+    "days_with_rows": 81,
+    "first_day": "2026-09-19",
+    "last_day": "2026-12-12"
+  },
+  "excluded_requests_overlapping_categories": {
+    "errors": 4112,
+    "incident": 109,
+    "internal": 284527,
+    "zero_content": 208875
+  },
+  "input_rows": 8265,
+  "input_sha256": "415ad2afdb3c58c04ce9483fb27c8084d150fe7a9e08c714fd30da5a9f4f78aa",
+  "internal_orgs_count": 27,
+  "internal_orgs_sha256": "3c8ae9680c1f84179498f38ecb35896b11f83c48eb0234af97158c8f195e8f2e",
+  "merkle": {
+    "epoch_leaf": "keccak256(abi.encodePacked(uint64 epochId, bytes32 claimsRoot, uint256 userWei, uint256 providerWei, uint256 workUnits))",
+    "epochs": 85,
+    "epochs_root": "0xb30fc404a7e4dcad9bb11244885220f42eac6a78143d240148d7d22dfe7dd4c6",
+    "genesis_emission_root": "0x822f11d0bd4530d4bd8d0b13cb0448b5aabb5364321b0459a4b2fbd64587858b",
+    "genesis_emission_root_def": "keccak256(abi.encodePacked(claimsRoot, epochsRoot))",
+    "hash": "keccak256",
+    "leaf": "keccak256(abi.encodePacked(bytes32 key, uint256 amount_wei))",
+    "leaves": 1254,
+    "node": "keccak256(min(a,b)||max(a,b)); odd node promoted",
+    "root": "0xc08cb4d9c8ca3b2a39f3f71a4765a41caa598c94c9ca9a46494a73e560aa40dc",
+    "sorted_by": "key ascending"
+  },
+  "params": {
+    "epoch_days": 1,
+    "era0_start": "2026-09-19",
+    "era_days": 1461,
+    "genesis": "2026-12-13",
+    "notes": {
+      "era0_start": "PROPOSAL: first recorded production usage (ai rollup 2026-09-19). 'genesis' means no historic budget.",
+      "era_days": "FIXED by owner: eraEpochs = 1461, eraSeconds 126230400 = 1461 x 86400",
+      "genesis": "PLACEHOLDER until the chain lane fixes genesis time; epochs run [era0_start, genesis) in UTC days",
+      "per_request_ceiling_wei": "OWNER 2026-12-12: absolute cap, bounds 0.001-1 AI, default 1 AI (precompile v0.19.26 poai.Default)"
+    },
+    "per_request_ceiling_wei": 1000000000000000000
+  },
+  "rules_sha256": "2df6a65494d1ea5e4eda207ad88b7e074773e532eb02fd390fe1f6dea2b386df",
+  "scenarios": {
+    "excl_free": {
+      "accounts": 33,
+      "budget_wei": "29089664613278576317590691225",
+      "emitted_wei": "25160500000000000000000",
+      "epoch_budget_wei": "342231348391512662559890485",
+      "epochs": 85,
+      "era0_cap_wei": "500000000000000000000000000000",
+      "invariant_user_plus_provider_plus_rollback_equals_budget": true,
+      "pct_of_1T_supply": "0.00000251605000000000 %",
+      "pct_of_era0_cap_emitted": "0.00000503210000000000 %",
+      "provider_hanzo_wei": "3168600000000000000000",
+      "requests_rewarded": 31417,
+      "rollback_wei": "29089639452778576317590691225",
+      "user_wei": "21991900000000000000000"
+    },
+    "incl_incident": {
+      "accounts": 1254,
+      "budget_wei": "29089664613278576317590691225",
+      "emitted_wei": "81402000000000000000000",
+      "epoch_budget_wei": "342231348391512662559890485",
+      "epochs": 85,
+      "era0_cap_wei": "500000000000000000000000000000",
+      "invariant_user_plus_provider_plus_rollback_equals_budget": true,
+      "pct_of_1T_supply": "0.00000814020000000000 %",
+      "pct_of_era0_cap_emitted": "0.00001628040000000000 %",
+      "provider_hanzo_wei": "16986600000000000000000",
+      "requests_rewarded": 92022,
+      "rollback_wei": "29089583211278576317590691225",
+      "user_wei": "64415400000000000000000"
+    },
+    "incl_internal": {
+      "accounts": 1328,
+      "budget_wei": "29089664613278576317590691225",
+      "emitted_wei": "167138700000000000000000",
+      "epoch_budget_wei": "342231348391512662559890485",
+      "epochs": 85,
+      "era0_cap_wei": "500000000000000000000000000000",
+      "invariant_user_plus_provider_plus_rollback_equals_budget": true,
+      "pct_of_1T_supply": "0.00001671387000000000 %",
+      "pct_of_era0_cap_emitted": "0.00003342774000000000 %",
+      "provider_hanzo_wei": "24643200000000000000000",
+      "requests_rewarded": 203565,
+      "rollback_wei": "29089497474578576317590691225",
+      "user_wei": "142495500000000000000000"
+    },
+    "sensitivity_start_genesis": {
+      "accounts": 0,
+      "budget_wei": "0",
+      "emitted_wei": "0",
+      "epoch_budget_wei": "342231348391512662559890485",
+      "epochs": 0,
+      "era0_cap_wei": "500000000000000000000000000000",
+      "invariant_user_plus_provider_plus_rollback_equals_budget": true,
+      "pct_of_1T_supply": "0",
+      "pct_of_era0_cap_emitted": "0",
+      "provider_hanzo_wei": "0",
+      "requests_rewarded": 0,
+      "rollback_wei": "0",
+      "user_wei": "0"
+    },
+    "start_proposed": {
+      "accounts": 1254,
+      "budget_wei": "29089664613278576317590691225",
+      "emitted_wei": "81314000000000000000000",
+      "epoch_budget_wei": "342231348391512662559890485",
+      "epochs": 85,
+      "era0_cap_wei": "500000000000000000000000000000",
+      "invariant_user_plus_provider_plus_rollback_equals_budget": true,
+      "pct_of_1T_supply": "0.00000813140000000000 %",
+      "pct_of_era0_cap_emitted": "0.00001626280000000000 %",
+      "provider_hanzo_wei": "16960200000000000000000",
+      "requests_rewarded": 91934,
+      "rollback_wei": "29089583299278576317590691225",
+      "user_wei": "64353800000000000000000"
+    }
+  }
+}

@@ -52,9 +52,14 @@ The chain ids are LP-018's canonical map for this brand.
 `chain/genesis/inputs/` and writes `ACCOUNTING.md` and `accounting.json`;
 `build.py --check` fails when a committed genesis differs from a rebuild. AI is a
 fair launch: a 1T hard cap, all of it mined through PoAI, no premine. Genesis
-carries the governance predeploys (luxfi/standard poai-params) at zero AI, and
-testnet/devnet one TEST-ONLY faucet line each. Mainnet is built only once the
-replay ledger (`inputs/replay/`) arrives; `mainnet.json` is unchanged until then.
+carries the governance predeploys (luxfi/standard poai-params) at zero AI, the
+historic replay ledger (`inputs/replay/`: user claims + Hanzo provider share,
+mined supply, checked against the ledger's SHA256SUMS), and on testnet/devnet one
+TEST-ONLY faucet line. Testnet/devnet carry the replay as a rehearsal at keyless
+placeholder addresses. The genesis is compiled in: a `--genesis` file must be
+byte-for-byte the network's own block zero, so a new genesis is a new release.
+Mainnet waits for the claim contract, the KMS-held provider address and the Rust
+PoAI release; `mainnet.json` is unchanged until then.
 
 The SDK's default ports are 9650 (RPC) and 9651 (mesh); a deployment passes
 `--rpc` and `--mesh`. The data directory is `~/.hanzod`.
