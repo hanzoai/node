@@ -134,6 +134,35 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+        Some("ha-preflight") => {
+            // Read-only: evaluates the HA settings a restart would load.
+            let (root, env) = match std::env::args().nth(2) {
+                Some(path) => match std::fs::read_to_string(&path) {
+                    Ok(text) => (serde_json::Value::Null, ha::HaConfig::unit_env(&text)),
+                    Err(e) => {
+                        eprintln!("hanzod ha-preflight: {path}: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => {
+                    let raw = std::fs::read(paths::data().join("hanzod.json"))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice(&b).ok())
+                        .unwrap_or_default();
+                    (raw, std::env::vars().collect())
+                }
+            };
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("hanzod ha-preflight: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let (ok, report) = rt.block_on(ha::HaConfig::preflight(&root, &env));
+            println!("{report:#}");
+            return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
+        }
         Some("status") => {
             let addr = config()
                 .get("http_addr")

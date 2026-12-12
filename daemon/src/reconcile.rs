@@ -70,7 +70,7 @@ fn default_git_ref() -> String { DEFAULT_UNIVERSE_REF.into() }
 fn default_env() -> String { DEFAULT_UNIVERSE_ENV.into() }
 fn default_true() -> bool { true }
 fn default_chain_ops_url() -> String {
-    env_or("HANZO_KINE_CHAIN_URL", DEFAULT_CHAIN_OPS_URL)
+    env_or("HANZO_HA_CHAIN_URL", DEFAULT_CHAIN_OPS_URL)
 }
 
 /// One declared Universe managed by `hanzod` in a multi-universe sovereign cluster.
