@@ -133,6 +133,13 @@ pub fn discover_in_stores(stores: &ModelStores) -> Vec<LocalModel> {
                 let canon = fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
                 seen_ids.insert(entry.id.to_string());
                 seen_paths.insert(canon);
+                if let Some(ple) = entry.ple_file {
+                    if let Some(snap_dir) = file_path.parent() {
+                        let ple_path = snap_dir.join(ple);
+                        let ple_canon = fs::canonicalize(&ple_path).unwrap_or(ple_path);
+                        seen_paths.insert(ple_canon);
+                    }
+                }
                 out.push(LocalModel {
                     id: entry.id.to_string(),
                     object: "model",
@@ -140,13 +147,13 @@ pub fn discover_in_stores(stores: &ModelStores) -> Vec<LocalModel> {
                     owned_by: "hanzo".into(),
                     title: entry.name.to_string(),
                     path: file_path.parent().unwrap_or(&file_path).to_path_buf(),
-                    gguf_file: Some(entry.file.to_string()),
+                    gguf_file: Some(entry.gguf_files_arg()),
                     repo: Some(entry.repo.to_string()),
                     format: "gguf",
                     model_type: infer_model_type(entry.id, None, false),
                     architecture: None,
                     quantization: quant,
-                    size_bytes: entry.bytes,
+                    size_bytes: entry.total_bytes(),
                     source: "catalog",
                     runtime: "hanzo-engine",
                     is_drafter: is_drafter_model(entry.id, None),
@@ -2028,5 +2035,34 @@ mod tests {
         assert!(picked.contains(&"zen7_loop_weights.safetensors".to_string()), "{picked:?}");
         assert!(!picked.contains(&"Zen7-35B-A3B-Q2_K.gguf".to_string()), "{picked:?}");
         assert!(!picked.contains(&"Zen7-35B-A3B-Q8_0.gguf".to_string()), "{picked:?}");
+    }
+
+    #[test]
+    fn catalog_discovery_reports_combined_ple_gguf_and_total_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hanzo_dir = tmp.path().join("hanzo");
+        let hf_dir = tmp.path().join("hf");
+        let entry = catalog::find("zen7-mini").unwrap();
+        let ple = entry.ple_file.unwrap();
+
+        let repo_dir = hf_dir.join(format!("models--{}", entry.repo.replace('/', "--")));
+        let snap = repo_dir.join("snapshots/rev1");
+        fs::create_dir_all(&snap).unwrap();
+        fs::create_dir_all(repo_dir.join("refs")).unwrap();
+        fs::write(repo_dir.join("refs/main"), "rev1").unwrap();
+        fs::File::create(snap.join(entry.file)).unwrap().set_len(entry.bytes).unwrap();
+        fs::File::create(snap.join(ple)).unwrap().set_len(entry.ple_bytes).unwrap();
+
+        let found = discover_in(&hanzo_dir, &hf_dir);
+        assert_eq!(found.len(), 1, "expected deduplicated catalog entry: {found:?}");
+        let m = &found[0];
+        assert_eq!(m.id, "zen7-mini");
+        assert_eq!(m.source, "catalog");
+        assert_eq!(
+            m.gguf_file.as_deref(),
+            Some("Zen7-Mini-35B-A3B-PQ2_0.gguf;Zen7-Mini-35B-A3B-PLE-Q4_0.gguf")
+        );
+        assert_eq!(m.size_bytes, entry.total_bytes());
+        assert_eq!(m.quantization.as_deref(), Some("PQ2_0"));
     }
 }

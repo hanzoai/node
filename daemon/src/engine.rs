@@ -145,7 +145,7 @@ impl ModelLaunchSpec {
 
     pub fn estimated_weights_bytes(&self) -> usize {
         match self {
-            ModelLaunchSpec::Catalog(e) => usize::try_from(e.bytes).unwrap_or(usize::MAX),
+            ModelLaunchSpec::Catalog(e) => usize::try_from(e.total_bytes()).unwrap_or(usize::MAX),
             ModelLaunchSpec::Local(m) => usize::try_from(m.size_bytes).unwrap_or(usize::MAX),
         }
     }
@@ -222,7 +222,8 @@ impl ModelLaunchSpec {
 
         match self {
             ModelLaunchSpec::Catalog(e) => {
-                for s in ["text", "--format", "gguf", "-m", e.repo, "-f", e.file] {
+                let files = e.gguf_files_arg();
+                for s in ["text", "--format", "gguf", "-m", e.repo, "-f", files.as_str()] {
                     a.push(s.to_string());
                 }
             }
@@ -2978,6 +2979,49 @@ mod tests {
             panic!("expected whole reply")
         };
         assert_eq!(c_resp.status, 404);
+    }
+
+    #[test]
+    fn catalog_launch_spec_passes_companion_ple_gguf_and_total_bytes() {
+        let ecfg = json!({});
+
+        let mini = catalog::find("zen7-mini").expect("zen7-mini in catalog");
+        let spec = ModelLaunchSpec::Catalog(mini);
+        let args = spec.args("127.0.0.1", 36900, &ecfg);
+        let f_pos = args.iter().position(|a| a == "-f").expect("-f flag present");
+        assert_eq!(
+            args[f_pos + 1],
+            "Zen7-Mini-35B-A3B-PQ2_0.gguf;Zen7-Mini-35B-A3B-PLE-Q4_0.gguf"
+        );
+        let m_pos = args.iter().position(|a| a == "-m").expect("-m flag present");
+        assert_eq!(args[m_pos + 1], "zenlm/zen7-mini-35b-a3b-GGUF");
+        assert_eq!(
+            spec.estimated_weights_bytes(),
+            usize::try_from(mini.total_bytes()).unwrap()
+        );
+
+        let full = catalog::find("zen7").expect("zen7 in catalog");
+        let full_spec = ModelLaunchSpec::Catalog(full);
+        let full_args = full_spec.args("127.0.0.1", 36900, &ecfg);
+        let ff_pos = full_args.iter().position(|a| a == "-f").expect("-f flag present");
+        assert_eq!(
+            full_args[ff_pos + 1],
+            "Zen7-35B-A3B-Q4_K_M.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf"
+        );
+        assert_eq!(
+            full_spec.estimated_weights_bytes(),
+            usize::try_from(full.total_bytes()).unwrap()
+        );
+
+        let eco = catalog::find("zen-eco-3b-agent").expect("zen-eco-3b-agent in catalog");
+        let eco_spec = ModelLaunchSpec::Catalog(eco);
+        let eco_args = eco_spec.args("127.0.0.1", 36900, &ecfg);
+        let ef_pos = eco_args.iter().position(|a| a == "-f").expect("-f flag present");
+        assert_eq!(eco_args[ef_pos + 1], "zen-eco-3b-agent-q4_k_m.gguf");
+        assert_eq!(
+            eco_spec.estimated_weights_bytes(),
+            usize::try_from(eco.total_bytes()).unwrap()
+        );
     }
 
     #[test]
