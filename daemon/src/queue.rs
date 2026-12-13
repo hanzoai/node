@@ -4,8 +4,10 @@
 //! `hanzod queue` and `hanzod admit`: the one way to put GPU work on the fleet.
 //!
 //! A job is an activity on the `gpu-jobs` namespace of the cloud workflow engine.
-//! Each linked device's `hanzod` claims from its own queues, highest priority
-//! first, FIFO within a priority (see `tasks_worker::claim_queues`).
+//! Jobs ride the `queue:<host>` and `queue:any` names, which only a queue-only
+//! worker (`hanzod worker`) claims, highest priority first, FIFO within a
+//! priority (see `tasks_worker::claim_queues`). A hanzod's embedded worker never
+//! sees them.
 
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -73,10 +75,10 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
     // NVFP4 is a Blackwell-only backend; the worker enforces it, the queue
     // name only narrows who looks.
     let base = if target.is_empty() {
-        "gpu-jobs".to_string()
+        "queue:any".to_string()
     } else {
         input["target_machine"] = json!(target);
-        format!("hanzod:{target}")
+        format!("queue:{target}")
     };
     if name.is_empty() {
         name = "job".into();
@@ -212,7 +214,7 @@ mod tests {
     #[test]
     fn nvfp4_job_targets_dgx_at_high_priority() {
         let s = build(&a("--name rel --target dgx --priority high --backend nvfp4 --memory-gb 30 --timeout 900 -- ./check.sh"), 7).unwrap();
-        assert_eq!(s.queue, "hanzod:dgx.high");
+        assert_eq!(s.queue, "queue:dgx.high");
         assert_eq!(s.id, "rel-7");
         assert_eq!(s.input["required_backend"], "NVFP4");
         assert_eq!(s.input["memory_gb"], 30);
@@ -223,7 +225,7 @@ mod tests {
     #[test]
     fn untargeted_job_goes_to_the_shared_pool() {
         let s = build(&a("--priority low -- echo hi"), 1).unwrap();
-        assert_eq!(s.queue, "gpu-jobs.low");
+        assert_eq!(s.queue, "queue:any.low");
         assert!(s.input.get("target_machine").is_none());
     }
 

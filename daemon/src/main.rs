@@ -141,6 +141,24 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             return ExitCode::from(queue::run(&rest) as u8);
         }
+        Some("worker") => {
+            // Queue-only worker: claims `queue:` jobs and nothing else. No listener,
+            // no engine supervisors, no chain; give it its own HANZO_DATA_DIR.
+            let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("hanzod worker: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            return match rt.block_on(queue_worker()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("hanzod worker: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
         Some("admit") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             return ExitCode::from(queue::admit(&rest) as u8);
@@ -209,6 +227,55 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+async fn queue_worker() -> std::io::Result<()> {
+    let pins = Arc::new(pins::Pins::load(&paths::data().join("pins.json")));
+    let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
+    let upstream: cloud::Upstream = Arc::new(std::sync::Mutex::new(None));
+    // The engine is built but never supervised: no reaper, no autostart, so this
+    // process cannot start, stop or unload a served model.
+    let engine = Arc::new(engine::Engine::new(pins));
+    let idle_notify = Arc::new(tokio::sync::Notify::new());
+    let dev_sub = Arc::new(dev::Dev::with_notify(
+        ledger.clone(),
+        Some(engine.clone()),
+        idle_notify.clone(),
+    ));
+    let research_sub = Arc::new(research::Research::with_notify(
+        ledger.clone(),
+        idle_notify.clone(),
+    ));
+    let bot_sub = Arc::new(bot::Bot::new(ledger.clone(), engine.clone()));
+    let team_sub = Arc::new(team::Team::new(ledger.clone(), upstream.clone()));
+    let cluster_core = cluster::ClusterCore::new(ledger, upstream);
+    let worker = tasks_worker::TasksWorker::new(
+        dev_sub,
+        research_sub,
+        bot_sub,
+        team_sub,
+        engine,
+        cluster_core,
+        idle_notify,
+    );
+    worker.queue_only();
+    let _handle = worker.spawn();
+    eprintln!("hanzod worker: serving {:?}", worker.claim_queues());
+    #[cfg(unix)]
+    {
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    worker.shutdown();
+    Ok(())
 }
 
 async fn run() -> std::io::Result<()> {

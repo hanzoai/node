@@ -206,6 +206,8 @@ fn build_test_worker(
         max_job_memory_gb: None,
         min_free_memory_gb: 0,
         min_free_disk_gb: None,
+        queue_only: false,
+        tiers: vec![],
         force_busy_reason: None,
     };
     let worker = TasksWorker::for_test(
@@ -409,4 +411,30 @@ async fn device_cap_releases_oversized_job() {
     assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
     assert_eq!(srv.releases.load(Ordering::SeqCst), 1);
     assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn queue_only_worker_shares_no_queue_with_the_embedded_worker() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (embedded, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let dir2 = tempfile::tempdir().unwrap();
+    let (queue, _, _) = build_test_worker(dir2.path(), &srv.addr);
+    queue.queue_only();
+    let e = embedded.claim_queues();
+    let q = queue.claim_queues();
+    assert!(q.iter().all(|n| n.starts_with("queue:")), "{q:?}");
+    assert!(q.iter().all(|n| !e.contains(n)), "disjoint: {e:?} vs {q:?}");
+    assert_eq!(q.first().unwrap(), "queue:dgx.high");
+    assert_eq!(q.last().unwrap(), "queue:any.low");
+}
+
+#[tokio::test]
+async fn a_device_serves_only_its_configured_tiers() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (w, _, _) = build_test_worker(dir.path(), &srv.addr);
+    w.queue_only();
+    w.cfg.lock().unwrap().tiers = vec!["low".into()];
+    assert_eq!(w.claim_queues(), vec!["queue:dgx.low", "queue:any.low"]);
 }

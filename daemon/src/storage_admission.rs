@@ -92,7 +92,7 @@ impl StoragePolicy {
         let mut p = Self::default();
         if let Ok(v) = std::env::var("HANZO_STORAGE_MIN_FREE_PCT") {
             if let Ok(n) = v.trim().parse::<f64>() {
-                if (1.0..=95.0).contains(&n) {
+                if (0.0..=95.0).contains(&n) {
                     p.min_free_pct = n;
                 }
             }

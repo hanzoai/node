@@ -85,6 +85,13 @@ pub struct WorkerConfig {
     pub max_job_memory_gb: Option<u64>,
     /// Available physical memory that must remain after a job takes its share.
     pub min_free_memory_gb: u64,
+    /// Queue-only worker: claims just the `queue:` families, never the legacy
+    /// `gpu:`/`hanzod:`/`gpu-jobs` queues the embedded worker drains.
+    #[serde(default)]
+    pub queue_only: bool,
+    /// Priority tiers this device serves, in claim order. Empty means all three.
+    #[serde(default)]
+    pub tiers: Vec<String>,
     /// Free data-mount space that must remain after a job's writes; off when unset.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub min_free_disk_gb: Option<u64>,
@@ -222,6 +229,12 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
             .and_then(Value::as_u64)
             .unwrap_or(24),
         min_free_disk_gb: tw.get("min_free_disk_gb").and_then(Value::as_u64),
+        queue_only: false,
+        tiers: tw
+            .get("tiers")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default(),
         force_busy_reason: None,
     }
 }
@@ -376,22 +389,40 @@ impl TasksWorker {
     }
 
     /// Queues in claim order. Priority is the order itself: every `.high` queue
-    /// drains before its bare (normal) queue, and every `.low` queue last. Within
-    /// a tier the device-targeted queue goes first, then the host queue, then the
-    /// shared `gpu-jobs` pool. The tasks engine is FIFO per queue, so this gives
-    /// FIFO within a priority and strict priority across them.
+    /// drains before its bare (normal) queue, and every `.low` queue last. The
+    /// tasks engine is FIFO per queue, so this gives FIFO within a priority and
+    /// strict priority across them.
+    ///
+    /// The embedded worker serves `gpu:<id>`, `hanzod:<host>` and `gpu-jobs`. A
+    /// queue-only worker serves `queue:<host>` and `queue:any` instead, so the
+    /// two never contend for a job: a job on a `queue:` name is invisible to the
+    /// embedded worker.
+    /// Switches this worker to queue-only mode (see [`Self::claim_queues`]).
+    pub fn queue_only(&self) {
+        self.cfg.lock().unwrap().queue_only = true;
+    }
+
     pub fn claim_queues(&self) -> Vec<String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let mut bases = vec![format!("gpu:{}", cfg.worker_id)];
-        let host_q = format!("hanzod:{}", self.hw.hostname);
-        if !bases.contains(&host_q) {
-            bases.push(host_q);
-        }
-        if !cfg.targeted_only {
-            bases.push(JOBS_NS.to_string());
-        }
+        let bases = if cfg.queue_only {
+            vec![format!("queue:{}", self.hw.hostname), "queue:any".to_string()]
+        } else {
+            let mut b = vec![format!("gpu:{}", cfg.worker_id)];
+            let host_q = format!("hanzod:{}", self.hw.hostname);
+            if !b.contains(&host_q) {
+                b.push(host_q);
+            }
+            if !cfg.targeted_only {
+                b.push(JOBS_NS.to_string());
+            }
+            b
+        };
         let mut q = Vec::with_capacity(bases.len() * 3);
         for tier in ["high", "", "low"] {
+            let name = if tier.is_empty() { "normal" } else { tier };
+            if !cfg.tiers.is_empty() && !cfg.tiers.iter().any(|t| t == name) {
+                continue;
+            }
             for b in &bases {
                 q.push(if tier.is_empty() {
                     b.clone()
