@@ -1,4 +1,17 @@
 # shellcheck shell=bash
+# A runner may carry Rust outside the PATH a job inherits. Look in the two places
+# toolchains live, and if there is none say which runner lacks it: the toolchain
+# belongs to the runner's owner, never installed from a job.
+if ! command -v cargo >/dev/null 2>&1; then
+  for d in "$HOME/.cargo/bin" /usr/local/cargo/bin; do
+    [ -x "$d/cargo" ] && PATH="$d:$PATH"
+  done
+  export PATH
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "cargo not installed on runner $(hostname)" >&2
+  return 1 2>/dev/null || exit 1
+fi
 # Sourced by every job step that runs cargo. All locked git dependencies are
 # public, so cargo fetches over https with the git CLI and no inherited
 # workstation rewrite or ssh agent. The config is private to the job and is
