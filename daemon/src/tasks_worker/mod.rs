@@ -227,7 +227,7 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
         min_free_memory_gb: tw
             .get("min_free_memory_gb")
             .and_then(Value::as_u64)
-            .unwrap_or(24),
+            .unwrap_or(0),
         min_free_disk_gb: tw.get("min_free_disk_gb").and_then(Value::as_u64),
         queue_only: false,
         tiers: tw
@@ -399,7 +399,14 @@ impl TasksWorker {
     /// embedded worker.
     /// Switches this worker to queue-only mode (see [`Self::claim_queues`]).
     pub fn queue_only(&self) {
-        self.cfg.lock().unwrap().queue_only = true;
+        let mut c = self.cfg.lock().unwrap();
+        c.queue_only = true;
+        // Its own fleet identity, so it never overwrites the embedded worker's
+        // registration (which carries the engine block).
+        c.worker_id = format!("{}-queue", self.hw.hostname);
+        if c.min_free_memory_gb == 0 {
+            c.min_free_memory_gb = 24;
+        }
     }
 
     pub fn claim_queues(&self) -> Vec<String> {
@@ -512,8 +519,10 @@ impl TasksWorker {
         if let Err(reason) = crate::storage_admission::check_workload_admission("tasks_worker_claim", 0) {
             return (Some(format!("storage_admission: {reason}")), None);
         }
-        if let Err(why) = crate::admit::check(0, 0, floors(&cfg)) {
+        if cfg.min_free_memory_gb > 0 || cfg.min_free_disk_gb.is_some() {
+          if let Err(why) = crate::admit::check(0, 0, floors(&cfg)) {
             return (Some(format!("headroom: {why}")), None);
+          }
         }
         if !cfg.when_idle_only {
             let util = self.sample_gpu_util(cfg.probe_gpu_util).await;

@@ -309,13 +309,18 @@ impl TasksWorker {
             if let Err(why) = crate::admit::check(need_gb, disk_gb, super::floors(&cfg)) {
                 return Some((format!("headroom:{why}"), 30));
             }
-            let id = obj
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("queued-job");
-            let bytes = (need_gb as usize).saturating_mul(1 << 30);
-            if let Err(e) = crate::memory_admission::check_spawn_admission(id, bytes) {
-                return Some((format!("memory_admission:{e}"), 30));
+            // The embedded worker also asks the engine ledger. A queue worker does
+            // not: a job is not a served model, and an engine a job starts takes its
+            // own lease and is refused there if production holds the slot.
+            if !cfg.queue_only {
+                let id = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("queued-job");
+                let bytes = (need_gb as usize).saturating_mul(1 << 30);
+                if let Err(e) = crate::memory_admission::check_spawn_admission(id, bytes) {
+                    return Some((format!("memory_admission:{e}"), 30));
+                }
             }
         }
         if obj.get("memory_gb").is_none() {
@@ -327,7 +332,7 @@ impl TasksWorker {
             }
         }
         if let Some(min_gb) = obj.get("min_memory_gb").and_then(Value::as_u64) {
-            if self.hw.memory_bytes > 0 && self.hw.memory_bytes < (min_gb << 30) {
+            if self.hw.memory_bytes > 0 && self.hw.memory_bytes < min_gb.saturating_mul(1 << 30) {
                 return Some((format!("insufficient_memory:{min_gb}GB"), 10));
             }
         }
@@ -504,16 +509,18 @@ impl TasksWorker {
         hb_stop.store(true, Ordering::Relaxed);
         hb_handle.abort();
 
-        let bridge_wf = act
-            .input
-            .get("_bridge_wf_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let bridge_run = act
-            .input
-            .get("_bridge_run_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        // Only the bridge above writes these; a submitter-supplied value would be
+        // spliced into a URL carrying this worker's token. Queue-only workers have
+        // no bridge, and anywhere else the value must be a plain identifier.
+        let bridge_id = |k: &str| {
+            act.input
+                .get(k)
+                .and_then(Value::as_str)
+                .filter(|v| !cfg.queue_only && safe_id(v))
+                .map(str::to_owned)
+        };
+        let bridge_wf = bridge_id("_bridge_wf_id");
+        let bridge_run = bridge_id("_bridge_run_id");
 
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
@@ -579,6 +586,16 @@ impl TasksWorker {
         cfg: &WorkerConfig,
         token: &str,
     ) -> Result<Value, String> {
+        if cfg.queue_only {
+            // A queue job runs a command and nothing else: no model-driven coding
+            // turns, bot or team tasks, and no submitter-chosen workspace.
+            if !matches!(act_type, "hanzod.run" | "echo") {
+                return Err(format!("InvalidConfig: queue workers run hanzod.run only, not {act_type}"));
+            }
+            if act_type == "hanzod.run" && input.get("memory_gb").and_then(Value::as_u64).is_none() {
+                return Err("InvalidConfig: memory_gb (whole GiB) is required".to_string());
+            }
+        }
         match act_type {
             "echo" => Ok(json!({ "echo": input, "worker": cfg.worker_id })),
             "gen.run" | "coding.run" => {
@@ -718,6 +735,7 @@ impl TasksWorker {
                     workspace: input
                         .get("workspace")
                         .and_then(Value::as_str)
+                        .filter(|_| !cfg.queue_only)
                         .map(str::to_owned),
                     command,
                     artifact_paths,
@@ -818,4 +836,12 @@ fn claim_one(
         }
         Err(e) => Err(format!("claim {queue}: {e}")),
     }
+}
+
+/// A workflow or run id as the engine mints them: short, no path syntax.
+pub(super) fn safe_id(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 128
+        && !v.contains("..")
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }

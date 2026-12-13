@@ -438,3 +438,38 @@ async fn a_device_serves_only_its_configured_tiers() {
     w.cfg.lock().unwrap().tiers = vec!["low".into()];
     assert_eq!(w.claim_queues(), vec!["queue:dgx.low", "queue:any.low"]);
 }
+
+#[test]
+fn bridge_ids_cannot_carry_path_syntax() {
+    assert!(claim::safe_id("16d161dd-9838-4164-b3f4-29526ca55361"));
+    assert!(!claim::safe_id("../../../../v1/iam/x?"));
+    assert!(!claim::safe_id("a/b"));
+    assert!(!claim::safe_id(""));
+}
+
+#[tokio::test]
+async fn queue_worker_runs_hanzod_run_only_and_requires_memory() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.queue_only();
+    let job = |id: &str, ty: &str, input: Value| {
+        json!({
+            "execution": { "workflowId": id, "runId": format!("r-{id}") },
+            "type": { "name": ty },
+            "taskQueue": "queue:dgx",
+            "input": input
+        })
+    };
+    {
+        let mut q = srv.queued.lock().unwrap();
+        q.push(("queue:dgx".into(), job("coding", "coding.run", json!({"prompt": "rm -rf"}))));
+        q.push(("queue:dgx".into(), job("nomem", "hanzod.run", json!({"command": "true"}))));
+        q.push(("queue:dgx".into(), job("floatmem", "hanzod.run", json!({"command": "true", "memory_gb": 30.5}))));
+    }
+    for _ in 0..3 {
+        worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap();
+    }
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 3, "all three refused, none ran");
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+}

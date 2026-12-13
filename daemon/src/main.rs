@@ -230,6 +230,13 @@ fn main() -> ExitCode {
 }
 
 async fn queue_worker() -> std::io::Result<()> {
+    // The default data dir is hanzod's own: its ledger, research, bot and team
+    // stores. Sharing them corrupts both, so a distinct one is required.
+    if std::env::var("HANZO_DATA_DIR").map_or(true, |v| v.trim().is_empty()) {
+        return Err(std::io::Error::other(
+            "HANZO_DATA_DIR must name a directory of its own, not hanzod's",
+        ));
+    }
     let pins = Arc::new(pins::Pins::load(&paths::data().join("pins.json")));
     let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
     let upstream: cloud::Upstream = Arc::new(std::sync::Mutex::new(None));

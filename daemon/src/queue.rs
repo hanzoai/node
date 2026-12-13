@@ -12,7 +12,13 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 
-const API: &str = "https://api.hanzo.ai/v1/workflow/namespaces/gpu-jobs";
+fn api() -> String {
+    let host = std::env::var("HANZO_API_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://api.hanzo.ai".into());
+    format!("{}/v1/workflow/namespaces/gpu-jobs", host.trim_end_matches('/'))
+}
 const USAGE: &str = "usage:
   hanzod queue submit [--name N] [--target HOST] [--priority high|normal|low]
         [--backend NVFP4|CUDA|ROCM|METAL|VULKAN] [--memory-gb N] [--disk-gb N]
@@ -45,7 +51,7 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
         let mut val = || it.next().cloned().ok_or(format!("{f} needs a value"));
         match f.as_str() {
             "--name" => name = val()?,
-            "--target" => target = val()?.to_ascii_lowercase(),
+            "--target" => target = crate::tasks_worker::sanitize_hostname(&val()?),
             "--priority" => prio = val()?,
             "--backend" => input["required_backend"] = json!(val()?.to_ascii_uppercase()),
             "--memory-gb" | "--disk-gb" | "--timeout" => {
@@ -58,11 +64,7 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
                 input[key] = json!(n);
             }
             "--model" => input["model_path"] = json!(val()?),
-            "--out" => {
-                let d = val()?;
-                input["outputs_dir"] = json!(d);
-                input["artifact_paths"] = json!([d]);
-            }
+            "--out" => input["outputs_dir"] = json!(val()?),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -84,17 +86,31 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
         name = "job".into();
     }
     input["name"] = json!(name);
-    input["command"] = json!(cmd.join(" "));
+    // One argument is a shell line, verbatim (pipes, `&&`); several are argv and
+    // are quoted so spaces and quotes survive.
+    let mut command = if cmd.len() == 1 {
+        cmd[0].clone()
+    } else {
+        cmd.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" ")
+    };
+    if let Some(dir) = input.get("outputs_dir").and_then(Value::as_str) {
+        command = format!("mkdir -p {d} && OUTPUTS_DIR={d} && export OUTPUTS_DIR && {command}", d = shq(dir));
+    }
+    input["command"] = json!(command);
     Ok(Submission {
-        id: format!("{name}-{stamp}"),
+        id: format!("{name}-{stamp}-{:04x}", nonce()),
         queue: format!("{base}{tier}"),
         input,
     })
 }
 
+fn shq(a: &str) -> String {
+    format!("'{}'", a.replace('\'', "'\\''"))
+}
+
 fn call(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
     let tok = crate::me::fresh_token().ok_or("not signed in: run `hanzo auth login`")?;
-    let req = ureq::request(method, &format!("{API}{path}"))
+    let req = ureq::request(method, &format!("{}{path}", api()))
         .timeout(Duration::from_secs(20))
         .set("Authorization", &format!("Bearer {tok}"));
     let res = match body {
@@ -106,6 +122,13 @@ fn call(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> 
         Err(ureq::Error::Status(c, r)) => Err(format!("HTTP {c}: {}", r.into_string().unwrap_or_default())),
         Err(e) => Err(e.to_string()),
     }
+}
+
+fn nonce() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() & 0xffff)
+        .unwrap_or(0)
 }
 
 fn now() -> u64 {
@@ -215,11 +238,15 @@ mod tests {
     fn nvfp4_job_targets_dgx_at_high_priority() {
         let s = build(&a("--name rel --target dgx --priority high --backend nvfp4 --memory-gb 30 --timeout 900 -- ./check.sh"), 7).unwrap();
         assert_eq!(s.queue, "queue:dgx.high");
-        assert_eq!(s.id, "rel-7");
+        assert!(s.id.starts_with("rel-7-"));
         assert_eq!(s.input["required_backend"], "NVFP4");
         assert_eq!(s.input["memory_gb"], 30);
         assert_eq!(s.input["max_compute_seconds"], 900);
         assert_eq!(s.input["command"], "./check.sh");
+        let q = build(&["--".into(), "echo".into(), "a b".into(), "it's".into()], 1).unwrap();
+        assert_eq!(q.input["command"], "'echo' 'a b' 'it'\\''s'");
+        let t = build(&a("--target dgx.local -- x"), 1).unwrap();
+        assert_eq!(t.queue, "queue:dgx");
     }
 
     #[test]
