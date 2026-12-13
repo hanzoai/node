@@ -23,7 +23,7 @@ const USAGE: &str = "usage:
   hanzod queue submit [--name N] [--target HOST] [--class p1|p2|p3|p4] [--attempts N]
         [--backend NVFP4|CUDA|ROCM|METAL|VULKAN] [--memory-gb N] [--disk-gb N]
         [--timeout SECS] [--model PATH] [--out DIR] -- COMMAND...
-  hanzod queue ls
+  hanzod queue ls [MATCH]
   hanzod queue get ID
   hanzod queue cancel ID
   hanzod admit [--memory-gb N] [--disk-gb N] [--min-memory-gb N] [--min-disk-gb N]";
@@ -105,6 +105,34 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
     })
 }
 
+/// One call returns every activity (the engine sorts by id and pages by scanning,
+/// so many small pages are slower than one large one); keep rows whose id or
+/// queue contains `m`.
+fn list(m: &str) -> Result<Vec<Value>, String> {
+    let v = call("GET", "/activities?pageSize=5000", None)?;
+    Ok(v["activities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| {
+            m.is_empty()
+                || a["execution"]["workflowId"].as_str().is_some_and(|i| i.contains(m))
+                || a["taskQueue"].as_str().is_some_and(|q| q.contains(m))
+        })
+        .cloned()
+        .collect())
+}
+
+fn summary(x: &Value) -> Value {
+    json!({
+        "id": x["execution"]["workflowId"],
+        "queue": x["taskQueue"],
+        "status": x["status"],
+        "attempt": x["attempt"],
+        "type": x["type"]["name"],
+    })
+}
+
 fn shq(a: &str) -> String {
     format!("'{}'", a.replace('\'', "'\\''"))
 }
@@ -183,6 +211,7 @@ pub fn run(args: &[String]) -> i32 {
                 "/activities",
                 Some(json!({
                     "activityId": s.id,
+                    "runId": s.id,
                     "activityType": { "name": "hanzod.run" },
                     "taskQueue": s.queue,
                     "heartbeatTimeout": "45s",
@@ -193,26 +222,17 @@ pub fn run(args: &[String]) -> i32 {
             )
             .map(|_| json!({ "id": s.id, "queue": s.queue }))
         }),
-        Some("ls") => call("GET", "/activities", None).map(|v| {
-            let rows: Vec<Value> = v["activities"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .map(|x| json!({
-                            "id": x["execution"]["workflowId"],
-                            "queue": x["taskQueue"],
-                            "status": x["status"],
-                            "type": x["type"]["name"],
-                        }))
-                        .collect()
-                })
-                .unwrap_or_default();
-            json!(rows)
-        }),
-        Some("get") if args.len() > 1 => call("GET", &format!("/activities/{0}/{0}", args[1]), None),
-        Some("cancel") if args.len() > 1 => {
-            call("POST", &format!("/activities/{0}/{0}/cancel", args[1]), Some(json!({})))
+        Some("ls") => {
+            let m = args.get(1).map(String::as_str).unwrap_or("");
+            list(m).map(|rows| json!(rows.iter().map(summary).collect::<Vec<_>>()))
         }
+        // A job's run id is its id, so a job is addressed by one name.
+        Some("get") if args.len() > 1 => call("GET", &format!("/activities/{0}/{0}", args[1]), None),
+        Some("cancel") if args.len() > 1 => call(
+            "POST",
+            &format!("/activities/{0}/{0}/cancel", args[1]),
+            Some(json!({"reason": "canceled by operator"})),
+        ),
         _ => {
             eprintln!("{USAGE}");
             return 2;

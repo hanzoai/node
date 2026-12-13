@@ -783,8 +783,10 @@ async fn run_command_bounded(
         c.arg("-lc").arg(command);
         c
     };
+    // No kill_on_drop: it would SIGKILL the shell the instant a canceled run is
+    // dropped, before the group's SIGTERM grace (see `GroupGuard`) could let a
+    // job checkpoint.
     cmd.current_dir(workspace)
-        .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     // A job is the first thing the kernel should kill under memory pressure, never

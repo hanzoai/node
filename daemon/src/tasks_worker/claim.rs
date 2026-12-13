@@ -337,6 +337,9 @@ impl TasksWorker {
         delay_secs: u64,
     ) {
         self.metrics.deferred_busy.fetch_add(1, Ordering::Relaxed);
+        if self.cfg.lock().unwrap().queue_only {
+            eprintln!("hanzod worker: held {wf_id}: {reason}");
+        }
         let api = api.to_string();
         let auth = format!("Bearer {token}");
         let wid = worker_id.to_string();
@@ -376,6 +379,9 @@ impl TasksWorker {
         let (busy_reason, gpu_util) = self.busy_status().await;
         {
             let mut st = self.state.lock().unwrap();
+            if cfg.queue_only && st.busy_reason != busy_reason {
+                eprintln!("hanzod worker: {}", busy_reason.as_deref().unwrap_or("ready"));
+            }
             st.busy = busy_reason.is_some();
             st.busy_reason = busy_reason.clone();
             st.gpu_util_pct = gpu_util;
@@ -788,7 +794,13 @@ impl TasksWorker {
                     })
                     .unwrap_or_default();
                 let req = ExecuteResearchReq {
-                    id: Some(format!("task_{wf_id}")),
+                    // A requeued job is a new run: one id per attempt, or the research store
+                    // refuses the second as a duplicate of the first.
+                    id: Some(if cfg.queue_only {
+                        format!("task_{wf_id}-a{}", input.get("_attempt").and_then(Value::as_u64).unwrap_or(1))
+                    } else {
+                        format!("task_{wf_id}")
+                    }),
                     hypothesis_id: input
                         .get("hypothesis_id")
                         .and_then(Value::as_str)
