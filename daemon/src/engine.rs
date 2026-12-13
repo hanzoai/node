@@ -133,6 +133,16 @@ impl ModelLaunchSpec {
         }
     }
 
+    /// Whether the model generates text and so must answer a one-token completion to be ready.
+    fn is_llm(&self) -> bool {
+        match self {
+            ModelLaunchSpec::Catalog(e) => {
+                local_models::infer_model_type(e.id, None, false) == "llm"
+            }
+            ModelLaunchSpec::Local(m) => m.model_type == "llm" && !m.is_drafter,
+        }
+    }
+
     pub fn estimated_weights_bytes(&self) -> usize {
         match self {
             ModelLaunchSpec::Catalog(e) => usize::try_from(e.bytes).unwrap_or(usize::MAX),
@@ -289,13 +299,18 @@ pub struct Engine {
     /// True while explicitly unloaded for maintenance/upgrade so the autostart supervisor
     /// keeps `:36900` offline without requiring operators to stop `hanzod` (Quasar/SQL/IAM/S3).
     maintenance_paused: AtomicBool,
-    /// Signals an in-progress `start_model` readiness loop to cancel, terminate, and reap promptly.
-    cancel_start: AtomicBool,
+    /// Bumped by every start/unload/reload *before* it waits for `lifecycle`. A start captures
+    /// the value once it holds the lock and aborts (terminate + reap) when it changes, so a
+    /// cancel can never be lost to a start that began after it, and is never left set.
+    epoch: AtomicU64,
     /// Serializes all lifecycle mutations (`start_model`, `unload`, `reload`, `autostart`) so
     /// concurrent operator requests and supervisor ticks cannot race.
     lifecycle: Mutex<()>,
     /// Monotonic generation incremented on every engine spawn/reload.
     generation: AtomicU64,
+    /// The hint the running engine was launched with; a reload without one reuses it (the
+    /// served model id alone may not resolve, e.g. a model given by path).
+    launch_hint: StdMutex<Option<String>>,
     reload_count: AtomicU64,
     last_exit_code: StdMutex<Option<i32>>,
 }
@@ -329,9 +344,10 @@ impl Engine {
             cached_engine_version: StdMutex::new(None),
             pulls,
             maintenance_paused: AtomicBool::new(false),
-            cancel_start: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(0),
+            launch_hint: StdMutex::new(None),
             reload_count: AtomicU64::new(0),
             last_exit_code: StdMutex::new(None),
         }
@@ -517,9 +533,11 @@ impl Engine {
 
     /// Start (or restart) `hanzo-engine` on the specified or default model.
     pub async fn start_model(&self, model_hint: Option<&str>) -> io::Result<u16> {
-        self.cancel_start.store(true, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         let _guard = self.lifecycle.lock().await;
-        self.start_model_locked(model_hint, None, None, Duration::from_secs(240))
+        // An explicit operator start is the one thing that lifts a maintenance pause.
+        self.maintenance_paused.store(false, Ordering::Release);
+        self.start_model_locked(model_hint, None, None, Self::start_timeout())
             .await
     }
 
@@ -532,7 +550,7 @@ impl Engine {
         spec_override: Option<ModelLaunchSpec>,
         startup_timeout: Duration,
     ) -> io::Result<u16> {
-        self.cancel_start.store(false, Ordering::Release);
+        let my_epoch = self.epoch.load(Ordering::Acquire);
         self.unload_locked(false).await;
 
         let full_cfg = config();
@@ -622,6 +640,10 @@ impl Engine {
             }
         };
         let launch_args = spec.args(bind_host, port, &ecfg);
+        let probe_generation = ecfg
+            .get("generation_probe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         self.logs.push(
             "INFO",
             format!(
@@ -742,7 +764,6 @@ impl Engine {
             *self.child.lock().await = Some(child);
         }
         let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.maintenance_paused.store(false, Ordering::Release);
         *self.cached_engine_version.lock().unwrap() = None;
 
         // Poll generation readiness up to startup_timeout, but:
@@ -755,7 +776,7 @@ impl Engine {
         let mut cancelled = false;
         let mut early_exit: Option<Option<i32>> = None;
         while Instant::now() < deadline {
-            if self.cancel_start.load(Ordering::Acquire) {
+            if self.epoch.load(Ordering::Acquire) != my_epoch {
                 cancelled = true;
                 break;
             }
@@ -769,8 +790,8 @@ impl Engine {
                     }
                 }
             }
-            if verify_generation_ready(port, spec.id()).await {
-                if self.cancel_start.load(Ordering::Acquire) {
+            if verify_generation_ready(port, spec.is_llm(), probe_generation).await {
+                if self.epoch.load(Ordering::Acquire) != my_epoch {
                     cancelled = true;
                     break;
                 }
@@ -825,6 +846,7 @@ impl Engine {
 
         *self.port.lock().unwrap() = Some(port);
         *self.child_pid.lock().unwrap() = pid;
+        *self.launch_hint.lock().unwrap() = model_hint.map(str::to_owned);
         *self.active_model.lock().unwrap() = Some(spec.id().to_string());
         *self.engine_started.lock().unwrap() = Some(Instant::now());
         *self.last_used.lock().unwrap() = Instant::now();
@@ -860,7 +882,23 @@ impl Engine {
             self.touch();
             return Ok(port);
         }
-        self.start_model(model_hint).await
+        self.start_auto(model_hint).await
+    }
+
+    /// Start on behalf of inference demand. Queues behind any operator transition and never
+    /// lifts a maintenance pause.
+    async fn start_auto(&self, model_hint: Option<&str>) -> io::Result<u16> {
+        let _guard = self.lifecycle.lock().await;
+        if self.is_maintenance_paused() {
+            return Err(io::Error::other(
+                "hanzo-engine is paused for maintenance; POST /v1/engine/reload or /v1/engine/load resumes it",
+            ));
+        }
+        if let Some(port) = self.port() {
+            return Ok(port);
+        }
+        self.start_model_locked(model_hint, None, None, Self::start_timeout())
+            .await
     }
 
     /// Gracefully unload/stop the running `hanzo-engine` child without touching `hanzod`'s
@@ -876,12 +914,10 @@ impl Engine {
         if pause_autostart {
             self.maintenance_paused.store(true, Ordering::Release);
         }
-        // Wake any in-progress startup readiness loop immediately before taking lifecycle lock.
-        self.cancel_start.store(true, Ordering::Release);
+        // Abort any in-progress start (bounded by one 250ms poll) before taking the lock.
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         let _guard = self.lifecycle.lock().await;
-        let was_running = self.unload_locked(pause_autostart).await;
-        self.cancel_start.store(false, Ordering::Release);
-        was_running
+        self.unload_locked(pause_autostart).await
     }
 
     async fn unload_locked(&self, pause_autostart: bool) -> bool {
@@ -916,7 +952,7 @@ impl Engine {
     /// or interrupting Quasar, SQL HA proxy, IAM, or storage. Serialized under `lifecycle` lock
     /// so concurrent unload/reload/autostart ticks cannot interleave.
     pub async fn reload_model(&self, model_hint: Option<&str>) -> io::Result<u16> {
-        self.reload_model_with(model_hint, None, None, Duration::from_secs(240))
+        self.reload_model_with(model_hint, None, None, Self::start_timeout())
             .await
     }
 
@@ -927,29 +963,44 @@ impl Engine {
         spec_override: Option<ModelLaunchSpec>,
         startup_timeout: Duration,
     ) -> io::Result<u16> {
-        self.cancel_start.store(true, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         let _guard = self.lifecycle.lock().await;
         let prev_model = model_hint
             .map(str::to_owned)
+            .or_else(|| self.launch_hint.lock().unwrap().clone())
             .or_else(|| self.active_model_id());
         self.unload_locked(false).await;
         self.maintenance_paused.store(false, Ordering::Release);
         *self.cached_engine_version.lock().unwrap() = None;
-        self.reload_count.fetch_add(1, Ordering::Relaxed);
         self.logs.push(
             "INFO",
             format!(
                 "reloading hanzo-engine independently (reload_count={})",
-                self.reload_count()
+                self.reload_count() + 1
             ),
         );
-        self.start_model_locked(
-            prev_model.as_deref(),
-            bin_override,
-            spec_override,
-            startup_timeout,
-        )
-        .await
+        let port = self
+            .start_model_locked(
+                prev_model.as_deref(),
+                bin_override,
+                spec_override,
+                startup_timeout,
+            )
+            .await?;
+        // Counted only when the new engine is generation-ready.
+        self.reload_count.fetch_add(1, Ordering::Relaxed);
+        Ok(port)
+    }
+
+    /// How long a start may take to become generation-ready (`engine.start_timeout_secs`, 240s).
+    fn start_timeout() -> Duration {
+        let secs = config()
+            .get("engine")
+            .and_then(|c| c.get("start_timeout_secs"))
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .unwrap_or(240);
+        Duration::from_secs(secs)
     }
 
     /// Configured idle timeout (`0` disables idle unloading for resident server GPUs).
@@ -1016,7 +1067,7 @@ impl Engine {
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
                         if let Err(e) = engine
-                            .start_model_locked(model.as_deref(), None, None, Duration::from_secs(240))
+                            .start_model_locked(model.as_deref(), None, None, Self::start_timeout())
                             .await
                         {
                             engine.logs.push(
@@ -1578,7 +1629,14 @@ impl Engine {
         )
     }
 
-    async fn handle_load(&self, req: &Request) -> Response {
+    async fn handle_load(&self, who: &str, req: &Request) -> Response {
+        if let Err(resp) = authorize_lifecycle_caller(who) {
+            self.logs.push(
+                "WARN",
+                format!("rejected unauthorized engine load by `{who}`"),
+            );
+            return resp;
+        }
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         let model_id = body
             .get("model")
@@ -1587,24 +1645,28 @@ impl Engine {
             .and_then(|v| v.as_str())
             .map(str::to_owned);
 
-        if let Some(ref id) = model_id {
-            let _ = persist_engine_field("model", json!(id));
-        }
-
         match self.start_model(model_id.as_deref()).await {
-            Ok(port) => Response::json(
-                200,
-                &json!({
-                    "status": "loaded",
-                    "model": self.active_model_id(),
-                    "runtime": "hanzo-engine",
-                    "port": port,
-                }),
-            ),
+            Ok(port) => {
+                // Persisted only once the engine is generation-ready: a failed load must not
+                // leave a bad model for the autostart supervisor to loop on.
+                if let Some(ref id) = model_id {
+                    let _ = persist_engine_field("model", json!(id));
+                }
+                Response::json(
+                    200,
+                    &json!({
+                        "status": "loaded",
+                        "model": self.active_model_id(),
+                        "runtime": "hanzo-engine",
+                        "port": port,
+                    }),
+                )
+            }
             Err(e) => {
                 let code = match e.kind() {
                     io::ErrorKind::NotFound => 404,
                     io::ErrorKind::PermissionDenied => 403,
+                    io::ErrorKind::Interrupted => 409,
                     _ => 502,
                 };
                 Response::error(code, &e.to_string())
@@ -1659,31 +1721,34 @@ impl Engine {
             .or_else(|| body.get("id"))
             .and_then(|v| v.as_str())
             .map(str::to_owned);
-        if let Some(ref id) = model_id {
-            let _ = persist_engine_field("model", json!(id));
-        }
         self.logs.push(
             "INFO",
             format!("engine reload requested by `{who}` (model={model_id:?})"),
         );
         match self.reload_model(model_id.as_deref()).await {
-            Ok(port) => Response::json(
-                200,
-                &json!({
-                    "status": "reloaded",
-                    "model": self.active_model_id(),
-                    "runtime": "hanzo-engine",
-                    "port": port,
-                    "generation": self.generation(),
-                    "reload_count": self.reload_count(),
-                    "maintenance_paused": self.is_maintenance_paused(),
-                    "subsystem_isolation": "independent",
-                }),
-            ),
+            Ok(port) => {
+                if let Some(ref id) = model_id {
+                    let _ = persist_engine_field("model", json!(id));
+                }
+                Response::json(
+                    200,
+                    &json!({
+                        "status": "reloaded",
+                        "model": self.active_model_id(),
+                        "runtime": "hanzo-engine",
+                        "port": port,
+                        "generation": self.generation(),
+                        "reload_count": self.reload_count(),
+                        "maintenance_paused": self.is_maintenance_paused(),
+                        "subsystem_isolation": "independent",
+                    }),
+                )
+            }
             Err(e) => {
                 let code = match e.kind() {
                     io::ErrorKind::NotFound => 404,
                     io::ErrorKind::PermissionDenied => 403,
+                    io::ErrorKind::Interrupted => 409,
                     _ => 502,
                 };
                 Response::error(code, &e.to_string())
@@ -1999,7 +2064,7 @@ impl Engine {
                 return Ok(Reply::Whole(self.handle_logs(&req.target)));
             }
             ("POST", _, Some("/load")) => {
-                return Ok(Reply::Whole(self.handle_load(&req).await));
+                return Ok(Reply::Whole(self.handle_load(who, &req).await));
             }
             ("POST", _, Some("/unload")) => {
                 return Ok(Reply::Whole(self.handle_unload(who, &req).await));
@@ -2244,50 +2309,56 @@ pub fn is_top_level_inference_path(path: &str) -> bool {
 /// Verify the spawned engine child is truly generation-ready (not `/health` or `/models` alone):
 /// 1. `GET /health` returns HTTP 200.
 /// 2. A bounded 1-token `POST /v1/chat/completions` probe returns HTTP 200 with a JSON `choices` array.
-async fn verify_generation_ready(port: u16, model_id: &str) -> bool {
-    let addr = ([127, 0, 0, 1], port).into();
-    let health_ok = matches!(
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            fetch(
-                addr,
-                &Request {
-                    method: "GET".into(),
-                    target: "/health".into(),
-                    headers: vec![],
-                    body: vec![],
-                },
-            ),
-        )
-        .await,
-        Ok(Ok(r)) if r.status == 200
-    );
-    if !health_ok {
+async fn verify_generation_ready(port: u16, is_llm: bool, probe: bool) -> bool {
+    let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+    let call = |method: &str, target: &str, body: Vec<u8>, secs: u64| {
+        let req = Request {
+            method: method.into(),
+            target: target.into(),
+            headers: if body.is_empty() {
+                vec![]
+            } else {
+                vec![("Content-Type".into(), "application/json".into())]
+            },
+            body,
+        };
+        async move {
+            tokio::time::timeout(Duration::from_secs(secs), fetch(addr, &req))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
+    };
+    if !matches!(call("GET", "/health", vec![], 5).await, Some(r) if r.status == 200) {
         return false;
     }
+    // The engine names its own served model; asking for it by that name cannot miss.
+    let Some(models) = call("GET", "/v1/models", vec![], 5).await.filter(|r| r.status == 200) else {
+        return false;
+    };
+    let served = serde_json::from_slice::<Value>(&models.body).ok().and_then(|v| {
+        v.get("data")?
+            .as_array()?
+            .first()?
+            .get("id")?
+            .as_str()
+            .map(str::to_owned)
+    });
+    let Some(model) = served else { return false };
+    // Embedding, reranking and drafter models cannot chat: health + models is their readiness.
+    if !(is_llm && probe) {
+        return true;
+    }
     let body = serde_json::to_vec(&json!({
-        "model": model_id,
+        "model": model,
         "messages": [{ "role": "user", "content": "ping" }],
         "max_tokens": 1,
         "temperature": 0.0,
         "stream": false,
     }))
     .unwrap_or_default();
-    match tokio::time::timeout(
-        Duration::from_secs(30),
-        fetch(
-            addr,
-            &Request {
-                method: "POST".into(),
-                target: "/v1/chat/completions".into(),
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                body,
-            },
-        ),
-    )
-    .await
-    {
-        Ok(Ok(r)) if r.status == 200 => serde_json::from_slice::<Value>(&r.body)
+    match call("POST", "/v1/chat/completions", body, 30).await {
+        Some(r) if r.status == 200 => serde_json::from_slice::<Value>(&r.body)
             .ok()
             .and_then(|v| v.get("choices").and_then(|c| c.as_array()).map(|a| !a.is_empty()))
             .unwrap_or(false),
@@ -2331,9 +2402,11 @@ fn authorize_lifecycle_caller(who: &str) -> Result<(), Response> {
 pub fn is_engine_lifecycle_admin_path(path: &str) -> bool {
     matches!(
         path,
-        "/v1/ai/unload"
+        "/v1/ai/load"
+            | "/v1/ai/unload"
             | "/v1/ai/reload"
             | "/v1/ai/restart"
+            | "/v1/engine/load"
             | "/v1/engine/unload"
             | "/v1/engine/reload"
             | "/v1/engine/restart"
@@ -3222,7 +3295,16 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
                     let n = s.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    // Drain the request body: closing with unread bytes resets the connection.
+                    let mut sink = [0u8; 2048];
+                    while let Ok(Ok(k)) =
+                        tokio::time::timeout(Duration::from_millis(30), s.read(&mut sink)).await
+                    {
+                        if k == 0 {
+                            break;
+                        }
+                    }
                     let (status, body) = if req.starts_with("GET /health") {
                         ("200 OK", r#"{"status":"ok"}"#)
                     } else if req.starts_with("GET /v1/models") {
@@ -3246,11 +3328,11 @@ mod tests {
         });
 
         // `/health` and `/v1/models` return 200, but generation is 503 -> NOT ready.
-        assert!(!verify_generation_ready(port, "test-model").await);
+        assert!(!verify_generation_ready(port, true, true).await);
 
         // Once `/v1/chat/completions` produces a valid `choices` payload -> ready.
         ready_for_gen.store(true, Ordering::Release);
-        assert!(verify_generation_ready(port, "test-model").await);
+        assert!(verify_generation_ready(port, true, true).await);
     }
 
     #[cfg(unix)]
@@ -3520,5 +3602,315 @@ http.server.HTTPServer((host, port), H).serve_forever()
         assert_eq!(quasar_failures.load(Ordering::Relaxed), 0, "Quasar had failures during reload");
         assert!(cp_served.load(Ordering::Relaxed) >= 5, "expected continuous control-plane probes");
         assert!(quasar_ops.load(Ordering::Relaxed) >= 5, "expected continuous Quasar writes");
+    }
+
+    // ---- lifecycle: real child processes ------------------------------------------------
+    //
+    // The "engine" is this test binary re-executed through a shell shim at
+    // `$HOME/.hanzo/bin/hanzo-engine`; `engine.env` selects its behaviour. Env and data dir
+    // are process-wide, so every lifecycle test holds ENV_LOCK.
+
+    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+    struct Rig {
+        _tmp: tempfile::TempDir,
+        pins: Arc<Pins>,
+        model: PathBuf,
+        port: u16,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn rig(mode: &str, extra: Value) -> Rig {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let shim = bin.join("hanzo-engine");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nexec \"{}\" --exact engine::tests::fake_engine_child --nocapture --test-threads=1\n",
+                std::env::current_exe().unwrap().display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let model = tmp.path().join("fake-model.gguf");
+        std::fs::write(&model, b"").unwrap();
+        let port = proc::free_port().unwrap();
+        let mut engine = json!({
+            "bin": shim,
+            "port": port,
+            "autostart": false,
+            "start_timeout_secs": 4,
+            "env": { "FAKE_ENGINE_MODE": mode, "FAKE_ENGINE_PORT": port.to_string() },
+        });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            engine[k] = v;
+        }
+        std::fs::write(
+            data.join("hanzod.json"),
+            serde_json::to_vec(&json!({ "engine": engine })).unwrap(),
+        )
+        .unwrap();
+        std::env::set_var("HANZO_DATA_DIR", &data);
+        // The shim is pinned by digest, so no HOME or pin-policy change is needed.
+        let pins = Arc::new(Pins::of(
+            "{}",
+            &json!({ "programs": { "hanzo-engine": {
+                crate::pins::target(): crate::pins::sha256_file(&shim).unwrap()
+            } } })
+            .to_string(),
+        ));
+        Rig { _tmp: tmp, pins, model, port, _lock: lock }
+    }
+
+    /// The fake engine. A no-op unless spawned by a rig through the shim.
+    #[test]
+    fn fake_engine_child() {
+        use std::io::{Read as _, Write as _};
+        let Ok(mode) = std::env::var("FAKE_ENGINE_MODE") else { return };
+        let port: u16 = std::env::var("FAKE_ENGINE_PORT").unwrap().parse().unwrap();
+        match mode.as_str() {
+            "exit" => std::process::exit(3),
+            "hang" => loop {
+                std::thread::sleep(Duration::from_secs(60));
+            },
+            "slow" => std::thread::sleep(Duration::from_millis(1500)),
+            _ => {}
+        }
+        let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        for c in l.incoming() {
+            let Ok(mut c) = c else { continue };
+            let mut buf = [0u8; 4096];
+            let n = c.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            // Drain the body: closing with unread bytes resets the connection.
+            let _ = c.set_read_timeout(Some(Duration::from_millis(30)));
+            while matches!(c.read(&mut buf), Ok(k) if k > 0) {}
+            let line = head.lines().next().unwrap_or("");
+            let (status, body) = if line.starts_with("GET /health") {
+                (200, "ok".to_string())
+            } else if line.starts_with("GET /v1/models") {
+                (200, r#"{"data":[{"id":"fake"}]}"#.to_string())
+            } else if line.starts_with("POST /v1/chat/completions") {
+                if mode == "nogen" {
+                    (500, "no generation".to_string())
+                } else {
+                    (200, r#"{"choices":[{"message":{"content":"p"}}]}"#.to_string())
+                }
+            } else {
+                (404, String::new())
+            };
+            let _ = write!(
+                c,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn gone(pid: u32) -> bool {
+        // A zombie still answers kill(pid, 0); only a reaped child is ESRCH.
+        for _ in 0..50 {
+            if unsafe { libc::kill(pid as i32, 0) } == -1 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn engine(r: &Rig) -> Arc<Engine> {
+        Arc::new(Engine::new(r.pins.clone()))
+    }
+
+    fn model(r: &Rig) -> String {
+        r.model.display().to_string()
+    }
+
+    #[test]
+    fn lifecycle_mutations_are_all_bearer_protected_paths() {
+        for sub in ["load", "unload", "reload", "restart"] {
+            assert!(is_engine_lifecycle_admin_path(&format!("/v1/engine/{sub}")));
+            assert!(is_engine_lifecycle_admin_path(&format!("/v1/ai/{sub}")));
+            assert!(!is_local_inference_path(&format!("/v1/engine/{sub}")));
+        }
+        assert!(is_local_inference_path("/v1/engine/status"));
+        assert!(is_local_inference_path("/v1/chat/completions"));
+    }
+
+    #[tokio::test]
+    async fn reload_swaps_the_child_reaps_the_old_one_and_bumps_generation() {
+        let r = rig("ok", json!({}));
+        let e = engine(&r);
+        let m = model(&r);
+        let p1 = e.start_model(Some(&m)).await.unwrap();
+        assert_eq!(p1, r.port);
+        let pid1 = e.child_pid.lock().unwrap().unwrap();
+        assert_eq!(e.generation(), 1);
+
+        let p2 = e.reload_model(None).await.unwrap();
+        assert_eq!(p2, r.port);
+        let pid2 = e.child_pid.lock().unwrap().unwrap();
+        assert_ne!(pid1, pid2);
+        assert!(gone(pid1), "old engine must be reaped, not left a zombie");
+        assert_eq!((e.generation(), e.reload_count()), (2, 1));
+
+        assert!(e.unload_with_pause(true).await);
+        assert!(gone(pid2));
+        assert!(e.is_maintenance_paused() && e.port().is_none());
+    }
+
+    #[tokio::test]
+    async fn models_alone_is_not_ready() {
+        let r = rig("nogen", json!({}));
+        let e = engine(&r);
+        let err = e.start_model(Some(&model(&r))).await.unwrap_err();
+        assert!(err.to_string().contains("did not come up"), "{err}");
+        assert!(e.logs.tail(50).0.iter().any(|l| l.contains("failed generation readiness")));
+        assert!(e.port().is_none() && e.child.lock().await.is_none());
+        // The attempt consumed a generation number, but nothing was published as serving.
+        assert_eq!((e.generation(), e.active_model_id()), (1, None));
+    }
+
+    #[tokio::test]
+    async fn generation_probe_can_be_disabled_per_config() {
+        let r = rig("nogen", json!({ "generation_probe": false }));
+        let e = engine(&r);
+        e.start_model(Some(&model(&r))).await.unwrap();
+        assert_eq!(e.generation(), 1);
+        e.unload().await;
+    }
+
+    #[tokio::test]
+    async fn failed_start_rolls_back_without_persisting_the_model() {
+        let r = rig("exit", json!({ "model": "previous-model" }));
+        let e = engine(&r);
+        let t = Instant::now();
+        let resp = e
+            .handle_reload("admin/root", &Request {
+                method: "POST".into(),
+                target: "/v1/engine/reload".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&json!({ "model": model(&r) })).unwrap(),
+            })
+            .await;
+        assert_eq!(resp.status, 502);
+        assert!(t.elapsed() < Duration::from_secs(10), "an early exit must fail fast");
+        assert_eq!(e.last_exit_code(), Some(3));
+        assert!(e.port().is_none() && e.child.lock().await.is_none());
+        assert_eq!(config()["engine"]["model"], "previous-model");
+        assert_eq!(e.reload_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn unload_during_startup_cancels_within_a_bound_and_reaps() {
+        let r = rig("hang", json!({}));
+        let e = engine(&r);
+        let m = model(&r);
+        let starting = tokio::spawn({
+            let e = e.clone();
+            async move { e.start_model(Some(&m)).await }
+        });
+        // Wait until the child exists.
+        for _ in 0..100 {
+            if e.logs.tail(50).0.iter().any(|l| l.contains("starting hanzo-engine")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let t = Instant::now();
+        e.unload_with_pause(true).await;
+        assert!(t.elapsed() < Duration::from_secs(8), "unload took {:?}", t.elapsed());
+        let err = starting.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(e.port().is_none() && e.child.lock().await.is_none());
+        assert!(e.is_maintenance_paused());
+    }
+
+    #[tokio::test]
+    async fn autostart_and_inference_cannot_override_a_maintenance_pause() {
+        let r = rig("ok", json!({}));
+        let e = engine(&r);
+        e.unload_with_pause(true).await;
+        let err = e.start_auto(Some(&model(&r))).await.unwrap_err();
+        assert!(err.to_string().contains("paused for maintenance"), "{err}");
+        assert!(e.port().is_none());
+        // An operator reload resumes it.
+        e.reload_model(Some(&model(&r))).await.unwrap();
+        assert!(!e.is_maintenance_paused() && e.port().is_some());
+        e.unload().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_reload_unload_autostart_leave_exactly_one_coherent_state() {
+        let r = rig("slow", json!({}));
+        let e = engine(&r);
+        let m = model(&r);
+        let mut seen_pids = Vec::new();
+        for round in 0..3 {
+            let mut tasks = Vec::new();
+            for i in 0..6u32 {
+                let (e, m) = (e.clone(), m.clone());
+                tasks.push(tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(u64::from(i) * 120)).await;
+                    match (round + i) % 3 {
+                        0 => e.reload_model(Some(&m)).await.map(|_| ()),
+                        1 => e.start_auto(Some(&m)).await.map(|_| ()),
+                        _ => {
+                            e.unload_with_pause(i % 2 == 0).await;
+                            Ok(())
+                        }
+                    }
+                }));
+            }
+            for t in tasks {
+                // Each op either succeeds, is superseded, or is refused by the pause.
+                if let Err(err) = t.await.unwrap() {
+                    assert!(
+                        err.kind() == io::ErrorKind::Interrupted
+                            || err.to_string().contains("paused for maintenance"),
+                        "unexpected failure: {err}"
+                    );
+                }
+            }
+            if let Some(pid) = *e.child_pid.lock().unwrap() {
+                seen_pids.push(pid);
+            }
+            // Coherent: port and child agree.
+            assert_eq!(e.port().is_some(), e.child.lock().await.is_some());
+        }
+        let live = *e.child_pid.lock().unwrap();
+        e.unload_with_pause(false).await;
+        assert!(e.port().is_none() && e.child.lock().await.is_none());
+        for pid in seen_pids.into_iter().chain(live) {
+            assert!(gone(pid), "engine pid {pid} leaked");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crashed_engine_is_reaped_by_liveness() {
+        let r = rig("ok", json!({}));
+        let e = engine(&r);
+        e.start_model(Some(&model(&r))).await.unwrap();
+        let pid = e.child_pid.lock().unwrap().unwrap();
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let mut cleared = false;
+        for _ in 0..100 {
+            if e.refresh_liveness().await.is_none() {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(cleared && gone(pid));
+        assert_eq!(e.last_exit_code(), None); // signalled: no exit code
     }
 }
