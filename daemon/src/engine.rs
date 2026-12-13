@@ -289,6 +289,13 @@ pub struct Engine {
     /// True while explicitly unloaded for maintenance/upgrade so the autostart supervisor
     /// keeps `:36900` offline without requiring operators to stop `hanzod` (Quasar/SQL/IAM/S3).
     maintenance_paused: AtomicBool,
+    /// Signals an in-progress `start_model` readiness loop to cancel, terminate, and reap promptly.
+    cancel_start: AtomicBool,
+    /// Serializes all lifecycle mutations (`start_model`, `unload`, `reload`, `autostart`) so
+    /// concurrent operator requests and supervisor ticks cannot race.
+    lifecycle: Mutex<()>,
+    /// Monotonic generation incremented on every engine spawn/reload.
+    generation: AtomicU64,
     reload_count: AtomicU64,
     last_exit_code: StdMutex<Option<i32>>,
 }
@@ -322,6 +329,9 @@ impl Engine {
             cached_engine_version: StdMutex::new(None),
             pulls,
             maintenance_paused: AtomicBool::new(false),
+            cancel_start: AtomicBool::new(false),
+            lifecycle: Mutex::new(()),
+            generation: AtomicU64::new(0),
             reload_count: AtomicU64::new(0),
             last_exit_code: StdMutex::new(None),
         }
@@ -335,6 +345,10 @@ impl Engine {
     /// True when the resident autostart supervisor is allowed to (re)start `hanzo-engine`.
     pub fn autostart_should_run(&self, config_autostart: bool) -> bool {
         config_autostart && !self.is_maintenance_paused()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn reload_count(&self) -> u64 {
@@ -503,84 +517,109 @@ impl Engine {
 
     /// Start (or restart) `hanzo-engine` on the specified or default model.
     pub async fn start_model(&self, model_hint: Option<&str>) -> io::Result<u16> {
-        let mut slot = self.child.lock().await;
-        if let Some(mut old) = slot.take() {
-            self.logs.push(
-                "INFO",
-                "stopping previous hanzo-engine instance before reload",
-            );
-            proc::terminate(&mut old, Duration::from_secs(5)).await;
-        }
-        *self.port.lock().unwrap() = None;
-        *self.child_pid.lock().unwrap() = None;
-        *self.engine_started.lock().unwrap() = None;
-        *self.active_model.lock().unwrap() = None;
+        self.cancel_start.store(true, Ordering::Release);
+        let _guard = self.lifecycle.lock().await;
+        self.start_model_locked(model_hint, None, None, Duration::from_secs(240))
+            .await
+    }
+
+    /// Internal serialized startup implementation supporting explicit binary/spec/timeout
+    /// injection for process-level lifecycle tests without environment switches.
+    async fn start_model_locked(
+        &self,
+        model_hint: Option<&str>,
+        bin_override: Option<PathBuf>,
+        spec_override: Option<ModelLaunchSpec>,
+        startup_timeout: Duration,
+    ) -> io::Result<u16> {
+        self.cancel_start.store(false, Ordering::Release);
+        self.unload_locked(false).await;
 
         let full_cfg = config();
         let ecfg = full_cfg.get("engine").cloned().unwrap_or_default();
 
-        let bin = ecfg
-            .get("bin")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| proc::find("hanzo-engine"))
-            .ok_or_else(|| {
+        let (bin, skip_pin_check) = match bin_override {
+            Some(p) => (p, true),
+            None => {
+                let p = ecfg
+                    .get("bin")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .or_else(|| proc::find("hanzo-engine"))
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "hanzo-engine (Hanzo Engine) is not installed",
+                        )
+                    })?;
+                (p, false)
+            }
+        };
+        proc::owned_by_us_alone(&bin)?;
+        if !skip_pin_check {
+            if let Err(why) = self.pins.verify("hanzo-engine", &bin) {
+                let strict = std::env::var("HANZOD_STRICT_PINS").as_deref() == Ok("1");
+                let home = dirs::home_dir().unwrap_or_default();
+                let in_user_bin = bin.starts_with(paths::bin())
+                    || bin.starts_with(home.join(".local").join("bin"));
+                if strict || !in_user_bin {
+                    self.logs
+                        .push("ERROR", format!("refused hanzo-engine: {why}"));
+                    return Err(proc::refuse(why));
+                }
+                self.logs.push(
+                    "WARN",
+                    format!(
+                        "local user-owned hanzo-engine differs from compiled pin ({why}); proceeding"
+                    ),
+                );
+            }
+        }
+
+        let spec = match spec_override {
+            Some(s) => s,
+            None => self.resolve_launch_spec(model_hint).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    "hanzo-engine (Hanzo Engine) is not installed",
+                    "no compatible local model found; pull one via POST /v1/engine/catalog/pull or place weights in /data/models",
                 )
-            })?;
-        proc::owned_by_us_alone(&bin)?;
-        if let Err(why) = self.pins.verify("hanzo-engine", &bin) {
-            let strict = std::env::var("HANZOD_STRICT_PINS").as_deref() == Ok("1");
-            let home = dirs::home_dir().unwrap_or_default();
-            let in_user_bin =
-                bin.starts_with(paths::bin()) || bin.starts_with(home.join(".local").join("bin"));
-            if strict || !in_user_bin {
+            })?,
+        };
+        if !skip_pin_check {
+            if let Err(err) = crate::memory_admission::check_spawn_admission(
+                spec.id(),
+                spec.estimated_weights_bytes(),
+            ) {
                 self.logs
-                    .push("ERROR", format!("refused hanzo-engine: {why}"));
-                return Err(proc::refuse(why));
+                    .push("ERROR", format!("unified-memory admission denied: {err}"));
+                return Err(err);
             }
-            self.logs.push(
-                "WARN",
-                format!(
-                    "local user-owned hanzo-engine differs from compiled pin ({why}); proceeding"
-                ),
-            );
         }
 
-        let spec = self.resolve_launch_spec(model_hint).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "no compatible local model found; pull one via POST /v1/engine/catalog/pull or place weights in /data/models",
-            )
-        })?;
-        if let Err(err) = crate::memory_admission::check_spawn_admission(
-            spec.id(),
-            spec.estimated_weights_bytes(),
-        ) {
-            self.logs
-                .push("ERROR", format!("unified-memory admission denied: {err}"));
-            return Err(err);
-        }
-
-        let bind_host = ecfg
-            .get("bind_host")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("127.0.0.1");
-        let port = match ecfg
-            .get("port")
-            .and_then(|v| v.as_u64())
-            .and_then(|p| u16::try_from(p).ok())
-            .filter(|&p| p > 0)
-        {
-            Some(cfg_port) => cfg_port,
-            None => proc::free_port()?,
+        let bind_host = if skip_pin_check {
+            "127.0.0.1"
+        } else {
+            ecfg.get("bind_host")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("127.0.0.1")
+        };
+        let port = if skip_pin_check {
+            proc::free_port()?
+        } else {
+            match ecfg
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+            {
+                Some(cfg_port) => cfg_port,
+                None => proc::free_port()?,
+            }
         };
         let launch_args = spec.args(bind_host, port, &ecfg);
         self.logs.push(
@@ -699,37 +738,42 @@ impl Engine {
             });
         }
 
-        *slot = Some(child);
+        {
+            *self.child.lock().await = Some(child);
+        }
+        let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.maintenance_paused.store(false, Ordering::Release);
         *self.cached_engine_version.lock().unwrap() = None;
 
-        // Poll /health up to 240s, but fail fast and reap immediately if the child exits early
-        // (prevents 4-minute hangs with `<defunct>` zombies on bad flags/binary/OOM).
-        let deadline = Instant::now() + Duration::from_secs(240);
+        // Poll generation readiness up to startup_timeout, but:
+        // 1. Cancel promptly (<=250ms) if an operator calls unload/reload during startup.
+        // 2. Fail fast and reap immediately if the child exits early (no `<defunct>` zombie).
+        // 3. Require both `/health` 200 AND a live 1-token generation probe on `/v1/chat/completions`
+        //    (not `/health` or `/models` alone).
+        let deadline = Instant::now() + startup_timeout;
         let mut up = false;
+        let mut cancelled = false;
         let mut early_exit: Option<Option<i32>> = None;
         while Instant::now() < deadline {
-            if let Some(c) = slot.as_mut() {
-                if let Ok(Some(status)) = c.try_wait() {
-                    *slot = None;
-                    early_exit = Some(status.code());
-                    break;
+            if self.cancel_start.load(Ordering::Acquire) {
+                cancelled = true;
+                break;
+            }
+            {
+                let mut slot = self.child.lock().await;
+                if let Some(c) = slot.as_mut() {
+                    if let Ok(Some(status)) = c.try_wait() {
+                        *slot = None;
+                        early_exit = Some(status.code());
+                        break;
+                    }
                 }
             }
-            let healthy = matches!(
-                fetch(
-                    ([127, 0, 0, 1], port).into(),
-                    &Request {
-                        method: "GET".into(),
-                        target: "/health".into(),
-                        headers: vec![],
-                        body: vec![],
-                    },
-                )
-                .await,
-                Ok(r) if r.status == 200
-            );
-            if healthy {
+            if verify_generation_ready(port, spec.id()).await {
+                if self.cancel_start.load(Ordering::Acquire) {
+                    cancelled = true;
+                    break;
+                }
                 up = true;
                 break;
             }
@@ -737,22 +781,42 @@ impl Engine {
         }
 
         if !up {
+            // Failed-start / cancel rollback: always terminate & reap child and clear state.
+            if let Some(mut c) = self.child.lock().await.take() {
+                proc::terminate(&mut c, Duration::from_secs(2)).await;
+            }
+            *self.port.lock().unwrap() = None;
+            *self.child_pid.lock().unwrap() = None;
+            *self.active_model.lock().unwrap() = None;
+            *self.engine_started.lock().unwrap() = None;
+
+            if cancelled {
+                self.logs.push(
+                    "INFO",
+                    format!("hanzo-engine startup cancelled cleanly (generation={gen})"),
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "hanzo-engine startup cancelled by lifecycle operation",
+                ));
+            }
             if let Some(code) = early_exit {
                 *self.last_exit_code.lock().unwrap() = code;
                 self.logs.push(
                     "ERROR",
-                    format!("hanzo-engine exited before becoming healthy on port {port} (code={code:?})"),
+                    format!(
+                        "hanzo-engine exited before becoming generation-ready on port {port} (generation={gen}, code={code:?})"
+                    ),
                 );
                 return Err(io::Error::other(format!(
                     "hanzo-engine exited before becoming healthy (code={code:?}); check GET /v1/engine/logs"
                 )));
             }
-            if let Some(mut c) = slot.take() {
-                proc::terminate(&mut c, Duration::from_secs(2)).await;
-            }
             self.logs.push(
                 "ERROR",
-                format!("hanzo-engine failed to become healthy on port {port}"),
+                format!(
+                    "hanzo-engine failed generation readiness on port {port} (generation={gen})"
+                ),
             );
             return Err(io::Error::other(
                 "the engine did not come up; check GET /v1/engine/logs",
@@ -767,7 +831,7 @@ impl Engine {
         self.logs.push(
             "INFO",
             format!(
-                "hanzo-engine ready on {bind_host}:{port} serving `{}`",
+                "hanzo-engine ready on {bind_host}:{port} serving `{}` (generation={gen})",
                 spec.id()
             ),
         );
@@ -807,8 +871,20 @@ impl Engine {
 
     /// Gracefully unload/stop `hanzo-engine` and optionally pause `spawn_autostart_supervisor`
     /// so operators can upgrade the `hanzo-engine` binary or run isolated GPU qualification
-    /// without stopping `hanzod`.
+    /// without stopping `hanzod`. Signals bounded cancellation if a startup is in progress.
     pub async fn unload_with_pause(&self, pause_autostart: bool) -> bool {
+        if pause_autostart {
+            self.maintenance_paused.store(true, Ordering::Release);
+        }
+        // Wake any in-progress startup readiness loop immediately before taking lifecycle lock.
+        self.cancel_start.store(true, Ordering::Release);
+        let _guard = self.lifecycle.lock().await;
+        let was_running = self.unload_locked(pause_autostart).await;
+        self.cancel_start.store(false, Ordering::Release);
+        was_running
+    }
+
+    async fn unload_locked(&self, pause_autostart: bool) -> bool {
         if pause_autostart {
             self.maintenance_paused.store(true, Ordering::Release);
         }
@@ -837,12 +913,26 @@ impl Engine {
     }
 
     /// Independently reload (upgrade/restart) `hanzo-engine` in place without restarting `hanzod`
-    /// or interrupting Quasar, SQL HA proxy, IAM, or storage.
+    /// or interrupting Quasar, SQL HA proxy, IAM, or storage. Serialized under `lifecycle` lock
+    /// so concurrent unload/reload/autostart ticks cannot interleave.
     pub async fn reload_model(&self, model_hint: Option<&str>) -> io::Result<u16> {
+        self.reload_model_with(model_hint, None, None, Duration::from_secs(240))
+            .await
+    }
+
+    async fn reload_model_with(
+        &self,
+        model_hint: Option<&str>,
+        bin_override: Option<PathBuf>,
+        spec_override: Option<ModelLaunchSpec>,
+        startup_timeout: Duration,
+    ) -> io::Result<u16> {
+        self.cancel_start.store(true, Ordering::Release);
+        let _guard = self.lifecycle.lock().await;
         let prev_model = model_hint
             .map(str::to_owned)
             .or_else(|| self.active_model_id());
-        self.unload_with_pause(false).await;
+        self.unload_locked(false).await;
         self.maintenance_paused.store(false, Ordering::Release);
         *self.cached_engine_version.lock().unwrap() = None;
         self.reload_count.fetch_add(1, Ordering::Relaxed);
@@ -853,7 +943,13 @@ impl Engine {
                 self.reload_count()
             ),
         );
-        self.start_model(prev_model.as_deref()).await
+        self.start_model_locked(
+            prev_model.as_deref(),
+            bin_override,
+            spec_override,
+            startup_timeout,
+        )
+        .await
     }
 
     /// Configured idle timeout (`0` disables idle unloading for resident server GPUs).
@@ -909,12 +1005,20 @@ impl Engine {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if engine.autostart_should_run(autostart) {
-                    if engine.refresh_liveness().await.is_none() {
+                    // Serialize under lifecycle lock and re-check maintenance_paused to prevent
+                    // TOCTOU respawn races with concurrent unload/reload operations.
+                    let _guard = engine.lifecycle.lock().await;
+                    if engine.autostart_should_run(autostart)
+                        && engine.refresh_liveness().await.is_none()
+                    {
                         let model = ecfg
                             .get("model")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
-                        if let Err(e) = engine.start_model(model.as_deref()).await {
+                        if let Err(e) = engine
+                            .start_model_locked(model.as_deref(), None, None, Duration::from_secs(240))
+                            .await
+                        {
                             engine.logs.push(
                                 "WARN",
                                 format!("resident hanzo-engine autostart failed ({e}); will retry"),
@@ -1394,6 +1498,23 @@ impl Engine {
             "idle"
         };
         let active_pulls = self.pulls.list();
+        let versions = json!({
+            "hanzod": env!("CARGO_PKG_VERSION"),
+            "hanzo_engine": engine_version,
+            "hanzo_engine_binary": bin_path.as_ref().map(|p| p.display().to_string()),
+            "hanzo_engine_installed": bin_path.is_some(),
+        });
+        let endpoints = json!({
+            "base_url": base_url,
+            "openai": format!("{base_url}/v1"),
+            "openai_chat": format!("{base_url}/v1/chat/completions"),
+            "anthropic": base_url,
+            "anthropic_messages": format!("{base_url}/v1/messages"),
+            "engine_openai": format!("{base_url}/v1/engine"),
+            "models": format!("{base_url}/v1/models"),
+            "pull": format!("{base_url}/v1/engine/pull"),
+            "pulls": format!("{base_url}/v1/engine/pulls"),
+        });
 
         Response::json(
             200,
@@ -1401,6 +1522,7 @@ impl Engine {
                 "status": status_label,
                 "engine_running": native_running,
                 "maintenance_paused": self.is_maintenance_paused(),
+                "generation": self.generation(),
                 "reload_count": self.reload_count(),
                 "last_exit_code": self.last_exit_code(),
                 "subsystem_isolation": "independent",
@@ -1434,23 +1556,8 @@ impl Engine {
                 "cache_efficiency": live_stats.get("cache_efficiency").cloned().unwrap_or(json!(0.0)),
                 "avg_prefill_tps": live_stats.get("avg_prefill_tps").cloned().unwrap_or(json!(0.0)),
                 "avg_generation_tps": live_stats.get("avg_generation_tps").cloned().unwrap_or(json!(0.0)),
-                "versions": {
-                    "hanzod": env!("CARGO_PKG_VERSION"),
-                    "hanzo_engine": engine_version,
-                    "hanzo_engine_binary": bin_path.as_ref().map(|p| p.display().to_string()),
-                    "hanzo_engine_installed": bin_path.is_some(),
-                },
-                "endpoints": {
-                    "base_url": base_url,
-                    "openai": format!("{base_url}/v1"),
-                    "openai_chat": format!("{base_url}/v1/chat/completions"),
-                    "anthropic": base_url,
-                    "anthropic_messages": format!("{base_url}/v1/messages"),
-                    "engine_openai": format!("{base_url}/v1/engine"),
-                    "models": format!("{base_url}/v1/models"),
-                    "pull": format!("{base_url}/v1/engine/pull"),
-                    "pulls": format!("{base_url}/v1/engine/pulls"),
-                },
+                "versions": versions,
+                "endpoints": endpoints,
                 "runtimes": all_runtimes,
             }),
         )
@@ -1505,13 +1612,24 @@ impl Engine {
         }
     }
 
-    async fn handle_unload(&self, req: &Request) -> Response {
+    async fn handle_unload(&self, who: &str, req: &Request) -> Response {
+        if let Err(resp) = authorize_lifecycle_caller(who) {
+            self.logs.push(
+                "WARN",
+                format!("rejected unauthorized engine unload by `{who}`"),
+            );
+            return resp;
+        }
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         let resume_autostart = body
             .get("resume_autostart")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let pause_autostart = !resume_autostart;
+        self.logs.push(
+            "INFO",
+            format!("engine unload requested by `{who}` (pause_autostart={pause_autostart})"),
+        );
         let was_running = self.unload_with_pause(pause_autostart).await;
         Response::json(
             200,
@@ -1519,13 +1637,21 @@ impl Engine {
                 "status": "unloaded",
                 "unloaded": true,
                 "was_running": was_running,
+                "generation": self.generation(),
                 "maintenance_paused": self.is_maintenance_paused(),
                 "subsystem_isolation": "independent",
             }),
         )
     }
 
-    async fn handle_reload(&self, req: &Request) -> Response {
+    async fn handle_reload(&self, who: &str, req: &Request) -> Response {
+        if let Err(resp) = authorize_lifecycle_caller(who) {
+            self.logs.push(
+                "WARN",
+                format!("rejected unauthorized engine reload by `{who}`"),
+            );
+            return resp;
+        }
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         let model_id = body
             .get("model")
@@ -1536,6 +1662,10 @@ impl Engine {
         if let Some(ref id) = model_id {
             let _ = persist_engine_field("model", json!(id));
         }
+        self.logs.push(
+            "INFO",
+            format!("engine reload requested by `{who}` (model={model_id:?})"),
+        );
         match self.reload_model(model_id.as_deref()).await {
             Ok(port) => Response::json(
                 200,
@@ -1544,6 +1674,7 @@ impl Engine {
                     "model": self.active_model_id(),
                     "runtime": "hanzo-engine",
                     "port": port,
+                    "generation": self.generation(),
                     "reload_count": self.reload_count(),
                     "maintenance_paused": self.is_maintenance_paused(),
                     "subsystem_isolation": "independent",
@@ -1735,6 +1866,7 @@ impl Engine {
             &json!({
                 "status": if self.is_maintenance_paused() { "maintenance_paused" } else { "idle" },
                 "engine_running": false,
+                "generation": self.generation(),
                 "maintenance_paused": self.is_maintenance_paused(),
                 "reload_count": self.reload_count(),
                 "subsystem_isolation": "independent",
@@ -1846,8 +1978,9 @@ impl Engine {
         }
     }
 
-    /// Dispatch any `/v1/ai/*`, `/v1/engine/*`, or aliased `/v1/{models,chat/completions,messages,...}` frame.
-    pub async fn dispatch(&self, req: Request) -> io::Result<Reply> {
+    /// Dispatch any `/v1/ai/*`, `/v1/engine/*`, or aliased `/v1/{models,chat/completions,messages,...}` frame
+    /// using the authenticated principal `who` (`owner/name`) from `daemon.rs`.
+    pub async fn dispatch_as(&self, who: &str, req: Request) -> io::Result<Reply> {
         let path = req.path().to_string();
         let method = req.method.as_str();
         let sub = path
@@ -1869,10 +2002,10 @@ impl Engine {
                 return Ok(Reply::Whole(self.handle_load(&req).await));
             }
             ("POST", _, Some("/unload")) => {
-                return Ok(Reply::Whole(self.handle_unload(&req).await));
+                return Ok(Reply::Whole(self.handle_unload(who, &req).await));
             }
             ("POST", _, Some("/reload" | "/restart")) => {
-                return Ok(Reply::Whole(self.handle_reload(&req).await));
+                return Ok(Reply::Whole(self.handle_reload(who, &req).await));
             }
             ("POST", _, Some("/bench")) => {
                 return Ok(Reply::Whole(self.handle_bench(&req).await));
@@ -1928,6 +2061,15 @@ impl Engine {
         Ok(Reply::Whole(resp))
     }
 
+    /// Dispatch a top-level or internal inference frame (uses local operator identity when no
+    /// HTTP principal was supplied).
+    pub async fn dispatch(&self, req: Request) -> io::Result<Reply> {
+        let who = crate::me::effective_identity()
+            .map(|id| crate::me::label(&id))
+            .unwrap_or_else(|| "local/key".into());
+        self.dispatch_as(&who, req).await
+    }
+
     fn record_usage_from_response(&self, resp: &Response) {
         if resp.status >= 400 {
             return;
@@ -1979,8 +2121,8 @@ impl Subsystem for Engine {
     fn start(&self) -> Fut<'_, io::Result<()>> {
         Box::pin(async { Ok(()) })
     }
-    fn frame<'a>(&'a self, _who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
-        Box::pin(async move { self.dispatch(req).await })
+    fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
+        Box::pin(async move { self.dispatch_as(who, req).await })
     }
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async move {
@@ -2024,8 +2166,8 @@ impl Subsystem for EngineAlias {
     fn start(&self) -> Fut<'_, io::Result<()>> {
         Box::pin(async { Ok(()) })
     }
-    fn frame<'a>(&'a self, _who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
-        Box::pin(async move { self.engine.dispatch(req).await })
+    fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
+        Box::pin(async move { self.engine.dispatch_as(who, req).await })
     }
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async {})
@@ -2099,10 +2241,113 @@ pub fn is_top_level_inference_path(path: &str) -> bool {
         || path.starts_with("/v1/messages/")
 }
 
+/// Verify the spawned engine child is truly generation-ready (not `/health` or `/models` alone):
+/// 1. `GET /health` returns HTTP 200.
+/// 2. A bounded 1-token `POST /v1/chat/completions` probe returns HTTP 200 with a JSON `choices` array.
+async fn verify_generation_ready(port: u16, model_id: &str) -> bool {
+    let addr = ([127, 0, 0, 1], port).into();
+    let health_ok = matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch(
+                addr,
+                &Request {
+                    method: "GET".into(),
+                    target: "/health".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            ),
+        )
+        .await,
+        Ok(Ok(r)) if r.status == 200
+    );
+    if !health_ok {
+        return false;
+    }
+    let body = serde_json::to_vec(&json!({
+        "model": model_id,
+        "messages": [{ "role": "user", "content": "ping" }],
+        "max_tokens": 1,
+        "temperature": 0.0,
+        "stream": false,
+    }))
+    .unwrap_or_default();
+    match tokio::time::timeout(
+        Duration::from_secs(30),
+        fetch(
+            addr,
+            &Request {
+                method: "POST".into(),
+                target: "/v1/chat/completions".into(),
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body,
+            },
+        ),
+    )
+    .await
+    {
+        Ok(Ok(r)) if r.status == 200 => serde_json::from_slice::<Value>(&r.body)
+            .ok()
+            .and_then(|v| v.get("choices").and_then(|c| c.as_array()).map(|a| !a.is_empty()))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Enforce authenticated admin or matching-org operator authorization on mutating
+/// engine lifecycle endpoints (`/unload`, `/reload`, `/restart`).
+/// SuperAdmin predicate matches Hanzo IAM canonical rule: `owner == "admin"`.
+fn authorize_lifecycle_caller(who: &str) -> Result<(), Response> {
+    let trimmed = who.trim();
+    let Some((owner, name)) = trimmed.split_once('/') else {
+        return Err(Response::error(
+            403,
+            "engine lifecycle requires an authenticated admin or matching-org operator",
+        ));
+    };
+    if owner.is_empty() || name.is_empty() {
+        return Err(Response::error(
+            403,
+            "engine lifecycle requires an authenticated admin or matching-org operator",
+        ));
+    }
+    if owner == "admin" || trimmed == "local/key" {
+        return Ok(());
+    }
+    if let Some(local_id) = crate::me::effective_identity() {
+        if !local_id.owner.is_empty() && local_id.owner == owner {
+            return Ok(());
+        }
+    }
+    Err(Response::error(
+        403,
+        "engine lifecycle requires admin or matching node organization scope",
+    ))
+}
+
+/// Whether `path` is a mutating admin engine-lifecycle route that must NEVER bypass
+/// bearer authentication on HTTP (always requires an authenticated principal on `Via::Http`).
+pub fn is_engine_lifecycle_admin_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/ai/unload"
+            | "/v1/ai/reload"
+            | "/v1/ai/restart"
+            | "/v1/engine/unload"
+            | "/v1/engine/reload"
+            | "/v1/engine/restart"
+    )
+}
+
 /// Whether `path` is a local inference route exempt from bearer auth on loopback
 /// (still guarded by Host + Origin checks in `http.rs`).
-/// Catalog routes (`/v1/ai/catalog`, `/v1/engine/catalog`) stay bearer-protected.
+/// Catalog routes (`/v1/ai/catalog`, `/v1/engine/catalog`) and mutating lifecycle routes
+/// (`/v1/ai/{unload,reload,restart}`, `/v1/engine/{unload,reload,restart}`) stay bearer-protected.
 pub fn is_local_inference_path(path: &str) -> bool {
+    if is_engine_lifecycle_admin_path(path) {
+        return false;
+    }
     let is_ai = (path == "/v1/ai" || path.starts_with("/v1/ai/"))
         && !(path == "/v1/ai/catalog" || path.starts_with("/v1/ai/catalog/"));
     let is_legacy_engine = (path == "/v1/engine" || path.starts_with("/v1/engine/"))
@@ -2515,12 +2760,15 @@ mod tests {
         assert!(lv["total_lines"].as_u64().unwrap() >= 1);
 
         let unload = eng
-            .handle_unload(&Request {
-                method: "POST".into(),
-                target: "/v1/engine/unload".into(),
-                headers: vec![],
-                body: vec![],
-            })
+            .handle_unload(
+                "admin/test",
+                &Request {
+                    method: "POST".into(),
+                    target: "/v1/engine/unload".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
             .await;
         assert_eq!(unload.status, 200);
         let uv: Value = serde_json::from_slice(&unload.body).unwrap();
@@ -2869,5 +3117,408 @@ mod tests {
         assert_eq!(sv["subsystem_isolation"], "independent");
         assert_eq!(sv["maintenance_paused"], false);
         assert_eq!(sv["reload_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn engine_admin_lifecycle_routes_require_bearer_and_org_scope() {
+        // Mutating lifecycle routes must NEVER be exempt from HTTP bearer auth.
+        for path in [
+            "/v1/ai/unload",
+            "/v1/ai/reload",
+            "/v1/ai/restart",
+            "/v1/engine/unload",
+            "/v1/engine/reload",
+            "/v1/engine/restart",
+        ] {
+            assert!(
+                is_engine_lifecycle_admin_path(path),
+                "expected admin lifecycle path: {path}"
+            );
+            assert!(
+                !is_local_inference_path(path),
+                "mutating lifecycle path must require bearer auth on HTTP: {path}"
+            );
+        }
+        assert!(is_local_inference_path("/v1/ai/status"));
+        assert!(is_local_inference_path("/v1/ai/health"));
+        assert!(is_local_inference_path("/v1/ai/chat/completions"));
+
+        let eng = Engine::new(Arc::new(Pins::of("{}", "{}")));
+
+        // Anonymous / malformed / cross-org principals are rejected with 403.
+        for caller in ["", "invalid", "foreign-org/attacker", "/noname", "noowner/"] {
+            let r = eng
+                .dispatch_as(
+                    caller,
+                    Request {
+                        method: "POST".into(),
+                        target: "/v1/ai/unload".into(),
+                        headers: vec![],
+                        body: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            let Reply::Whole(resp) = r else {
+                panic!("expected whole reply");
+            };
+            assert_eq!(
+                resp.status, 403,
+                "caller `{caller}` must be rejected with 403 on /v1/ai/unload"
+            );
+
+            let rr = eng
+                .dispatch_as(
+                    caller,
+                    Request {
+                        method: "POST".into(),
+                        target: "/v1/ai/reload".into(),
+                        headers: vec![],
+                        body: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            let Reply::Whole(rresp) = rr else {
+                panic!("expected whole reply");
+            };
+            assert_eq!(
+                rresp.status, 403,
+                "caller `{caller}` must be rejected with 403 on /v1/ai/reload"
+            );
+        }
+
+        // SuperAdmin (`owner == "admin"`) is authorized.
+        let ok = eng
+            .dispatch_as(
+                "admin/operator",
+                Request {
+                    method: "POST".into(),
+                    target: "/v1/ai/unload".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let Reply::Whole(ok_resp) = ok else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(ok_resp.status, 200);
+    }
+
+    #[tokio::test]
+    async fn engine_readiness_requires_generation_not_models_alone() {
+        let ready_for_gen = Arc::new(AtomicBool::new(false));
+        let ready_flag = Arc::clone(&ready_for_gen);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let flag = Arc::clone(&ready_flag);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status, body) = if req.starts_with("GET /health") {
+                        ("200 OK", r#"{"status":"ok"}"#)
+                    } else if req.starts_with("GET /v1/models") {
+                        ("200 OK", r#"{"object":"list","data":[{"id":"m"}]}"#)
+                    } else if req.starts_with("POST /v1/chat/completions") {
+                        if flag.load(Ordering::Acquire) {
+                            ("200 OK", r#"{"choices":[{"message":{"content":"pong"}}]}"#)
+                        } else {
+                            ("503 Service Unavailable", r#"{"error":"model loading"}"#)
+                        }
+                    } else {
+                        ("404 Not Found", "")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // `/health` and `/v1/models` return 200, but generation is 503 -> NOT ready.
+        assert!(!verify_generation_ready(port, "test-model").await);
+
+        // Once `/v1/chat/completions` produces a valid `choices` payload -> ready.
+        ready_for_gen.store(true, Ordering::Release);
+        assert!(verify_generation_ready(port, "test-model").await);
+    }
+
+    #[cfg(unix)]
+    fn write_test_script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).expect("write test script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700 test script");
+    }
+
+    #[cfg(unix)]
+    fn dummy_launch_spec(dir: &std::path::Path) -> ModelLaunchSpec {
+        let model_file = dir.join("dummy.gguf");
+        std::fs::write(&model_file, b"GGUF").expect("write dummy gguf");
+        ModelLaunchSpec::Local(LocalModel {
+            title: "Test Zen7".into(),
+            is_drafter: false,
+            id: "test-zen7".into(),
+            object: "model",
+            created: 0,
+            owned_by: "local".into(),
+            path: dir.to_path_buf(),
+            gguf_file: Some("dummy.gguf".into()),
+            repo: None,
+            format: "gguf",
+            model_type: "llm",
+            architecture: None,
+            quantization: None,
+            size_bytes: 1024,
+            source: "hanzo",
+            runtime: "hanzo-engine",
+            loaded: false,
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn engine_unload_cancels_in_progress_startup_and_reaps_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slow_bin = tmp.path().join("fake-slow-engine");
+        write_test_script(&slow_bin, "#!/bin/sh\nexec sleep 60\n");
+        let spec = dummy_launch_spec(tmp.path());
+
+        let eng = Arc::new(Engine::new(Arc::new(Pins::of("{}", "{}"))));
+        let eng_bg = Arc::clone(&eng);
+        let bin_bg = slow_bin.clone();
+        let start_handle = tokio::spawn(async move {
+            let _guard = eng_bg.lifecycle.lock().await;
+            eng_bg
+                .start_model_locked(
+                    Some("test-zen7"),
+                    Some(bin_bg),
+                    Some(spec),
+                    Duration::from_secs(60),
+                )
+                .await
+        });
+
+        // Wait until child is spawned into `eng.child`.
+        let mut child_pid = None;
+        for _ in 0..40 {
+            if let Some(pid) = eng.child.lock().await.as_ref().and_then(|c| c.id()) {
+                child_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let child_pid = child_pid.expect("slow engine child spawned");
+
+        // Concurrent unload must cancel the in-progress startup quickly (<5s, not 60s) and reap child.
+        let t0 = Instant::now();
+        let _ = eng.unload_with_pause(true).await;
+        let start_res = start_handle.await.unwrap();
+        assert!(start_res.is_err(), "in-progress startup must be cancelled");
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "bounded cancel exceeded 5s: {:?}",
+            t0.elapsed()
+        );
+        assert!(eng.is_maintenance_paused());
+        assert!(!eng.autostart_should_run(true));
+        assert!(eng.port().is_none());
+        assert!(eng.child.lock().await.is_none());
+
+        // Confirm child process is gone (reaped, no zombie).
+        let mut alive = true;
+        for _ in 0..20 {
+            if unsafe { libc::kill(child_pid as i32, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive, "cancelled child pid {child_pid} must not survive");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn engine_process_level_reload_preserves_quasar_and_control_plane_uptime() {
+        use crate::ha::backend::StorageBackend;
+        use crate::ha::cluster::{QuasarBackend, QuasarConfig};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let qdir = tempfile::tempdir().unwrap();
+
+        // Real embedded Quasar backend + loopback HTTP control plane sharing hanzod's runtime.
+        let quasar: Arc<dyn StorageBackend> = Arc::new(
+            QuasarBackend::open(QuasarConfig {
+                data_dir: qdir.path().to_path_buf(),
+                node_id: "reload-continuity-node".into(),
+                listen_addr: String::new(),
+                advertise_addr: String::new(),
+                peers: Vec::new(),
+                quorum: 1,
+                heartbeat_interval: Duration::from_millis(100),
+                lease_timeout: Duration::from_secs(2),
+                rpc_timeout: Duration::from_secs(2),
+                sync_writes: false,
+            })
+            .await
+            .unwrap(),
+        );
+        let (cp_port, cp_served) = spawn_mock_control_plane().await;
+
+        let stop_probes = Arc::new(AtomicBool::new(false));
+        let cp_failures = Arc::new(AtomicU64::new(0));
+        let quasar_ops = Arc::new(AtomicU64::new(0));
+        let quasar_failures = Arc::new(AtomicU64::new(0));
+
+        let stop_bg = Arc::clone(&stop_probes);
+        let cp_fail_bg = Arc::clone(&cp_failures);
+        let q_bg = Arc::clone(&quasar);
+        let q_ops_bg = Arc::clone(&quasar_ops);
+        let q_fail_bg = Arc::clone(&quasar_failures);
+        let probe_task = tokio::spawn(async move {
+            let mut seq = 0u64;
+            while !stop_bg.load(Ordering::Acquire) {
+                if !probe_control_plane(cp_port).await {
+                    cp_fail_bg.fetch_add(1, Ordering::Relaxed);
+                }
+                let key = format!("/ha/reload-continuity/{seq}");
+                match q_bg.create(&key, b"alive".to_vec(), 0).await {
+                    Ok(rev) if rev > 0 => {
+                        q_ops_bg.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        q_fail_bg.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                seq += 1;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        // Real Python subprocess mimicking `hanzo-engine serve --host H --port P ...`.
+        let mk_fake_engine = |version: &str| {
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, json, sys
+host, port = "127.0.0.1", 0
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--host" and i + 1 < len(args): host = args[i + 1]
+    if a == "--port" and i + 1 < len(args): port = int(args[i + 1])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/health":
+            b = json.dumps({{"status": "ok", "version": "{version}"}}).encode()
+        else:
+            b = json.dumps({{"object": "list", "data": [{{"id": "test-zen7"}}]}}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        if n: self.rfile.read(n)
+        b = json.dumps({{"choices": [{{"message": {{"content": "{version}"}}}}]}}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+http.server.HTTPServer((host, port), H).serve_forever()
+"#
+            )
+        };
+
+        let bin = tmp.path().join("fake-hanzo-engine");
+        write_test_script(&bin, &mk_fake_engine("v1"));
+        let eng = Engine::new(Arc::new(Pins::of("{}", "{}")));
+
+        // Boot generation 1.
+        let port1 = {
+            let _guard = eng.lifecycle.lock().await;
+            eng.start_model_locked(
+                Some("test-zen7"),
+                Some(bin.clone()),
+                Some(dummy_launch_spec(tmp.path())),
+                Duration::from_secs(15),
+            )
+            .await
+            .expect("boot fake engine v1")
+        };
+        let pid1 = eng.child_pid.lock().unwrap().expect("v1 pid");
+        assert_eq!(eng.generation(), 1);
+        *eng.cached_engine_version.lock().unwrap() = Some("v1".into());
+
+        // Upgrade binary on disk to v2 and perform in-place reload.
+        write_test_script(&bin, &mk_fake_engine("v2"));
+        let port2 = eng
+            .reload_model_with(
+                Some("test-zen7"),
+                Some(bin.clone()),
+                Some(dummy_launch_spec(tmp.path())),
+                Duration::from_secs(15),
+            )
+            .await
+            .expect("reload fake engine v2");
+        let pid2 = eng.child_pid.lock().unwrap().expect("v2 pid");
+        assert_ne!(pid1, pid2, "reload must spawn a fresh process");
+        assert_eq!(eng.generation(), 2);
+        assert_eq!(eng.reload_count(), 1);
+        assert!(eng.cached_engine_version.lock().unwrap().is_none());
+
+        // Confirm v2 serves generation responses on port2.
+        let r = fetch(
+            ([127, 0, 0, 1], port2).into(),
+            &Request {
+                method: "POST".into(),
+                target: "/v1/chat/completions".into(),
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: serde_json::to_vec(&json!({"model": "test-zen7", "messages": [{"role":"user","content":"hi"}], "max_tokens": 1})).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, 200);
+        assert!(String::from_utf8_lossy(&r.body).contains("v2"));
+        assert!(port1 > 0 && port2 > 0);
+
+        // Confirm old PID is dead & reaped (no zombie).
+        let mut old_alive = true;
+        for _ in 0..20 {
+            if unsafe { libc::kill(pid1 as i32, 0) } != 0 {
+                old_alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!old_alive, "old engine pid {pid1} must be reaped after reload");
+
+        // Now verify failed-start rollback: replace binary with crashing script (exit 77).
+        write_test_script(&bin, "#!/bin/sh\nexit 77\n");
+        let fail_res = eng
+            .reload_model_with(
+                Some("test-zen7"),
+                Some(bin.clone()),
+                Some(dummy_launch_spec(tmp.path())),
+                Duration::from_secs(15),
+            )
+            .await;
+        assert!(fail_res.is_err(), "crashing binary reload must fail");
+        assert_eq!(eng.last_exit_code(), Some(77));
+        assert!(eng.port().is_none(), "failed reload must roll back port");
+        assert!(eng.active_model_id().is_none(), "failed reload must clear active model");
+        assert!(eng.child.lock().await.is_none(), "failed reload must reap child");
+
+        // Stop background probes and verify 0 control-plane or Quasar interruptions.
+        stop_probes.store(true, Ordering::Release);
+        probe_task.await.unwrap();
+        assert_eq!(cp_failures.load(Ordering::Relaxed), 0, "control plane had failures during reload");
+        assert_eq!(quasar_failures.load(Ordering::Relaxed), 0, "Quasar had failures during reload");
+        assert!(cp_served.load(Ordering::Relaxed) >= 5, "expected continuous control-plane probes");
+        assert!(quasar_ops.load(Ordering::Relaxed) >= 5, "expected continuous Quasar writes");
     }
 }
