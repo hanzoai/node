@@ -1461,4 +1461,260 @@ mod tests {
 
         nodes[2].stop().await;
     }
+
+    #[tokio::test]
+    async fn partition_heal_recovers_writer_lease_with_monotonic_epoch() {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let addrs: Vec<String> = (0..3).map(|_| free_addr()).collect();
+        let ids = ["a", "b", "c"];
+        let peers: Vec<PeerInfo> = ids
+            .iter()
+            .zip(&addrs)
+            .map(|(id, addr)| PeerInfo { id: id.to_string(), addr: addr.clone() })
+            .collect();
+        let mk_cfg = |i: usize| QuasarConfig {
+            data_dir: dirs[i].path().to_path_buf(),
+            node_id: ids[i].into(),
+            listen_addr: addrs[i].clone(),
+            advertise_addr: addrs[i].clone(),
+            peers: peers.clone(),
+            quorum: 2,
+            heartbeat_interval: Duration::from_millis(80),
+            lease_timeout: Duration::from_millis(600),
+            rpc_timeout: Duration::from_millis(800),
+            sync_writes: true,
+        };
+
+        let mut nodes = Vec::new();
+        for i in 0..3 {
+            nodes.push(Arc::new(QuasarBackend::open(mk_cfg(i)).await.unwrap()));
+        }
+        let (r0, r1, r2) = tokio::join!(nodes[0].start(), nodes[1].start(), nodes[2].start());
+        r0.unwrap();
+        r1.unwrap();
+        r2.unwrap();
+        let c_backend: Arc<dyn StorageBackend> = Arc::clone(&nodes[2]) as Arc<dyn StorageBackend>;
+
+        let c = local("c", "192.0.2.3:5432", true, Verdict::Primary);
+        let mut granted = None;
+        for _ in 0..50 {
+            let d = c.elector.grant(&c_backend, SystemTime::now()).await;
+            if d.authorized {
+                granted = Some(d);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let granted = granted.expect("initial grant with healthy quorum");
+        assert_eq!(granted.outcome, Outcome::Granted);
+        let initial_epoch = granted.lease.as_ref().unwrap().epoch;
+        assert_eq!(initial_epoch, 1);
+
+        // Partition "c" into a minority by stopping peers "a" and "b".
+        nodes[0].stop().await;
+        nodes[1].stop().await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let d = c.elector.reconcile(&c_backend, later).await;
+        assert!(!d.authorized, "minority reconcile must be rejected: {d:?}");
+        assert!(matches!(d.outcome, Outcome::QuorumLost | Outcome::Lost), "{d:?}");
+
+        // Heal the partition by restarting "a" and "b" from their persisted sync=true state.
+        let healed_a = Arc::new(QuasarBackend::open(mk_cfg(0)).await.unwrap());
+        let healed_b = Arc::new(QuasarBackend::open(mk_cfg(1)).await.unwrap());
+        let (ha, hb) = tokio::join!(healed_a.start(), healed_b.start());
+        ha.unwrap();
+        hb.unwrap();
+
+        let mut recovered = None;
+        for _ in 0..60 {
+            let d = c.elector.reconcile(&c_backend, later).await;
+            if d.authorized {
+                recovered = Some(d);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let recovered = recovered.expect("post-heal lease recovery with restored quorum");
+        assert_eq!(recovered.outcome, Outcome::Reacquired);
+        let recovered_lease = recovered.lease.expect("recovered lease payload");
+        assert_eq!(recovered_lease.node, "c");
+        assert!(
+            recovered_lease.epoch > initial_epoch,
+            "recovered epoch {} must be strictly greater than {}",
+            recovered_lease.epoch,
+            initial_epoch
+        );
+
+        let a_backend: Arc<dyn StorageBackend> = Arc::clone(&healed_a) as Arc<dyn StorageBackend>;
+        let (_, observed) = stored(&a_backend).await.expect("healed peer observes recovered lease");
+        assert_eq!(observed.node, "c");
+        assert_eq!(observed.epoch, recovered_lease.epoch);
+
+        healed_a.stop().await;
+        healed_b.stop().await;
+        nodes[2].stop().await;
+    }
+
+    #[tokio::test]
+    async fn sync_true_acknowledged_writes_survive_reopen_without_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let mk_cfg = || QuasarConfig {
+            data_dir: dir.path().to_path_buf(),
+            node_id: "durability-test-node".into(),
+            listen_addr: String::new(),
+            advertise_addr: String::new(),
+            peers: Vec::new(),
+            quorum: 1,
+            heartbeat_interval: Duration::from_millis(100),
+            lease_timeout: Duration::from_secs(2),
+            rpc_timeout: Duration::from_secs(2),
+            sync_writes: true,
+        };
+
+        let expected_rev: i64;
+        let expected_epoch: u64;
+        {
+            let backend: Arc<dyn StorageBackend> =
+                Arc::new(QuasarBackend::open(mk_cfg()).await.unwrap());
+            let writer = local("durability-test-node", A_PG, true, Verdict::Primary);
+
+            // Grant initial writer lease (epoch 1) and acknowledge 25 KV writes + updates.
+            let t0 = SystemTime::now();
+            let d1 = writer.elector.grant(&backend, t0).await;
+            assert_eq!((d1.outcome, d1.authorized), (Outcome::Granted, true));
+            assert_eq!(d1.lease.as_ref().unwrap().epoch, 1);
+
+            for i in 0..25u32 {
+                let key = format!("/ha/durability/key-{i:02}");
+                let val_v1 = format!("v1-{i}").into_bytes();
+                let rev1 = backend.create(&key, val_v1, 0).await.unwrap();
+                assert!(rev1 > 0);
+                let val_v2 = format!("v2-{i}").into_bytes();
+                let (rev2, _, ok) = backend.update(&key, val_v2, rev1, 0).await.unwrap();
+                assert!(ok, "acknowledged update {i} must succeed");
+                assert!(rev2 > rev1);
+            }
+            // Delete one key and verify tombstone survives reopen.
+            let (_, _, del_ok) = backend.delete("/ha/durability/key-00", 0).await.unwrap();
+            assert!(del_ok);
+
+            // Reacquire lease after expiry to advance epoch to 2 with sync_writes=true.
+            let t1 = t0 + Duration::from_secs(60);
+            let d2 = writer.elector.reconcile(&backend, t1).await;
+            assert_eq!((d2.outcome, d2.authorized), (Outcome::Reacquired, true));
+            expected_epoch = d2.lease.as_ref().unwrap().epoch;
+            assert_eq!(expected_epoch, 2);
+            expected_rev = backend.current_revision().await.unwrap();
+            // Drop backend without calling stop() to simulate abrupt process termination.
+        }
+
+        // Reopen from the same data_dir with sync_writes=true and verify zero acknowledged-write loss.
+        let reopened: Arc<dyn StorageBackend> =
+            Arc::new(QuasarBackend::open(mk_cfg()).await.unwrap());
+        assert_eq!(
+            reopened.current_revision().await.unwrap(),
+            expected_rev,
+            "current_revision must survive reopen without loss"
+        );
+        let (_, lease) = stored(&reopened).await.expect("writer lease must survive reopen");
+        assert_eq!(lease.node, "durability-test-node");
+        assert_eq!(lease.addr, A_PG);
+        assert_eq!(lease.epoch, expected_epoch);
+
+        let (_, deleted) = reopened.get("/ha/durability/key-00", 0, false).await.unwrap();
+        assert!(deleted.is_none(), "acknowledged tombstone must survive reopen");
+
+        for i in 1..25u32 {
+            let key = format!("/ha/durability/key-{i:02}");
+            let (_, kv) = reopened.get(&key, 0, false).await.unwrap();
+            let kv = kv.unwrap_or_else(|| panic!("acknowledged write missing after reopen: {key}"));
+            assert_eq!(kv.value, format!("v2-{i}").into_bytes());
+        }
+    }
+
+    // Forced-crash durability (SIGKILL, no orderly shutdown, no Drop). The
+    // test binary re-executes itself: the child opens a sync_writes=true
+    // backend and prints `ACK <key>` only after the write returned Ok; the
+    // parent SIGKILLs it mid-stream, reopens, and requires every acknowledged
+    // key. Process-kill proves the write reached the OS; it does not prove
+    // power-loss durability (no fsync-to-media fault injection here).
+    const CRASH_DIR_ENV: &str = "HANZOD_CRASH_CHILD_DIR";
+
+    fn crash_cfg(dir: &std::path::Path) -> QuasarConfig {
+        QuasarConfig {
+            data_dir: dir.to_path_buf(),
+            node_id: "crash-test-node".into(),
+            listen_addr: String::new(),
+            advertise_addr: String::new(),
+            peers: Vec::new(),
+            quorum: 1,
+            heartbeat_interval: Duration::from_millis(100),
+            lease_timeout: Duration::from_secs(2),
+            rpc_timeout: Duration::from_secs(2),
+            sync_writes: true,
+        }
+    }
+
+    // Child half. A no-op unless spawned by the parent test below.
+    #[tokio::test]
+    async fn crash_child_writer() {
+        let Ok(dir) = std::env::var(CRASH_DIR_ENV) else { return };
+        let backend = QuasarBackend::open(crash_cfg(std::path::Path::new(&dir))).await.unwrap();
+        for i in 0u32.. {
+            let key = format!("/ha/crash/key-{i:05}");
+            backend.create(&key, format!("v-{i}").into_bytes(), 0).await.unwrap();
+            println!("ACK {key}");
+            use std::io::Write;
+            std::io::stdout().flush().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_true_acknowledged_writes_survive_sigkill() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ha::lease_coordinator::tests::crash_child_writer", "--nocapture", "--test-threads=1"])
+            .env(CRASH_DIR_ENV, dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut acked: Vec<String> = Vec::new();
+        while acked.len() < 40 {
+            let line = lines.next().expect("child exited before 40 acks").unwrap();
+            if let Some(k) = line.strip_prefix("ACK ") {
+                acked.push(k.to_string());
+            }
+        }
+        // SIGKILL while the child is still writing.
+        child.kill().unwrap();
+        // Drain acks already in the pipe: each was returned Ok before kill.
+        for line in lines.map_while(Result::ok) {
+            if let Some(k) = line.strip_prefix("ACK ") {
+                acked.push(k.to_string());
+            }
+        }
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "child must have been killed, got {status:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(9), "child must die by SIGKILL");
+        }
+
+        let reopened = QuasarBackend::open(crash_cfg(dir.path())).await.unwrap();
+        for key in &acked {
+            let (_, kv) = reopened.get(key, 0, false).await.unwrap();
+            let kv = kv.unwrap_or_else(|| panic!("acknowledged write lost after SIGKILL: {key}"));
+            let i: u32 = key.rsplit('-').next().unwrap().parse().unwrap();
+            assert_eq!(kv.value, format!("v-{i}").into_bytes());
+        }
+        assert!(acked.len() >= 40);
+    }
 }
