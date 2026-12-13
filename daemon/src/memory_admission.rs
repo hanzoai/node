@@ -372,6 +372,130 @@ impl FlockGuard {
     }
 }
 
+/// Bytes of system RAM the GPU holds as GTT on AMD unified-memory parts (Strix
+/// Halo). Those pages are pinned and shared with the CPU, so they are subtracted
+/// from what a new workload may count on. Zero where there is no such counter.
+pub fn gtt_used_bytes() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let mut worst = 0usize;
+        if let Ok(rd) = fs::read_dir("/sys/class/drm") {
+            for e in rd.flatten() {
+                let p = e.path().join("device/mem_info_gtt_used");
+                if let Some(v) = fs::read_to_string(p).ok().and_then(|t| t.trim().parse::<usize>().ok()) {
+                    worst = worst.max(v);
+                }
+            }
+        }
+        worst
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Memory a new workload can count on, measured now: the kernel's available
+/// figure, less what admitted leases have yet to touch, and never more than what
+/// the GPU's pinned GTT pages leave of the total. Swap is not capacity.
+pub fn effective_available(phys: PhysicalMemory, leases: &[MemoryLeaseRecord]) -> usize {
+    let unmaterialized: usize = leases
+        .iter()
+        .map(|l| l.total_bytes.saturating_sub(live_pid_rss_bytes(l.pid)))
+        .fold(0usize, usize::saturating_add);
+    phys.available_bytes
+        .saturating_sub(unmaterialized)
+        .min(phys.total_bytes.saturating_sub(gtt_used_bytes()))
+}
+
+/// A held share of memory for one queued job. Dropping it releases the share.
+pub struct JobReservation {
+    ledger_path: PathBuf,
+    lease_id: String,
+}
+
+impl Drop for JobReservation {
+    fn drop(&mut self) {
+        if let Ok(_g) = FlockGuard::lock(&self.ledger_path) {
+            let mut l = read_ledger(&self.ledger_path);
+            l.leases.retain(|x| x.lease_id != self.lease_id);
+            let _ = write_ledger(&self.ledger_path, &l);
+        }
+    }
+}
+
+fn read_ledger(path: &Path) -> AdmissionLedgerFile {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_ledger(path: &Path, l: &AdmissionLedgerFile) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, serde_json::to_vec(l).map_err(io::Error::other)?)?;
+    fs::rename(tmp, path)
+}
+
+/// Admits and reserves `bytes` for a job in one step under the shared ledger lock
+/// that engines also take, so two admissions cannot both claim the same free
+/// memory. `headroom_bytes` is what must remain after the reservation. The lease
+/// carries zero weights, so a job never counts as a large served model.
+pub fn reserve_job(job_id: &str, bytes: usize, headroom_bytes: usize) -> io::Result<JobReservation> {
+    reserve_job_at(default_ledger_path(), job_id, bytes, headroom_bytes)
+}
+
+fn reserve_job_at(
+    ledger_path: PathBuf,
+    job_id: &str,
+    bytes: usize,
+    headroom_bytes: usize,
+) -> io::Result<JobReservation> {
+    let phys = PhysicalMemory::read_host()?;
+    let _g = FlockGuard::lock(&ledger_path)?;
+    let mut ledger = read_ledger(&ledger_path);
+    ledger.leases.retain(|l| is_pid_alive(l.pid, l.process_start_ticks));
+    let avail = effective_available(phys, &ledger.leases);
+    if avail < bytes.saturating_add(headroom_bytes) {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                "ERR_JOB_ADMISSION_DENIED: '{job_id}' needs {:.1} GiB plus {:.1} GiB headroom, {:.1} GiB measured available",
+                to_gib(bytes),
+                to_gib(headroom_bytes),
+                to_gib(avail)
+            ),
+        ));
+    }
+    let lease_id = format!("job-{job_id}-{}", std::process::id());
+    ledger.leases.retain(|l| l.lease_id != lease_id);
+    ledger.leases.push(MemoryLeaseRecord {
+        lease_id: lease_id.clone(),
+        pid: std::process::id(),
+        process_start_ticks: None,
+        model_id: format!("job:{job_id}"),
+        weights_bytes: 0,
+        kv_bytes: 0,
+        overhead_bytes: bytes,
+        total_bytes: bytes,
+        updated_at_unix: 0,
+    });
+    write_ledger(&ledger_path, &ledger)?;
+    Ok(JobReservation { ledger_path, lease_id })
+}
+
+/// Measured availability for a pre-check (leases read under the lock).
+pub fn measured_available() -> io::Result<usize> {
+    measured_available_at(&default_ledger_path())
+}
+
+fn measured_available_at(ledger_path: &Path) -> io::Result<usize> {
+    let phys = PhysicalMemory::read_host()?;
+    let _g = FlockGuard::lock(ledger_path)?;
+    let leases = read_live_leases_locked(ledger_path);
+    Ok(effective_available(phys, &leases))
+}
+
 fn to_gib(bytes: usize) -> f64 {
     bytes as f64 / GIB as f64
 }
@@ -580,5 +704,24 @@ mod tests {
         };
         check_admission_math("Qwen4-35B-A3B", 32 * GIB, 34 * GIB, phys, policy, &[], |_| 0)
             .expect("single 34 GiB model fits cleanly in 80 GiB available");
+    }
+
+    #[test]
+    fn a_job_reservation_holds_until_dropped_and_refuses_the_overcommit() {
+        let dir = std::env::temp_dir().join(format!("hanzo-resv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.join("m.json");
+        let avail = measured_available_at(&ledger).unwrap();
+        // Half of what is free is admitted and held ...
+        let half = avail / 2;
+        let held = reserve_job_at(ledger.clone(), "a", half, 0).unwrap();
+        // ... so asking for most of the free memory again is refused: the reservation holds.
+        assert!(reserve_job_at(ledger.clone(), "b", avail - half / 2, 0).is_err());
+        assert!(measured_available_at(&ledger).unwrap() < avail - half / 2);
+        // An oversize ask is refused outright.
+        assert!(reserve_job_at(ledger.clone(), "c", avail.saturating_add(1 << 30), 0).is_err());
+        drop(held);
+        // Released: the same ask fits again.
+        assert!(reserve_job_at(ledger.clone(), "d", half, 0).is_ok());
     }
 }

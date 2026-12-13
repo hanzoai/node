@@ -312,6 +312,9 @@ pub fn detect_hardware() -> HardwareInventory {
             }
             if !gpus.is_empty() {
                 backends.push("CUDA".to_string());
+                if gpus.iter().any(|g| supports_nvfp4(&g.arch)) {
+                    backends.push("NVFP4".to_string());
+                }
                 backends.push("VULKAN".to_string());
                 if let Ok(hdr) = silent_cmd("nvidia-smi").output() {
                     let txt = String::from_utf8_lossy(&hdr.stdout);
@@ -539,4 +542,27 @@ pub fn read_rocm_gpu_busy_pct() -> Option<f64> {
         }
     }
     max_busy
+}
+
+/// NVFP4 tensor-core kernels need Blackwell: compute capability 10.0 or newer
+/// (`sm_100`, `sm_103`, `sm_120`, `sm_121`). Hopper and older cannot run them.
+pub(super) fn supports_nvfp4(arch: &str) -> bool {
+    arch.strip_prefix("sm_")
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| n >= 100)
+}
+
+#[cfg(test)]
+mod nvfp4_tests {
+    use super::supports_nvfp4;
+
+    #[test]
+    fn blackwell_only() {
+        assert!(supports_nvfp4("sm_121"));
+        assert!(supports_nvfp4("sm_100"));
+        assert!(!supports_nvfp4("sm_90"));
+        assert!(!supports_nvfp4("sm_89"));
+        assert!(!supports_nvfp4(""));
+        assert!(!supports_nvfp4("gfx1151"));
+    }
 }

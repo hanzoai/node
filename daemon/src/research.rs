@@ -783,21 +783,122 @@ async fn run_command_bounded(
         c.arg("-lc").arg(command);
         c
     };
-    cmd.current_dir(workspace).kill_on_drop(true);
+    cmd.current_dir(workspace)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // A job is the first thing the kernel should kill under memory pressure, never
+    // the served model or a validator: oom_score_adj 1000.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            let fd = libc::open(
+                c"/proc/self/oom_score_adj".as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                let _ = libc::write(fd, b"1000".as_ptr().cast(), 4);
+                libc::close(fd);
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    let pid = child.id();
+    let mut guard = GroupGuard { pid, armed: true };
+    let so_task = tokio::spawn(read_capped(child.stdout.take()));
+    let se_task = tokio::spawn(read_capped(child.stderr.take()));
 
-    match tokio::time::timeout(Duration::from_secs(max_secs), cmd.output()).await {
-        Ok(Ok(out)) => {
-            let code = out.status.code().unwrap_or(1);
-            let mut so = out.stdout;
-            let mut se = out.stderr;
-            so.truncate(MAX_CAPTURE_BYTES);
-            se.truncate(MAX_CAPTURE_BYTES);
-            Ok((code, so, se, "workspace".to_string()))
+    // One deadline covers the shell and both pipes: a background process that
+    // outlives the shell keeps the pipes open, and must not outlive the budget.
+    let kill_group = |pid: Option<u32>| {
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            // The child leads its own process group (see `proc`), so one signal
+            // reaches torchrun workers and every other descendant.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
         }
-        Ok(Err(e)) => Err(format!("spawn failed: {e}")),
-        Err(_) => Err(format!(
-            "budget exceeded: execution timed out after {max_secs}s (HIP-1403 §2.2)"
-        )),
+        #[cfg(not(unix))]
+        let _ = pid;
+    };
+    let (so_abort, se_abort) = (so_task.abort_handle(), se_task.abort_handle());
+    let exited = std::sync::atomic::AtomicBool::new(false);
+    let work = async {
+        let status = child.wait().await;
+        exited.store(true, std::sync::atomic::Ordering::SeqCst);
+        // The job is over: whatever it left running goes with it.
+        kill_group(pid);
+        let so = so_task.await.unwrap_or_default();
+        let se = se_task.await.unwrap_or_default();
+        (status, so, se)
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(max_secs), work).await;
+    guard.armed = false;
+    match outcome {
+        Ok((Ok(status), so, se)) => Ok((status.code().unwrap_or(1), so, se, "workspace".to_string())),
+        Ok((Err(e), _, _)) => Err(format!("spawn failed: {e}")),
+        Err(_) => {
+            // Once the shell was reaped its group was already signalled; a second
+            // signal could land on a recycled id.
+            if !exited.load(std::sync::atomic::Ordering::SeqCst) {
+                kill_group(pid);
+            }
+            so_abort.abort();
+            se_abort.abort();
+            Err(format!(
+                "budget exceeded: execution timed out after {max_secs}s (HIP-1403 §2.2)"
+            ))
+        }
+    }
+}
+
+/// If a run is dropped before it finishes (the job was canceled), the job's
+/// process group gets SIGTERM so it can write a checkpoint, then SIGKILL after a
+/// grace period. A finished run disarms it.
+struct GroupGuard {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let (true, Some(pid)) = (self.armed, self.pid) {
+            let g = -(pid as i32);
+            unsafe {
+                libc::kill(g, libc::SIGTERM);
+            }
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(CANCEL_GRACE_SECS));
+                unsafe {
+                    libc::kill(g, libc::SIGKILL);
+                }
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = (self.armed, self.pid);
+    }
+}
+
+const CANCEL_GRACE_SECS: u64 = 20;
+
+/// Reads a pipe to its end, keeping the first `MAX_CAPTURE_BYTES` and discarding
+/// the rest so a chatty job cannot grow this process.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut r) = pipe else { return Vec::new() };
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => return kept,
+            Ok(n) => {
+                let room = MAX_CAPTURE_BYTES.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+            }
+        }
     }
 }
 
@@ -1171,5 +1272,48 @@ mod tests {
             .unwrap();
         assert_eq!(timed_out.status, "faulted");
         assert!(timed_out.error.as_deref().unwrap_or("").contains("budget exceeded"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bounded_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timeout_kills_descendants_not_just_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = "sleep 60 & echo $! > child.pid; wait";
+        let r = run_command_bounded(dir.path(), cmd, None, 1).await;
+        assert!(r.is_err(), "must time out");
+        let pid: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "grandchild must be gone");
+    }
+
+    #[tokio::test]
+    async fn a_background_child_cannot_hold_the_worker_past_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::time::Instant::now();
+        let r = run_command_bounded(dir.path(), "sleep 60 & echo $! > child.pid; exit 0", None, 30).await;
+        assert!(r.is_ok());
+        assert!(start.elapsed() < Duration::from_secs(10), "returned promptly");
+        let pid: i32 = std::fs::read_to_string(dir.path().join("child.pid")).unwrap().trim().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "leftover must be killed");
+    }
+
+    #[tokio::test]
+    async fn chatty_output_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (code, so, _, _) =
+            run_command_bounded(dir.path(), "head -c 8000000 /dev/zero | tr '\\0' x", None, 30)
+                .await
+                .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(so.len(), MAX_CAPTURE_BYTES);
     }
 }
