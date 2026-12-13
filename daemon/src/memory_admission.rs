@@ -95,7 +95,7 @@ impl PhysicalMemory {
 
     #[cfg(target_os = "macos")]
     fn read_macos_physical() -> io::Result<Self> {
-        let total_out = std::process::Command::new("sysctl")
+        let total_out = crate::proc::bg_std_cmd("sysctl")
             .args(["-n", "hw.memsize"])
             .output()?;
         let total_bytes = String::from_utf8_lossy(&total_out.stdout)
@@ -103,7 +103,7 @@ impl PhysicalMemory {
             .parse::<usize>()
             .unwrap_or(0);
 
-        let vm_out = std::process::Command::new("vm_stat").output()?;
+        let vm_out = crate::proc::bg_std_cmd("vm_stat").output()?;
         let text = String::from_utf8_lossy(&vm_out.stdout);
         let page_size = text
             .lines()
@@ -127,7 +127,7 @@ impl PhysicalMemory {
             + parse_pages("Pages purgeable");
         let available_bytes = free_pages.saturating_mul(page_size).min(total_bytes);
 
-        let swap_out = std::process::Command::new("sysctl")
+        let swap_out = crate::proc::bg_std_cmd("sysctl")
             .args(["-n", "vm.swapusage"])
             .output()
             .ok();
