@@ -1633,4 +1633,88 @@ mod tests {
             assert_eq!(kv.value, format!("v2-{i}").into_bytes());
         }
     }
+
+    // Forced-crash durability (SIGKILL, no orderly shutdown, no Drop). The
+    // test binary re-executes itself: the child opens a sync_writes=true
+    // backend and prints `ACK <key>` only after the write returned Ok; the
+    // parent SIGKILLs it mid-stream, reopens, and requires every acknowledged
+    // key. Process-kill proves the write reached the OS; it does not prove
+    // power-loss durability (no fsync-to-media fault injection here).
+    const CRASH_DIR_ENV: &str = "HANZOD_CRASH_CHILD_DIR";
+
+    fn crash_cfg(dir: &std::path::Path) -> QuasarConfig {
+        QuasarConfig {
+            data_dir: dir.to_path_buf(),
+            node_id: "crash-test-node".into(),
+            listen_addr: String::new(),
+            advertise_addr: String::new(),
+            peers: Vec::new(),
+            quorum: 1,
+            heartbeat_interval: Duration::from_millis(100),
+            lease_timeout: Duration::from_secs(2),
+            rpc_timeout: Duration::from_secs(2),
+            sync_writes: true,
+        }
+    }
+
+    // Child half. A no-op unless spawned by the parent test below.
+    #[tokio::test]
+    async fn crash_child_writer() {
+        let Ok(dir) = std::env::var(CRASH_DIR_ENV) else { return };
+        let backend = QuasarBackend::open(crash_cfg(std::path::Path::new(&dir))).await.unwrap();
+        for i in 0u32.. {
+            let key = format!("/ha/crash/key-{i:05}");
+            backend.create(&key, format!("v-{i}").into_bytes(), 0).await.unwrap();
+            println!("ACK {key}");
+            use std::io::Write;
+            std::io::stdout().flush().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_true_acknowledged_writes_survive_sigkill() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ha::lease_coordinator::tests::crash_child_writer", "--nocapture", "--test-threads=1"])
+            .env(CRASH_DIR_ENV, dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut acked: Vec<String> = Vec::new();
+        while acked.len() < 40 {
+            let line = lines.next().expect("child exited before 40 acks").unwrap();
+            if let Some(k) = line.strip_prefix("ACK ") {
+                acked.push(k.to_string());
+            }
+        }
+        // SIGKILL while the child is still writing.
+        child.kill().unwrap();
+        // Drain acks already in the pipe: each was returned Ok before kill.
+        for line in lines.map_while(Result::ok) {
+            if let Some(k) = line.strip_prefix("ACK ") {
+                acked.push(k.to_string());
+            }
+        }
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "child must have been killed, got {status:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(9), "child must die by SIGKILL");
+        }
+
+        let reopened = QuasarBackend::open(crash_cfg(dir.path())).await.unwrap();
+        for key in &acked {
+            let (_, kv) = reopened.get(key, 0, false).await.unwrap();
+            let kv = kv.unwrap_or_else(|| panic!("acknowledged write lost after SIGKILL: {key}"));
+            let i: u32 = key.rsplit('-').next().unwrap().parse().unwrap();
+            assert_eq!(kv.value, format!("v-{i}").into_bytes());
+        }
+        assert!(acked.len() >= 40);
+    }
 }
