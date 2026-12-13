@@ -298,37 +298,17 @@ impl TasksWorker {
                 return Some((format!("backend_mismatch:{b}"), 5));
             }
         }
-        if let Some(need_gb) = obj.get("memory_gb").and_then(Value::as_u64) {
-            let cap = self.cfg.lock().unwrap().max_job_memory_gb;
-            if let Some(cap) = cap.filter(|c| need_gb > *c) {
+        // Declared footprints are a queue-worker contract. The embedded worker keeps
+        // its original admission: a model ledger it consults only for engines.
+        if self.cfg.lock().unwrap().queue_only {
+            let cfg = self.cfg.lock().unwrap().clone();
+            let need_gb = obj.get("memory_gb").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(cap) = cfg.max_job_memory_gb.filter(|c| need_gb > *c) {
                 return Some((format!("job_exceeds_device_cap:{need_gb}GB>{cap}GB"), 30));
             }
-            // Headroom floors first, then the engine ledger's own admission.
-            let cfg = self.cfg.lock().unwrap().clone();
             let disk_gb = obj.get("disk_gb").and_then(Value::as_u64).unwrap_or(0);
             if let Err(why) = crate::admit::check(need_gb, disk_gb, super::floors(&cfg)) {
                 return Some((format!("headroom:{why}"), 30));
-            }
-            // The embedded worker also asks the engine ledger. A queue worker does
-            // not: a job is not a served model, and an engine a job starts takes its
-            // own lease and is refused there if production holds the slot.
-            if !cfg.queue_only {
-                let id = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("queued-job");
-                let bytes = (need_gb as usize).saturating_mul(1 << 30);
-                if let Err(e) = crate::memory_admission::check_spawn_admission(id, bytes) {
-                    return Some((format!("memory_admission:{e}"), 30));
-                }
-            }
-        }
-        if obj.get("memory_gb").is_none() {
-            if let Some(disk_gb) = obj.get("disk_gb").and_then(Value::as_u64) {
-                let cfg = self.cfg.lock().unwrap().clone();
-                if let Err(why) = crate::admit::check(0, disk_gb, super::floors(&cfg)) {
-                    return Some((format!("headroom:{why}"), 30));
-                }
             }
         }
         if let Some(min_gb) = obj.get("min_memory_gb").and_then(Value::as_u64) {
@@ -429,6 +409,11 @@ impl TasksWorker {
         self.metrics.jobs_claimed.fetch_add(1, Ordering::Relaxed);
         let wf_id = act.execution.workflow_id.clone();
         let run_id = act.execution.run_id.clone();
+        // These ids are spliced into token-carrying URLs below. A submitter picks
+        // the activity id, so anything but a plain identifier is left to expire.
+        if !safe_id(&wf_id) || !safe_id(&run_id) {
+            return Ok(false);
+        }
 
         if let Some((reason, delay)) = self.post_claim_mismatch(&act.input, &cfg.worker_id) {
             self.release_or_let_expire(
@@ -741,19 +726,27 @@ impl TasksWorker {
                     artifact_paths,
                     max_compute_seconds: input.get("max_compute_seconds").and_then(Value::as_u64),
                     questions: input.get("questions").and_then(Value::as_i64),
-                    sandbox: input
-                        .get("sandbox")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
+                    // The operator, not the submitter, picks the sandbox on a queue
+                    // worker: GPU jobs need the host, and running on it is the
+                    // operator's opt-in (HANZO_RESEARCH_ALLOW_WORKSPACE).
+                    sandbox: if cfg.queue_only {
+                        Some("workspace".to_string())
+                    } else {
+                        input.get("sandbox").and_then(Value::as_str).map(str::to_owned)
+                    },
                     cloud_api: Some(cfg.cloud_api.clone()),
                     project: input
                         .get("project")
                         .and_then(Value::as_str)
+                        .filter(|_| !cfg.queue_only)
                         .map(str::to_owned),
-                    sync_cloud: input
-                        .get("sync_cloud")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
+                    // Results stay in the workflow engine: a queue job never writes
+                    // runs into a project with the worker's token.
+                    sync_cloud: !cfg.queue_only
+                        && input
+                            .get("sync_cloud")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
                 };
                 let run = self
                     .research

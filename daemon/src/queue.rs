@@ -50,7 +50,7 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
     while let Some(f) = it.next() {
         let mut val = || it.next().cloned().ok_or(format!("{f} needs a value"));
         match f.as_str() {
-            "--name" => name = val()?,
+            "--name" => name = crate::tasks_worker::sanitize_hostname(&val()?),
             "--target" => target = crate::tasks_worker::sanitize_hostname(&val()?),
             "--priority" => prio = val()?,
             "--backend" => input["required_backend"] = json!(val()?.to_ascii_uppercase()),

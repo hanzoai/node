@@ -808,25 +808,33 @@ async fn run_command_bounded(
     let so_task = tokio::spawn(read_capped(child.stdout.take()));
     let se_task = tokio::spawn(read_capped(child.stderr.take()));
 
-    match tokio::time::timeout(Duration::from_secs(max_secs), child.wait()).await {
-        Ok(Ok(status)) => {
-            let so = so_task.await.unwrap_or_default();
-            let se = se_task.await.unwrap_or_default();
-            Ok((status.code().unwrap_or(1), so, se, "workspace".to_string()))
-        }
-        Ok(Err(e)) => Err(format!("spawn failed: {e}")),
-        Err(_) => {
+    // One deadline covers the shell and both pipes: a background process that
+    // outlives the shell keeps the pipes open, and must not outlive the budget.
+    let kill_group = |pid: Option<u32>| {
+        #[cfg(unix)]
+        if let Some(pid) = pid {
             // The child leads its own process group (see `proc`), so one signal
             // reaches torchrun workers and every other descendant.
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
             }
-            let _ = child.kill().await;
-            so_task.abort();
-            se_task.abort();
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+    };
+    let work = async {
+        let status = child.wait().await;
+        // The job is over: whatever it left running goes with it.
+        kill_group(pid);
+        let so = so_task.await.unwrap_or_default();
+        let se = se_task.await.unwrap_or_default();
+        (status, so, se)
+    };
+    match tokio::time::timeout(Duration::from_secs(max_secs), work).await {
+        Ok((Ok(status), so, se)) => Ok((status.code().unwrap_or(1), so, se, "workspace".to_string())),
+        Ok((Err(e), _, _)) => Err(format!("spawn failed: {e}")),
+        Err(_) => {
+            kill_group(pid);
             Err(format!(
                 "budget exceeded: execution timed out after {max_secs}s (HIP-1403 §2.2)"
             ))
@@ -1242,6 +1250,18 @@ mod bounded_tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "grandchild must be gone");
+    }
+
+    #[tokio::test]
+    async fn a_background_child_cannot_hold_the_worker_past_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::time::Instant::now();
+        let r = run_command_bounded(dir.path(), "sleep 60 & echo $! > child.pid; exit 0", None, 30).await;
+        assert!(r.is_ok());
+        assert!(start.elapsed() < Duration::from_secs(10), "returned promptly");
+        let pid: i32 = std::fs::read_to_string(dir.path().join("child.pid")).unwrap().trim().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "leftover must be killed");
     }
 
     #[tokio::test]

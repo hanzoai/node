@@ -379,12 +379,13 @@ async fn job_that_cannot_fit_waits_unfailed() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.queue_only();
     srv.queued.lock().unwrap().push((
-        "gpu:dgx-hanzod".into(),
+        "queue:dgx".into(),
         json!({
             "execution": { "workflowId": "huge", "runId": "r-huge" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "gpu:dgx-hanzod",
+            "taskQueue": "queue:dgx",
             "input": { "memory_gb": 1048576, "command": "echo never" }
         }),
     ));
@@ -398,13 +399,14 @@ async fn device_cap_releases_oversized_job() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.queue_only();
     worker.cfg.lock().unwrap().max_job_memory_gb = Some(8);
     srv.queued.lock().unwrap().push((
-        "gpu:dgx-hanzod".into(),
+        "queue:dgx".into(),
         json!({
             "execution": { "workflowId": "big", "runId": "r-big" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "gpu:dgx-hanzod",
+            "taskQueue": "queue:dgx",
             "input": { "memory_gb": 9, "command": "echo never" }
         }),
     ));
@@ -472,4 +474,24 @@ async fn queue_worker_runs_hanzod_run_only_and_requires_memory() {
     }
     assert_eq!(srv.fails.load(Ordering::SeqCst), 3, "all three refused, none ran");
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn unsafe_activity_ids_are_never_used_in_a_url() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    srv.queued.lock().unwrap().push((
+        "gpu:dgx-hanzod".into(),
+        json!({
+            "execution": { "workflowId": "x/../../../v1/iam/y", "runId": "r" },
+            "type": { "name": "echo" },
+            "taskQueue": "gpu:dgx-hanzod",
+            "input": {}
+        }),
+    ));
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 0);
 }
