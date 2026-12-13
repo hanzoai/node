@@ -10,9 +10,9 @@ Not built: replay ledger is in inputs/replay/; mainnet waits for the claim contr
 
 ## testnet — chain 36962, network 36962
 
-`testnet.json` sha256 `fb0d69a514fe5f1ff3d1f14aeb9cbd9c7ff01d72106d73d84b70746e53969b4b`, genesis time 1797120000.
+`testnet.json` sha256 `d7c3ac6e3d8819e81de84eb29947de00bebf9e6379f76e5972b6ed4b3d894ec5`, genesis time 1797120000.
 
-Genesis hash and state root: not yet recorded for this file (roots.json).
+Genesis hash `0xf350b5b449c4754c8e91c8413500e589671c0bfec18bda79337b52a4f9a781a9`, state root `0x675c9dc638232b26e94186d4037407a57509f2f9dbf4b4445ed6cc75dafc8bf8` (roots.json: read from a booted node).
 
 | address | purpose | AI |
 |---|---|---|
@@ -20,9 +20,11 @@ Genesis hash and state root: not yet recorded for this file (roots.json).
 | `0x000000000000000000000000000000000000a100` | governance predeploy deployer | 0 |
 | `0x0167d15ba5fafb7138047963ae17bada3b4a0a06` | governance predeploy WAI | 0 |
 | `0x2ff919bef0b21db5f727c8b3689b3ef4a1b9a7a3` | governance predeploy xSI | 0 |
-| `0x65ab6ab13aa15cf5f6be54c8659ae458b00fc82f` | governance predeploy AIMinter_WAI | 0 |
+| `0x65ab6ab13aa15cf5f6be54c8659ae458b00fc82f` | governance predeploy GovMinter | 0 |
 | `0x940fdfaef5707529f868c777352917850a5f7339` | governance predeploy Timelock | 0 |
 | `0x97a6462572afbe1efb95e1ba45475b7417301621` | governance predeploy Governor | 0 |
+| `0xa9936cb5a71838a2f1f4291434be2d088e7abd02` | governance predeploy GenesisClaim | 0 |
+| `0xade1b3e804edb730fa8fba26e1921dd11821560c` | governance predeploy Guardian | 0 |
 | `0xdbcb89907934670b3f88efc815bc51ae0a132e1b` | governance predeploy veSI | 0 |
 | `0xeaf28177c267b0c989e41c07794def7a6d8b62fc` | governance predeploy PoAIParams | 0 |
 | `0xeec3aa8ab4656e06e1bd0824c2e2d33929973709` | governance predeploy SI | 0 |
@@ -52,9 +54,9 @@ Genesis hash and state root: not yet recorded for this file (roots.json).
 
 ## devnet — chain 36964, network 36964
 
-`devnet.json` sha256 `93949ded89ed3058953397e91fd0c80e98f2d4d14e8dcb302e33e5512344d423`, genesis time 1797120000.
+`devnet.json` sha256 `75740afcd03b70a1ed855fac56f564728499ef947a03ff4c2cfe281bc67b7abd`, genesis time 1797120000.
 
-Genesis hash and state root: not yet recorded for this file (roots.json).
+Genesis hash `0x46539ea21709cc3650d6fa58989ebc430c4ae01f42ae78dc2ed75163e6d9819d`, state root `0xc52174f3e6be01eac53f157936011fa8858d3b10a219730754235800b93afa9a` (roots.json: read from a booted node).
 
 | address | purpose | AI |
 |---|---|---|
@@ -62,9 +64,11 @@ Genesis hash and state root: not yet recorded for this file (roots.json).
 | `0x000000000000000000000000000000000000a100` | governance predeploy deployer | 0 |
 | `0x0167d15ba5fafb7138047963ae17bada3b4a0a06` | governance predeploy WAI | 0 |
 | `0x2ff919bef0b21db5f727c8b3689b3ef4a1b9a7a3` | governance predeploy xSI | 0 |
-| `0x65ab6ab13aa15cf5f6be54c8659ae458b00fc82f` | governance predeploy AIMinter_WAI | 0 |
+| `0x65ab6ab13aa15cf5f6be54c8659ae458b00fc82f` | governance predeploy GovMinter | 0 |
 | `0x940fdfaef5707529f868c777352917850a5f7339` | governance predeploy Timelock | 0 |
 | `0x97a6462572afbe1efb95e1ba45475b7417301621` | governance predeploy Governor | 0 |
+| `0xa9936cb5a71838a2f1f4291434be2d088e7abd02` | governance predeploy GenesisClaim | 0 |
+| `0xade1b3e804edb730fa8fba26e1921dd11821560c` | governance predeploy Guardian | 0 |
 | `0xdbcb89907934670b3f88efc815bc51ae0a132e1b` | governance predeploy veSI | 0 |
 | `0xeaf28177c267b0c989e41c07794def7a6d8b62fc` | governance predeploy PoAIParams | 0 |
 | `0xeec3aa8ab4656e06e1bd0824c2e2d33929973709` | governance predeploy SI | 0 |
@@ -100,13 +104,17 @@ Genesis hash and state root: not yet recorded for this file (roots.json).
 | `inputs/header.json` | `268c09cb5276d6c509e9106c6d3b6b000ec10e58b47720108942ae8d9942ae1b` |
 | `inputs/networks.json` | `e22e48527646dbc53f8385da751ff95efccf7d4d40c2e84c7271e7fd2d3e9e2e` |
 | `inputs/poai-devnet-attesters.json` | `860512a6f48672ebed5cdf1b5174bdc9a17d73b369eaffa20bd9019df68c7973` |
-| `inputs/poai-params/hanzo-genesis-addresses.json` | `3c3616fe2d6ac9858c8df54248d49d126bf8e94fc22c2c0e44912b4128aa8797` |
-| `inputs/poai-params/hanzo-genesis-state.json` | `404b9deee11b268ec6d560b7cb188dcc1fbb5a91a32c8b875cdafebc429f5fa7` |
+| `inputs/poai-params/hanzo-genesis-addresses-36962.json` | `363974c2477ac1a9879093ca9c6ce0fdfd49010fa1297aadf99af2d40a430685` |
+| `inputs/poai-params/hanzo-genesis-addresses-36963.json` | `17d0735ccc3a5564f1ddaf972c112e015e17d104d99c34b91b3b886357bab06e` |
+| `inputs/poai-params/hanzo-genesis-addresses-36964.json` | `8c40eff5a48f3a2e8f51df924531fcb1fad1d6f87129d1cfb0db09532440268b` |
+| `inputs/poai-params/hanzo-genesis-state-36962.json` | `4d829733f4a46b14219f8542205d178518d9cac42b57be2518edea1b1a8624aa` |
+| `inputs/poai-params/hanzo-genesis-state-36963.json` | `7725bb46aeec42a603cdb56128044245ddb9fc5818c98c37700c6e140ce8b0ad` |
+| `inputs/poai-params/hanzo-genesis-state-36964.json` | `2d7932903dd6518d640c5c86440a9c083c239d9c10bf0f4c619631558ddec8f2` |
 | `inputs/poai-testnet-attesters.json` | `6895945d71b2d1cb8af2740d82c9e50f020025e9d751da12cdd51631151e1fcf` |
 | `inputs/replay/attestations.json` | `4469ae53d71d65c9f8f312417cd436f38658e73620d4e5bf8f5c648ccfca0775` |
 | `inputs/replay/genesis-fragment.json` | `bb923a661500e187a5ade69b8c6f63b9ba5724368c87523a1c8c6f955a2f199f` |
 | `inputs/replay/summary.json` | `0fdbb9bb47702d93ae70cc57155fe26a96aeca4dd4a891f428476b5697b41a35` |
-| `inputs/source.json` | `4b98ac482789898312d186ef44286d7e21c9a4fa7f9379629cdc5f5066d9b3dc` |
+| `inputs/source.json` | `6696a1c7109ff85f4278781fbf80c8c06186eb04332a32b15e8f10ef56479035` |
 
 ## Historical note
 

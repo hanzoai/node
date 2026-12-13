@@ -1,9 +1,14 @@
 {
   "poai-params": {
-    "repo": "luxfi/standard",
-    "ref": "poai-params",
-    "commit": "520bf884371590a8878607947c3fcd031f0018dc",
-    "regenerate": "forge script script/HanzoGenesis.s.sol --sig 'run(uint64)' 1789776000"
+    "repo": "hanzoai/contracts",
+    "ref": "genesis-v1.16",
+    "commit": "0409b4ae1c5d0c11948287ca69f36938bd088cdd",
+    "files": {
+      "hanzo-genesis-{state,addresses}-36962.json": "deployments/hanzo-genesis-{state,addresses}-36962.json",
+      "hanzo-genesis-{state,addresses}-36964.json": "deployments/hanzo-genesis-{state,addresses}-36964.json",
+      "hanzo-genesis-{state,addresses}-36963.json": "deployments/rehearsal/hanzo-genesis-{state,addresses}-36963.json (rehearsal; launch takes the unsuffixed mainnet files)"
+    },
+    "notUsed": "deployments/hanzo-chain-config-*.json: build.py sets the chain config itself"
   },
   "config.json": "feeConfig/warpConfig/forks of chain/genesis/testnet.json at hanzo-chain 0.2.6",
   "header.json": "header fields of chain/genesis/testnet.json at hanzo-chain 0.2.6; timestamp is set per network"

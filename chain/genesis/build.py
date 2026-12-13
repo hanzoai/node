@@ -32,6 +32,9 @@ IN = HERE / "inputs"
 WEI = 10**18
 HARD_CAP = 1_000_000_000_000 * WEI  # 1T AI, HIP-0001, all of it mined
 WARP = "0200000000000000000000000000000000000005"
+# True once vendor/lux-evm serves the ML-DSA precompile at 0x12202. Until then
+# the node would write the activation marker but answer nothing behind it.
+MLDSA = False
 
 
 def load(path):
@@ -62,8 +65,11 @@ def build(name, net):
     alloc = {WARP: {"balance": "0x0", "code": "0x01", "nonce": "0x1"}}
     lines.append((addr(WARP), "warp precompile marker", 0))
 
-    names = {addr(v): k for k, v in load(IN / "poai-params/hanzo-genesis-addresses.json").items() if isinstance(v, str) and v.startswith("0x")}
-    for a, acct in sorted(load(IN / "poai-params/hanzo-genesis-state.json").items()):
+    # Governance predeploys, one fragment pair per chain: the Guardian's and
+    # GenesisClaim's immutables name each network's own signer and chain id.
+    cid = net["chainId"]
+    names = {addr(v): k for k, v in load(IN / f"poai-params/hanzo-genesis-addresses-{cid}.json").items() if isinstance(v, str) and v.startswith("0x")}
+    for a, acct in sorted(load(IN / f"poai-params/hanzo-genesis-state-{cid}.json").items()):
         if int(acct["balance"], 16) != 0:
             raise SystemExit(f"{name}: governance predeploy {a} carries a balance; the fair launch allows none")
         alloc[addr(a)] = acct
@@ -134,6 +140,10 @@ def build(name, net):
             "asset": "native",
             "genesisStart": poai["genesisStart"],
         }
+    if MLDSA:
+        # ML-DSA verify at 0x12202, which the Guardian checks its signers
+        # through. The Rust parser reads blockTimestamp at the key's own level.
+        config["mldsaConfig"] = {"blockTimestamp": 0}
 
     doc["alloc"] = alloc
     supply = sum(w for _, _, w in lines)
