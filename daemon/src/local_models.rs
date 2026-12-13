@@ -885,7 +885,7 @@ fn is_mlx(id: &str, dir: &Path, cfg: Option<&Value>) -> bool {
     false
 }
 
-fn infer_model_type(id: &str, cfg: Option<&Value>, has_vision_preproc: bool) -> &'static str {
+pub(crate) fn infer_model_type(id: &str, cfg: Option<&Value>, has_vision_preproc: bool) -> &'static str {
     let low = id.to_ascii_lowercase();
     if low.contains("embed") || low.contains("minilm") || low.contains("bge-") || low.contains("e5-") || low.contains("rerank") {
         return "embed";

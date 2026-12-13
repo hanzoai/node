@@ -485,4 +485,25 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn engine_lifecycle_admin_routes_require_bearer_over_http() {
+        let d = test_daemon();
+        for target in [
+            "/v1/ai/unload",
+            "/v1/ai/reload",
+            "/v1/ai/restart",
+            "/v1/engine/unload",
+            "/v1/engine/reload",
+            "/v1/engine/restart",
+        ] {
+            let (Reply::Whole(r), _) = d.handle(Via::Http, req("POST", target)).await else {
+                panic!("expected whole reply for {target}");
+            };
+            assert_eq!(
+                r.status, 401,
+                "unauthenticated HTTP POST {target} must require bearer auth"
+            );
+        }
+    }
 }

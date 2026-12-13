@@ -2943,6 +2943,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "prost",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
