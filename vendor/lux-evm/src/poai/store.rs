@@ -188,6 +188,29 @@ impl<L: Ledger> Store<'_, L> {
         self.set_u64(slot("par.epoch", &[]), p.epoch);
     }
 
+    /// Store a governed set and the block time the chain applied it. The time
+    /// never decreases with the epoch, so `params_at` can bisect.
+    pub fn put_params_at(&mut self, p: &Params, now: u64) {
+        let prev = self.get_u64(slot("par.at", &[&(p.epoch - 1).to_be_bytes()]));
+        self.set_u64(slot("par.at", &[&p.epoch.to_be_bytes()]), now.max(prev));
+        self.put_params(p);
+    }
+
+    /// The set in force at time `t`: the highest epoch applied by then (epoch 1
+    /// is the genesis set, applied at time 0).
+    pub fn params_at(&mut self, t: u64) -> Params {
+        let (mut lo, mut hi) = (1u64, self.epoch());
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if self.get_u64(slot("par.at", &[&mid.to_be_bytes()])) <= t {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        self.params(lo).unwrap_or(Params::zero())
+    }
+
     /// The set of `epoch`, or `None` if that epoch was never governed in.
     pub fn params(&mut self, epoch: u64) -> Option<Params> {
         if epoch == 0 || epoch > self.epoch() {

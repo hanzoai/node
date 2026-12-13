@@ -71,7 +71,13 @@ fn done(gas: u64, out: Vec<u8>) -> Outcome {
 }
 
 /// Run the precompile on `input` with `gas` supplied.
-pub fn run<H: Host>(h: &mut H, input: &[u8], gas: u64, read_only: bool) -> Outcome {
+pub fn run<H: Host>(
+    h: &mut H,
+    caller: Address,
+    input: &[u8],
+    gas: u64,
+    read_only: bool,
+) -> Outcome {
     if input.len() < 4 {
         return fail(gas, Error::Short);
     }
@@ -86,7 +92,7 @@ pub fn run<H: Host>(h: &mut H, input: &[u8], gas: u64, read_only: bool) -> Outco
         selector::APPLY_ANCHOR => apply_anchor(h, data, gas, read_only),
         selector::APPLY_ATTESTERS => apply_attesters(h, data, gas, read_only),
         selector::ERA_MINTED => era_minted(h, data, gas),
-        selector::CLAIM_REPLAY => claim_replay(h, data, gas, read_only),
+        selector::CLAIM_REPLAY => claim_replay(h, caller, data, gas, read_only),
         _ => fail(gas, Error::UnknownSelector),
     }
 }
@@ -200,15 +206,14 @@ fn mint_inner<H: Host>(h: &mut H, input: &[u8], now: u64) -> Result<Vec<u8>, Err
     {
         return Err(Error::ScheduleViolation);
     }
-    // The clock bound: an era's epoch count and length are pinned on first
-    // sight to values the DAO voted; era k starts at the genesis start plus the
-    // pinned lengths of eras 0..k-1 (the least any era lasts for an unseen one),
-    // and an epoch ends no earlier than start + (e+1)*length/epochs.
+    // The clock bound: an era's start, length and epoch count are those of the
+    // parameters the chain had applied when it began, and epoch e of it ends no
+    // earlier than start + (e+1)*length/epochs.
     if rec.era > value::MAX_ERA {
         return Err(Error::ScheduleViolation);
     }
-    let (start, secs) = fix_era(&mut s, rec.era, rec.era_epochs, &p)?;
-    if now < value::epoch_end(start, secs, rec.epoch, rec.era_epochs) {
+    let (start, secs, epochs) = era_schedule(&mut s, rec.era);
+    if rec.era_epochs != epochs || now < value::epoch_end(start, secs, rec.epoch, epochs) {
         return Err(Error::ScheduleViolation);
     }
     rec.check(&p).map_err(|_| Error::ScheduleViolation)?;
@@ -362,6 +367,7 @@ fn apply_params<H: Host>(h: &mut H, input: &[u8], gas: u64, read_only: bool) -> 
         return fail(0, Error::OutOfGas);
     }
     let rem = gas - GAS_ATTESTED;
+    let now = h.timestamp();
     let r = (|| {
         let mut s = Store(h);
         let (_, payload) = open(&mut s, input)?;
@@ -375,7 +381,7 @@ fn apply_params<H: Host>(h: &mut H, input: &[u8], gas: u64, read_only: bool) -> 
             return Err(Error::Params);
         }
         np.validate().map_err(|_| Error::Params)?;
-        s.put_params(&np);
+        s.put_params_at(&np, now);
         Ok(Vec::new())
     })();
     Outcome {
@@ -395,6 +401,7 @@ fn apply_anchor<H: Host>(h: &mut H, input: &[u8], gas: u64, read_only: bool) -> 
         return fail(0, Error::OutOfGas);
     }
     let rem = gas - GAS_ATTESTED;
+    let now = h.timestamp();
     let r = (|| {
         let mut s = Store(h);
         let (cfg, payload) = open(&mut s, input)?;
@@ -408,25 +415,35 @@ fn apply_anchor<H: Host>(h: &mut H, input: &[u8], gas: u64, read_only: bool) -> 
         if a.seq_floor < s.get_u64(slot_of("anchor.floor", &[])) {
             return Err(Error::VoidedGeneration);
         }
-        // The replayed era is fixed by the first anchor and its epochs only grow.
-        if s.get_u64(slot_of("anchor.gen", &[])) != 0
-            && (u64::from(a.era) != s.get_u64(slot_of("anchor.era", &[]))
-                || u64::from(a.replay_epochs) < s.get_u64(slot_of("anchor.replay", &[])))
-        {
-            return Err(Error::VoidedGeneration);
-        }
-        // The replay claims: at most `cumulative` may ever be credited, it must
-        // fit the budgets of the replayed epochs, and it never falls below what
-        // was already credited or attested.
-        let first = s.params(1).unwrap_or(value::Params::zero());
-        if a.replay_epochs > first.era_epochs {
-            return Err(Error::Anchor);
-        }
-        let room = value::replay_room(a.era, first.era_epochs, a.replay_epochs);
-        let claimed = s.get_u256(slot_of("replay.claimed", &[]));
-        let prev = s.get_u256(slot_of("anchor.cum", &[]));
-        if a.cumulative > room || a.cumulative < claimed || a.cumulative < prev {
-            return Err(Error::Anchor);
+        if s.get_u64(slot_of("anchor.gen", &[])) != 0 {
+            // The replay is fixed by the first anchor: era, epochs, root and
+            // cumulative never change; a later generation moves the floor and
+            // the digest only.
+            if u64::from(a.era) != s.get_u64(slot_of("anchor.era", &[]))
+                || u64::from(a.replay_epochs) != s.get_u64(slot_of("anchor.replay", &[]))
+                || B256::from(a.claims_root) != s.get(slot_of("anchor.root", &[]))
+                || a.cumulative != s.get_u256(slot_of("anchor.cum", &[]))
+            {
+                return Err(Error::VoidedGeneration);
+            }
+        } else {
+            // First anchor: the replayed epochs must have ended by the applied
+            // clock, and the cumulative must fit their budgets.
+            if a.era > value::MAX_ERA {
+                return Err(Error::Anchor);
+            }
+            let (start, secs, epochs) = era_schedule(&mut s, a.era);
+            if a.replay_epochs > epochs {
+                return Err(Error::Anchor);
+            }
+            if a.replay_epochs > 0
+                && now < value::epoch_end(start, secs, a.replay_epochs - 1, epochs)
+            {
+                return Err(Error::Anchor);
+            }
+            if a.cumulative > value::replay_room(a.era, epochs, a.replay_epochs) {
+                return Err(Error::Anchor);
+            }
         }
         s.set_u256(slot_of("anchor.cum", &[]), &a.cumulative);
         s.set(slot_of("anchor.root", &[]), B256::from(a.claims_root));
@@ -491,59 +508,20 @@ fn claimed<H: Host>(h: &mut H, input: &[u8], gas: u64) -> Outcome {
     done(rem, out)
 }
 
-/// Pin the era's epoch count and length on first sight and return the era's
-/// earliest start and its length. It runs before any state change of its mint;
-/// a refused mint reverts the whole call.
-fn fix_era<L: Ledger>(
-    s: &mut Store<'_, L>,
-    era: u32,
-    n: u32,
-    issued: &value::Params,
-) -> Result<(u64, u64), Error> {
-    let first = s.params(1).unwrap_or(value::Params::zero());
-    let key = |tag: &str, e: u32| slot_of(tag, &[&u64::from(e).to_be_bytes()]);
-    let kn = key("era.epochs", era);
-    let ks = key("era.secs", era);
-    let cur = s.get_u64(kn);
-    if cur != 0 {
-        if u64::from(n) != cur {
-            return Err(Error::ScheduleViolation);
+/// Era `era`'s start, length and epoch count, derived from the chain's own
+/// history of applied parameters: era j begins when era j-1 ends and runs the
+/// length and epoch count of the set in force at its start.
+fn era_schedule<L: Ledger>(s: &mut Store<'_, L>, era: u32) -> (u64, u64, u32) {
+    let mut start = s.params_at(0).genesis_start;
+    let mut j = 0;
+    loop {
+        let p = s.params_at(start);
+        if j == era {
+            return (start, p.era_seconds, p.era_epochs);
         }
-    } else {
-        if era == 0 {
-            if n != first.era_epochs {
-                return Err(Error::ScheduleViolation);
-            }
-        } else {
-            let prev = s.get_u64(key("era.epochs", era - 1));
-            if n != issued.era_epochs && n != first.era_epochs && u64::from(n) != prev {
-                return Err(Error::ScheduleViolation);
-            }
-        }
-        s.set_u64(kn, u64::from(n));
+        start = start.wrapping_add(p.era_seconds);
+        j += 1;
     }
-    let mut secs = s.get_u64(ks);
-    if secs == 0 {
-        secs = if era == 0 {
-            first.era_seconds
-        } else {
-            issued.era_seconds
-        };
-        s.set_u64(ks, secs);
-    }
-    let mut lens = Vec::with_capacity(era as usize);
-    for j in 0..era {
-        let mut l = s.get_u64(key("era.secs", j));
-        if l == 0 {
-            l = if j == 0 {
-                first.era_seconds
-            } else {
-                value::MIN_ERA_SECONDS
-            };
-        }
-        lens.push(l);
-    }
-    Ok((value::era_start(first.genesis_start, &lens), secs))
 }
 
 fn replay_credited_topic() -> B256 {
@@ -555,7 +533,13 @@ fn replay_credited_topic() -> B256 {
 /// credit goes to the key's address whoever submits. A claim is one-shot (the
 /// spent mark is keyed by the key alone) and the sum of all replay credits never
 /// exceeds the anchor's cumulative.
-fn claim_replay<H: Host>(h: &mut H, input: &[u8], gas: u64, read_only: bool) -> Outcome {
+fn claim_replay<H: Host>(
+    h: &mut H,
+    caller: Address,
+    input: &[u8],
+    gas: u64,
+    read_only: bool,
+) -> Outcome {
     if read_only {
         return fail(gas, Error::ReadOnly);
     }
@@ -578,7 +562,10 @@ fn claim_replay<H: Host>(h: &mut H, input: &[u8], gas: u64, read_only: bool) -> 
         }
         let key: [u8; 32] = input[..32].try_into().expect("32 bytes");
         let amount = U256::from_be_slice(&input[32..64]);
-        if key[..12] != [0u8; 12] || amount.is_zero() {
+        if key[..12] != [0u8; 12] || Address::from_slice(&key[12..]) != caller {
+            return Err(Error::Recipient);
+        }
+        if amount.is_zero() {
             return Err(Error::Recipient);
         }
         let proof: Vec<[u8; 32]> = input[64..].as_chunks::<32>().0.to_vec();

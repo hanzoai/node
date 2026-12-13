@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 const FILE: &str = include_str!("vectors/poai.json");
 const ATTESTERS: &str = include_str!("vectors/attesters.json");
 const ATTESTERS_PINNED: &str = "c2cad2749e817be75e7fc8da2d04042abe81858ce94ff40ecc551a4729e01ccf";
-const PINNED: &str = "3ddb3d154a894b3a1db29791b8f5cf5838adf44be53b704227c79fea9cfeff55";
+const PINNED: &str = "dc0e1de2d5ec4078f2c2a9dbddd4ad26bf0f6f5dbea23441fd87d5b99c6e0c2e";
 
 #[derive(Clone, Default)]
 struct Account {
@@ -206,6 +206,7 @@ fn every_rust_lane_vector_gives_the_go_state_diff() {
                 let gas = call["gas"].as_u64().expect("gas");
                 let out = poai::run(
                     &mut chain,
+                    caller(call),
                     &bytes(&call["input"]),
                     gas,
                     call["read_only"].as_bool().expect("read_only"),
@@ -265,4 +266,13 @@ fn every_rust_lane_vector_gives_the_go_state_diff() {
         }
     }
     assert!(ran >= 34, "ran {ran}");
+}
+
+/// The call's caller; absent means the zero address.
+fn caller(call: &Value) -> alloy_primitives::Address {
+    call["caller"]
+        .as_str()
+        .map_or(alloy_primitives::Address::ZERO, |s| {
+            s.parse().expect("caller is an address")
+        })
 }

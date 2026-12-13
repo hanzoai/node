@@ -100,7 +100,7 @@ fn setup() -> (Chain, Envelope, Vec<Vec<u8>>, Value) {
 fn call(chain: &mut Chain, env: &Envelope) -> Result<Vec<u8>, poai::Error> {
     let mut input = 0x0e00_0000u32.to_be_bytes().to_vec();
     input.extend_from_slice(&env.marshal());
-    poai::run(chain, &input, 10_000_000, false).result
+    poai::run(chain, Address::ZERO, &input, 10_000_000, false).result
 }
 
 #[test]
