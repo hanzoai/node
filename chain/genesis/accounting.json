@@ -1,17 +1,21 @@
 {
-  "builder": "d9925dcabbe2ef0352a97ccc27313b7e727354044e6fade3c6d10289c5cb7af2",
+  "builder": "0f38b80e32d2c59eb1dcac9bd61b51f05beab0ba94fb54badbda44de2d899f84",
   "inputs": {
     "inputs/config.json": "b0a1fd44e681efeb74bc584eaf370d2345ba0266c85ab9acee2fdad46288b97d",
     "inputs/header.json": "268c09cb5276d6c509e9106c6d3b6b000ec10e58b47720108942ae8d9942ae1b",
     "inputs/networks.json": "e22e48527646dbc53f8385da751ff95efccf7d4d40c2e84c7271e7fd2d3e9e2e",
     "inputs/poai-devnet-attesters.json": "860512a6f48672ebed5cdf1b5174bdc9a17d73b369eaffa20bd9019df68c7973",
-    "inputs/poai-params/hanzo-genesis-addresses.json": "3c3616fe2d6ac9858c8df54248d49d126bf8e94fc22c2c0e44912b4128aa8797",
-    "inputs/poai-params/hanzo-genesis-state.json": "404b9deee11b268ec6d560b7cb188dcc1fbb5a91a32c8b875cdafebc429f5fa7",
+    "inputs/poai-params/hanzo-genesis-addresses-36962.json": "363974c2477ac1a9879093ca9c6ce0fdfd49010fa1297aadf99af2d40a430685",
+    "inputs/poai-params/hanzo-genesis-addresses-36963.json": "17d0735ccc3a5564f1ddaf972c112e015e17d104d99c34b91b3b886357bab06e",
+    "inputs/poai-params/hanzo-genesis-addresses-36964.json": "8c40eff5a48f3a2e8f51df924531fcb1fad1d6f87129d1cfb0db09532440268b",
+    "inputs/poai-params/hanzo-genesis-state-36962.json": "4d829733f4a46b14219f8542205d178518d9cac42b57be2518edea1b1a8624aa",
+    "inputs/poai-params/hanzo-genesis-state-36963.json": "7725bb46aeec42a603cdb56128044245ddb9fc5818c98c37700c6e140ce8b0ad",
+    "inputs/poai-params/hanzo-genesis-state-36964.json": "2d7932903dd6518d640c5c86440a9c083c239d9c10bf0f4c619631558ddec8f2",
     "inputs/poai-testnet-attesters.json": "6895945d71b2d1cb8af2740d82c9e50f020025e9d751da12cdd51631151e1fcf",
     "inputs/replay/attestations.json": "4469ae53d71d65c9f8f312417cd436f38658e73620d4e5bf8f5c648ccfca0775",
     "inputs/replay/genesis-fragment.json": "bb923a661500e187a5ade69b8c6f63b9ba5724368c87523a1c8c6f955a2f199f",
     "inputs/replay/summary.json": "0fdbb9bb47702d93ae70cc57155fe26a96aeca4dd4a891f428476b5697b41a35",
-    "inputs/source.json": "4b98ac482789898312d186ef44286d7e21c9a4fa7f9379629cdc5f5066d9b3dc"
+    "inputs/source.json": "6696a1c7109ff85f4278781fbf80c8c06186eb04332a32b15e8f10ef56479035"
   },
   "networks": {
     "devnet": {
@@ -38,7 +42,7 @@
         },
         {
           "address": "0x65ab6ab13aa15cf5f6be54c8659ae458b00fc82f",
-          "purpose": "governance predeploy AIMinter_WAI",
+          "purpose": "governance predeploy GovMinter",
           "wei": "0"
         },
         {
@@ -49,6 +53,16 @@
         {
           "address": "0x97a6462572afbe1efb95e1ba45475b7417301621",
           "purpose": "governance predeploy Governor",
+          "wei": "0"
+        },
+        {
+          "address": "0xa9936cb5a71838a2f1f4291434be2d088e7abd02",
+          "purpose": "governance predeploy GenesisClaim",
+          "wei": "0"
+        },
+        {
+          "address": "0xade1b3e804edb730fa8fba26e1921dd11821560c",
+          "purpose": "governance predeploy Guardian",
           "wei": "0"
         },
         {
@@ -84,8 +98,10 @@
       ],
       "chainId": 36964,
       "file": "chain/genesis/devnet.json",
+      "genesisHash": "0x46539ea21709cc3650d6fa58989ebc430c4ae01f42ae78dc2ed75163e6d9819d",
       "networkId": 36964,
-      "sha256": "93949ded89ed3058953397e91fd0c80e98f2d4d14e8dcb302e33e5512344d423",
+      "sha256": "75740afcd03b70a1ed855fac56f564728499ef947a03ff4c2cfe281bc67b7abd",
+      "stateRoot": "0xc52174f3e6be01eac53f157936011fa8858d3b10a219730754235800b93afa9a",
       "supply": {
         "claimsRoot": "0xc08cb4d9c8ca3b2a39f3f71a4765a41caa598c94c9ca9a46494a73e560aa40dc",
         "epochsRoot": "0xb30fc404a7e4dcad9bb11244885220f42eac6a78143d240148d7d22dfe7dd4c6",
@@ -134,7 +150,7 @@
         },
         {
           "address": "0x65ab6ab13aa15cf5f6be54c8659ae458b00fc82f",
-          "purpose": "governance predeploy AIMinter_WAI",
+          "purpose": "governance predeploy GovMinter",
           "wei": "0"
         },
         {
@@ -145,6 +161,16 @@
         {
           "address": "0x97a6462572afbe1efb95e1ba45475b7417301621",
           "purpose": "governance predeploy Governor",
+          "wei": "0"
+        },
+        {
+          "address": "0xa9936cb5a71838a2f1f4291434be2d088e7abd02",
+          "purpose": "governance predeploy GenesisClaim",
+          "wei": "0"
+        },
+        {
+          "address": "0xade1b3e804edb730fa8fba26e1921dd11821560c",
+          "purpose": "governance predeploy Guardian",
           "wei": "0"
         },
         {
@@ -180,8 +206,10 @@
       ],
       "chainId": 36962,
       "file": "chain/genesis/testnet.json",
+      "genesisHash": "0xf350b5b449c4754c8e91c8413500e589671c0bfec18bda79337b52a4f9a781a9",
       "networkId": 36962,
-      "sha256": "fb0d69a514fe5f1ff3d1f14aeb9cbd9c7ff01d72106d73d84b70746e53969b4b",
+      "sha256": "d7c3ac6e3d8819e81de84eb29947de00bebf9e6379f76e5972b6ed4b3d894ec5",
+      "stateRoot": "0x675c9dc638232b26e94186d4037407a57509f2f9dbf4b4445ed6cc75dafc8bf8",
       "supply": {
         "claimsRoot": "0xc08cb4d9c8ca3b2a39f3f71a4765a41caa598c94c9ca9a46494a73e560aa40dc",
         "epochsRoot": "0xb30fc404a7e4dcad9bb11244885220f42eac6a78143d240148d7d22dfe7dd4c6",
