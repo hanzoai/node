@@ -11,11 +11,13 @@
 use alloy_primitives::{keccak256, U256};
 use sha3::{Digest, Sha3_256};
 
-/// Version byte of the record and params encodings.
+/// Version byte of the params encoding.
 pub const VERSION: u8 = 1;
+/// Version byte of the record encoding: 2 adds the fee.
+pub const RECORD_VERSION: u8 = 2;
 /// Fixed encoded length of a [`Record`].
 pub const RECORD_SIZE: usize =
-    1 + 32 + 8 + 20 + 20 + 1 + 4 + 4 + 4 + 4 + 8 + 8 + 32 + 32 + 32 + 8 + 8 + 8 + 8;
+    1 + 32 + 8 + 20 + 20 + 1 + 4 + 4 + 4 + 4 + 8 + 8 + 32 + 32 + 32 + 32 + 8 + 8 + 8 + 8;
 /// Fixed encoded length of [`Params`].
 pub const PARAMS_SIZE: usize = 1 + 8 + 32 + 1 + 2 + 2 + 8 + 4 + 8 + 8;
 /// Fixed encoded length of an [`AnchorAttestation`].
@@ -24,7 +26,7 @@ pub const ANCHOR_ATTESTATION_SIZE: usize = 8 + 4 + 32 + 8 + 4 + 4 + 32 + 32;
 pub const BPS: u32 = 10_000;
 
 const DOMAIN_CLAIM: &[u8] = b"lux/poai/claim/v1";
-const DOMAIN_RECORD: &[u8] = b"lux/poai/record/v1";
+const DOMAIN_RECORD: &[u8] = b"lux/poai/record/v2";
 
 /// Governance bounds. A vote may move a parameter anywhere inside them.
 pub const MIN_ERA_SECONDS: u64 = 365 * 24 * 3600;
@@ -61,6 +63,8 @@ pub enum Error {
     Record,
     /// `poai: record violates the schedule`.
     RecordFields,
+    /// `poai: fee burned is below the emission it earns`.
+    Fee,
     /// `poai: malformed or inadmissible genesis anchor`.
     Anchor,
 }
@@ -71,6 +75,7 @@ impl core::fmt::Display for Error {
             Error::Params => "poai: parameters out of bounds",
             Error::Record => "poai: malformed record",
             Error::RecordFields => "poai: record violates the schedule",
+            Error::Fee => "poai: fee burned is below the emission it earns",
             Error::Anchor => "poai: malformed or inadmissible genesis anchor",
         })
     }
@@ -261,6 +266,8 @@ pub struct Record {
     pub epoch_work: u64,
     pub epoch_budget: U256,
     pub gross: U256,
+    /// $AI the A-chain burned for this claim's requests; at least `gross`.
+    pub fee: U256,
     pub cumulative_after: U256,
     pub params_epoch: u64,
     pub seq: u64,
@@ -277,7 +284,7 @@ impl Record {
             b[o..o + bytes.len()].copy_from_slice(bytes);
             o += bytes.len();
         };
-        put(&[VERSION]);
+        put(&[RECORD_VERSION]);
         put(&self.claim_id);
         put(&self.dest_chain.to_be_bytes());
         put(&self.user);
@@ -291,6 +298,7 @@ impl Record {
         put(&self.epoch_work.to_be_bytes());
         put(&self.epoch_budget.to_be_bytes::<32>());
         put(&self.gross.to_be_bytes::<32>());
+        put(&self.fee.to_be_bytes::<32>());
         put(&self.cumulative_after.to_be_bytes::<32>());
         put(&self.params_epoch.to_be_bytes());
         put(&self.seq.to_be_bytes());
@@ -301,7 +309,7 @@ impl Record {
 
     /// Strict decode: exact length, known version, nothing trailing.
     pub fn unmarshal(b: &[u8]) -> Result<Self, Error> {
-        if b.len() != RECORD_SIZE || b[0] != VERSION {
+        if b.len() != RECORD_SIZE || b[0] != RECORD_VERSION {
             return Err(Error::Record);
         }
         let mut o = 1;
@@ -324,6 +332,7 @@ impl Record {
             epoch_work: be64(take(8)),
             epoch_budget: U256::from_be_slice(take(32)),
             gross: U256::from_be_slice(take(32)),
+            fee: U256::from_be_slice(take(32)),
             cumulative_after: U256::from_be_slice(take(32)),
             params_epoch: be64(take(8)),
             seq: be64(take(8)),
@@ -369,6 +378,11 @@ impl Record {
         }
         if self.cumulative_after < self.gross || self.cumulative_after > budget {
             return Err(Error::RecordFields);
+        }
+        // The fee burned covers the emission earned, so emission is a rebate on
+        // paid compute and never a subsidy.
+        if self.fee < self.gross {
+            return Err(Error::Fee);
         }
         Ok(())
     }
@@ -575,7 +589,7 @@ mod tests {
 
     #[test]
     fn the_sizes_are_the_wire_sizes() {
-        assert_eq!(RECORD_SIZE, 242);
+        assert_eq!(RECORD_SIZE, 274);
         assert_eq!(PARAMS_SIZE, 74);
         assert_eq!(ANCHOR_ATTESTATION_SIZE, 124);
     }
@@ -598,6 +612,7 @@ mod tests {
             epoch_work: 80,
             epoch_budget: budget,
             gross: g,
+            fee: g,
             cumulative_after: g,
             params_epoch: 1,
             seq: 1,

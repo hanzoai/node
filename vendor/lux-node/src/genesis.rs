@@ -172,9 +172,7 @@ fn entries(list: &Doc) -> Result<Vec<(String, Address, u64, &Doc)>, String> {
         if !on {
             return Err(format!("{key} at {at}: disabling a precompile is not run here"));
         }
-        if address != lux_evm::poai::ADDRESS
-            && !lux_evm::precompile::MODULES.iter().any(|m| m.address == address)
-        {
+        if !runs(&address) {
             return Err(format!("{key} at {at}: a precompile this node does not run"));
         }
         out.push((key.to_string(), address, at, config));
@@ -191,12 +189,19 @@ pub fn refused(genesis: &Genesis) -> Vec<String> {
     genesis
         .activations
         .iter()
-        .filter(|a| {
-            a.address != lux_evm::poai::ADDRESS
-                && !lux_evm::precompile::MODULES.iter().any(|m| m.address == a.address)
-        })
+        .filter(|a| !runs(&a.address))
         .map(|a| format!("{} {} from {}", name_of(&a.address), a.address, a.at))
         .collect()
+}
+
+/// Whether lux-evm runs the precompile at `address`: Proof-of-AI, a BLS12-381
+/// module, or the ML-DSA verifier.
+fn runs(address: &Address) -> bool {
+    *address == lux_evm::poai::ADDRESS
+        || lux_evm::precompile::MODULES
+            .iter()
+            .chain(lux_evm::precompile::LATTICE)
+            .any(|m| &m.address == address)
 }
 
 /// The name luxd registers the precompile at `address` under.
@@ -1018,6 +1023,43 @@ mod tests {
         );
         let zoo = parse(&zoo).expect("zoo");
         assert_eq!((zoo.chain.shanghai, zoo.chain.cancun), (Some(0), Some(253_399_622_400)));
+    }
+
+    #[test]
+    fn the_ml_dsa_verifier_turns_on_from_its_config_key() {
+        let with = |config: &str| {
+            LIVE.replace(
+                "\"config\": {\"chainId\": 36963, \"shanghaiTime\": 0, \"cancunTime\": 0}",
+                &format!("\"config\": {config}"),
+            )
+        };
+        let mldsa = lux_evm::mldsa::ADDRESS;
+        let at = |g: &Genesis| g.activations.iter().find(|a| a.address == mldsa).map(|a| a.at);
+        for chain in [36962, 36963, 36964] {
+            let on = parse(&with(&format!(
+                "{{\"chainId\":{chain},\"durangoTimestamp\":0,\"mldsaConfig\":{{\"blockTimestamp\":0}},\"quasarTimestamp\":0}}"
+            )))
+            .expect("a Hanzo chain config");
+            assert_eq!(at(&on), Some(0));
+            assert!(
+                !refused(&on).iter().any(|r| r.contains("mldsaConfig")),
+                "the verifier is run, not refused"
+            );
+            // Absent: nothing installed, nothing refused. A key luxd does not
+            // register is not a precompile config and is read as nothing.
+            for body in [
+                format!("{{\"chainId\":{chain},\"durangoTimestamp\":0,\"quasarTimestamp\":0}}"),
+                format!("{{\"chainId\":{chain},\"durangoTimestamp\":0,\"unknownConfig\":{{\"blockTimestamp\":0}},\"quasarTimestamp\":0}}"),
+            ] {
+                assert_eq!(at(&parse(&with(&body)).expect("parses")), None);
+            }
+        }
+        let mut g =
+            parse(&with("{\"chainId\":36963,\"durangoTimestamp\":0,\"quasarTimestamp\":0}"))
+                .expect("parses");
+        upgrade(&mut g, r#"{"precompileUpgrades":[{"mldsaConfig":{"blockTimestamp":5}}]}"#)
+            .expect("an upgrade turns it on");
+        assert_eq!(at(&g), Some(5));
     }
 
     fn ai(extra: &str) -> String {

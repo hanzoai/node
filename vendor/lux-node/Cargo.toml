@@ -1,6 +1,6 @@
 [package]
 name = "lux-node"
-version = "0.2.9"
+version = "0.2.11"
 edition = "2021"
 description = "A running Lux consensus node in Rust — a validator mesh over ZAP, driving the finality rule"
 license-file = "LICENSE"
@@ -34,7 +34,7 @@ blst = "0.3"
 # node is: two nodes on one network resolve the same one or they do not agree
 # about what a block means. A pin is also what lets a downstream network take
 # this crate as a dependency instead of a path.
-lux-evm = { git = "ssh://git@github.com/lux-rs/evm.git", tag = "v0.1.10" }
+lux-evm = { git = "ssh://git@github.com/lux-rs/evm.git", tag = "v0.1.12" }
 
 # The encodings a chain is defined over, named here so this crate can say
 # `Address` and `B256` without going through the EVM for them.

@@ -44,8 +44,8 @@
 //! marker Go writes (`ApplyPrecompileActivations`, luxfi/evm
 //! core/state_processor_ext.go:29-119: nonce 1 and one code byte), at the
 //! genesis when the time is not after it. From then on Go answers calls there
-//! with the precompile; this crate answers the BLS12-381 [`MODULES`] and
-//! REFUSES every other one: a transaction that reaches it cannot be in a
+//! with the precompile; this crate answers the BLS12-381 [`MODULES`], the ML-DSA
+//! verifier ([`LATTICE`]) and Proof-of-AI, and REFUSES every other one: a transaction that reaches it cannot be in a
 //! block here, where running the marker byte as code would answer something
 //! Go does not.
 //!
@@ -67,6 +67,7 @@ use revm::precompile::bls12_381_utils::msm_required_gas;
 use revm::precompile::{PrecompileError, PrecompileId};
 use revm::primitives::{address, hardfork::SpecId, Address, Bytes, U256};
 
+use crate::mldsa;
 use crate::poai;
 use crate::state::{Account, World};
 
@@ -320,6 +321,13 @@ pub const MODULES: &[Module] = &[
     },
 ];
 
+/// The modules a chain turns on by a config key of its own and that no
+/// network's `upgrade.json` carries today: `mldsaConfig`, the ML-DSA verifier
+/// the Guardian calls. Served like [`MODULES`] where the chain has activated
+/// them, and nowhere else — a chain without the key has no code at the address,
+/// and a call there succeeds and returns nothing.
+pub const LATTICE: &[Module] = &[mldsa::MODULE];
+
 /// The address `n` sits at: twenty bytes, big-endian, left-padded with zeros.
 const fn at(n: u16) -> Address {
     let mut a = [0u8; 20];
@@ -513,7 +521,7 @@ impl Precompiles {
     pub fn new(spec: SpecId, profile: Profile) -> Self {
         Self {
             inner: EthPrecompiles::new(spec),
-            modules: MODULES.iter().collect(),
+            modules: MODULES.iter().chain(LATTICE).collect(),
             profile,
             refused: Vec::new(),
             poai: false,

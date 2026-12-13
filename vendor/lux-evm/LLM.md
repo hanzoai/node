@@ -9,6 +9,7 @@ names a block the way the network names it.
 - `src/rules.rs` — the four rules that make Lux not Ethereum, as one value.
 - `src/handler.rs` — those rules in the two places revm asks about them.
 - `src/gas.rs` — what a transaction owes before it runs.
+- `src/mldsa.rs` — the ML-DSA verify precompile at 0x…012202 (`mldsaConfig`): modes 0x44/0x65/0x87 and batch 0x10, FIPS 204 pure under context `lux-evm-precompile-mldsa-v1`, gas base(mode)+10/byte; RustCrypto `ml-dsa`.
 - `src/precompile.rs` — which precompile answers where, and at what price.
 - `src/state.rs` — the world the roots are taken over, kept as its tries.
 - `src/trie.rs` — a Merkle-Patricia trie whose nodes never change once made.

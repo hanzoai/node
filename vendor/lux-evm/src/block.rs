@@ -194,7 +194,13 @@ impl Env {
     pub fn refused(&self) -> Vec<Address> {
         self.actives()
             .into_iter()
-            .filter(|a| !precompile::MODULES.iter().any(|m| &m.address == a) && *a != poai::ADDRESS)
+            .filter(|a| {
+                !precompile::MODULES
+                    .iter()
+                    .chain(precompile::LATTICE)
+                    .any(|m| &m.address == a)
+                    && *a != poai::ADDRESS
+            })
             .collect()
     }
 
@@ -2025,6 +2031,94 @@ mod tests {
             U256::from(128u64),
             "the G1 sum of two infinities"
         );
+    }
+
+    /// A transaction straight to the ML-DSA precompile carrying `data`.
+    fn mldsa_call(world: &World, env: &Env, data: Vec<u8>) -> ExecutionResult {
+        call(
+            world.clone(),
+            env,
+            TxEnv::builder()
+                .caller(who())
+                .kind(TxKind::Call(crate::mldsa::ADDRESS))
+                .data(Bytes::from(data))
+                .gas_limit(1_000_000)
+                .nonce(0)
+                .chain_id(None)
+                .build_fill(),
+        )
+        .expect("runs")
+    }
+
+    #[test]
+    fn mldsa_answers_only_once_turned_on() {
+        // `mldsaConfig.blockTimestamp`: absent installs nothing, so a call is
+        // to an address with no code and succeeds with no output; present at
+        // zero, or at a time the block has reached, installs the precompile.
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/vectors/mldsa65_guardian_selftest.json"
+        ))
+        .expect("json");
+        let hex = |k: &str| alloy_primitives::hex::decode(v[k].as_str().unwrap()).unwrap();
+        let mut input = vec![0x65];
+        input.extend(hex("publicKey"));
+        input.extend([0u8; 31]);
+        input.push(32);
+        input.extend(hex("signature"));
+        input.extend(hex("message"));
+
+        let (world, _parent, env, _) = chain();
+        let at = |t: Option<u64>| Env {
+            poai: None,
+            activations: t
+                .map(|at| Activation {
+                    address: crate::mldsa::ADDRESS,
+                    at,
+                })
+                .into_iter()
+                .collect(),
+            ..env.clone()
+        };
+
+        for (name, env) in [
+            ("absent", at(None)),
+            ("not yet", at(Some(env.timestamp + 1))),
+        ] {
+            let out = mldsa_call(&world, &env, input.clone());
+            assert!(out.is_success(), "{name}: {out:?}");
+            assert!(out.into_output().unwrap_or_default().is_empty(), "{name}");
+        }
+
+        for t in [0, env.timestamp] {
+            let on = at(Some(t));
+            let out = mldsa_call(&world, &on, input.clone());
+            assert!(out.is_success(), "{t}: {out:?}");
+            assert!(out.gas_used() >= 100_320, "the precompile is paid for");
+            assert_eq!(word(out), U256::from(1u64), "the Guardian vector verifies");
+
+            let mut bad = input.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert_eq!(word(mldsa_call(&world, &on, bad)), U256::ZERO);
+
+            // A malformed frame fails the call rather than answering 0.
+            let short = mldsa_call(&world, &on, input[..input.len() - 1].to_vec());
+            assert!(!short.is_success(), "{short:?}");
+        }
+
+        // Called from a contract, as the Guardian does: STATICCALL with no
+        // input succeeds where nothing is installed and fails where the
+        // precompile refuses it.
+        let mut w = world.clone();
+        install(
+            &mut w,
+            PROBE,
+            vec![
+                0x5f, 0x5f, 0x5f, 0x5f, 0x62, 0x01, 0x22, 0x02, 0x5a, 0xfa, 0x5f, 0x52, 0x60, 0x20,
+                0x5f, 0xf3,
+            ],
+        );
+        assert_eq!(word(run_at(w.clone(), &at(None), PROBE)), U256::from(1u64));
+        assert_eq!(word(run_at(w, &at(Some(0)), PROBE)), U256::ZERO);
     }
 
     #[test]
