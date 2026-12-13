@@ -148,15 +148,36 @@ pub struct LocalResearchRun {
     pub measures: Vec<MeasureEntry>,
     pub artifacts: Vec<ArtifactDigest>,
     pub cloud_synced: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub queue_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub program: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub study_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub dataset: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ExecuteResearchReq {
     pub id: Option<String>,
     pub hypothesis_id: Option<String>,
     pub candidate_id: Option<String>,
+    pub queue_id: Option<String>,
+    pub program: Option<String>,
+    pub study_id: Option<String>,
+    pub model: Option<String>,
+    pub dataset: Option<Value>,
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub uses_served_endpoint: bool,
+    #[serde(default)]
+    pub exclusive_gpu: bool,
+    pub params: Option<Value>,
     pub benchmark: String,
     #[serde(default = "default_split")]
     pub split: String,
@@ -499,6 +520,11 @@ impl Research {
             measures: Vec::new(),
             artifacts: Vec::new(),
             cloud_synced: false,
+            queue_id: req.queue_id.clone(),
+            program: req.program.clone().or_else(|| req.project.clone()),
+            study_id: req.study_id.clone(),
+            model: req.model.clone(),
+            dataset: req.dataset.clone(),
             error: None,
         };
         self.reserve_run(&record)?;
@@ -508,8 +534,11 @@ impl Research {
             &format!("{} ({sandbox_kind}) on {benchmark}", record.id),
         );
 
+        let extra_env = build_research_env(&req, &benchmark);
         let t0 = Instant::now();
-        let exec_outcome = run_command_bounded(&workspace, &command, vm_bin.as_deref(), max_secs).await;
+        let exec_outcome =
+            run_command_bounded(&workspace, &command, vm_bin.as_deref(), max_secs, &extra_env)
+                .await;
         let duration_ms = t0.elapsed().as_millis() as u64;
         let ended_str = rfc3339_utc(now_secs());
 
@@ -734,27 +763,85 @@ fn select_research_runtime(
     }
 }
 
+fn build_research_env(req: &ExecuteResearchReq, benchmark: &str) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    env.push(("HANZO_RESEARCH_BENCHMARK".into(), benchmark.to_string()));
+    env.push(("HANZO_RESEARCH_SPLIT".into(), req.split.trim().to_string()));
+    if let Some(q) = req.queue_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        env.push(("HANZO_RESEARCH_QUEUE_ID".into(), q.trim().to_string()));
+    }
+    if let Some(p) = req
+        .program
+        .as_deref()
+        .or(req.project.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        env.push(("HANZO_RESEARCH_PROGRAM".into(), p.trim().to_string()));
+        env.push(("HANZO_RESEARCH_PROJECT".into(), p.trim().to_string()));
+    }
+    if let Some(s) = req.study_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        env.push(("HANZO_RESEARCH_STUDY_ID".into(), s.trim().to_string()));
+    }
+    if let Some(m) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
+        env.push(("HANZO_RESEARCH_MODEL".into(), m.trim().to_string()));
+    }
+    if let Some(pr) = req.priority.as_deref().filter(|s| !s.trim().is_empty()) {
+        env.push(("HANZO_RESEARCH_PRIORITY".into(), pr.trim().to_string()));
+    }
+    if let Some(ds) = &req.dataset {
+        if let Some(uri) = ds
+            .as_str()
+            .or_else(|| ds.get("uri").and_then(Value::as_str))
+            .or_else(|| ds.get("name").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+        {
+            env.push(("HANZO_RESEARCH_DATASET".into(), uri.trim().to_string()));
+        }
+        if let Ok(raw) = serde_json::to_string(ds) {
+            env.push(("HANZO_RESEARCH_DATASET_JSON".into(), raw));
+        }
+    }
+    if let Some(params) = &req.params {
+        if let Ok(raw) = serde_json::to_string(params) {
+            env.push(("HANZO_RESEARCH_PARAMS_JSON".into(), raw));
+        }
+    }
+    if req.uses_served_endpoint && std::env::var_os("OPENAI_BASE_URL").is_none() {
+        let port = crate::engine::config()
+            .get("engine")
+            .and_then(|c| c.get("port"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(36900);
+        env.push((
+            "OPENAI_BASE_URL".into(),
+            format!("http://127.0.0.1:{port}/v1"),
+        ));
+    }
+    env
+}
+
 async fn run_command_bounded(
     workspace: &Path,
     command: &str,
     vm_bin: Option<&Path>,
     max_secs: u64,
+    extra_env: &[(String, String)],
 ) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
     if let Some(vm) = vm_bin {
-        let vm_try = tokio::time::timeout(
-            Duration::from_secs(max_secs),
-            proc::bg_tokio_cmd(vm)
-                .arg("exec")
-                .arg("--workdir")
-                .arg(workspace)
-                .arg("--")
-                .arg("sh")
-                .arg("-lc")
-                .arg(command)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
+        let mut vm_cmd = proc::bg_tokio_cmd(vm);
+        vm_cmd
+            .arg("exec")
+            .arg("--workdir")
+            .arg(workspace)
+            .arg("--")
+            .arg("sh")
+            .arg("-lc")
+            .arg(command)
+            .kill_on_drop(true);
+        for (k, v) in extra_env {
+            vm_cmd.env(k, v);
+        }
+        let vm_try = tokio::time::timeout(Duration::from_secs(max_secs), vm_cmd.output()).await;
         match vm_try {
             Ok(Ok(out)) if out.status.code() != Some(2) => {
                 let code = out.status.code().unwrap_or(1);
@@ -784,6 +871,9 @@ async fn run_command_bounded(
         c
     };
     cmd.current_dir(workspace).kill_on_drop(true);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
 
     match tokio::time::timeout(Duration::from_secs(max_secs), cmd.output()).await {
         Ok(Ok(out)) => {
@@ -921,6 +1011,21 @@ fn sync_to_cloud(
     if let Some(c) = &run.candidate_id {
         notes.push_str(&format!(" candidate_id={c}"));
     }
+    if let Some(q) = &run.queue_id {
+        notes.push_str(&format!(" queue_id={q}"));
+    }
+    if let Some(m) = &run.model {
+        notes.push_str(&format!(" model={m}"));
+    }
+    if let Some(ds) = &run.dataset {
+        if let Some(uri) = ds
+            .as_str()
+            .or_else(|| ds.get("uri").and_then(Value::as_str))
+            .or_else(|| ds.get("name").and_then(Value::as_str))
+        {
+            notes.push_str(&format!(" dataset={uri}"));
+        }
+    }
     let facts_digest = run
         .artifacts
         .first()
@@ -1036,7 +1141,7 @@ mod tests {
     async fn missing_vm_never_executes_on_host() {
         let dir = tempfile::tempdir().unwrap();
         let vm = dir.path().join("missing-hanzo-vm");
-        let result = run_command_bounded(dir.path(), "echo unsafe > host-executed", Some(&vm), 5).await;
+        let result = run_command_bounded(dir.path(), "echo unsafe > host-executed", Some(&vm), 5, &[]).await;
         assert!(result.is_err());
         assert!(!dir.path().join("host-executed").exists());
     }
@@ -1091,6 +1196,7 @@ mod tests {
                     cloud_api: Some(format!("http://{addr}")),
                     project: Some("do-lab".into()),
                     sync_cloud: true,
+                    ..Default::default()
                 },
                 Some("test-bearer-token".into()),
             )
@@ -1137,6 +1243,7 @@ mod tests {
                 cloud_api: None,
                 project: None,
                 sync_cloud: false,
+                ..Default::default()
             },
             None,
         ).await;
@@ -1164,6 +1271,7 @@ mod tests {
                     cloud_api: None,
                     project: None,
                     sync_cloud: false,
+                    ..Default::default()
                 },
                 None,
             )
@@ -1171,5 +1279,36 @@ mod tests {
             .unwrap();
         assert_eq!(timed_out.status, "faulted");
         assert!(timed_out.error.as_deref().unwrap_or("").contains("budget exceeded"));
+
+        // Verify dataset / model / program env propagation on research runs.
+        let ds_run = reopened
+            .execute(
+                "alice",
+                ExecuteResearchReq {
+                    id: Some("exp-dataset-env".into()),
+                    benchmark: "custom-ds-eval".into(),
+                    split: "validation".into(),
+                    system: "dgx-hanzod".into(),
+                    queue_id: Some("q-99".into()),
+                    program: Some("zen7-evals".into()),
+                    study_id: Some("st-1".into()),
+                    model: Some("zen7-mini".into()),
+                    dataset: Some(json!({ "uri": "hf://zenlm/eval-suite", "split": "validation" })),
+                    params: Some(json!({ "max_samples": 25 })),
+                    uses_served_endpoint: true,
+                    command: "printf '%s|%s|%s|%s' \"$HANZO_RESEARCH_QUEUE_ID\" \"$HANZO_RESEARCH_MODEL\" \"$HANZO_RESEARCH_DATASET\" \"$HANZO_RESEARCH_PROGRAM\" > env.txt".into(),
+                    artifact_paths: vec!["env.txt".into()],
+                    max_compute_seconds: Some(10),
+                    questions: Some(1),
+                    sandbox: Some("workspace".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ds_run.status, "complete");
+        let env_txt = std::fs::read_to_string(Path::new(&ds_run.workspace).join("env.txt")).unwrap();
+        assert_eq!(env_txt, "q-99|zen7-mini|hf://zenlm/eval-suite|zen7-evals");
     }
 }

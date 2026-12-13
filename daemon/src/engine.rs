@@ -45,7 +45,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -288,9 +288,12 @@ pub struct Engine {
     child_pid: StdMutex<Option<u32>>,
     port: StdMutex<Option<u16>>,
     active_model: StdMutex<Option<String>>,
+    active_models: StdMutex<Vec<String>>,
     daemon_started: Instant,
     engine_started: StdMutex<Option<Instant>>,
     last_used: StdMutex<Instant>,
+    inflight_consumer_requests: AtomicUsize,
+    last_consumer_activity_epoch_ms: AtomicU64,
     reaper_active: StdMutex<bool>,
     logs: Arc<LogBuffer>,
     metrics: LocalMetrics,
@@ -335,9 +338,12 @@ impl Engine {
             child_pid: StdMutex::new(None),
             port: StdMutex::new(None),
             active_model: StdMutex::new(None),
+            active_models: StdMutex::new(Vec::new()),
             daemon_started: Instant::now(),
             engine_started: StdMutex::new(None),
             last_used: StdMutex::new(Instant::now()),
+            inflight_consumer_requests: AtomicUsize::new(0),
+            last_consumer_activity_epoch_ms: AtomicU64::new(0),
             reaper_active: StdMutex::new(false),
             logs,
             metrics: LocalMetrics::default(),
@@ -401,6 +407,7 @@ impl Engine {
             *self.port.lock().unwrap() = None;
             *self.child_pid.lock().unwrap() = None;
             *self.active_model.lock().unwrap() = None;
+            self.active_models.lock().unwrap().clear();
             *self.engine_started.lock().unwrap() = None;
             *self.last_exit_code.lock().unwrap() = code;
             self.logs.push(
@@ -413,6 +420,44 @@ impl Engine {
 
     pub fn active_model_id(&self) -> Option<String> {
         self.active_model.lock().unwrap().clone()
+    }
+
+    pub fn active_models_list(&self) -> Vec<String> {
+        let list = self.active_models.lock().unwrap().clone();
+        if !list.is_empty() {
+            return list;
+        }
+        self.active_model_id().into_iter().collect()
+    }
+
+    pub fn inflight_consumer_requests(&self) -> usize {
+        self.inflight_consumer_requests.load(Ordering::Acquire)
+    }
+
+    pub fn secs_since_last_consumer_activity(&self) -> Option<u64> {
+        let last_ms = self.last_consumer_activity_epoch_ms.load(Ordering::Acquire);
+        if last_ms == 0 {
+            return None;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        Some(now_ms.saturating_sub(last_ms) / 1000)
+    }
+
+    pub(crate) fn enter_consumer_request(&self) -> ConsumerRequestGuard<'_> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        self.inflight_consumer_requests.fetch_add(1, Ordering::AcqRel);
+        self.last_consumer_activity_epoch_ms
+            .store(now_ms, Ordering::Release);
+        ConsumerRequestGuard {
+            count: &self.inflight_consumer_requests,
+            last_ms: &self.last_consumer_activity_epoch_ms,
+        }
     }
 
     /// Touch activity timestamp so the idle reaper delays unload.
@@ -597,59 +642,122 @@ impl Engine {
             }
         }
 
-        let spec = match spec_override {
-            Some(s) => s,
-            None => self.resolve_launch_spec(model_hint).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "no compatible local model found; pull one via POST /v1/engine/catalog/pull or place weights in /data/models",
-                )
-            })?,
-        };
-        if !skip_pin_check {
-            if let Err(err) = crate::memory_admission::check_spawn_admission(
-                spec.id(),
-                spec.estimated_weights_bytes(),
-            ) {
-                self.logs
-                    .push("ERROR", format!("unified-memory admission denied: {err}"));
-                return Err(err);
-            }
-        }
-
-        let bind_host = if skip_pin_check {
-            "127.0.0.1"
-        } else {
-            ecfg.get("bind_host")
+        let config_file = if !skip_pin_check && spec_override.is_none() {
+            ecfg.get("config_file")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("127.0.0.1")
-        };
-        let port = if skip_pin_check {
-            proc::free_port()?
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
         } else {
-            match ecfg
-                .get("port")
-                .and_then(|v| v.as_u64())
-                .and_then(|p| u16::try_from(p).ok())
-                .filter(|&p| p > 0)
-            {
-                Some(cfg_port) => cfg_port,
-                None => proc::free_port()?,
-            }
+            None
         };
-        let launch_args = spec.args(bind_host, port, &ecfg);
+
+        let (spec, spec_label, is_llm_probe, launch_args, bind_host, port) = if let Some(cfg_path) =
+            config_file
+        {
+            let parsed_port = parse_toml_server_port(&cfg_path);
+            let port = if skip_pin_check {
+                proc::free_port()?
+            } else {
+                parsed_port
+                    .or_else(|| {
+                        ecfg.get("port")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|p| u16::try_from(p).ok())
+                            .filter(|&p| p > 0)
+                    })
+                    .unwrap_or(DEFAULT_ENGINE_PORT)
+            };
+            let bind_host = ecfg
+                .get("bind_host")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("127.0.0.1");
+            let est_bytes = ecfg
+                .get("estimated_weights_bytes")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(48 * 1024 * 1024 * 1024);
+            if !skip_pin_check {
+                if let Err(err) =
+                    crate::memory_admission::check_spawn_admission("zen7-multi-model", est_bytes)
+                {
+                    self.logs
+                        .push("ERROR", format!("unified-memory admission denied: {err}"));
+                    return Err(err);
+                }
+            }
+            let args = vec![
+                "from-config".to_string(),
+                "-f".to_string(),
+                cfg_path.to_string_lossy().to_string(),
+            ];
+            let label = ecfg
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("zen7")
+                .to_string();
+            (None, label, true, args, bind_host, port)
+        } else {
+            let spec = match spec_override {
+                Some(s) => s,
+                None => self.resolve_launch_spec(model_hint).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "no compatible local model found; pull one via POST /v1/engine/catalog/pull or place weights in /data/models",
+                    )
+                })?,
+            };
+            if !skip_pin_check {
+                if let Err(err) = crate::memory_admission::check_spawn_admission(
+                    spec.id(),
+                    spec.estimated_weights_bytes(),
+                ) {
+                    self.logs
+                        .push("ERROR", format!("unified-memory admission denied: {err}"));
+                    return Err(err);
+                }
+            }
+
+            let bind_host = if skip_pin_check {
+                "127.0.0.1"
+            } else {
+                ecfg.get("bind_host")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("127.0.0.1")
+            };
+            let port = if skip_pin_check {
+                proc::free_port()?
+            } else {
+                match ecfg
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0)
+                {
+                    Some(cfg_port) => cfg_port,
+                    None => proc::free_port()?,
+                }
+            };
+            let launch_args = spec.args(bind_host, port, &ecfg);
+            let id = spec.id().to_string();
+            let is_llm = spec.is_llm();
+            (Some(spec), id, is_llm, launch_args, bind_host, port)
+        };
+        let _ = spec;
         let probe_generation = ecfg
             .get("generation_probe")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         self.logs.push(
             "INFO",
-            format!(
-                "starting hanzo-engine on {bind_host}:{port} with model `{}`",
-                spec.id()
-            ),
+            format!("starting hanzo-engine on {bind_host}:{port} with model `{spec_label}`"),
         );
 
         let home = dirs::home_dir().unwrap_or_default();
@@ -790,7 +898,7 @@ impl Engine {
                     }
                 }
             }
-            if verify_generation_ready(port, spec.is_llm(), probe_generation).await {
+            if verify_generation_ready(port, is_llm_probe, probe_generation).await {
                 if self.epoch.load(Ordering::Acquire) != my_epoch {
                     cancelled = true;
                     break;
@@ -844,17 +952,29 @@ impl Engine {
             ));
         }
 
+        let live_models = fetch_live_model_ids(port).await;
+        let primary_label = if live_models.iter().any(|m| m == &spec_label) || live_models.is_empty()
+        {
+            spec_label.clone()
+        } else {
+            live_models.first().cloned().unwrap_or_else(|| spec_label.clone())
+        };
         *self.port.lock().unwrap() = Some(port);
         *self.child_pid.lock().unwrap() = pid;
         *self.launch_hint.lock().unwrap() = model_hint.map(str::to_owned);
-        *self.active_model.lock().unwrap() = Some(spec.id().to_string());
+        *self.active_model.lock().unwrap() = Some(primary_label.clone());
+        *self.active_models.lock().unwrap() = if live_models.is_empty() {
+            vec![primary_label.clone()]
+        } else {
+            live_models
+        };
         *self.engine_started.lock().unwrap() = Some(Instant::now());
         *self.last_used.lock().unwrap() = Instant::now();
         self.logs.push(
             "INFO",
             format!(
                 "hanzo-engine ready on {bind_host}:{port} serving `{}` (generation={gen})",
-                spec.id()
+                self.active_models_list().join(", ")
             ),
         );
         Ok(port)
@@ -880,6 +1000,10 @@ impl Engine {
         }
         if let Some(port) = probe_standalone_engine().await {
             self.touch();
+            let live = fetch_live_model_ids(port).await;
+            if !live.is_empty() {
+                *self.active_models.lock().unwrap() = live;
+            }
             return Ok(port);
         }
         self.start_auto(model_hint).await
@@ -928,6 +1052,7 @@ impl Engine {
         *self.port.lock().unwrap() = None;
         *self.child_pid.lock().unwrap() = None;
         *self.active_model.lock().unwrap() = None;
+        self.active_models.lock().unwrap().clear();
         *self.engine_started.lock().unwrap() = None;
         if let Some(mut c) = self.child.lock().await.take() {
             self.logs.push(
@@ -1114,16 +1239,47 @@ impl Engine {
         false
     }
 
-    /// Rewrite `"model"` in a JSON inference payload to `active_model_id` when the caller asked
-    /// for a Zen7 alias (`zen7`, `zen7-coder`, `zen7-cyber`, `default`).
+    /// Resolve an explicit model name from the currently co-resident models, before falling back
+    /// to Zen7 single-model alias collapse. Preserves distinct served IDs (`zen7`, `zen7-mini`,
+    /// `zen7-coder`, `zen7-cyber`) when loaded simultaneously in multi-model mode.
+    fn resolve_exact_loaded_model(&self, requested: &str) -> Option<String> {
+        let req_norm = requested.trim().to_ascii_lowercase();
+        let req_tail = req_norm
+            .strip_prefix("zenlm/")
+            .or_else(|| req_norm.strip_prefix("hanzo/"))
+            .unwrap_or(&req_norm);
+        let loaded = self.active_models_list();
+        for m in &loaded {
+            if m.eq_ignore_ascii_case(requested)
+                || m.eq_ignore_ascii_case(&req_norm)
+                || m.eq_ignore_ascii_case(req_tail)
+            {
+                return Some(m.clone());
+            }
+        }
+        None
+    }
+
+    /// Rewrite `"model"` in a JSON inference payload ONLY to its matching loaded model ID (never
+    /// collapsing `zen7-coder`/`zen7-cyber`/`zen7-mini` into `zen7` when that model is natively
+    /// co-resident).
     pub fn normalize_body_for_active(&self, body: Vec<u8>) -> Vec<u8> {
-        let Some(active) = self.active_model_id() else {
-            return body;
-        };
         let Ok(mut val) = serde_json::from_slice::<Value>(&body) else {
             return body;
         };
         let Some(req_m) = val.get("model").and_then(|v| v.as_str()) else {
+            return body;
+        };
+        if let Some(exact) = self.resolve_exact_loaded_model(req_m) {
+            if exact != req_m {
+                val["model"] = json!(exact);
+                if let Ok(encoded) = serde_json::to_vec(&val) {
+                    return encoded;
+                }
+            }
+            return body;
+        }
+        let Some(active) = self.active_model_id() else {
             return body;
         };
         if req_m != active && Self::matches_active_or_alias(&active, req_m) {
@@ -1152,7 +1308,12 @@ impl Engine {
             if let (Some(port), Some(active)) =
                 (self.refresh_liveness().await, self.active_model_id())
             {
-                if model_hint.map_or(true, |m| Self::matches_active_or_alias(&active, m)) {
+                let exact_match = model_hint
+                    .and_then(|m| self.resolve_exact_loaded_model(m))
+                    .is_some();
+                if exact_match
+                    || model_hint.map_or(true, |m| Self::matches_active_or_alias(&active, m))
+                {
                     self.touch();
                     return Ok((port, "hanzo-engine".into()));
                 }
@@ -1477,8 +1638,8 @@ impl Engine {
         // Build active_models array across native + running external runtimes (deduped by id).
         let mut active_models = Vec::new();
         let mut seen_active = HashSet::new();
-        if let Some(ref mid) = active_model {
-            let meta = local_list.iter().find(|m| &m.id == mid);
+        for mid in self.active_models_list() {
+            let meta = local_list.iter().find(|m| &m.id == &mid);
             seen_active.insert(mid.to_ascii_lowercase());
             active_models.push(json!({
                 "id": mid,
@@ -1522,7 +1683,7 @@ impl Engine {
         };
 
         let hanzo_port = runtimes::parse_loopback_port(&base_url).unwrap_or(3690);
-        let native_loaded: Vec<String> = active_model.clone().into_iter().collect();
+        let native_loaded = self.active_models_list();
         let mut all_runtimes = vec![runtimes::RuntimeStatus {
             id: "hanzo-engine".into(),
             name: "Hanzo Engine (Metal/Rust)".into(),
@@ -2099,7 +2260,16 @@ impl Engine {
             _ => {}
         }
 
-        // Inference / passthrough routes.
+        // Inference / passthrough routes. Track live consumer traffic so TasksWorker can
+        // yield GPU headroom immediately while keeping research workload probes non-blocking.
+        let is_research_workload = req.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("x-hanzo-workload") && v.trim().eq_ignore_ascii_case("research")
+        });
+        let _consumer_guard = if !is_research_workload && is_consumer_inference_path(&path) {
+            Some(self.enter_consumer_request())
+        } else {
+            None
+        };
         let model_hint = extract_model_from_body(&req.body);
         let (port, rt) = match self.resolve_inference_target(model_hint.as_deref()).await {
             Ok(target) => target,
@@ -2306,6 +2476,86 @@ pub fn is_top_level_inference_path(path: &str) -> bool {
         || path.starts_with("/v1/messages/")
 }
 
+pub(crate) struct ConsumerRequestGuard<'a> {
+    count: &'a AtomicUsize,
+    last_ms: &'a AtomicU64,
+}
+
+impl Drop for ConsumerRequestGuard<'_> {
+    fn drop(&mut self) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        self.last_ms.store(now_ms, Ordering::Release);
+        self.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn is_consumer_inference_path(path: &str) -> bool {
+    let p = path
+        .strip_prefix("/v1/ai")
+        .or_else(|| path.strip_prefix("/v1/engine"))
+        .map(|rest| format!("/v1{rest}"))
+        .unwrap_or_else(|| path.to_string());
+    p == "/v1/chat/completions"
+        || p == "/v1/completions"
+        || p == "/v1/embeddings"
+        || p == "/v1/responses"
+        || p == "/v1/messages"
+        || p.starts_with("/v1/messages/")
+}
+
+fn parse_toml_server_port(path: &PathBuf) -> Option<u16> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut in_server = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_server = line == "[server]";
+            continue;
+        }
+        if in_server {
+            if let Some(rest) = line.strip_prefix("port") {
+                if let Some(val) = rest.trim().strip_prefix('=') {
+                    if let Ok(p) = val.trim().parse::<u16>() {
+                        if p > 0 {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_live_model_ids(port: u16) -> Vec<String> {
+    let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+    let req = Request {
+        method: "GET".into(),
+        target: "/v1/models".into(),
+        headers: vec![],
+        body: vec![],
+    };
+    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(5), fetch(addr, &req)).await else {
+        return Vec::new();
+    };
+    if resp.status != 200 {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&resp.body) else {
+        return Vec::new();
+    };
+    runtimes::parse_model_ids(&v)
+        .into_iter()
+        .filter(|id| id != "default")
+        .collect()
+}
+
 /// Verify the spawned engine child is truly generation-ready (not `/health` or `/models` alone):
 /// 1. `GET /health` returns HTTP 200.
 /// 2. A bounded 1-token `POST /v1/chat/completions` probe returns HTTP 200 with a JSON `choices` array.
@@ -2452,7 +2702,7 @@ pub fn is_streamed_inference(method: &str, path: &str) -> bool {
     )
 }
 
-fn config() -> Value {
+pub(crate) fn config() -> Value {
     std::fs::read(paths::data().join("hanzod.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())

@@ -27,7 +27,9 @@ use std::path::{Path, PathBuf};
 const GIB: u64 = 1024 * 1024 * 1024;
 
 pub const DEFAULT_MIN_FREE_PCT: f64 = 20.0;
+pub const DEFAULT_CLAIM_MIN_FREE_PCT: f64 = 3.0;
 pub const DEFAULT_MIN_FREE_GIB: u64 = 64;
+pub const DEFAULT_WARNING_USED_PCT: f64 = 90.0;
 pub const DEFAULT_MAX_IO_PSI_FULL_AVG10: f64 = 25.0;
 pub const DEFAULT_MAX_IO_PSI_FULL_AVG60: f64 = 20.0;
 pub const DEFAULT_CLEAR_IO_PSI_FULL_AVG10: f64 = 15.0;
@@ -59,6 +61,7 @@ pub struct StorageMetrics {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StoragePolicy {
     pub min_free_pct: f64,
+    pub claim_min_free_pct: f64,
     pub protected_infra_reserve_bytes: u64,
     pub max_io_psi_full_avg10: f64,
     pub max_io_psi_full_avg60: f64,
@@ -74,6 +77,7 @@ impl Default for StoragePolicy {
     fn default() -> Self {
         Self {
             min_free_pct: DEFAULT_MIN_FREE_PCT,
+            claim_min_free_pct: DEFAULT_CLAIM_MIN_FREE_PCT,
             protected_infra_reserve_bytes: DEFAULT_MIN_FREE_GIB * GIB,
             max_io_psi_full_avg10: DEFAULT_MAX_IO_PSI_FULL_AVG10,
             max_io_psi_full_avg60: DEFAULT_MAX_IO_PSI_FULL_AVG60,
@@ -90,10 +94,46 @@ impl Default for StoragePolicy {
 impl StoragePolicy {
     pub fn from_env() -> Self {
         let mut p = Self::default();
+        if let Ok(raw) = fs::read(crate::paths::data().join("hanzod.json")) {
+            if let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                if let Some(sa) = cfg.get("storage_admission") {
+                    if let Some(n) = sa.get("min_free_pct").and_then(|v| v.as_f64()) {
+                        if (1.0..=95.0).contains(&n) {
+                            p.min_free_pct = n;
+                        }
+                    }
+                    if let Some(n) = sa.get("claim_min_free_pct").and_then(|v| v.as_f64()) {
+                        if (1.0..=95.0).contains(&n) {
+                            p.claim_min_free_pct = n;
+                        }
+                    } else if let Some(max_u) = sa.get("max_used_pct").and_then(|v| v.as_f64()) {
+                        if (50.0..=99.0).contains(&max_u) {
+                            p.claim_min_free_pct = (100.0 - max_u).clamp(1.0, 95.0);
+                        }
+                    }
+                    if let Some(n) = sa.get("min_free_gib").and_then(|v| v.as_u64()) {
+                        p.protected_infra_reserve_bytes = n.saturating_mul(GIB);
+                    }
+                }
+            }
+        }
         if let Ok(v) = std::env::var("HANZO_STORAGE_MIN_FREE_PCT") {
             if let Ok(n) = v.trim().parse::<f64>() {
                 if (1.0..=95.0).contains(&n) {
                     p.min_free_pct = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("HANZO_STORAGE_CLAIM_MIN_FREE_PCT") {
+            if let Ok(n) = v.trim().parse::<f64>() {
+                if (1.0..=95.0).contains(&n) {
+                    p.claim_min_free_pct = n;
+                }
+            }
+        } else if let Ok(v) = std::env::var("HANZO_STORAGE_MAX_USED_PCT") {
+            if let Ok(max_u) = v.trim().parse::<f64>() {
+                if (50.0..=99.0).contains(&max_u) {
+                    p.claim_min_free_pct = (100.0 - max_u).clamp(1.0, 95.0);
                 }
             }
         }
@@ -160,10 +200,13 @@ pub struct StorageAdmissionSnapshot {
     pub ledger_path: String,
     pub admitted: bool,
     pub deny_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     pub cooldown_until_unix: u64,
     pub reserved_bytes_on_device: u64,
     pub metrics: StorageMetrics,
     pub min_free_pct: f64,
+    pub claim_min_free_pct: f64,
     pub protected_infra_reserve_bytes: u64,
     pub max_io_psi_full_avg10: f64,
     pub max_io_psi_full_avg60: f64,
@@ -433,11 +476,23 @@ pub fn evaluate_admission_with_hysteresis(
     }
 
     // 2. Cumulative atomic per-device disk reservation check (existing leases + incoming request).
+    // Revised storage pressure policy: zero-write task claims and probes on multi-TB volumes
+    // (>= 512 GiB) operate normally up to 95% and remain admissible up to 97% (claim_min_free_pct
+    // = 3%) while preserving the 64 GiB protected infrastructure floor; heavy disk allocations keep
+    // min_free_pct.
     let already_reserved = reserved_bytes_for_device(active_leases, metrics.device_id);
     let total_reserved = already_reserved.saturating_add(estimated_write_bytes);
     let effective_avail = metrics.available_bytes.saturating_sub(total_reserved);
     let effective_free_pct = (effective_avail as f64 / metrics.total_bytes as f64) * 100.0;
-    if effective_free_pct < policy.min_free_pct
+    let is_claim_or_probe = estimated_write_bytes == 0
+        && (workload_id == "tasks_worker_claim" || workload_id == "status_probe")
+        && metrics.total_bytes >= 512 * GIB;
+    let required_min_free_pct = if is_claim_or_probe {
+        policy.claim_min_free_pct
+    } else {
+        policy.min_free_pct
+    };
+    if effective_free_pct < required_min_free_pct
         || effective_avail < policy.protected_infra_reserve_bytes
     {
         return (
@@ -450,7 +505,7 @@ pub fn evaluate_admission_with_hysteresis(
                 total_reserved as f64 / GIB as f64,
                 already_reserved as f64 / GIB as f64,
                 estimated_write_bytes as f64 / GIB as f64,
-                policy.min_free_pct,
+                required_min_free_pct,
                 policy.protected_infra_reserve_bytes as f64 / GIB as f64,
             )),
             cooldown_until_unix,
@@ -737,14 +792,33 @@ pub fn snapshot() -> Result<StorageAdmissionSnapshot, String> {
         ledger.cooldown_until_unix,
     );
     let reserved = reserved_bytes_for_device(&ledger.leases, metrics.device_id);
+    let warning = if metrics.used_pct >= 95.0 {
+        Some(format!(
+            "STORAGE_PRESSURE_WARNING: mount '{}' at {:.1}% used ({:.1} GiB free); cache reclamation recommended above 95%",
+            metrics.mount_path,
+            metrics.used_pct,
+            metrics.available_bytes as f64 / GIB as f64,
+        ))
+    } else if metrics.used_pct >= DEFAULT_WARNING_USED_PCT {
+        Some(format!(
+            "STORAGE_PRESSURE_ADVISORY: mount '{}' at {:.1}% used ({:.1} GiB free)",
+            metrics.mount_path,
+            metrics.used_pct,
+            metrics.available_bytes as f64 / GIB as f64,
+        ))
+    } else {
+        None
+    };
     Ok(StorageAdmissionSnapshot {
         ledger_path: ledger_path.display().to_string(),
         admitted: check.is_ok(),
         deny_reason: check.err(),
+        warning,
         cooldown_until_unix: ledger.cooldown_until_unix,
         reserved_bytes_on_device: reserved,
         metrics,
         min_free_pct: policy.min_free_pct,
+        claim_min_free_pct: policy.claim_min_free_pct,
         protected_infra_reserve_bytes: policy.protected_infra_reserve_bytes,
         max_io_psi_full_avg10: policy.max_io_psi_full_avg10,
         max_io_psi_full_avg60: policy.max_io_psi_full_avg60,
@@ -928,5 +1002,68 @@ mod tests {
         let (res, cd) = evaluate_admission_with_hysteresis(&m, &[], &StoragePolicy::default(), "cloud-build", 0, 2000, 0);
         assert!(res.unwrap_err().contains("ERR_STORAGE_THERMAL_DENIED"));
         assert_eq!(cd, 2060);
+    }
+
+    #[test]
+    fn revised_policy_admits_dgx_96pct_when_above_64_gib_and_denies_past_97pct_or_floor() {
+        let mut policy = StoragePolicy::default();
+        policy.min_free_pct = 10.0; // simulate legacy systemd override
+
+        // 3.7 TB volume with 145 GiB free (3.9% free / 96.1% used) -> tasks_worker_claim MUST admit!
+        let dgx_96 = StorageMetrics {
+            mount_path: "/".into(),
+            device_id: 66306,
+            total_bytes: 3700 * GIB,
+            available_bytes: 145 * GIB,
+            used_pct: 96.08,
+            free_pct: 3.92,
+            io_psi: Some(IoPressure {
+                some_avg10: 0.5,
+                some_avg60: 0.4,
+                full_avg10: 0.1,
+                full_avg60: 0.1,
+            }),
+            nvme_max_temp_c: Some(45.0),
+        };
+        let (ok_96, _) =
+            evaluate_admission_with_hysteresis(&dgx_96, &[], &policy, "tasks_worker_claim", 0, 1000, 0);
+        assert!(ok_96.is_ok(), "96% with 145 GiB free must admit tasks_worker_claim: {ok_96:?}");
+
+        // 97.5% used (92.5 GiB free, < 3% free) -> MUST DENY even if > 64 GiB.
+        let dgx_975 = StorageMetrics {
+            available_bytes: 92 * GIB,
+            used_pct: 97.5,
+            free_pct: 2.5,
+            ..dgx_96.clone()
+        };
+        let (deny_pct, _) = evaluate_admission_with_hysteresis(
+            &dgx_975,
+            &[],
+            &policy,
+            "tasks_worker_claim",
+            0,
+            1000,
+            0,
+        );
+        assert!(deny_pct.unwrap_err().contains("ERR_STORAGE_CAPACITY_DENIED"));
+
+        // < 64 GiB protected floor (50 GiB free on 1000 GiB -> 5% free, but < 64 GiB) -> MUST DENY.
+        let floor_breach = StorageMetrics {
+            total_bytes: 1000 * GIB,
+            available_bytes: 50 * GIB,
+            used_pct: 95.0,
+            free_pct: 5.0,
+            ..dgx_96
+        };
+        let (deny_floor, _) = evaluate_admission_with_hysteresis(
+            &floor_breach,
+            &[],
+            &policy,
+            "tasks_worker_claim",
+            0,
+            1000,
+            0,
+        );
+        assert!(deny_floor.unwrap_err().contains("ERR_STORAGE_CAPACITY_DENIED"));
     }
 }

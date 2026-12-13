@@ -78,9 +78,38 @@ pub struct WorkerConfig {
     pub when_idle_only: bool,
     pub targeted_only: bool,
     pub max_gpu_util_pct: f64,
+    #[serde(default = "default_consumer_cooldown_secs")]
+    pub consumer_cooldown_secs: u64,
+    #[serde(default = "default_min_weaving_headroom_gib")]
+    pub min_weaving_headroom_gib: f64,
     pub probe_gpu_util: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub force_busy_reason: Option<String>,
+}
+
+fn default_consumer_cooldown_secs() -> u64 {
+    10
+}
+
+fn default_min_weaving_headroom_gib() -> f64 {
+    12.0
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cloud_api: DEFAULT_CLOUD_API.to_string(),
+            worker_id: "hanzod".to_string(),
+            when_idle_only: true,
+            targeted_only: false,
+            max_gpu_util_pct: 75.0,
+            consumer_cooldown_secs: default_consumer_cooldown_secs(),
+            min_weaving_headroom_gib: default_min_weaving_headroom_gib(),
+            probe_gpu_util: true,
+            force_busy_reason: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -91,6 +120,8 @@ pub struct WorkerConfigPatch {
     pub when_idle_only: Option<bool>,
     pub targeted_only: Option<bool>,
     pub max_gpu_util_pct: Option<f64>,
+    pub consumer_cooldown_secs: Option<u64>,
+    pub min_weaving_headroom_gib: Option<f64>,
     pub force_busy_reason: Option<Option<String>>,
 }
 
@@ -195,6 +226,14 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
         .get("max_gpu_util_pct")
         .and_then(Value::as_f64)
         .unwrap_or(75.0);
+    let consumer_cooldown_secs = tw
+        .get("consumer_cooldown_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(default_consumer_cooldown_secs);
+    let min_weaving_headroom_gib = tw
+        .get("min_weaving_headroom_gib")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(default_min_weaving_headroom_gib);
 
     WorkerConfig {
         enabled,
@@ -203,6 +242,8 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
         when_idle_only,
         targeted_only,
         max_gpu_util_pct,
+        consumer_cooldown_secs,
+        min_weaving_headroom_gib,
         probe_gpu_util: true,
         force_busy_reason: None,
     }
@@ -359,15 +400,67 @@ impl TasksWorker {
 
     pub fn claim_queues(&self) -> Vec<String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let mut q = vec![format!("gpu:{}", cfg.worker_id)];
         let host_q = format!("hanzod:{}", self.hw.hostname);
-        if !q.contains(&host_q) {
-            q.push(host_q);
+        let worker_q = format!("gpu:{}", cfg.worker_id);
+        let mut q = vec![
+            format!("{worker_q}:high"),
+            worker_q.clone(),
+        ];
+        if host_q != worker_q {
+            q.push(format!("{host_q}:high"));
+            q.push(host_q.clone());
         }
         if !cfg.targeted_only {
+            q.push(format!("{JOBS_NS}:high"));
             q.push(JOBS_NS.to_string());
         }
+        q.push(format!("{worker_q}:low"));
+        if host_q != worker_q {
+            q.push(format!("{host_q}:low"));
+        }
+        if !cfg.targeted_only {
+            q.push(format!("{JOBS_NS}:low"));
+        }
         q
+    }
+
+    pub fn gpu_weaving_state(&self, busy_reason: Option<&str>) -> &'static str {
+        if self.research.active_runs() > 0 {
+            return "weaving_research";
+        }
+        if self.engine.inflight_consumer_requests() > 0 {
+            return "serving_consumers";
+        }
+        if let Some(r) = busy_reason {
+            if r.starts_with("storage_admission:") {
+                return "storage_blocked";
+            }
+            if matches!(
+                r,
+                "yielding_to_consumers"
+                    | "active_dev_session"
+                    | "gpu_utilization_high"
+                    | "memory_headroom_low"
+                    | "local_gpu_lock_held"
+            ) {
+                return "yielding_to_consumers";
+            }
+        }
+        "idle"
+    }
+
+    pub(super) fn memory_headroom_gib(&self) -> (Option<f64>, Option<f64>) {
+        match crate::memory_admission::PhysicalMemory::read_host() {
+            Ok(m) if m.total_bytes > 0 => {
+                let avail = (m.available_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                let total = (m.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                (
+                    Some((avail * 100.0).round() / 100.0),
+                    Some((total * 100.0).round() / 100.0),
+                )
+            }
+            _ => (None, None),
+        }
     }
 
     fn gpu_lock_held_externally(&self) -> bool {
@@ -458,8 +551,25 @@ impl TasksWorker {
         if self.research.active_runs() > 0 {
             return (Some("active_research_run".into()), None);
         }
+        if self.engine.inflight_consumer_requests() > 0 {
+            return (Some("yielding_to_consumers".into()), None);
+        }
+        if cfg.consumer_cooldown_secs > 0 {
+            if let Some(secs) = self.engine.secs_since_last_consumer_activity() {
+                if secs < cfg.consumer_cooldown_secs {
+                    return (Some("yielding_to_consumers".into()), None);
+                }
+            }
+        }
         if self.gpu_lock_held_externally() {
             return (Some("local_gpu_lock_held".into()), None);
+        }
+        if cfg.probe_gpu_util && cfg.min_weaving_headroom_gib > 0.0 {
+            if let (Some(avail_gib), _) = self.memory_headroom_gib() {
+                if avail_gib < cfg.min_weaving_headroom_gib {
+                    return (Some("memory_headroom_low".into()), None);
+                }
+            }
         }
         let util = self.sample_gpu_util(cfg.probe_gpu_util).await;
         if let Some(u) = util {
@@ -473,7 +583,28 @@ impl TasksWorker {
     pub fn status_json(&self) -> Value {
         let cfg = self.cfg.lock().unwrap().clone();
         let st = self.state.lock().unwrap().clone();
-        json!({
+        let active_models = self.engine.active_models_list();
+        let inflight_consumers = self.engine.inflight_consumer_requests();
+        let gpu_weaving = self.gpu_weaving_state(st.busy_reason.as_deref());
+        let (mem_avail_gib, mem_total_gib) = self.memory_headroom_gib();
+        let engine_val = json!({
+            "running": self.engine.port().is_some(),
+            "port": self.engine.port(),
+            "active_model": self.engine.active_model_id(),
+            "active_models": active_models,
+            "inflight_consumer_requests": inflight_consumers,
+        });
+        let metrics_val = json!({
+            "polls": self.metrics.polls.load(Ordering::Relaxed),
+            "busy_skips": self.metrics.busy_skips.load(Ordering::Relaxed),
+            "jobs_claimed": self.metrics.jobs_claimed.load(Ordering::Relaxed),
+            "jobs_completed": self.metrics.jobs_completed.load(Ordering::Relaxed),
+            "jobs_failed": self.metrics.jobs_failed.load(Ordering::Relaxed),
+            "deferred_busy": self.metrics.deferred_busy.load(Ordering::Relaxed),
+            "heartbeats": self.metrics.heartbeats.load(Ordering::Relaxed),
+            "sse_events": self.metrics.sse_events.load(Ordering::Relaxed),
+        });
+        let mut out = json!({
             "ok": true,
             "enabled": cfg.enabled,
             "linked": st.linked,
@@ -488,34 +619,30 @@ impl TasksWorker {
             "cpus": self.hw.cpus,
             "cpu_model": self.hw.cpu_model,
             "memory": self.hw.memory_bytes,
+            "memory_available_gib": mem_avail_gib,
+            "memory_total_gib": mem_total_gib,
             "gpus": self.hw.gpus,
             "backends": self.hw.backends,
-            "engine": {
-                "running": self.engine.port().is_some(),
-                "port": self.engine.port(),
-                "active_model": self.engine.active_model_id(),
-            },
+            "engine": engine_val,
+            "gpu_weaving": gpu_weaving,
             "busy": st.busy,
             "busy_reason": st.busy_reason,
             "gpu_util_pct": st.gpu_util_pct,
             "when_idle_only": cfg.when_idle_only,
             "targeted_only": cfg.targeted_only,
             "max_gpu_util_pct": cfg.max_gpu_util_pct,
-            "active_dev_sessions": self.dev.active_sessions_count(),
-            "active_research_runs": self.research.active_runs(),
-            "last_heartbeat": st.last_heartbeat,
-            "last_error": st.last_error,
-            "metrics": {
-                "polls": self.metrics.polls.load(Ordering::Relaxed),
-                "busy_skips": self.metrics.busy_skips.load(Ordering::Relaxed),
-                "jobs_claimed": self.metrics.jobs_claimed.load(Ordering::Relaxed),
-                "jobs_completed": self.metrics.jobs_completed.load(Ordering::Relaxed),
-                "jobs_failed": self.metrics.jobs_failed.load(Ordering::Relaxed),
-                "deferred_busy": self.metrics.deferred_busy.load(Ordering::Relaxed),
-                "heartbeats": self.metrics.heartbeats.load(Ordering::Relaxed),
-                "sse_events": self.metrics.sse_events.load(Ordering::Relaxed),
-            }
-        })
+        });
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("consumer_cooldown_secs".into(), json!(cfg.consumer_cooldown_secs));
+            obj.insert("min_weaving_headroom_gib".into(), json!(cfg.min_weaving_headroom_gib));
+            obj.insert("active_dev_sessions".into(), json!(self.dev.active_sessions_count()));
+            obj.insert("active_research_runs".into(), json!(self.research.active_runs()));
+            obj.insert("inflight_consumer_requests".into(), json!(inflight_consumers));
+            obj.insert("last_heartbeat".into(), json!(st.last_heartbeat));
+            obj.insert("last_error".into(), json!(st.last_error));
+            obj.insert("metrics".into(), metrics_val);
+        }
+        out
     }
 
     pub fn summary_json(&self) -> Value {
@@ -529,8 +656,10 @@ impl TasksWorker {
             "queues": self.claim_queues(),
             "busy": st.busy,
             "busy_reason": st.busy_reason,
+            "gpu_weaving": self.gpu_weaving_state(st.busy_reason.as_deref()),
             "capabilities": self.capabilities(),
             "active_model": self.engine.active_model_id(),
+            "active_models": self.engine.active_models_list(),
         })
     }
 
@@ -555,6 +684,12 @@ impl TasksWorker {
             if let Some(max_u) = patch.max_gpu_util_pct {
                 cfg.max_gpu_util_pct = max_u.clamp(1.0, 100.0);
             }
+            if let Some(cool) = patch.consumer_cooldown_secs {
+                cfg.consumer_cooldown_secs = cool.min(300);
+            }
+            if let Some(min_mem) = patch.min_weaving_headroom_gib {
+                cfg.min_weaving_headroom_gib = min_mem.max(0.0);
+            }
             if let Some(force) = patch.force_busy_reason {
                 cfg.force_busy_reason = force;
             }
@@ -567,6 +702,7 @@ impl TasksWorker {
     }
 
     pub(super) fn registration_payload(&self, worker_id: &str) -> Value {
+        let active_models = self.engine.active_models_list();
         let mut reg = json!({
             "hostname": worker_id,
             "os": self.hw.os,
@@ -576,8 +712,10 @@ impl TasksWorker {
             "memory": self.hw.memory_bytes,
             "version": format!("hanzod/{}", env!("CARGO_PKG_VERSION")),
             "jobQueue": JOBS_NS,
+            "queues": self.claim_queues(),
             "gpus": self.hw.gpus,
             "capabilities": self.capabilities(),
+            "active_models": active_models,
         });
         if !self.hw.cuda.is_empty() {
             reg["cuda"] = json!(self.hw.cuda);
@@ -594,6 +732,7 @@ impl TasksWorker {
                 "apis": ["openai"],
                 "status": "ready",
                 "model": self.engine.active_model_id(),
+                "models": active_models,
             });
         }
         reg
@@ -733,6 +872,8 @@ fn persist_worker_config(cfg: &WorkerConfig) -> std::io::Result<()> {
         "when_idle_only": cfg.when_idle_only,
         "targeted_only": cfg.targeted_only,
         "max_gpu_util_pct": cfg.max_gpu_util_pct,
+        "consumer_cooldown_secs": cfg.consumer_cooldown_secs,
+        "min_weaving_headroom_gib": cfg.min_weaving_headroom_gib,
     });
     std::fs::create_dir_all(paths::data())?;
     let tmp = path.with_extension("json.tmp");

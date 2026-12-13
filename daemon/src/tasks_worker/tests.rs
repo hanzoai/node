@@ -204,6 +204,7 @@ fn build_test_worker(
         max_gpu_util_pct: 75.0,
         probe_gpu_util: false,
         force_busy_reason: None,
+        ..Default::default()
     };
     let worker = TasksWorker::for_test(
         cfg,
@@ -322,4 +323,68 @@ async fn backend_mismatch_releases_without_failing() {
         "mismatch must yield, never fail"
     );
     assert_eq!(worker.metrics.deferred_busy.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn priority_queues_order_high_before_normal_before_low_and_consumer_yield() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+
+    let qs = worker.claim_queues();
+    assert_eq!(
+        qs,
+        vec![
+            "gpu:dgx-hanzod:high",
+            "gpu:dgx-hanzod",
+            "hanzod:dgx:high",
+            "hanzod:dgx",
+            "gpu-jobs:high",
+            "gpu-jobs",
+            "gpu:dgx-hanzod:low",
+            "hanzod:dgx:low",
+            "gpu-jobs:low",
+        ]
+    );
+
+    // Enqueue low before high on mock server: high MUST be claimed first.
+    {
+        let mut q = srv.queued.lock().unwrap();
+        q.push((
+            "gpu-jobs:low".into(),
+            json!({
+                "execution": { "workflowId": "low-1", "runId": "r-low" },
+                "type": { "name": "echo" },
+                "taskQueue": "gpu-jobs:low",
+                "input": { "seq": "low" }
+            }),
+        ));
+        q.push((
+            "gpu-jobs:high".into(),
+            json!({
+                "execution": { "workflowId": "high-1", "runId": "r-high" },
+                "type": { "name": "echo" },
+                "taskQueue": "gpu-jobs:high",
+                "input": { "seq": "high" }
+            }),
+        ));
+    }
+
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    // Remaining item must be low-1.
+    {
+        let q = srv.queued.lock().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].0, "gpu-jobs:low");
+    }
+
+    // Active consumer request triggers yielding_to_consumers in GPU weaving.
+    let _cg = worker.engine.enter_consumer_request();
+    let (busy_why, _) = worker.busy_status().await;
+    assert_eq!(busy_why.as_deref(), Some("yielding_to_consumers"));
+    assert_eq!(
+        worker.gpu_weaving_state(busy_why.as_deref()),
+        "serving_consumers"
+    );
 }

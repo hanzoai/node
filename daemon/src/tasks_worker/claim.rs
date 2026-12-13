@@ -54,6 +54,10 @@ impl TasksWorker {
         let reg = self.registration_payload(&cfg.worker_id);
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
+        let inflight_consumers = self.engine.inflight_consumer_requests();
+        let active_models = self.engine.active_models_list();
+        let gpu_weaving = self.gpu_weaving_state(busy_reason.as_deref());
+        let (mem_avail_gib, mem_total_gib) = self.memory_headroom_gib();
         let gpus_count = self.hw.gpus.len();
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
@@ -63,7 +67,7 @@ impl TasksWorker {
             let auth = format!("Bearer {tok}");
             for ns in [FLEET_NS, JOBS_NS] {
                 let _ = ureq::post(&format!("{api}{ENGINE_API}/namespaces"))
-                    .timeout(Duration::from_secs(8))
+                    .timeout(Duration::from_secs(15))
                     .set("Authorization", &auth)
                     .set("Content-Type", "application/json")
                     .send_string(&json!({ "namespaceInfo": { "name": ns } }).to_string());
@@ -91,8 +95,13 @@ impl TasksWorker {
                     "ts": ts,
                     "busy": is_busy,
                     "busy_reason": busy_reason,
+                    "gpu_weaving": gpu_weaving,
                     "active_dev_sessions": active_dev,
                     "active_research_runs": active_res,
+                    "inflight_consumer_requests": inflight_consumers,
+                    "active_models": active_models,
+                    "memory_available_gib": mem_avail_gib,
+                    "memory_total_gib": mem_total_gib,
                     "gpu_util": gpu_util,
                 }
             });
@@ -139,6 +148,10 @@ impl TasksWorker {
         let gpus_count = self.hw.gpus.len();
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
+        let inflight_consumers = self.engine.inflight_consumer_requests();
+        let active_models = self.engine.active_models_list();
+        let gpu_weaving = self.gpu_weaving_state(busy_reason.as_deref());
+        let (mem_avail_gib, mem_total_gib) = self.memory_headroom_gib();
 
         let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let ts = rfc3339_now();
@@ -148,8 +161,13 @@ impl TasksWorker {
                     "ts": ts,
                     "busy": is_busy,
                     "busy_reason": busy_reason,
+                    "gpu_weaving": gpu_weaving,
                     "active_dev_sessions": active_dev,
                     "active_research_runs": active_res,
+                    "inflight_consumer_requests": inflight_consumers,
+                    "active_models": active_models,
+                    "memory_available_gib": mem_avail_gib,
+                    "memory_total_gib": mem_total_gib,
                     "gpu_util": gpu_util,
                 }
             });
@@ -680,6 +698,36 @@ impl TasksWorker {
                         .get("candidate_id")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    queue_id: input
+                        .get("queue_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    program: input
+                        .get("program")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    study_id: input
+                        .get("study_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    model: input
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    dataset: input.get("dataset").cloned(),
+                    priority: input
+                        .get("priority")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    uses_served_endpoint: input
+                        .get("uses_served_endpoint")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    exclusive_gpu: input
+                        .get("exclusive_gpu")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    params: input.get("params").cloned(),
                     benchmark,
                     split: input
                         .get("split")
@@ -702,6 +750,7 @@ impl TasksWorker {
                     cloud_api: Some(cfg.cloud_api.clone()),
                     project: input
                         .get("project")
+                        .or_else(|| input.get("program"))
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                     sync_cloud: input
@@ -735,7 +784,7 @@ pub(super) fn http_json_post(
 ) -> Result<Value, String> {
     let url = format!("{api}{path}");
     match ureq::post(&url)
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(15))
         .set("Authorization", auth)
         .set("Content-Type", "application/json")
         .send_string(&body.to_string())
