@@ -9,5 +9,17 @@
     "sha256": "93949ded89ed3058953397e91fd0c80e98f2d4d14e8dcb302e33e5512344d423",
     "genesisHash": "0x231b099ca31c038e88c411205827a5e008acddf1b620f865bd4d84b1de8885c2",
     "stateRoot": "0xd5c7942189ec58c46ba2a705992b010ae668b341a0631d3ff77337bde6dee9b2"
+  },
+  "replay": {
+    "claimsRoot": "0x388a77f71d914121d2179aa9890f741f9d137a4852ac08f41301ded6c14c89f4",
+    "leaf": "keccak256(pad32(GenesisClaim 0xA9936CB5a71838a2F1f4291434Be2d088E7aBD02) || uint256(64353800000000000000000)), empty proof",
+    "cumulative": "81314000000000000000000",
+    "replayEpochs": 85,
+    "era": 0,
+    "chainIds": [
+      36962,
+      36963,
+      36964
+    ]
   }
 }
