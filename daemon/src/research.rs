@@ -805,6 +805,7 @@ async fn run_command_bounded(
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
     let pid = child.id();
+    let mut guard = GroupGuard { pid, armed: true };
     let so_task = tokio::spawn(read_capped(child.stdout.take()));
     let se_task = tokio::spawn(read_capped(child.stderr.take()));
 
@@ -833,7 +834,9 @@ async fn run_command_bounded(
         let se = se_task.await.unwrap_or_default();
         (status, so, se)
     };
-    match tokio::time::timeout(Duration::from_secs(max_secs), work).await {
+    let outcome = tokio::time::timeout(Duration::from_secs(max_secs), work).await;
+    guard.armed = false;
+    match outcome {
         Ok((Ok(status), so, se)) => Ok((status.code().unwrap_or(1), so, se, "workspace".to_string())),
         Ok((Err(e), _, _)) => Err(format!("spawn failed: {e}")),
         Err(_) => {
@@ -850,6 +853,36 @@ async fn run_command_bounded(
         }
     }
 }
+
+/// If a run is dropped before it finishes (the job was canceled), the job's
+/// process group gets SIGTERM so it can write a checkpoint, then SIGKILL after a
+/// grace period. A finished run disarms it.
+struct GroupGuard {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let (true, Some(pid)) = (self.armed, self.pid) {
+            let g = -(pid as i32);
+            unsafe {
+                libc::kill(g, libc::SIGTERM);
+            }
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(CANCEL_GRACE_SECS));
+                unsafe {
+                    libc::kill(g, libc::SIGKILL);
+                }
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = (self.armed, self.pid);
+    }
+}
+
+const CANCEL_GRACE_SECS: u64 = 20;
 
 /// Reads a pipe to its end, keeping the first `MAX_CAPTURE_BYTES` and discarding
 /// the rest so a chatty job cannot grow this process.

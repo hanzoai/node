@@ -48,9 +48,30 @@ impl MockTasksServer {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                // macOS hands back the listener's non-blocking mode; reads would return at once.
+                let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let mut buf = vec![0u8; 16 * 1024];
-                let n = stream.read(&mut buf).unwrap_or(0);
+                // A request can arrive in several segments (headers, then body): read
+                // until the declared body is complete, or the peer goes quiet.
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => buf.extend_from_slice(&chunk[..k]),
+                    }
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let want = head
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                            .unwrap_or(0);
+                        if body.len() >= want {
+                            break;
+                        }
+                    }
+                }
+                let n = buf.len();
                 if n == 0 {
                     continue;
                 }
@@ -207,6 +228,8 @@ fn build_test_worker(
         min_free_memory_gb: 0,
         min_free_disk_gb: None,
         queue_only: false,
+        p1_reserve_gb: 0,
+        gpu_lock_path: None,
         tiers: vec![],
         force_busy_reason: None,
     };
@@ -381,11 +404,11 @@ async fn job_that_cannot_fit_waits_unfailed() {
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     worker.queue_only();
     srv.queued.lock().unwrap().push((
-        "queue:dgx".into(),
+        "queue:dgx.p3".into(),
         json!({
             "execution": { "workflowId": "huge", "runId": "r-huge" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "queue:dgx",
+            "taskQueue": "queue:dgx.p3",
             "input": { "memory_gb": 1048576, "command": "echo never" }
         }),
     ));
@@ -402,11 +425,11 @@ async fn device_cap_releases_oversized_job() {
     worker.queue_only();
     worker.cfg.lock().unwrap().max_job_memory_gb = Some(8);
     srv.queued.lock().unwrap().push((
-        "queue:dgx".into(),
+        "queue:dgx.p3".into(),
         json!({
             "execution": { "workflowId": "big", "runId": "r-big" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "queue:dgx",
+            "taskQueue": "queue:dgx.p3",
             "input": { "memory_gb": 9, "command": "echo never" }
         }),
     ));
@@ -427,8 +450,8 @@ async fn queue_only_worker_shares_no_queue_with_the_embedded_worker() {
     let q = queue.claim_queues();
     assert!(q.iter().all(|n| n.starts_with("queue:")), "{q:?}");
     assert!(q.iter().all(|n| !e.contains(n)), "disjoint: {e:?} vs {q:?}");
-    assert_eq!(q.first().unwrap(), "queue:dgx.high");
-    assert_eq!(q.last().unwrap(), "queue:any.low");
+    assert_eq!(q.first().unwrap(), "queue:dgx.p1");
+    assert_eq!(q.last().unwrap(), "queue:any.p4");
 }
 
 #[tokio::test]
@@ -437,8 +460,8 @@ async fn a_device_serves_only_its_configured_tiers() {
     let dir = tempfile::tempdir().unwrap();
     let (w, _, _) = build_test_worker(dir.path(), &srv.addr);
     w.queue_only();
-    w.cfg.lock().unwrap().tiers = vec!["low".into()];
-    assert_eq!(w.claim_queues(), vec!["queue:dgx.low", "queue:any.low"]);
+    w.cfg.lock().unwrap().tiers = vec!["p4".into()];
+    assert_eq!(w.claim_queues(), vec!["queue:dgx.p4", "queue:any.p4"]);
 }
 
 #[test]
@@ -459,15 +482,15 @@ async fn queue_worker_runs_hanzod_run_only_and_requires_memory() {
         json!({
             "execution": { "workflowId": id, "runId": format!("r-{id}") },
             "type": { "name": ty },
-            "taskQueue": "queue:dgx",
+            "taskQueue": "queue:dgx.p3",
             "input": input
         })
     };
     {
         let mut q = srv.queued.lock().unwrap();
-        q.push(("queue:dgx".into(), job("coding", "coding.run", json!({"prompt": "rm -rf"}))));
-        q.push(("queue:dgx".into(), job("nomem", "hanzod.run", json!({"command": "true"}))));
-        q.push(("queue:dgx".into(), job("floatmem", "hanzod.run", json!({"command": "true", "memory_gb": 30.5}))));
+        q.push(("queue:dgx.p3".into(), job("coding", "coding.run", json!({"prompt": "rm -rf"}))));
+        q.push(("queue:dgx.p3".into(), job("nomem", "hanzod.run", json!({"command": "true"}))));
+        q.push(("queue:dgx.p3".into(), job("floatmem", "hanzod.run", json!({"command": "true", "memory_gb": 30.5}))));
     }
     for _ in 0..3 {
         worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap();
@@ -494,4 +517,45 @@ async fn unsafe_activity_ids_are_never_used_in_a_url() {
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
     assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
     assert_eq!(srv.releases.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queue_job_waits_while_the_gpu_lock_is_held_and_holds_it_while_running() {
+    use std::os::unix::io::AsRawFd;
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.queue_only();
+    let lock = dir.path().join("gpu.lock");
+    let holder = std::fs::OpenOptions::new().create(true).write(true).open(&lock).unwrap();
+    assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    srv.queued.lock().unwrap().push((
+        "queue:dgx.p3".into(),
+        json!({
+            "execution": { "workflowId": "j1", "runId": "r1" },
+            "type": { "name": "echo" },
+            "taskQueue": "queue:dgx.p3",
+            "input": {}
+        }),
+    ));
+    // Someone else holds the lock: the job is released, not failed or run.
+    // (The worker's own busy gate sees the lock first and skips the claim.)
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
+    drop(holder);
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    // And it let go afterwards. A concurrent test's fork can share the descriptor
+    // until its exec, so allow it a moment.
+    let mut freed = false;
+    for _ in 0..40 {
+        if worker.hold_gpu_lock().is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(freed, "lock released after the job");
 }

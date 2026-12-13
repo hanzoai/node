@@ -20,7 +20,7 @@ fn api() -> String {
     format!("{}/v1/workflow/namespaces/gpu-jobs", host.trim_end_matches('/'))
 }
 const USAGE: &str = "usage:
-  hanzod queue submit [--name N] [--target HOST] [--priority high|normal|low]
+  hanzod queue submit [--name N] [--target HOST] [--class p1|p2|p3|p4] [--attempts N]
         [--backend NVFP4|CUDA|ROCM|METAL|VULKAN] [--memory-gb N] [--disk-gb N]
         [--timeout SECS] [--model PATH] [--out DIR] -- COMMAND...
   hanzod queue ls
@@ -44,7 +44,8 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
     if cmd.is_empty() {
         return Err("a command is required after `--`".into());
     }
-    let (mut name, mut target, mut prio) = (String::new(), String::new(), "normal".to_string());
+    let (mut name, mut target, mut prio) = (String::new(), String::new(), "p3".to_string());
+    let mut attempts: u64 = 2;
     let mut input = json!({});
     let mut it = flags.iter();
     while let Some(f) = it.next() {
@@ -52,7 +53,8 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
         match f.as_str() {
             "--name" => name = crate::tasks_worker::sanitize_hostname(&val()?),
             "--target" => target = crate::tasks_worker::sanitize_hostname(&val()?),
-            "--priority" => prio = val()?,
+            "--class" => prio = val()?.to_ascii_lowercase(),
+            "--attempts" => attempts = val()?.parse().map_err(|_| "--attempts must be a whole number".to_string())?,
             "--backend" => input["required_backend"] = json!(val()?.to_ascii_uppercase()),
             "--memory-gb" | "--disk-gb" | "--timeout" => {
                 let key = match f.as_str() {
@@ -69,10 +71,8 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
         }
     }
     let tier = match prio.as_str() {
-        "high" => ".high",
-        "normal" => "",
-        "low" => ".low",
-        p => return Err(format!("priority must be high, normal or low, not {p}")),
+        c @ ("p1" | "p2" | "p3" | "p4") => format!(".{c}"),
+        c => return Err(format!("class must be p1, p2, p3 or p4, not {c}")),
     };
     // NVFP4 is a Blackwell-only backend; the worker enforces it, the queue
     // name only narrows who looks.
@@ -86,6 +86,7 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
         name = "job".into();
     }
     input["name"] = json!(name);
+    input["attempts"] = json!(attempts);
     // One argument is a shell line, verbatim (pipes, `&&`); several are argv and
     // are quoted so spaces and quotes survive.
     let mut command = if cmd.len() == 1 {
@@ -150,6 +151,7 @@ pub fn admit(args: &[String]) -> i32 {
         .unwrap_or_default();
     let tw = cfg.get("tasks_worker").cloned().unwrap_or_default();
     let floors = crate::admit::Floors {
+        p1_reserve_gb: flag(args, "--p1-reserve-gb").or_else(|| tw.get("p1_reserve_gb").and_then(Value::as_u64)).unwrap_or(0),
         min_free_memory_gb: flag(args, "--min-memory-gb")
             .or_else(|| tw.get("min_free_memory_gb").and_then(Value::as_u64))
             .unwrap_or(24),
@@ -160,6 +162,7 @@ pub fn admit(args: &[String]) -> i32 {
         flag(args, "--memory-gb").unwrap_or(0),
         flag(args, "--disk-gb").unwrap_or(0),
         floors,
+        args.iter().any(|a| a == "--p1"),
     ) {
         Ok(()) => {
             println!("admitted");
@@ -182,8 +185,8 @@ pub fn run(args: &[String]) -> i32 {
                     "activityId": s.id,
                     "activityType": { "name": "hanzod.run" },
                     "taskQueue": s.queue,
-                    "heartbeatTimeout": "60s",
-                    "retryPolicy": { "maximumAttempts": 1 },
+                    "heartbeatTimeout": "45s",
+                    "retryPolicy": { "maximumAttempts": s.input["attempts"] },
                     "input": s.input,
                     "requestId": s.id,
                 })),
@@ -235,9 +238,9 @@ mod tests {
     }
 
     #[test]
-    fn nvfp4_job_targets_dgx_at_high_priority() {
-        let s = build(&a("--name rel --target dgx --priority high --backend nvfp4 --memory-gb 30 --timeout 900 -- ./check.sh"), 7).unwrap();
-        assert_eq!(s.queue, "queue:dgx.high");
+    fn nvfp4_job_targets_dgx_at_p1() {
+        let s = build(&a("--name rel --target dgx --class p1 --backend nvfp4 --memory-gb 30 --timeout 900 -- ./check.sh"), 7).unwrap();
+        assert_eq!(s.queue, "queue:dgx.p1");
         assert!(s.id.starts_with("rel-7-"));
         assert_eq!(s.input["required_backend"], "NVFP4");
         assert_eq!(s.input["memory_gb"], 30);
@@ -246,19 +249,19 @@ mod tests {
         let q = build(&["--".into(), "echo".into(), "a b".into(), "it's".into()], 1).unwrap();
         assert_eq!(q.input["command"], "'echo' 'a b' 'it'\\''s'");
         let t = build(&a("--target dgx.local -- x"), 1).unwrap();
-        assert_eq!(t.queue, "queue:dgx");
+        assert_eq!(t.queue, "queue:dgx.p3");
     }
 
     #[test]
     fn untargeted_job_goes_to_the_shared_pool() {
-        let s = build(&a("--priority low -- echo hi"), 1).unwrap();
-        assert_eq!(s.queue, "queue:any.low");
+        let s = build(&a("--class p4 -- echo hi"), 1).unwrap();
+        assert_eq!(s.queue, "queue:any.p4");
         assert!(s.input.get("target_machine").is_none());
     }
 
     #[test]
     fn refuses_bad_input() {
-        assert!(build(&a("--priority urgent -- x"), 1).is_err());
+        assert!(build(&a("--class urgent -- x"), 1).is_err());
         assert!(build(&a("--memory-gb lots -- x"), 1).is_err());
         assert!(build(&a("--target dgx"), 1).is_err());
         assert!(build(&a("--bogus -- x"), 1).is_err());
