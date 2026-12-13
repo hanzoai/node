@@ -9,9 +9,13 @@
 
 use lux_node::spec::{Network, Spec};
 
-/// Hanzo's three networks. Each is a sovereign chain, so its network id — what
-/// validators greet each other under — is its chain id, what a transaction is
-/// signed against. The genesis each starts from is compiled in.
+/// Hanzo's three networks.
+///
+/// `Network::id` (network ID, validator P2P greeting) and `Network::chain`
+/// (EVM chain ID, EIP-155 transaction signing) are distinct concepts. For
+/// Hanzo's sovereign L1 chains their numeric values coincide (`36963`,
+/// `36962`, `36964`), whereas Lux primary network IDs remain `1`/`2`/`3`/`1337`.
+/// The genesis each network starts from is compiled in.
 pub const HANZO: Spec = Spec::new(
     "hanzo",
     "hanzod",

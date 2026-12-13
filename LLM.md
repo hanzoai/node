@@ -36,15 +36,20 @@ Everything else — flags, keys, committee, mesh, the chain on disk, catch-up an
 JSON-RPC — is `lux_node::run`. The chain answers at `/v1/chain/hanzo` and
 `/v1/chain/hanzo/rpc`; the C-Chain name belongs to Lux alone.
 
-## One number per network
+## Network ID vs EVM Chain ID (distinct concepts)
 
-A validator joins a NETWORK. A transaction is signed against a CHAIN. Each Hanzo
-network is a sovereign chain, so its network id IS its chain id (owner,
-2026-12-12): a wallet and a validator cannot disagree about which one they are on.
+A validator joins a **NETWORK** (`networkId` / `Network::id`, validator P2P greeting).
+A transaction is signed against an **EVM CHAIN** (`chainId` / `Network::chain`, EIP-155).
+They are separate concepts and separate fields. For Hanzo's sovereign L1 chains,
+both fields carry the same numeric identifier (owner, 2026-12-12):
 
-    network id = chain id    36963 mainnet     36962 testnet     36964 devnet
+    network id (P2P/consensus)   36963 mainnet   36962 testnet   36964 devnet
+    EVM chain id (EIP-155)       36963 mainnet   36962 testnet   36964 devnet
 
-The chain ids are LP-018's canonical map for this brand.
+The chain ids are LP-018's canonical map for this brand. Do **not** import this
+sovereign-chain coincidence into Lux primary network IDs (`1` mainnet, `2`
+testnet, `3` local, `1337` localnet), where network ID and EVM chain ID remain
+numerically distinct.
 
 ## Genesis
 

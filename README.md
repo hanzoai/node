@@ -14,15 +14,17 @@ for a state it has not computed and never holds a state nobody agreed to.
 
 ## Networks
 
-| network | network id | chain id |
-| ------- | ---------- | -------- |
-| mainnet | 36963      | 36963    |
-| testnet | 36962      | 36962    |
-| devnet  | 36964      | 36964    |
+| network | network id | EVM chain id |
+| ------- | ---------- | ------------ |
+| mainnet | 36963      | 36963        |
+| testnet | 36962      | 36962        |
+| devnet  | 36964      | 36964        |
 
-Two questions, one answer. The network id is what validators greet each other
-under; the chain id is what a transaction is signed against. Each network is a
-sovereign chain, so the two are the same number.
+Two distinct concepts whose numeric values coincide on Hanzo's sovereign chains.
+The **network id** is what validators greet each other under; the **EVM chain id**
+(EIP-155) is what a transaction is signed against. They remain separate fields
+and separate concepts — do not import this sovereign-chain coincidence into Lux
+primary network IDs (`1` mainnet, `2` testnet, `3` local, `1337` localnet).
 Both are compiled in, with the genesis each network starts from. A name that is
 not one of the three is an error, never a default.
 
