@@ -280,6 +280,9 @@
     "istanbulBlock": 0,
     "londonBlock": 0,
     "mergeNetsplitBlock": 0,
+    "mldsaConfig": {
+      "blockTimestamp": 0
+    },
     "muirGlacierBlock": 0,
     "petersburgBlock": 0,
     "shanghaiTime": 0,

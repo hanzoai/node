@@ -34,7 +34,7 @@ HARD_CAP = 1_000_000_000_000 * WEI  # 1T AI, HIP-0001, all of it mined
 WARP = "0200000000000000000000000000000000000005"
 # True once vendor/lux-evm serves the ML-DSA precompile at 0x12202. Until then
 # the node would write the activation marker but answer nothing behind it.
-MLDSA = False
+MLDSA = True
 
 
 def load(path):

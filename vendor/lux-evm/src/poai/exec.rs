@@ -216,7 +216,10 @@ fn mint_inner<H: Host>(h: &mut H, input: &[u8], now: u64) -> Result<Vec<u8>, Err
     if rec.era_epochs != epochs || now < value::epoch_end(start, secs, rec.epoch, epochs) {
         return Err(Error::ScheduleViolation);
     }
-    rec.check(&p).map_err(|_| Error::ScheduleViolation)?;
+    rec.check(&p).map_err(|e| match e {
+        value::Error::Fee => Error::Fee,
+        _ => Error::ScheduleViolation,
+    })?;
     if rec.user == [0u8; 20] || rec.provider == [0u8; 20] {
         return Err(Error::Recipient);
     }

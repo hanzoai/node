@@ -1,5 +1,5 @@
 {
-  "builder": "0f38b80e32d2c59eb1dcac9bd61b51f05beab0ba94fb54badbda44de2d899f84",
+  "builder": "580ef2b2962f916d58b93fe0efd9b42a0588705fd9859a5b5eaf08990d1ed581",
   "inputs": {
     "inputs/config.json": "b0a1fd44e681efeb74bc584eaf370d2345ba0266c85ab9acee2fdad46288b97d",
     "inputs/header.json": "268c09cb5276d6c509e9106c6d3b6b000ec10e58b47720108942ae8d9942ae1b",
@@ -98,10 +98,8 @@
       ],
       "chainId": 36964,
       "file": "chain/genesis/devnet.json",
-      "genesisHash": "0x46539ea21709cc3650d6fa58989ebc430c4ae01f42ae78dc2ed75163e6d9819d",
       "networkId": 36964,
-      "sha256": "75740afcd03b70a1ed855fac56f564728499ef947a03ff4c2cfe281bc67b7abd",
-      "stateRoot": "0xc52174f3e6be01eac53f157936011fa8858d3b10a219730754235800b93afa9a",
+      "sha256": "0e1ba302ac51df864f341a4e7a25ef1a94e9c23a39d0259bb5d724bd23095e03",
       "supply": {
         "claimsRoot": "0xc08cb4d9c8ca3b2a39f3f71a4765a41caa598c94c9ca9a46494a73e560aa40dc",
         "epochsRoot": "0xb30fc404a7e4dcad9bb11244885220f42eac6a78143d240148d7d22dfe7dd4c6",
@@ -206,10 +204,10 @@
       ],
       "chainId": 36962,
       "file": "chain/genesis/testnet.json",
-      "genesisHash": "0xf350b5b449c4754c8e91c8413500e589671c0bfec18bda79337b52a4f9a781a9",
+      "genesisHash": "0x8130972adc6d6fd938068051545092a93ca35562c7b30f0a1c4e9049cb9250a5",
       "networkId": 36962,
-      "sha256": "d7c3ac6e3d8819e81de84eb29947de00bebf9e6379f76e5972b6ed4b3d894ec5",
-      "stateRoot": "0x675c9dc638232b26e94186d4037407a57509f2f9dbf4b4445ed6cc75dafc8bf8",
+      "sha256": "f626a505e64288fdc64d475559014abfaecf9f9768a84fa0a62b5e8d4a6ee924",
+      "stateRoot": "0xa096343e95e770d3c824457e97ab27cee6256af9fa8ce2451a387c73f0444b6c",
       "supply": {
         "claimsRoot": "0xc08cb4d9c8ca3b2a39f3f71a4765a41caa598c94c9ca9a46494a73e560aa40dc",
         "epochsRoot": "0xb30fc404a7e4dcad9bb11244885220f42eac6a78143d240148d7d22dfe7dd4c6",

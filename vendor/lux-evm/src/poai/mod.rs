@@ -76,6 +76,7 @@ pub enum Error {
     Anchor,
     ReplayProof,
     ReplayCap,
+    Fee,
 }
 
 impl Error {
@@ -109,6 +110,7 @@ impl Error {
             Error::Anchor => "ErrAnchor",
             Error::ReplayProof => "ErrReplayProof",
             Error::ReplayCap => "ErrReplayCap",
+            Error::Fee => "ErrFee",
         }
     }
 }
