@@ -26,6 +26,8 @@ mod lifecycle;
 mod link;
 mod local_models;
 mod me;
+mod admit;
+mod queue;
 mod memory_admission;
 mod storage_admission;
 mod mesh;

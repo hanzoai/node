@@ -203,6 +203,9 @@ fn build_test_worker(
         targeted_only: false,
         max_gpu_util_pct: 75.0,
         probe_gpu_util: false,
+        max_job_memory_gb: None,
+        min_free_memory_gb: 0,
+        min_free_disk_gb: None,
         force_busy_reason: None,
     };
     let worker = TasksWorker::for_test(
@@ -322,4 +325,88 @@ async fn backend_mismatch_releases_without_failing() {
         "mismatch must yield, never fail"
     );
     assert_eq!(worker.metrics.deferred_busy.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn claim_order_is_high_then_normal_then_low() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let q = worker.claim_queues();
+    assert_eq!(
+        q,
+        vec![
+            "gpu:dgx-hanzod.high",
+            "hanzod:dgx.high",
+            "gpu-jobs.high",
+            "gpu:dgx-hanzod",
+            "hanzod:dgx",
+            "gpu-jobs",
+            "gpu:dgx-hanzod.low",
+            "hanzod:dgx.low",
+            "gpu-jobs.low",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn high_priority_job_is_claimed_before_an_older_normal_one() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let job = |id: &str, tq: &str| {
+        json!({
+            "execution": { "workflowId": id, "runId": format!("r-{id}") },
+            "type": { "name": "echo" },
+            "taskQueue": tq,
+            "input": {}
+        })
+    };
+    {
+        let mut q = srv.queued.lock().unwrap();
+        q.push(("gpu:dgx-hanzod".into(), job("older-normal", "gpu:dgx-hanzod")));
+        q.push(("gpu:dgx-hanzod.high".into(), job("newer-high", "gpu:dgx-hanzod.high")));
+    }
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    let left: Vec<String> = srv.queued.lock().unwrap().iter().map(|(q, _)| q.clone()).collect();
+    assert_eq!(left, vec!["gpu:dgx-hanzod".to_string()], "high ran first");
+}
+
+#[tokio::test]
+async fn job_that_cannot_fit_waits_unfailed() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    srv.queued.lock().unwrap().push((
+        "gpu:dgx-hanzod".into(),
+        json!({
+            "execution": { "workflowId": "huge", "runId": "r-huge" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": "gpu:dgx-hanzod",
+            "input": { "memory_gb": 1048576, "command": "echo never" }
+        }),
+    ));
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 0, "must wait, never fail");
+}
+
+#[tokio::test]
+async fn device_cap_releases_oversized_job() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.cfg.lock().unwrap().max_job_memory_gb = Some(8);
+    srv.queued.lock().unwrap().push((
+        "gpu:dgx-hanzod".into(),
+        json!({
+            "execution": { "workflowId": "big", "runId": "r-big" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": "gpu:dgx-hanzod",
+            "input": { "memory_gb": 9, "command": "echo never" }
+        }),
+    ));
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
 }

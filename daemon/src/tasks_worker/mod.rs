@@ -79,6 +79,15 @@ pub struct WorkerConfig {
     pub targeted_only: bool,
     pub max_gpu_util_pct: f64,
     pub probe_gpu_util: bool,
+    /// Largest `memory_gb` a job may declare on this device. A job above it is
+    /// released unfailed so it can wait for a device that can hold it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub max_job_memory_gb: Option<u64>,
+    /// Available physical memory that must remain after a job takes its share.
+    pub min_free_memory_gb: u64,
+    /// Free data-mount space that must remain after a job's writes; off when unset.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub min_free_disk_gb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub force_busy_reason: Option<String>,
 }
@@ -91,6 +100,9 @@ pub struct WorkerConfigPatch {
     pub when_idle_only: Option<bool>,
     pub targeted_only: Option<bool>,
     pub max_gpu_util_pct: Option<f64>,
+    pub max_job_memory_gb: Option<Option<u64>>,
+    pub min_free_memory_gb: Option<u64>,
+    pub min_free_disk_gb: Option<Option<u64>>,
     pub force_busy_reason: Option<Option<String>>,
 }
 
@@ -204,6 +216,12 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
         targeted_only,
         max_gpu_util_pct,
         probe_gpu_util: true,
+        max_job_memory_gb: tw.get("max_job_memory_gb").and_then(Value::as_u64),
+        min_free_memory_gb: tw
+            .get("min_free_memory_gb")
+            .and_then(Value::as_u64)
+            .unwrap_or(24),
+        min_free_disk_gb: tw.get("min_free_disk_gb").and_then(Value::as_u64),
         force_busy_reason: None,
     }
 }
@@ -357,15 +375,30 @@ impl TasksWorker {
         caps
     }
 
+    /// Queues in claim order. Priority is the order itself: every `.high` queue
+    /// drains before its bare (normal) queue, and every `.low` queue last. Within
+    /// a tier the device-targeted queue goes first, then the host queue, then the
+    /// shared `gpu-jobs` pool. The tasks engine is FIFO per queue, so this gives
+    /// FIFO within a priority and strict priority across them.
     pub fn claim_queues(&self) -> Vec<String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let mut q = vec![format!("gpu:{}", cfg.worker_id)];
+        let mut bases = vec![format!("gpu:{}", cfg.worker_id)];
         let host_q = format!("hanzod:{}", self.hw.hostname);
-        if !q.contains(&host_q) {
-            q.push(host_q);
+        if !bases.contains(&host_q) {
+            bases.push(host_q);
         }
         if !cfg.targeted_only {
-            q.push(JOBS_NS.to_string());
+            bases.push(JOBS_NS.to_string());
+        }
+        let mut q = Vec::with_capacity(bases.len() * 3);
+        for tier in ["high", "", "low"] {
+            for b in &bases {
+                q.push(if tier.is_empty() {
+                    b.clone()
+                } else {
+                    format!("{b}.{tier}")
+                });
+            }
         }
         q
     }
@@ -442,11 +475,14 @@ impl TasksWorker {
 
     pub async fn busy_status(&self) -> (Option<String>, Option<f64>) {
         let cfg = self.cfg.lock().unwrap().clone();
-        if let Some(forced) = cfg.force_busy_reason.filter(|s| !s.trim().is_empty()) {
+        if let Some(forced) = cfg.force_busy_reason.clone().filter(|s| !s.trim().is_empty()) {
             return (Some(forced), None);
         }
         if let Err(reason) = crate::storage_admission::check_workload_admission("tasks_worker_claim", 0) {
             return (Some(format!("storage_admission: {reason}")), None);
+        }
+        if let Err(why) = crate::admit::check(0, 0, floors(&cfg)) {
+            return (Some(format!("headroom: {why}")), None);
         }
         if !cfg.when_idle_only {
             let util = self.sample_gpu_util(cfg.probe_gpu_util).await;
@@ -501,6 +537,9 @@ impl TasksWorker {
             "when_idle_only": cfg.when_idle_only,
             "targeted_only": cfg.targeted_only,
             "max_gpu_util_pct": cfg.max_gpu_util_pct,
+            "max_job_memory_gb": cfg.max_job_memory_gb,
+            "min_free_memory_gb": cfg.min_free_memory_gb,
+            "min_free_disk_gb": cfg.min_free_disk_gb,
             "active_dev_sessions": self.dev.active_sessions_count(),
             "active_research_runs": self.research.active_runs(),
             "last_heartbeat": st.last_heartbeat,
@@ -551,6 +590,15 @@ impl TasksWorker {
             }
             if let Some(targeted) = patch.targeted_only {
                 cfg.targeted_only = targeted;
+            }
+            if let Some(m) = patch.min_free_memory_gb {
+                cfg.min_free_memory_gb = m;
+            }
+            if let Some(d) = patch.min_free_disk_gb {
+                cfg.min_free_disk_gb = d;
+            }
+            if let Some(cap) = patch.max_job_memory_gb {
+                cfg.max_job_memory_gb = cap;
             }
             if let Some(max_u) = patch.max_gpu_util_pct {
                 cfg.max_gpu_util_pct = max_u.clamp(1.0, 100.0);
@@ -742,4 +790,11 @@ fn persist_worker_config(cfg: &WorkerConfig) -> std::io::Result<()> {
     )?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+pub(super) fn floors(cfg: &WorkerConfig) -> crate::admit::Floors {
+    crate::admit::Floors {
+        min_free_memory_gb: cfg.min_free_memory_gb,
+        min_free_disk_gb: cfg.min_free_disk_gb,
+    }
 }

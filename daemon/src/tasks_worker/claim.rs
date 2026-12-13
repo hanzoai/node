@@ -298,6 +298,34 @@ impl TasksWorker {
                 return Some((format!("backend_mismatch:{b}"), 5));
             }
         }
+        if let Some(need_gb) = obj.get("memory_gb").and_then(Value::as_u64) {
+            let cap = self.cfg.lock().unwrap().max_job_memory_gb;
+            if let Some(cap) = cap.filter(|c| need_gb > *c) {
+                return Some((format!("job_exceeds_device_cap:{need_gb}GB>{cap}GB"), 30));
+            }
+            // Headroom floors first, then the engine ledger's own admission.
+            let cfg = self.cfg.lock().unwrap().clone();
+            let disk_gb = obj.get("disk_gb").and_then(Value::as_u64).unwrap_or(0);
+            if let Err(why) = crate::admit::check(need_gb, disk_gb, super::floors(&cfg)) {
+                return Some((format!("headroom:{why}"), 30));
+            }
+            let id = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("queued-job");
+            let bytes = (need_gb as usize).saturating_mul(1 << 30);
+            if let Err(e) = crate::memory_admission::check_spawn_admission(id, bytes) {
+                return Some((format!("memory_admission:{e}"), 30));
+            }
+        }
+        if obj.get("memory_gb").is_none() {
+            if let Some(disk_gb) = obj.get("disk_gb").and_then(Value::as_u64) {
+                let cfg = self.cfg.lock().unwrap().clone();
+                if let Err(why) = crate::admit::check(0, disk_gb, super::floors(&cfg)) {
+                    return Some((format!("headroom:{why}"), 30));
+                }
+            }
+        }
         if let Some(min_gb) = obj.get("min_memory_gb").and_then(Value::as_u64) {
             if self.hw.memory_bytes > 0 && self.hw.memory_bytes < (min_gb << 30) {
                 return Some((format!("insufficient_memory:{min_gb}GB"), 10));

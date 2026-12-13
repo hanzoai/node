@@ -12,6 +12,7 @@
 //!
 //! Owns `<data>/hanzo/hanzod.zap.sock` (0600) and loopback view `127.0.0.1:3690`.
 
+mod admit;
 mod app_services;
 mod auth;
 mod bot;
@@ -42,6 +43,7 @@ mod mesh_cloud;
 mod paths;
 mod pins;
 mod proc;
+mod queue;
 mod profiles;
 mod reconcile;
 mod research;
@@ -134,6 +136,14 @@ fn main() -> ExitCode {
                 eprintln!("hanzod: chain subcommand requires `--features embedded-chain` (or use PUT /v1/chain)");
                 return ExitCode::from(2);
             }
+        }
+        Some("queue") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(queue::run(&rest) as u8);
+        }
+        Some("admit") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(queue::admit(&rest) as u8);
         }
         Some("ha-preflight") => {
             // Read-only: evaluates the HA settings a restart would load.
