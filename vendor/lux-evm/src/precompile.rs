@@ -676,7 +676,13 @@ fn serve_poai<CTX: ContextTr>(
         timestamp,
         fatal: None,
     };
-    let out = poai::run(&mut host, &input, inputs.gas_limit, inputs.is_static);
+    let out = poai::run(
+        &mut host,
+        inputs.caller,
+        &input,
+        inputs.gas_limit,
+        inputs.is_static,
+    );
     if let Some(why) = host.fatal {
         return Err(format!(
             "the state under Proof-of-AI could not be read: {why}"
