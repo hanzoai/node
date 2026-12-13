@@ -19,7 +19,7 @@ pub const RECORD_SIZE: usize =
 /// Fixed encoded length of [`Params`].
 pub const PARAMS_SIZE: usize = 1 + 8 + 32 + 1 + 2 + 2 + 8 + 4 + 8 + 8;
 /// Fixed encoded length of an [`AnchorAttestation`].
-pub const ANCHOR_ATTESTATION_SIZE: usize = 8 + 4 + 32 + 8 + 4 + 4;
+pub const ANCHOR_ATTESTATION_SIZE: usize = 8 + 4 + 32 + 8 + 4 + 4 + 32 + 32;
 /// 100% in basis points.
 pub const BPS: u32 = 10_000;
 
@@ -374,16 +374,143 @@ impl Record {
     }
 }
 
-/// The soonest epoch `epoch` of era `era` can have ended, from nothing but the
-/// immutable genesis start and the governance bounds: no attestation mints a
-/// future epoch.
-pub fn earliest_epoch_end(genesis_start: u64, era: u32, epoch: u32, era_epochs: u32) -> u64 {
+/// Size of one ML-DSA-65 attester key.
+pub const MLDSA65_PK: usize = 1952;
+/// Most attesters a signer set may pin: the largest handoff (31 keys, 60,547
+/// bytes) plus its 21-signature quorum stays under the transaction cap.
+pub const MAX_ATTESTERS: usize = 31;
+/// Most bytes of a pinned Corona group key.
+pub const MAX_CORONA_KEY_BYTES: usize = 1 << 20;
+const HANDOFF_HEADER: usize = 1 + 8 + 8 + 4 + 8 + 2 + 4;
+/// A handoff never shares a length with a fixed-size payload.
+pub const MIN_HANDOFF_SIZE: usize = 1024;
+
+/// The signer-set rotation the A-chain's CURRENT set signs for one chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handoff {
+    pub chain_id: u64,
+    pub generation: u64,
+    pub threshold: u32,
+    pub key_era: u64,
+    pub attesters: Vec<Vec<u8>>,
+    pub corona_key: Vec<u8>,
+}
+
+/// `poai: malformed or invalid attester handoff`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffError;
+
+impl Handoff {
+    /// Strict decode: known version, exact length, nothing trailing. It does
+    /// not validate.
+    pub fn unmarshal(b: &[u8]) -> Result<Self, HandoffError> {
+        if b.len() < HANDOFF_HEADER || b[0] != VERSION {
+            return Err(HandoffError);
+        }
+        let n = usize::from(u16::from_be_bytes([b[29], b[30]]));
+        let cl = be32(&b[31..]) as usize;
+        if n > MAX_ATTESTERS
+            || cl > MAX_CORONA_KEY_BYTES
+            || b.len() != HANDOFF_HEADER + n * MLDSA65_PK + cl
+        {
+            return Err(HandoffError);
+        }
+        let mut o = HANDOFF_HEADER;
+        let mut attesters = Vec::with_capacity(n);
+        for _ in 0..n {
+            attesters.push(b[o..o + MLDSA65_PK].to_vec());
+            o += MLDSA65_PK;
+        }
+        Ok(Self {
+            chain_id: be64(&b[1..]),
+            generation: be64(&b[9..]),
+            threshold: be32(&b[17..]),
+            key_era: be64(&b[21..]),
+            attesters,
+            corona_key: b[o..].to_vec(),
+        })
+    }
+
+    /// 1..=31 distinct 1952-byte keys and a threshold from `quorum(n)` to `n`.
+    /// A handoff carries ML-DSA-65 attesters only: the Corona field stays on the
+    /// wire, reserved, and must be empty, so every implementation agrees.
+    pub fn validate(&self) -> Result<(), HandoffError> {
+        let n = self.attesters.len();
+        if self.chain_id == 0
+            || self.generation == 0
+            || n == 0
+            || n > MAX_ATTESTERS
+            || !self.corona_key.is_empty()
+            || self.threshold < quorum(n)
+            || self.threshold as usize > n
+        {
+            return Err(HandoffError);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for k in &self.attesters {
+            if k.len() != MLDSA65_PK || !seen.insert(k) {
+                return Err(HandoffError);
+            }
+        }
+        if HANDOFF_HEADER + n * MLDSA65_PK < MIN_HANDOFF_SIZE {
+            return Err(HandoffError);
+        }
+        Ok(())
+    }
+}
+
+/// The least threshold that exceeds two thirds of `n` signers: `floor(2n/3)+1`.
+pub fn quorum(n: usize) -> u32 {
+    (2 * n / 3 + 1) as u32
+}
+
+/// The last era that emits anything worth minting; a record for a later era is
+/// refused, which also bounds the work of locating an era's start.
+pub const MAX_ERA: u32 = 63;
+
+/// When an era begins, given the lengths of the eras before it. An unseen
+/// length is passed as `MIN_ERA_SECONDS`, so the result is a lower bound.
+pub fn era_start(genesis_start: u64, lens: &[u64]) -> u64 {
+    lens.iter().fold(genesis_start, |t, l| t.wrapping_add(*l))
+}
+
+/// The soonest epoch `epoch` of an era that starts at `start`, lasts `secs` and
+/// has `era_epochs` epochs can have ended: `start + (epoch+1)*secs/era_epochs`.
+pub fn epoch_end(start: u64, secs: u64, epoch: u32, era_epochs: u32) -> u64 {
     if era_epochs == 0 {
         return u64::MAX;
     }
-    genesis_start
-        .wrapping_add(u64::from(era).wrapping_mul(MIN_ERA_SECONDS))
-        .wrapping_add((u64::from(epoch) + 1).wrapping_mul(MIN_ERA_SECONDS) / u64::from(era_epochs))
+    start.wrapping_add((u64::from(epoch) + 1).wrapping_mul(secs) / u64::from(era_epochs))
+}
+
+/// The most the first `n` epochs of era `k` may emit.
+pub fn replay_room(k: u32, era_epochs: u32, n: u32) -> U256 {
+    epoch_budget(k, era_epochs).wrapping_mul(U256::from(n))
+}
+
+/// `keccak256(key || amount)`: one replay claim's leaf.
+pub fn claim_leaf(key: &[u8; 32], amount: &U256) -> [u8; 32] {
+    let mut b = [0u8; 64];
+    b[..32].copy_from_slice(key);
+    b[32..].copy_from_slice(&amount.to_be_bytes::<32>());
+    keccak(&b)
+}
+
+/// Merkle inclusion under the OpenZeppelin sorted-pair keccak256 convention.
+pub fn verify_claim(root: &[u8; 32], key: &[u8; 32], amount: &U256, proof: &[[u8; 32]]) -> bool {
+    let mut n = claim_leaf(key, amount);
+    for s in proof {
+        let mut b = [0u8; 64];
+        if n[..] > s[..] {
+            b[..32].copy_from_slice(s);
+            b[32..].copy_from_slice(&n);
+        } else {
+            b[..32].copy_from_slice(&n);
+            b[32..].copy_from_slice(s);
+        }
+        n = keccak(&b);
+    }
+    n == *root
 }
 
 /// What the A-chain tells a chain once it has accepted that chain's genesis
@@ -398,6 +525,10 @@ pub struct AnchorAttestation {
     pub era: u32,
     /// Epochs `0..replay_epochs` of `era` are closed to live mints.
     pub replay_epochs: u32,
+    /// keccak256 Merkle root of the replay claims.
+    pub claims_root: [u8; 32],
+    /// The most the replay claims may credit on this chain in total.
+    pub cumulative: U256,
 }
 
 impl AnchorAttestation {
@@ -413,6 +544,8 @@ impl AnchorAttestation {
             seq_floor: be64(&b[44..]),
             era: be32(&b[52..]),
             replay_epochs: be32(&b[56..]),
+            claims_root: b[60..92].try_into().expect("32 bytes"),
+            cumulative: U256::from_be_slice(&b[92..124]),
         })
     }
 
@@ -424,7 +557,9 @@ impl AnchorAttestation {
         b[12..44].copy_from_slice(&self.anchor_digest);
         b[44..52].copy_from_slice(&self.seq_floor.to_be_bytes());
         b[52..56].copy_from_slice(&self.era.to_be_bytes());
-        b[56..].copy_from_slice(&self.replay_epochs.to_be_bytes());
+        b[56..60].copy_from_slice(&self.replay_epochs.to_be_bytes());
+        b[60..92].copy_from_slice(&self.claims_root);
+        b[92..].copy_from_slice(&self.cumulative.to_be_bytes::<32>());
         b
     }
 }
@@ -442,7 +577,7 @@ mod tests {
     fn the_sizes_are_the_wire_sizes() {
         assert_eq!(RECORD_SIZE, 242);
         assert_eq!(PARAMS_SIZE, 74);
-        assert_eq!(ANCHOR_ATTESTATION_SIZE, 60);
+        assert_eq!(ANCHOR_ATTESTATION_SIZE, 124);
     }
 
     fn record() -> Record {

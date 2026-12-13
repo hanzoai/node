@@ -2,7 +2,7 @@
 // See the file LICENSE for licensing terms.
 
 //! The shared Proof-of-AI conformance vectors, vendored from
-//! `luxfi/precompile` v0.19.26 `poai/testdata/vectors.json`. The Go precompile
+//! `luxfi/precompile` v0.19.28 `poai/testdata/vectors.json`. The Go precompile
 //! owns the file; this suite runs the same inputs and requires the same state
 //! diff, the same return bytes, the same gas and the same logs.
 
@@ -14,7 +14,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const FILE: &str = include_str!("vectors/poai.json");
-const PINNED: &str = "b32632a0cf6b44a3a3941719aa72c33b73e24ea55fe8cdb8fbf359acdf3d88ec";
+const ATTESTERS: &str = include_str!("vectors/attesters.json");
+const ATTESTERS_PINNED: &str = "c2cad2749e817be75e7fc8da2d04042abe81858ce94ff40ecc551a4729e01ccf";
+const PINNED: &str = "3ddb3d154a894b3a1db29791b8f5cf5838adf44be53b704227c79fea9cfeff55";
 
 #[derive(Clone, Default)]
 struct Account {
@@ -155,6 +157,10 @@ fn expected(post: &Value) -> BTreeMap<Address, (BTreeMap<B256, B256>, Option<U25
 #[test]
 fn the_vendored_file_is_the_pinned_one() {
     assert_eq!(hex::encode(Sha256::digest(FILE.as_bytes())), PINNED);
+    assert_eq!(
+        hex::encode(Sha256::digest(ATTESTERS.as_bytes())),
+        ATTESTERS_PINNED
+    );
 }
 
 #[test]

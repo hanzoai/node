@@ -10,9 +10,9 @@ Not built: replay ledger is in inputs/replay/; mainnet waits for the claim contr
 
 ## testnet — chain 36962, network 36962
 
-`testnet.json` sha256 `6176c27a18ce6805a50ced7e2a4c727925b9e3ada6bbc22a494c2b5c22763767`, genesis time 1797120000.
+`testnet.json` sha256 `fb0d69a514fe5f1ff3d1f14aeb9cbd9c7ff01d72106d73d84b70746e53969b4b`, genesis time 1797120000.
 
-Genesis hash `0xfd432e3aaecaf43adb9d47c7d53fe901cbd28ca965a3914354ca496ac497da15`, state root `0x9505dfa674f15112df6072abf3f4ba98bc8988f7f885720d8946b3037bbe7bd0` (roots.json: read from a booted node).
+Genesis hash and state root: not yet recorded for this file (roots.json).
 
 | address | purpose | AI |
 |---|---|---|
@@ -52,9 +52,9 @@ Genesis hash `0xfd432e3aaecaf43adb9d47c7d53fe901cbd28ca965a3914354ca496ac497da15
 
 ## devnet — chain 36964, network 36964
 
-`devnet.json` sha256 `a61d136a6050f38ec525029f2e5f7843d6f803e347b7bfb0e572dae717321913`, genesis time 1797120000.
+`devnet.json` sha256 `93949ded89ed3058953397e91fd0c80e98f2d4d14e8dcb302e33e5512344d423`, genesis time 1797120000.
 
-Genesis hash `0x231b099ca31c038e88c411205827a5e008acddf1b620f865bd4d84b1de8885c2`, state root `0xd5c7942189ec58c46ba2a705992b010ae668b341a0631d3ff77337bde6dee9b2` (roots.json: read from a booted node).
+Genesis hash and state root: not yet recorded for this file (roots.json).
 
 | address | purpose | AI |
 |---|---|---|
@@ -96,7 +96,7 @@ Genesis hash `0x231b099ca31c038e88c411205827a5e008acddf1b620f865bd4d84b1de8885c2
 
 | file | sha256 |
 |---|---|
-| `inputs/config.json` | `1c0d7a1c3cafa42feb00dbb3fea2dabbc4ad25d8ef4e0584befd5d3683c5b369` |
+| `inputs/config.json` | `b0a1fd44e681efeb74bc584eaf370d2345ba0266c85ab9acee2fdad46288b97d` |
 | `inputs/header.json` | `268c09cb5276d6c509e9106c6d3b6b000ec10e58b47720108942ae8d9942ae1b` |
 | `inputs/networks.json` | `e22e48527646dbc53f8385da751ff95efccf7d4d40c2e84c7271e7fd2d3e9e2e` |
 | `inputs/poai-devnet-attesters.json` | `860512a6f48672ebed5cdf1b5174bdc9a17d73b369eaffa20bd9019df68c7973` |

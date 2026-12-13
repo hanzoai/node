@@ -16,8 +16,9 @@ use super::envelope::{Pin, PK65};
 use super::value::{self, Params};
 use super::{Error, ADDRESS};
 
-/// Most attesters a config may pin, which bounds the gas of a credit.
-pub const MAX_ATTESTERS: usize = 64;
+/// Most attesters a config or handoff may pin. 31 is what fits: the largest
+/// handoff plus the quorum that must sign it stays under the transaction cap.
+pub const MAX_ATTESTERS: usize = super::value::MAX_ATTESTERS;
 const PK_WORDS: usize = PK65 / 32;
 
 /// Where the chain's $AI lives.
@@ -221,16 +222,20 @@ impl<L: Ledger> Store<'_, L> {
         self.set_u64(slot(&format!("{tag}.len"), &[]), b.len() as u64);
     }
 
-    /// Write the chain's config. A later activation never resets governed
-    /// parameters, the claim set or the era accounting.
-    pub fn put_config(&mut self, c: &Config) {
-        self.set_u64(slot("cfg.chain", &[]), c.chain_id);
-        self.set_u64(slot("cfg.net", &[]), u64::from(c.network_id));
-        self.set(slot("cfg.achain", &[]), B256::from(c.a_chain));
-        self.set_u64(slot("cfg.gen", &[]), c.generation);
-        self.set_u64(slot("cfg.thr", &[]), u64::from(c.threshold));
+    /// Install one generation of the A-chain signer set: the ML-DSA-65
+    /// attesters and threshold, and the Corona group key and its era.
+    pub fn put_signers(
+        &mut self,
+        generation: u64,
+        threshold: u32,
+        attesters: &[Vec<u8>],
+        corona: &[u8],
+        key_era: u64,
+    ) {
+        self.set_u64(slot("cfg.gen", &[]), generation);
+        self.set_u64(slot("cfg.thr", &[]), u64::from(threshold));
         let old = self.get_u64(slot("cfg.n", &[]));
-        for (i, k) in c.attesters.iter().enumerate() {
+        for (i, k) in attesters.iter().enumerate() {
             for w in 0..PK_WORDS {
                 let key = slot(
                     "cfg.pk",
@@ -239,7 +244,8 @@ impl<L: Ledger> Store<'_, L> {
                 self.set(key, B256::from_slice(&k[w * 32..(w + 1) * 32]));
             }
         }
-        let mut i = c.attesters.len();
+        // Shrink: clear the tail.
+        let mut i = attesters.len();
         while (i as u64) < old {
             for w in 0..PK_WORDS {
                 let key = slot(
@@ -250,9 +256,30 @@ impl<L: Ledger> Store<'_, L> {
             }
             i += 1;
         }
-        self.set_u64(slot("cfg.n", &[]), c.attesters.len() as u64);
-        self.put_blob("cfg.ck", &c.corona_group_key);
-        self.set_u64(slot("cfg.keyera", &[]), c.corona_key_era);
+        self.set_u64(slot("cfg.n", &[]), attesters.len() as u64);
+        self.put_blob("cfg.ck", corona);
+        self.set_u64(slot("cfg.keyera", &[]), key_era);
+    }
+
+    /// Write the chain's config. A later activation never resets governed
+    /// parameters, the claim set or the era accounting.
+    pub fn put_config(&mut self, c: &Config) {
+        self.set_u64(slot("cfg.chain", &[]), c.chain_id);
+        self.set_u64(slot("cfg.net", &[]), u64::from(c.network_id));
+        self.set(slot("cfg.achain", &[]), B256::from(c.a_chain));
+        // The signer set lives in state and is rotated by a signed handoff. A
+        // config installs it only the first time, or when it names a newer
+        // generation: a re-run never rolls a rotation back.
+        let cur = self.get_u64(slot("cfg.gen", &[]));
+        if cur == 0 || c.generation > cur {
+            self.put_signers(
+                c.generation,
+                c.threshold,
+                &c.attesters,
+                &c.corona_group_key,
+                c.corona_key_era,
+            );
+        }
         match &c.asset {
             Asset::Erc20 {
                 token,

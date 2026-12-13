@@ -17,7 +17,7 @@
   "evmTimestamp": 0,
   "feeConfig": {
     "baseFeeChangeDenominator": 36,
-    "blockGasCostStep": 200000,
+    "blockGasCostStep": 10000,
     "gasLimit": 12000000,
     "maxBlockGasCost": 1000000,
     "minBaseFee": 25000000000,
