@@ -822,8 +822,11 @@ async fn run_command_bounded(
         #[cfg(not(unix))]
         let _ = pid;
     };
+    let (so_abort, se_abort) = (so_task.abort_handle(), se_task.abort_handle());
+    let exited = std::sync::atomic::AtomicBool::new(false);
     let work = async {
         let status = child.wait().await;
+        exited.store(true, std::sync::atomic::Ordering::SeqCst);
         // The job is over: whatever it left running goes with it.
         kill_group(pid);
         let so = so_task.await.unwrap_or_default();
@@ -834,7 +837,13 @@ async fn run_command_bounded(
         Ok((Ok(status), so, se)) => Ok((status.code().unwrap_or(1), so, se, "workspace".to_string())),
         Ok((Err(e), _, _)) => Err(format!("spawn failed: {e}")),
         Err(_) => {
-            kill_group(pid);
+            // Once the shell was reaped its group was already signalled; a second
+            // signal could land on a recycled id.
+            if !exited.load(std::sync::atomic::Ordering::SeqCst) {
+                kill_group(pid);
+            }
+            so_abort.abort();
+            se_abort.abort();
             Err(format!(
                 "budget exceeded: execution timed out after {max_secs}s (HIP-1403 §2.2)"
             ))
