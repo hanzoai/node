@@ -89,6 +89,8 @@ pub struct MvccStore {
     compact_revision: AtomicI64,
     term: AtomicU64,
     last_entry_term: AtomicU64,
+    cached_db_size: AtomicI64,
+    size_write_seq: AtomicU64,
     closed: AtomicBool,
     wal: ZapdbWal,
     notify_tx: watch::Sender<i64>,
@@ -119,6 +121,7 @@ impl MvccStore {
             );
         }
 
+        let initial_db_size = wal.size();
         let (notify_tx, _) = watch::channel(cur_rev);
 
         Ok(Arc::new(Self {
@@ -128,6 +131,8 @@ impl MvccStore {
             compact_revision: AtomicI64::new(compact_rev),
             term: AtomicU64::new(term),
             last_entry_term: AtomicU64::new(last_entry_term),
+            cached_db_size: AtomicI64::new(initial_db_size),
+            size_write_seq: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             wal,
             notify_tx,
@@ -151,7 +156,13 @@ impl MvccStore {
     }
 
     pub fn db_size(&self) -> i64 {
-        self.wal.size()
+        let sz = self.wal.size();
+        self.cached_db_size.store(sz, Ordering::Relaxed);
+        sz
+    }
+
+    pub fn cached_db_size(&self) -> i64 {
+        self.cached_db_size.load(Ordering::Relaxed)
     }
 
     pub fn current_revision(&self) -> i64 {
@@ -425,6 +436,7 @@ impl MvccStore {
             final_rev = cur_rev;
         }
 
+        let compacted = compact_plan.is_some();
         if let Some((crev, promoted_floor, removed_floor_keys)) = compact_plan {
             self.wal
                 .compact_prune(crev, &promoted_floor, &removed_floor_keys)
@@ -432,6 +444,10 @@ impl MvccStore {
         }
         drop(_cguard);
 
+        let seq = self.size_write_seq.fetch_add(1, Ordering::Relaxed);
+        if compacted || seq % 16 == 0 {
+            self.cached_db_size.store(self.wal.size(), Ordering::Relaxed);
+        }
         if applied_entry {
             let _ = self.notify_tx.send(final_rev);
         }
@@ -473,6 +489,7 @@ impl MvccStore {
             rev
         };
         drop(_cguard);
+        self.cached_db_size.store(self.wal.size(), Ordering::Relaxed);
         let _ = self.notify_tx.send(cur_rev);
         Ok(())
     }

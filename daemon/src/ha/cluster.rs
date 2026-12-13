@@ -1231,7 +1231,14 @@ impl QuasarBackend {
             return (false, 0);
         }
 
-        let sync_payload = self.store.sync_payload(resp.revision, false);
+        let sync_store = Arc::clone(&self.store);
+        let from_rev = resp.revision;
+        let Ok(sync_payload) =
+            tokio::task::spawn_blocking(move || sync_store.sync_payload(from_rev, false)).await
+        else {
+            return (false, 0);
+        };
+        let snap_timeout = timeout.max(self.cfg.rpc_timeout);
         if sync_payload.is_snapshot {
             if let Some(snap) = sync_payload.snapshot {
                 let snap_resp = match self
@@ -1240,7 +1247,7 @@ impl QuasarBackend {
                         &peer.addr,
                         MSG_SNAPSHOT,
                         encode_snapshot_payload(&snap),
-                        timeout,
+                        snap_timeout,
                     )
                     .await
                 {
@@ -1255,7 +1262,12 @@ impl QuasarBackend {
                 }
                 let retry_frame = match self
                     .transport
-                    .call(&peer.addr, MSG_APPEND_REQ, encode_append_req(&req), timeout)
+                    .call(
+                        &peer.addr,
+                        MSG_APPEND_REQ,
+                        encode_append_req(&req),
+                        snap_timeout,
+                    )
                     .await
                 {
                     Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
@@ -1321,14 +1333,10 @@ impl QuasarBackend {
             if writer_id == self.cfg.node_id {
                 return Ok(());
             }
+            let ri_timeout = self.cfg.rpc_timeout.min(Duration::from_secs(1));
             match self
                 .transport
-                .call(
-                    &writer_addr,
-                    MSG_READ_INDEX_REQ,
-                    Vec::new(),
-                    self.cfg.rpc_timeout,
-                )
+                .call(&writer_addr, MSG_READ_INDEX_REQ, Vec::new(), ri_timeout)
                 .await
             {
                 Ok(frame) if frame.msg_type == MSG_READ_INDEX_RESP => {
@@ -1354,15 +1362,25 @@ impl QuasarBackend {
         Err(BackendError::NoLeader)
     }
 
-    async fn ensure_revision(&self, min_rev: i64) -> Result<(), BackendError> {
+    async fn ensure_revision(self: &Arc<Self>, min_rev: i64) -> Result<(), BackendError> {
         if !self.cfg.is_clustered() || min_rev <= 0 || self.store.current_revision() >= min_rev {
             return Ok(());
         }
-        let (has_quorum, writer_id, writer_addr, _, _) = self.cluster_role();
-        if !has_quorum || writer_id == self.cfg.node_id || writer_addr.is_empty() {
-            return Ok(());
+        for attempt in 0..3 {
+            let (has_quorum, writer_id, writer_addr, _, _) = self.cluster_role();
+            if !has_quorum || writer_id == self.cfg.node_id || writer_addr.is_empty() {
+                return Ok(());
+            }
+            self.catch_up_from(&writer_addr, min_rev, false).await?;
+            if self.store.current_revision() >= min_rev {
+                return Ok(());
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                self.probe_peers().await;
+            }
         }
-        self.catch_up_from(&writer_addr, min_rev, false).await
+        Ok(())
     }
 
     async fn forward_write(
@@ -1800,7 +1818,7 @@ impl QuasarBackend {
             MSG_HEARTBEAT_REQ => self.handle_heartbeat(&req.payload),
             MSG_APPEND_REQ => self.handle_append(&req.payload).await,
             MSG_SNAPSHOT => self.handle_install_snapshot(&req.payload).await,
-            MSG_SYNC_REQ => self.handle_sync(&req.payload),
+            MSG_SYNC_REQ => self.handle_sync(&req.payload).await,
             MSG_FORWARD_WRITE_REQ => self.handle_forward_write(&req.payload).await,
             MSG_READ_INDEX_REQ => self.handle_read_index(),
             _ => ZapFrame {
@@ -2022,7 +2040,7 @@ impl QuasarBackend {
         }
     }
 
-    fn handle_sync(&self, payload: &[u8]) -> ZapFrame {
+    async fn handle_sync(&self, payload: &[u8]) -> ZapFrame {
         let req = match decode_sync_req(payload) {
             Ok(r) => r,
             Err(_) => {
@@ -2034,7 +2052,12 @@ impl QuasarBackend {
                 };
             }
         };
-        let mut resp = self.store.sync_payload(req.from_rev, req.force_snapshot);
+        let store = Arc::clone(&self.store);
+        let from_rev = req.from_rev;
+        let force_snapshot = req.force_snapshot;
+        let mut resp = tokio::task::spawn_blocking(move || store.sync_payload(from_rev, force_snapshot))
+            .await
+            .unwrap_or_default();
         let term = self.state.read().unwrap().term;
         if term > resp.term {
             resp.term = term;
@@ -2459,7 +2482,10 @@ impl StorageBackend for Arc<QuasarBackend> {
     }
 
     async fn db_size(&self) -> Result<i64, BackendError> {
-        Ok(self.store.db_size())
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.db_size())
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar db_size join: {e}")))
     }
 
     fn status(&self) -> BackendStatus {
@@ -2475,7 +2501,7 @@ impl StorageBackend for Arc<QuasarBackend> {
             current_revision,
             compact_revision,
             alive_peers,
-            db_size: self.store.db_size(),
+            db_size: self.store.cached_db_size(),
         }
     }
 }

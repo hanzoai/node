@@ -117,7 +117,7 @@ async fn verify_kv(addr: &str, password_file: Option<&std::path::Path>) -> Verdi
     let mut reader = BufReader::new(r);
     let mut line = String::new();
     if let Some(path) = password_file {
-        let Ok(password) = std::fs::read_to_string(path) else {
+        let Ok(password) = tokio::fs::read_to_string(path).await else {
             return Verdict::Unreachable;
         };
         let password = password.trim();
@@ -627,14 +627,28 @@ impl LeaseCoordinatorHandle {
         let every = cfg.renew_interval;
         ha_handle.spawn(async move {
             while !s.load(Ordering::Acquire) {
-                let mut step = Vec::with_capacity(e.len());
+                let started = std::time::Instant::now();
+                let mut handles = Vec::with_capacity(e.len());
                 for elector in &e {
-                    step.push(elector.reconcile(&b, SystemTime::now()).await);
+                    let el = Arc::clone(elector);
+                    let bk = Arc::clone(&b);
+                    handles.push(tokio::spawn(async move {
+                        el.reconcile(&bk, SystemTime::now()).await
+                    }));
+                }
+                let mut step = Vec::with_capacity(handles.len());
+                for h in handles {
+                    if let Ok(d) = h.await {
+                        step.push(d);
+                    }
                 }
                 *l.lock().unwrap() = step;
-                tokio::select! {
-                    _ = tokio::time::sleep(every) => {}
-                    _ = n.notified() => {}
+                let wait = every.saturating_sub(started.elapsed());
+                if !wait.is_zero() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = n.notified() => {}
+                    }
                 }
             }
         });
