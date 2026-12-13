@@ -1890,8 +1890,8 @@ dependencies = [
 
 [[package]]
 name = "lux-evm"
-version = "0.1.6"
-source = "git+ssh://git@github.com/lux-rs/evm.git?tag=v0.1.6#debbce1d1a384b94d7b31df9deaef739894048e5"
+version = "0.1.9"
+source = "git+ssh://git@github.com/lux-rs/evm.git?tag=v0.1.9#e0eab9cfaac71670d15c29c33dc512b8170cb68d"
 dependencies = [
  "alloy-consensus",
  "alloy-eips 2.4.1",
@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "lux-node"
-version = "0.2.5"
+version = "0.2.8"
 dependencies = [
  "alloy-consensus",
  "alloy-eips 2.4.1",

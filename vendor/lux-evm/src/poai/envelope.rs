@@ -312,3 +312,27 @@ pub fn verify_mldsa(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod size_tests {
+    use super::super::value::{quorum, MAX_ATTESTERS, MLDSA65_PK};
+
+    /// The transaction cap a rotation must fit under.
+    const TRANSACTION_MAX: usize = 131_072;
+
+    /// The largest `applyAttesters` envelope: a 31-key handoff and the quorum
+    /// that must sign it. The envelope framing (magic, c14n message header, hash
+    /// suite, section lengths) is about 200 bytes; 512 is allowed for it.
+    #[test]
+    fn the_worst_handoff_envelope_fits_the_transaction_cap() {
+        let payload = 35 + MAX_ATTESTERS * MLDSA65_PK;
+        assert_eq!(payload, 60_547);
+        let quorum_sigs = quorum(MAX_ATTESTERS) as usize * (2 + 3309);
+        let framing = 512;
+        assert!(
+            payload + quorum_sigs + framing <= TRANSACTION_MAX,
+            "{}",
+            payload + quorum_sigs
+        );
+    }
+}

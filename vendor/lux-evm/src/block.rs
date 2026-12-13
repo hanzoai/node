@@ -1981,19 +1981,19 @@ mod tests {
         let provider = address!("bb01000000000000000000000000000000000000");
         assert!(status(&send(&mut world, 0, input(0))), "applyAnchor");
         assert!(status(&send(&mut world, 1, input(1))), "mint");
-        assert_eq!(world.balance(&user), U256::from(7_000_000_000_000_000u64));
+        assert_eq!(world.balance(&user), U256::from(700_000_000_000_000_000u64));
         assert_eq!(
             world.balance(&provider),
-            U256::from(3_000_000_000_000_000u64)
+            U256::from(300_000_000_000_000_000u64)
         );
         assert!(
             !status(&send(&mut world, 2, input(1))),
             "the same claim twice reverts"
         );
-        assert_eq!(world.balance(&user), U256::from(7_000_000_000_000_000u64));
+        assert_eq!(world.balance(&user), U256::from(700_000_000_000_000_000u64));
         assert_eq!(
             world.balance(&provider),
-            U256::from(3_000_000_000_000_000u64)
+            U256::from(300_000_000_000_000_000u64)
         );
     }
 
