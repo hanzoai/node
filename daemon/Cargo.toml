@@ -69,4 +69,5 @@ wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs
 
 [dev-dependencies]
 tempfile = "3"
+ring = "0.17"
 wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs", "self-signed", "dangerous-configuration"] }

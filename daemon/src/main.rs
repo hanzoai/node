@@ -12,6 +12,7 @@
 //!
 //! Owns `<data>/hanzo/hanzod.zap.sock` (0600) and loopback view `127.0.0.1:3690`.
 
+mod admit;
 mod app_services;
 mod auth;
 mod bot;
@@ -39,9 +40,11 @@ mod memory_admission;
 mod storage_admission;
 mod mesh;
 mod mesh_cloud;
+mod mine;
 mod paths;
 mod pins;
 mod proc;
+mod queue;
 mod profiles;
 mod reconcile;
 mod research;
@@ -135,6 +138,32 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+        Some("queue") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(queue::run(&rest) as u8);
+        }
+        Some("worker") => {
+            // Queue-only worker: claims `queue:` jobs and nothing else. No listener,
+            // no engine supervisors, no chain; give it its own HANZO_DATA_DIR.
+            let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("hanzod worker: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            return match rt.block_on(queue_worker()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("hanzod worker: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        Some("admit") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(queue::admit(&rest) as u8);
+        }
         Some("ha-preflight") => {
             // Read-only: evaluates the HA settings a restart would load.
             let (root, env) = match std::env::args().nth(2) {
@@ -199,6 +228,62 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+async fn queue_worker() -> std::io::Result<()> {
+    // The default data dir is hanzod's own: its ledger, research, bot and team
+    // stores. Sharing them corrupts both, so a distinct one is required.
+    if std::env::var("HANZO_DATA_DIR").map_or(true, |v| v.trim().is_empty()) {
+        return Err(std::io::Error::other(
+            "HANZO_DATA_DIR must name a directory of its own, not hanzod's",
+        ));
+    }
+    let pins = Arc::new(pins::Pins::load(&paths::data().join("pins.json")));
+    let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
+    let upstream: cloud::Upstream = Arc::new(std::sync::Mutex::new(None));
+    // The engine is built but never supervised: no reaper, no autostart, so this
+    // process cannot start, stop or unload a served model.
+    let engine = Arc::new(engine::Engine::new(pins));
+    let idle_notify = Arc::new(tokio::sync::Notify::new());
+    let dev_sub = Arc::new(dev::Dev::with_notify(
+        ledger.clone(),
+        Some(engine.clone()),
+        idle_notify.clone(),
+    ));
+    let research_sub = Arc::new(research::Research::with_notify(
+        ledger.clone(),
+        idle_notify.clone(),
+    ));
+    let bot_sub = Arc::new(bot::Bot::new(ledger.clone(), engine.clone()));
+    let team_sub = Arc::new(team::Team::new(ledger.clone(), upstream.clone()));
+    let cluster_core = cluster::ClusterCore::new(ledger, upstream);
+    let worker = tasks_worker::TasksWorker::new(
+        dev_sub,
+        research_sub,
+        bot_sub,
+        team_sub,
+        engine,
+        cluster_core,
+        idle_notify,
+    );
+    worker.queue_only();
+    let _handle = worker.spawn();
+    eprintln!("hanzod worker: serving {:?}", worker.claim_queues());
+    #[cfg(unix)]
+    {
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    worker.shutdown();
+    Ok(())
 }
 
 async fn run() -> std::io::Result<()> {
