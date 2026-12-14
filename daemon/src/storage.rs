@@ -43,6 +43,103 @@ pub struct StorageUpReq {
     pub filer_port: Option<u16>,
     pub data_dir: Option<String>,
     pub bind_lan: Option<bool>,
+    /// Optional node role: `"lab-backup"` isolates the S3 server in single-node
+    /// archive mode (`000` replication, `hanzo-lab` datacenter/filerGroup, no Raft
+    /// quorum join) so a lab workstation/NAS can safely hold cold backups without
+    /// coupling to production consensus.
+    pub role: Option<String>,
+    /// Explicit replication policy override (`"000"`, `"010"`, `"020"`).
+    pub replication: Option<String>,
+    /// Minimum free disk reserve in GiB (defaults to 100 GiB in `lab-backup` role).
+    pub min_free_gib: Option<u64>,
+    /// Optional path to a `hanzo-s3` SigV4 identity JSON file (`-s3.config=...`).
+    pub s3_config: Option<String>,
+    /// Optional datacenter / rack label overrides.
+    pub datacenter: Option<String>,
+    pub rack: Option<String>,
+}
+
+fn is_valid_replication(rep: &str) -> bool {
+    rep.len() == 3 && rep.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn build_s3_server_args(
+    req: &StorageUpReq,
+    dir: &Path,
+    adv_ip: &str,
+    bind_ip: &str,
+    default_dc: &str,
+    default_rack: &str,
+    plan_replication: &str,
+    plan_peers: &[String],
+    default_min_free_gib: u64,
+    max_vols: u32,
+) -> (Vec<String>, String, String) {
+    let is_lab = req
+        .role
+        .as_deref()
+        .map(|r| r.trim().eq_ignore_ascii_case("lab-backup"))
+        .unwrap_or(false);
+    let s3_port = req.s3_port.unwrap_or(DEFAULT_S3_PORT);
+    let master_port = req.master_port.unwrap_or(DEFAULT_MASTER_PORT);
+    let volume_port = req.volume_port.unwrap_or(DEFAULT_VOLUME_PORT);
+    let filer_port = req.filer_port.unwrap_or(DEFAULT_FILER_PORT);
+
+    let dc = req
+        .datacenter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_lab { "hanzo-lab" } else { default_dc })
+        .to_string();
+    let rack = req
+        .rack
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_rack)
+        .to_string();
+    let replication = req
+        .replication
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_valid_replication(s))
+        .unwrap_or(if is_lab { "000" } else { plan_replication })
+        .to_string();
+    let filer_group = if is_lab { "hanzo-lab" } else { "hanzo-mesh" };
+    let min_free_gib = req
+        .min_free_gib
+        .unwrap_or(if is_lab { default_min_free_gib.max(100) } else { default_min_free_gib })
+        .max(1);
+
+    let mut args = vec![
+        "server".to_string(),
+        format!("-dir={}", dir.display()),
+        format!("-ip={adv_ip}"),
+        format!("-ip.bind={bind_ip}"),
+        format!("-dataCenter={dc}"),
+        format!("-rack={rack}"),
+        "-master=true".to_string(),
+        format!("-master.port={master_port}"),
+        format!("-master.defaultReplication={replication}"),
+        "-volume=true".to_string(),
+        format!("-volume.port={volume_port}"),
+        format!("-volume.max={max_vols}"),
+        format!("-volume.minFreeSpace={min_free_gib}GiB"),
+        "-filer=true".to_string(),
+        format!("-filer.port={filer_port}"),
+        format!("-filer.filerGroup={filer_group}"),
+        "-s3=true".to_string(),
+        format!("-s3.port={s3_port}"),
+    ];
+    if let Some(cfg) = req.s3_config.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(format!("-s3.config={cfg}"));
+    }
+    if !is_lab && plan_peers.len() >= 3 {
+        args.push(format!("-master.peers={}", plan_peers.join(",")));
+        args.push("-master.raftHashicorp=true".to_string());
+    }
+    (args, rack, replication)
 }
 
 #[derive(Debug, Deserialize)]
@@ -256,6 +353,7 @@ impl StorageCore {
 
         let dir = req
             .data_dir
+            .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| paths::data().join("s3"));
@@ -294,31 +392,20 @@ impl StorageCore {
         peers.dedup();
 
         let min_free_gib = (min_free / (1024 * 1024 * 1024)).max(1);
+        let (server_args, effective_rack, effective_rep) = build_s3_server_args(
+            &req,
+            &dir,
+            &adv_ip,
+            bind_ip,
+            &self.mesh.datacenter(),
+            &self.mesh.rack(),
+            &plan.replication_policy,
+            &peers,
+            min_free_gib,
+            max_vols,
+        );
         let mut cmd = proc::bg_tokio_cmd(&bin);
-        cmd.args([
-            "server",
-            &format!("-dir={}", dir.display()),
-            &format!("-ip={adv_ip}"),
-            &format!("-ip.bind={bind_ip}"),
-            &format!("-dataCenter={}", self.mesh.datacenter()),
-            &format!("-rack={}", self.mesh.rack()),
-            "-master=true",
-            &format!("-master.port={master_port}"),
-            &format!("-master.defaultReplication={}", plan.replication_policy),
-            "-volume=true",
-            &format!("-volume.port={volume_port}"),
-            &format!("-volume.max={max_vols}"),
-            &format!("-volume.minFreeSpace={min_free_gib}GiB"),
-            "-filer=true",
-            &format!("-filer.port={filer_port}"),
-            "-filer.filerGroup=hanzo-mesh",
-            "-s3=true",
-            &format!("-s3.port={s3_port}"),
-        ]);
-        if peers.len() >= 3 {
-            cmd.arg(format!("-master.peers={}", peers.join(",")));
-            cmd.arg("-master.raftHashicorp=true");
-        }
+        cmd.args(&server_args);
         let log_file = std::fs::File::create(paths::data().join("s3.log")).ok();
         cmd.stdin(Stdio::null()).kill_on_drop(true);
         if let Some(f) = log_file {
@@ -346,7 +433,7 @@ impl StorageCore {
                 self.ledger.record(
                     who,
                     "storage.up",
-                    &format!("rack={} rep={}", self.mesh.rack(), plan.replication_policy),
+                    &format!("rack={effective_rack} rep={effective_rep}"),
                 );
                 Response::json(202, &self.status_json().await)
             }
@@ -905,5 +992,42 @@ mod tests {
         assert_eq!(v["buckets_restored"], 1);
         assert_eq!(v["objects_restored"], 2);
         assert_eq!(received.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn lab_backup_role_isolates_single_node_s3_with_000_and_auth() {
+        let req = StorageUpReq {
+            role: Some("lab-backup".into()),
+            s3_config: Some("/Users/a/.hanzo/data/s3/s3-config.json".into()),
+            min_free_gib: Some(150),
+            rack: Some("isis-lab".into()),
+            ..StorageUpReq::default()
+        };
+        let peers = vec![
+            "10.0.0.19:9333".into(),
+            "10.0.0.57:9333".into(),
+            "10.0.0.235:9333".into(),
+        ];
+        let (args, rack, rep) = build_s3_server_args(
+            &req,
+            Path::new("/Users/a/.hanzo/data/s3"),
+            "10.0.0.31",
+            "0.0.0.0",
+            "hanzo-mesh",
+            "dbc-6deea1fd",
+            "020",
+            &peers,
+            5,
+            80,
+        );
+        assert_eq!(rack, "isis-lab");
+        assert_eq!(rep, "000");
+        assert!(args.iter().any(|a| a == "-dataCenter=hanzo-lab"));
+        assert!(args.iter().any(|a| a == "-filer.filerGroup=hanzo-lab"));
+        assert!(args.iter().any(|a| a == "-master.defaultReplication=000"));
+        assert!(args.iter().any(|a| a == "-volume.minFreeSpace=150GiB"));
+        assert!(args.iter().any(|a| a == "-s3.config=/Users/a/.hanzo/data/s3/s3-config.json"));
+        // Must NEVER join production Raft peers in lab-backup role.
+        assert!(!args.iter().any(|a| a.starts_with("-master.peers=")));
     }
 }
