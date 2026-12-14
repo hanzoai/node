@@ -1,0 +1,19 @@
+name: Image
+
+# The images hanzo.yml declares (hanzo-chain, attestor), built by the fleet's
+# reusable pipeline: it runs the test block, then asks the build door on
+# api.hanzo.ai for one native BuildKit job per architecture and joins them under
+# one manifest index. Release tags only; the binary pipeline is cicd.yml.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+jobs:
+  image:
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    uses: hanzoai/ci/.github/workflows/build.yml@v2
+    secrets: inherit
