@@ -231,3 +231,95 @@ pub fn fresh_token() -> Option<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
+
+/// Whether this machine's credential vault holds tokens for `id`: someone here
+/// signed in as it with `hanzo [--as <org>] auth login`.
+pub fn holds(id: &Identity) -> bool {
+    token::vault()
+        .ok()
+        .and_then(|v| token::load(&*v as &dyn Vault, BRAND, id).ok().flatten())
+        .is_some()
+}
+
+/// Whether a verified `principal` (`owner/name`) may drive this machine.
+///
+/// The machine's active identity always may. So may any other identity this
+/// machine holds a credential for, because whoever signed it in here is the
+/// person at this machine: `hanzo --as admin …` sends `admin/z` while the
+/// default stays `hanzo/z`, and was refused as "not the person signed in on this
+/// machine" (hanzo-inc/cloud#1287). An identity nobody signed in here is still
+/// refused, and the refusal says which identity the machine does hold.
+pub fn admits(
+    principal: &str,
+    active: Option<&Identity>,
+    held: impl Fn(&Identity) -> bool,
+) -> Result<(), String> {
+    let Some(active) = active else {
+        return Err("nobody is signed in on this machine".to_string());
+    };
+    if label(active) == principal {
+        return Ok(());
+    }
+    if let Some((owner, name)) = principal.split_once('/') {
+        let id = Identity {
+            owner: owner.to_string(),
+            name: name.to_string(),
+        };
+        if !owner.is_empty() && !name.is_empty() && held(&id) {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "{principal} is not signed in on this machine (it holds {}); `hanzo --as {} auth login` here signs it in",
+        label(active),
+        principal.split('/').next().unwrap_or(principal)
+    ))
+}
+
+#[cfg(test)]
+mod admits_tests {
+    use super::*;
+
+    fn id(owner: &str, name: &str) -> Identity {
+        Identity {
+            owner: owner.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn the_active_identity_is_admitted() {
+        assert!(admits("hanzo/z", Some(&id("hanzo", "z")), |_| false).is_ok());
+    }
+
+    #[test]
+    fn another_identity_held_here_is_admitted() {
+        let held = |i: &Identity| i.owner == "admin" && i.name == "z";
+        assert!(admits("admin/z", Some(&id("hanzo", "z")), held).is_ok());
+    }
+
+    #[test]
+    fn an_identity_not_held_here_is_refused_and_named() {
+        let err = admits("admin/z", Some(&id("hanzo", "z")), |_| false).unwrap_err();
+        assert!(
+            err.contains("admin/z is not signed in on this machine (it holds hanzo/z)"),
+            "{err}"
+        );
+        assert!(err.contains("hanzo --as admin auth login"), "{err}");
+    }
+
+    #[test]
+    fn nobody_signed_in_is_refused() {
+        assert!(admits("hanzo/z", None, |_| true).is_err());
+    }
+
+    #[test]
+    fn a_malformed_principal_is_never_looked_up() {
+        for p in ["admin", "/z", "admin/", ""] {
+            assert!(
+                admits(p, Some(&id("hanzo", "z")), |_| true).is_err(),
+                "{p:?}"
+            );
+        }
+    }
+}

@@ -145,11 +145,8 @@ impl Daemon {
         let bearer = bearer.to_string();
         let r = tokio::task::spawn_blocking(move || {
             let principal = v.verify(&bearer)?;
-            match me::effective_identity() {
-                Some(id) if me::label(&id) != principal => Err(format!("{principal} is not the person signed in on this machine")),
-                Some(_) => Ok(principal),
-                None => Err("nobody is signed in on this machine".to_string()),
-            }
+            me::admits(&principal, me::effective_identity().as_ref(), me::holds)?;
+            Ok(principal)
         })
         .await
         .map_err(|e| (500, e.to_string()))?;
