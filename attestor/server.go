@@ -4,7 +4,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -36,8 +35,10 @@ type Service struct {
 	Rate    *uint256.Int // AI wei per micro-USD of paid usage; DAO parameter (placeholder on testnet)
 	Journal string       // append-only jsonl of work and mints; replayed on boot
 
-	mu     sync.Mutex
-	minted []Minted
+	mu      sync.Mutex
+	minted  []Minted
+	done    map[string]bool // claim ids already minted, from the journal
+	pending []poai.Record   // issued, not yet minted: retried until the chain takes them
 }
 
 // Minted is one receipt of emission: the record and the transaction that
@@ -137,7 +138,6 @@ func (s *Service) journal(v any) {
 	}
 	defer f.Close()
 	b, _ := json.Marshal(v)
-	fmt.Fprintf(bufio.NewWriter(f), "%s\n", b)
 	f.Write(append(b, '\n'))
 }
 
@@ -160,24 +160,45 @@ func (s *Service) Close(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for _, r := range recs {
-			env, err := s.Set.Envelope(r.Marshal(), s.Signers)
-			if err != nil {
-				return err
-			}
-			rc, err := s.Sub.Send(ctx, calldata(selMint, env))
-			if err != nil {
-				return fmt.Errorf("mint seq %d: %w", r.Seq, err)
-			}
-			m := Minted{Epoch: e, Seq: r.Seq, ClaimID: hex.EncodeToString(r.ClaimID[:]), User: hex.EncodeToString(r.User[:]),
-				Provider: hex.EncodeToString(r.Provider[:]), Gross: r.Gross.Dec(), Fee: r.Fee.Dec(), Tx: rc.TxHash.Hex(), Block: rc.BlockNumber.Uint64()}
-			s.mu.Lock()
-			s.minted = append(s.minted, m)
-			s.mu.Unlock()
-			s.journal(map[string]any{"minted": m})
-		}
+		s.mu.Lock()
+		s.pending = append(s.pending, recs...)
+		s.mu.Unlock()
 	}
-	return nil
+	return s.drain(ctx)
+}
+
+// drain mints pending records in sequence order. A record the chain refuses
+// stays pending and the loop stops, so seq stays gapless.
+func (s *Service) drain(ctx context.Context) error {
+	for {
+		s.mu.Lock()
+		if len(s.pending) == 0 {
+			s.mu.Unlock()
+			return nil
+		}
+		r := s.pending[0]
+		if s.done[hex.EncodeToString(r.ClaimID[:])] {
+			s.pending = s.pending[1:]
+			s.mu.Unlock()
+			continue
+		}
+		s.mu.Unlock()
+		env, err := s.Set.Envelope(r.Marshal(), s.Signers)
+		if err != nil {
+			return err
+		}
+		rc, err := s.Sub.Send(ctx, calldata(selMint, env))
+		if err != nil {
+			return fmt.Errorf("mint seq %d: %w", r.Seq, err)
+		}
+		m := Minted{Epoch: r.Epoch, Seq: r.Seq, ClaimID: hex.EncodeToString(r.ClaimID[:]), User: hex.EncodeToString(r.User[:]),
+			Provider: hex.EncodeToString(r.Provider[:]), Gross: r.Gross.Dec(), Fee: r.Fee.Dec(), Tx: rc.TxHash.Hex(), Block: rc.BlockNumber.Uint64()}
+		s.mu.Lock()
+		s.minted = append(s.minted, m)
+		s.pending = s.pending[1:]
+		s.mu.Unlock()
+		s.journal(map[string]any{"minted": m})
+	}
 }
 
 func (s *Service) Handler() http.Handler {
@@ -209,4 +230,46 @@ func (s *Service) Handler() http.Handler {
 		json.NewEncoder(w).Encode(map[string]any{"network": s.Network, "stand_in": "testnet attestor, not the A-chain", "open_epochs": open, "minted": s.minted})
 	})
 	return mux
+}
+
+// replay rebuilds the ledger from the journal, so a restart neither loses
+// registered work nor mints an epoch twice.
+func (s *Service) replay() error {
+	if s.Journal == "" {
+		return nil
+	}
+	f, err := os.Open(s.Journal)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	j := s.Journal
+	s.Journal = "" // replaying must not write the journal again
+	defer func() { s.Journal = j }()
+	dec := json.NewDecoder(f)
+	for dec.More() {
+		var line struct {
+			Work   *WorkIn `json:"work"`
+			Minted *Minted `json:"minted"`
+			Epoch  uint32  `json:"epoch"`
+		}
+		if err := dec.Decode(&line); err != nil {
+			return err
+		}
+		switch {
+		case line.Work != nil:
+			if _, err := s.Accept(*line.Work, line.Work.Receipt.IssuedAtUnix); err != nil && err != ErrDuplicate && err != ErrClosed {
+				return fmt.Errorf("journal: %w", err)
+			}
+		case line.Minted != nil:
+			// Epochs re-issue identically (claims sort, seq counts from the floor), so
+			// a restart re-derives the records and skips the ones already minted.
+			s.minted = append(s.minted, *line.Minted)
+			s.done[line.Minted.ClaimID] = true
+		}
+	}
+	return nil
 }

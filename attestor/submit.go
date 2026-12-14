@@ -33,13 +33,44 @@ const (
 
 // Chain is a JSON-RPC endpoint of the Hanzo chain (/v1/chain/hanzo/rpc).
 type Chain struct {
-	URL  string
+	URLs []string // every seat: the mempool does not gossip, so a send reaches all
 	HTTP *http.Client
 }
 
+// send broadcasts a raw transaction to every seat; it succeeds if any took it.
+func (c *Chain) send(ctx context.Context, raw string) error {
+	var first error
+	ok := false
+	for _, u := range c.URLs {
+		if _, err := c.callAt(ctx, u, "eth_sendRawTransaction", raw); err != nil {
+			if first == nil {
+				first = err
+			}
+			continue
+		}
+		ok = true
+	}
+	if !ok {
+		return first
+	}
+	return nil
+}
+
 func (c *Chain) call(ctx context.Context, method string, params ...any) (json.RawMessage, error) {
+	var last error
+	for _, u := range c.URLs {
+		r, err := c.callAt(ctx, u, method, params...)
+		if err == nil {
+			return r, nil
+		}
+		last = err
+	}
+	return nil, last
+}
+
+func (c *Chain) callAt(ctx context.Context, url, method string, params ...any) (json.RawMessage, error) {
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +175,7 @@ func (s *Submitter) Send(ctx context.Context, data []byte) (*types.Receipt, erro
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.Chain.call(ctx, "eth_sendRawTransaction", hexutil.Encode(raw)); err != nil {
+	if err := s.Chain.send(ctx, hexutil.Encode(raw)); err != nil {
 		return nil, err
 	}
 	for i := 0; i < 120; i++ {
