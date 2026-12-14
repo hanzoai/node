@@ -162,6 +162,15 @@ pub struct AdmissionPolicy {
 
 impl AdmissionPolicy {
     pub fn for_host(phys: PhysicalMemory) -> Self {
+        #[cfg(target_os = "macos")]
+        let default_reserve = if phys.total_bytes >= 16 * GIB {
+            // macOS `vm_stat` available bytes already exclude wired kernel + active desktop apps;
+            // reserve 12.5% (min 4 GiB, e.g. 8 GiB on 64 GiB Mac) as an untouched safety buffer.
+            (4 * GIB).max(phys.total_bytes / 8)
+        } else {
+            phys.total_bytes / 4
+        };
+        #[cfg(not(target_os = "macos"))]
         let default_reserve = if phys.total_bytes >= 64 * GIB {
             (24 * GIB).max(phys.total_bytes / 5)
         } else if phys.total_bytes >= 16 * GIB {

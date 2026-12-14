@@ -29,6 +29,60 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const HF_HOST: &str = "https://huggingface.co";
 const PULL_META_FILE: &str = ".hanzo-pull.json";
 
+/// Demand-paged SSD-mmapped PLE n-gram tables (`*-ple-*.gguf`, `ple-*.gguf`) are never wired
+/// wholesale into GPU RAM; matches `hanzo-engine`'s `PLE_MMAP_RESIDENT_ESTIMATE_BYTES`.
+pub(crate) const PLE_MMAP_RESIDENT_ESTIMATE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// True when `name` refers to a host-mmapped shared PLE n-gram GGUF shard.
+pub(crate) fn is_shared_ple_file(name: &str) -> bool {
+    let fname = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let lower = fname.to_ascii_lowercase();
+    lower.ends_with(".gguf")
+        && (lower.contains("-ple-")
+            || lower.contains("_ple_")
+            || lower.starts_with("ple-")
+            || lower.starts_with("ple_"))
+}
+
+/// Estimated physical RAM needed for `model`'s weights, capping demand-paged SSD-mmapped
+/// shared PLE GGUF shards at [`PLE_MMAP_RESIDENT_ESTIMATE_BYTES`] (matching `hanzo-engine`).
+pub(crate) fn resident_weights_bytes(model: &LocalModel) -> u64 {
+    let Some(ref spec) = model.gguf_file else {
+        return model.size_bytes;
+    };
+    if !spec.split(';').any(is_shared_ple_file) {
+        return model.size_bytes;
+    }
+    let mut total = 0u64;
+    let mut counted = false;
+    for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let p = Path::new(part);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            model.path.join(p)
+        };
+        if let Ok(meta) = fs::metadata(&full) {
+            let sz = meta.len();
+            let resident = if is_shared_ple_file(part) {
+                sz.min(PLE_MMAP_RESIDENT_ESTIMATE_BYTES)
+            } else {
+                sz
+            };
+            total = total.saturating_add(resident);
+            counted = true;
+        }
+    }
+    if counted {
+        total
+    } else {
+        model.size_bytes
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalModel {
     pub id: String,
@@ -334,7 +388,11 @@ fn scan_store_root(
         if name.starts_with('.') {
             continue;
         }
-        if path.is_file() && is_gguf(&path) && !is_mmproj_file(&name) {
+        if path.is_dir() && name.eq_ignore_ascii_case("ple") {
+            // Canonical shared PLE n-gram store (`~/.hanzo/models/ple/ple-<sha256>.gguf`) is not a standalone model.
+            continue;
+        }
+        if path.is_file() && is_gguf(&path) && !is_mmproj_file(&name) && !is_shared_ple_file(&name) {
             let id = name.trim_end_matches(".gguf").to_string();
             let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             if seen_ids.contains(&id) || seen_paths.contains(&canon) {
@@ -631,7 +689,7 @@ fn scan_model_dir(
     let grouped_ggufs = group_sharded_ggufs(ggufs);
     let has_ple_gguf_bundle = grouped_ggufs.len() == 1
         && grouped_ggufs[0].1.contains(';')
-        && grouped_ggufs[0].1.to_ascii_uppercase().contains("-PLE-");
+        && grouped_ggufs[0].1.split(';').any(is_shared_ple_file);
 
     // Emit safetensors / MLX model entry if weights exist in this directory
     // (skipping auxiliary loop/adapter safetensors when a full PLE GGUF bundle is the primary model).
@@ -774,8 +832,8 @@ fn group_sharded_ggufs(mut ggufs: Vec<(PathBuf, u64)>) -> Vec<(PathBuf, String, 
     // Collapse primary + `-PLE-` companion GGUF pair (e.g. `Zen7-35B-A3B-Q4_K_M.gguf` + `Zen7-35B-A3B-PLE-Q8_0.gguf`)
     // so `hanzo-engine` receives `-f <primary>;<ple>` in canonical load order.
     if collected.len() == 2 {
-        let is_ple0 = collected[0].1.iter().any(|f| f.to_ascii_uppercase().contains("-PLE-"));
-        let is_ple1 = collected[1].1.iter().any(|f| f.to_ascii_uppercase().contains("-PLE-"));
+        let is_ple0 = collected[0].1.iter().any(|f| is_shared_ple_file(f));
+        let is_ple1 = collected[1].1.iter().any(|f| is_shared_ple_file(f));
         if is_ple0 ^ is_ple1 {
             let (prim, ple) = if is_ple0 {
                 (&collected[1], &collected[0])
@@ -2064,5 +2122,54 @@ mod tests {
         );
         assert_eq!(m.size_bytes, entry.total_bytes());
         assert_eq!(m.quantization.as_deref(), Some("PQ2_0"));
+    }
+
+    #[test]
+    fn shared_ple_store_skipped_and_resident_weights_cap_mmapped_ple() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hanzo_dir = tmp.path().join("hanzo");
+        let hf_dir = tmp.path().join("hf");
+        let ple_dir = hanzo_dir.join("ple");
+        let mini_dir = hanzo_dir.join("zen7-mini-gguf");
+        fs::create_dir_all(&ple_dir).unwrap();
+        fs::create_dir_all(&mini_dir).unwrap();
+        fs::create_dir_all(&hf_dir).unwrap();
+
+        let ple_blob = ple_dir.join("ple-c7311d67.gguf");
+        fs::File::create(&ple_blob)
+            .unwrap()
+            .set_len(21 * 1024 * 1024 * 1024)
+            .unwrap();
+        let main_gguf = mini_dir.join("Zen7-Mini-35B-A3B-MIXED-v2-v2e.gguf");
+        fs::File::create(&main_gguf)
+            .unwrap()
+            .set_len(12 * 1024 * 1024 * 1024)
+            .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            "../ple/ple-c7311d67.gguf",
+            mini_dir.join("Zen7-Mini-35B-A3B-PLE-Q8_0.gguf"),
+        )
+        .unwrap();
+        #[cfg(not(unix))]
+        fs::File::create(mini_dir.join("Zen7-Mini-35B-A3B-PLE-Q8_0.gguf"))
+            .unwrap()
+            .set_len(21 * 1024 * 1024 * 1024)
+            .unwrap();
+        fs::write(mini_dir.join("zen7_loop_weights.safetensors"), b"loop").unwrap();
+
+        let found = discover_in(&hanzo_dir, &hf_dir);
+        assert_eq!(found.len(), 1, "shared ple dir must not appear as a model: {found:?}");
+        let m = &found[0];
+        assert_eq!(m.id, "zen7-mini-gguf");
+        assert_eq!(
+            m.gguf_file.as_deref(),
+            Some("Zen7-Mini-35B-A3B-MIXED-v2-v2e.gguf;Zen7-Mini-35B-A3B-PLE-Q8_0.gguf")
+        );
+        assert_eq!(m.size_bytes, (12 + 21) * 1024 * 1024 * 1024);
+        assert_eq!(
+            resident_weights_bytes(m),
+            12 * 1024 * 1024 * 1024 + PLE_MMAP_RESIDENT_ESTIMATE_BYTES
+        );
     }
 }

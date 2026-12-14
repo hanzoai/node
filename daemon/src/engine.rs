@@ -145,8 +145,15 @@ impl ModelLaunchSpec {
 
     pub fn estimated_weights_bytes(&self) -> usize {
         match self {
-            ModelLaunchSpec::Catalog(e) => usize::try_from(e.total_bytes()).unwrap_or(usize::MAX),
-            ModelLaunchSpec::Local(m) => usize::try_from(m.size_bytes).unwrap_or(usize::MAX),
+            ModelLaunchSpec::Catalog(e) => {
+                let resident = e
+                    .bytes
+                    .saturating_add(e.ple_bytes.min(local_models::PLE_MMAP_RESIDENT_ESTIMATE_BYTES));
+                usize::try_from(resident).unwrap_or(usize::MAX)
+            }
+            ModelLaunchSpec::Local(m) => {
+                usize::try_from(local_models::resident_weights_bytes(m)).unwrap_or(usize::MAX)
+            }
         }
     }
 
@@ -164,7 +171,7 @@ impl ModelLaunchSpec {
         let paged_attn = ecfg
             .get("paged_attn")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+            .unwrap_or(!cfg!(target_os = "macos"));
 
         let mut a: Vec<String> = vec![
             "serve".into(),
@@ -1098,6 +1105,14 @@ impl Engine {
                 .strip_prefix("zenlm/")
                 .or_else(|| req_low.strip_prefix("hanzo/"))
                 .unwrap_or(&req_low);
+            if act_low.contains("zen7-mini")
+                && matches!(
+                    norm,
+                    "zen7-mini" | "zen-7-mini" | "zen7-mini-35b" | "zen7-mini-35b-a3b" | "zen/zen7-mini"
+                )
+            {
+                return true;
+            }
             if matches!(
                 norm,
                 "zen7"
@@ -2997,8 +3012,13 @@ mod tests {
         assert_eq!(args[m_pos + 1], "zenlm/zen7-mini-35b-a3b-GGUF");
         assert_eq!(
             spec.estimated_weights_bytes(),
-            usize::try_from(mini.total_bytes()).unwrap()
+            usize::try_from(
+                mini.bytes + mini.ple_bytes.min(local_models::PLE_MMAP_RESIDENT_ESTIMATE_BYTES)
+            )
+            .unwrap()
         );
+        assert!(Engine::matches_active_or_alias("zen7-mini-gguf", "zen7-mini"));
+        assert!(Engine::matches_active_or_alias("zen7-mini-gguf", "zenlm/zen7-mini"));
 
         let full = catalog::find("zen7").expect("zen7 in catalog");
         let full_spec = ModelLaunchSpec::Catalog(full);
@@ -3010,7 +3030,10 @@ mod tests {
         );
         assert_eq!(
             full_spec.estimated_weights_bytes(),
-            usize::try_from(full.total_bytes()).unwrap()
+            usize::try_from(
+                full.bytes + full.ple_bytes.min(local_models::PLE_MMAP_RESIDENT_ESTIMATE_BYTES)
+            )
+            .unwrap()
         );
 
         let eco = catalog::find("zen-eco-3b-agent").expect("zen-eco-3b-agent in catalog");
