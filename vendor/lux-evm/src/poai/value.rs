@@ -502,31 +502,6 @@ pub fn replay_room(k: u32, era_epochs: u32, n: u32) -> U256 {
     epoch_budget(k, era_epochs).wrapping_mul(U256::from(n))
 }
 
-/// `keccak256(key || amount)`: one replay claim's leaf.
-pub fn claim_leaf(key: &[u8; 32], amount: &U256) -> [u8; 32] {
-    let mut b = [0u8; 64];
-    b[..32].copy_from_slice(key);
-    b[32..].copy_from_slice(&amount.to_be_bytes::<32>());
-    keccak(&b)
-}
-
-/// Merkle inclusion under the OpenZeppelin sorted-pair keccak256 convention.
-pub fn verify_claim(root: &[u8; 32], key: &[u8; 32], amount: &U256, proof: &[[u8; 32]]) -> bool {
-    let mut n = claim_leaf(key, amount);
-    for s in proof {
-        let mut b = [0u8; 64];
-        if n[..] > s[..] {
-            b[..32].copy_from_slice(s);
-            b[32..].copy_from_slice(&n);
-        } else {
-            b[..32].copy_from_slice(&n);
-            b[32..].copy_from_slice(s);
-        }
-        n = keccak(&b);
-    }
-    n == *root
-}
-
 /// What the A-chain tells a chain once it has accepted that chain's genesis
 /// emission anchor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

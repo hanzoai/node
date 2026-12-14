@@ -74,8 +74,7 @@ pub enum Error {
     Generation,
     Handoff,
     Anchor,
-    ReplayProof,
-    ReplayCap,
+    ReplayInGenesis,
     Fee,
 }
 
@@ -108,8 +107,7 @@ impl Error {
             Error::Generation => "ErrGeneration",
             Error::Handoff => "ErrHandoff",
             Error::Anchor => "ErrAnchor",
-            Error::ReplayProof => "ErrReplayProof",
-            Error::ReplayCap => "ErrReplayCap",
+            Error::ReplayInGenesis => "ErrReplayInGenesis",
             Error::Fee => "ErrFee",
         }
     }
