@@ -150,3 +150,23 @@ Both clean, no warnings.
 - No path dependencies and no vendored copies: the host resolves to a tag.
 - `LLM.md` is the one document file. `CLAUDE.md`, `AGENTS.md` and `GEMINI.md`
   are gitignored symlinks to it.
+
+## GPU queue worker (`hanzod worker`)
+
+One queue: the `gpu-jobs` namespace of the cloud workflow engine. The embedded worker serves
+`gpu:<id>`, `hanzod:<host>`, `gpu-jobs`; `hanzod worker` is the same `TasksWorker` in queue-only
+mode and serves only `queue:<host>` and `queue:any` (each with `.high` / `.low` tiers), so the two
+never contend. Submit with `hanzod queue submit --target dgx --priority high --backend NVFP4
+--memory-gb N --disk-gb N --timeout S -- CMD`; `hanzod queue ls|get|cancel`; `hanzod admit` exits 1
+when a caller must wait. A queue job must declare an integer `memory_gb`. NVFP4 is advertised only
+on sm_100+ devices. Starting it never restarts hanzod.
+
+Run it as a dedicated unprivileged user (e.g. `hanzo-jobs`), outside systemd, niced, with:
+- no IAM tokens, keys or access to the operator's home; models mounted read-only by group;
+  outputs in its own directory;
+- its own `HANZO_DATA_DIR` and `$HANZO_DATA_DIR/hanzod.json` `tasks_worker`:
+  `min_free_memory_gb` (24 on shared hosts), `min_free_disk_gb`, `max_job_memory_gb`, `tiers`,
+  `gpu_lock_path` (the same file the embedded worker uses; `~/.hanzo/research/controller/gpu.lock`
+  by default), and `HANZO_STORAGE_MIN_FREE_PCT=0` with `HANZO_STORAGE_MIN_FREE_GIB=N` for an absolute floor;
+- `HANZO_RESEARCH_ALLOW_WORKSPACE=1` (jobs run on the host: GPU jobs need it) and `HANZO_WORKER_ID` unset.
+The worker holds the GPU lock for the length of each job; the embedded worker defers while it is held.

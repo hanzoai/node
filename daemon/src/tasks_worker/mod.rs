@@ -79,6 +79,30 @@ pub struct WorkerConfig {
     pub targeted_only: bool,
     pub max_gpu_util_pct: f64,
     pub probe_gpu_util: bool,
+    /// Largest `memory_gb` a job may declare on this device. A job above it is
+    /// released unfailed so it can wait for a device that can hold it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub max_job_memory_gb: Option<u64>,
+    /// Available physical memory that must remain after a job takes its share.
+    pub min_free_memory_gb: u64,
+    /// Queue-only worker: claims just the `queue:` families, never the legacy
+    /// `gpu:`/`hanzod:`/`gpu-jobs` queues the embedded worker drains.
+    #[serde(default)]
+    pub queue_only: bool,
+    /// Priority tiers this device serves, in claim order. Empty means all three.
+    #[serde(default)]
+    pub tiers: Vec<String>,
+    /// Memory only P1 (release qualification) may use, held back from P2-P4.
+    #[serde(default)]
+    pub p1_reserve_gb: u64,
+    /// Shared GPU lock file. Default: `~/.hanzo/research/controller/gpu.lock`, the
+    /// one the embedded worker and `hanzo-research` already honour. A worker under
+    /// another user sets this to the same file.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub gpu_lock_path: Option<String>,
+    /// Free data-mount space that must remain after a job's writes; off when unset.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub min_free_disk_gb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub force_busy_reason: Option<String>,
 }
@@ -91,6 +115,10 @@ pub struct WorkerConfigPatch {
     pub when_idle_only: Option<bool>,
     pub targeted_only: Option<bool>,
     pub max_gpu_util_pct: Option<f64>,
+    pub max_job_memory_gb: Option<Option<u64>>,
+    pub min_free_memory_gb: Option<u64>,
+    pub min_free_disk_gb: Option<Option<u64>>,
+    pub p1_reserve_gb: Option<u64>,
     pub force_busy_reason: Option<Option<String>>,
 }
 
@@ -204,6 +232,24 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
         targeted_only,
         max_gpu_util_pct,
         probe_gpu_util: true,
+        max_job_memory_gb: tw.get("max_job_memory_gb").and_then(Value::as_u64),
+        min_free_memory_gb: tw
+            .get("min_free_memory_gb")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        min_free_disk_gb: tw.get("min_free_disk_gb").and_then(Value::as_u64),
+        queue_only: false,
+        p1_reserve_gb: tw.get("p1_reserve_gb").and_then(Value::as_u64).unwrap_or(0),
+        gpu_lock_path: tw
+            .get("gpu_lock_path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.trim().is_empty())
+            .map(str::to_owned),
+        tiers: tw
+            .get("tiers")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default(),
         force_busy_reason: None,
     }
 }
@@ -220,12 +266,15 @@ impl TasksWorker {
     ) -> Arc<Self> {
         let hw = detect_hardware();
         let cfg = load_worker_config(&hw);
-        let gpu_lock_path = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".hanzo")
-            .join("research")
-            .join("controller")
-            .join("gpu.lock");
+        let gpu_lock_path = match cfg.gpu_lock_path.as_deref() {
+            Some(p) => PathBuf::from(p),
+            None => dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".hanzo")
+                .join("research")
+                .join("controller")
+                .join("gpu.lock"),
+        };
         Arc::new(Self {
             cfg: Mutex::new(cfg),
             hw,
@@ -357,17 +406,93 @@ impl TasksWorker {
         caps
     }
 
+    /// Queues in claim order. Priority is the order itself: every `.high` queue
+    /// drains before its bare (normal) queue, and every `.low` queue last. The
+    /// tasks engine is FIFO per queue, so this gives FIFO within a priority and
+    /// strict priority across them.
+    ///
+    /// The embedded worker serves `gpu:<id>`, `hanzod:<host>` and `gpu-jobs`. A
+    /// queue-only worker serves `queue:<host>` and `queue:any` instead, so the
+    /// two never contend for a job: a job on a `queue:` name is invisible to the
+    /// embedded worker.
+    /// Switches this worker to queue-only mode (see [`Self::claim_queues`]).
+    pub fn queue_only(&self) {
+        let mut c = self.cfg.lock().unwrap();
+        c.queue_only = true;
+        // Its own fleet identity, so it never overwrites the embedded worker's
+        // registration (which carries the engine block).
+        c.worker_id = format!("{}-queue", self.hw.hostname);
+        if c.min_free_memory_gb == 0 {
+            c.min_free_memory_gb = 24;
+        }
+    }
+
     pub fn claim_queues(&self) -> Vec<String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let mut q = vec![format!("gpu:{}", cfg.worker_id)];
-        let host_q = format!("hanzod:{}", self.hw.hostname);
-        if !q.contains(&host_q) {
-            q.push(host_q);
-        }
-        if !cfg.targeted_only {
-            q.push(JOBS_NS.to_string());
+        let bases = if cfg.queue_only {
+            vec![format!("queue:{}", self.hw.hostname), "queue:any".to_string()]
+        } else {
+            let mut b = vec![format!("gpu:{}", cfg.worker_id)];
+            let host_q = format!("hanzod:{}", self.hw.hostname);
+            if !b.contains(&host_q) {
+                b.push(host_q);
+            }
+            if !cfg.targeted_only {
+                b.push(JOBS_NS.to_string());
+            }
+            b
+        };
+        // Queue workers order by class: P1 release qualification, P2 alignment
+        // evaluation, P3 training, P4 research. The embedded worker keeps its
+        // high / normal / low tiers.
+        let tiers: &[&str] = if cfg.queue_only { &["p1", "p2", "p3", "p4"] } else { &["high", "", "low"] };
+        let mut q = Vec::with_capacity(bases.len() * tiers.len());
+        for tier in tiers {
+            let name = if tier.is_empty() { "normal" } else { tier };
+            if !cfg.tiers.is_empty() && !cfg.tiers.iter().any(|t| t == name) {
+                continue;
+            }
+            for b in &bases {
+                q.push(if tier.is_empty() {
+                    b.clone()
+                } else {
+                    format!("{b}.{tier}")
+                });
+            }
         }
         q
+    }
+
+    /// Takes the shared GPU lock for the length of one job (queue workers only).
+    /// `Ok(None)` when not needed, `Err` when someone else holds it: the embedded
+    /// worker and `hanzo-research` already defer while it is held, so holding it
+    /// here keeps them off the GPU and a job off theirs.
+    #[cfg(unix)]
+    pub(super) fn hold_gpu_lock(&self) -> Result<Option<std::fs::File>, ()> {
+        use std::os::unix::io::AsRawFd;
+        if !self.cfg.lock().unwrap().queue_only {
+            return Ok(None);
+        }
+        if let Some(dir) = self.gpu_lock_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&self.gpu_lock_path)
+            .map_err(|_| ())?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            Ok(Some(f))
+        } else {
+            Err(())
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn hold_gpu_lock(&self) -> Result<Option<()>, ()> {
+        Ok(None)
     }
 
     fn gpu_lock_held_externally(&self) -> bool {
@@ -442,11 +567,16 @@ impl TasksWorker {
 
     pub async fn busy_status(&self) -> (Option<String>, Option<f64>) {
         let cfg = self.cfg.lock().unwrap().clone();
-        if let Some(forced) = cfg.force_busy_reason.filter(|s| !s.trim().is_empty()) {
+        if let Some(forced) = cfg.force_busy_reason.clone().filter(|s| !s.trim().is_empty()) {
             return (Some(forced), None);
         }
         if let Err(reason) = crate::storage_admission::check_workload_admission("tasks_worker_claim", 0) {
             return (Some(format!("storage_admission: {reason}")), None);
+        }
+        if cfg.min_free_memory_gb > 0 || cfg.min_free_disk_gb.is_some() {
+          if let Err(why) = crate::admit::check(0, 0, floors(&cfg), false) {
+            return (Some(format!("headroom: {why}")), None);
+          }
         }
         if !cfg.when_idle_only {
             let util = self.sample_gpu_util(cfg.probe_gpu_util).await;
@@ -501,6 +631,9 @@ impl TasksWorker {
             "when_idle_only": cfg.when_idle_only,
             "targeted_only": cfg.targeted_only,
             "max_gpu_util_pct": cfg.max_gpu_util_pct,
+            "max_job_memory_gb": cfg.max_job_memory_gb,
+            "min_free_memory_gb": cfg.min_free_memory_gb,
+            "min_free_disk_gb": cfg.min_free_disk_gb,
             "active_dev_sessions": self.dev.active_sessions_count(),
             "active_research_runs": self.research.active_runs(),
             "last_heartbeat": st.last_heartbeat,
@@ -551,6 +684,18 @@ impl TasksWorker {
             }
             if let Some(targeted) = patch.targeted_only {
                 cfg.targeted_only = targeted;
+            }
+            if let Some(m) = patch.p1_reserve_gb {
+                cfg.p1_reserve_gb = m;
+            }
+            if let Some(m) = patch.min_free_memory_gb {
+                cfg.min_free_memory_gb = m;
+            }
+            if let Some(d) = patch.min_free_disk_gb {
+                cfg.min_free_disk_gb = d;
+            }
+            if let Some(cap) = patch.max_job_memory_gb {
+                cfg.max_job_memory_gb = cap;
             }
             if let Some(max_u) = patch.max_gpu_util_pct {
                 cfg.max_gpu_util_pct = max_u.clamp(1.0, 100.0);
@@ -742,4 +887,12 @@ fn persist_worker_config(cfg: &WorkerConfig) -> std::io::Result<()> {
     )?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+pub(super) fn floors(cfg: &WorkerConfig) -> crate::admit::Floors {
+    crate::admit::Floors {
+        min_free_memory_gb: cfg.min_free_memory_gb,
+        min_free_disk_gb: cfg.min_free_disk_gb,
+        p1_reserve_gb: cfg.p1_reserve_gb,
+    }
 }
