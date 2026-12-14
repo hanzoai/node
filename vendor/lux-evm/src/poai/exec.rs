@@ -27,10 +27,8 @@ pub const GAS_ATTESTED: u64 = 60_000 + super::store::MAX_ATTESTERS as u64 * GAS_
 pub const GAS_HANDOFF: u64 = 4_000_000;
 /// The price of a view.
 pub const GAS_VIEW: u64 = 2_000;
-/// One Merkle proof of up to `MAX_REPLAY_PROOF` hashes and a credit.
+/// What a refused, retired `claimReplay` costs.
 pub const GAS_REPLAY: u64 = 200_000;
-/// A claims-root proof is bounded at 2^64 leaves.
-pub const MAX_REPLAY_PROOF: usize = 64;
 
 /// `Credited(bytes32,address,address,uint256,uint256)`.
 fn credited_topic() -> B256 {
@@ -73,7 +71,7 @@ fn done(gas: u64, out: Vec<u8>) -> Outcome {
 /// Run the precompile on `input` with `gas` supplied.
 pub fn run<H: Host>(
     h: &mut H,
-    caller: Address,
+    _caller: Address,
     input: &[u8],
     gas: u64,
     read_only: bool,
@@ -92,7 +90,7 @@ pub fn run<H: Host>(
         selector::APPLY_ANCHOR => apply_anchor(h, data, gas, read_only),
         selector::APPLY_ATTESTERS => apply_attesters(h, data, gas, read_only),
         selector::ERA_MINTED => era_minted(h, data, gas),
-        selector::CLAIM_REPLAY => claim_replay(h, caller, data, gas, read_only),
+        selector::CLAIM_REPLAY => claim_replay(gas),
         _ => fail(gas, Error::UnknownSelector),
     }
 }
@@ -527,87 +525,15 @@ fn era_schedule<L: Ledger>(s: &mut Store<'_, L>, era: u32) -> (u64, u64, u32) {
     }
 }
 
-fn replay_credited_topic() -> B256 {
-    B256::from(value::keccak(b"ReplayCredited(bytes32,address,uint256)"))
-}
-
-/// `claimReplay(bytes32 key, uint256 amount, bytes32[] proof)`: credit one
-/// genesis replay claim against the claims root the A-chain attested. The
-/// credit goes to the key's address whoever submits. A claim is one-shot (the
-/// spent mark is keyed by the key alone) and the sum of all replay credits never
-/// exceeds the anchor's cumulative.
-fn claim_replay<H: Host>(
-    h: &mut H,
-    caller: Address,
-    input: &[u8],
-    gas: u64,
-    read_only: bool,
-) -> Outcome {
-    if read_only {
-        return fail(gas, Error::ReadOnly);
-    }
+/// `claimReplay` is retired. The historic replay is credited exactly once, in
+/// genesis state, so no call credits it again. The selector stays so a caller
+/// gets this error rather than `UnknownSelector`, and a refused call costs
+/// `GAS_REPLAY`, as every refused claim did. Go refuses it the same way.
+fn claim_replay(gas: u64) -> Outcome {
     if gas < GAS_REPLAY {
         return fail(0, Error::OutOfGas);
     }
-    let rem = gas - GAS_REPLAY;
-    let r = (|| {
-        if input.len() < 64
-            || !(input.len() - 64).is_multiple_of(32)
-            || (input.len() - 64) / 32 > MAX_REPLAY_PROOF
-        {
-            return Err(Error::Short);
-        }
-        let mut s = Store(h);
-        let cfg = s.active()?;
-        let root = s.get(slot_of("anchor.root", &[]));
-        if s.get_u64(slot_of("anchor.gen", &[])) == 0 || root == B256::ZERO {
-            return Err(Error::NoAnchor);
-        }
-        let key: [u8; 32] = input[..32].try_into().expect("32 bytes");
-        let amount = U256::from_be_slice(&input[32..64]);
-        if key[..12] != [0u8; 12] || Address::from_slice(&key[12..]) != caller {
-            return Err(Error::Recipient);
-        }
-        if amount.is_zero() {
-            return Err(Error::Recipient);
-        }
-        let proof: Vec<[u8; 32]> = input[64..].as_chunks::<32>().0.to_vec();
-        if !value::verify_claim(&root.0, &key, &amount, &proof) {
-            return Err(Error::ReplayProof);
-        }
-        let spent = slot_of("rspent", &[&key]);
-        if s.get(spent) != B256::ZERO {
-            return Err(Error::AlreadyClaimed);
-        }
-        let claimed = s.get_u256(slot_of("replay.claimed", &[]));
-        let cum = s.get_u256(slot_of("anchor.cum", &[]));
-        let (claimed, over) = claimed.overflowing_add(amount);
-        if over || claimed > cum {
-            return Err(Error::ReplayCap);
-        }
-        let to = Address::from_slice(&key[12..]);
-        let mut one = [0u8; 32];
-        one[0] = 1;
-        s.set(spent, B256::from(one));
-        s.set_u256(slot_of("replay.claimed", &[]), &claimed);
-        credit(h, &cfg, to, amount)?;
-        h.log(Log {
-            address: super::ADDRESS,
-            data: LogData::new_unchecked(
-                vec![
-                    replay_credited_topic(),
-                    B256::from(key),
-                    B256::left_padding_from(to.as_slice()),
-                ],
-                amount.to_be_bytes::<32>().to_vec().into(),
-            ),
-        });
-        Ok(amount.to_be_bytes::<32>().to_vec())
-    })();
-    Outcome {
-        result: r,
-        gas: rem,
-    }
+    fail(gas - GAS_REPLAY, Error::ReplayInGenesis)
 }
 
 /// `applyAttesters(envelope)`: rotate the pinned A-chain signer set. The
