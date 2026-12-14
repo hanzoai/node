@@ -115,6 +115,16 @@ def build(name, net):
         if claims_wei + provider_wei > era0_cap:
             raise SystemExit(f"{name}: replay exceeds the era-0 cap")
         for who, wei, label in ((rp["claims"], claims_wei, "replay user claims"), (rp["provider"], provider_wei, "replay Hanzo provider share")):
+            if "predeploy" in who:
+                # Replay lands on a governance predeploy: the Timelock holds the
+                # provider share, GenesisClaim the users' claims. The balance joins
+                # the predeploy's own code and storage.
+                a = next((k for k, v in names.items() if v == who["predeploy"]), None)
+                if a is None or a not in alloc:
+                    raise SystemExit(f"{name}: replay predeploy {who['predeploy']} is not in the chain's governance state")
+                alloc[a]["balance"] = hex(int(alloc[a].get("balance", "0x0"), 16) + wei)
+                lines.append((a, f"{label} — held by predeploy {who['predeploy']}", wei))
+                continue
             a = addr(who["address"])
             if a in alloc:
                 raise SystemExit(f"{name}: {a} collides with another line")
