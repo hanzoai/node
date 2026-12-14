@@ -52,3 +52,9 @@ images:
     # Both, because the fleet runs both and a single-arch image deploys on half
     # of it. Each is built on a runner of its own architecture.
     platforms: [linux/amd64, linux/arm64]
+
+  - name: attestor
+    context: .
+    dockerfile: attestor/Dockerfile
+    repo: ghcr.io/hanzoai/attestor
+    platforms: [linux/amd64, linux/arm64]
