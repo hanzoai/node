@@ -12,8 +12,13 @@ balance. What genesis does carry:
   - Proof-of-AI (`aiMiningConfig`, HIP-1479): the A-chain and the attester
     set whose quorum signs every mined credit — the only way AI is issued;
   - on testnet and devnet only, one TEST-ONLY faucet line;
-  - on mainnet, the replay ledger's lines (inputs/replay/), which are mined
-    supply. Until they arrive mainnet is not built.
+  - on mainnet nothing else: no balance anywhere. The historic replay is mined
+    supply and enters through the claim contract once the owner names it; until
+    then mainnet's supply at genesis is zero.
+
+Mainnet's A-chain id, attester keys and clock are PLACEHOLDERS marked in
+inputs/networks.json (`placeholders`). `--release` refuses to build while any
+remain.
 
 Same inputs, same bytes: output is canonical JSON (sorted keys, two-space
 indent, trailing newline), and ACCOUNTING.md / accounting.json record the
@@ -21,6 +26,7 @@ sha256 of every input and output.
 
     python3 chain/genesis/build.py            # build, then assert outputs match
     python3 chain/genesis/build.py --check    # fail if outputs differ from a rebuild
+    python3 chain/genesis/build.py --release  # fail while any network still has placeholders
 """
 import hashlib
 import json
@@ -173,6 +179,10 @@ def build(name, net):
 def main():
     check = "--check" in sys.argv
     nets = load(IN / "networks.json")
+    if "--release" in sys.argv:
+        held = {n: v["placeholders"] for n, v in nets.items() if v.get("placeholders")}
+        if held:
+            raise SystemExit(f"placeholders remain, not a release: {held}")
     inputs = {str(p.relative_to(HERE)): sha(p) for p in sorted(IN.rglob("*.json"))}
     report = {"inputs": inputs, "builder": sha(pathlib.Path(__file__)), "networks": {}}
     md = ["# Hanzo chain genesis — accounting", "",
@@ -194,6 +204,7 @@ def main():
             out.write_text(text)
         h = hashlib.sha256(text.encode()).hexdigest()
         report["networks"][name] = {"chainId": net["chainId"], "networkId": net["networkId"], "timestamp": net["timestamp"],
+                                    "placeholders": net.get("placeholders", []),
                                     "file": f"chain/genesis/{name}.json", "sha256": h, "supply": table,
                                     "allocations": [{"address": a, "purpose": p, "wei": str(w)} for a, p, w in lines]}
         roots = load(HERE / "roots.json").get(name, {}) if (HERE / "roots.json").exists() else {}

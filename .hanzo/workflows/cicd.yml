@@ -38,7 +38,9 @@ jobs:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
       - name: Genesis is what the builder makes
-        run: python3 chain/genesis/build.py --check
+        run: |
+          python3 chain/genesis/build.py --check
+          python3 -m unittest discover -s chain/genesis -p 'test_*.py'
       - name: Tests
         run: |
           set -euo pipefail
