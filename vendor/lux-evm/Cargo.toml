@@ -1,6 +1,6 @@
 [package]
 name = "lux-evm"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 description = "The Lux EVM in Rust. revm as the machine; the Lux rules as values on top of it."
 license = "BSD-3-Clause"
