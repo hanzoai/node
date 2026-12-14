@@ -6,6 +6,11 @@
 //! truth. Registering does not by itself earn anything: AI is minted only from
 //! an A-chain attestation of verified work (HIP-0001, HIP-1479), so the answer
 //! carries `attested: false` until an attestation source is attached.
+//!
+//! `POST /v1/node/mine/work` hands one signed compute receipt of the registered
+//! node to the attestor (`HANZOD_ATTESTOR_URL`), which verifies it, closes the
+//! epoch and mints. The node only forwards: it checks the receipt belongs to
+//! this registration, and the attestor decides what it is worth.
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -66,6 +71,11 @@ impl Mine {
             Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 => json!(s),
             _ => return Err("model must be a non-empty string".into()),
         };
+        let payout = match v.get("payout") {
+            None | Some(Value::Null) => Value::Null,
+            Some(Value::String(a)) if is_address(a) => json!(a.to_ascii_lowercase()),
+            _ => return Err("payout must be a 0x-prefixed 20-byte address".into()),
+        };
         let since = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -75,6 +85,7 @@ impl Mine {
             "network": network,
             "public_key": public_key,
             "model": model,
+            "payout": payout,
             "max_concurrency": max,
             "execution_classes": v.get("execution_classes").cloned().unwrap_or(Value::Null),
             "contribution_limits": v.get("contribution_limits").cloned().unwrap_or(Value::Null),
@@ -82,6 +93,35 @@ impl Mine {
         });
         self.write(&rec).map_err(|e| format!("cannot persist registration: {e}"))?;
         Ok(self.status())
+    }
+
+    /// Forward one signed receipt of this registered node to the attestor.
+    /// `body` is {receipt, requests?, user?, paid_usd_micros?}; the provider is the
+    /// registration's payout address and the user defaults to it.
+    pub fn forward(&self, body: &[u8], attestor: &str) -> Result<Value, (u16, String)> {
+        let reg = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .ok_or((409, "this node is not registered to mine".to_string()))?;
+        let payout = reg["payout"].as_str().ok_or((409, "register with a payout address to earn".to_string()))?.to_string();
+        let mut v: Value = serde_json::from_slice(body).map_err(|e| (400, format!("invalid JSON: {e}")))?;
+        let r = v.get("receipt").ok_or((400, "receipt is required".to_string()))?;
+        if r["public_key_b64"] != reg["public_key"] || r["network"] != reg["network"] || r["node_id"] != reg["node_id"] {
+            return Err((403, "receipt is not this registration's".into()));
+        }
+        let user = match v.get("user") {
+            None | Some(Value::Null) => payout.clone(),
+            Some(Value::String(a)) if is_address(a) => a.clone(),
+            _ => return Err((400, "user must be a 0x-prefixed 20-byte address".into())),
+        };
+        v["user"] = json!(user);
+        v["provider"] = json!(payout);
+        let url = format!("{}/v1/poai/work", attestor.trim_end_matches('/'));
+        match ureq::post(&url).timeout(std::time::Duration::from_secs(15)).send_json(v) {
+            Ok(resp) => resp.into_json::<Value>().map_err(|e| (502, format!("attestor answered badly: {e}"))),
+            Err(ureq::Error::Status(c, resp)) => Err((if c == 422 { 422 } else { 502 }, resp.into_string().unwrap_or_default().trim().to_string())),
+            Err(e) => Err((502, format!("attestor unreachable: {e}"))),
+        }
     }
 
     /// Withdraw. Idempotent.
@@ -107,6 +147,10 @@ impl Mine {
         f.sync_all()?;
         std::fs::rename(tmp, &self.path)
     }
+}
+
+fn is_address(a: &str) -> bool {
+    a.len() == 42 && a.starts_with("0x") && a[2..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
@@ -167,6 +211,21 @@ mod tests {
         }
         assert!(m.register(b"not json").is_err());
         assert_eq!(m.status()["active"], json!(false), "a refused registration leaves nothing behind");
+    }
+
+    #[test]
+    fn forward_needs_a_registration_a_payout_and_the_nodes_own_receipt() {
+        let (_d, m) = mine();
+        let w = json!({ "receipt": { "node_id": "node-1", "public_key_b64": "AAAA", "network": "testnet" } }).to_string();
+        assert_eq!(m.forward(w.as_bytes(), "http://127.0.0.1:1").unwrap_err().0, 409);
+        m.register(&body("testnet")).unwrap();
+        assert_eq!(m.forward(w.as_bytes(), "http://127.0.0.1:1").unwrap_err().0, 409, "no payout address");
+        let reg = json!({ "node_id": "node-1", "public_key": "AAAA", "network": "testnet", "payout": format!("0x{}", "ab".repeat(20)) });
+        m.register(reg.to_string().as_bytes()).unwrap();
+        let other = json!({ "receipt": { "node_id": "node-2", "public_key_b64": "AAAA", "network": "testnet" } }).to_string();
+        assert_eq!(m.forward(other.as_bytes(), "http://127.0.0.1:1").unwrap_err().0, 403);
+        assert_eq!(m.forward(w.as_bytes(), "http://127.0.0.1:1").unwrap_err().0, 502, "attestor down is reported, not swallowed");
+        assert!(m.register(json!({ "node_id": "n", "public_key": "k", "network": "testnet", "payout": "0x12" }).to_string().as_bytes()).is_err());
     }
 
     #[cfg(unix)]

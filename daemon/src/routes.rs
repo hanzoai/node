@@ -281,6 +281,21 @@ impl Subsystem for Hanzod {
                     _ => Ok(Reply::Whole(Response::error(405, "GET or PUT /v1/node/worker"))),
                 };
             }
+            if req.path() == "/v1/node/mine/work" {
+                if req.method != "POST" {
+                    return Ok(Reply::Whole(Response::error(405, "POST /v1/node/mine/work")));
+                }
+                let Ok(attestor) = std::env::var("HANZOD_ATTESTOR_URL") else {
+                    return Ok(Reply::Whole(Response::error(503, "no attestor is configured (HANZOD_ATTESTOR_URL)")));
+                };
+                return Ok(Reply::Whole(match crate::mine::Mine::local().forward(&req.body, &attestor) {
+                    Ok(v) => {
+                        self.ledger.record(who, "mine.work", "");
+                        Response::json(200, &v)
+                    }
+                    Err((c, e)) => Response::error(c, &e),
+                }));
+            }
             if req.path() == "/v1/node/mine" {
                 let mine = crate::mine::Mine::local();
                 return Ok(Reply::Whole(match req.method.as_str() {
