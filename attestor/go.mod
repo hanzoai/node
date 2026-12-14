@@ -5,6 +5,8 @@ go 1.26.8
 require (
 	github.com/cloudflare/circl v1.6.5
 	github.com/holiman/uint256 v1.3.2
+	github.com/luxfi/crypto v1.20.5
+	github.com/luxfi/geth v1.20.4
 	github.com/luxfi/ids v1.3.2
 	github.com/luxfi/precompile v0.19.36
 	github.com/luxfi/warp v1.24.1
@@ -12,8 +14,12 @@ require (
 
 require (
 	github.com/Microsoft/go-winio v0.6.2 // indirect
+	github.com/bits-and-blooms/bitset v1.24.4 // indirect
 	github.com/cenkalti/backoff v2.2.1+incompatible // indirect
+	github.com/consensys/gnark-crypto v0.20.1 // indirect
+	github.com/crate-crypto/go-eth-kzg v1.5.0 // indirect
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 // indirect
+	github.com/ethereum/c-kzg-4844/v2 v2.1.7 // indirect
 	github.com/gorilla/rpc v1.2.1 // indirect
 	github.com/grandcat/zeroconf v1.0.0 // indirect
 	github.com/luxfi/accel v1.3.2 // indirect
@@ -21,8 +27,7 @@ require (
 	github.com/luxfi/consensus v1.36.81 // indirect
 	github.com/luxfi/constants v1.6.2 // indirect
 	github.com/luxfi/container v0.2.2 // indirect
-	github.com/luxfi/crypto v1.20.5 // indirect
-	github.com/luxfi/geth v1.20.4 // indirect
+	github.com/luxfi/crypto/ipa v1.2.4 // indirect
 	github.com/luxfi/log v1.4.3 // indirect
 	github.com/luxfi/math v1.5.1 // indirect
 	github.com/luxfi/math/big v0.1.0 // indirect
