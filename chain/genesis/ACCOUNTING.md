@@ -4,9 +4,39 @@ Built by `chain/genesis/build.py` from `chain/genesis/inputs/`. Rerun it; every 
 
 AI: 1T hard cap, all of it mined through PoAI. No premine, no DAO allocation, no pool balance.
 
-## mainnet
+## mainnet — chain 36963, network 36963
 
-Not built: replay ledger is in inputs/replay/; mainnet waits for the claim contract, the KMS-held provider address and the Rust PoAI release.
+`mainnet.json` sha256 `1c8596deefd2f609eadeba13673235bbd0a75ded2187e7a8997dbcd31fe32628`, genesis time 1800000000.
+
+Genesis hash and state root: not yet recorded for this file (roots.json).
+
+| address | purpose | AI |
+|---|---|---|
+| `0x0200000000000000000000000000000000000005` | warp precompile marker | 0 |
+| `0x000000000000000000000000000000000000a100` | governance predeploy deployer | 0 |
+| `0x0167d15ba5fafb7138047963ae17bada3b4a0a06` | governance predeploy WAI | 0 |
+| `0x2ff919bef0b21db5f727c8b3689b3ef4a1b9a7a3` | governance predeploy xSI | 0 |
+| `0x65ab6ab13aa15cf5f6be54c8659ae458b00fc82f` | governance predeploy GovMinter | 0 |
+| `0x940fdfaef5707529f868c777352917850a5f7339` | governance predeploy Timelock | 0 |
+| `0x97a6462572afbe1efb95e1ba45475b7417301621` | governance predeploy Governor | 0 |
+| `0xa9936cb5a71838a2f1f4291434be2d088e7abd02` | governance predeploy GenesisClaim | 0 |
+| `0xade1b3e804edb730fa8fba26e1921dd11821560c` | governance predeploy Guardian | 0 |
+| `0xdbcb89907934670b3f88efc815bc51ae0a132e1b` | governance predeploy veSI | 0 |
+| `0xeaf28177c267b0c989e41c07794def7a6d8b62fc` | governance predeploy PoAIParams | 0 |
+| `0xeec3aa8ab4656e06e1bd0824c2e2d33929973709` | governance predeploy SI | 0 |
+
+| supply | wei |
+|---|---|
+| hardCapWei | 1000000000000000000000000000000 |
+| genesisSupplyWei | 0 |
+| testOnlyWei | 0 |
+| replayMintedWei | 0 |
+| remainingMineableWei | 1000000000000000000000000000000 |
+| poaiAChainId | 0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee |
+| poaiGeneration | 1 |
+| poaiAttesters | 4 |
+| poaiThreshold | 3 |
+| poaiGenesisStart | 1800000000 |
 
 ## testnet — chain 36962, network 36962
 
@@ -56,7 +86,7 @@ Genesis hash `0x8130972adc6d6fd938068051545092a93ca35562c7b30f0a1c4e9049cb9250a5
 
 `devnet.json` sha256 `0e1ba302ac51df864f341a4e7a25ef1a94e9c23a39d0259bb5d724bd23095e03`, genesis time 1797120000.
 
-Genesis hash and state root: not yet recorded for this file (roots.json).
+Genesis hash `0x1d049be831c58ebf6731ebc0e6708b9a1c8ec15cfe20193a4723e05f4c74dd38`, state root `0x956997fe08f33c20238d8335c5a59a341b2d31654d140a131d09a83713afe3b1` (roots.json: read from a booted node).
 
 | address | purpose | AI |
 |---|---|---|
@@ -102,8 +132,9 @@ Genesis hash and state root: not yet recorded for this file (roots.json).
 |---|---|
 | `inputs/config.json` | `b0a1fd44e681efeb74bc584eaf370d2345ba0266c85ab9acee2fdad46288b97d` |
 | `inputs/header.json` | `268c09cb5276d6c509e9106c6d3b6b000ec10e58b47720108942ae8d9942ae1b` |
-| `inputs/networks.json` | `e22e48527646dbc53f8385da751ff95efccf7d4d40c2e84c7271e7fd2d3e9e2e` |
+| `inputs/networks.json` | `9f67cf9f214236e7802bbc51e7ee23ab59fc34a6b772717ea04c26b644c1045e` |
 | `inputs/poai-devnet-attesters.json` | `860512a6f48672ebed5cdf1b5174bdc9a17d73b369eaffa20bd9019df68c7973` |
+| `inputs/poai-mainnet-attesters.json` | `bca4de88ca9e3935305f50609c994bb4ec02f7e1dc2be50edf8ff8e3130893dc` |
 | `inputs/poai-params/hanzo-genesis-addresses-36962.json` | `363974c2477ac1a9879093ca9c6ce0fdfd49010fa1297aadf99af2d40a430685` |
 | `inputs/poai-params/hanzo-genesis-addresses-36963.json` | `17d0735ccc3a5564f1ddaf972c112e015e17d104d99c34b91b3b886357bab06e` |
 | `inputs/poai-params/hanzo-genesis-addresses-36964.json` | `8c40eff5a48f3a2e8f51df924531fcb1fad1d6f87129d1cfb0db09532440268b` |
