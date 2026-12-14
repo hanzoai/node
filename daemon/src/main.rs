@@ -40,6 +40,7 @@ mod memory_admission;
 mod storage_admission;
 mod mesh;
 mod mesh_cloud;
+mod mine;
 mod paths;
 mod pins;
 mod proc;

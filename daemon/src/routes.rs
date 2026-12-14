@@ -281,6 +281,25 @@ impl Subsystem for Hanzod {
                     _ => Ok(Reply::Whole(Response::error(405, "GET or PUT /v1/node/worker"))),
                 };
             }
+            if req.path() == "/v1/node/mine" {
+                let mine = crate::mine::Mine::local();
+                return Ok(Reply::Whole(match req.method.as_str() {
+                    "GET" => Response::json(200, &mine.status()),
+                    "PUT" => match mine.register(&req.body) {
+                        Ok(st) => {
+                            let net = st["network"].as_str().unwrap_or("");
+                            self.ledger.record(who, "mine.start", net);
+                            Response::json(200, &st)
+                        }
+                        Err(e) => Response::error(400, &e),
+                    },
+                    "DELETE" => {
+                        self.ledger.record(who, "mine.stop", "");
+                        Response::json(200, &mine.withdraw())
+                    }
+                    _ => Response::error(405, "GET, PUT or DELETE /v1/node/mine"),
+                }));
+            }
             if req.path() == "/v1/node/tee" {
                 return match req.method.as_str() {
                     "GET" => Ok(Reply::Whole(Response::json(200, &crate::tee::probe().to_json()))),
