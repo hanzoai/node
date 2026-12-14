@@ -16,4 +16,8 @@ jobs:
       packages: write
       id-token: write
     uses: hanzoai/ci/.github/workflows/build.yml@v2
+    with:
+      # Seats of the testnet run on dgx (arm64) as well as van and evo (amd64):
+      # the image is built for both by hanzo.yml, so both architectures gate it.
+      test-runners: '["linux-amd64","linux-arm64"]'
     secrets: inherit
