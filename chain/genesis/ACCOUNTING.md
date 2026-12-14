@@ -40,9 +40,9 @@ Genesis hash and state root: not yet recorded for this file (roots.json).
 
 ## testnet — chain 36962, network 36962
 
-`testnet.json` sha256 `f626a505e64288fdc64d475559014abfaecf9f9768a84fa0a62b5e8d4a6ee924`, genesis time 1797120000.
+`testnet.json` sha256 `8d77c81ad0e4a0714bd1eca00f0097ce3417fedf6903436395ef01df03d78604`, genesis time 1797120000.
 
-Genesis hash `0x8130972adc6d6fd938068051545092a93ca35562c7b30f0a1c4e9049cb9250a5`, state root `0xa096343e95e770d3c824457e97ab27cee6256af9fa8ce2451a387c73f0444b6c` (roots.json: read from a booted node).
+Genesis hash and state root: not yet recorded for this file (roots.json).
 
 | address | purpose | AI |
 |---|---|---|
@@ -59,8 +59,8 @@ Genesis hash `0x8130972adc6d6fd938068051545092a93ca35562c7b30f0a1c4e9049cb9250a5
 | `0xeaf28177c267b0c989e41c07794def7a6d8b62fc` | governance predeploy PoAIParams | 0 |
 | `0xeec3aa8ab4656e06e1bd0824c2e2d33929973709` | governance predeploy SI | 0 |
 | `0xde965e1bbde0519c640826d660a94fa7a87d0017` | TEST-ONLY faucet; mainnet never has one | 10000 |
-| `0x4c86029c07cdc56ec02e43057952af0571e6e7e2` | replay user claims — keccak256('hanzo.replay.claims.placeholder.v1')[12:] — no key, no code: replay user claims held until the claim contract lands (rehearsal) | 64353.8 |
-| `0xfec04beae54421a83ce53847efc5c4c33f45300d` | replay Hanzo provider share — keccak256('hanzo.replay.provider.placeholder.v1')[12:] — no key: Hanzo provider share held until its KMS-held address is named (rehearsal) | 16960.2 |
+| `0xa9936cb5a71838a2f1f4291434be2d088e7abd02` | replay user claims — held by predeploy GenesisClaim | 64353.8 |
+| `0x940fdfaef5707529f868c777352917850a5f7339` | replay Hanzo provider share — held by predeploy Timelock | 16960.2 |
 
 | supply | wei |
 |---|---|
@@ -84,9 +84,9 @@ Genesis hash `0x8130972adc6d6fd938068051545092a93ca35562c7b30f0a1c4e9049cb9250a5
 
 ## devnet — chain 36964, network 36964
 
-`devnet.json` sha256 `0e1ba302ac51df864f341a4e7a25ef1a94e9c23a39d0259bb5d724bd23095e03`, genesis time 1797120000.
+`devnet.json` sha256 `e295a7dcfe97c8116a104c3d76e0e6da991557a7d7800116fe7f90b2fbd42b15`, genesis time 1797120000.
 
-Genesis hash `0x1d049be831c58ebf6731ebc0e6708b9a1c8ec15cfe20193a4723e05f4c74dd38`, state root `0x956997fe08f33c20238d8335c5a59a341b2d31654d140a131d09a83713afe3b1` (roots.json: read from a booted node).
+Genesis hash and state root: not yet recorded for this file (roots.json).
 
 | address | purpose | AI |
 |---|---|---|
@@ -103,8 +103,8 @@ Genesis hash `0x1d049be831c58ebf6731ebc0e6708b9a1c8ec15cfe20193a4723e05f4c74dd38
 | `0xeaf28177c267b0c989e41c07794def7a6d8b62fc` | governance predeploy PoAIParams | 0 |
 | `0xeec3aa8ab4656e06e1bd0824c2e2d33929973709` | governance predeploy SI | 0 |
 | `0x0b53b4cecb1a11fff696cfaaac4907ecc5ca4f10` | TEST-ONLY faucet; mainnet never has one | 10000 |
-| `0x4c86029c07cdc56ec02e43057952af0571e6e7e2` | replay user claims — keccak256('hanzo.replay.claims.placeholder.v1')[12:] — no key, no code: replay user claims held until the claim contract lands (rehearsal) | 64353.8 |
-| `0xfec04beae54421a83ce53847efc5c4c33f45300d` | replay Hanzo provider share — keccak256('hanzo.replay.provider.placeholder.v1')[12:] — no key: Hanzo provider share held until its KMS-held address is named (rehearsal) | 16960.2 |
+| `0xa9936cb5a71838a2f1f4291434be2d088e7abd02` | replay user claims — held by predeploy GenesisClaim | 64353.8 |
+| `0x940fdfaef5707529f868c777352917850a5f7339` | replay Hanzo provider share — held by predeploy Timelock | 16960.2 |
 
 | supply | wei |
 |---|---|
@@ -132,7 +132,7 @@ Genesis hash `0x1d049be831c58ebf6731ebc0e6708b9a1c8ec15cfe20193a4723e05f4c74dd38
 |---|---|
 | `inputs/config.json` | `b0a1fd44e681efeb74bc584eaf370d2345ba0266c85ab9acee2fdad46288b97d` |
 | `inputs/header.json` | `268c09cb5276d6c509e9106c6d3b6b000ec10e58b47720108942ae8d9942ae1b` |
-| `inputs/networks.json` | `9f67cf9f214236e7802bbc51e7ee23ab59fc34a6b772717ea04c26b644c1045e` |
+| `inputs/networks.json` | `bd1bb9952fc4cc130ed0ce5e83387e697bfee5de78f6c4df3e9fc73be18d99bc` |
 | `inputs/poai-devnet-attesters.json` | `860512a6f48672ebed5cdf1b5174bdc9a17d73b369eaffa20bd9019df68c7973` |
 | `inputs/poai-mainnet-attesters.json` | `bca4de88ca9e3935305f50609c994bb4ec02f7e1dc2be50edf8ff8e3130893dc` |
 | `inputs/poai-params/hanzo-genesis-addresses-36962.json` | `363974c2477ac1a9879093ca9c6ce0fdfd49010fa1297aadf99af2d40a430685` |

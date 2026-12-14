@@ -31,9 +31,12 @@ def allowed(name):
     if name != "mainnet":
         if "faucet" in net:
             out.add(net["faucet"]["address"].lower().removeprefix("0x"))
+        names = json.loads((HERE / f"inputs/poai-params/hanzo-genesis-addresses-{net['chainId']}.json").read_text())
         for k in ("claims", "provider"):
             if "replay" in net:
-                out.add(net["replay"][k]["address"].lower().removeprefix("0x"))
+                r = net["replay"][k]
+                a = names[r["predeploy"]] if "predeploy" in r else r["address"]
+                out.add(a.lower().removeprefix("0x"))
     return out
 
 
