@@ -2222,8 +2222,7 @@ impl Research {
         }
 
         if req.sync_cloud {
-            let bearer = bearer_override
-                .or_else(|| me::tokens().map(|(_, t)| t.access_token));
+            let bearer = bearer_override.or_else(me::fresh_token);
             if let Some(tok) = bearer {
                 let api = self.cloud_api.clone();
                 let proj = req.project.clone();
