@@ -67,6 +67,10 @@ zip = { version = "9.8", default-features = false, features = ["deflate-flate2"]
 # The outbound WebTransport session to the cloud relay; aws-lc-rs carries the X25519MLKEM768 key exchange the edge pins.
 wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pure-Rust D-Bus StatusNotifierItem (zero C/GTK deps) for the native hanzod system tray icon.
+ksni = "0.3"
+
 [dev-dependencies]
 tempfile = "3"
 ring = "0.17"

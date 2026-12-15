@@ -58,6 +58,7 @@ mod table;
 mod tasks_worker;
 mod team;
 mod tee;
+mod tray;
 mod worker;
 
 use std::process::ExitCode;
@@ -475,6 +476,7 @@ async fn run() -> std::io::Result<()> {
     let _ = mesh_fabric.spawn_background().await;
     storage_core.spawn_watcher();
     sync_core.spawn_background();
+    let tray_handle = tray::maybe_spawn(http.clone());
 
     tokio::task::spawn_blocking({
         let s = steward.clone();
@@ -496,6 +498,9 @@ async fn run() -> std::io::Result<()> {
     }
     if let Some(tr) = target_runner {
         tr.shutdown();
+    }
+    if let Some(th) = tray_handle {
+        th.shutdown().await;
     }
     supervisor.shutdown();
     sync_core.stop();
