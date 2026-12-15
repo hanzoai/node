@@ -158,6 +158,20 @@ impl ModelLaunchSpec {
     }
 
     fn args(&self, bind_host: &str, port: u16, ecfg: &Value) -> Vec<String> {
+        // `engine.config_file`: a full engine TOML (several models, adapters, shared PLE) that
+        // hanzod supervises as-is; it must bind `engine.port`.
+        if let Some(cfg) = ecfg
+            .get("config_file")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+        {
+            return vec![
+                "from-config".into(),
+                "--file".into(),
+                cfg.to_string_lossy().to_string(),
+            ];
+        }
         let max_seqs = ecfg.get("max_seqs").and_then(|v| v.as_u64()).unwrap_or(4);
         let prefix_cache_n = ecfg
             .get("prefix_cache_n")
