@@ -668,53 +668,44 @@ fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'+' | b'=')
 }
 
-fn is_secret_prefix_at(s: &str, idx: usize) -> Option<usize> {
-    let tail = &s[idx..];
-    const PREFIXES: &[(&str, usize)] = &[
-        ("sk-ant-", 16),
-        ("sk-proj-", 16),
-        ("sk-live-", 16),
-        ("sk_live_", 16),
-        ("pk_live_", 16),
-        ("github_pat_", 20),
-        ("ghp_", 16),
-        ("gho_", 16),
-        ("ghu_", 16),
-        ("ghs_", 16),
-        ("ghr_", 16),
-        ("AIza", 20),
-        ("AKIA", 16),
-        ("ASIA", 16),
-        ("xoxb-", 16),
-        ("xoxp-", 16),
-        ("xoxa-", 16),
-        ("xoxs-", 16),
-        ("hk-", 14),
-        ("hk_", 14),
-        ("hz-", 14),
-        ("hz_", 14),
-        ("sk-", 16),
+fn is_secret_prefix_at(tail: &[u8]) -> Option<usize> {
+    const PREFIXES: &[(&[u8], usize)] = &[
+        (b"sk-ant-", 16),
+        (b"sk-proj-", 16),
+        (b"sk-live-", 16),
+        (b"sk_live_", 16),
+        (b"pk_live_", 16),
+        (b"github_pat_", 20),
+        (b"ghp_", 16),
+        (b"gho_", 16),
+        (b"ghu_", 16),
+        (b"ghs_", 16),
+        (b"ghr_", 16),
+        (b"AIza", 20),
+        (b"AKIA", 16),
+        (b"ASIA", 16),
+        (b"xoxb-", 16),
+        (b"xoxp-", 16),
+        (b"xoxa-", 16),
+        (b"xoxs-", 16),
+        (b"hk-", 14),
+        (b"hk_", 14),
+        (b"hz-", 14),
+        (b"hz_", 14),
+        (b"sk-", 16),
     ];
     for &(prefix, min_len) in PREFIXES {
         if tail.starts_with(prefix) {
-            let token_len = tail
-                .as_bytes()
-                .iter()
-                .take_while(|&&b| is_token_byte(b))
-                .count();
+            let token_len = tail.iter().take_while(|&&b| is_token_byte(b)).count();
             if token_len >= min_len {
                 return Some(token_len);
             }
         }
     }
-    if tail.starts_with("eyJ") {
-        let token_len = tail
-            .as_bytes()
-            .iter()
-            .take_while(|&&b| is_token_byte(b))
-            .count();
+    if tail.starts_with(b"eyJ") {
+        let token_len = tail.iter().take_while(|&&b| is_token_byte(b)).count();
         let cand = &tail[..token_len];
-        if token_len >= 24 && cand.bytes().filter(|&b| b == b'.').count() == 2 {
+        if token_len >= 24 && cand.iter().filter(|&&b| b == b'.').count() == 2 {
             return Some(token_len);
         }
     }
@@ -767,8 +758,9 @@ fn scrub_line(line: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        // 1. `Bearer <token>` (case-insensitive)
-        if bytes.len() - i >= 7 && line[i..i + 7].eq_ignore_ascii_case("bearer ") {
+        // 1. `Bearer <token>` (case-insensitive; compare bytes so multi-byte UTF-8
+        // crossing offset `i + 7` can never trigger a char-boundary slice panic).
+        if bytes.len() - i >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
             let mut val_start = i + 7;
             while val_start < bytes.len() && bytes[val_start] == b' ' {
                 val_start += 1;
@@ -788,7 +780,7 @@ fn scrub_line(line: &str) -> String {
         // 2. Prefix-based secret token or JWT at a non-token boundary
         let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         if at_boundary {
-            if let Some(tok_len) = is_secret_prefix_at(line, i) {
+            if let Some(tok_len) = is_secret_prefix_at(&bytes[i..]) {
                 out.push_str("[REDACTED]");
                 i += tok_len;
                 continue;
@@ -815,7 +807,9 @@ fn scrub_line(line: &str) -> String {
                         .iter()
                         .take_while(|&&b| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']'))
                         .count();
-                    if val_len >= 6 && !line[val_start..val_start + val_len].starts_with("[REDACTED") {
+                    if val_len >= 6
+                        && !bytes[val_start..val_start + val_len].starts_with(b"[REDACTED")
+                    {
                         out.push_str(&line[i..val_start]);
                         out.push_str("[REDACTED]");
                         i = val_start + val_len;
@@ -3829,6 +3823,52 @@ echo "bench ok"
         assert!(scrubbed.contains("ok line"));
         assert!(scrubbed.contains("safe_metric=0.987"));
         assert!(scrubbed.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn secret_scrubber_handles_multibyte_utf8_at_all_offsets_without_panic() {
+        // Every padding length 0..16 shifts multi-byte chars across byte offset i + 7,
+        // exercising 2-byte ('×'), 3-byte (CJK), and 4-byte (emoji) UTF-8 sequences.
+        for pad in 0..=16 {
+            let prefix = "a".repeat(pad);
+            for sample in [
+                "12 × 13 = 156",
+                "計算結果：日本語テスト 12 × 13 = 156",
+                "🚀🔥✅ 12 × 13 = 156 🧪",
+                "×",
+                "中×🚀",
+            ] {
+                let line = format!("{prefix}{sample}");
+                assert_eq!(scrub_secrets(&line), line);
+            }
+        }
+
+        // Multi-byte UTF-8 immediately adjacent to Bearer, prefix tokens, and KV secrets
+        let raw = concat!(
+            "12 × 13 = 156 | Bearer secret-token-123 × 確認 🚀\n",
+            "×Bearer another_secret_98765×\n",
+            "🚀sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890🔥\n",
+            "日本語 HF_TOKEN=hf_1234567890abcdefABCDEF 完了\n",
+            "認証: api_key=my_utf8_neighbor_secret_value 🎉\n",
+        );
+        let scrubbed = scrub_secrets(raw);
+        for leaked in [
+            "secret-token-123",
+            "another_secret_98765",
+            "sk-proj-ABC",
+            "hf_1234567890abcdefABCDEF",
+            "my_utf8_neighbor_secret_value",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "secret {leaked} leaked in UTF-8 scrubbed output:\n{scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("12 × 13 = 156 | Bearer [REDACTED] × 確認 🚀"));
+        assert!(scrubbed.contains("×Bearer [REDACTED]×"));
+        assert!(scrubbed.contains("🚀[REDACTED]🔥"));
+        assert!(scrubbed.contains("日本語 HF_TOKEN=[REDACTED] 完了"));
+        assert!(scrubbed.contains("認証: api_key=[REDACTED] 🎉"));
     }
 
     #[test]
