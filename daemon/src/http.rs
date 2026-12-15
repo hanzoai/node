@@ -318,16 +318,13 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
             .and_then(|v| v.trim().parse::<u64>().ok());
         return serve_sse(c, d.events.clone(), origin.as_deref(), last_event_id).await;
     }
-    if path == "/v1/decisions" || path.starts_with("/v1/decisions/") {
-        let r = crate::kai_guard::proxy_decisions(&head.method, &head.target, &body).await;
-        return respond(&mut c, &r, origin.as_deref()).await;
-    }
 
     // Streamed inference endpoints (OpenAI chat/completions, completions, responses,
     // Anthropic /v1/messages, and their /v1/engine/* equivalents).
     if crate::engine::is_streamed_inference(&head.method, path) {
         if let Some(guard_ctx) = crate::kai_guard::detect_guard_request(&head.headers, &body) {
-            let pre = match crate::kai_guard::evaluate_preflight(
+            let pre = match crate::kai_guard::evaluate_preflight_with_engine(
+                d.engine.port(),
                 &guard_ctx.req_json,
                 guard_ctx.mode,
                 guard_ctx.client_policy.as_ref(),
@@ -380,6 +377,7 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
                             &head.headers,
                             &out_body,
                             port,
+                            d.engine.port(),
                             auth.as_deref(),
                             &guard_ctx,
                             &pre,
@@ -446,6 +444,7 @@ async fn proxy_guarded_json(
     headers: &[(String, String)],
     body: &[u8],
     port: u16,
+    engine_port: Option<u16>,
     upstream_auth: Option<&str>,
     guard_ctx: &crate::kai_guard::GuardContext,
     pre: &crate::kai_guard::Kai2Assessment,
@@ -499,7 +498,8 @@ async fn proxy_guarded_json(
 
     if status == 200 {
         if let Ok(mut resp_json) = serde_json::from_slice::<serde_json::Value>(resp_body) {
-            let post = crate::kai_guard::evaluate_postflight(
+            let post = crate::kai_guard::evaluate_postflight_with_engine(
+                engine_port,
                 &resp_json,
                 guard_ctx.mode,
                 guard_ctx.client_policy.as_ref(),

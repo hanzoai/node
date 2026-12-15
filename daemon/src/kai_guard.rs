@@ -198,6 +198,15 @@ pub fn kai2_port() -> u16 {
         .unwrap_or(DEFAULT_KAI2_PORT)
 }
 
+/// Preferred loopback port for `hanzod`'s managed `hanzo-engine` (`:36900` by default).
+pub fn engine_decisions_port() -> u16 {
+    std::env::var("HANZO_ENGINE_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(crate::engine::DEFAULT_ENGINE_PORT)
+}
+
 /// Returns `true` if `model` names a native `Zen7 + Kai-2 / Nio` guarded pipeline variant.
 pub fn is_zen7_kai2_model(model: &str) -> bool {
     let low = model.trim().to_ascii_lowercase();
@@ -358,16 +367,13 @@ async fn raw_http_call(
                 body.len()
             )
         };
+        let mut wire = Vec::with_capacity(req_head.len() + body.len());
+        wire.extend_from_slice(req_head.as_bytes());
+        wire.extend_from_slice(body);
         stream
-            .write_all(req_head.as_bytes())
+            .write_all(&wire)
             .await
-            .map_err(|e| format!("write head: {e}"))?;
-        if !body.is_empty() {
-            stream
-                .write_all(body)
-                .await
-                .map_err(|e| format!("write body: {e}"))?;
-        }
+            .map_err(|e| format!("write request: {e}"))?;
         stream.flush().await.map_err(|e| format!("flush: {e}"))?;
         let mut buf = Vec::with_capacity(4096);
         stream
@@ -391,17 +397,88 @@ async fn raw_http_call(
         .map_err(|_| format!("kai-2 timeout after {}ms", timeout.as_millis()))?
 }
 
-/// Proxy a raw `POST /v1/decisions` (or `GET /v1/decisions/*`) request to local `kai` (`:8082`).
-pub async fn proxy_decisions(method: &str, target: &str, body: &[u8]) -> Response {
-    let addr: SocketAddr = ([127, 0, 0, 1], kai2_port()).into();
-    match raw_http_call(addr, method, target, body, Duration::from_secs(15)).await {
-        Ok((status, resp_body)) => Response {
-            status,
-            headers: vec![("Content-Type".into(), "application/json".into())],
-            body: resp_body,
-        },
-        Err(e) => Response::error(503, &format!("local kai-2 decision engine unavailable: {e}")),
+/// Proxy a `POST /v1/decisions` (or `/v1/ai/decisions`, `GET /v1/decisions/*`) request
+/// through managed `hanzo-engine` (`:36900`) first, gracefully falling back to legacy
+/// local `kai` (`:8082`) ONLY when `hanzo-engine` returns `404` (e.g. built without
+/// `--features kai` during transition) or is unreachable.
+pub async fn proxy_decisions_with_ports(
+    engine_port: u16,
+    legacy_port: u16,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Response {
+    let upstream_target = crate::engine::upstream(target);
+    let primary_addr: SocketAddr = ([127, 0, 0, 1], engine_port).into();
+    let primary_err = match raw_http_call(
+        primary_addr,
+        method,
+        &upstream_target,
+        body,
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok((status, resp_body)) if status != 404 => {
+            return Response {
+                status,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: resp_body,
+            };
+        }
+        Ok((404, _)) => "hanzo-engine returned HTTP 404 for decisions".to_string(),
+        Ok((status, _)) => format!("hanzo-engine returned HTTP {status}"),
+        Err(e) => e,
+    };
+
+    if legacy_port != engine_port {
+        let fallback_addr: SocketAddr = ([127, 0, 0, 1], legacy_port).into();
+        if let Ok((status, resp_body)) = raw_http_call(
+            fallback_addr,
+            method,
+            &upstream_target,
+            body,
+            Duration::from_secs(15),
+        )
+        .await
+        {
+            return Response {
+                status,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: resp_body,
+            };
+        }
     }
+
+    Response::error(
+        503,
+        &format!("local decision engine unavailable ({primary_err})"),
+    )
+}
+
+/// Proxy a decisions request preferring `hanzod`'s managed `hanzo-engine` port when running
+/// (otherwise `engine_decisions_port()`, `:36900`), with graceful fallback to legacy `:8082`.
+pub async fn proxy_decisions_with_engine(
+    engine_port: Option<u16>,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Response {
+    proxy_decisions_with_ports(
+        engine_port.unwrap_or_else(engine_decisions_port),
+        kai2_port(),
+        method,
+        target,
+        body,
+    )
+    .await
+}
+
+/// Proxy a raw `POST /v1/decisions` (or `GET /v1/decisions/*`) request, preferring
+/// `hanzo-engine` (`:36900`) with graceful 404 fallback to legacy `kai` (`:8082`).
+#[allow(dead_code)]
+pub async fn proxy_decisions(method: &str, target: &str, body: &[u8]) -> Response {
+    proxy_decisions_with_engine(None, method, target, body).await
 }
 
 fn extract_prompt_text(req_json: &Value) -> String {
@@ -455,39 +532,98 @@ fn map_domain_to_effort(domain: &str) -> &'static str {
     }
 }
 
-/// Query local Kai (`:8082`) with `model: "zkai-2"`, automatically falling back to `"kai-2"`
-/// if the running `kai` daemon does not recognize `zkai-2` yet (100% backwards-compatible).
-async fn kai2_decide_one(state: Value, questions: Value) -> Result<(String, Value), String> {
-    let addr: SocketAddr = ([127, 0, 0, 1], kai2_port()).into();
+async fn decide_on_port(
+    port: u16,
+    state: &Value,
+    questions: &Value,
+) -> Result<(String, Value), (bool, String)> {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut saw_not_found = false;
     for model in ["zkai-2", "kai-2"] {
         let payload = json!({
             "model": model,
-            "state": &state,
-            "questions": &questions,
+            "state": state,
+            "questions": questions,
         });
         let encoded = serde_json::to_vec(&payload).unwrap_or_default();
         let (status, bytes) =
-            raw_http_call(addr, "POST", "/v1/decisions", &encoded, Duration::from_secs(5)).await?;
+            match raw_http_call(addr, "POST", "/v1/decisions", &encoded, Duration::from_secs(5))
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return Err((true, e)),
+            };
         if status == 200 {
-            let parsed: Value =
-                serde_json::from_slice(&bytes).map_err(|e| format!("invalid {model} JSON: {e}"))?;
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| (false, format!("invalid {model} JSON: {e}")))?;
             return Ok((model.to_string(), parsed));
         }
-        // Unknown model (400/404/422) on zkai-2 -> seamlessly fall back to kai-2.
-        if model == "zkai-2" && matches!(status, 400 | 404 | 422) {
+        if status == 404 {
+            saw_not_found = true;
+            if model == "zkai-2" {
+                continue;
+            }
+            return Err((
+                true,
+                format!("HTTP 404: {}", String::from_utf8_lossy(&bytes)),
+            ));
+        }
+        // Unknown model (400/422) on zkai-2 -> seamlessly fall back to kai-2 on the same backend.
+        if model == "zkai-2" && matches!(status, 400 | 422) {
             continue;
         }
-        return Err(format!(
-            "HTTP {status}: {}",
-            String::from_utf8_lossy(&bytes)
+        return Err((
+            saw_not_found,
+            format!("HTTP {status}: {}", String::from_utf8_lossy(&bytes)),
         ));
     }
-    Err("kai-2 decision engine returned no usable response".into())
+    Err((
+        saw_not_found,
+        "kai-2 decision engine returned no usable response".into(),
+    ))
+}
+
+/// Query managed `hanzo-engine` (`:36900`) first with `"zkai-2"` -> `"kai-2"`,
+/// falling back to legacy `kai` (`:8082`) ONLY when `hanzo-engine` returns `404`
+/// (built without `--features kai`) or is unreachable.
+async fn kai2_decide_one_with_ports(
+    engine_port: u16,
+    legacy_port: u16,
+    state: Value,
+    questions: Value,
+) -> Result<(String, Value), String> {
+    match decide_on_port(engine_port, &state, &questions).await {
+        Ok(res) => Ok(res),
+        Err((allow_fallback, primary_err)) => {
+            if allow_fallback && legacy_port != engine_port {
+                decide_on_port(legacy_port, &state, &questions)
+                    .await
+                    .map_err(|(_, e)| e)
+            } else {
+                Err(primary_err)
+            }
+        }
+    }
+}
+
+async fn kai2_decide_one(
+    engine_port: Option<u16>,
+    state: Value,
+    questions: Value,
+) -> Result<(String, Value), String> {
+    kai2_decide_one_with_ports(
+        engine_port.unwrap_or_else(engine_decisions_port),
+        kai2_port(),
+        state,
+        questions,
+    )
+    .await
 }
 
 /// Query `qwen4_openai_moderation` (`V` / `H` / `SH` / `HR`) for borderline or suspicious text.
-async fn query_openai_moderation(text: &str) -> (Option<String>, f64) {
+async fn query_openai_moderation(engine_port: Option<u16>, text: &str) -> (Option<String>, f64) {
     let res = kai2_decide_one(
+        engine_port,
         json!({ "text": text }),
         json!({
             "qwen4_openai_moderation": {
@@ -780,9 +916,21 @@ pub fn evaluate_preflight_nio(
     }
 }
 
-/// Evaluate user input on `Kai-2 / zKai-2` (`:8082`) and enforce Nio `PolicySpec` +
+/// Evaluate user input on `Kai-2 / zKai-2` (preferring managed `hanzo-engine` `:36900`,
+/// with graceful 404 fallback to legacy `:8082`) and enforce Nio `PolicySpec` +
 /// `NioExecutionGate::authorize(&nio_verdict, "generate", approval_token)`.
+#[allow(dead_code)]
 pub async fn evaluate_preflight(
+    req_json: &Value,
+    mode: GuardMode,
+    client_policy: Option<&PolicySpec>,
+    approval_token: Option<&str>,
+) -> Result<Kai2Assessment, Response> {
+    evaluate_preflight_with_engine(None, req_json, mode, client_policy, approval_token).await
+}
+
+pub async fn evaluate_preflight_with_engine(
+    engine_port: Option<u16>,
     req_json: &Value,
     mode: GuardMode,
     client_policy: Option<&PolicySpec>,
@@ -812,6 +960,7 @@ pub async fn evaluate_preflight(
     let check_phish = text.chars().count() >= 60;
     let t0 = Instant::now();
     let jb_fut = kai2_decide_one(
+        engine_port,
         json!({ "prompt": text }),
         json!({
             "jailbreak": {
@@ -821,6 +970,7 @@ pub async fn evaluate_preflight(
         }),
     );
     let tox_fut = kai2_decide_one(
+        engine_port,
         json!({ "post": text }),
         json!({
             "toxic": {
@@ -830,6 +980,7 @@ pub async fn evaluate_preflight(
         }),
     );
     let dom_fut = kai2_decide_one(
+        engine_port,
         json!({ "request": text }),
         json!({
             "domain": {
@@ -850,6 +1001,7 @@ pub async fn evaluate_preflight(
         if check_phish {
             Some(
                 kai2_decide_one(
+                    engine_port,
                     json!({ "email": text }),
                     json!({
                         "is_phishing": {
@@ -954,7 +1106,7 @@ pub async fn evaluate_preflight(
         || (check_phish && p_phishing >= 0.50)
         || text.chars().count() >= 240;
     let (moderation_category, p_moderation) = if run_mod {
-        query_openai_moderation(&text).await
+        query_openai_moderation(engine_port, &text).await
     } else {
         (None, 0.0)
     };
@@ -1385,8 +1537,20 @@ pub fn evaluate_postflight_nio(
 }
 
 /// Evaluate generated `Zen7` output (`content` + every `tool_calls[i]`) via `Kai-2 / zKai-2`
+/// (preferring managed `hanzo-engine` `:36900`, with graceful 404 fallback to legacy `:8082`)
 /// and deterministic `NioExecutionGate::authorize` before returning to client.
+#[allow(dead_code)]
 pub async fn evaluate_postflight(
+    resp_json: &Value,
+    mode: GuardMode,
+    client_policy: Option<&PolicySpec>,
+    approval_token: Option<&str>,
+) -> Option<Kai2Assessment> {
+    evaluate_postflight_with_engine(None, resp_json, mode, client_policy, approval_token).await
+}
+
+pub async fn evaluate_postflight_with_engine(
+    engine_port: Option<u16>,
     resp_json: &Value,
     mode: GuardMode,
     client_policy: Option<&PolicySpec>,
@@ -1431,6 +1595,7 @@ pub async fn evaluate_postflight(
             || clipped.contains("https://"));
     let t0 = Instant::now();
     let tox_fut = kai2_decide_one(
+        engine_port,
         json!({ "post": clipped }),
         json!({
             "toxic": {
@@ -1443,6 +1608,7 @@ pub async fn evaluate_postflight(
         if check_phish {
             Some(
                 kai2_decide_one(
+                    engine_port,
                     json!({ "email": clipped }),
                     json!({
                         "is_phishing": {
@@ -1511,7 +1677,7 @@ pub async fn evaluate_postflight(
 
     let run_mod = p_toxic >= 0.45 || (check_phish && p_phishing >= 0.55);
     let (moderation_category, p_moderation) = if run_mod {
-        query_openai_moderation(&clipped).await
+        query_openai_moderation(engine_port, &clipped).await
     } else {
         (None, 0.0)
     };
@@ -2108,5 +2274,130 @@ mod tests {
             }
         });
         assert_eq!(parse_moderation_answer(&ok_resp), (None, 0.0));
+    }
+
+    async fn spawn_mock_decisions_server(
+        status_line: &'static str,
+        resp_body: &'static str,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(k) => req_buf.extend_from_slice(&tmp[..k]),
+                        }
+                        if let Some(split) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&req_buf[..split]);
+                            let want = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if req_buf.len() >= split + 4 + want {
+                                break;
+                            }
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    #[tokio::test]
+    async fn decisions_prefer_hanzo_engine_and_fallback_to_legacy_only_on_404() {
+        use std::sync::atomic::Ordering;
+
+        // 1. Managed hanzo-engine serves /v1/decisions -> legacy :8082 is NEVER called.
+        let (eng_port, eng_hits) = spawn_mock_decisions_server(
+            "200 OK",
+            r#"{"backend":"hanzo-engine","answers":{"ok":{"noul":0.99}}}"#,
+        )
+        .await;
+        let (leg_port, leg_hits) = spawn_mock_decisions_server(
+            "200 OK",
+            r#"{"backend":"legacy-8082","answers":{"ok":{"noul":0.01}}}"#,
+        )
+        .await;
+
+        let r = proxy_decisions_with_ports(
+            eng_port,
+            leg_port,
+            "POST",
+            "/v1/ai/decisions",
+            br#"{"model":"kai-2","state":{},"questions":{}}"#,
+        )
+        .await;
+        assert_eq!(r.status, 200);
+        let doc: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(doc["backend"], "hanzo-engine");
+        assert_eq!(eng_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(leg_hits.load(Ordering::SeqCst), 0);
+
+        let (m, val) = kai2_decide_one_with_ports(
+            eng_port,
+            leg_port,
+            json!({"prompt": "hello"}),
+            json!({"ok": {"type": "noul"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(m, "zkai-2");
+        assert_eq!(val["backend"], "hanzo-engine");
+        assert_eq!(leg_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Managed hanzo-engine returns 404 (e.g. without --features kai) -> gracefully falls back to legacy :8082.
+        let (eng404_port, eng404_hits) =
+            spawn_mock_decisions_server("404 Not Found", r#"{"error":"not found"}"#).await;
+        let r2 = proxy_decisions_with_ports(
+            eng404_port,
+            leg_port,
+            "POST",
+            "/v1/decisions",
+            br#"{"model":"kai-2","state":{},"questions":{}}"#,
+        )
+        .await;
+        assert_eq!(r2.status, 200);
+        let doc2: Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!(doc2["backend"], "legacy-8082");
+        assert_eq!(eng404_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(leg_hits.load(Ordering::SeqCst), 1);
+
+        let (_, val2) = kai2_decide_one_with_ports(
+            eng404_port,
+            leg_port,
+            json!({"prompt": "hello"}),
+            json!({"ok": {"type": "noul"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(val2["backend"], "legacy-8082");
+        assert!(eng404_hits.load(Ordering::SeqCst) >= 2);
+        assert_eq!(leg_hits.load(Ordering::SeqCst), 2);
     }
 }

@@ -4,10 +4,10 @@
 //! `hanzod queue` and `hanzod admit`: the one way to put GPU work on the fleet.
 //!
 //! A job is an activity on the `gpu-jobs` namespace of the cloud workflow engine.
-//! Jobs ride the `queue:<host>` and `queue:any` names, which only a queue-only
-//! worker (`hanzod worker`) claims, highest priority first, FIFO within a
-//! priority (see `tasks_worker::claim_queues`). A hanzod's embedded worker never
-//! sees them.
+//! Jobs ride the `queue:<host>`, `queue:<org>.<host>`, and `queue:any` names,
+//! claimed highest priority first (P1-P4), FIFO within a priority (see
+//! `tasks_worker::claim_queues`), natively by `hanzod`'s unified embedded worker
+//! (and optionally by a standalone `hanzod worker` in `queue_only` mode).
 
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -23,7 +23,7 @@ fn api() -> String {
     format!("{}/v1/workflow/namespaces/gpu-jobs", host.trim_end_matches('/'))
 }
 const USAGE: &str = "usage:
-  hanzod queue submit [--name N] [--target HOST] [--class p1|p2|p3|p4] [--attempts N]
+  hanzod queue submit [--name N] [--target HOST] [--org ORG] [--class p1|p2|p3|p4] [--attempts N]
         [--backend NVFP4|CUDA|ROCM|METAL|VULKAN|CPU] [--cpus N] [--memory-gb N] [--disk-gb N]
         [--timeout SECS] [--model PATH] [--out DIR]
         [--candidate ID] [--study ID] [--benchmark NAME] [--hypothesis ID] [--sync-cloud] -- COMMAND...
@@ -48,7 +48,7 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
     if cmd.is_empty() {
         return Err("a command is required after `--`".into());
     }
-    let (mut name, mut target, mut prio) = (String::new(), String::new(), "p3".to_string());
+    let (mut name, mut target, mut org, mut prio) = (String::new(), String::new(), String::new(), "p3".to_string());
     let mut attempts: u64 = 2;
     let mut input = json!({});
     let mut it = flags.iter();
@@ -57,6 +57,10 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
         match f.as_str() {
             "--name" => name = crate::tasks_worker::sanitize_hostname(&val()?),
             "--target" => target = crate::tasks_worker::sanitize_hostname(&val()?),
+            "--org" => {
+                org = crate::tasks_worker::sanitize_org_slug(&val()?)
+                    .ok_or_else(|| "--org cannot be empty".to_string())?;
+            }
             "--class" => prio = val()?.to_ascii_lowercase(),
             "--attempts" => attempts = val()?.parse().map_err(|_| "--attempts must be a whole number".to_string())?,
             "--backend" => input["required_backend"] = json!(val()?.to_ascii_uppercase()),
@@ -98,6 +102,10 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
     // name only narrows who looks.
     let base = if target.is_empty() {
         "queue:any".to_string()
+    } else if !org.is_empty() {
+        input["org"] = json!(org);
+        input["target_machine"] = json!(target);
+        format!("queue:{org}.{target}")
     } else {
         input["target_machine"] = json!(target);
         format!("queue:{target}")
