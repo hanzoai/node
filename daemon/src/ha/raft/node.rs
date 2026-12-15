@@ -59,7 +59,7 @@ pub struct Node {
     next_request: AtomicU64,
     last_ts: AtomicU64,
     registered: Mutex<bool>,
-    deadline: Duration,
+    deadline_ms: AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -103,8 +103,22 @@ impl Node {
             next_request: AtomicU64::new(1),
             last_ts: AtomicU64::new(0),
             registered: Mutex::new(false),
-            deadline: cfg.propose_deadline,
+            deadline_ms: AtomicU64::new(cfg.propose_deadline.as_millis() as u64),
         }))
+    }
+
+    fn deadline(&self) -> Duration {
+        Duration::from_millis(self.deadline_ms.load(Ordering::Relaxed))
+    }
+
+    /// How long a call keeps retrying before it reports `Unknown`.
+    pub fn set_deadline(&self, d: Duration) {
+        self.deadline_ms.store(d.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn term(&self) -> u64 {
+        use openraft::type_config::async_runtime::WatchReceiver;
+        self.raft.metrics().borrow_watched().current_term
     }
 
     pub fn id(&self) -> u64 {
@@ -190,13 +204,25 @@ impl Node {
 
     /// Send `cmd` to the leader until answered or the deadline passes.
     async fn deliver(&self, cmd: &Command) -> Result<Reply, ProposeError> {
-        let deadline = tokio::time::Instant::now() + self.deadline;
+        let deadline = tokio::time::Instant::now() + self.deadline();
         let mut last = ProposeError::NoLeader;
         loop {
             let leader = self.raft.current_leader().await;
+            // A proposal on a leader that lost its quorum waits for ever; the
+            // deadline bounds it, and the answer then is Unknown, not failure.
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let timed = |why: &str| Some(Err(Refusal::Unknown(why.to_string())));
             let attempt = match leader {
-                Some(l) if l == self.id => Some(propose_local(&self.raft, cmd.clone()).await),
-                Some(l) => self.forward(l, cmd).await,
+                Some(l) if l == self.id => {
+                    match tokio::time::timeout(left, propose_local(&self.raft, cmd.clone())).await {
+                        Ok(r) => Some(r),
+                        Err(_) => timed("no commit before the deadline"),
+                    }
+                }
+                Some(l) => match tokio::time::timeout(left, self.forward(l, cmd)).await {
+                    Ok(r) => r,
+                    Err(_) => timed("no answer before the deadline"),
+                },
                 None => None,
             };
             match attempt {
@@ -225,7 +251,7 @@ impl Node {
     /// ReadIndex (SPEC 9.1): returns once this member has applied everything a
     /// linearizable read must see. Serve the read from the store afterwards.
     pub async fn read_barrier(&self) -> Result<(), ProposeError> {
-        let deadline = tokio::time::Instant::now() + self.deadline;
+        let deadline = tokio::time::Instant::now() + self.deadline();
         loop {
             let leader = self.raft.current_leader().await;
             let idx = match leader {

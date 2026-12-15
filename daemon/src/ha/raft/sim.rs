@@ -259,3 +259,19 @@ impl Cluster {
         self.store(id).current_revision()
     }
 }
+
+impl Cluster {
+    /// Every live member's view of the store, key -> (value, mod_revision).
+    pub fn dump(&self, id: u64) -> Vec<(String, Vec<u8>, i64)> {
+        let (_, kvs) = self.store(id).list("", "", 0, 0, false).unwrap();
+        kvs.into_iter().map(|k| (k.key, k.value, k.mod_revision)).collect()
+    }
+
+    pub fn assert_converged(&self) {
+        let live = self.live();
+        let first = self.dump(live[0]);
+        for id in &live[1..] {
+            assert_eq!(first, self.dump(*id), "member {id} diverged from {}", live[0]);
+        }
+    }
+}
