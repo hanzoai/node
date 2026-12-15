@@ -199,7 +199,10 @@ async fn serve_metrics_http(ln: TcpListener, backend: Arc<dyn StorageBackend>) {
                 .next()
                 .unwrap_or("");
             let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-            let st = b.status();
+            let b_status = Arc::clone(&b);
+            let Ok(st) = tokio::task::spawn_blocking(move || b_status.status()).await else {
+                return;
+            };
             let (status_line, content_type, body) = match path {
                 "/healthz" | "/readyz" => {
                     let code = if st.has_quorum {
@@ -1367,7 +1370,10 @@ impl MaintenanceService for KineAdapter {
             .await
             .map_err(|e| e.to_tonic_status())?;
         let rev = self.backend.current_revision().await.unwrap_or(0);
-        let st = self.backend.status();
+        let backend_status = Arc::clone(&self.backend);
+        let st = tokio::task::spawn_blocking(move || backend_status.status())
+            .await
+            .map_err(|e| Status::internal(format!("quasar status join: {e}")))?;
         Ok(Response::new(StatusResponse {
             header: Some(ResponseHeader {
                 cluster_id: 0,

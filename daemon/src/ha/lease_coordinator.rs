@@ -125,7 +125,10 @@ async fn verify_http(url: &str, timeout: Duration) -> Verdict {
 }
 
 async fn verify_pg(conninfo_file: &std::path::Path, timeout: Duration) -> Verdict {
-    let Ok(conninfo) = std::fs::read_to_string(conninfo_file) else {
+    let conninfo_path = conninfo_file.to_path_buf();
+    let Ok(Ok(conninfo)) =
+        tokio::task::spawn_blocking(move || std::fs::read_to_string(&conninfo_path)).await
+    else {
         return Verdict::Unreachable;
     };
     let Ok(mut config) = conninfo.trim().parse::<tokio_postgres::Config>() else {
@@ -171,7 +174,10 @@ async fn verify_kv(addr: &str, password_file: Option<&std::path::Path>) -> Verdi
     let mut reader = BufReader::new(r);
     let mut line = String::new();
     if let Some(path) = password_file {
-        let Ok(password) = std::fs::read_to_string(path) else {
+        let pw_path = path.to_path_buf();
+        let Ok(Ok(password)) =
+            tokio::task::spawn_blocking(move || std::fs::read_to_string(&pw_path)).await
+        else {
             return Verdict::Unreachable;
         };
         let password = password.trim();

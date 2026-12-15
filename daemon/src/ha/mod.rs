@@ -595,8 +595,11 @@ impl Ha {
 
         // Run Quasar consensus + etcd v3 gRPC + metrics on a dedicated isolated Tokio
         // runtime so blocking I/O in other hanzod subsystems can never starve HA.
+        let ha_workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(8, 16))
+            .unwrap_or(8);
         let ha_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(ha_workers)
             .thread_name("hanzo-ha-rt")
             .enable_all()
             .build()
