@@ -206,9 +206,10 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned)
         });
+    // One device == one hanzod: always default to the canonical hostname rather than
+    // minting synthetic `<host>-hanzod` duplicate machine rows.
     let worker_id = match explicit_id {
         Some(id) => sanitize_hostname(&id),
-        None if companion_hanzo_link_running() => format!("{}-hanzod", hw.hostname),
         None => hw.hostname.clone(),
     };
 
