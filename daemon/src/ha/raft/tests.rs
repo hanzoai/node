@@ -450,3 +450,280 @@ mod red {
         c.assert_converged();
     }
 }
+
+/// Storage-glue and restart properties (SPEC 3.1-3.4, IMPL_MAP 7).
+mod storage {
+    use super::super::keys;
+    use super::super::log::LogStore;
+    use super::super::machine::Machine;
+    use super::super::node::{Node, NodeConfig};
+    use super::super::sim::{fast, Cluster};
+    use super::super::types::{Op, TypeConfig};
+    use crate::ha::store::MvccStore;
+    use crate::ha::zapdb_store::RaftWrite;
+    use openraft::storage::{RaftLogReader, RaftLogStorage};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn create(key: &str) -> Op {
+        Op::Create { key: key.into(), value: b"v".to_vec(), lease: 0 }
+    }
+
+    type V = openraft::Vote<openraft::impls::leader_id_std::LeaderId<u64, u64>>;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vote_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let vote = V::new(7, 3);
+        {
+            let store = MvccStore::open(dir.path(), true).unwrap();
+            let mut ls = LogStore::new(store.clone());
+            ls.save_vote(&vote).await.unwrap();
+            store.close_async().await.unwrap();
+        }
+        let store = MvccStore::open(dir.path(), true).unwrap();
+        let mut ls = LogStore::new(store);
+        let back: Option<V> = ls.read_vote().await.unwrap();
+        assert_eq!(back, Some(vote), "a granted vote must outlive the process");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unreadable_term_blocks_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MvccStore::open(dir.path(), true).unwrap();
+        store
+            .wal()
+            .raft_commit_durable(&RaftWrite {
+                puts: vec![(keys::VOTE.to_vec(), b"\xff not json".to_vec())],
+                ..Default::default()
+            })
+            .unwrap();
+        struct Dead;
+        #[tonic::async_trait]
+        impl super::super::net::Wire for Dead {
+            async fn call(&self, _: u64, _: Vec<u8>) -> std::io::Result<Vec<u8>> {
+                Err(std::io::Error::other("down"))
+            }
+        }
+        let started = tokio::time::timeout(
+            Duration::from_secs(5),
+            Node::start(fast(1, &[1, 2, 3]), store, Arc::new(Dead)),
+        )
+        .await;
+        match started {
+            Ok(Err(_)) => {}
+            Ok(Ok(n)) => {
+                // Must not run as a member with a defaulted term.
+                let t = n.term();
+                n.shutdown().await;
+                panic!("started with an unreadable vote, term {t}");
+            }
+            Err(_) => panic!("start hung instead of refusing"),
+        }
+        let _ = NodeConfig::new(1, vec![1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn term_monotone_across_restart() {
+        let mut c = Cluster::start(&[1, 2, 3]).await;
+        let l = c.leader().await;
+        c.node(l).propose(create("/t")).await.unwrap();
+        let before = c.node(l).term();
+        for id in [1, 2, 3] {
+            c.crash(id).await;
+        }
+        for id in [1, 2, 3] {
+            c.boot(id).await;
+        }
+        c.leader().await;
+        for id in c.live() {
+            assert!(c.node(id).term() >= before, "term went backwards on {id}");
+        }
+    }
+
+    /// A snapshot install that did not finish leaves a marker; the next open
+    /// must discard the half-replaced state rather than trust it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn raft_unfinished_snapshot_install_is_discarded() {
+        let mut c = Cluster::start(&[1, 2, 3]).await;
+        let l = c.leader().await;
+        for i in 0..5 {
+            c.node(l).propose(create(&format!("/k{i}"))).await.unwrap();
+        }
+        c.settle().await;
+        let victim = *c.live().iter().find(|i| **i != l).unwrap();
+        c.crash(victim).await;
+        // Reopen the directory by hand and plant the marker, as a crash in the
+        // middle of an install would.
+        let dir = c.members.iter().find(|m| m.id == victim).unwrap().dir.clone();
+        {
+            let s = MvccStore::open(&dir, true).unwrap();
+            s.wal()
+                .raft_commit_durable(&RaftWrite {
+                    puts: vec![(keys::INSTALLING.to_vec(), vec![1])],
+                    ..Default::default()
+                })
+                .unwrap();
+            let m = Machine::open(s.clone()).await.unwrap();
+            assert_eq!(s.current_revision(), 0, "half-installed state was trusted");
+            assert_eq!(m.last_applied_index().await, 0);
+            s.close_async().await.unwrap();
+        }
+        // It rejoins empty and the leader sends it everything again.
+        c.boot(victim).await;
+        c.settle().await;
+        c.assert_converged();
+        let _ = TypeConfig::default;
+    }
+
+    /// A lagging member behind purged logs is brought up by snapshot, with
+    /// the session table, and ends identical.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn raft_snapshot_catches_up_a_purged_follower() {
+        let mut c = Cluster::start(&[1, 2, 3]).await;
+        let l = c.leader().await;
+        let lag = *c.live().iter().find(|i| **i != l).unwrap();
+        c.node(l).propose(create("/first")).await.unwrap();
+        c.settle().await;
+        c.crash(lag).await;
+        for i in 0..40 {
+            c.node(l).propose(create(&format!("/n{i}"))).await.unwrap();
+        }
+        let raft = c.node(l).raft().clone();
+        raft.trigger().snapshot().await.unwrap();
+        let mut purged = false;
+        for _ in 0..100 {
+            let m = {
+                use openraft::type_config::async_runtime::WatchReceiver;
+                raft.metrics().borrow_watched().clone()
+            };
+            if let Some(s) = m.snapshot {
+                raft.trigger().purge_log(s.index).await.unwrap();
+                purged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(purged, "no snapshot was built");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.boot(lag).await;
+        c.settle().await;
+        c.assert_converged();
+        assert_eq!(c.revision(lag), 41);
+    }
+}
+
+/// Randomised fault schedules (CONFORMANCE section 1, tier 1). A failure
+/// prints its seed; the schedule is a pure function of it.
+mod swarm {
+    use super::super::node::ProposeError;
+    use super::super::sim::Cluster;
+    use super::super::types::{Op, Reply};
+    use openraft::type_config::async_runtime::WatchReceiver;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::Duration;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    async fn run(seed: u64) {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let ids = [1u64, 2, 3];
+        let mut c = Cluster::start(&ids).await;
+        c.leader().await;
+        let mut acked: BTreeSet<String> = BTreeSet::new();
+        let mut maybe: BTreeSet<String> = BTreeSet::new();
+        let mut leaders: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        let mut seq = 0;
+        for _ in 0..14 {
+            match rng.below(6) {
+                0 | 1 | 2 => {
+                    let live = c.live();
+                    let via = live[rng.below(live.len() as u64) as usize];
+                    let key = format!("/s{seed}/{seq}");
+                    seq += 1;
+                    let n = c.node(via);
+                    n.set_deadline(Duration::from_millis(1500));
+                    match n.propose(Op::Create { key: key.clone(), value: b"v".to_vec(), lease: 0 }).await {
+                        Ok(Reply::Created { .. }) => {
+                            acked.insert(key);
+                        }
+                        Ok(other) => panic!("seed {seed}: {other:?}"),
+                        Err(ProposeError::Unknown(_)) | Err(ProposeError::NoLeader) => {
+                            maybe.insert(key);
+                        }
+                    }
+                }
+                3 => {
+                    let a = ids[rng.below(3) as usize];
+                    let rest: Vec<u64> = ids.iter().copied().filter(|i| *i != a).collect();
+                    c.partition(&[a], &rest);
+                }
+                4 => c.heal(),
+                _ => {
+                    let live = c.live();
+                    if live.len() == 3 {
+                        let v = live[rng.below(3) as usize];
+                        c.crash(v).await;
+                    } else {
+                        let down = ids.iter().copied().find(|i| !live.contains(i)).unwrap();
+                        c.boot(down).await;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100 + rng.below(300))).await;
+            for id in c.live() {
+                let m = c.node(id).raft().metrics().borrow_watched().clone();
+                if let Some(l) = m.current_leader {
+                    // A member names the leader of ITS term; record per term.
+                    if l == id {
+                        leaders.entry(m.current_term).or_default().insert(l);
+                    }
+                }
+            }
+        }
+        c.heal();
+        for id in ids {
+            if !c.live().contains(&id) {
+                c.boot(id).await;
+            }
+        }
+        c.leader().await;
+        c.settle().await;
+        c.assert_converged();
+        for (t, ls) in &leaders {
+            assert!(ls.len() <= 1, "seed {seed}: term {t} had leaders {ls:?}");
+        }
+        let have: BTreeSet<String> = c.dump(1).into_iter().map(|(k, _, _)| k).collect();
+        for k in &acked {
+            assert!(have.contains(k), "seed {seed}: acknowledged write {k} lost");
+        }
+        for k in &have {
+            assert!(acked.contains(k) || maybe.contains(k), "seed {seed}: unknown key {k}");
+        }
+        for id in c.live() {
+            assert_eq!(
+                c.revision(id) as usize,
+                have.len(),
+                "seed {seed}: a write applied twice or a revision skipped on {id}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inv_swarm_election_safety_leader_completeness_exactly_once() {
+        for seed in 1..=8 {
+            run(seed).await;
+        }
+    }
+}
