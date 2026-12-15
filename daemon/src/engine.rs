@@ -1388,6 +1388,42 @@ impl Engine {
                     "loaded": zen7_loaded,
                 }));
             }
+            if !seen.contains("zen7+kai+nio") {
+                seen.insert("zen7+kai+nio".into());
+                data.push(json!({
+                    "id": "zen7+kai+nio",
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "hanzo",
+                    "title": "Zen7 + Kai-2 + Nio (Native Neural Safety & Deterministic Policy Gate)",
+                    "repo": "zenlm/zen7+kai+nio",
+                    "format": "gguf+safetensors",
+                    "model_type": "llm+guard+nio",
+                    "size_bytes": 0,
+                    "source": "runtime:hanzo-engine+kai-2+nio",
+                    "runtime": "hanzo-engine+kai-2+nio",
+                    "is_drafter": false,
+                    "loaded": zen7_loaded,
+                }));
+            }
+            if !seen.contains("zen7-safe") {
+                seen.insert("zen7-safe".into());
+                data.push(json!({
+                    "id": "zen7-safe",
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "hanzo",
+                    "title": "Zen7 Safe (Native Kai-2 + Nio Guarded Zen7)",
+                    "repo": "zenlm/zen7-safe",
+                    "format": "gguf+safetensors",
+                    "model_type": "llm+guard+nio",
+                    "size_bytes": 0,
+                    "source": "runtime:hanzo-engine+kai-2+nio",
+                    "runtime": "hanzo-engine+kai-2+nio",
+                    "is_drafter": false,
+                    "loaded": zen7_loaded,
+                }));
+            }
             if !seen.contains("kai-2") {
                 seen.insert("kai-2".into());
                 data.push(json!({
