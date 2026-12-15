@@ -8,11 +8,15 @@
 //! OpenAI/Anthropic-compatible runtimes running on loopback:
 //! - `hanzo-engine`  (`127.0.0.1:3690`, managed native Metal/Rust engine)
 //! - `omlx`          (`127.0.0.1:8000`, reads API key from `~/.omlx/settings.json`)
-//! - `lmstudio`      (`127.0.0.1:1234` and `:1235`, `/v1/models` + `/api/v0/models` for `state == "loaded"`)
+//! - `lmstudio`      (`127.0.0.1:1234`, `/v1/models` + `/api/v0/models` for `state == "loaded"`)
 //! - `ollama`        (`127.0.0.1:11434`, `/api/tags`, `/api/ps`, `/v1/models`)
 //! - `llamacpp`      (`127.0.0.1:8080` and `:8081`, `/v1/models` + `/props`)
 //! - `vllm`          (`127.0.0.1:30000`, `/v1/models`)
 //! - `jan`           (`127.0.0.1:1337`, `/v1/models`)
+//!
+//!
+//! `:1235` is `hanzo-router` (a route table over the engines above, not weights), so it is
+//! never probed as a runtime; its aliases would otherwise read as loaded models.
 //!
 //! Every probe is bounded by ~350ms so offline ports never stall discovery.
 //! Custom ports/endpoints and the preferred `default_runtime` persist under
@@ -85,14 +89,6 @@ pub fn default_specs() -> Vec<RuntimeSpec> {
             name: "LM Studio / MLX-LM (:1234)".into(),
             host: "127.0.0.1".into(),
             port: 1234,
-            anthropic_supported: false,
-            kind: RuntimeKind::LmStudio,
-        },
-        RuntimeSpec {
-            id: "lmstudio-1235".into(),
-            name: "LM Studio / MLX-LM (:1235)".into(),
-            host: "127.0.0.1".into(),
-            port: 1235,
             anthropic_supported: false,
             kind: RuntimeKind::LmStudio,
         },
