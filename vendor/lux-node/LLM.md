@@ -194,7 +194,9 @@ the reader before it, 28 of the 40 disagreed.
   of the Go corpora; the rule reads an absent cost as the derived one, as Go's
   live VM fills it (`ensureBlockGasCost`, plugin/evm/block.go:288), keeps it as
   `Sealed.cost` / `Link.cost` for the child to derive from, and the RPC serves
-  it. A block this node builds that owes a cost carries it ("19 lux", "23").
+  it. The genesis's is zero, as Go sets it (core/genesis.go:509-514), so a
+  block under two seconds after the genesis owes a step. A block this node
+  builds that owes a cost carries it ("19 lux", "23").
 - **A base fee is 64 bits here.** revm's block environment holds a `u64`, so a
   wider one is refused while reading. Go reads any width and refuses past 256
   bits in SyntacticVerify; the two corpus cases with a 33-byte base fee are
@@ -679,6 +681,22 @@ B1; the Tendermint round layer was deleted in d13b4559 and must not come back):
   max(now, parent)); a build whose tips do not cover the cost is refused and
   its transactions stay in the pool. Replay holds every ledger block to the
   same rule, by no clock.
+- A genesis or upgrade document is read as Go's `encoding/json` reads it
+  (`document::Doc`, which keeps every member in order): a struct field is
+  named by any key that FOLDS to its tag (ASCII case, the Kelvin sign, the
+  long s), every such member must decode, and the last stands — null clearing
+  a pointer field and passed over by a plain one; a map member (a precompile's
+  config key, an address, a slot) by its exact key, the last winning. Where
+  `parseGenesis` reads a config key again by its exact name (the Lux
+  upgrades, `feeConfig`, `allowFeeRecipients`, the precompile keys) that
+  reading stands, and `durangoTimestamp` is 0 unless that exact key names it.
+  A precompile's config is found at the config's top level or else in
+  `genesisPrecompiles`. Quantities are `HexOrDecimal` (hex after 0x/0X,
+  decimal otherwise); `gasLimit`, `difficulty`, `alloc` and each account's
+  `balance` are required. Refused rather than guessed: an object field named
+  twice (Go would merge the two), an airdrop (`airdropHash`/`airdropAmount`,
+  balances from a file this node does not read), a non-zero `number`,
+  `gasUsed` or `parentHash`, and an `addressBook` that moves a precompile.
 - The genesis config is read as luxd's `parseGenesis` reads it and
   `SetEthUpgrades` aligns it: `feeConfig` (else `DefaultFeeConfig`),
   `allowFeeRecipients`, `blobSchedule`, `skipPostMergeFields`,
@@ -700,7 +718,8 @@ B1; the Tendermint round layer was deleted in d13b4559 and must not come back):
   unknown field — refuses the start, as does what luxd's
   `verifyPrecompileUpgrades` refuses (an entry dated before the one ahead of
   it, a second enable). An upgrade added under blocks already accepted is
-  caught by replay: the marker it writes changes a recorded root. The node, and `lux-evm-plugin`, refuse
+  caught by replay: the marker it writes changes a recorded root. The node,
+  and `lux-evm-plugin`, refuse
   what luxd refuses (`Genesis::verify`: the fee schedule, and a
   `feeSplitTimestamp` without `allowFeeRecipients`, fee_split.go:38 — which
   makes `--network mainnet`, Lux's document, refuse as luxd v1.37.9 does), and
@@ -714,7 +733,22 @@ B1; the Tendermint round layer was deleted in d13b4559 and must not come back):
   next project, and comes before any mixed set.
 - `eth_call` runs in the tip's own context, on the tip's state
   (`Env::of`, as Go's `NewEVMBlockContext` of the header it names):
-  NUMBER is the tip's, BLOCKHASH answers the 256 before it.
+  NUMBER is the tip's, BLOCKHASH answers the 256 before it. Its price is Go's
+  `ToMessage`: `gasPrice`, or the tip over the base fee held to the fee cap,
+  and ZERO when the call names none; its gas is what it names held to luxd's
+  `rpc-gas-cap` (50M), the cap when it names none; the caller must hold gas ×
+  fee cap + value, as `buyGas` checks even for a call.
+- `eth_getBlockBy*` serves Go's field set (`RPCMarshalHeader`): the
+  post-merge `blobGasUsed`, `excessBlobGas` and `parentBeaconBlockRoot` where
+  the header has them and never the withdrawals root, `blockGasCost` always
+  (zero for the genesis), `baseFeePerGas` only where there is one, and a
+  `totalDifficulty` that is the height.
+- A transaction that runs to a precompile this node does not run
+  (`Invalid::Unrun`) is found out only by running it and pays nothing, since
+  no block may carry it. Its sender is refused for `pool::REFUSAL` (600 s):
+  what it has waiting goes, and the pool admits nothing of its until then —
+  one free run per sender per ten minutes, each sender needing gas × fee in
+  balance to be admitted at all. The refusal list is held to the pool's size.
 - Cancun proof: Hanzo's own genesis (hanzoai/node genesis/mainnet.json, Cancun
   from 0, with throwaway keys funded) and a 300-block chain built here that
   deploys and calls a probe (TSTORE/TLOAD within and across frames, MCOPY,

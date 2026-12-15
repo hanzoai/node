@@ -38,6 +38,7 @@
 //! The finality rule stays in `lux-consensus`. A node holding its own copy of
 //! the rule would be a second implementation of it.
 
+pub mod document;
 pub mod engine;
 pub mod evm;
 pub mod gate;
@@ -58,7 +59,6 @@ pub mod relay;
 pub mod rpc;
 pub mod run;
 pub mod spec;
-pub(crate) mod storage;
 pub mod validators;
 pub mod vm;
 pub mod wire;
@@ -75,5 +75,5 @@ pub use pq::Identity;
 pub use relay::Relay;
 pub use rpc::Rpc;
 pub use run::{run, Node};
-pub use spec::{Network, Spec};
+pub use spec::{Brand, Environment, Network, NetworkEntry, NetworkRegistry, SigningDomain, Spec};
 pub use vm::{Block, Vm};

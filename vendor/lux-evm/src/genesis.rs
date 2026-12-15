@@ -26,6 +26,7 @@ use revm::primitives::{StorageKey, StorageValue};
 use crate::block::Env;
 use crate::fee;
 use crate::header;
+use crate::poai;
 use crate::precompile::{self, Activation, ALWAYS_ON};
 use crate::root;
 use crate::rules::{Chain, WARP};
@@ -76,6 +77,8 @@ pub struct Genesis {
     pub fee: fee::Config,
     pub blob: fee::Blob,
     pub activations: Vec<Activation>,
+    /// `aiMiningConfig`: what Proof-of-AI is told when it turns on.
+    pub poai: Option<poai::Config>,
     pub allow_fee_recipients: bool,
     pub post_merge: bool,
     pub timestamp: u64,
@@ -98,6 +101,15 @@ impl Genesis {
     /// reward manager, and the reward manager is not run here.
     pub fn verify(&self) -> Result<(), String> {
         self.fee.verify()?;
+        let on = self.activations.iter().any(|a| a.address == poai::ADDRESS);
+        match (&self.poai, on) {
+            (Some(c), true) => c.verify().map_err(|e| format!("aiMiningConfig: {e}"))?,
+            (None, true) => return Err("aiMiningConfig is on but carries no configuration".into()),
+            (Some(_), false) => {
+                return Err("aiMiningConfig has a configuration but is not turned on".into())
+            }
+            (None, false) => {}
+        }
         if let Some(at) = self.chain.split {
             if !self.allow_fee_recipients {
                 return Err(format!(
@@ -118,6 +130,13 @@ impl Genesis {
         for a in &self.activations {
             if a.crossed(None, self.timestamp) {
                 precompile::mark(&mut w, a.address);
+                if a.address == poai::ADDRESS {
+                    // A config that does not verify is refused by `verify`
+                    // before a world is ever built from it.
+                    if let Some(c) = &self.poai {
+                        let _ = poai::configure(&mut poai::WorldLedger(&mut w), c);
+                    }
+                }
             }
         }
         for (who, entry) in &self.alloc {
@@ -194,6 +213,7 @@ impl Genesis {
             fee: self.fee,
             blob: self.blob,
             activations: self.activations.clone(),
+            poai: self.poai.clone(),
             allow_fee_recipients: self.allow_fee_recipients,
             beneficiary: fee::BLACKHOLE,
             number: 0,
@@ -252,6 +272,7 @@ pub fn mainnet() -> Genesis {
             ..fee::Config::DEFAULT
         },
         blob: fee::Blob::CANCUN,
+        poai: None,
         activations: vec![
             Activation {
                 address: WARP,
@@ -287,6 +308,7 @@ pub fn localnet() -> Genesis {
         fee: fee::Config::DEFAULT,
         blob: fee::Blob::CANCUN,
         activations: ALWAYS_ON.to_vec(),
+        poai: None,
         allow_fee_recipients: false,
         post_merge: true,
         timestamp: 0x6a065656,
@@ -309,6 +331,7 @@ pub fn testnet() -> Genesis {
         fee: fee::Config::DEFAULT,
         blob: fee::Blob::CANCUN,
         activations: ALWAYS_ON.to_vec(),
+        poai: None,
         allow_fee_recipients: false,
         post_merge: true,
         timestamp: 0x672485c2,
@@ -386,6 +409,7 @@ mod tests {
         // Chain id lives in the config and not in the state.
         let bare = Genesis {
             activations: Vec::new(),
+            poai: None,
             ..localnet()
         };
         assert_eq!(bare.world().root(), MAINNET_STATE_ROOT);
