@@ -251,8 +251,8 @@ fn probe_user_services() -> Vec<LocalService> {
     const CANDIDATES: &[(&str, &str)] = &[
         ("hanzo-engine-zen7.service", "Zen7 Engine (:36900)"),
         ("hanzo-local-kai.service", "Kai Decision (:8082)"),
-        ("hanzo-local-enso.service", "Enso Engine"),
-        ("hanzo-local-zen.service", "Zen Router"),
+        ("hanzo-local-enso.service", "Enso Engine (:8080)"),
+        ("hanzo-local-zen.service", "Zen Router (:8081)"),
         ("hanzo-router.service", "Model Router (:1235)"),
     ];
     let mut out = Vec::new();
@@ -317,8 +317,8 @@ fn collect_snapshot(
         });
     }
 
-    // 2. Co-hosted local desktop inference servers (Zen7 engine :36900, Kai :8082).
-    for (port, src) in [(36900u16, "engine"), (8082u16, "kai")] {
+    // 2. Co-hosted local desktop inference servers (Zen7 :36900, Kai :8082, Enso :8080).
+    for (port, src) in [(36900u16, "engine"), (8082u16, "kai"), (8080u16, "enso")] {
         for m in probe_local_models(port, src) {
             if !loaded.iter().any(|x| x.id == m.id && x.port == m.port) {
                 loaded.push(m);
