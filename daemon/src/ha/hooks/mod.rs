@@ -30,6 +30,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
+use tokio::time::{Duration, Instant};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -77,7 +78,13 @@ pub struct Call {
     /// `host:port` of the new writer, for a demoted engine that should follow it.
     #[serde(default)]
     pub follow: Option<String>,
+    /// How long the engine may stay writable without another keepalive.
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
 }
+
+/// Writable-for-this-long after a promote that names no ttl.
+pub const DEFAULT_TTL_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Position {
@@ -104,21 +111,66 @@ pub struct Hook<B: Backend> {
     backend: B,
     gate: Mutex<()>,
     ready: AtomicBool,
+    /// The engine is writable only until this instant; `None` means fenced.
+    until: std::sync::Mutex<Option<Instant>>,
 }
 
 impl<B: Backend> Hook<B> {
     pub fn new(node: impl Into<String>, fence: Fence, backend: B) -> Self {
-        Hook { node: node.into(), fence, backend, gate: Mutex::new(()), ready: AtomicBool::new(true) }
+        Hook { node: node.into(), fence, backend, gate: Mutex::new(()), ready: AtomicBool::new(true), until: std::sync::Mutex::new(None) }
     }
 
-    /// Start fenced: a persisted fence naming another holder means this engine
-    /// is not the writer, whatever state it restarted in.
+    /// Start fenced. A hook that has just started knows no lease; the engine is
+    /// read-only until a promote or a keepalive says this node holds it.
     pub async fn init(&self) -> Result<(), HookError> {
-        let rec = self.fence.read().map_err(|e| HookError::Engine(format!("fence unreadable: {e}")))?;
-        if rec.epoch > 0 && rec.holder != self.node {
-            self.backend.fence_writes().await?;
-        }
+        self.read_fence()?;
+        self.backend.fence_writes().await?;
+        *self.until.lock().unwrap() = None;
         Ok(())
+    }
+
+    fn arm(&self, ttl_ms: Option<u64>) {
+        let ttl = Duration::from_millis(ttl_ms.unwrap_or(DEFAULT_TTL_MS).max(1));
+        *self.until.lock().unwrap() = Some(Instant::now() + ttl);
+    }
+
+    /// The dead-man switch: fence once the last keepalive's ttl has lapsed.
+    pub async fn watchdog(&self) -> Result<bool, HookError> {
+        let lapsed = matches!(*self.until.lock().unwrap(), Some(t) if Instant::now() >= t);
+        if !lapsed {
+            return Ok(false);
+        }
+        let _g = self.gate.lock().await;
+        // Re-check under the gate: a keepalive may have landed while waiting.
+        if !matches!(*self.until.lock().unwrap(), Some(t) if Instant::now() >= t) {
+            return Ok(false);
+        }
+        self.backend.fence_writes().await?;
+        *self.until.lock().unwrap() = None;
+        Ok(true)
+    }
+
+    /// Renew the writer's lease on the engine. Only the holder of the current
+    /// epoch may; a lapsed engine reopens here, and any other epoch needs a promote.
+    pub async fn keepalive(&self, call: &Call) -> Result<Position, HookError> {
+        let _g = self.gate.lock().await;
+        let rec = self.read_fence()?;
+        if call.epoch < rec.epoch {
+            return Err(HookError::Stale(format!("epoch {} is below fenced epoch {}", call.epoch, rec.epoch)));
+        }
+        if call.epoch > rec.epoch || rec.holder != call.holder || call.holder != self.node {
+            return Err(HookError::Stale(format!(
+                "epoch {} held by {:?} is not promoted here; promote first",
+                call.epoch, call.holder
+            )));
+        }
+        let was_open = self.until.lock().unwrap().is_some();
+        if !was_open {
+            self.backend.make_writable(call).await?;
+        }
+        self.arm(call.ttl_ms);
+        drop(_g);
+        self.position().await
     }
 
     pub async fn position(&self) -> Result<Position, HookError> {
@@ -145,6 +197,7 @@ impl<B: Backend> Hook<B> {
         self.fence
             .persist(FenceRecord { epoch: call.epoch, holder: call.holder.clone() })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
+        *self.until.lock().unwrap() = None;
         self.backend.fence_writes().await?;
         if let Some(addr) = call.follow.as_deref().filter(|_| call.holder != self.node) {
             self.backend.follow(addr).await?;
@@ -178,7 +231,9 @@ impl<B: Backend> Hook<B> {
         self.fence
             .persist(FenceRecord { epoch: call.epoch, holder: call.holder.clone() })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
-        self.backend.make_writable(call).await
+        self.backend.make_writable(call).await?;
+        self.arm(call.ttl_ms);
+        Ok(())
     }
 
     fn read_fence(&self) -> Result<FenceRecord, HookError> {
@@ -192,6 +247,8 @@ pub trait Api: Send + Sync {
     fn position(&self) -> BoxFut<'_, Result<Position, HookError>>;
     fn demote<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>>;
     fn promote<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>>;
+    fn keepalive<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>>;
+    fn watchdog(&self) -> BoxFut<'_, Result<bool, HookError>>;
 }
 
 impl<B: Backend> Api for Hook<B> {
@@ -207,6 +264,12 @@ impl<B: Backend> Api for Hook<B> {
     fn promote<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>> {
         Box::pin(Hook::promote(self, c))
     }
+    fn keepalive<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>> {
+        Box::pin(Hook::keepalive(self, c))
+    }
+    fn watchdog(&self) -> BoxFut<'_, Result<bool, HookError>> {
+        Box::pin(Hook::watchdog(self))
+    }
 }
 
 #[cfg(test)]
@@ -216,7 +279,7 @@ mod tests {
     use super::*;
 
     fn call(epoch: u64, holder: &str) -> Call {
-        Call { domain: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None }
+        Call { domain: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000) }
     }
 
     async fn kv_hook(node: &str, master: bool, offset: u64) -> (Hook<KvBackend>, std::sync::Arc<std::sync::Mutex<kvt::FakeKv>>, tempfile::TempDir) {
@@ -272,18 +335,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_with_a_foreign_fence_starts_fenced() {
+    async fn a_restarted_hook_fences_the_engine_until_promote_or_keepalive() {
         let d = tempfile::tempdir().unwrap();
-        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 4, holder: "evo".into() }).unwrap();
+        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 4, holder: "dgx".into() }).unwrap();
         let (addr, st) = kvt::fake(true, 10).await;
         let h = Hook::new("dgx", Fence::new(d.path().join("fence")), KvBackend::new(addr, None, 1));
         h.init().await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 99, "read-only after restart even for the recorded holder");
+        h.keepalive(&call(4, "dgx")).await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 1, "the holder's keepalive reopens it");
+    }
+
+    #[tokio::test]
+    async fn the_dead_man_switch_fences_when_keepalives_stop() {
+        let (h, st, _d) = kv_hook("evo", false, 100).await;
+        let mut c = call(7, "evo");
+        c.ttl_ms = Some(600);
+        h.promote(&c).await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!h.watchdog().await.unwrap());
+        h.keepalive(&c).await.unwrap(); // renews to now+600ms
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!h.watchdog().await.unwrap(), "still inside the renewed ttl");
+        assert_eq!(st.lock().unwrap().min_replicas, 1);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(h.watchdog().await.unwrap(), "lapsed: fenced on its own");
         assert_eq!(st.lock().unwrap().min_replicas, 99);
-        // The holder itself is not fenced by its own record.
-        let (addr2, st2) = kvt::fake(true, 10).await;
-        let h2 = Hook::new("evo", Fence::new(d.path().join("fence")), KvBackend::new(addr2, None, 1));
-        h2.init().await.unwrap();
-        assert_eq!(st2.lock().unwrap().min_replicas, 0);
+        assert!(!h.watchdog().await.unwrap(), "already fenced, nothing to do");
+    }
+
+    #[tokio::test]
+    async fn keepalive_is_refused_for_a_stale_epoch_a_foreign_holder_or_an_unpromoted_epoch() {
+        let (h, _st, _d) = kv_hook("evo", false, 100).await;
+        h.promote(&call(7, "evo")).await.unwrap();
+        assert_eq!(h.keepalive(&call(6, "evo")).await.unwrap_err().status(), 409);
+        assert_eq!(h.keepalive(&call(7, "dgx")).await.unwrap_err().status(), 409);
+        assert_eq!(h.keepalive(&call(8, "evo")).await.unwrap_err().status(), 409, "a newer epoch needs a promote");
+        h.demote(&call(9, "dgx")).await.unwrap();
+        assert_eq!(h.keepalive(&call(7, "evo")).await.unwrap_err().status(), 409, "a demoted engine cannot be renewed");
     }
 
     #[tokio::test]

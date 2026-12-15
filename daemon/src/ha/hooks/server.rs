@@ -53,7 +53,7 @@ impl HookConfig {
             "kv" => {
                 let addr = get("HANZO_HA_KV_PROBE_ADDR").or_else(|| get("HANZO_HA_KV_ADDR")).ok_or("HANZO_HA_KV_ADDR is required")?;
                 let min = get("HANZO_HA_KV_MIN_REPLICAS").map(|v| v.parse::<u32>().map_err(|e| e.to_string())).transpose()?.unwrap_or(1);
-                Ok(Arc::new(Hook::new(&self.node, fence, KvBackend::new(addr, get("HANZO_HA_KV_PASSWORD_FILE").map(PathBuf::from), min))))
+                Ok(Arc::new(Hook::new(&self.node, fence, KvBackend::new(addr, get("HANZO_HA_KV_PASSWORD_FILE").map(PathBuf::from), min).with_user(get("HANZO_HA_KV_USER")))))
             }
             "pg" => {
                 let file = get("HANZO_HA_PG_CONNINFO_FILE").ok_or("HANZO_HA_PG_CONNINFO_FILE is required")?;
@@ -89,6 +89,15 @@ pub async fn spawn_from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<
 
 pub(crate) async fn serve_on(l: TcpListener, cfg: HookConfig, api: Arc<dyn Api>) -> std::io::Result<()> {
     let cfg = Arc::new(cfg);
+    // The dead-man switch: an engine whose keepalives stopped fences itself.
+    let wd = api.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tick.tick().await;
+            let _ = wd.watchdog().await;
+        }
+    });
     loop {
         let (s, peer) = l.accept().await?;
         if !peer.ip().is_loopback() {
@@ -134,6 +143,7 @@ async fn handle(s: TcpStream, cfg: &HookConfig, api: &dyn Api) -> std::io::Resul
     let text = match status {
         200 => "OK",
         401 => "Unauthorized",
+        400 => "Bad Request",
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
@@ -167,7 +177,7 @@ async fn route(method: &str, path: &str, body: &[u8], cfg: &HookConfig, api: &dy
     };
     match (method, path) {
         ("GET", "/position") => reply(api.position().await),
-        ("POST", "/demote") | ("POST", "/promote") => {
+        ("POST", "/demote") | ("POST", "/promote") | ("POST", "/keepalive") => {
             let call: Call = match serde_json::from_slice(body) {
                 Ok(c) => c,
                 Err(e) => return (400, err(&format!("bad body: {e}"))),
@@ -175,7 +185,11 @@ async fn route(method: &str, path: &str, body: &[u8], cfg: &HookConfig, api: &dy
             if !call.domain.is_empty() && call.domain != cfg.domain {
                 return (400, err("domain does not match this hook"));
             }
-            if path == "/demote" { reply(api.demote(&call).await) } else { reply(api.promote(&call).await) }
+            match path {
+                "/demote" => reply(api.demote(&call).await),
+                "/keepalive" => reply(api.keepalive(&call).await),
+                _ => reply(api.promote(&call).await),
+            }
         }
         _ => (404, err("not found")),
     }
