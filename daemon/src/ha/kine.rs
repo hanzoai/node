@@ -69,6 +69,15 @@ async fn bind_reuseaddr(listen_addr: &str) -> Result<TcpListener, String> {
         .map_err(|e| format!("listen {listen_addr}: {e}"))
 }
 
+/// A client that proved the read-only role may not change anything.
+fn require_rw<T>(req: &Request<T>) -> Result<(), Status> {
+    use crate::ha::raft::kinetls::{ConnRole, Role};
+    match req.extensions().get::<ConnRole>() {
+        Some(ConnRole(Role::Ro(_))) => Err(Status::permission_denied("read-only client")),
+        _ => Ok(()),
+    }
+}
+
 /// Anti-amplification pacing for `Unavailable` (`etcdserver: no leader`) errors:
 /// adds a jittered 75..150ms delay before returning Unavailable so etcd/k3s
 /// retry loops cannot amplify a transient quorum loss into a host CPU storm.
@@ -150,6 +159,55 @@ impl KineAdapter {
             grpc_addr,
             shutdown_tx: StdMutex::new(Some(shutdown_tx)),
             grpc_task,
+            accept_task: None,
+            metrics_task,
+        })
+    }
+}
+
+impl KineAdapter {
+    /// As `serve`, on a TLS listener: only a client certificate with a role
+    /// reaches the gRPC server, and a read-only role cannot write.
+    pub async fn serve_tls(
+        self: Arc<Self>,
+        listen_addr: &str,
+        metrics_addr: &str,
+        tls: Arc<crate::ha::raft::kinetls::ClientTls>,
+    ) -> Result<KineServerHandle, String> {
+        let ln = bind_reuseaddr(listen_addr).await.map_err(|e| format!("kine grpc {e}"))?;
+        let grpc_addr = ln.local_addr().map_err(|e| format!("kine grpc local_addr: {e}"))?;
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let (rx, accept_task) = crate::ha::raft::kinetls::incoming(ln, tls);
+        let router = tonic::transport::Server::builder()
+            .tcp_nodelay(true)
+            .http2_adaptive_window(Some(true))
+            .http2_keepalive_interval(Some(Duration::from_secs(30)))
+            .http2_keepalive_timeout(Some(Duration::from_secs(20)))
+            .add_service(KvServer::new(Arc::clone(&self)))
+            .add_service(WatchServer::new(Arc::clone(&self)))
+            .add_service(LeaseServer::new(Arc::clone(&self)))
+            .add_service(MaintenanceServer::new(Arc::clone(&self)))
+            .add_service(ClusterServer::new(Arc::clone(&self)))
+            .add_service(GrpcHealthServer::new(Arc::clone(&self)));
+        let grpc_task = tokio::spawn(async move {
+            let _ = router
+                .serve_with_incoming_shutdown(ReceiverStream::new(rx), async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+        let metrics_task = if !metrics_addr.is_empty() && metrics_addr != "0" {
+            let mln = bind_reuseaddr(metrics_addr).await.map_err(|e| format!("kine metrics {e}"))?;
+            let backend = Arc::clone(&self.backend);
+            Some(tokio::spawn(async move { serve_metrics_http(mln, backend).await }))
+        } else {
+            None
+        };
+        Ok(KineServerHandle {
+            grpc_addr,
+            shutdown_tx: StdMutex::new(Some(shutdown_tx)),
+            grpc_task,
+            accept_task: Some(accept_task),
             metrics_task,
         })
     }
@@ -159,6 +217,7 @@ pub struct KineServerHandle {
     pub grpc_addr: SocketAddr,
     shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
     grpc_task: JoinHandle<()>,
+    accept_task: Option<JoinHandle<()>>,
     metrics_task: Option<JoinHandle<()>>,
 }
 
@@ -166,6 +225,9 @@ impl KineServerHandle {
     pub async fn stop(self) {
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
+        }
+        if let Some(at) = self.accept_task {
+            at.abort();
         }
         if let Some(mt) = self.metrics_task {
             mt.abort();
@@ -675,6 +737,7 @@ impl KvService for KineAdapter {
     }
 
     async fn put(&self, req: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
+        require_rw(&req)?;
         pace_unavailable(self.put_inner(req.into_inner()).await).await
     }
 
@@ -686,6 +749,7 @@ impl KvService for KineAdapter {
     }
 
     async fn txn(&self, req: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
+        require_rw(&req)?;
         pace_unavailable(self.txn_inner(req.into_inner()).await).await
     }
 
@@ -693,6 +757,7 @@ impl KvService for KineAdapter {
         &self,
         req: Request<CompactionRequest>,
     ) -> Result<Response<CompactionResponse>, Status> {
+        require_rw(&req)?;
         let r = req.into_inner();
         let rev = pace_unavailable(
             self.backend

@@ -82,6 +82,8 @@ wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs
 ksni = "0.3"
 
 [dev-dependencies]
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"
 ring = "0.17"
