@@ -761,6 +761,12 @@ impl MvccStore {
         }
     }
 
+    /// The full state, consistent at one revision.
+    pub fn snapshot(&self) -> SnapshotData {
+        let inner = self.inner.read().unwrap();
+        self.build_snapshot_locked(&inner)
+    }
+
     pub fn sync_payload(&self, from_rev: i64, force_snapshot: bool) -> SyncResp {
         let inner = self.inner.read().unwrap();
         let cur_rev = self.current_revision.load(Ordering::Acquire);

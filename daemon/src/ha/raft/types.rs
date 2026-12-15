@@ -1,5 +1,6 @@
 //! Commands, replies and the openraft type configuration.
 
+use crate::ha::backend::BatchOp;
 use serde::{Deserialize, Serialize};
 
 /// A key-value pair as the state machine stores and replies with it.
@@ -23,7 +24,10 @@ pub enum Op {
     Delete { key: String, revision: i64 },
     Compact { revision: i64 },
     /// Entries committed together or not at all.
-    Batch(Vec<Op>),
+    Batch(Vec<BatchOp>),
+    /// Creates the sender's session. Requests from a client with no session
+    /// are refused unexecuted (SPEC 8.2).
+    Register,
     /// Writer lease, SPEC 10.2: succeeds iff the lease is vacant or its expiry
     /// is at or before the entry timestamp. Increments the epoch by one.
     Acquire { name: String, holder: String, ttl_ms: u64 },
@@ -64,6 +68,7 @@ pub enum Reply {
     /// A lease operation. `ok` false means the precondition did not hold and
     /// nothing changed; `epoch` and `holder` are the lease after the entry.
     Lease { ok: bool, epoch: u64, holder: Option<String> },
+    Registered,
     KeyExists,
     Compacted_ { compact_revision: i64 },
     FutureRev,
@@ -82,6 +87,10 @@ openraft::declare_raft_types!(
     pub TypeConfig:
         D = Command,
         R = Reply,
+        Node = openraft::EmptyNode,
+        // Standard Raft: one vote per term, so one leader per term (SPEC I1).
+        // The default "adv" id lets several leaders share a term.
+        LeaderId = openraft::impls::leader_id_std::LeaderId<Self::Term, Self::NodeId>,
 );
 
 pub type RaftNodeId = u64;

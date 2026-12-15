@@ -7,4 +7,7 @@
 
 mod keys;
 pub mod log;
+pub mod machine;
+pub mod net;
+pub mod node;
 pub mod types;
