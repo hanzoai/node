@@ -3,6 +3,15 @@
 # public, so cargo fetches over https with the git CLI and no inherited
 # workstation rewrite or ssh agent. The config is private to the job and is
 # removed with it; the runner's own ~/.gitconfig is never written.
+# A runner pod ships no Rust. Fetch the stable toolchain once per job, minimal
+# profile, when neither cargo nor a rustup home is already there.
+if ! command -v cargo >/dev/null 2>&1; then
+  export CARGO_HOME="${CARGO_HOME:-${RUNNER_TEMP:-/tmp}/cargo}" RUSTUP_HOME="${RUSTUP_HOME:-${RUNNER_TEMP:-/tmp}/rustup}"
+  if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+    curl -fsSL --proto '=https' --tlsv1.2 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path >/dev/null
+  fi
+  export PATH="$CARGO_HOME/bin:$PATH"
+fi
 cfg=$(mktemp "${RUNNER_TEMP:-/tmp}/hanzo-node-git.XXXXXX")
 export GIT_CONFIG_GLOBAL="$cfg" GIT_CONFIG_NOSYSTEM=1
 export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_TERMINAL_PROMPT=0
