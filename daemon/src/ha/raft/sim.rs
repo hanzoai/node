@@ -126,6 +126,29 @@ impl Cluster {
         c
     }
 
+    /// Boot members from directories `m<id>` under `root` that already hold data.
+    pub async fn from_dirs(ids: &[u64], root: tempfile::TempDir) -> Self {
+        let net = Arc::new(SimNet {
+            nodes: Mutex::new(HashMap::new()),
+            faults: Mutex::new(Faults::default()),
+            delivered: AtomicU64::new(0),
+        });
+        let mut c = Self {
+            net,
+            members: ids
+                .iter()
+                .map(|id| Member { id: *id, dir: root.path().join(format!("m{id}")), node: None, store: None })
+                .collect(),
+            ids: ids.to_vec(),
+            _root: root,
+            down: AtomicBool::new(false),
+        };
+        for id in ids.to_vec() {
+            c.boot(id).await;
+        }
+        c
+    }
+
     fn idx(&self, id: u64) -> usize {
         self.members.iter().position(|m| m.id == id).expect("member")
     }

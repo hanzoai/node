@@ -727,3 +727,89 @@ mod swarm {
         }
     }
 }
+
+/// Migration seed: an existing store becomes a Raft member without losing or
+/// renumbering anything, and the tool writes nothing unless told to.
+mod seed {
+    use super::super::keys;
+    use super::super::node::Node;
+    use super::super::seed;
+    use super::super::sim::{fast, Cluster};
+    use super::super::types::{Op, Reply};
+    use crate::ha::store::MvccStore;
+    use std::sync::Arc;
+
+    fn legacy(dir: &std::path::Path, n: usize) {
+        let s = MvccStore::open(dir, true).unwrap();
+        for i in 0..n {
+            let (rec, _, _) = s.prepare_create(1, &format!("/old/{i}"), vec![i as u8], 0).unwrap();
+            s.commit_records(&[rec]).unwrap();
+        }
+        s.close().unwrap();
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn seed_is_a_dry_run_unless_applied_and_demands_the_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        legacy(dir.path(), 5);
+        let d = dir.path().to_str().unwrap();
+        assert_eq!(seed::run(&s(&["--dir", d, "--members", "1,2,3"])), 0);
+        {
+            let st = MvccStore::open(dir.path(), true).unwrap();
+            assert!(st.wal().raft_get(keys::APPLIED).unwrap().is_none(), "dry run wrote");
+            st.close().unwrap();
+        }
+        assert_eq!(seed::run(&s(&["--dir", d, "--members", "1,2,3", "--apply"])), 2);
+        assert_eq!(
+            seed::run(&s(&["--dir", d, "--members", "1,2,3", "--apply", "--expect-digest", "deadbeef"])),
+            1
+        );
+        let (st, r) = seed::inspect(dir.path()).unwrap();
+        st.close().unwrap();
+        let hex = format!("{:x}", r.digest);
+        assert_eq!(seed::run(&s(&["--dir", d, "--members", "1,2", "--apply", "--expect-digest", &hex])), 2);
+        assert_eq!(seed::run(&s(&["--dir", d, "--members", "1,2,3", "--apply", "--expect-digest", &hex])), 0);
+        // Seeding twice is refused.
+        assert_eq!(seed::run(&s(&["--dir", d, "--members", "1,2,3", "--apply", "--expect-digest", &hex])), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn seeded_stores_form_a_cluster_that_keeps_every_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let mut digests = Vec::new();
+        for id in [1u64, 2, 3] {
+            let d = root.path().join(format!("m{id}"));
+            legacy(&d, 12);
+            let (st, r) = seed::inspect(&d).unwrap();
+            st.close().unwrap();
+            digests.push(r.digest);
+        }
+        assert!(digests.windows(2).all(|w| w[0] == w[1]), "identical data must digest identically");
+        let hex = format!("{:x}", digests[0]);
+        for id in [1u64, 2, 3] {
+            let d = root.path().join(format!("m{id}"));
+            let args = s(&["--dir", d.to_str().unwrap(), "--members", "1,2,3", "--apply", "--expect-digest", &hex]);
+            assert_eq!(seed::run(&args), 0);
+        }
+        // Boot the three seeded stores as a cluster.
+        let net = Arc::new(());
+        let _ = net;
+        let mut c = Cluster::from_dirs(&[1, 2, 3], root).await;
+        let l = c.leader().await;
+        for id in c.live() {
+            assert_eq!(c.revision(id), 12, "seeding renumbered or lost revisions on {id}");
+        }
+        let r = c.node(l).propose(Op::Create { key: "/new".into(), value: b"n".to_vec(), lease: 0 }).await.unwrap();
+        assert_eq!(r, Reply::Created { revision: 13 });
+        c.settle().await;
+        c.assert_converged();
+        c.crash(l).await;
+        c.leader().await;
+        let _ = fast;
+        let _ = Node::start;
+    }
+}

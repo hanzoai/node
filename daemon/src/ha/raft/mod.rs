@@ -11,6 +11,7 @@ pub mod log;
 pub mod machine;
 pub mod net;
 pub mod node;
+pub mod seed;
 pub mod tcp;
 pub mod tls;
 pub mod types;

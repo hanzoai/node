@@ -46,9 +46,9 @@ pub struct Lease {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Applied {
-    last_applied: Option<LogIdOf<TypeConfig>>,
-    membership: StoredMembershipOf<TypeConfig>,
+pub(super) struct Applied {
+    pub(super) last_applied: Option<LogIdOf<TypeConfig>>,
+    pub(super) membership: StoredMembershipOf<TypeConfig>,
 }
 
 struct State {

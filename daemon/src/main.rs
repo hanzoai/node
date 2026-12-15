@@ -198,6 +198,10 @@ fn main() -> ExitCode {
             println!("{report:#}");
             return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
         }
+        Some("ha-seed") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(ha::raft::seed::run(&rest) as u8);
+        }
         Some("install") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             return ExitCode::from(service::run_install(&rest) as u8);
