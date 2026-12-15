@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::io::BufReader;
@@ -49,7 +49,7 @@ pub const HEALTH_KEY: &str = "/registry/health";
 pub const HEALTH_VAL: &[u8] = br#"{"health":"true"}"#;
 
 /// Most writes one group commit takes; the rest wait for the next.
-const GROUP_MAX: usize = 256;
+const GROUP_MAX: usize = 1;
 
 struct GroupSlot {
     op: GroupOp,
@@ -568,6 +568,15 @@ pub struct QuasarBackend {
     /// Writes waiting for the next group commit.
     group: StdMutex<Vec<GroupSlot>>,
     group_max: std::sync::atomic::AtomicUsize,
+    /// When each member was first seen behind the most advanced one; cleared
+    /// when it catches up. A member behind for a lease timeout is not elected.
+    lag: StdMutex<HashMap<String, Instant>>,
+    /// Members that took a write and could not commit it: consecutive
+    /// failures, and until when the member is passed over for the role.
+    serving: StdMutex<HashMap<String, (u32, Option<Instant>)>>,
+    /// The last reason this node could not become a synced writer.
+    sync_error: StdMutex<String>,
+    sync_failures: AtomicU64,
     sync_mu: AsyncMutex<()>,
     probe_mu: AsyncMutex<()>,
     peer_rep_sem: HashMap<String, Arc<Semaphore>>,
@@ -651,6 +660,10 @@ impl QuasarBackend {
             inflight: StdMutex::new(None),
             group: StdMutex::new(Vec::new()),
             group_max: std::sync::atomic::AtomicUsize::new(GROUP_MAX),
+            lag: StdMutex::new(HashMap::new()),
+            serving: StdMutex::new(HashMap::new()),
+            sync_error: StdMutex::new(String::new()),
+            sync_failures: AtomicU64::new(0),
             sync_mu: AsyncMutex::new(()),
             probe_mu: AsyncMutex::new(()),
             peer_rep_sem,
@@ -751,7 +764,8 @@ impl QuasarBackend {
             ids.push(self.cfg.node_id.clone());
         }
         ids.sort();
-        let writer_id = ids[0].clone();
+        let electable = self.electable(&st, &ids, now);
+        let writer_id = electable[0].clone();
         let writer_addr = st
             .alive
             .get(&writer_id)
@@ -761,6 +775,99 @@ impl QuasarBackend {
             .unwrap_or_default();
         let has_quorum = ids.len() >= self.cfg.quorum;
         (has_quorum, writer_id, writer_addr, st.term, ids)
+    }
+
+    /// The members the group will elect writer from. A member that stays
+    /// behind the most advanced one for a lease timeout is left out: it cannot
+    /// serve a write it has not yet applied, and its heartbeat alone must not
+    /// keep the role (a writer that rejoined behind otherwise holds the whole
+    /// group, because it is alive and has the lowest id). It is electable again
+    /// once it has caught up. Everyone applies the same rule to the same
+    /// heartbeats, so the choice agrees across members.
+    fn electable(&self, st: &ClusterState, ids: &[String], now: Instant) -> Vec<String> {
+        let rev = |id: &String| {
+            if *id == self.cfg.node_id {
+                self.store.current_revision()
+            } else {
+                st.alive.get(id).map_or(0, |p| p.revision)
+            }
+        };
+        let top = ids.iter().map(rev).max().unwrap_or(0);
+        let serving = self.serving.lock().unwrap();
+        let mut lag = self.lag.lock().unwrap();
+        lag.retain(|id, _| ids.contains(id));
+        for id in ids {
+            if rev(id) < top {
+                lag.entry(id.clone()).or_insert(now);
+            } else {
+                lag.remove(id);
+            }
+        }
+        let ok: Vec<String> = ids
+            .iter()
+            .filter(|id| lag.get(*id).is_none_or(|t| now.duration_since(*t) <= self.cfg.lease_timeout))
+            .filter(|id| serving.get(*id).and_then(|(_, until)| *until).is_none_or(|u| now >= u))
+            .cloned()
+            .collect();
+        if ok.is_empty() {
+            ids.to_vec()
+        } else {
+            ok
+        }
+    }
+
+    /// A write handed to `id` did not commit. Two in a row and it is passed
+    /// over for the role for a lease timeout: a member that can be heard but
+    /// cannot commit (a half-open link, a stalled disk) must not hold the
+    /// group by being alive and lowest-id. Its next success restores it.
+    fn depose(&self, id: &str) {
+        let mut m = self.serving.lock().unwrap();
+        let e = m.entry(id.to_string()).or_insert((0, None));
+        e.0 = e.0.saturating_add(1);
+        if e.0 >= 2 && e.1.is_none_or(|u| Instant::now() >= u) {
+            e.1 = Some(Instant::now() + self.cfg.lease_timeout);
+            eprintln!(
+                "quasar {}: {id} passed over as writer for {:?}: {} writes in a row did not commit",
+                self.cfg.node_id, self.cfg.lease_timeout, e.0
+            );
+        }
+    }
+
+    fn served(&self, id: &str) {
+        let mut m = self.serving.lock().unwrap();
+        if m.get(id).is_some_and(|e| e.0 != 0) {
+            m.remove(id);
+        }
+    }
+
+    fn lagging(&self) -> Vec<String> {
+        let now = Instant::now();
+        let mut v: Vec<String> = self
+            .lag
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, t)| now.duration_since(**t) > self.cfg.lease_timeout)
+            .map(|(id, _)| id.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Records why this node could not become a synced writer, so the reason is
+    /// readable from the health endpoint and the metrics.
+    fn note_sync(&self, reason: Option<String>) {
+        match reason {
+            Some(r) => {
+                self.sync_failures.fetch_add(1, Ordering::Relaxed);
+                let mut cur = self.sync_error.lock().unwrap();
+                if *cur != r {
+                    eprintln!("quasar {}: {r}", self.cfg.node_id);
+                }
+                *cur = r;
+            }
+            None => self.sync_error.lock().unwrap().clear(),
+        }
     }
 
     /// The next term this node may claim above `seen`. Terms are partitioned
@@ -860,6 +967,10 @@ impl QuasarBackend {
         let raised_term = {
             let mut st = self.state.write().unwrap();
             let raised = if msg.term > st.term {
+                eprintln!(
+                    "quasar {}: term {} -> {} adopted from {} (heartbeat)",
+                    self.cfg.node_id, st.term, msg.term, msg.node_id
+                );
                 st.term = msg.term;
                 self.store.set_term(msg.term);
                 Some(msg.term)
@@ -1032,6 +1143,14 @@ impl QuasarBackend {
                 );
                 st.current_writer = new_writer.clone();
                 if new_writer == self.cfg.node_id && alive_ids.len() >= self.cfg.quorum {
+                    eprintln!(
+                        "quasar {}: term {} -> {} claimed (now writer, {} alive, seen max {})",
+                        self.cfg.node_id,
+                        st.term,
+                        self.next_term(max_term),
+                        alive_ids.len(),
+                        max_term
+                    );
                     st.term = self.next_term(max_term);
                     self.store.set_term(st.term);
                     st.writer_synced_term = 0;
@@ -1224,16 +1343,37 @@ impl QuasarBackend {
         };
 
         if alive_count < self.cfg.quorum {
+            self.note_sync(Some(format!(
+                "cannot become writer: {alive_count} of {} members seen alive, {} needed",
+                self.cfg.peers.len().max(self.cfg.quorum),
+                self.cfg.quorum
+            )));
             return Err(BackendError::NoLeader);
         }
 
         if let Some((bp, force_snap)) = best_peer {
-            self.catch_up_from(&bp.addr, bp.revision, force_snap).await?;
+            if let Err(e) = self.catch_up_from(&bp.addr, bp.revision, force_snap).await {
+                self.note_sync(Some(format!(
+                    "cannot become writer: catch-up from {} (revision {}, local {}) failed: {e}",
+                    bp.id,
+                    bp.revision,
+                    self.store.current_revision()
+                )));
+                return Err(e);
+            }
         }
+        self.note_sync(None);
 
         let new_term = {
             let mut st = self.state.write().unwrap();
             if max_term >= st.term {
+                eprintln!(
+                    "quasar {}: term {} -> {} claimed (writer sync, seen max {})",
+                    self.cfg.node_id,
+                    st.term,
+                    self.next_term(max_term),
+                    max_term
+                );
                 st.term = self.next_term(max_term);
             } else if st.term == 0 {
                 st.term = 1;
@@ -1896,16 +2036,25 @@ impl QuasarBackend {
         };
         let term = match self.ensure_writer_synced().await {
             Ok(t) => t,
-            Err(e) => return fail_all(batch, e),
+            Err(e) => {
+                return fail_all(batch, e);
+            }
         };
         let ops: Vec<GroupOp> = batch.iter().map(|s| s.op.clone()).collect();
         let (records, prev_rev, prev_term, results) = self.store.prepare_group(term, &ops);
-        let replicated = if records.is_empty() {
+        let records_empty = records.is_empty();
+        let replicated = if records_empty {
             Ok(())
         } else {
             self.replicate_batch_to_quorum(term, prev_rev, prev_term, records)
                 .await
         };
+        if !records_empty {
+            match &replicated {
+                Ok(()) => self.served(&self.cfg.node_id),
+                Err(_) => {}
+            }
+        }
         for (slot, result) in batch.into_iter().zip(results) {
             let out = match (&replicated, result) {
                 // A write that changed nothing needs no quorum.
@@ -1968,12 +2117,14 @@ impl QuasarBackend {
                     .await
                 {
                     Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                        self.served(&writer_id);
                         if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
                             return Err(err);
                         }
                         return Ok(resp.rev);
                     }
                     _ => {
+                        self.depose(&writer_id);
                         self.wait_retry().await?;
                         continue;
                     }
@@ -2053,12 +2204,14 @@ impl QuasarBackend {
                     .await
                 {
                     Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                        self.served(&writer_id);
                         if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
                             return Err(err);
                         }
                         return Ok((resp.rev, resp.kv, resp.ok));
                     }
                     _ => {
+                        self.depose(&writer_id);
                         self.wait_retry().await?;
                         continue;
                     }
@@ -2136,12 +2289,14 @@ impl QuasarBackend {
                     .await
                 {
                     Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                        self.served(&writer_id);
                         if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
                             return Err(err);
                         }
                         return Ok((resp.rev, resp.kv, resp.ok));
                     }
                     _ => {
+                        self.depose(&writer_id);
                         self.wait_retry().await?;
                         continue;
                     }
@@ -2211,12 +2366,14 @@ impl QuasarBackend {
                     .await
                 {
                     Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                        self.served(&writer_id);
                         if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
                             return Err(err);
                         }
                         return Ok(resp.rev);
                     }
                     _ => {
+                        self.depose(&writer_id);
                         self.wait_retry().await?;
                         continue;
                     }
@@ -2302,12 +2459,14 @@ impl QuasarBackend {
                     .await
                 {
                     Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                        self.served(&writer_id);
                         if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
                             return Err(err);
                         }
                         return Ok((resp.rev, resp.ok));
                     }
                     _ => {
+                        self.depose(&writer_id);
                         self.wait_retry().await?;
                         continue;
                     }
@@ -3383,6 +3542,9 @@ impl StorageBackend for Arc<QuasarBackend> {
             compact_revision,
             alive_peers,
             db_size: self.store.db_size(),
+            last_sync_error: self.sync_error.lock().unwrap().clone(),
+            sync_failures: self.sync_failures.load(Ordering::Relaxed),
+            lagging: self.lagging(),
         }
     }
 }

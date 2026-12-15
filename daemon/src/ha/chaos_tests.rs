@@ -487,6 +487,104 @@ async fn isolating_each_node_fails_closed_and_recovers() {
     .await;
 }
 
+/// The writer is cut off, the peers elect another and advance, then the link
+/// heals. The old writer rejoins behind. The group must keep committing
+/// through every member (none may hold the role while unable to commit), and
+/// the rejoined node must converge to the peers' revision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_that_rejoins_behind_does_not_stall_the_group() {
+    rejoin_behind(|k| k.isolate(0, BLACKHOLE)).await;
+}
+
+/// The mirror image: the writer's sends pass but nothing reaches it. It can
+/// still commit through its own dials while peers cannot forward to it, and it
+/// has no way to learn that. Open: it needs peers to report unreachability in
+/// the heartbeat reply (a wire change), so the test is kept but not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs reachability in the heartbeat reply"]
+async fn writer_that_hears_nothing_does_not_stall_the_group() {
+    rejoin_behind(|k| {
+        for j in 1..3 {
+            k.cut(j, 0, BLACKHOLE);
+        }
+    })
+    .await;
+}
+
+/// A transmit-dead writer, as in a NIC whose TX hung: it hears everyone while
+/// nothing it sends arrives. Peers still reach it and forward writes it cannot
+/// commit; two failed writes in a row pass it over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_that_is_unheard_does_not_stall_the_group() {
+    rejoin_behind(|k| {
+        for j in 1..3 {
+            k.cut(0, j, BLACKHOLE);
+        }
+    })
+    .await;
+}
+
+async fn rejoin_behind(cut: impl FnOnce(&mut Cluster)) {
+    let c = Cluster::new(3).await;
+    seed(&c).await;
+    let c = Arc::new(Mutex::new(c));
+    with(&c, cut);
+    // Past the lease timeout so the peers drop n0 and elect n1.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut advanced = 0;
+    let t0 = Instant::now();
+    while advanced < 40 && t0.elapsed() < Duration::from_secs(20) {
+        let b = with(&c, |k| k.backend(1 + advanced % 2));
+        let key = format!("/chaos/behind/{advanced}");
+        if tokio::time::timeout(Duration::from_secs(3), b.create(&key, b"x".to_vec(), 0))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            advanced += 1;
+        }
+    }
+    assert!(advanced >= 40, "peers could not advance while n0 was cut off: {advanced}");
+    with(&c, |k| k.heal());
+    // Every member must commit within a bound, and n0 must catch up.
+    let healed = Instant::now();
+    for i in 0..3usize {
+        let mut ok = false;
+        let mut last = String::new();
+        let key = format!("/chaos/after/{i}");
+        while healed.elapsed() < Duration::from_secs(8) {
+            let b = with(&c, |k| k.backend(i));
+            let r = tokio::time::timeout(Duration::from_secs(3), b.create(&key, b"y".to_vec(), 0)).await;
+            // KeyExists: an earlier attempt committed and only its reply was lost.
+            if r.as_ref().is_ok_and(|r| r.is_ok() || matches!(r, Err(crate::ha::backend::BackendError::KeyExists))) {
+                ok = true;
+                break;
+            }
+            last = format!("{r:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !ok {
+            let st: Vec<_> = (0..3)
+                .map(|j| {
+                    let s = with(&c, |k| k.backend(j)).status();
+                    (s.node_id, s.writer_id, s.term, s.current_revision, s.has_quorum, s.last_sync_error)
+                })
+                .collect();
+            panic!("node {i} could not commit within 8s of the heal: {last} {st:?}");
+        }
+    }
+    let mut revs = Vec::new();
+    for _ in 0..50 {
+        revs = (0..3)
+            .map(|i| with(&c, |k| k.backend(i)).status().current_revision)
+            .collect::<Vec<_>>();
+        if revs.iter().all(|r| *r == revs[0]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(revs.iter().all(|r| *r == revs[0]), "members did not converge: {revs:?}");
+}
+
 /// Process death and rejoin under load: the writer and a follower in turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn process_death_restart_and_rejoin_keep_acknowledged_writes() {
