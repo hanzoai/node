@@ -847,11 +847,14 @@ impl MeshFabric {
         for (c, _) in &live_cards {
             cluster_free = cluster_free.saturating_add(c.free_disk_bytes);
             cluster_total = cluster_total.saturating_add(c.total_disk_bytes);
+            // Only count nodes actively advertising an S3 service as writable S3 racks.
+            // Counting non-S3 mesh peers caused a standalone lab node to boot with
+            // `-master.defaultReplication=020` when 0 other S3 peers existed.
             let node_writable = c
                 .s3
                 .as_ref()
                 .map(|s| s.writable && s.free_bytes >= c.min_free_bytes)
-                .unwrap_or(c.free_disk_bytes >= c.min_free_bytes);
+                .unwrap_or(false);
             if node_writable {
                 writable_racks.insert(c.rack.clone());
             }
@@ -1317,5 +1320,30 @@ mod tests {
         // 92% -> exits Warning cleanly
         let d = pol.evaluate(total * 80 / 1000, total, c.tier, None, now + 180.0);
         assert_eq!(d.tier, StoragePressureTier::Elevate);
+    }
+
+    #[tokio::test]
+    async fn non_s3_mesh_peers_do_not_inflate_s3_replication_policy() {
+        let lab = test_fabric("isis", Some("shared-pq-key".into()), 1024);
+        let peer1 = test_fabric("dgx", Some("shared-pq-key".into()), 1024);
+        let peer2 = test_fabric("evo", Some("shared-pq-key".into()), 1024);
+        // Only `lab` advertises S3; peer1/peer2 are non-S3 mesh members.
+        lab.set_local_s3(Some(S3NodeAdvertise {
+            gateway_addr: "127.0.0.1:18333".into(),
+            master_addr: Some("127.0.0.1:19333".into()),
+            filer_addr: Some("127.0.0.1:18888".into()),
+            volume_addr: Some("127.0.0.1:19334".into()),
+            writable: true,
+            free_bytes: 500 * 1024 * 1024 * 1024,
+            total_bytes: 1000 * 1024 * 1024 * 1024,
+            recommended_volumes: 32,
+        }));
+        assert!(lab.ingest_card(peer1.self_card(), Some(1.0)));
+        assert!(lab.ingest_card(peer2.self_card(), Some(2.0)));
+        let plan = lab.placement_plan();
+        assert_eq!(plan.healthy_nodes, 3);
+        assert_eq!(plan.writable_racks, 1);
+        assert_eq!(plan.replication_policy, "000");
+        assert_eq!(plan.replication_copies, 1);
     }
 }
