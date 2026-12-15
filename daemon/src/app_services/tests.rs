@@ -67,6 +67,7 @@ fn build_daemon_with(apps: Arc<AppServices>) -> Daemon {
         verifier: Arc::new(Verifier::new("https://hanzo.ai".into())),
         engine: Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}")))),
         apps,
+        events: crate::events::StateBus::detached(),
     }
 }
 
