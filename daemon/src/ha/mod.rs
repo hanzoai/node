@@ -14,6 +14,7 @@ pub mod keeper_adapter;
 pub mod kine;
 pub mod lease_coordinator;
 pub mod quasar_bft;
+pub mod raft;
 pub mod state_ledger;
 pub mod store;
 pub mod zapdb_store;
