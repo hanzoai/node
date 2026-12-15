@@ -18,6 +18,8 @@ const PROBE_KEY: &str = "hanzo:fence_probe";
 pub struct KvBackend {
     pub addr: String,
     pub password_file: Option<PathBuf>,
+    /// ACL user for `AUTH <user> <password>`; none means the legacy single-argument form.
+    pub user: Option<String>,
     /// min-replicas-to-write once writable (the engine's own durability floor).
     pub min_replicas: u32,
     pub timeout: Duration,
@@ -34,7 +36,12 @@ enum Resp {
 
 impl KvBackend {
     pub fn new(addr: impl Into<String>, password_file: Option<PathBuf>, min_replicas: u32) -> Self {
-        KvBackend { addr: addr.into(), password_file, min_replicas, timeout: Duration::from_secs(5) }
+        KvBackend { addr: addr.into(), password_file, user: None, min_replicas, timeout: Duration::from_secs(5) }
+    }
+
+    pub fn with_user(mut self, user: Option<String>) -> Self {
+        self.user = user.filter(|u| !u.is_empty());
+        self
     }
 
     async fn run(&self, cmds: &[Vec<&str>]) -> Result<Vec<Resp>, HookError> {
@@ -44,7 +51,11 @@ impl KvBackend {
             let mut r = BufReader::new(r);
             if let Some(p) = &self.password_file {
                 let pw = tokio::fs::read_to_string(p).await?;
-                w.write_all(&encode(&["AUTH", pw.trim()])).await?;
+                let auth = match &self.user {
+                    Some(u) => encode(&["AUTH", u, pw.trim()]),
+                    None => encode(&["AUTH", pw.trim()]),
+                };
+                w.write_all(&auth).await?;
                 if !matches!(read_resp(&mut r).await?, Resp::Simple(_)) {
                     return Err(std::io::Error::other("AUTH refused"));
                 }
