@@ -56,6 +56,7 @@ mod research;
 mod routes;
 mod runtimes;
 mod service;
+mod services;
 mod socket;
 mod storage;
 mod sync;
@@ -370,6 +371,7 @@ async fn run() -> std::io::Result<()> {
     let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
     let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone());
     let apps_sub = Arc::new(app_services::AppServices::new());
+    let services_sub = services::ServicesManager::from_config(&config());
 
     let subs: Vec<Arc<dyn table::Subsystem>> = vec![
         Arc::new(routes::Platform {
@@ -403,6 +405,7 @@ async fn run() -> std::io::Result<()> {
         Arc::new(computer::Computer::new()),
         apps_sub.clone(),
         Arc::new(app_services::McpSub::new(apps_sub.clone())),
+        services_sub.clone(),
         lifecycle_sub,
         Arc::new(cloud::Cloud::new(pins.clone(), upstream)),
         dev_sub,
@@ -500,6 +503,7 @@ async fn run() -> std::io::Result<()> {
     let _ = mesh_fabric.spawn_background().await;
     storage_core.spawn_watcher();
     sync_core.spawn_background();
+    services_sub.spawn_all();
     let tray_handle =
         tray::maybe_spawn(http.clone(), engine.clone(), events_bus.clone(), tasks_worker.physical());
 
@@ -531,7 +535,8 @@ async fn run() -> std::io::Result<()> {
     sync_core.stop();
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        services_sub.stop_all().await;
         ha_sub.stop_embedded().await;
         table.stop_all().await;
         engine.unload().await;

@@ -46,6 +46,8 @@ mod reconcile;
 mod research;
 mod routes;
 mod runtimes;
+#[allow(dead_code)]
+mod services;
 mod socket;
 mod storage;
 mod sync;

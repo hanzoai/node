@@ -152,6 +152,7 @@ impl Table {
             "computer",
             "apps",
             "mcp",
+            "services",
         ];
 
         let mut violations = Vec::new();
