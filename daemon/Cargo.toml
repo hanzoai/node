@@ -20,6 +20,13 @@ path = "src/main.rs"
 default = []
 # Compile the Hanzo validator (`hanzo-chain` / `lux-node`) directly into the single `hanzod` binary.
 embedded-chain = ["dep:hanzo-chain"]
+# Compile `hanzo-engine` (`hanzo-cli` / `hanzo-server-core`) directly into the single `hanzod` binary
+# so inference runs in-process without needing an external `hanzo-engine` binary.
+embedded-engine = ["dep:hanzo-cli"]
+embedded-engine-metal = ["embedded-engine", "hanzo-cli/metal", "hanzo-cli/accelerate"]
+embedded-engine-cuda = ["embedded-engine", "hanzo-cli/cuda-full"]
+embedded-engine-rocm = ["embedded-engine", "hanzo-cli/rocm"]
+embedded-engine-vulkan = ["embedded-engine", "hanzo-cli/vulkan"]
 
 [dependencies]
 # Who the machine is: the CLI's identity store, shared by crate, not by copy.
@@ -41,6 +48,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # The /v1/chain route, opt-in custody of hanzo-chain (or embedded self-exec when `embedded-chain` is enabled).
 steward = { path = "../chain/steward" }
 hanzo-chain = { path = "../chain", optional = true }
+# In-process Hanzo inference engine (opt-in via `--features embedded-engine*`).
+hanzo-cli = { git = "https://github.com/hanzoai/engine", rev = "ad41347e4b985716f717edfeb20e4fa5b14473b9", optional = true }
 # ZAP-HTTP frames and the router envelope.
 zaphttp = { path = "../zap" }
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "process", "signal", "time", "sync", "macros"] }
