@@ -151,16 +151,24 @@ fn status_line(s: u16) -> &'static str {
         202 => "202 Accepted",
         204 => "204 No Content",
         302 => "302 Found",
+        304 => "304 Not Modified",
         400 => "400 Bad Request",
         401 => "401 Unauthorized",
         402 => "402 Payment Required",
         403 => "403 Forbidden",
         404 => "404 Not Found",
         405 => "405 Method Not Allowed",
+        408 => "408 Request Timeout",
         409 => "409 Conflict",
+        410 => "410 Gone",
+        413 => "413 Payload Too Large",
         421 => "421 Misdirected Request",
+        422 => "422 Unprocessable Entity",
+        429 => "429 Too Many Requests",
+        501 => "501 Not Implemented",
         502 => "502 Bad Gateway",
         503 => "503 Service Unavailable",
+        504 => "504 Gateway Timeout",
         _ => "500 Internal Server Error",
     }
 }
@@ -687,6 +695,32 @@ mod tests {
     }
 
     #[test]
+    fn status_line_preserves_all_known_codes() {
+        assert_eq!(status_line(200), "200 OK");
+        assert_eq!(status_line(201), "201 Created");
+        assert_eq!(status_line(202), "202 Accepted");
+        assert_eq!(status_line(204), "204 No Content");
+        assert_eq!(status_line(304), "304 Not Modified");
+        assert_eq!(status_line(400), "400 Bad Request");
+        assert_eq!(status_line(401), "401 Unauthorized");
+        assert_eq!(status_line(403), "403 Forbidden");
+        assert_eq!(status_line(404), "404 Not Found");
+        assert_eq!(status_line(405), "405 Method Not Allowed");
+        assert_eq!(status_line(408), "408 Request Timeout");
+        assert_eq!(status_line(409), "409 Conflict");
+        assert_eq!(status_line(410), "410 Gone");
+        assert_eq!(status_line(413), "413 Payload Too Large");
+        assert_eq!(status_line(421), "421 Misdirected Request");
+        assert_eq!(status_line(422), "422 Unprocessable Entity");
+        assert_eq!(status_line(429), "429 Too Many Requests");
+        assert_eq!(status_line(501), "501 Not Implemented");
+        assert_eq!(status_line(502), "502 Bad Gateway");
+        assert_eq!(status_line(503), "503 Service Unavailable");
+        assert_eq!(status_line(504), "504 Gateway Timeout");
+        assert_eq!(status_line(599), "500 Internal Server Error");
+    }
+
+    #[test]
     fn cors_preflight_sets_wildcard_origin_and_methods() {
         let r = cors_preflight_response();
         assert_eq!(r.status, 204);
@@ -697,5 +731,650 @@ mod tests {
         let r_app = cors_preflight_for(Some("https://hanzo.app"));
         assert!(r_app.headers.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "https://hanzo.app"));
         assert!(r_app.headers.iter().any(|(k, v)| k == "Access-Control-Allow-Credentials" && v == "true"));
+    }
+
+    #[tokio::test]
+    async fn loopback_http_serves_share_policy_and_harnesses_and_gates_writes() {
+        use crate::app_services::AppServices;
+        use crate::auth::Verifier;
+        use crate::bot::Bot;
+        use crate::cluster::ClusterCore;
+        use crate::dev::Dev;
+        use crate::engine::Engine;
+        use crate::ledger::Ledger;
+        use crate::mesh::{MeshConfig, MeshFabric};
+        use crate::pins::Pins;
+        use crate::research::Research;
+        use crate::routes::{Hanzod, Iam};
+        use crate::sync::SyncCore;
+        use crate::table::{Subsystem, Table};
+        use crate::tasks_worker::TasksWorker;
+        use crate::team::Team;
+        use std::sync::OnceLock;
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let pins = Arc::new(Pins::load(&dir.path().join("pins.json")));
+        let engine = Arc::new(Engine::new(pins));
+        let idle = Arc::new(Notify::new());
+        let dev_sub = Arc::new(Dev::with_notify(ledger.clone(), Some(engine.clone()), idle.clone()));
+        let research_sub = Arc::new(Research::with_paths(
+            dir.path().join("runs.sqlite"),
+            dir.path().join("hanzod-share-policy.json"),
+            ledger.clone(),
+        ));
+        let bot_sub = Arc::new(Bot::new(ledger.clone(), engine.clone()));
+        let upstream = Arc::new(std::sync::Mutex::new(None));
+        let team_sub = Arc::new(Team::new(ledger.clone(), upstream.clone()));
+        let cluster_core = ClusterCore::new(ledger.clone(), upstream.clone());
+        let tasks_worker = TasksWorker::new(
+            dev_sub,
+            research_sub.clone(),
+            bot_sub,
+            team_sub,
+            engine.clone(),
+            cluster_core,
+            idle,
+        );
+        let mesh = MeshFabric::new(MeshConfig::from_env_and_disk(), ledger.clone());
+        let sync = SyncCore::new(mesh.clone(), ledger.clone());
+        let table_cell: Arc<OnceLock<Arc<Table>>> = Arc::new(OnceLock::new());
+        let node: Arc<dyn Subsystem> = Arc::new(Hanzod {
+            table: table_cell.clone(),
+            upstream,
+            ledger,
+            tasks_worker,
+            engine: Some(engine.clone()),
+            mesh,
+            sync,
+            ha: None,
+            research: research_sub.clone(),
+        });
+        let table = Arc::new(Table::new(vec![
+            node,
+            Arc::new(Iam) as Arc<dyn Subsystem>,
+            research_sub,
+        ]));
+        let _ = table_cell.set(table.clone());
+        let daemon = Arc::new(Daemon {
+            table,
+            verifier: Arc::new(Verifier::new("https://hanzo.ai".into())),
+            engine,
+            apps: Arc::new(AppServices::new()),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(serve(listener, daemon.clone()));
+
+        async fn send(addr: std::net::SocketAddr, req_raw: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req_raw.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8(buf).unwrap()
+        }
+
+        // Canonical GET /v1/node and Wave-1 alias GET /v1/hanzod both return 200 status.
+        for path in ["/v1/node", "/v1/hanzod"] {
+            let raw = send(addr, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).await;
+            assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{path}: got {raw}");
+            let body = raw.split_once("\r\n\r\n").unwrap().1;
+            let doc: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(doc["name"], "hanzod");
+            assert_eq!(doc["share_policy"]["enabled"], false);
+        }
+
+        // Canonical read-only local probes succeed without bearer on loopback HTTP.
+        let policy_raw = send(addr, "GET /v1/node/share-policy HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(policy_raw.starts_with("HTTP/1.1 200 OK\r\n"), "got {policy_raw}");
+        let policy_body = policy_raw.split_once("\r\n\r\n").unwrap().1;
+        let policy_json: serde_json::Value = serde_json::from_str(policy_body).unwrap();
+        assert_eq!(policy_json["enabled"], false);
+        assert_eq!(policy_json["tier"], "public");
+
+        let harnesses_raw = send(addr, "GET /v1/research/harnesses HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(harnesses_raw.starts_with("HTTP/1.1 200 OK\r\n"), "got {harnesses_raw}");
+        let harnesses_body = harnesses_raw.split_once("\r\n\r\n").unwrap().1;
+        let harnesses_json: serde_json::Value = serde_json::from_str(harnesses_body).unwrap();
+        assert_eq!(harnesses_json["orchestrator"]["id"], "hanzo-gen");
+        assert!(harnesses_json["harnesses"].is_array());
+
+        // Write/execution routes remain bearer-authenticated on loopback HTTP.
+        let put_unauth = send(addr, "PUT /v1/node/share-policy HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}").await;
+        assert!(put_unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "got {put_unauth}");
+
+        let post_unauth = send(addr, "POST /v1/research/bench HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}").await;
+        assert!(post_unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "got {post_unauth}");
+
+        // Removed non-canonical /v1/{hanzod,node}/research/* routes return 404.
+        for removed in [
+            "/v1/hanzod/research/harnesses",
+            "/v1/hanzod/research/bench",
+            "/v1/node/research/harnesses",
+            "/v1/node/research/bench",
+        ] {
+            let (reply, _) = daemon
+                .handle(
+                    Via::Socket,
+                    Request {
+                        method: "GET".into(),
+                        target: removed.into(),
+                        headers: vec![],
+                        body: vec![],
+                    },
+                )
+                .await;
+            let Reply::Whole(resp) = reply else { panic!("expected whole reply for {removed}") };
+            assert_eq!(resp.status, 404, "removed route {removed} must return 404");
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_http_and_unix_socket_end_to_end_auth_and_routes() {
+        use crate::app_services::AppServices;
+        use crate::auth::Verifier;
+        use crate::bot::Bot;
+        use crate::cluster::ClusterCore;
+        use crate::daemon::test_oidc::MockOidc;
+        use crate::dev::Dev;
+        use crate::engine::Engine;
+        use crate::ledger::Ledger;
+        use crate::me;
+        use crate::mesh::{MeshConfig, MeshFabric};
+        use crate::pins::Pins;
+        use crate::research::Research;
+        use crate::routes::{Hanzod, Iam};
+        use crate::sync::SyncCore;
+        use crate::table::{Subsystem, Table};
+        use crate::tasks_worker::TasksWorker;
+        use crate::team::Team;
+        use std::sync::OnceLock;
+        use tokio::net::{UnixListener, UnixStream};
+        use tokio::sync::Notify;
+
+        struct ScopedEnv {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl ScopedEnv {
+            fn set(key: &'static str, val: &std::path::Path) -> Self {
+                let prev = std::env::var_os(key);
+                unsafe { std::env::set_var(key, val) };
+                Self { key, prev }
+            }
+        }
+        impl Drop for ScopedEnv {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => unsafe { std::env::set_var(self.key, v) },
+                    None => unsafe { std::env::remove_var(self.key) },
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_mcp = dir.path().join("mock-hanzo-mcp.sh");
+        std::fs::write(
+            &mock_mcp,
+            r#"#!/bin/sh
+OUT=""
+DRY=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) OUT="$2"; shift 2 ;;
+    --dry-run) DRY="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{"benchmark_id":"hanzo.mcp.ablation.1to19","pareto_winner":"T1","scrub_verified":true,"tiers":[]}\n' > "$OUT"
+if [ -n "$DRY" ]; then
+  printf '{"benchmark_id":"hanzo.mcp.ablation.1to19","report_sha256":"feedface"}\n' > "$DRY"
+fi
+echo "ok"
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _mcp_env = ScopedEnv::set("HANZO_MCP_BIN", &mock_mcp);
+
+        let oidc = MockOidc::start().await;
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let pins = Arc::new(Pins::load(&dir.path().join("pins.json")));
+        let engine = Arc::new(Engine::new(pins));
+        let idle = Arc::new(Notify::new());
+        let dev_sub = Arc::new(Dev::with_notify(ledger.clone(), Some(engine.clone()), idle.clone()));
+        let research_sub = Arc::new(Research::with_paths(
+            dir.path().join("runs.sqlite"),
+            dir.path().join("hanzod-share-policy.json"),
+            ledger.clone(),
+        ));
+        let bot_sub = Arc::new(Bot::new(ledger.clone(), engine.clone()));
+        let upstream = Arc::new(std::sync::Mutex::new(None));
+        let team_sub = Arc::new(Team::new(ledger.clone(), upstream.clone()));
+        let cluster_core = ClusterCore::new(ledger.clone(), upstream.clone());
+        let tasks_worker = TasksWorker::new(
+            dev_sub,
+            research_sub.clone(),
+            bot_sub,
+            team_sub,
+            engine.clone(),
+            cluster_core,
+            idle,
+        );
+        let mesh = MeshFabric::new(MeshConfig::from_env_and_disk(), ledger.clone());
+        let sync = SyncCore::new(mesh.clone(), ledger.clone());
+        let table_cell: Arc<OnceLock<Arc<Table>>> = Arc::new(OnceLock::new());
+        let node: Arc<dyn Subsystem> = Arc::new(Hanzod {
+            table: table_cell.clone(),
+            upstream,
+            ledger,
+            tasks_worker,
+            engine: Some(engine.clone()),
+            mesh,
+            sync,
+            ha: None,
+            research: research_sub.clone(),
+        });
+        let table = Arc::new(Table::new(vec![
+            node,
+            Arc::new(Iam) as Arc<dyn Subsystem>,
+            research_sub,
+        ]));
+        let _ = table_cell.set(table.clone());
+        let daemon = Arc::new(Daemon {
+            table,
+            verifier: Arc::new(Verifier::new(oidc.origin.clone())),
+            engine,
+            apps: Arc::new(AppServices::new()),
+        });
+
+        // Start BOTH real loopback TCP HTTP server AND real Unix domain socket server.
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+        let http_srv = tokio::spawn(serve(tcp_listener, daemon.clone()));
+
+        let sock_path = dir.path().join("hanzod.zap.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+        let sock_srv = tokio::spawn(crate::socket::serve(unix_listener, daemon.clone()));
+
+        async fn http_send(addr: std::net::SocketAddr, req_raw: &str) -> (u16, String) {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req_raw.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            let raw = String::from_utf8(buf).unwrap();
+            let status: u16 = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            let body = raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+            (status, body)
+        }
+
+        async fn sock_call(sock_path: &std::path::Path, req: Request) -> Response {
+            let mut s = UnixStream::connect(sock_path).await.unwrap();
+            zap::write_frame(&mut s, &zap::encode_request(&req)).await.unwrap();
+            let frame = zap::read_frame(&mut s).await.unwrap().expect("response frame");
+            zap::decode_response(&frame).unwrap()
+        }
+
+        // 1. Open loopback probes work without bearer on HTTP and on Unix socket.
+        for path in ["/v1/node", "/v1/node/share-policy", "/v1/research/harnesses", "/v1/hanzod", "/v1/hanzod/worker"] {
+            let (st, _) = http_send(addr, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).await;
+            assert_eq!(st, 200, "HTTP GET {path}");
+            let r = sock_call(
+                &sock_path,
+                Request { method: "GET".into(), target: path.into(), headers: vec![], body: vec![] },
+            )
+            .await;
+            assert_eq!(r.status, 200, "Unix socket GET {path}");
+        }
+
+        // 2. Non-canonical /v1/{hanzod,node}/research/* -> 404 on real Unix socket, 401 on unauth HTTP.
+        for retired in [
+            "/v1/hanzod/research/harnesses",
+            "/v1/hanzod/research/bench",
+            "/v1/node/research/harnesses",
+            "/v1/node/research/bench",
+        ] {
+            let r_sock = sock_call(
+                &sock_path,
+                Request { method: "GET".into(), target: retired.into(), headers: vec![], body: vec![] },
+            )
+            .await;
+            assert_eq!(r_sock.status, 404, "socket {retired} must be 404");
+
+            let (st_http, _) = http_send(addr, &format!("GET {retired} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).await;
+            assert_eq!(st_http, 401, "unauth HTTP {retired} must be 401");
+        }
+
+        // 3. PUT /v1/node/share-policy & POST /v1/research/bench:
+        //    - HTTP without bearer -> 401
+        //    - HTTP with wrong bearer -> 401
+        //    - HTTP with valid bearer -> 200
+        //    - Unix socket without bearer -> 200
+        let policy_body = r#"{"enabled":true,"user_confirmed":true,"pools":["open-research"],"max_cpu_pct":50,"max_gpu_pct":50}"#;
+        let bench_body = r#"{"tiers":"T1","dry_run":true}"#;
+        let wrong_jwt = oidc.sign("wrong-org", "wrong-user");
+
+        for (method, path, body) in [
+            ("PUT", "/v1/node/share-policy", policy_body),
+            ("POST", "/v1/research/bench", bench_body),
+        ] {
+            let (st_noauth, _) = http_send(
+                addr,
+                &format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+            )
+            .await;
+            assert_eq!(st_noauth, 401, "{method} {path} without bearer");
+
+            let (st_wrong, _) = http_send(
+                addr,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {wrong_jwt}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .await;
+            assert_eq!(st_wrong, 401, "{method} {path} with wrong bearer");
+
+            if let Some(active) = me::effective_identity() {
+                let good_jwt = oidc.sign(&active.owner, &active.name);
+                let (st_ok, resp_body) = http_send(
+                    addr,
+                    &format!(
+                        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {good_jwt}\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    ),
+                )
+                .await;
+                assert_eq!(st_ok, 200, "{method} {path} with valid bearer got {resp_body}");
+            }
+
+            let sock_r = sock_call(
+                &sock_path,
+                Request {
+                    method: method.into(),
+                    target: path.into(),
+                    headers: vec![],
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+            .await;
+            assert_eq!(sock_r.status, 200, "Unix socket {method} {path}");
+        }
+
+        // Canonical /v1/node/upstream and Wave-1 /v1/hanzod/upstream preserved on Unix socket.
+        for upstream_path in ["/v1/node/upstream", "/v1/hanzod/upstream"] {
+            let up_set = sock_call(
+                &sock_path,
+                Request {
+                    method: "PUT".into(),
+                    target: upstream_path.into(),
+                    headers: vec![],
+                    body: br#"{"addr":"127.0.0.1:19999"}"#.to_vec(),
+                },
+            )
+            .await;
+            assert_eq!(up_set.status, 200);
+            let up_del = sock_call(
+                &sock_path,
+                Request {
+                    method: "DELETE".into(),
+                    target: upstream_path.into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await;
+            assert_eq!(up_del.status, 200);
+        }
+
+        // 4. Canonical /v1/iam (+ Wave-1 /v1/identity alias) over Unix socket & HTTP.
+        for path in ["/v1/iam", "/v1/iam/me", "/v1/identity"] {
+            let r = sock_call(
+                &sock_path,
+                Request { method: "GET".into(), target: path.into(), headers: vec![], body: vec![] },
+            )
+            .await;
+            assert!(matches!(r.status, 200 | 404), "socket GET {path} got {}", r.status);
+        }
+        for list_path in ["/v1/iam/list", "/v1/identity/list"] {
+            let r = sock_call(
+                &sock_path,
+                Request { method: "GET".into(), target: list_path.into(), headers: vec![], body: vec![] },
+            )
+            .await;
+            assert_eq!(r.status, 200, "socket GET {list_path}");
+            let doc: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert!(doc["identities"].is_array(), "socket GET {list_path} missing identities");
+        }
+        for tok_path in ["/v1/iam/token", "/v1/identity/token"] {
+            let r = sock_call(
+                &sock_path,
+                Request { method: "GET".into(), target: tok_path.into(), headers: vec![], body: vec![] },
+            )
+            .await;
+            assert!(matches!(r.status, 200 | 401 | 404), "socket GET {tok_path} got {}", r.status);
+
+            let (st_noauth, _) = http_send(addr, &format!("GET {tok_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).await;
+            assert_eq!(st_noauth, 401, "unauth HTTP GET {tok_path}");
+            if let Some(active) = me::effective_identity() {
+                let good_jwt = oidc.sign(&active.owner, &active.name);
+                let (st_forbidden, _) = http_send(
+                    addr,
+                    &format!("GET {tok_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {good_jwt}\r\n\r\n"),
+                )
+                .await;
+                assert_eq!(st_forbidden, 403, "HTTP GET {tok_path} must be 403 socket-only");
+            }
+        }
+        for iam_http in ["/v1/iam", "/v1/iam/list"] {
+            let (st_noauth, _) = http_send(addr, &format!("GET {iam_http} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).await;
+            assert_eq!(st_noauth, 401, "unauth HTTP GET {iam_http}");
+        }
+
+        http_srv.abort();
+        sock_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_http_enforces_host_origin_length_streaming_and_engine_proxy() {
+        use crate::app_services::AppServices;
+        use crate::auth::Verifier;
+        use crate::engine::Engine;
+        use crate::pins::Pins;
+        use crate::table::{Fut, Subsystem, Table};
+
+        // 1. Mock upstream HTTP server for streaming `proxy()` verification.
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let up_srv = tokio::spawn(async move {
+            let (mut s, _) = up_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            // Confirm proxy stripped Authorization and Origin headers.
+            assert!(!req_text.to_ascii_lowercase().contains("authorization:"));
+            assert!(!req_text.to_ascii_lowercase().contains("origin:"));
+            let body = r#"{"proxied":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_srv = tokio::spawn(async move {
+            let (c, _) = proxy_listener.accept().await.unwrap();
+            proxy(
+                c,
+                "GET".into(),
+                "/v1/ai/models".into(),
+                vec![
+                    ("Origin".into(), "http://localhost:1420".into()),
+                    ("Authorization".into(), "Bearer secret".into()),
+                ],
+                vec![],
+                up_port,
+                None,
+                Some("http://localhost:1420"),
+                &[],
+            )
+            .await
+            .unwrap();
+        });
+
+        {
+            let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            let proxied = String::from_utf8(buf).unwrap();
+            assert!(proxied.starts_with("HTTP/1.1 200 OK\r\n"), "got {proxied}");
+            assert!(proxied.contains(r#"{"proxied":true}"#));
+        }
+        up_srv.await.unwrap();
+        proxy_srv.await.unwrap();
+
+        fn make_head_frame(status: u16) -> Vec<u8> {
+            let mut f = zap::encode_response(&Response {
+                status,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: vec![],
+            });
+            f[6..8].copy_from_slice(&(zap::FRAME_HEAD << 8).to_le_bytes());
+            f
+        }
+
+        fn make_data_frame(chunk: &[u8]) -> Vec<u8> {
+            let mut f = Vec::with_capacity(zap::HEADER + 48 + chunk.len());
+            f.extend_from_slice(zap::MAGIC);
+            f.extend_from_slice(&1u16.to_le_bytes());
+            f.extend_from_slice(&(0x04u16 << 8).to_le_bytes());
+            f.extend_from_slice(&(zap::HEADER as u32).to_le_bytes());
+            f.extend_from_slice(&0u32.to_le_bytes());
+            f.resize(zap::HEADER + 48, 0);
+            let start = f.len();
+            f.extend_from_slice(chunk);
+            let rel = (start - zap::HEADER) as u32;
+            let len = chunk.len() as u32;
+            f[zap::HEADER..zap::HEADER + 4].copy_from_slice(&rel.to_le_bytes());
+            f[zap::HEADER + 4..zap::HEADER + 8].copy_from_slice(&len.to_le_bytes());
+            let total = f.len() as u32;
+            f[12..16].copy_from_slice(&total.to_le_bytes());
+            f
+        }
+
+        fn make_end_frame() -> Vec<u8> {
+            let mut f = Vec::with_capacity(zap::HEADER + 48);
+            f.extend_from_slice(zap::MAGIC);
+            f.extend_from_slice(&1u16.to_le_bytes());
+            f.extend_from_slice(&(zap::FRAME_END << 8).to_le_bytes());
+            f.extend_from_slice(&(zap::HEADER as u32).to_le_bytes());
+            let total = (zap::HEADER + 48) as u32;
+            f.extend_from_slice(&total.to_le_bytes());
+            f.resize(zap::HEADER + 48, 0);
+            f
+        }
+
+        struct StreamSub;
+        impl Subsystem for StreamSub {
+            fn name(&self) -> &'static str { "bot" }
+            fn prefix(&self) -> &'static str { "/v1/bot" }
+            fn resident(&self) -> bool { true }
+            fn start(&self) -> Fut<'_, io::Result<()>> { Box::pin(async { Ok(()) }) }
+            fn frame<'a>(&'a self, _: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel(8);
+                    if req.target.contains("whole") {
+                        let _ = tx.send(zap::encode_response(&Response::json(201, &serde_json::json!({"mode":"whole"})))).await;
+                    } else {
+                        let _ = tx.send(make_head_frame(200)).await;
+                        let _ = tx.send(make_data_frame(b"chunk1-")).await;
+                        let _ = tx.send(make_data_frame(b"chunk2")).await;
+                        let _ = tx.send(make_end_frame()).await;
+                    }
+                    Ok(Reply::Frames(rx))
+                })
+            }
+            fn stop(&self) -> Fut<'_, ()> { Box::pin(async {}) }
+        }
+
+        let table = Arc::new(Table::new(vec![
+            Arc::new(StreamSub) as Arc<dyn Subsystem>,
+        ]));
+        let daemon = Arc::new(Daemon {
+            table,
+            verifier: Arc::new(Verifier::new("https://hanzo.ai".into())),
+            engine: Arc::new(Engine::new(Arc::new(Pins::of("{}", "{}")))),
+            apps: Arc::new(AppServices::new()),
+        });
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(serve(l, daemon.clone()));
+
+        async fn raw_send(addr: std::net::SocketAddr, req: &[u8]) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8(buf).unwrap()
+        }
+
+        // Guardrails: bad Host -> 421, bad Origin -> 403, Transfer-Encoding -> 400, huge Content-Length -> 400
+        assert!(raw_send(addr, b"GET /healthz HTTP/1.1\r\nHost: evil.example\r\n\r\n").await.starts_with("HTTP/1.1 421"));
+        assert!(raw_send(addr, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n").await.starts_with("HTTP/1.1 403"));
+        assert!(raw_send(addr, b"POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n").await.starts_with("HTTP/1.1 400"));
+        assert!(raw_send(addr, b"POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n").await.starts_with("HTTP/1.1 400"));
+
+        // Immediate EOF and oversized header (> 64 KiB) close cleanly without panicking.
+        {
+            let s = TcpStream::connect(addr).await.unwrap();
+            drop(s);
+        }
+        {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let big = vec![b'A'; MAX_HEAD + 1024];
+            let _ = s.write_all(&big).await;
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out).await;
+            assert!(out.is_empty());
+        }
+
+        // Split header + delayed body exercises the chunked body read loop.
+        {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n").await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            s.write_all(b"hello").await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            assert!(String::from_utf8(buf).unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+        }
+
+        // Streamed Reply::Frames over real loopback HTTP exercises `collect()` for both chunked and whole frames.
+        let streamed_chunks = raw_send(addr, b"GET /v1/bot/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(streamed_chunks.starts_with("HTTP/1.1 200 OK\r\n"), "got {streamed_chunks}");
+        assert!(streamed_chunks.ends_with("chunk1-chunk2"), "got {streamed_chunks}");
+
+        let streamed_whole = raw_send(addr, b"GET /v1/bot/health?mode=whole HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(streamed_whole.starts_with("HTTP/1.1 201 Created\r\n"), "got {streamed_whole}");
+        assert!(streamed_whole.contains(r#"{"mode":"whole"}"#));
+
+        srv.abort();
     }
 }

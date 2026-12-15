@@ -200,6 +200,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         mesh: mesh_fabric.clone(),
                         sync: sync_core.clone(),
                         ha: Some(ha_sub.clone()),
+                        research: research_sub.clone(),
                     }),
                     Arc::new(routes::Iam),
                     Arc::new(mesh::MeshSub {
@@ -379,7 +380,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "apps": "dir+zip+mcp",
             "zap": true
         },
-        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/worker", "/v1/node/mine", "/v1/iam", "/v1/apps", "/v1/mcp", "/apps/{id}/", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles"],
+        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/worker", "/v1/node/mine", "/v1/node/share-policy", "/v1/iam", "/v1/apps", "/v1/mcp", "/apps/{id}/", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/research/harnesses", "/v1/research/bench", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles"],
     });
     match CString::new(payload.to_string()) {
         Ok(cs) => cs.into_raw(),
@@ -467,6 +468,7 @@ mod route_conformance_tests {
                 mesh: mesh_fabric.clone(),
                 sync: sync_core.clone(),
                 ha: None,
+                research: research_sub.clone(),
             }),
             Arc::new(routes::Iam),
             Arc::new(mesh::MeshSub { fabric: mesh_fabric }),

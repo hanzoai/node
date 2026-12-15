@@ -22,18 +22,919 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
 use tokio::sync::Notify;
 
 pub const STANDARD_JSON: &str = include_str!("../../hanzo-standard.json");
 
 const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
 const DEFAULT_MAX_COMPUTE_SECONDS: u64 = 600;
+const DEFAULT_BENCH_TIMEOUT_SECONDS: u64 = 300;
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SHARE_RESOURCE_PCT: u8 = 95;
+
+/// Allowed decentralized research & compute sharing pools (HIP-1475 / HIP-1477).
+pub const ALLOWED_SHARE_POOLS: &[&str] = &[
+    "open-research",
+    "open-source",
+    "free-network",
+    "idle-resale",
+    "intelligence-resale",
+];
+
+/// Allowed sharing tiers.
+pub const ALLOWED_SHARE_TIERS: &[&str] = &["public", "org", "private", "research"];
+
+/// Canonical `hanzo-gen --backend <id>` identifiers.
+pub const CANONICAL_GEN_BACKENDS: &[&str] = &[
+    "dev", "claude", "codex", "cursor", "agy", "gemini", "qwen", "opencode", "kilo", "crush",
+    "pi", "copilot", "amp", "grok", "muse",
+];
+
+struct HarnessSpec {
+    id: &'static str,
+    name: &'static str,
+    role: &'static str,
+    binaries: &'static [&'static str],
+    gen_backend: Option<&'static str>,
+    credential_modes: &'static [&'static str],
+}
+
+const HARNESS_SPECS: &[HarnessSpec] = &[
+    HarnessSpec {
+        id: "hanzo-gen",
+        name: "Hanzo Gen (Native Orchestrator)",
+        role: "native-orchestrator",
+        binaries: &["hanzo-gen"],
+        gen_backend: Some("dev"),
+        credential_modes: &["hanzo_iam", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "zen7",
+        name: "Zen7 / Hanzo",
+        role: "native-agent",
+        binaries: &["zen7", "hanzo"],
+        gen_backend: Some("dev"),
+        credential_modes: &["hanzo_iam", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "dev",
+        name: "Hanzo Dev",
+        role: "native-agent",
+        binaries: &["hanzo-dev", "hanzo"],
+        gen_backend: Some("dev"),
+        credential_modes: &["hanzo_iam", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "claude",
+        name: "Claude Code",
+        role: "third-party-agent",
+        binaries: &["claude"],
+        gen_backend: Some("claude"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "codex",
+        name: "OpenAI Codex",
+        role: "third-party-agent",
+        binaries: &["codex"],
+        gen_backend: Some("codex"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "gemini",
+        name: "Gemini CLI",
+        role: "third-party-agent",
+        binaries: &["gemini"],
+        gen_backend: Some("gemini"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "cursor",
+        name: "Cursor Agent",
+        role: "third-party-agent",
+        binaries: &["cursor-agent", "cursor"],
+        gen_backend: Some("cursor"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "agy",
+        name: "Antigravity",
+        role: "third-party-agent",
+        binaries: &["agy"],
+        gen_backend: Some("agy"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "qwen",
+        name: "Qwen Code",
+        role: "third-party-agent",
+        binaries: &["qwen"],
+        gen_backend: Some("qwen"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "opencode",
+        name: "OpenCode",
+        role: "third-party-agent",
+        binaries: &["opencode"],
+        gen_backend: Some("opencode"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "aider",
+        name: "Aider",
+        role: "third-party-agent",
+        binaries: &["aider"],
+        gen_backend: None,
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "kilo",
+        name: "Kilo Code",
+        role: "third-party-agent",
+        binaries: &["kilo", "kilocode"],
+        gen_backend: Some("kilo"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "crush",
+        name: "Crush",
+        role: "third-party-agent",
+        binaries: &["crush"],
+        gen_backend: Some("crush"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "pi",
+        name: "Pi",
+        role: "third-party-agent",
+        binaries: &["pi"],
+        gen_backend: Some("pi"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "copilot",
+        name: "GitHub Copilot CLI",
+        role: "third-party-agent",
+        binaries: &["copilot", "github-copilot-cli"],
+        gen_backend: Some("copilot"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "amp",
+        name: "Amp",
+        role: "third-party-agent",
+        binaries: &["amp"],
+        gen_backend: Some("amp"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "grok",
+        name: "Grok CLI",
+        role: "third-party-agent",
+        binaries: &["grok"],
+        gen_backend: Some("grok"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+    HarnessSpec {
+        id: "muse",
+        name: "Muse",
+        role: "third-party-agent",
+        binaries: &["muse"],
+        gen_backend: Some("muse"),
+        credential_modes: &["hanzo_cloud_metered", "api_key", "local_model"],
+    },
+];
+
+fn is_supported_harness_id(id: &str) -> bool {
+    id == "hanzo" || HARNESS_SPECS.iter().any(|s| s.id == id)
+}
+
+fn canonical_harness_id(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "hanzo" {
+        "zen7".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn gen_backend_for_harness(id: &str) -> Option<&'static str> {
+    let norm = canonical_harness_id(id);
+    HARNESS_SPECS
+        .iter()
+        .find(|s| s.id == norm)
+        .and_then(|s| s.gen_backend)
+}
+
+fn normalize_cred_token(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_")
+}
+
+fn is_forbidden_credential_source(raw: &str) -> bool {
+    let norm = normalize_cred_token(raw);
+    matches!(
+        norm.as_str(),
+        "consumer_subscription"
+            | "personal_subscription"
+            | "oauth_consumer"
+            | "consumer_oauth"
+            | "personal_oauth"
+            | "subscription_pooling"
+            | "account_sharing"
+            | "session_cookie"
+            | "browser_session"
+            | "claude_pro"
+            | "claude_max"
+            | "chatgpt_plus"
+            | "chatgpt_pro"
+            | "copilot_individual"
+            | "gemini_advanced"
+    ) || norm.starts_with("consumer_subscription")
+        || norm.starts_with("personal_subscription")
+        || norm.contains("subscription_pool")
+        || norm.contains("consumer_oauth")
+}
+
+fn is_forbidden_policy_key(raw: &str) -> bool {
+    let norm = normalize_cred_token(raw);
+    matches!(
+        norm.as_str(),
+        "consumer_subscription"
+            | "personal_subscription"
+            | "consumer_token"
+            | "oauth_token"
+            | "access_token"
+            | "refresh_token"
+            | "session_cookie"
+            | "session_token"
+            | "browser_session"
+            | "cookie"
+            | "cookies"
+            | "subscription_token"
+            | "subscription_key"
+            | "shared_credentials"
+            | "credential_pool"
+            | "pooled_credentials"
+            | "claude_session_key"
+            | "chatgpt_session"
+            | "api_key"
+            | "api_keys"
+            | "password"
+            | "secret"
+            | "secrets"
+            | "token"
+            | "tokens"
+    ) || norm.starts_with("consumer_")
+        || norm.contains("subscription_pool")
+        || norm.contains("session_cookie")
+}
+
+fn find_forbidden_policy_key(map: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in map.keys() {
+        if is_forbidden_policy_key(key) {
+            return Some(key.clone());
+        }
+    }
+    None
+}
+
+fn is_allowed_credential_source(raw: &str) -> bool {
+    let norm = normalize_cred_token(raw);
+    matches!(
+        norm.as_str(),
+        "none"
+            | "api_key"
+            | "byok"
+            | "dedicated_api_key"
+            | "local_model"
+            | "hanzo_iam"
+            | "hanzo_cloud_metered"
+    )
+}
+
+fn default_max_cpu_pct() -> u8 {
+    50
+}
+
+fn default_max_gpu_pct() -> u8 {
+    50
+}
+
+fn default_share_tier() -> String {
+    "public".to_string()
+}
+
+fn default_credential_source() -> String {
+    "none".to_string()
+}
+
+/// Persisted opt-in sharing policy (`~/.hanzo/hanzod-share-policy.json`, mode `0600`).
+/// Enforces HIP-1475/1477 mandatory default-off invariant (`enabled: false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharePolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub pools: Vec<String>,
+    #[serde(default)]
+    pub harnesses: Vec<String>,
+    #[serde(default = "default_max_cpu_pct")]
+    pub max_cpu_pct: u8,
+    #[serde(default = "default_max_gpu_pct")]
+    pub max_gpu_pct: u8,
+    #[serde(default = "default_share_tier")]
+    pub tier: String,
+    #[serde(default = "default_credential_source")]
+    pub credential_source: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub updated_by: Option<String>,
+}
+
+impl Default for SharePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pools: Vec::new(),
+            harnesses: Vec::new(),
+            max_cpu_pct: default_max_cpu_pct(),
+            max_gpu_pct: default_max_gpu_pct(),
+            tier: default_share_tier(),
+            credential_source: default_credential_source(),
+            updated_at: None,
+            updated_by: None,
+        }
+    }
+}
+
+impl SharePolicy {
+    pub fn is_harness_opted_in(&self, harness_id: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let target = canonical_harness_id(harness_id);
+        self.harnesses
+            .iter()
+            .any(|h| canonical_harness_id(h) == target)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateSharePolicyReq {
+    pub enabled: Option<bool>,
+    pub user_confirmed: Option<bool>,
+    pub pools: Option<Vec<String>>,
+    pub harnesses: Option<Vec<String>>,
+    pub max_cpu_pct: Option<u8>,
+    pub max_gpu_pct: Option<u8>,
+    pub tier: Option<String>,
+    pub credential_source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessInfo {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub opted_in: bool,
+    pub gen_backend: Option<String>,
+    pub via_hanzo_gen: bool,
+    pub credential_mode_allowed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct BenchResearchReq {
+    pub tiers: Option<String>,
+    pub model: Option<String>,
+    pub pool: Option<String>,
+    pub submit: Option<bool>,
+    pub science_url: Option<String>,
+    pub harness: Option<String>,
+    pub task: Option<String>,
+    pub timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+fn coded_error(status: u16, code: &str, message: &str) -> Response {
+    Response::json(
+        status,
+        &json!({
+            "code": code,
+            "error": format!("{code}: {message}"),
+            "message": message,
+        }),
+    )
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_binary_in_dirs(names: &[&str], dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        for name in names {
+            let cand = dir.join(name);
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+            #[cfg(windows)]
+            {
+                for ext in ["exe", "cmd", "bat"] {
+                    let win = dir.join(format!("{name}.{ext}"));
+                    if win.is_file() {
+                        return Some(win);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn search_dirs_from_path(path_env: Option<&OsStr>, include_standard_fallbacks: bool) -> Vec<PathBuf> {
+    let mut dirs_out: Vec<PathBuf> = Vec::new();
+    if let Some(p) = path_env {
+        for entry in std::env::split_paths(p) {
+            if !entry.as_os_str().is_empty() && !dirs_out.contains(&entry) {
+                dirs_out.push(entry);
+            }
+        }
+    }
+    if include_standard_fallbacks {
+        let home = dirs::home_dir().unwrap_or_default();
+        for fallback in [
+            paths::bin(),
+            home.join(".local").join("bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+        ] {
+            if !fallback.as_os_str().is_empty() && !dirs_out.contains(&fallback) {
+                dirs_out.push(fallback);
+            }
+        }
+    }
+    dirs_out
+}
+
+fn discover_tool_binary_with(
+    explicit_override: Option<&str>,
+    name: &str,
+    path_env: Option<&OsStr>,
+    include_fallbacks: bool,
+) -> Option<PathBuf> {
+    if let Some(explicit) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(explicit);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+    let dirs_list = search_dirs_from_path(path_env, include_fallbacks);
+    find_binary_in_dirs(&[name], &dirs_list)
+}
+
+fn discover_tool_binary(env_override: &str, name: &str) -> Option<PathBuf> {
+    let explicit = std::env::var(env_override).ok();
+    discover_tool_binary_with(
+        explicit.as_deref(),
+        name,
+        std::env::var_os("PATH").as_deref(),
+        true,
+    )
+}
+
+/// Detect installed harnesses purely in Rust using the supplied `PATH` (for deterministic tests)
+/// or system `PATH` (when `include_fallbacks` is true).
+pub fn detect_harnesses_with_path(
+    path_env: Option<&OsStr>,
+    include_fallbacks: bool,
+    policy: &SharePolicy,
+) -> Value {
+    let dirs_list = search_dirs_from_path(path_env, include_fallbacks);
+    let gen_bin = find_binary_in_dirs(&["hanzo-gen"], &dirs_list);
+    let gen_installed = gen_bin.is_some();
+
+    let harnesses: Vec<HarnessInfo> = HARNESS_SPECS
+        .iter()
+        .map(|spec| {
+            let bin = find_binary_in_dirs(spec.binaries, &dirs_list);
+            let installed = bin.is_some();
+            HarnessInfo {
+                id: spec.id.to_string(),
+                name: spec.name.to_string(),
+                role: spec.role.to_string(),
+                installed,
+                binary_path: bin.map(|p| p.display().to_string()),
+                opted_in: policy.is_harness_opted_in(spec.id),
+                gen_backend: spec.gen_backend.map(str::to_string),
+                via_hanzo_gen: gen_installed && spec.gen_backend.is_some(),
+                credential_mode_allowed: spec
+                    .credential_modes
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            }
+        })
+        .collect();
+
+    json!({
+        "orchestrator": {
+            "id": "hanzo-gen",
+            "name": "Hanzo Gen (Native Orchestrator)",
+            "installed": gen_installed,
+            "binary_path": gen_bin.map(|p| p.display().to_string()),
+            "canonical_backends": CANONICAL_GEN_BACKENDS,
+            "metered_cloud_flag": "--cloud",
+        },
+        "share_enabled": policy.enabled,
+        "opted_in_harnesses": policy.harnesses,
+        "harnesses": harnesses,
+    })
+}
+
+fn read_share_policy_file(path: &Path) -> io::Result<SharePolicy> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                return Ok(SharePolicy::default());
+            }
+            let mut parsed: SharePolicy = match serde_json::from_slice(&bytes) {
+                Ok(p) => p,
+                Err(_) => {
+                    // Fail-closed recovery (HIP-1475/1477): a corrupt policy file never enables
+                    // sharing and never bricks GET/PUT /v1/node/share-policy.
+                    return Ok(SharePolicy::default());
+                }
+            };
+            parsed.max_cpu_pct = parsed.max_cpu_pct.min(MAX_SHARE_RESOURCE_PCT);
+            parsed.max_gpu_pct = parsed.max_gpu_pct.min(MAX_SHARE_RESOURCE_PCT);
+            if parsed.tier.trim().is_empty() {
+                parsed.tier = default_share_tier();
+            }
+            if parsed.credential_source.trim().is_empty() {
+                parsed.credential_source = default_credential_source();
+            }
+            Ok(parsed)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SharePolicy::default()),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_share_policy_0600(path: &Path, policy: &SharePolicy) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(policy).map_err(io::Error::other)?;
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("hanzod-share-policy.json"),
+        std::process::id(),
+        RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_path = path
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+    let _tmp_cleanup = TempFileGuard(tmp_path.clone());
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    {
+        use std::io::Write as _;
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp_path, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'+' | b'=')
+}
+
+fn is_secret_prefix_at(s: &str, idx: usize) -> Option<usize> {
+    let tail = &s[idx..];
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-ant-", 16),
+        ("sk-proj-", 16),
+        ("sk-live-", 16),
+        ("sk_live_", 16),
+        ("pk_live_", 16),
+        ("github_pat_", 20),
+        ("ghp_", 16),
+        ("gho_", 16),
+        ("ghu_", 16),
+        ("ghs_", 16),
+        ("ghr_", 16),
+        ("AIza", 20),
+        ("AKIA", 16),
+        ("ASIA", 16),
+        ("xoxb-", 16),
+        ("xoxp-", 16),
+        ("xoxa-", 16),
+        ("xoxs-", 16),
+        ("hk-", 14),
+        ("hk_", 14),
+        ("hz-", 14),
+        ("hz_", 14),
+        ("sk-", 16),
+    ];
+    for &(prefix, min_len) in PREFIXES {
+        if tail.starts_with(prefix) {
+            let token_len = tail
+                .as_bytes()
+                .iter()
+                .take_while(|&&b| is_token_byte(b))
+                .count();
+            if token_len >= min_len {
+                return Some(token_len);
+            }
+        }
+    }
+    if tail.starts_with("eyJ") {
+        let token_len = tail
+            .as_bytes()
+            .iter()
+            .take_while(|&&b| is_token_byte(b))
+            .count();
+        let cand = &tail[..token_len];
+        if token_len >= 24 && cand.bytes().filter(|&b| b == b'.').count() == 2 {
+            return Some(token_len);
+        }
+    }
+    None
+}
+
+fn is_sensitive_kv_key(key: &str) -> bool {
+    let norm = key.trim().to_ascii_lowercase().replace('-', "_");
+    matches!(
+        norm.as_str(),
+        "api_key"
+            | "apikey"
+            | "openai_api_key"
+            | "anthropic_api_key"
+            | "hanzo_api_key"
+            | "gemini_api_key"
+            | "access_token"
+            | "refresh_token"
+            | "auth_token"
+            | "session_cookie"
+            | "cookie"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "private_key"
+            | "authorization"
+    ) || norm.ends_with("_api_key")
+        || norm.ends_with("_secret")
+        || norm.ends_with("_token")
+        || norm.ends_with("_password")
+}
+
+/// Scrub API keys, Bearer tokens, JWTs, and sensitive `KEY=VALUE` pairs from
+/// captured subprocess output before returning responses or uploading artifacts.
+pub fn scrub_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (line_idx, line) in input.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&scrub_line(line));
+    }
+    out
+}
+
+fn scrub_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // 1. `Bearer <token>` (case-insensitive)
+        if bytes.len() - i >= 7 && line[i..i + 7].eq_ignore_ascii_case("bearer ") {
+            let mut val_start = i + 7;
+            while val_start < bytes.len() && bytes[val_start] == b' ' {
+                val_start += 1;
+            }
+            let val_len = bytes[val_start..]
+                .iter()
+                .take_while(|&&b| is_token_byte(b))
+                .count();
+            if val_len >= 8 {
+                out.push_str(&line[i..val_start]);
+                out.push_str("[REDACTED]");
+                i = val_start + val_len;
+                continue;
+            }
+        }
+
+        // 2. Prefix-based secret token or JWT at a non-token boundary
+        let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_boundary {
+            if let Some(tok_len) = is_secret_prefix_at(line, i) {
+                out.push_str("[REDACTED]");
+                i += tok_len;
+                continue;
+            }
+        }
+
+        // 3. Sensitive `KEY=VALUE` or `KEY: VALUE` assignment
+        if at_boundary && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            let key_len = bytes[i..]
+                .iter()
+                .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                .count();
+            let sep_idx = i + key_len;
+            if sep_idx < bytes.len() && (bytes[sep_idx] == b'=' || bytes[sep_idx] == b':') {
+                let key = &line[i..sep_idx];
+                if is_sensitive_kv_key(key) {
+                    let mut val_start = sep_idx + 1;
+                    while val_start < bytes.len()
+                        && matches!(bytes[val_start], b' ' | b'\t' | b'"' | b'\'')
+                    {
+                        val_start += 1;
+                    }
+                    let val_len = bytes[val_start..]
+                        .iter()
+                        .take_while(|&&b| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']'))
+                        .count();
+                    if val_len >= 6 && !line[val_start..val_start + val_len].starts_with("[REDACTED") {
+                        out.push_str(&line[i..val_start]);
+                        out.push_str("[REDACTED]");
+                        i = val_start + val_len;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[derive(Debug)]
+struct BoundedProcessOutput {
+    exit_code: i32,
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+#[derive(Debug)]
+enum ProcessRunError {
+    Spawn(io::Error),
+    Timeout,
+}
+
+async fn read_stream_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let mut captured = Vec::with_capacity(max_bytes.min(8192));
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < max_bytes {
+                    let keep = (max_bytes - captured.len()).min(n);
+                    captured.extend_from_slice(&buf[..keep]);
+                    if keep < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (captured, truncated)
+}
+
+async fn run_process_bounded(
+    mut cmd: Command,
+    timeout: Duration,
+    max_capture_bytes: usize,
+) -> Result<BoundedProcessOutput, ProcessRunError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(ProcessRunError::Spawn)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let so_task = tokio::spawn(async move {
+        match stdout {
+            Some(s) => read_stream_bounded(s, max_capture_bytes).await,
+            None => (Vec::new(), false),
+        }
+    });
+    let se_task = tokio::spawn(async move {
+        match stderr {
+            Some(s) => read_stream_bounded(s, max_capture_bytes).await,
+            None => (Vec::new(), false),
+        }
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let (so, so_trunc) = so_task.await.unwrap_or_else(|_| (Vec::new(), false));
+            let (se, se_trunc) = se_task.await.unwrap_or_else(|_| (Vec::new(), false));
+            Ok(BoundedProcessOutput {
+                exit_code: status.code().unwrap_or(1),
+                success: status.success(),
+                stdout: so,
+                stderr: se,
+                stdout_truncated: so_trunc,
+                stderr_truncated: se_trunc,
+            })
+        }
+        Ok(Err(e)) => {
+            so_task.abort();
+            se_task.abort();
+            Err(ProcessRunError::Spawn(e))
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            so_task.abort();
+            se_task.abort();
+            Err(ProcessRunError::Timeout)
+        }
+    }
+}
+
+fn valid_cli_token(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b',' | b'-' | b'_' | b'.' | b':' | b'/'))
+}
 
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -183,43 +1084,53 @@ fn default_system() -> String {
     "hanzod-local".to_string()
 }
 
-pub fn discover_hanzo_vm() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("HANZO_VM_BIN") {
-        let p = PathBuf::from(explicit.trim());
+fn discover_hanzo_vm_with(
+    explicit_override: Option<&str>,
+    path_env: Option<&OsStr>,
+    include_fallbacks: bool,
+) -> Option<PathBuf> {
+    if let Some(explicit) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(explicit);
         if p.is_file() {
             return Some(p);
         }
     }
-    let home = dirs::home_dir().unwrap_or_default();
     let names = if cfg!(windows) {
-        vec!["hanzo-vm.exe", "hanzo-vm"]
+        &["hanzo-vm.exe", "hanzo-vm"][..]
     } else {
-        vec!["hanzo-vm"]
+        &["hanzo-vm"][..]
     };
-    for dir in [
-        paths::bin(),
-        home.join(".local").join("bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-    ] {
-        for name in &names {
+    let mut dirs_list = Vec::new();
+    if include_fallbacks {
+        let home = dirs::home_dir().unwrap_or_default();
+        dirs_list.extend([
+            paths::bin(),
+            home.join(".local").join("bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+        ]);
+    }
+    if let Some(path_var) = path_env {
+        for entry in std::env::split_paths(path_var) {
+            if !entry.as_os_str().is_empty() && !dirs_list.contains(&entry) {
+                dirs_list.push(entry);
+            }
+        }
+    }
+    for dir in &dirs_list {
+        for name in names {
             let cand = dir.join(name);
             if cand.is_file() {
                 return Some(cand);
             }
         }
     }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for entry in std::env::split_paths(&path_var) {
-            for name in &names {
-                let cand = entry.join(name);
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
     None
+}
+
+pub fn discover_hanzo_vm() -> Option<PathBuf> {
+    let explicit = std::env::var("HANZO_VM_BIN").ok();
+    discover_hanzo_vm_with(explicit.as_deref(), std::env::var_os("PATH").as_deref(), true)
 }
 
 pub struct ActiveRunGuard<'a> {
@@ -237,6 +1148,8 @@ impl Drop for ActiveRunGuard<'_> {
 
 pub struct Research {
     db_path: PathBuf,
+    policy_path: PathBuf,
+    policy_lock: Mutex<()>,
     conn: Mutex<Option<Connection>>,
     ledger: Arc<Ledger>,
     active: AtomicUsize,
@@ -252,8 +1165,9 @@ impl Research {
     }
 
     pub fn with_notify(ledger: Arc<Ledger>, idle_notify: Arc<Notify>) -> Self {
-        Self::with_db_path_and_notify(
+        Self::with_paths_and_notify(
             paths::data().join("research").join("runs.sqlite"),
+            paths::share_policy(),
             ledger,
             idle_notify,
         )
@@ -261,16 +1175,41 @@ impl Research {
 
     #[allow(dead_code)]
     pub fn with_db_path(db_path: PathBuf, ledger: Arc<Ledger>) -> Self {
-        Self::with_db_path_and_notify(db_path, ledger, Arc::new(Notify::new()))
+        let policy_path = db_path
+            .parent()
+            .map(|p| p.join("hanzod-share-policy.json"))
+            .unwrap_or_else(paths::share_policy);
+        Self::with_paths_and_notify(db_path, policy_path, ledger, Arc::new(Notify::new()))
     }
 
+    #[allow(dead_code)]
+    pub fn with_paths(db_path: PathBuf, policy_path: PathBuf, ledger: Arc<Ledger>) -> Self {
+        Self::with_paths_and_notify(db_path, policy_path, ledger, Arc::new(Notify::new()))
+    }
+
+    #[allow(dead_code)]
     pub fn with_db_path_and_notify(
         db_path: PathBuf,
         ledger: Arc<Ledger>,
         idle_notify: Arc<Notify>,
     ) -> Self {
+        let policy_path = db_path
+            .parent()
+            .map(|p| p.join("hanzod-share-policy.json"))
+            .unwrap_or_else(paths::share_policy);
+        Self::with_paths_and_notify(db_path, policy_path, ledger, idle_notify)
+    }
+
+    pub fn with_paths_and_notify(
+        db_path: PathBuf,
+        policy_path: PathBuf,
+        ledger: Arc<Ledger>,
+        idle_notify: Arc<Notify>,
+    ) -> Self {
         Self {
             db_path,
+            policy_path,
+            policy_lock: Mutex::new(()),
             conn: Mutex::new(None),
             ledger,
             active: AtomicUsize::new(0),
@@ -284,6 +1223,699 @@ impl Research {
     pub fn allow_workspace_for_test(mut self) -> Self {
         self.allow_workspace = true;
         self
+    }
+
+    pub fn load_share_policy(&self) -> io::Result<SharePolicy> {
+        let _guard = self.policy_lock.lock().unwrap();
+        read_share_policy_file(&self.policy_path)
+    }
+
+    pub fn share_policy_summary(&self) -> Value {
+        let p = self.load_share_policy().unwrap_or_default();
+        json!({
+            "enabled": p.enabled,
+            "pools": p.pools,
+            "harnesses": p.harnesses,
+            "max_cpu_pct": p.max_cpu_pct,
+            "max_gpu_pct": p.max_gpu_pct,
+            "tier": p.tier,
+        })
+    }
+
+    pub fn update_share_policy(
+        &self,
+        who: &str,
+        patch: UpdateSharePolicyReq,
+    ) -> Result<SharePolicy, Response> {
+        let _guard = self.policy_lock.lock().unwrap();
+        let cur = read_share_policy_file(&self.policy_path)
+            .map_err(|e| coded_error(500, "POLICY_READ_ERROR", &e.to_string()))?;
+
+        // HIP-1350: strictly forbid consumer subscription credential pooling before anything else.
+        let next_cred = match patch.credential_source {
+            Some(ref raw) => {
+                let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+                if is_forbidden_credential_source(&norm) {
+                    return Err(coded_error(
+                        400,
+                        "FORBIDDEN_CREDENTIAL_POOLING",
+                        "consumer_subscription credentials cannot be pooled or shared (HIP-1350)",
+                    ));
+                }
+                if !is_allowed_credential_source(&norm) {
+                    return Err(coded_error(
+                        400,
+                        "INVALID_CREDENTIAL_SOURCE",
+                        "credential_source must be one of: none, api_key, byok, dedicated_api_key, local_model, hanzo_iam, hanzo_cloud_metered",
+                    ));
+                }
+                norm
+            }
+            None => cur.credential_source.clone(),
+        };
+
+        // HIP-1475/1477: enabling or updating active sharing requires explicit user_confirmed=true.
+        // Disabling/pausing (enabled=false) always succeeds immediately without extra confirmation.
+        let next_enabled = patch.enabled.unwrap_or(cur.enabled);
+        if next_enabled && patch.user_confirmed != Some(true) {
+            return Err(coded_error(
+                400,
+                "CONSENT_REQUIRED",
+                "explicit user_confirmed=true is required to enable or update active sharing (HIP-1475/1477)",
+            ));
+        }
+        if next_enabled && is_forbidden_credential_source(&next_cred) {
+            return Err(coded_error(
+                400,
+                "FORBIDDEN_CREDENTIAL_POOLING",
+                "consumer_subscription credentials cannot be pooled or shared (HIP-1350)",
+            ));
+        }
+
+        let next_pools = match patch.pools {
+            Some(raw_pools) => {
+                let mut out = Vec::with_capacity(raw_pools.len());
+                for p in raw_pools {
+                    let norm = p.trim().to_ascii_lowercase();
+                    if !ALLOWED_SHARE_POOLS.contains(&norm.as_str()) {
+                        return Err(coded_error(
+                            400,
+                            "INVALID_POOL",
+                            &format!(
+                                "unsupported pool '{norm}'; allowed: {}",
+                                ALLOWED_SHARE_POOLS.join(", ")
+                            ),
+                        ));
+                    }
+                    if !out.contains(&norm) {
+                        out.push(norm);
+                    }
+                }
+                out
+            }
+            None => cur.pools.clone(),
+        };
+
+        let next_harnesses = match patch.harnesses {
+            Some(raw_harnesses) => {
+                let mut out = Vec::with_capacity(raw_harnesses.len());
+                for h in raw_harnesses {
+                    let trimmed = h.trim().to_ascii_lowercase();
+                    if !is_supported_harness_id(&trimmed) {
+                        return Err(coded_error(
+                            400,
+                            "INVALID_HARNESS",
+                            &format!("unsupported harness '{trimmed}'"),
+                        ));
+                    }
+                    let canon = canonical_harness_id(&trimmed);
+                    if !out.contains(&canon) {
+                        out.push(canon);
+                    }
+                }
+                out
+            }
+            None => cur.harnesses.clone(),
+        };
+
+        let next_tier = match patch.tier {
+            Some(raw_tier) => {
+                let norm = raw_tier.trim().to_ascii_lowercase();
+                if !ALLOWED_SHARE_TIERS.contains(&norm.as_str()) {
+                    return Err(coded_error(
+                        400,
+                        "INVALID_TIER",
+                        &format!(
+                            "unsupported tier '{norm}'; allowed: {}",
+                            ALLOWED_SHARE_TIERS.join(", ")
+                        ),
+                    ));
+                }
+                norm
+            }
+            None => cur.tier.clone(),
+        };
+
+        // HIP-1475/1477: reject CPU/GPU caps above 95% explicitly rather than silently mutating.
+        if let Some(cpu) = patch.max_cpu_pct {
+            if cpu > MAX_SHARE_RESOURCE_PCT {
+                return Err(coded_error(
+                    400,
+                    "INVALID_RESOURCE_CAP",
+                    &format!("max_cpu_pct must be between 0 and {MAX_SHARE_RESOURCE_PCT}"),
+                ));
+            }
+        }
+        if let Some(gpu) = patch.max_gpu_pct {
+            if gpu > MAX_SHARE_RESOURCE_PCT {
+                return Err(coded_error(
+                    400,
+                    "INVALID_RESOURCE_CAP",
+                    &format!("max_gpu_pct must be between 0 and {MAX_SHARE_RESOURCE_PCT}"),
+                ));
+            }
+        }
+
+        let next_cpu = patch
+            .max_cpu_pct
+            .unwrap_or(cur.max_cpu_pct)
+            .min(MAX_SHARE_RESOURCE_PCT);
+        let next_gpu = patch
+            .max_gpu_pct
+            .unwrap_or(cur.max_gpu_pct)
+            .min(MAX_SHARE_RESOURCE_PCT);
+
+        let next = SharePolicy {
+            enabled: next_enabled,
+            pools: next_pools,
+            harnesses: next_harnesses,
+            max_cpu_pct: next_cpu,
+            max_gpu_pct: next_gpu,
+            tier: next_tier,
+            credential_source: next_cred,
+            updated_at: Some(rfc3339_utc(now_secs())),
+            updated_by: if who.trim().is_empty() {
+                None
+            } else {
+                Some(who.trim().to_string())
+            },
+        };
+
+        write_share_policy_0600(&self.policy_path, &next)
+            .map_err(|e| coded_error(500, "POLICY_WRITE_ERROR", &e.to_string()))?;
+
+        self.ledger.record(
+            who,
+            "share_policy.update",
+            &format!(
+                "enabled={} pools={} harnesses={} cpu={} gpu={} tier={}",
+                next.enabled,
+                next.pools.join(","),
+                next.harnesses.join(","),
+                next.max_cpu_pct,
+                next.max_gpu_pct,
+                next.tier
+            ),
+        );
+
+        Ok(next)
+    }
+
+    pub fn handle_share_policy(&self, who: &str, req: &Request) -> Response {
+        match req.method.as_str() {
+            "GET" => match self.load_share_policy() {
+                Ok(policy) => Response::json(200, &json!(policy)),
+                Err(e) => coded_error(500, "POLICY_READ_ERROR", &e.to_string()),
+            },
+            "PUT" => {
+                let raw_val: Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return coded_error(400, "INVALID_JSON", &format!("invalid JSON body: {e}"));
+                    }
+                };
+                if let Some(obj) = raw_val.as_object() {
+                    if let Some(bad_key) = find_forbidden_policy_key(obj) {
+                        return coded_error(
+                            400,
+                            "FORBIDDEN_CREDENTIAL_POOLING",
+                            &format!(
+                                "forbidden credential key '{bad_key}' cannot be submitted or pooled (HIP-1350)"
+                            ),
+                        );
+                    }
+                }
+                let patch: UpdateSharePolicyReq = match serde_json::from_value(raw_val) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return coded_error(400, "INVALID_JSON", &format!("invalid JSON body: {e}"));
+                    }
+                };
+                match self.update_share_policy(who, patch) {
+                    Ok(policy) => Response::json(200, &json!(policy)),
+                    Err(resp) => resp,
+                }
+            }
+            _ => Response::error(405, "GET or PUT /v1/node/share-policy"),
+        }
+    }
+
+    pub fn handle_harnesses(&self, req: &Request) -> Response {
+        if req.method != "GET" {
+            return Response::error(405, "GET /v1/research/harnesses");
+        }
+        let policy = self.load_share_policy().unwrap_or_default();
+        let payload =
+            detect_harnesses_with_path(std::env::var_os("PATH").as_deref(), true, &policy);
+        Response::json(200, &payload)
+    }
+
+    pub async fn handle_bench(&self, who: &str, req: &Request) -> Response {
+        if req.method != "POST" {
+            return Response::error(405, "POST /v1/research/bench");
+        }
+        let bench_req: BenchResearchReq = if req.body.is_empty() {
+            BenchResearchReq::default()
+        } else {
+            match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return coded_error(400, "INVALID_JSON", &format!("invalid JSON body: {e}"));
+                }
+            }
+        };
+        self.execute_bench_with_bins(who, bench_req, None, None).await
+    }
+
+    pub async fn execute_bench_with_bins(
+        &self,
+        who: &str,
+        req: BenchResearchReq,
+        mcp_bin_override: Option<PathBuf>,
+        gen_bin_override: Option<PathBuf>,
+    ) -> Response {
+        let tiers = req
+            .tiers
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("T1,T3,T5,T8,T12,T19")
+            .to_string();
+        if !valid_cli_token(&tiers, 128) {
+            return coded_error(400, "INVALID_TIERS", "invalid tiers format");
+        }
+
+        let pool = req
+            .pool
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("open-research")
+            .to_ascii_lowercase();
+        if !ALLOWED_SHARE_POOLS.contains(&pool.as_str()) {
+            return coded_error(
+                400,
+                "INVALID_POOL",
+                &format!(
+                    "unsupported pool '{pool}'; allowed: {}",
+                    ALLOWED_SHARE_POOLS.join(", ")
+                ),
+            );
+        }
+
+        let harness = req
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("hanzo-mcp")
+            .to_ascii_lowercase();
+
+        let timeout_secs = req
+            .timeout_seconds
+            .unwrap_or(DEFAULT_BENCH_TIMEOUT_SECONDS)
+            .clamp(1, 3_600);
+
+        let policy = self.load_share_policy().unwrap_or_default();
+        let _active_guard = self.hold_active_guard();
+        let run_seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let run_tag = format!("{}_{}_{}", std::process::id(), now_secs(), run_seq);
+        let report_path = std::env::temp_dir().join(format!("hanzo-bench-report-{run_tag}.json"));
+        let _report_guard = TempFileGuard(report_path.clone());
+
+        // Path 1: Native `hanzo-mcp bench` (default 1 -> 19 canonical MCP ablation)
+        if harness == "hanzo-mcp" {
+            let model = req
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("zen7-native-baseline")
+                .to_string();
+            if !valid_cli_token(&model, 128) {
+                return coded_error(400, "INVALID_MODEL", "invalid model identifier");
+            }
+
+            let bin = match mcp_bin_override.or_else(|| discover_tool_binary("HANZO_MCP_BIN", "hanzo-mcp")) {
+                Some(p) => p,
+                None => {
+                    return coded_error(
+                        503,
+                        "BINARY_NOT_FOUND",
+                        "hanzo-mcp binary not found in PATH",
+                    );
+                }
+            };
+
+            let policy_opted_open_research =
+                policy.enabled && policy.pools.iter().any(|p| p == "open-research");
+            let should_submit = if req.dry_run {
+                false
+            } else {
+                match req.submit {
+                    Some(explicit) => explicit,
+                    None => pool == "open-research" && policy_opted_open_research,
+                }
+            };
+
+            let science_url = req
+                .science_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_CLOUD_API)
+                .to_string();
+            if !(science_url.starts_with("https://") || science_url.starts_with("http://127.0.0.1") || science_url.starts_with("http://localhost")) {
+                return coded_error(
+                    400,
+                    "INVALID_SCIENCE_URL",
+                    "science_url must be https:// or loopback http://",
+                );
+            }
+
+            let dry_path = std::env::temp_dir().join(format!("hanzo-bench-science-{run_tag}.json"));
+            let _dry_guard = TempFileGuard(dry_path.clone());
+
+            let mut cmd = proc::bg_tokio_cmd(&bin);
+            cmd.arg("bench")
+                .arg("--tiers")
+                .arg(&tiers)
+                .arg("--model")
+                .arg(&model)
+                .arg("--pool")
+                .arg(&pool)
+                .arg("--out")
+                .arg(&report_path)
+                .arg("--science-url")
+                .arg(&science_url)
+                .kill_on_drop(true);
+
+            if should_submit {
+                cmd.arg("--submit");
+            } else {
+                cmd.arg("--dry-run").arg(&dry_path);
+            }
+
+            self.ledger.record(
+                who,
+                "research.bench.start",
+                &format!("harness=hanzo-mcp tiers={tiers} pool={pool} submit={should_submit}"),
+            );
+
+            let t0 = Instant::now();
+            let output = match run_process_bounded(
+                cmd,
+                Duration::from_secs(timeout_secs),
+                MAX_CAPTURE_BYTES,
+            )
+            .await
+            {
+                Ok(o) => o,
+                Err(ProcessRunError::Spawn(e)) => {
+                    return coded_error(
+                        500,
+                        "BENCH_SPAWN_FAILED",
+                        &format!("failed to spawn hanzo-mcp: {e}"),
+                    );
+                }
+                Err(ProcessRunError::Timeout) => {
+                    return coded_error(
+                        504,
+                        "BENCH_TIMEOUT",
+                        &format!("hanzo-mcp bench timed out after {timeout_secs}s"),
+                    );
+                }
+            };
+            let duration_ms = t0.elapsed().as_millis() as u64;
+            let exit_code = output.exit_code;
+
+            let report_bytes = match std::fs::read(&report_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    let stderr_snip = scrub_secrets(&String::from_utf8_lossy(&output.stderr))
+                        .chars()
+                        .take(512)
+                        .collect::<String>();
+                    return coded_error(
+                        502,
+                        "BENCH_REPORT_MISSING",
+                        &format!("hanzo-mcp bench exited {exit_code} without report ({e}): {stderr_snip}"),
+                    );
+                }
+            };
+            let report_sha256 = sha256_hex(&report_bytes);
+            let report: Value = match serde_json::from_slice(&report_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    return coded_error(
+                        502,
+                        "BENCH_REPORT_INVALID",
+                        &format!("failed to parse hanzo-mcp JSON report: {e}"),
+                    );
+                }
+            };
+
+            let science_receipt = if should_submit {
+                let stdout_summary = scrub_secrets(&String::from_utf8_lossy(&output.stdout))
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(20)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                json!({
+                    "submitted": output.success,
+                    "mode": "submitted",
+                    "science_url": science_url,
+                    "benchmark_id": report.get("benchmark_id").cloned().unwrap_or(Value::Null),
+                    "report_sha256": report_sha256,
+                    "exit_code": exit_code,
+                    "summary": stdout_summary,
+                })
+            } else {
+                let dry_doc: Option<Value> = std::fs::read(&dry_path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok());
+                json!({
+                    "submitted": false,
+                    "mode": "dry_run",
+                    "science_url": science_url,
+                    "benchmark_id": dry_doc.as_ref().and_then(|d| d.get("benchmark_id")).cloned()
+                        .or_else(|| report.get("benchmark_id").cloned())
+                        .unwrap_or(Value::Null),
+                    "report_sha256": dry_doc.as_ref().and_then(|d| d.get("report_sha256")).cloned()
+                        .unwrap_or_else(|| json!(report_sha256)),
+                    "endpoints": dry_doc.as_ref().and_then(|d| d.get("endpoints")).cloned()
+                        .unwrap_or_else(|| json!({
+                            "benchmarks": format!("{science_url}/v1/research/benchmarks"),
+                            "runs": format!("{science_url}/v1/research/runs"),
+                            "artifacts": format!("{science_url}/v1/research/artifacts"),
+                        })),
+                    "artifact_sha256": dry_doc
+                        .as_ref()
+                        .and_then(|d| d.pointer("/requests/POST ~1v1~1research~1artifacts/sha256"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    "run_id": dry_doc
+                        .as_ref()
+                        .and_then(|d| d.pointer("/requests/POST ~1v1~1research~1artifacts/run_id"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                })
+            };
+
+            self.ledger.record(
+                who,
+                "research.bench.finish",
+                &format!("harness=hanzo-mcp exit={exit_code} sha256={report_sha256}"),
+            );
+
+            return Response::json(
+                if output.success { 200 } else { 502 },
+                &json!({
+                    "ok": output.success,
+                    "harness": "hanzo-mcp",
+                    "binary_path": bin.display().to_string(),
+                    "tiers": tiers,
+                    "model": model,
+                    "pool": pool,
+                    "submitted": should_submit && output.success,
+                    "exit_code": exit_code,
+                    "duration_ms": duration_ms,
+                    "report_sha256": report_sha256,
+                    "report": report,
+                    "science_receipt": science_receipt,
+                }),
+            );
+        }
+
+        // Path 2: Opted-in `hanzo-gen --backend <harness>` orchestration via metered Enso/Zen (--cloud)
+        if !is_supported_harness_id(&harness) {
+            return coded_error(
+                400,
+                "INVALID_HARNESS",
+                &format!("unsupported harness '{harness}'"),
+            );
+        }
+        let Some(gen_backend) = gen_backend_for_harness(&harness) else {
+            return coded_error(
+                400,
+                "UNSUPPORTED_GEN_BACKEND",
+                &format!(
+                    "harness '{harness}' is not a hanzo-gen --backend target; supported: {}",
+                    CANONICAL_GEN_BACKENDS.join(", ")
+                ),
+            );
+        };
+
+        // HIP-1350 defense in depth
+        if is_forbidden_credential_source(&policy.credential_source) {
+            return coded_error(
+                400,
+                "FORBIDDEN_CREDENTIAL_POOLING",
+                "consumer_subscription credentials cannot be pooled or shared (HIP-1350)",
+            );
+        }
+
+        // HIP-1475/1477: third-party / harness orchestration MUST be explicitly opted in.
+        if !policy.is_harness_opted_in(&harness) {
+            return coded_error(
+                403,
+                "HARNESS_NOT_OPTED_IN",
+                &format!(
+                    "harness '{harness}' is not opted in; enable sharing and opt in via PUT /v1/node/share-policy with user_confirmed=true"
+                ),
+            );
+        }
+
+        let gen_bin = match gen_bin_override.or_else(|| discover_tool_binary("HANZO_GEN_BIN", "hanzo-gen")) {
+            Some(p) => p,
+            None => {
+                return coded_error(
+                    503,
+                    "BINARY_NOT_FOUND",
+                    "hanzo-gen binary not found in PATH",
+                );
+            }
+        };
+
+        let model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("enso-auto")
+            .to_string();
+        if !valid_cli_token(&model, 128) {
+            return coded_error(400, "INVALID_MODEL", "invalid model identifier");
+        }
+
+        let task = req
+            .task
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "Run native hanzo-mcp bench --tiers {tiers} --model {model} --pool {pool} --out {}",
+                    report_path.display()
+                )
+            });
+
+        self.ledger.record(
+            who,
+            "research.bench.start",
+            &format!("harness={harness} backend={gen_backend} model={model} pool={pool} cloud=true"),
+        );
+
+        let t0 = Instant::now();
+        // HIP-1350: always enforce `--cloud --model <model> --no-link` so all third-party
+        // harness orchestration runs through metered Enso/Zen (api.hanzo.ai) with zero
+        // consumer subscription pooling.
+        let mut gen_cmd = proc::bg_tokio_cmd(&gen_bin);
+        gen_cmd
+            .arg("--backend")
+            .arg(gen_backend)
+            .arg("--cloud")
+            .arg("--model")
+            .arg(&model)
+            .arg("--no-link")
+            .arg(&task);
+        let output = match run_process_bounded(
+            gen_cmd,
+            Duration::from_secs(timeout_secs),
+            MAX_CAPTURE_BYTES,
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(ProcessRunError::Spawn(e)) => {
+                return coded_error(
+                    500,
+                    "BENCH_SPAWN_FAILED",
+                    &format!("failed to spawn hanzo-gen: {e}"),
+                );
+            }
+            Err(ProcessRunError::Timeout) => {
+                return coded_error(
+                    504,
+                    "BENCH_TIMEOUT",
+                    &format!("hanzo-gen --backend {gen_backend} timed out after {timeout_secs}s"),
+                );
+            }
+        };
+
+        let duration_ms = t0.elapsed().as_millis() as u64;
+        let exit_code = output.exit_code;
+        let stdout_text = scrub_secrets(&String::from_utf8_lossy(&output.stdout));
+        let stderr_text = scrub_secrets(&String::from_utf8_lossy(&output.stderr));
+
+        let (report, report_sha256) = match std::fs::read(&report_path) {
+            Ok(bytes) => {
+                let sha = sha256_hex(&bytes);
+                let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+                (parsed, Some(sha))
+            }
+            Err(_) => (None, None),
+        };
+
+        self.ledger.record(
+            who,
+            "research.bench.finish",
+            &format!("harness={harness} backend={gen_backend} exit={exit_code}"),
+        );
+
+        Response::json(
+            if output.success { 200 } else { 502 },
+            &json!({
+                "ok": output.success,
+                "harness": harness,
+                "backend": gen_backend,
+                "orchestrator": "hanzo-gen",
+                "binary_path": gen_bin.display().to_string(),
+                "credential_mode": "hanzo_cloud_metered",
+                "tiers": tiers,
+                "model": model,
+                "pool": pool,
+                "submitted": false,
+                "exit_code": exit_code,
+                "duration_ms": duration_ms,
+                "report_sha256": report_sha256,
+                "report": report,
+                "stdout": stdout_text,
+                "stderr": stderr_text,
+                "stdout_truncated": output.stdout_truncated,
+                "stderr_truncated": output.stderr_truncated,
+                "scrub_verified": true,
+                "science_receipt": {
+                    "submitted": false,
+                    "mode": "hanzo_gen_metered_cloud",
+                    "backend": gen_backend,
+                    "model": model,
+                    "report_sha256": report_sha256,
+                },
+            }),
+        )
     }
 
     pub fn active_runs(&self) -> usize {
@@ -521,16 +2153,16 @@ impl Research {
                 record.duration_ms = duration_ms;
                 record.ended_at = Some(ended_str);
 
-                // Always content-address the execution transcript as a report artifact.
-                let mut log_bytes = Vec::new();
-                log_bytes.extend_from_slice(&stdout);
+                // Always content-address the scrubbed execution transcript as a report artifact.
+                let mut log_text = scrub_secrets(&String::from_utf8_lossy(&stdout));
                 if !stderr.is_empty() {
-                    log_bytes.extend_from_slice(b"\n--- stderr ---\n");
-                    log_bytes.extend_from_slice(&stderr);
+                    log_text.push_str("\n--- stderr ---\n");
+                    log_text.push_str(&scrub_secrets(&String::from_utf8_lossy(&stderr)));
                 }
-                if log_bytes.is_empty() {
-                    log_bytes.extend_from_slice(format!("exit_code={code}\n").as_bytes());
+                if log_text.is_empty() {
+                    log_text.push_str(&format!("exit_code={code}\n"));
                 }
+                let log_bytes = log_text.into_bytes();
                 let log_sha = sha256_hex(&log_bytes);
                 let log_art = ArtifactDigest {
                     path: "execution.log".to_string(),
@@ -629,6 +2261,12 @@ impl Research {
         }
         if method == "GET" && (path == "/v1/research/health" || path == "/v1/research") {
             return Response::json(200, &self.health());
+        }
+        if path == "/v1/research/harnesses" {
+            return self.handle_harnesses(&req);
+        }
+        if path == "/v1/research/bench" {
+            return self.handle_bench(who, &req).await;
         }
         if path == "/v1/research/runs" {
             return match method {
@@ -741,36 +2379,28 @@ async fn run_command_bounded(
     max_secs: u64,
 ) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
     if let Some(vm) = vm_bin {
-        let vm_try = tokio::time::timeout(
-            Duration::from_secs(max_secs),
-            proc::bg_tokio_cmd(vm)
-                .arg("exec")
-                .arg("--workdir")
-                .arg(workspace)
-                .arg("--")
-                .arg("sh")
-                .arg("-lc")
-                .arg(command)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        match vm_try {
-            Ok(Ok(out)) if out.status.code() != Some(2) => {
-                let code = out.status.code().unwrap_or(1);
-                let mut so = out.stdout;
-                let mut se = out.stderr;
-                so.truncate(MAX_CAPTURE_BYTES);
-                se.truncate(MAX_CAPTURE_BYTES);
-                return Ok((code, so, se, "hanzo-vm".to_string()));
+        let mut vm_cmd = proc::bg_tokio_cmd(vm);
+        vm_cmd
+            .arg("exec")
+            .arg("--workdir")
+            .arg(workspace)
+            .arg("--")
+            .arg("sh")
+            .arg("-lc")
+            .arg(command);
+        match run_process_bounded(vm_cmd, Duration::from_secs(max_secs), MAX_CAPTURE_BYTES).await {
+            Ok(out) if out.exit_code != 2 => {
+                return Ok((out.exit_code, out.stdout, out.stderr, "hanzo-vm".to_string()));
             }
-            Err(_) => {
+            Err(ProcessRunError::Timeout) => {
                 return Err(format!(
                     "budget exceeded: execution timed out after {max_secs}s inside hanzo-vm"
                 ));
             }
-            Ok(Ok(_)) => return Err("isolated research runtime refused execution (exit 2)".into()),
-            Ok(Err(e)) => return Err(format!("isolated research runtime failed to start: {e}")),
+            Ok(_) => return Err("isolated research runtime refused execution (exit 2)".into()),
+            Err(ProcessRunError::Spawn(e)) => {
+                return Err(format!("isolated research runtime failed to start: {e}"));
+            }
         }
     }
 
@@ -887,7 +2517,6 @@ const CANCEL_GRACE_SECS: u64 = 20;
 /// Reads a pipe to its end, keeping the first `MAX_CAPTURE_BYTES` and discarding
 /// the rest so a chatty job cannot grow this process.
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
-    use tokio::io::AsyncReadExt;
     let Some(mut r) = pipe else { return Vec::new() };
     let mut kept = Vec::new();
     let mut buf = [0u8; 16 * 1024];
@@ -1159,16 +2788,43 @@ mod tests {
         let srv = tokio::spawn(async move {
             for _ in 0..3 {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 65536];
-                let n = sock.read(&mut buf).await.unwrap();
-                let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                let first_line = text.lines().next().unwrap_or("").to_string();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break buf.len();
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                };
+                let head_text = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let first_line = head_text.lines().next().unwrap_or("").to_string();
+                let content_len: usize = head_text
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < head_end + content_len {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
                 rec_clone.lock().unwrap().push(first_line);
                 sock.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"recorded\":1}",
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"recorded\":1}",
                 )
                 .await
                 .unwrap();
+                let _ = sock.shutdown().await;
             }
         });
 
@@ -1272,6 +2928,1423 @@ mod tests {
             .unwrap();
         assert_eq!(timed_out.status, "faulted");
         assert!(timed_out.error.as_deref().unwrap_or("").contains("budget exceeded"));
+    }
+
+    #[test]
+    fn share_policy_defaults_off_per_hip_1475_1477() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let policy_path = dir.path().join("hanzod-share-policy.json");
+        let research = Research::with_paths(dir.path().join("runs.sqlite"), policy_path, ledger);
+
+        let resp = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "GET".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: vec![],
+            },
+        );
+        assert_eq!(resp.status, 200);
+        let p: SharePolicy = serde_json::from_slice(&resp.body).unwrap();
+        assert!(!p.enabled, "HIP-1475/1477 default-off invariant");
+        assert!(p.pools.is_empty());
+        assert!(p.harnesses.is_empty());
+        assert_eq!(p.max_cpu_pct, 50);
+        assert_eq!(p.max_gpu_pct, 50);
+        assert_eq!(p.tier, "public");
+    }
+
+    #[test]
+    fn share_policy_rejects_enable_without_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let policy_path = dir.path().join("hanzod-share-policy.json");
+        let research = Research::with_paths(dir.path().join("runs.sqlite"), policy_path.clone(), ledger);
+
+        for body in [
+            json!({ "enabled": true, "pools": ["open-research"] }),
+            json!({ "enabled": true, "user_confirmed": false, "pools": ["open-research"] }),
+        ] {
+            let resp = research.handle_share_policy(
+                "alice",
+                &Request {
+                    method: "PUT".into(),
+                    target: "/v1/node/share-policy".into(),
+                    headers: vec![],
+                    body: serde_json::to_vec(&body).unwrap(),
+                },
+            );
+            assert_eq!(resp.status, 400);
+            let doc: Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(doc["code"], "CONSENT_REQUIRED");
+            assert!(doc["error"].as_str().unwrap().contains("CONSENT_REQUIRED"));
+        }
+
+        // File must not be persisted as enabled after rejected attempts.
+        assert!(!policy_path.exists());
+        assert!(!research.load_share_policy().unwrap().enabled);
+    }
+
+    #[test]
+    fn share_policy_rejects_consumer_subscription_pooling() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let policy_path = dir.path().join("hanzod-share-policy.json");
+        let research = Research::with_paths(dir.path().join("runs.sqlite"), policy_path.clone(), ledger);
+
+        let body = json!({
+            "enabled": true,
+            "user_confirmed": true,
+            "pools": ["open-research"],
+            "harnesses": ["claude"],
+            "credential_source": "consumer_subscription"
+        });
+        let resp = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "PUT".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&body).unwrap(),
+            },
+        );
+        assert_eq!(resp.status, 400);
+        let doc: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(doc["code"], "FORBIDDEN_CREDENTIAL_POOLING");
+        assert!(doc["error"]
+            .as_str()
+            .unwrap()
+            .contains("FORBIDDEN_CREDENTIAL_POOLING"));
+        assert!(!policy_path.exists());
+    }
+
+    #[test]
+    fn share_policy_rejects_invalid_pool_harness_and_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let policy_path = dir.path().join("hanzod-share-policy.json");
+        let research = Research::with_paths(dir.path().join("runs.sqlite"), policy_path, ledger);
+
+        let bad_pool = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "PUT".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&json!({
+                    "enabled": true,
+                    "user_confirmed": true,
+                    "pools": ["unknown-pool"]
+                }))
+                .unwrap(),
+            },
+        );
+        assert_eq!(bad_pool.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bad_pool.body).unwrap()["code"],
+            "INVALID_POOL"
+        );
+
+        let bad_harness = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "PUT".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&json!({
+                    "enabled": true,
+                    "user_confirmed": true,
+                    "harnesses": ["nonexistent-agent"]
+                }))
+                .unwrap(),
+            },
+        );
+        assert_eq!(bad_harness.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bad_harness.body).unwrap()["code"],
+            "INVALID_HARNESS"
+        );
+
+        let bad_tier = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "PUT".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&json!({
+                    "enabled": false,
+                    "tier": "galactic"
+                }))
+                .unwrap(),
+            },
+        );
+        assert_eq!(bad_tier.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bad_tier.body).unwrap()["code"],
+            "INVALID_TIER"
+        );
+    }
+
+    #[test]
+    fn share_policy_valid_opt_in_caps_resources_persists_0600_and_pauses() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let policy_path = dir.path().join("nested").join("hanzod-share-policy.json");
+        let research = Research::with_paths(dir.path().join("runs.sqlite"), policy_path.clone(), ledger.clone());
+
+        // 0. Over-limit CPU/GPU values (96, 100) must be rejected with 400 INVALID_RESOURCE_CAP.
+        for (cpu, gpu) in [(96, 50), (100, 50), (50, 96), (50, 100)] {
+            let bad = research.handle_share_policy(
+                "alice",
+                &Request {
+                    method: "PUT".into(),
+                    target: "/v1/node/share-policy".into(),
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "enabled": true,
+                        "user_confirmed": true,
+                        "max_cpu_pct": cpu,
+                        "max_gpu_pct": gpu
+                    }))
+                    .unwrap(),
+                },
+            );
+            assert_eq!(bad.status, 400, "cpu={cpu} gpu={gpu} must be 400");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bad.body).unwrap()["code"],
+                "INVALID_RESOURCE_CAP"
+            );
+        }
+        assert!(!policy_path.exists());
+
+        // 1. Valid boundary values (0, 1, 95) succeed and persist with 0600 permissions.
+        for (cpu, gpu) in [(0u8, 0u8), (1u8, 1u8), (95u8, 95u8)] {
+            let ok = research.handle_share_policy(
+                "alice",
+                &Request {
+                    method: "PUT".into(),
+                    target: "/v1/node/share-policy".into(),
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "enabled": true,
+                        "user_confirmed": true,
+                        "pools": ["open-research", "open-source", "open-research"],
+                        "harnesses": ["hanzo-gen", "hanzo", "claude", "codex"],
+                        "max_cpu_pct": cpu,
+                        "max_gpu_pct": gpu,
+                        "tier": "research",
+                        "credential_source": "hanzo_cloud_metered"
+                    }))
+                    .unwrap(),
+                },
+            );
+            assert_eq!(ok.status, 200, "cpu={cpu} gpu={gpu} must succeed");
+            let parsed: SharePolicy = serde_json::from_slice(&ok.body).unwrap();
+            assert_eq!(parsed.max_cpu_pct, cpu);
+            assert_eq!(parsed.max_gpu_pct, gpu);
+        }
+
+        let active = research.load_share_policy().unwrap();
+        assert!(active.enabled);
+        assert_eq!(active.pools, vec!["open-research", "open-source"]);
+        assert_eq!(active.harnesses, vec!["hanzo-gen", "zen7", "claude", "codex"]);
+        assert_eq!(active.max_cpu_pct, 95);
+        assert_eq!(active.max_gpu_pct, 95);
+        assert_eq!(active.tier, "research");
+        assert_eq!(active.credential_source, "hanzo_cloud_metered");
+        assert_eq!(active.updated_by.as_deref(), Some("alice"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&policy_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "share policy file must be mode 0600");
+        }
+
+        // 2. Re-open Research to verify durable disk persistence.
+        let reopened = Research::with_paths(dir.path().join("runs.sqlite"), policy_path.clone(), ledger);
+        let reloaded = reopened.load_share_policy().unwrap();
+        assert_eq!(reloaded, active);
+
+        // 3. Pause (enabled=false) must succeed immediately without requiring user_confirmed.
+        let pause = reopened.handle_share_policy(
+            "",
+            &Request {
+                method: "PUT".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&json!({ "enabled": false })).unwrap(),
+            },
+        );
+        assert_eq!(pause.status, 200);
+        let paused: SharePolicy = serde_json::from_slice(&pause.body).unwrap();
+        assert!(!paused.enabled);
+        assert_eq!(paused.updated_by, None);
+        assert_eq!(paused.pools, vec!["open-research", "open-source"]);
+        assert!(!reopened.load_share_policy().unwrap().enabled);
+    }
+
+    #[test]
+    fn harness_detection_probes_path_natively_and_reports_hanzo_gen_orchestrator() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let make_exe = |name: &str, executable: bool| {
+            let p = bin_dir.join(name);
+            std::fs::write(&p, "#!/bin/sh\necho ok\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if executable { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            p
+        };
+
+        let gen_path = make_exe("hanzo-gen", true);
+        let claude_path = make_exe("claude", true);
+        let _non_exec_codex = make_exe("codex", false);
+        let aider_path = make_exe("aider", true);
+
+        let policy = SharePolicy {
+            enabled: true,
+            pools: vec!["open-research".into()],
+            harnesses: vec!["hanzo-gen".into(), "claude".into()],
+            ..SharePolicy::default()
+        };
+
+        let doc = detect_harnesses_with_path(Some(bin_dir.as_os_str()), false, &policy);
+        assert_eq!(doc["orchestrator"]["id"], "hanzo-gen");
+        assert_eq!(doc["orchestrator"]["installed"], true);
+        assert_eq!(
+            doc["orchestrator"]["binary_path"].as_str().unwrap(),
+            gen_path.display().to_string()
+        );
+        let backends = doc["orchestrator"]["canonical_backends"].as_array().unwrap();
+        for want in [
+            "dev", "claude", "codex", "cursor", "agy", "gemini", "qwen", "opencode", "kilo",
+            "crush", "pi", "copilot", "amp", "grok", "muse",
+        ] {
+            assert!(
+                backends.iter().any(|b| b == want),
+                "missing canonical backend {want}"
+            );
+        }
+
+        let harnesses = doc["harnesses"].as_array().unwrap();
+        let find = |id: &str| harnesses.iter().find(|h| h["id"] == id).unwrap();
+
+        let claude = find("claude");
+        assert_eq!(claude["installed"], true);
+        assert_eq!(claude["binary_path"], claude_path.display().to_string());
+        assert_eq!(claude["opted_in"], true);
+        assert_eq!(claude["via_hanzo_gen"], true);
+        assert!(claude["credential_mode_allowed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m != "consumer_subscription"));
+
+        let codex = find("codex");
+        #[cfg(unix)]
+        assert_eq!(codex["installed"], false, "non-executable file should not count as installed");
+        assert_eq!(codex["opted_in"], false);
+        assert_eq!(codex["via_hanzo_gen"], true);
+
+        let aider = find("aider");
+        assert_eq!(aider["installed"], true);
+        assert_eq!(aider["binary_path"], aider_path.display().to_string());
+        assert_eq!(aider["via_hanzo_gen"], false);
+    }
+
+    #[tokio::test]
+    async fn bench_runs_native_mcp_and_enforces_opt_in_plus_cloud_flag_for_hanzo_gen() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let policy_path = dir.path().join("hanzod-share-policy.json");
+        let research = Research::with_paths(dir.path().join("runs.sqlite"), policy_path, ledger);
+
+        // 1. Mock `hanzo-mcp` executable writing a valid JSON report and dry-run Science receipt.
+        let mock_mcp = dir.path().join("mock-hanzo-mcp.sh");
+        std::fs::write(
+            &mock_mcp,
+            r#"#!/bin/sh
+OUT=""
+DRY=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) OUT="$2"; shift 2 ;;
+    --dry-run) DRY="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{"benchmark_id":"hanzo.mcp.ablation.1to19","pareto_winner":"T1","scrub_verified":true,"tiers":[]}\n' > "$OUT"
+if [ -n "$DRY" ]; then
+  printf '{"benchmark_id":"hanzo.mcp.ablation.1to19","report_sha256":"abc123","endpoints":{"runs":"https://api.hanzo.ai/v1/research/runs"}}\n' > "$DRY"
+fi
+echo "bench ok"
+"#,
+        )
+        .unwrap();
+
+        // 2. Mock `hanzo-gen` executable asserting --backend, --cloud, --model, --no-link args.
+        let mock_gen = dir.path().join("mock-hanzo-gen.sh");
+        let args_log = dir.path().join("gen-args.txt");
+        std::fs::write(
+            &mock_gen,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho 'hanzo-gen cloud ok'\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&mock_gen, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Default `hanzo-mcp` bench succeeds with dry-run Science receipt (policy is default-off).
+        let mcp_resp = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq {
+                    tiers: Some("T1".into()),
+                    model: Some("zen7-native-baseline".into()),
+                    pool: Some("open-research".into()),
+                    ..BenchResearchReq::default()
+                },
+                Some(mock_mcp),
+                None,
+            )
+            .await;
+        assert_eq!(mcp_resp.status, 200);
+        let mcp_doc: Value = serde_json::from_slice(&mcp_resp.body).unwrap();
+        assert_eq!(mcp_doc["ok"], true);
+        assert_eq!(mcp_doc["harness"], "hanzo-mcp");
+        assert_eq!(mcp_doc["submitted"], false);
+        assert_eq!(mcp_doc["report"]["benchmark_id"], "hanzo.mcp.ablation.1to19");
+        assert_eq!(mcp_doc["science_receipt"]["mode"], "dry_run");
+        assert_eq!(mcp_doc["science_receipt"]["report_sha256"], "abc123");
+
+        // Third-party harness `claude` must be refused with 403 HARNESS_NOT_OPTED_IN before opt-in.
+        let denied = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq {
+                    harness: Some("claude".into()),
+                    ..BenchResearchReq::default()
+                },
+                None,
+                Some(mock_gen.clone()),
+            )
+            .await;
+        assert_eq!(denied.status, 403);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&denied.body).unwrap()["code"],
+            "HARNESS_NOT_OPTED_IN"
+        );
+
+        // Opt into `claude` with explicit user_confirmed=true and metered credential_source.
+        let opt = research.update_share_policy(
+            "alice",
+            UpdateSharePolicyReq {
+                enabled: Some(true),
+                user_confirmed: Some(true),
+                pools: Some(vec!["open-research".into()]),
+                harnesses: Some(vec!["claude".into()]),
+                credential_source: Some("hanzo_cloud_metered".into()),
+                ..UpdateSharePolicyReq::default()
+            },
+        );
+        assert!(opt.is_ok());
+
+        // Now `claude` runs via `hanzo-gen --backend claude --cloud --model enso-auto --no-link "<task>"`.
+        let gen_resp = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq {
+                    harness: Some("claude".into()),
+                    task: Some("run smoke bench".into()),
+                    ..BenchResearchReq::default()
+                },
+                None,
+                Some(mock_gen),
+            )
+            .await;
+        assert_eq!(gen_resp.status, 200);
+        let gen_doc: Value = serde_json::from_slice(&gen_resp.body).unwrap();
+        assert_eq!(gen_doc["ok"], true);
+        assert_eq!(gen_doc["backend"], "claude");
+        assert_eq!(gen_doc["credential_mode"], "hanzo_cloud_metered");
+        assert_eq!(gen_doc["model"], "enso-auto");
+
+        let recorded_args: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            recorded_args,
+            vec![
+                "--backend",
+                "claude",
+                "--cloud",
+                "--model",
+                "enso-auto",
+                "--no-link",
+                "run smoke bench",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn research_subsystem_routes_canonical_harnesses_and_bench_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let research = Research::with_paths(
+            dir.path().join("runs.sqlite"),
+            dir.path().join("hanzod-share-policy.json"),
+            ledger,
+        );
+
+        // GET /v1/research/harnesses succeeds via Subsystem::frame.
+        let Reply::Whole(h_ok) = research
+            .frame(
+                "alice",
+                Request {
+                    method: "GET".into(),
+                    target: "/v1/research/harnesses".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole response");
+        };
+        assert_eq!(h_ok.status, 200);
+        let h_doc: Value = serde_json::from_slice(&h_ok.body).unwrap();
+        assert_eq!(h_doc["orchestrator"]["id"], "hanzo-gen");
+        assert!(h_doc["harnesses"].is_array());
+
+        // Wrong method on /v1/research/harnesses returns 405 citing canonical route.
+        let Reply::Whole(h_405) = research
+            .frame(
+                "alice",
+                Request {
+                    method: "POST".into(),
+                    target: "/v1/research/harnesses".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole response");
+        };
+        assert_eq!(h_405.status, 405);
+        assert!(String::from_utf8_lossy(&h_405.body).contains("/v1/research/harnesses"));
+
+        // GET /v1/research/bench returns 405 citing canonical route; POST with invalid JSON returns 400.
+        let Reply::Whole(b_405) = research
+            .frame(
+                "alice",
+                Request {
+                    method: "GET".into(),
+                    target: "/v1/research/bench".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole response");
+        };
+        assert_eq!(b_405.status, 405);
+        assert!(String::from_utf8_lossy(&b_405.body).contains("/v1/research/bench"));
+
+        let Reply::Whole(b_400) = research
+            .frame(
+                "alice",
+                Request {
+                    method: "POST".into(),
+                    target: "/v1/research/bench".into(),
+                    headers: vec![],
+                    body: b"{not-json".to_vec(),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole response");
+        };
+        assert_eq!(b_400.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&b_400.body).unwrap()["code"],
+            "INVALID_JSON"
+        );
+    }
+
+    #[test]
+    fn share_policy_rejects_all_forbidden_credential_sources_and_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let policy_path = dir.path().join("hanzod-share-policy.json");
+        let research = Research::with_paths(dir.path().join("runs.sqlite"), policy_path.clone(), ledger);
+
+        for src in [
+            "consumer_subscription",
+            "consumer-subscription-pro",
+            "personal_subscription",
+            "personal-subscription-team",
+            "oauth_consumer",
+            "consumer_oauth",
+            "personal_oauth",
+            "subscription_pooling",
+            "account_sharing",
+            "session_cookie",
+            "browser_session",
+            "claude_pro",
+            "claude_max",
+            "chatgpt_plus",
+            "chatgpt_pro",
+            "copilot_individual",
+            "gemini_advanced",
+        ] {
+            let resp = research.handle_share_policy(
+                "alice",
+                &Request {
+                    method: "PUT".into(),
+                    target: "/v1/node/share-policy".into(),
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({
+                        "enabled": true,
+                        "user_confirmed": true,
+                        "credential_source": src,
+                    }))
+                    .unwrap(),
+                },
+            );
+            assert_eq!(resp.status, 400, "source {src} must return 400");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&resp.body).unwrap()["code"],
+                "FORBIDDEN_CREDENTIAL_POOLING",
+                "source {src} must return FORBIDDEN_CREDENTIAL_POOLING"
+            );
+        }
+
+        // Unknown non-forbidden credential_source -> INVALID_CREDENTIAL_SOURCE.
+        let invalid_cred = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "PUT".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&json!({
+                    "enabled": false,
+                    "credential_source": "carrier_pigeon",
+                }))
+                .unwrap(),
+            },
+        );
+        assert_eq!(invalid_cred.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&invalid_cred.body).unwrap()["code"],
+            "INVALID_CREDENTIAL_SOURCE"
+        );
+
+        // Forbidden top-level JSON keys must be rejected with FORBIDDEN_CREDENTIAL_POOLING.
+        for bad_key in [
+            "consumer_subscription",
+            "consumer_token",
+            "oauth_token",
+            "access_token",
+            "refresh_token",
+            "session_cookie",
+            "session_token",
+            "cookie",
+            "subscription_token",
+            "shared_credentials",
+            "credential_pool",
+            "claude_session_key",
+            "chatgpt_session",
+            "api_key",
+            "password",
+            "consumer_anything",
+        ] {
+            let mut obj = serde_json::Map::new();
+            obj.insert("enabled".into(), json!(true));
+            obj.insert("user_confirmed".into(), json!(true));
+            obj.insert(bad_key.into(), json!("leaked-value"));
+            let resp = research.handle_share_policy(
+                "alice",
+                &Request {
+                    method: "PUT".into(),
+                    target: "/v1/node/share-policy".into(),
+                    headers: vec![],
+                    body: serde_json::to_vec(&Value::Object(obj)).unwrap(),
+                },
+            );
+            assert_eq!(resp.status, 400, "key {bad_key} must return 400");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&resp.body).unwrap()["code"],
+                "FORBIDDEN_CREDENTIAL_POOLING",
+                "key {bad_key} must return FORBIDDEN_CREDENTIAL_POOLING"
+            );
+        }
+
+        // Hand-edited on-disk policy with forbidden credential_source triggers defense-in-depth on PUT.
+        std::fs::write(
+            &policy_path,
+            r#"{"enabled":false,"credential_source":"consumer_subscription"}"#,
+        )
+        .unwrap();
+        let disk_guard = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "PUT".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&json!({ "enabled": true, "user_confirmed": true })).unwrap(),
+            },
+        );
+        assert_eq!(disk_guard.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&disk_guard.body).unwrap()["code"],
+            "FORBIDDEN_CREDENTIAL_POOLING"
+        );
+    }
+
+    #[test]
+    fn share_policy_corrupt_recovery_http_errors_and_atomic_concurrent_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let policy_path = dir.path().join("hanzod-share-policy.json");
+        let research = Arc::new(Research::with_paths(
+            dir.path().join("runs.sqlite"),
+            policy_path.clone(),
+            ledger.clone(),
+        ));
+
+        // 1. Corrupt / truncated JSON recovers fail-closed (enabled=false) on GET and allows clean PUT overwrite.
+        std::fs::write(&policy_path, b"{corrupt-partial-json").unwrap();
+        let get_corrupt = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "GET".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: vec![],
+            },
+        );
+        assert_eq!(get_corrupt.status, 200);
+        let recovered: SharePolicy = serde_json::from_slice(&get_corrupt.body).unwrap();
+        assert!(!recovered.enabled, "corrupt file must fail closed");
+
+        // Whitespace-only file also recovers fail-closed.
+        std::fs::write(&policy_path, b"   \n\t  ").unwrap();
+        assert!(!research.load_share_policy().unwrap().enabled);
+
+        // Blank tier/credential_source and over-cap values on disk are normalized safely on read.
+        std::fs::write(
+            &policy_path,
+            br#"{"enabled":false,"tier":" ","credential_source":"","max_cpu_pct":120,"max_gpu_pct":200}"#,
+        )
+        .unwrap();
+        let norm = research.load_share_policy().unwrap();
+        assert_eq!(norm.tier, "public");
+        assert_eq!(norm.credential_source, "none");
+        assert_eq!(norm.max_cpu_pct, 95);
+        assert_eq!(norm.max_gpu_pct, 95);
+
+        // PUT recovers from corrupt file atomically and writes 0600 JSON.
+        std::fs::write(&policy_path, b"{corrupt").unwrap();
+        let put_recover = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "PUT".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: serde_json::to_vec(&json!({
+                    "enabled": true,
+                    "user_confirmed": true,
+                    "pools": ["open-research"],
+                    "max_cpu_pct": 60,
+                    "max_gpu_pct": 40
+                }))
+                .unwrap(),
+            },
+        );
+        assert_eq!(put_recover.status, 200);
+        assert!(research.load_share_policy().unwrap().enabled);
+
+        // 2. Concurrent readers during repeated atomic writes never observe corrupt/partial JSON.
+        let writer_research = research.clone();
+        let reader_path = policy_path.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..25u8 {
+                let cpu = 10 + (i % 80);
+                let res = writer_research.update_share_policy(
+                    "alice",
+                    UpdateSharePolicyReq {
+                        enabled: Some(true),
+                        user_confirmed: Some(true),
+                        max_cpu_pct: Some(cpu),
+                        ..UpdateSharePolicyReq::default()
+                    },
+                );
+                assert!(res.is_ok());
+            }
+        });
+        for _ in 0..50 {
+            let raw = std::fs::read(&reader_path).unwrap();
+            let parsed: SharePolicy =
+                serde_json::from_slice(&raw).expect("atomic rename guarantees valid JSON on every read");
+            assert!(parsed.max_cpu_pct <= 95);
+        }
+        writer.join().unwrap();
+
+        // 3. Invalid JSON body, wrong schema type, and wrong HTTP method.
+        let bad_json = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "PUT".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: b"{nope".to_vec(),
+            },
+        );
+        assert_eq!(bad_json.status, 400);
+        assert_eq!(serde_json::from_slice::<Value>(&bad_json.body).unwrap()["code"], "INVALID_JSON");
+
+        let wrong_type = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "PUT".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: br#"{"max_cpu_pct":"not-a-number"}"#.to_vec(),
+            },
+        );
+        assert_eq!(wrong_type.status, 400);
+        assert_eq!(serde_json::from_slice::<Value>(&wrong_type.body).unwrap()["code"], "INVALID_JSON");
+
+        let method_405 = research.handle_share_policy(
+            "alice",
+            &Request {
+                method: "DELETE".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: vec![],
+            },
+        );
+        assert_eq!(method_405.status, 405);
+
+        // 4. Real OS I/O error (policy_path is a directory) returns 500 POLICY_READ_ERROR.
+        let dir_policy_path = dir.path().join("is-a-directory");
+        std::fs::create_dir_all(&dir_policy_path).unwrap();
+        let broken = Research::with_paths(dir.path().join("runs2.sqlite"), dir_policy_path, ledger);
+        let io_err = broken.handle_share_policy(
+            "alice",
+            &Request {
+                method: "GET".into(),
+                target: "/v1/node/share-policy".into(),
+                headers: vec![],
+                body: vec![],
+            },
+        );
+        assert_eq!(io_err.status, 500);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&io_err.body).unwrap()["code"],
+            "POLICY_READ_ERROR"
+        );
+    }
+
+    #[test]
+    fn secret_scrubber_redacts_tokens_keys_jwts_and_sensitive_kv_pairs() {
+        let raw = concat!(
+            "ok line\n",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue123\n",
+            "anthropic=sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345\n",
+            "openai sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\n",
+            "gh=ghp_1234567890abcdefABCDEF1234567890\n",
+            "gcp=AIzaSyA1234567890abcdefABCDEF123456789\n",
+            "aws=AKIAIOSFODNN7EXAMPLE\n",
+            "hanzo=hz_live_secret_token_9876543210\n",
+            "OPENAI_API_KEY=\"custom_secret_value_999\"\n",
+            "session_cookie: my_browser_cookie_12345\n",
+            "safe_metric=0.987\n"
+        );
+        let scrubbed = scrub_secrets(raw);
+        for leaked in [
+            "signaturevalue123",
+            "sk-ant-api03",
+            "sk-proj-ABC",
+            "ghp_1234567890",
+            "AIzaSyA1234567890",
+            "AKIAIOSFODNN7EXAMPLE",
+            "hz_live_secret_token",
+            "custom_secret_value_999",
+            "my_browser_cookie_12345",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "secret {leaked} leaked in scrubbed output:\n{scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("ok line"));
+        assert!(scrubbed.contains("safe_metric=0.987"));
+        assert!(scrubbed.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn scoped_path_binary_discovery_handles_explicit_override_and_path_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let make_script = |name: &str, exec: bool| {
+            let p = bin_dir.join(name);
+            std::fs::write(&p, "#!/bin/sh\necho ok\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(
+                    &p,
+                    std::fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }),
+                )
+                .unwrap();
+            }
+            p
+        };
+
+        let mcp = make_script("hanzo-mcp", true);
+        let vm = make_script("hanzo-vm", true);
+        let non_exec = make_script("non-exec-tool", false);
+
+        assert_eq!(
+            discover_tool_binary_with(Some(mcp.to_str().unwrap()), "hanzo-mcp", None, false),
+            Some(mcp.clone())
+        );
+        assert_eq!(
+            discover_tool_binary_with(None, "hanzo-mcp", Some(bin_dir.as_os_str()), false),
+            Some(mcp.clone())
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            discover_tool_binary_with(
+                Some(non_exec.to_str().unwrap()),
+                "non-exec-tool",
+                Some(bin_dir.as_os_str()),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            discover_tool_binary_with(None, "does-not-exist-xyz", Some(bin_dir.as_os_str()), false),
+            None
+        );
+
+        assert_eq!(
+            discover_hanzo_vm_with(Some(vm.to_str().unwrap()), None, false),
+            Some(vm.clone())
+        );
+        assert_eq!(
+            discover_hanzo_vm_with(None, Some(bin_dir.as_os_str()), false),
+            Some(vm)
+        );
+        assert_eq!(
+            discover_hanzo_vm_with(None, Some(dir.path().as_os_str()), false),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn bench_covers_validation_failures_timeouts_scrubbing_and_bounded_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let policy_path = dir.path().join("hanzod-share-policy.json");
+        let research = Research::with_paths(dir.path().join("runs.sqlite"), policy_path.clone(), ledger);
+
+        let make_exe = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+
+        // Validation errors on tiers, pool, model, science_url, harness, unsupported gen backend.
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq { tiers: Some("T1;rm -rf".into()), ..Default::default() },
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "INVALID_TIERS");
+
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq { pool: Some("bad-pool".into()), ..Default::default() },
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "INVALID_POOL");
+
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq { model: Some("bad model!".into()), ..Default::default() },
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "INVALID_MODEL");
+
+        let dummy_mcp = make_exe("dummy-mcp.sh", "#!/bin/sh\nexit 0\n");
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq {
+                    science_url: Some("http://evil.example".into()),
+                    ..Default::default()
+                },
+                Some(dummy_mcp.clone()),
+                None,
+            )
+            .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "INVALID_SCIENCE_URL");
+
+        // Missing report + scrubbed stderr secret.
+        let fail_no_report = make_exe(
+            "fail-no-report.sh",
+            "#!/bin/sh\necho 'fatal auth sk-ant-api03-supersecretvalue987654321' >&2\nexit 3\n",
+        );
+        let r = research
+            .execute_bench_with_bins("alice", BenchResearchReq::default(), Some(fail_no_report), None)
+            .await;
+        assert_eq!(r.status, 502);
+        let doc: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(doc["code"], "BENCH_REPORT_MISSING");
+        assert!(!doc["message"].as_str().unwrap().contains("sk-ant-api03"));
+        assert!(doc["message"].as_str().unwrap().contains("[REDACTED]"));
+
+        // Invalid JSON report.
+        let bad_report = make_exe(
+            "bad-report.sh",
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in --out) OUT=\"$2\"; shift 2;; *) shift;; esac; done\nprintf '{not-json' > \"$OUT\"\n",
+        );
+        let r = research
+            .execute_bench_with_bins("alice", BenchResearchReq::default(), Some(bad_report), None)
+            .await;
+        assert_eq!(r.status, 502);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "BENCH_REPORT_INVALID");
+
+        // Spawn failure (nonexistent binary path).
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq::default(),
+                Some(dir.path().join("missing-mcp-bin")),
+                None,
+            )
+            .await;
+        assert_eq!(r.status, 500);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "BENCH_SPAWN_FAILED");
+
+        // Timeout handling on hanzo-mcp (1s).
+        let slow_mcp = make_exe("slow-mcp.sh", "#!/bin/sh\nsleep 5\n");
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq { timeout_seconds: Some(1), ..Default::default() },
+                Some(slow_mcp),
+                None,
+            )
+            .await;
+        assert_eq!(r.status, 504);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "BENCH_TIMEOUT");
+
+        // Explicit submit=true + dry_run=true fallback endpoints + secret scrubbing in stdout summary.
+        let submit_mcp = make_exe(
+            "submit-mcp.sh",
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in --out) OUT=\"$2\"; shift 2;; *) shift;; esac; done\nprintf '{\"benchmark_id\":\"hanzo.mcp.ablation.1to19\"}\n' > \"$OUT\"\necho 'submitted Bearer tok_secret_abc123456789'\n",
+        );
+        let r_submit = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq { submit: Some(true), ..Default::default() },
+                Some(submit_mcp.clone()),
+                None,
+            )
+            .await;
+        assert_eq!(r_submit.status, 200);
+        let s_doc: Value = serde_json::from_slice(&r_submit.body).unwrap();
+        assert_eq!(s_doc["submitted"], true);
+        assert_eq!(s_doc["science_receipt"]["mode"], "submitted");
+        assert!(!s_doc["science_receipt"]["summary"].as_str().unwrap().contains("tok_secret_abc123456789"));
+        assert!(s_doc["science_receipt"]["summary"].as_str().unwrap().contains("[REDACTED]"));
+
+        // dry_run=true without dry file uses fallback endpoints.
+        let r_dry = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq { dry_run: true, ..Default::default() },
+                Some(submit_mcp),
+                None,
+            )
+            .await;
+        assert_eq!(r_dry.status, 200);
+        let d_doc: Value = serde_json::from_slice(&r_dry.body).unwrap();
+        assert_eq!(d_doc["science_receipt"]["mode"], "dry_run");
+        assert!(d_doc["science_receipt"]["endpoints"]["runs"].as_str().unwrap().ends_with("/v1/research/runs"));
+
+        // Unsupported harness & unsupported gen backend (`aider`).
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq { harness: Some("unknown-harness".into()), ..Default::default() },
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "INVALID_HARNESS");
+
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq { harness: Some("aider".into()), ..Default::default() },
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&r.body).unwrap()["code"],
+            "UNSUPPORTED_GEN_BACKEND"
+        );
+
+        // Defense-in-depth: hand-edited forbidden credential source on disk rejects hanzo-gen bench.
+        std::fs::write(
+            &policy_path,
+            r#"{"enabled":true,"harnesses":["claude"],"credential_source":"consumer_subscription"}"#,
+        )
+        .unwrap();
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq { harness: Some("claude".into()), ..Default::default() },
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&r.body).unwrap()["code"],
+            "FORBIDDEN_CREDENTIAL_POOLING"
+        );
+
+        // Clean opt-in for claude via update_share_policy.
+        std::fs::remove_file(&policy_path).unwrap();
+        research
+            .update_share_policy(
+                "alice",
+                UpdateSharePolicyReq {
+                    enabled: Some(true),
+                    user_confirmed: Some(true),
+                    pools: Some(vec!["open-research".into()]),
+                    harnesses: Some(vec!["claude".into()]),
+                    credential_source: Some("hanzo_cloud_metered".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Invalid model on gen path.
+        let ok_gen = make_exe(
+            "ok-gen.sh",
+            "#!/bin/sh\necho 'key=sk-proj-secret1234567890abcdef'\necho 'err ghp_secret1234567890abcdef' >&2\nexit 7\n",
+        );
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq {
+                    harness: Some("claude".into()),
+                    model: Some("bad model;".into()),
+                    ..Default::default()
+                },
+                None,
+                Some(ok_gen.clone()),
+            )
+            .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "INVALID_MODEL");
+
+        // Failing exit code on opted-in harness handled cleanly (502, exit_code=7) + secret scrubbing + default task.
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq { harness: Some("claude".into()), ..Default::default() },
+                None,
+                Some(ok_gen),
+            )
+            .await;
+        assert_eq!(r.status, 502);
+        let g_doc: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(g_doc["ok"], false);
+        assert_eq!(g_doc["exit_code"], 7);
+        assert_eq!(g_doc["scrub_verified"], true);
+        assert!(!g_doc["stdout"].as_str().unwrap().contains("sk-proj-secret"));
+        assert!(!g_doc["stderr"].as_str().unwrap().contains("ghp_secret"));
+        assert!(g_doc["stdout"].as_str().unwrap().contains("[REDACTED]"));
+        assert!(g_doc["stderr"].as_str().unwrap().contains("[REDACTED]"));
+
+        // Spawn failure and timeout on gen path.
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq { harness: Some("claude".into()), ..Default::default() },
+                None,
+                Some(dir.path().join("missing-gen-bin")),
+            )
+            .await;
+        assert_eq!(r.status, 500);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "BENCH_SPAWN_FAILED");
+
+        let slow_gen = make_exe("slow-gen.sh", "#!/bin/sh\nsleep 5\n");
+        let r = research
+            .execute_bench_with_bins(
+                "alice",
+                BenchResearchReq {
+                    harness: Some("claude".into()),
+                    timeout_seconds: Some(1),
+                    ..Default::default()
+                },
+                None,
+                Some(slow_gen),
+            )
+            .await;
+        assert_eq!(r.status, 504);
+        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "BENCH_TIMEOUT");
+
+        // Bounded subprocess byte cap drains noisy output without stalling or unbounded memory.
+        let mut noisy_cmd = proc::bg_tokio_cmd("sh");
+        noisy_cmd.arg("-c").arg("head -c 65536 /dev/zero | tr '\\0' 'A'");
+        let bounded = run_process_bounded(noisy_cmd, Duration::from_secs(5), 1024)
+            .await
+            .unwrap();
+        assert!(bounded.success);
+        assert_eq!(bounded.stdout.len(), 1024);
+        assert!(bounded.stdout_truncated);
+        assert!(!bounded.stderr_truncated);
+    }
+
+    #[tokio::test]
+    async fn research_subsystem_runs_crud_health_vm_fallback_and_artifact_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let mut research = Research::with_db_path_and_notify(
+            dir.path().join("runs.sqlite"),
+            ledger.clone(),
+            Arc::new(Notify::new()),
+        )
+        .allow_workspace_for_test();
+        research.cloud_api = "http://127.0.0.1:1".into();
+        // Exercise constructors & Subsystem trait lifecycle.
+        let _r_default = Research::new(ledger.clone());
+        assert_eq!(research.name(), "research");
+        assert_eq!(research.prefix(), "/v1/research");
+        assert!(research.resident());
+        research.start().await.unwrap();
+        research.stop().await;
+        assert_eq!(research.active_runs(), 0);
+
+        let call = |method: &str, target: &str, body: Vec<u8>| {
+            research.frame(
+                "alice",
+                Request {
+                    method: method.into(),
+                    target: target.into(),
+                    headers: vec![],
+                    body,
+                },
+            )
+        };
+
+        // GET /v1/research/standard, /v1/research/health, /v1/research
+        let Reply::Whole(std_r) = call("GET", "/v1/research/standard", vec![]).await.unwrap() else {
+            panic!("whole");
+        };
+        assert_eq!(std_r.status, 200);
+        let Reply::Whole(hlth) = call("GET", "/v1/research/health", vec![]).await.unwrap() else {
+            panic!("whole");
+        };
+        assert_eq!(hlth.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&hlth.body).unwrap()["ok"], true);
+        let Reply::Whole(root) = call("GET", "/v1/research", vec![]).await.unwrap() else {
+            panic!("whole");
+        };
+        assert_eq!(root.status, 200);
+
+        // POST /v1/research/runs validation errors (400 invalid JSON, 422 empty benchmark/command, 405 DELETE).
+        let Reply::Whole(bad_j) = call("POST", "/v1/research/runs", b"{bad".to_vec()).await.unwrap() else {
+            panic!("whole");
+        };
+        assert_eq!(bad_j.status, 400);
+
+        let Reply::Whole(empty_b) = call(
+            "POST",
+            "/v1/research/runs",
+            serde_json::to_vec(&json!({ "benchmark": " ", "command": "echo hi" })).unwrap(),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("whole");
+        };
+        assert_eq!(empty_b.status, 422);
+
+        let Reply::Whole(del_405) = call("DELETE", "/v1/research/runs", vec![]).await.unwrap() else {
+            panic!("whole");
+        };
+        assert_eq!(del_405.status, 405);
+
+        // POST /v1/research/runs valid with default id/split/system, partial completion, png snapshot, and traversal guard.
+        let ws = dir.path().join("ws_run");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("empty.txt"), b"").unwrap();
+        std::fs::write(ws.join("plot.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let Reply::Whole(created) = call(
+            "POST",
+            "/v1/research/runs",
+            serde_json::to_vec(&json!({
+                "benchmark": "mini-bench",
+                "workspace": ws.display().to_string(),
+                "command": "echo 'plain log line'; echo '{\"measures\":[{\"metric\":\"acc\",\"value\":0.5}],\"answered\":1}'",
+                "artifact_paths": ["plot.png", "empty.txt", "../escape.txt"],
+                "questions": 5,
+                "sandbox": "workspace"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("whole");
+        };
+        assert_eq!(created.status, 200);
+        let run: LocalResearchRun = serde_json::from_slice(&created.body).unwrap();
+        assert!(run.id.starts_with("run_"));
+        assert_eq!(run.split, "test");
+        assert_eq!(run.system, "hanzod-local");
+        assert_eq!(run.status, "complete");
+        assert_eq!(run.completion, "partial");
+        assert_eq!(run.answered, 1);
+        assert!(run.artifacts.iter().any(|a| a.path == "plot.png" && a.kind == "snapshot"));
+        assert!(!run.artifacts.iter().any(|a| a.path == "empty.txt"));
+        assert!(!run.artifacts.iter().any(|a| a.path.contains("escape")));
+
+        // GET /v1/research/runs & GET /v1/research/runs/<id> & 404 not found & unknown route.
+        let Reply::Whole(list_r) = call("GET", "/v1/research/runs", vec![]).await.unwrap() else {
+            panic!("whole");
+        };
+        assert_eq!(list_r.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&list_r.body).unwrap()["total"], 1);
+
+        let Reply::Whole(get_r) = call("GET", &format!("/v1/research/runs/{}", run.id), vec![]).await.unwrap() else {
+            panic!("whole");
+        };
+        assert_eq!(get_r.status, 200);
+
+        let Reply::Whole(miss_r) = call("GET", "/v1/research/runs/nonexistent-id", vec![]).await.unwrap() else {
+            panic!("whole");
+        };
+        assert_eq!(miss_r.status, 404);
+
+        let Reply::Whole(unk_r) = call("GET", "/v1/research/nope/deep", vec![]).await.unwrap() else {
+            panic!("whole");
+        };
+        assert_eq!(unk_r.status, 404);
+
+        // execute_task with failing exit code, empty stdout, and unreachable cloud_api (appends cloud sync error).
+        let failed = research
+            .execute_task(
+                "alice",
+                ExecuteResearchReq {
+                    id: Some("exp-fail".into()),
+                    hypothesis_id: None,
+                    candidate_id: None,
+                    benchmark: "mini-bench".into(),
+                    split: "test".into(),
+                    system: "hanzod-local".into(),
+                    workspace: Some(ws.display().to_string()),
+                    command: "exit 4".into(),
+                    artifact_paths: vec![],
+                    max_compute_seconds: Some(5),
+                    questions: Some(2),
+                    sandbox: Some("workspace".into()),
+                    cloud_api: Some("http://127.0.0.1:1".into()),
+                    project: None,
+                    sync_cloud: true,
+                },
+                Some("tok".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed.status, "faulted");
+        assert_eq!(failed.exit_code, Some(4));
+        assert!(!failed.cloud_synced);
+        let err = failed.error.unwrap_or_default();
+        assert!(err.contains("exited with status 4") && err.contains("cloud sync failed"));
+
+        // Mock hanzo-vm: success (hanzo-vm), exit code 2 fallback (workspace), and timeout.
+        let make_vm = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+        let vm_ok = make_vm("vm-ok.sh", "#!/bin/sh\necho vm-ran\nexit 0\n");
+        let (code, so, _se, sb) = run_command_bounded(&ws, "echo hi", Some(&vm_ok), 5).await.unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(sb, "hanzo-vm");
+        assert!(String::from_utf8_lossy(&so).contains("vm-ran"));
+
+        let vm_no_exec = make_vm("vm-exit2.sh", "#!/bin/sh\nexit 2\n");
+        let vm_refused = run_command_bounded(&ws, "echo fallback-ran", Some(&vm_no_exec), 5)
+            .await
+            .unwrap_err();
+        assert!(vm_refused.contains("refused execution (exit 2)"), "got {vm_refused}");
+
+        let vm_slow = make_vm("vm-slow.sh", "#!/bin/sh\nsleep 5\n");
+        let vm_err = run_command_bounded(&ws, "echo hi", Some(&vm_slow), 1).await.unwrap_err();
+        assert!(vm_err.contains("inside hanzo-vm"));
     }
 }
 
