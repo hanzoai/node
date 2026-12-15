@@ -108,6 +108,57 @@ fn stable_peers(peers: &[serde_json::Value]) -> Vec<serde_json::Value> {
     out
 }
 
+/// Deduplicates raw mesh peer cards to one canonical entry per physical hostname
+/// (`1 device == 1 hanzod`), preferring the canonical `:3691` mesh daemon with
+/// non-empty `gpu_model`, real memory telemetry, and freshest heartbeat over
+/// ephemeral test sockets.
+pub fn dedup_peers_by_host(
+    raw: Vec<serde_json::Value>,
+    self_host: &str,
+) -> Vec<serde_json::Value> {
+    let self_low = self_host.trim().to_ascii_lowercase();
+    let mut best: std::collections::BTreeMap<
+        String,
+        ((bool, bool, bool, u64, u64), serde_json::Value),
+    > = std::collections::BTreeMap::new();
+    for card in raw {
+        let host = card
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if host.is_empty() {
+            continue;
+        }
+        let key = host.to_ascii_lowercase();
+        if !self_low.is_empty() && key == self_low {
+            continue;
+        }
+        let addr = card.get("mesh_addr").and_then(|v| v.as_str()).unwrap_or("");
+        let healthy = matches!(
+            card.get("state").and_then(|v| v.as_str()).unwrap_or(""),
+            "healthy" | "online" | "active"
+        );
+        let has_gpu = card
+            .get("gpu_model")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let mem = card
+            .get("memory_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let seen = card
+            .get("last_seen_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let score = (addr.contains(":3691"), has_gpu, healthy, mem, seen);
+        if best.get(&key).is_none_or(|(prev, _)| score > *prev) {
+            best.insert(key, (score, card));
+        }
+    }
+    best.into_values().map(|(_, c)| c).collect()
+}
+
 fn strip_volatile_peer_fields(v: &serde_json::Value) -> serde_json::Value {
     let mut c = v.clone();
     if let Some(obj) = c.as_object_mut() {
@@ -421,11 +472,17 @@ fn collect_snapshot(
         Some(m) => {
             let st = m.status_json();
             let self_card = st.get("self").cloned();
-            let peers = st
+            let self_host = self_card
+                .as_ref()
+                .and_then(|c| c.get("hostname"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(node);
+            let raw_peers = st
                 .get("peers")
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
+            let peers = dedup_peers_by_host(raw_peers, self_host);
             (self_card, peers)
         }
         None => (None, Vec::new()),
@@ -711,5 +768,22 @@ mod tests {
         assert_eq!(bus.subscriber_count(), 1);
         drop(g1);
         assert_eq!(bus.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn dedup_peers_picks_canonical_3691_gpu_card_over_ephemeral_sockets() {
+        let raw = vec![
+            serde_json::json!({"hostname": "evo", "mesh_addr": "10.0.0.10:3691", "gpu_model": "AMD", "memory_bytes": 128u64, "state": "healthy"}),
+            serde_json::json!({"hostname": "dgx", "mesh_addr": "10.0.0.19:34627", "gpu_model": "", "memory_bytes": 130_000_000_000u64, "state": "healthy", "last_seen_ms": 9999}),
+            serde_json::json!({"hostname": "dgx", "mesh_addr": "10.0.0.19:3691", "gpu_model": "NVIDIA GB10", "memory_bytes": 130_000_000_000u64, "state": "healthy", "last_seen_ms": 5000}),
+            serde_json::json!({"hostname": "ra", "mesh_addr": "10.0.0.42:3691", "gpu_model": "", "memory_bytes": 0, "state": "healthy", "last_seen_ms": 9999}),
+            serde_json::json!({"hostname": "ra", "mesh_addr": "10.0.0.42:3691", "gpu_model": "Apple M1 Max", "memory_bytes": 68_719_476_736u64, "state": "healthy", "last_seen_ms": 5000}),
+        ];
+        let peers = dedup_peers_by_host(raw, "evo");
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0]["hostname"], "dgx");
+        assert_eq!(peers[0]["gpu_model"], "NVIDIA GB10");
+        assert_eq!(peers[1]["hostname"], "ra");
+        assert_eq!(peers[1]["gpu_model"], "Apple M1 Max");
     }
 }
