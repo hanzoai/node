@@ -730,6 +730,39 @@ impl MvccStore {
         }
     }
 
+    /// True when an incoming log entry names a revision this store already
+    /// holds but differs from the entry held there (term, key, value or
+    /// deletion). A writer whose log forked from the committed one must not be
+    /// acknowledged: an acknowledgement would count its entry toward a quorum
+    /// although this replica kept the other. An entry that is already
+    /// compacted cannot be compared and is treated as conflicting.
+    pub fn conflicts_with_log(&self, records: &[WalRecord]) -> bool {
+        let inner = self.inner.read().unwrap();
+        let cur_rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        for rec in records {
+            if rec.rec_type != MSG_LOG_ENTRY || rec.revision > cur_rev {
+                continue;
+            }
+            let held = log_index_after(rec.revision - 1, compact_rev)
+                .ok()
+                .and_then(|i| inner.log.get(i));
+            let Some(held) = held else {
+                return true;
+            };
+            let held = held.to_wal_record();
+            if held.revision != rec.revision
+                || held.term != rec.term
+                || held.key != rec.key
+                || held.value != rec.value
+                || held.deleted != rec.deleted
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn sync_payload(&self, from_rev: i64, force_snapshot: bool) -> SyncResp {
         let inner = self.inner.read().unwrap();
         let cur_rev = self.current_revision.load(Ordering::Acquire);
