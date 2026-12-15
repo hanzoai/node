@@ -617,9 +617,15 @@ impl Ha {
         let ha_handle = ha_rt.handle().clone();
         let listen_addr = self.cfg.listen_addr.clone();
         let metrics_addr = self.cfg.metrics_addr.clone();
+        let data_dir = self.cfg.data_dir.clone();
 
         let boot_res: Result<(Arc<dyn StorageBackend>, KineServerHandle), String> = ha_handle
             .spawn(async move {
+                // `ha-engine` in the data directory picks the engine; absent
+                // means legacy. Raft mode is a separate path end to end.
+                if raft::boot::engine(&data_dir)? == raft::boot::Engine::Raft {
+                    return raft::boot::open(&data_dir, &listen_addr, &metrics_addr).await;
+                }
                 let quasar = QuasarBackend::open(qcfg).await.map_err(|e| e.to_string())?;
                 let backend: Arc<dyn StorageBackend> = Arc::new(quasar);
                 if let Err(e) = backend.start().await {

@@ -58,7 +58,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
     }
 }
 
-fn client_cfg(leaf: &(String, String)) -> rustls::ClientConfig {
+pub(crate) fn client_cfg(leaf: &(String, String)) -> rustls::ClientConfig {
     use rustls::pki_types::pem::PemObject;
     let chain: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(leaf.0.as_bytes()).map(|c| c.unwrap()).collect();
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(leaf.1.as_bytes()).unwrap();
@@ -74,7 +74,7 @@ fn client_cfg(leaf: &(String, String)) -> rustls::ClientConfig {
     c
 }
 
-async fn channel(addr: std::net::SocketAddr, cfg: rustls::ClientConfig) -> Result<tonic::transport::Channel, String> {
+pub(crate) async fn channel(addr: std::net::SocketAddr, cfg: rustls::ClientConfig) -> Result<tonic::transport::Channel, String> {
     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
     let svc = tower::service_fn(move |_uri: tonic::transport::Uri| {
         let connector = connector.clone();
@@ -92,7 +92,7 @@ async fn channel(addr: std::net::SocketAddr, cfg: rustls::ClientConfig) -> Resul
         .map_err(|e| e.to_string())
 }
 
-async fn put(ch: tonic::transport::Channel, key: &str) -> Result<PutResponse, tonic::Status> {
+pub(crate) async fn put(ch: tonic::transport::Channel, key: &str) -> Result<PutResponse, tonic::Status> {
     let mut g = tonic::client::Grpc::new(ch);
     g.ready().await.map_err(|e| tonic::Status::unavailable(e.to_string()))?;
     g.unary(
@@ -104,7 +104,7 @@ async fn put(ch: tonic::transport::Channel, key: &str) -> Result<PutResponse, to
     .map(|r| r.into_inner())
 }
 
-async fn range(ch: tonic::transport::Channel, key: &str) -> Result<RangeResponse, tonic::Status> {
+pub(crate) async fn range(ch: tonic::transport::Channel, key: &str) -> Result<RangeResponse, tonic::Status> {
     let mut g = tonic::client::Grpc::new(ch);
     g.ready().await.map_err(|e| tonic::Status::unavailable(e.to_string()))?;
     g.unary(

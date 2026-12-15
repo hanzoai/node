@@ -17,6 +17,7 @@ pub struct RaftBackend {
     node: Arc<Node>,
     store: Arc<MvccStore>,
     reaper: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    server: std::sync::Mutex<Option<super::tcp::TcpServer>>,
 }
 
 fn kv(k: Kv) -> KeyValue {
@@ -53,7 +54,13 @@ impl RaftBackend {
             node,
             store,
             reaper: std::sync::Mutex::new(None),
+            server: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Tie the peer server to this backend's life: `stop` closes it.
+    pub fn attach_server(&self, s: super::tcp::TcpServer) {
+        *self.server.lock().unwrap() = Some(s);
     }
 
     pub fn node(&self) -> &Arc<Node> {
@@ -94,6 +101,9 @@ impl StorageBackend for RaftBackend {
     async fn stop(&self) {
         if let Some(h) = self.reaper.lock().unwrap().take() {
             h.abort();
+        }
+        if let Some(s) = self.server.lock().unwrap().take() {
+            s.stop();
         }
         self.node.shutdown().await;
         let _ = self.store.close_async().await;

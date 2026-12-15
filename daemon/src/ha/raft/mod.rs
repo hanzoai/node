@@ -7,6 +7,8 @@
 
 mod keys;
 pub mod backend;
+pub mod boot;
+pub mod kinetls;
 pub mod log;
 pub mod machine;
 pub mod net;
@@ -21,4 +23,6 @@ mod sim;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tls_tests;
+pub(crate) mod tls_tests;
+#[cfg(test)]
+pub(crate) mod kine_tests;
