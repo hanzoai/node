@@ -1800,7 +1800,7 @@ impl QuasarBackend {
             MSG_HEARTBEAT_REQ => self.handle_heartbeat(&req.payload),
             MSG_APPEND_REQ => self.handle_append(&req.payload).await,
             MSG_SNAPSHOT => self.handle_install_snapshot(&req.payload).await,
-            MSG_SYNC_REQ => self.handle_sync(&req.payload),
+            MSG_SYNC_REQ => self.handle_sync(&req.payload).await,
             MSG_FORWARD_WRITE_REQ => self.handle_forward_write(&req.payload).await,
             MSG_READ_INDEX_REQ => self.handle_read_index(),
             _ => ZapFrame {
@@ -2022,7 +2022,7 @@ impl QuasarBackend {
         }
     }
 
-    fn handle_sync(&self, payload: &[u8]) -> ZapFrame {
+    async fn handle_sync(self: &Arc<Self>, payload: &[u8]) -> ZapFrame {
         let req = match decode_sync_req(payload) {
             Ok(r) => r,
             Err(_) => {
@@ -2034,7 +2034,12 @@ impl QuasarBackend {
                 };
             }
         };
-        let mut resp = self.store.sync_payload(req.from_rev, req.force_snapshot);
+        let store = Arc::clone(&self.store);
+        let mut resp = tokio::task::spawn_blocking(move || {
+            store.sync_payload(req.from_rev, req.force_snapshot)
+        })
+        .await
+        .unwrap_or_default();
         let term = self.state.read().unwrap().term;
         if term > resp.term {
             resp.term = term;
@@ -2326,7 +2331,11 @@ impl StorageBackend for Arc<QuasarBackend> {
         } else {
             self.ensure_revision(revision).await?;
         }
-        self.store.get(key, revision, keys_only)
+        let store = Arc::clone(&self.store);
+        let key = key.to_string();
+        tokio::task::spawn_blocking(move || store.get(&key, revision, keys_only))
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar get join: {e}")))?
     }
 
     async fn list(
@@ -2342,7 +2351,12 @@ impl StorageBackend for Arc<QuasarBackend> {
         } else {
             self.ensure_revision(revision).await?;
         }
-        self.store.list(key, end, limit, revision, keys_only)
+        let store = Arc::clone(&self.store);
+        let key = key.to_string();
+        let end = end.to_string();
+        tokio::task::spawn_blocking(move || store.list(&key, &end, limit, revision, keys_only))
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar list join: {e}")))?
     }
 
     async fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
@@ -2351,7 +2365,12 @@ impl StorageBackend for Arc<QuasarBackend> {
         } else {
             self.ensure_revision(revision).await?;
         }
-        self.store.count(key, end, revision)
+        let store = Arc::clone(&self.store);
+        let key = key.to_string();
+        let end = end.to_string();
+        tokio::task::spawn_blocking(move || store.count(&key, &end, revision))
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar count join: {e}")))?
     }
 
     async fn create(&self, key: &str, value: Vec<u8>, lease: i64) -> Result<i64, BackendError> {
@@ -2459,7 +2478,10 @@ impl StorageBackend for Arc<QuasarBackend> {
     }
 
     async fn db_size(&self) -> Result<i64, BackendError> {
-        Ok(self.store.db_size())
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.db_size())
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar db_size join: {e}")))
     }
 
     fn status(&self) -> BackendStatus {
