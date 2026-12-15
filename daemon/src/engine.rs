@@ -1294,7 +1294,20 @@ impl Engine {
                 if r.status == 200 {
                     if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
                         for id in runtimes::parse_model_ids(&v) {
-                            if id != "default" && !seen.contains(&id) {
+                            if id == "default" {
+                                continue;
+                            }
+                            if seen.contains(&id) {
+                                // The engine serves a model that is also on disk: mark that entry loaded.
+                                for item in &mut data {
+                                    if item.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
+                                        item["loaded"] = json!(true);
+                                        item["runtime"] = json!("hanzo-engine");
+                                    }
+                                }
+                                continue;
+                            }
+                            {
                                 seen.insert(id.clone());
                                 data.push(json!({
                                     "id": id,
