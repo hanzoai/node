@@ -547,3 +547,185 @@ async fn without_a_majority_nothing_is_acknowledged() {
     assert!(ok, "no recovery after the partition healed");
     cluster.stop().await;
 }
+
+// ---- promotion and fencing over the real quorum ---------------------------------
+
+mod promotion {
+    use super::*;
+    use crate::ha::lease_coordinator::promotion_tests::{serve, Eng, Shared};
+    use crate::ha::lease_coordinator::{
+        Domain, Elector, HaWriterLease, LeaseCoordinatorConfig, Probe, Verdict, Verifier,
+        CANONICAL_PG_WRITER_KEY,
+    };
+    use crate::ha::promoter::{Hook, Promotion};
+    use std::path::PathBuf;
+    use std::sync::Mutex as StdMutex;
+    use std::time::SystemTime;
+
+    const TTL: Duration = Duration::from_secs(6);
+
+    struct Member {
+        eng: Shared,
+        elector: Arc<Elector>,
+        alive: Arc<AtomicBool>,
+    }
+
+    async fn member(i: usize, dir: &std::path::Path, primary: bool) -> Member {
+        let eng: Shared = Arc::new(StdMutex::new(Eng {
+            primary,
+            position: 100,
+            ready: true,
+            ttl: Some(TTL),
+            deadline: primary.then(|| std::time::Instant::now() + TTL),
+            ..Default::default()
+        }));
+        let base = serve(Arc::clone(&eng)).await;
+        let token = dir.join(format!("tok{i}"));
+        std::fs::write(&token, "t").unwrap();
+        let mut hooks = std::collections::BTreeMap::new();
+        hooks.insert("pg".to_string(), Hook { base, token_file: token });
+        let cfg = LeaseCoordinatorConfig {
+            node_id: format!("n{i}"),
+            domains: vec![],
+            lease_ttl: TTL,
+            renew_interval: Duration::from_secs(1),
+            probe_timeout: Duration::from_secs(2),
+            promotion: Promotion { members: (0..3).map(|j| format!("n{j}")).collect(), hooks },
+        };
+        let cell = Arc::clone(&eng);
+        let verify: Verifier = Arc::new(move || {
+            let v = if cell.lock().unwrap().writable() { Verdict::Primary } else { Verdict::NotPrimary };
+            Box::pin(async move { v })
+        });
+        let domain = Domain {
+            name: "pg",
+            key: CANONICAL_PG_WRITER_KEY,
+            addr: format!("192.0.2.{}:5432", i + 1),
+            default_port: 5432,
+            probe: Probe::Pg { conninfo_file: PathBuf::from("/unused") },
+            takeover: true,
+        };
+        Member {
+            eng,
+            elector: Arc::new(Elector::with_verifier(&cfg, domain, verify)),
+            alive: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn lease_now(holder: usize) -> Vec<u8> {
+        let now = SystemTime::now();
+        serde_json::to_vec(&HaWriterLease {
+            key: CANONICAL_PG_WRITER_KEY.into(),
+            node: format!("n{holder}"),
+            addr: format!("192.0.2.{}:5432", holder + 1),
+            ip: String::new(),
+            epoch: 1,
+            ttl_seconds: TTL.as_secs(),
+            updated_at: crate::ha::lease_coordinator::system_time_to_rfc3339(now),
+            expires_at: crate::ha::lease_coordinator::system_time_to_rfc3339(now + TTL),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failover_under_partition_never_leaves_two_writable_engines() {
+        let mut cluster = Cluster::new(3).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut members = Vec::new();
+        for i in 0..3 {
+            members.push(member(i, dir.path(), i == 0).await);
+        }
+        cluster
+            .backend(0)
+            .create(CANONICAL_PG_WRITER_KEY, lease_now(0), 0)
+            .await
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut loops = Vec::new();
+        for (i, m) in members.iter().enumerate() {
+            let (el, alive, stop, b) = (
+                Arc::clone(&m.elector),
+                Arc::clone(&m.alive),
+                Arc::clone(&stop),
+                cluster.backend(i),
+            );
+            loops.push(tokio::spawn(async move {
+                while !stop.load(Ordering::Acquire) {
+                    if alive.load(Ordering::Acquire) {
+                        let _ = tokio::time::timeout(Duration::from_secs(8), el.reconcile(&b, SystemTime::now())).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }));
+        }
+        // Sample every engine; two writable at once is the failure.
+        let engines: Vec<Shared> = members.iter().map(|m| Arc::clone(&m.eng)).collect();
+        let max_writable = Arc::new(AtomicU64::new(0));
+        let sampler = {
+            let (engines, stop, max) = (engines.clone(), Arc::clone(&stop), Arc::clone(&max_writable));
+            tokio::spawn(async move {
+                while !stop.load(Ordering::Acquire) {
+                    let n = engines.iter().filter(|e| e.lock().unwrap().writable()).count() as u64;
+                    max.fetch_max(n, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        let writable = || -> Vec<usize> {
+            engines.iter().enumerate().filter(|(_, e)| e.lock().unwrap().writable()).map(|(i, _)| i).collect()
+        };
+        let wait_one = |not: Option<usize>| {
+            let engines = engines.clone();
+            async move {
+                for _ in 0..300 {
+                    let w: Vec<usize> =
+                        engines.iter().enumerate().filter(|(_, e)| e.lock().unwrap().writable()).map(|(i, _)| i).collect();
+                    if w.len() == 1 && Some(w[0]) != not {
+                        return w[0];
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                panic!("no single writable engine emerged");
+            }
+        };
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(writable(), vec![0], "n0 starts as the writer");
+
+        // 1. n0 is cut off from everyone but its process lives on, still thinking it is primary.
+        cluster.isolate(0, BLACKHOLE);
+        let w1 = wait_one(Some(0)).await;
+        assert_ne!(w1, 0);
+        // Heal: n0 meets the newer lease and must be fenced, never promoted back.
+        cluster.heal();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(writable(), vec![w1], "after heal only the new holder is writable");
+        assert!(!engines[0].lock().unwrap().primary, "the old primary was demoted");
+
+        // 2. The new holder's process dies outright.
+        members[w1].alive.store(false, Ordering::Release);
+        cluster.isolate(w1, BLACKHOLE);
+        let w2 = wait_one(Some(w1)).await;
+        assert_ne!(w2, w1);
+        cluster.heal();
+        members[w1].alive.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(writable(), vec![w2]);
+
+        stop.store(true, Ordering::Release);
+        for l in loops {
+            let _ = l.await;
+        }
+        let _ = sampler.await;
+        assert!(max_writable.load(Ordering::Relaxed) <= 1, "two engines were writable at once");
+
+        // Fencing tokens only ever rose, and each promote was unique.
+        let mut all: Vec<u64> = engines.iter().flat_map(|e| e.lock().unwrap().promotes.clone()).collect();
+        let n = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), n, "an epoch was promoted twice");
+        assert!(n >= 2, "two failovers expected, saw {n}");
+        cluster.stop().await;
+    }
+}

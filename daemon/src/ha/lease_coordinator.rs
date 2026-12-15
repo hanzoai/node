@@ -32,6 +32,9 @@
 //! grant on the new primary. Takeover is off by default for both domains.
 
 use crate::ha::backend::{BackendError, StorageBackend};
+use crate::ha::promoter::{
+    eligible, loopback_base, positions_prefix, prefix_end, Hook, PositionRecord, Promotion,
+};
 use crate::ha::state_ledger::{StateLedger, StateLedgerEntry};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -47,9 +50,9 @@ use tokio::time::Instant;
 
 pub const CANONICAL_PG_WRITER_KEY: &str = "/hanzo/ha/pg/writer";
 pub const CANONICAL_KV_MASTER_KEY: &str = "/hanzo/ha/kv/master";
-pub const CANONICAL_S3_LEADER_KEY: &str = "/hanzo/ha/s3/leader";
-pub const CANONICAL_DATASTORE_LEADER_KEY: &str = "/hanzo/ha/datastore/leader";
-pub const CANONICAL_BASE_LEADER_KEY: &str = "/hanzo/ha/base/leader";
+pub const CANONICAL_S3_FILER_KEY: &str = "/hanzo/ha/s3/filer";
+pub const CANONICAL_DATASTORE_WRITER_KEY: &str = "/hanzo/ha/datastore/writer";
+pub const CANONICAL_BASE_WRITER_KEY: &str = "/hanzo/ha/base/writer";
 pub const CANONICAL_CLOUD_LEADER_KEY: &str = "/hanzo/ha/cloud/leader";
 pub const CANONICAL_CHAIN_LEADER_KEY: &str = "/hanzo/ha/chain/leader";
 
@@ -230,6 +233,9 @@ pub struct LeaseCoordinatorConfig {
     pub lease_ttl: Duration,
     pub renew_interval: Duration,
     pub probe_timeout: Duration,
+    /// Engine hooks and members for automatic promotion; empty keeps promotion
+    /// an operator action.
+    pub promotion: Promotion,
 }
 
 fn flag(v: Option<String>) -> bool {
@@ -284,7 +290,7 @@ struct HttpDomainSpec {
 const HTTP_DOMAINS: &[HttpDomainSpec] = &[
     HttpDomainSpec {
         name: "s3",
-        key: CANONICAL_S3_LEADER_KEY,
+        key: CANONICAL_S3_FILER_KEY,
         default_port: 9000,
         addr_env: "HANZO_HA_S3_ADDR",
         health_env: "HANZO_HA_S3_HEALTH_URL",
@@ -292,7 +298,7 @@ const HTTP_DOMAINS: &[HttpDomainSpec] = &[
     },
     HttpDomainSpec {
         name: "datastore",
-        key: CANONICAL_DATASTORE_LEADER_KEY,
+        key: CANONICAL_DATASTORE_WRITER_KEY,
         default_port: 8123,
         addr_env: "HANZO_HA_DATASTORE_ADDR",
         health_env: "HANZO_HA_DATASTORE_HEALTH_URL",
@@ -300,7 +306,7 @@ const HTTP_DOMAINS: &[HttpDomainSpec] = &[
     },
     HttpDomainSpec {
         name: "base",
-        key: CANONICAL_BASE_LEADER_KEY,
+        key: CANONICAL_BASE_WRITER_KEY,
         default_port: 8090,
         addr_env: "HANZO_HA_BASE_ADDR",
         health_env: "HANZO_HA_BASE_HEALTH_URL",
@@ -437,12 +443,34 @@ impl LeaseCoordinatorConfig {
                 members.join(",")
             ));
         }
+        let mut promotion = Promotion {
+            members: members.to_vec(),
+            hooks: Default::default(),
+        };
+        for d in &domains {
+            let up = d.name.to_ascii_uppercase();
+            let (url_env, tok_env) = (format!("HANZO_HA_{up}_HOOK_URL"), format!("HANZO_HA_{up}_HOOK_TOKEN_FILE"));
+            match (get(&url_env), get(&tok_env)) {
+                (Some(u), Some(t)) => {
+                    promotion.hooks.insert(
+                        d.name.to_string(),
+                        Hook { base: loopback_base(&u)?, token_file: PathBuf::from(t) },
+                    );
+                }
+                (None, None) => {}
+                _ => return Err(format!("{url_env} and {tok_env} must be set together")),
+            }
+        }
+        if !promotion.hooks.is_empty() && members.len() < 3 {
+            return Err("automatic promotion needs a quorum of at least 3 members".into());
+        }
         Ok(Some(Self {
             node_id: node_id.to_string(),
             domains,
             lease_ttl: Duration::from_secs(lease_ttl_secs),
             renew_interval: Duration::from_secs(renew_interval_secs),
             probe_timeout: Duration::from_secs(probe_timeout_secs),
+            promotion,
         }))
     }
 }
@@ -496,7 +524,7 @@ pub struct Decision {
     pub detail: String,
 }
 
-type Verifier = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Verdict> + Send>> + Send + Sync>;
+pub(crate) type Verifier = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Verdict> + Send>> + Send + Sync>;
 
 struct ElectorState {
     high_water: u64,
@@ -510,6 +538,7 @@ pub struct Elector {
     lease_ttl: Duration,
     renew_interval: Duration,
     verify: Verifier,
+    promotion: Promotion,
     /// Highest epoch observed and last ledgered transition; held across a whole
     /// step so a reconcile and a grant on this node never interleave.
     state: AsyncMutex<ElectorState>,
@@ -532,13 +561,14 @@ impl Elector {
         Self::with_verifier(cfg, domain, verify)
     }
 
-    fn with_verifier(cfg: &LeaseCoordinatorConfig, domain: Domain, verify: Verifier) -> Self {
+    pub(crate) fn with_verifier(cfg: &LeaseCoordinatorConfig, domain: Domain, verify: Verifier) -> Self {
         Self {
             node_id: cfg.node_id.clone(),
             domain,
             lease_ttl: cfg.lease_ttl,
             renew_interval: cfg.renew_interval,
             verify,
+            promotion: cfg.promotion.clone(),
             state: AsyncMutex::new(ElectorState {
                 high_water: 0,
                 last_recorded: None,
@@ -729,7 +759,170 @@ impl Elector {
     }
 
     /// One step of the loop, started at `now`. Never creates a missing lease.
+    /// With an engine hook configured the step also publishes this node's
+    /// position before deciding and fences or keeps alive the engine after.
     pub async fn reconcile(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
+        let Some(hook) = self.hook() else {
+            return self.reconcile_core(backend, now).await;
+        };
+        self.publish_position(backend, &hook, now).await;
+        let d = self.reconcile_core(backend, now).await;
+        self.fence(&hook, &d).await;
+        d
+    }
+
+    fn hook(&self) -> Option<Hook> {
+        self.promotion.hooks.get(self.domain.name).cloned()
+    }
+
+    fn hook_failed(&self, what: &str, e: &crate::ha::promoter::HookError) {
+        crate::proc::rate_limited_eprintln(
+            "ha.hook",
+            &format!("hanzod ha {} hook {what}: {e}", self.domain.name),
+        );
+    }
+
+    /// Writes this node's engine position into the quorum, where every member
+    /// reads it before deciding who may promote. A hook that does not answer
+    /// publishes nothing, so the record goes stale and this node is passed over.
+    async fn publish_position(&self, backend: &Arc<dyn StorageBackend>, hook: &Hook, now: SystemTime) {
+        let p = match hook.position().await {
+            Ok(p) => p,
+            Err(e) => return self.hook_failed("position", &e),
+        };
+        let key = format!("{}{}", positions_prefix(self.domain.key), self.node_id);
+        let rec = PositionRecord {
+            node: self.node_id.clone(),
+            role: p.role,
+            position: p.position,
+            ready: p.ready,
+            updated_at: system_time_to_rfc3339(now),
+        };
+        let Ok(value) = serde_json::to_vec(&rec) else { return };
+        match backend.get(&key, 0, false).await {
+            Ok((_, None)) => {
+                let _ = backend.create(&key, value, 0).await;
+            }
+            Ok((_, Some(kv))) => {
+                let _ = backend.update(&key, value, kv.mod_revision, 0).await;
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Every member's last published position and whether it is fresh.
+    async fn read_positions(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        now: SystemTime,
+    ) -> Result<Vec<(PositionRecord, bool)>, BackendError> {
+        let prefix = positions_prefix(self.domain.key);
+        let (_, kvs) = backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await?;
+        Ok(kvs
+            .into_iter()
+            .filter_map(|kv| serde_json::from_slice::<PositionRecord>(&kv.value).ok())
+            .map(|r| {
+                let fresh = parse_rfc3339_utc(&r.updated_at)
+                    .and_then(|t| now.duration_since(t).ok().or(Some(Duration::ZERO)))
+                    .is_some_and(|age| age <= self.lease_ttl);
+                (r, fresh)
+            })
+            .collect())
+    }
+
+    /// What the engine is told after a step: kept alive while this node holds
+    /// the lease, demoted the moment renewal is withheld, and demoted when a
+    /// lease held elsewhere finds it still writable or fenced below that epoch.
+    async fn fence(&self, hook: &Hook, d: &Decision) {
+        let Some(lease) = d.lease.as_ref() else { return };
+        let name = self.domain.name;
+        let key = self.domain.key;
+        match d.outcome {
+            Outcome::Renewed | Outcome::Held | Outcome::Reacquired | Outcome::TookOver | Outcome::Granted
+                if d.authorized =>
+            {
+                if let Err(e) = hook
+                    .keepalive(name, lease.epoch, &self.node_id, key, self.lease_ttl)
+                    .await
+                {
+                    self.hook_failed("keepalive", &e);
+                }
+            }
+            Outcome::Withheld => {
+                if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key).await {
+                    self.hook_failed("demote", &e);
+                }
+            }
+            Outcome::Follower => match hook.position().await {
+                Ok(p) if p.role == "primary" || p.fenced_epoch < lease.epoch => {
+                    if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key).await {
+                        self.hook_failed("demote", &e);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.hook_failed("position", &e),
+            },
+            _ => {}
+        }
+    }
+
+    /// An expired lease and a local engine that is a replica: promote it only
+    /// if this node is the best-placed member, after the old holder's engine
+    /// has had time to fence itself. The lease is won first, at an epoch above
+    /// every one seen; only then is the engine told to promote, and a failed
+    /// promotion is rolled back with a demote so no engine is writable without
+    /// the lease that authorizes it.
+    async fn promote_step(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        st: &mut ElectorState,
+        hook: &Hook,
+        lease: HaWriterLease,
+        rev: i64,
+        sent: SystemTime,
+        now: SystemTime,
+    ) -> Decision {
+        let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+        if now < expires + self.renew_interval {
+            return self.decide(
+                Outcome::Expired,
+                Some(lease),
+                "waiting out the old holder's fencing grace".into(),
+            );
+        }
+        let records = match self.read_positions(backend, now).await {
+            Ok(r) => r,
+            Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
+        };
+        if let Err(why) = eligible(&self.node_id, &lease.node, &self.promotion.members, &records) {
+            return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
+        }
+        let epoch = lease.epoch.max(st.high_water) + 1;
+        let next = self.mint(epoch, sent);
+        let won = self
+            .swap(backend, st, now, Some(rev), next, Outcome::TookOver)
+            .await;
+        if !won.authorized {
+            return won;
+        }
+        let (name, key) = (self.domain.name, self.domain.key);
+        let failure = match hook.promote(name, epoch, &self.node_id, key).await {
+            Err(e) => Some(format!("promote failed: {e}")),
+            Ok(()) if self.verify_local().await != Verdict::Primary => {
+                Some("the engine is not primary after promote".to_string())
+            }
+            Ok(()) => None,
+        };
+        if let Some(detail) = failure {
+            if let Err(e) = hook.demote(name, epoch, &self.node_id, key).await {
+                self.hook_failed("demote", &e);
+            }
+            return self.decide(Outcome::Withheld, won.lease, detail);
+        }
+        won
+    }
+
+    async fn reconcile_core(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
         let began = Instant::now();
         let clock = || now + began.elapsed();
         let mut st = self.state.lock().await;
@@ -826,6 +1019,11 @@ impl Elector {
         let sent = clock();
         let verdict = self.verify_local().await;
         let now = clock();
+        if verdict == Verdict::NotPrimary && self.domain.takeover {
+            if let Some(hook) = self.hook() {
+                return self.promote_step(backend, &mut st, &hook, lease, rev, sent, now).await;
+            }
+        }
         if verdict != Verdict::Primary {
             let detail = format!("local writer is {verdict:?}");
             self.record_ledger_transition(
@@ -1118,6 +1316,9 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe as i64 - 719_468
 }
+
+#[cfg(test)]
+pub(crate) mod promotion_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1416,9 +1617,9 @@ mod tests {
 
     // ---- state machine ----------------------------------------------------------
 
-    struct Local {
-        verdict: Arc<AtomicU8>,
-        elector: Elector,
+    pub(super) struct Local {
+        pub(super) verdict: Arc<AtomicU8>,
+        pub(super) elector: Elector,
     }
 
     impl Local {
@@ -1427,7 +1628,7 @@ mod tests {
         }
     }
 
-    fn local(node: &str, addr: &str, takeover: bool, v: Verdict) -> Local {
+    pub(super) fn local(node: &str, addr: &str, takeover: bool, v: Verdict) -> Local {
         let verdict = Arc::new(AtomicU8::new(v as u8));
         let cell = Arc::clone(&verdict);
         let verify: Verifier = Arc::new(move || {
@@ -1452,11 +1653,12 @@ mod tests {
             lease_ttl: Duration::from_secs(15),
             renew_interval: Duration::from_secs(4),
             probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
+            promotion: Default::default(),
         };
         Local { verdict, elector: Elector::with_verifier(&cfg, domain, verify) }
     }
 
-    async fn single(dir: &std::path::Path) -> Arc<dyn StorageBackend> {
+    pub(super) async fn single(dir: &std::path::Path) -> Arc<dyn StorageBackend> {
         let qcfg = QuasarConfig {
             data_dir: dir.to_path_buf(),
             node_id: "a".into(),
@@ -1532,6 +1734,7 @@ mod tests {
             lease_ttl: Duration::from_secs(15),
             renew_interval: Duration::from_secs(1),
             probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
+            promotion: Default::default(),
         }
     }
 
@@ -2371,9 +2574,9 @@ mod tests {
             vec![
                 ("pg", CANONICAL_PG_WRITER_KEY, false),
                 ("kv", CANONICAL_KV_MASTER_KEY, false),
-                ("s3", CANONICAL_S3_LEADER_KEY, true),
-                ("datastore", CANONICAL_DATASTORE_LEADER_KEY, false),
-                ("base", CANONICAL_BASE_LEADER_KEY, false),
+                ("s3", CANONICAL_S3_FILER_KEY, true),
+                ("datastore", CANONICAL_DATASTORE_WRITER_KEY, false),
+                ("base", CANONICAL_BASE_WRITER_KEY, false),
                 ("cloud", CANONICAL_CLOUD_LEADER_KEY, false),
                 ("chain", CANONICAL_CHAIN_LEADER_KEY, true),
             ]
@@ -2500,6 +2703,7 @@ mod tests {
             lease_ttl: Duration::from_secs(DEFAULT_LEASE_TTL_SECS),
             renew_interval: Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS),
             probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
+            promotion: Default::default(),
         };
         let elector_ok = Elector::with_verifier(&cfg, domain.clone(), verify_transient);
         let d = elector_ok.reconcile(&store, SystemTime::now()).await;
