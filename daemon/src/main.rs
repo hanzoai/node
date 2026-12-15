@@ -8,7 +8,7 @@
 //! - Local inference (`/v1/engine`, `/v1/engine/catalog` — Metal offline from shared HF cache)
 //! - Opt-in blockchain validator (`/v1/chain`, embedded via `--features embedded-chain` or steward)
 //! - Local cloud host (`/v1/cloud`) & outbound WebTransport/ZAP relay (`link.rs`)
-//! - Shared machine identity (`/v1/identity` via `hanzo-identity`)
+//! - Shared machine identity (`/v1/iam` via `hanzo-identity`)
 //!
 //! Owns `<data>/hanzo/hanzod.zap.sock` (0600) and loopback view `127.0.0.1:3690`.
 
@@ -197,7 +197,14 @@ async fn run() -> std::io::Result<()> {
             upstream: upstream.clone(),
             ledger: ledger.clone(),
             tasks_worker: tasks_worker.clone(),
+            research: research_sub.clone(),
         }),
+        Arc::new(routes::Node {
+            table: table_cell.clone(),
+            tasks_worker: tasks_worker.clone(),
+            research: research_sub.clone(),
+        }),
+        Arc::new(routes::Iam),
         Arc::new(routes::Identity),
         Arc::new(cloud::Cloud::new(pins.clone(), upstream)),
         dev_sub,

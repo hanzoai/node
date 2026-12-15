@@ -152,7 +152,14 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         upstream: upstream.clone(),
                         ledger: ledger.clone(),
                         tasks_worker: tasks_worker.clone(),
+                        research: research_sub.clone(),
                     }),
+                    Arc::new(routes::Node {
+                        table: table_cell.clone(),
+                        tasks_worker: tasks_worker.clone(),
+                        research: research_sub.clone(),
+                    }),
+                    Arc::new(routes::Iam),
                     Arc::new(routes::Identity),
                     Arc::new(cloud::Cloud::new(pins.clone(), upstream)),
                     dev_sub,
@@ -276,7 +283,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "cloud": true,
             "zap": true
         },
-        "routes": ["/healthz", "/.well-known/hanzo-standard.json", "/v1/hanzod", "/v1/hanzod/worker", "/v1/identity", "/v1/dev", "/v1/research", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/engine", "/v1/engine/catalog"],
+        "routes": ["/healthz", "/.well-known/hanzo-standard.json", "/v1/hanzod", "/v1/hanzod/worker", "/v1/node", "/v1/node/share-policy", "/v1/iam", "/v1/dev", "/v1/research", "/v1/research/harnesses", "/v1/research/bench", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/engine", "/v1/engine/catalog"],
     });
     match CString::new(payload.to_string()) {
         Ok(cs) => cs.into_raw(),
