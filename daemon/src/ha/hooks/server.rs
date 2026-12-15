@@ -75,7 +75,7 @@ pub async fn serve(cfg: HookConfig, api: Arc<dyn Api>) -> std::io::Result<()> {
 
 /// Declare and start every hook the environment names (`HANZO_HA_{KV,PG}_HOOK_URL`).
 /// A hook that cannot be built or initialised is an error, not a silent skip.
-pub async fn spawn_from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<tokio::task::JoinHandle<std::io::Result<()>>>, String> {
+pub async fn spawn_from_env(get: &(dyn Fn(&str) -> Option<String> + Send + Sync)) -> Result<Vec<tokio::task::JoinHandle<std::io::Result<()>>>, String> {
     let mut out = Vec::new();
     for dom in ["pg", "kv"] {
         let Some(cfg) = HookConfig::from_env(dom, get)? else { continue };

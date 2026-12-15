@@ -656,6 +656,27 @@ impl Ha {
             }
         };
 
+        // Engine hooks must answer before the coordinator calls them. A hook
+        // that cannot start is a configuration error, not a silent skip.
+        static HOOKS: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        if self.cfg.coordinator.is_some() {
+            let started = HOOKS
+                .get_or_try_init(|| async {
+                    hooks::spawn_from_env(&|k| std::env::var(k).ok()).await.map(|_| ())
+                })
+                .await;
+            if let Err(msg) = started {
+                let _ = tokio::task::spawn_blocking(move || {
+                    ha_rt.shutdown_timeout(Duration::from_secs(1));
+                })
+                .await;
+                let msg = format!("ha engine hooks: {msg}");
+                *self.last_error.lock().unwrap() = Some(msg.clone());
+                *self.mode.lock().unwrap() = "error".into();
+                return Err(io::Error::other(msg));
+            }
+        }
+
         let lease_coord = self.cfg.coordinator.clone().map(|lcfg| {
             Arc::new(LeaseCoordinatorHandle::start(
                 lcfg,
