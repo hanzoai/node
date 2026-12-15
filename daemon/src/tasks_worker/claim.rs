@@ -361,7 +361,7 @@ impl TasksWorker {
     }
 
     /// Runs one reactive claim-and-execute pass: skips claiming when busy, otherwise
-    /// drains ready work across `gpu:<worker_id>`, `hanzod:<hostname>`, and `gpu-jobs`.
+    /// drains ready work across `gpu:<worker_id>`, `gpu:<hostname>`, `hanzod:<hostname>`, and `gpu-jobs`.
     pub async fn poll_and_execute_once(
         self: &Arc<Self>,
         token: &str,
@@ -787,16 +787,43 @@ impl TasksWorker {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
+                let candidate_id = input
+                    .get("candidate_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let hypothesis_id = input
+                    .get("hypothesis_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let study_id = input
+                    .get("study_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                // Queue jobs stay isolated from cloud research by default, and only
+                // sync immutable attempt receipts to `/v1/research` when explicitly
+                // opted in via `sync_cloud: true` or a `candidate_id` binding.
+                let sync_cloud = if cfg.queue_only {
+                    match input.get("sync_cloud").and_then(Value::as_bool) {
+                        Some(v) => v,
+                        None => candidate_id.is_some(),
+                    }
+                } else {
+                    input
+                        .get("sync_cloud")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true)
+                };
                 let req = ExecuteResearchReq {
                     id: Some(format!("task_{wf_id}")),
-                    hypothesis_id: input
-                        .get("hypothesis_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    candidate_id: input
-                        .get("candidate_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
+                    hypothesis_id,
+                    candidate_id,
+                    study_id,
                     benchmark,
                     split: input
                         .get("split")
@@ -827,13 +854,7 @@ impl TasksWorker {
                         .and_then(Value::as_str)
                         .filter(|_| !cfg.queue_only)
                         .map(str::to_owned),
-                    // Results stay in the workflow engine: a queue job never writes
-                    // runs into a project with the worker's token.
-                    sync_cloud: !cfg.queue_only
-                        && input
-                            .get("sync_cloud")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true),
+                    sync_cloud,
                 };
                 let run = self
                     .research
@@ -919,7 +940,7 @@ fn claim_one(
 }
 
 /// A workflow or run id as the engine mints them: short, no path syntax.
-pub(super) fn safe_id(v: &str) -> bool {
+pub(crate) fn safe_id(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 128
         && !v.contains("..")

@@ -22,7 +22,8 @@ fn api() -> String {
 const USAGE: &str = "usage:
   hanzod queue submit [--name N] [--target HOST] [--class p1|p2|p3|p4] [--attempts N]
         [--backend NVFP4|CUDA|ROCM|METAL|VULKAN] [--memory-gb N] [--disk-gb N]
-        [--timeout SECS] [--model PATH] [--out DIR] -- COMMAND...
+        [--timeout SECS] [--model PATH] [--out DIR]
+        [--candidate ID] [--study ID] [--benchmark NAME] [--hypothesis ID] [--sync-cloud] -- COMMAND...
   hanzod queue ls
   hanzod queue get ID
   hanzod queue cancel ID
@@ -67,6 +68,21 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
             }
             "--model" => input["model_path"] = json!(val()?),
             "--out" => input["outputs_dir"] = json!(val()?),
+            "--candidate" | "--study" | "--benchmark" | "--hypothesis" => {
+                let v = val()?;
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("{f} cannot be empty"));
+                }
+                let key = match f.as_str() {
+                    "--candidate" => "candidate_id",
+                    "--study" => "study_id",
+                    "--benchmark" => "benchmark",
+                    _ => "hypothesis_id",
+                };
+                input[key] = json!(trimmed);
+            }
+            "--sync-cloud" => input["sync_cloud"] = json!(true),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -109,19 +125,167 @@ fn shq(a: &str) -> String {
     format!("'{}'", a.replace('\'', "'\\''"))
 }
 
-fn call(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
-    let tok = crate::me::fresh_token().ok_or("not signed in: run `hanzo auth login`")?;
-    let req = ureq::request(method, &format!("{}{path}", api()))
+enum ApiError {
+    NotFound(String),
+    Other(String),
+}
+
+impl From<ApiError> for String {
+    fn from(err: ApiError) -> Self {
+        match err {
+            ApiError::NotFound(s) | ApiError::Other(s) => s,
+        }
+    }
+}
+
+fn request_json(
+    base_url: &str,
+    tok: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, ApiError> {
+    let req = ureq::request(method, &format!("{base_url}{path}"))
         .timeout(Duration::from_secs(20))
         .set("Authorization", &format!("Bearer {tok}"));
     let res = match body {
-        Some(b) => req.set("Content-Type", "application/json").send_string(&b.to_string()),
+        Some(b) => req
+            .set("Content-Type", "application/json")
+            .send_string(&b.to_string()),
         None => req.call(),
     };
     match res {
         Ok(r) => Ok(serde_json::from_reader(r.into_reader()).unwrap_or(Value::Null)),
-        Err(ureq::Error::Status(c, r)) => Err(format!("HTTP {c}: {}", r.into_string().unwrap_or_default())),
-        Err(e) => Err(e.to_string()),
+        Err(ureq::Error::Status(404, r)) => Err(ApiError::NotFound(format!(
+            "HTTP 404: {}",
+            r.into_string().unwrap_or_default()
+        ))),
+        Err(ureq::Error::Status(c, r)) => Err(ApiError::Other(format!(
+            "HTTP {c}: {}",
+            r.into_string().unwrap_or_default()
+        ))),
+        Err(e) => Err(ApiError::Other(e.to_string())),
+    }
+}
+
+fn auth_token() -> Result<String, String> {
+    crate::me::fresh_token().ok_or_else(|| "not signed in: run `hanzo auth login`".into())
+}
+
+fn call(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+    let tok = auth_token()?;
+    request_json(&api(), &tok, method, path, body).map_err(Into::into)
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    let up = status.to_ascii_uppercase();
+    up.contains("COMPLETED")
+        || up.contains("FAILED")
+        || up.contains("CANCELED")
+        || up.contains("CANCELLED")
+        || up.contains("TERMINATED")
+        || up.contains("TIMED_OUT")
+}
+
+fn resolve_execution(base_url: &str, tok: &str, id: &str) -> Result<(String, String), String> {
+    let listed = request_json(base_url, tok, "GET", "/activities", None).map_err(String::from)?;
+    let empty = Vec::new();
+    let entries = listed
+        .get("activities")
+        .and_then(Value::as_array)
+        .or_else(|| listed.as_array())
+        .unwrap_or(&empty);
+
+    let extract = |x: &Value| -> Option<(String, String, bool)> {
+        let exec = x.get("execution")?;
+        let wf = exec.get("workflowId").and_then(Value::as_str)?;
+        let run = exec.get("runId").and_then(Value::as_str)?;
+        let active = x
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|s| !is_terminal_status(s))
+            .unwrap_or(true);
+        Some((wf.to_string(), run.to_string(), active))
+    };
+
+    let mut fallback: Option<(String, String)> = None;
+    for entry in entries {
+        let Some((wf, run, active)) = extract(entry) else {
+            continue;
+        };
+        if wf == id {
+            if active {
+                if !crate::tasks_worker::safe_id(&wf) || !crate::tasks_worker::safe_id(&run) {
+                    return Err("unsafe activity execution id returned by server".into());
+                }
+                return Ok((wf, run));
+            }
+            if fallback.is_none() {
+                fallback = Some((wf, run));
+            }
+        } else if run == id && fallback.is_none() {
+            fallback = Some((wf, run));
+        }
+    }
+
+    let (wf, run) = fallback.ok_or_else(|| format!("activity {id} not found"))?;
+    if !crate::tasks_worker::safe_id(&wf) || !crate::tasks_worker::safe_id(&run) {
+        return Err("unsafe activity execution id returned by server".into());
+    }
+    Ok((wf, run))
+}
+
+fn get_activity(base_url: &str, tok: &str, id: &str) -> Result<Value, String> {
+    if !crate::tasks_worker::safe_id(id) {
+        return Err(format!("invalid activity id: {id}"));
+    }
+    match request_json(base_url, tok, "GET", &format!("/activities/{id}/{id}"), None) {
+        Ok(v) => Ok(v),
+        Err(ApiError::NotFound(orig)) => {
+            let (wf_id, run_id) = resolve_execution(base_url, tok, id)?;
+            if wf_id == id && run_id == id {
+                return Err(orig);
+            }
+            request_json(
+                base_url,
+                tok,
+                "GET",
+                &format!("/activities/{wf_id}/{run_id}"),
+                None,
+            )
+            .map_err(Into::into)
+        }
+        Err(ApiError::Other(e)) => Err(e),
+    }
+}
+
+fn cancel_activity(base_url: &str, tok: &str, id: &str) -> Result<Value, String> {
+    if !crate::tasks_worker::safe_id(id) {
+        return Err(format!("invalid activity id: {id}"));
+    }
+    match request_json(
+        base_url,
+        tok,
+        "POST",
+        &format!("/activities/{id}/{id}/cancel"),
+        Some(json!({})),
+    ) {
+        Ok(v) => Ok(v),
+        Err(ApiError::NotFound(orig)) => {
+            let (wf_id, run_id) = resolve_execution(base_url, tok, id)?;
+            if wf_id == id && run_id == id {
+                return Err(orig);
+            }
+            request_json(
+                base_url,
+                tok,
+                "POST",
+                &format!("/activities/{wf_id}/{run_id}/cancel"),
+                Some(json!({})),
+            )
+            .map_err(Into::into)
+        }
+        Err(ApiError::Other(e)) => Err(e),
     }
 }
 
@@ -209,9 +373,11 @@ pub fn run(args: &[String]) -> i32 {
                 .unwrap_or_default();
             json!(rows)
         }),
-        Some("get") if args.len() > 1 => call("GET", &format!("/activities/{0}/{0}", args[1]), None),
+        Some("get") if args.len() > 1 => {
+            auth_token().and_then(|tok| get_activity(&api(), &tok, &args[1]))
+        }
         Some("cancel") if args.len() > 1 => {
-            call("POST", &format!("/activities/{0}/{0}/cancel", args[1]), Some(json!({})))
+            auth_token().and_then(|tok| cancel_activity(&api(), &tok, &args[1]))
         }
         _ => {
             eprintln!("{USAGE}");
@@ -265,5 +431,158 @@ mod tests {
         assert!(build(&a("--memory-gb lots -- x"), 1).is_err());
         assert!(build(&a("--target dgx"), 1).is_err());
         assert!(build(&a("--bogus -- x"), 1).is_err());
+        assert!(build(
+            &["--candidate".into(), " ".into(), "--".into(), "x".into()],
+            1
+        )
+        .is_err());
+        assert!(build(&["--study".into(), "".into(), "--".into(), "x".into()], 1).is_err());
+        assert!(build(
+            &["--benchmark".into(), "".into(), "--".into(), "x".into()],
+            1
+        )
+        .is_err());
+        assert!(build(
+            &["--hypothesis".into(), "".into(), "--".into(), "x".into()],
+            1
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn submit_binds_optional_research_receipt_fields() {
+        let s = build(
+            &a("--name eval --target dgx --class p2 --memory-gb 16 --candidate cand-42 --study study-7 --benchmark arc-agi-2 --hypothesis hyp-9 --sync-cloud -- ./eval.sh"),
+            99,
+        )
+        .unwrap();
+        assert_eq!(s.queue, "queue:dgx.p2");
+        assert_eq!(s.input["candidate_id"], "cand-42");
+        assert_eq!(s.input["study_id"], "study-7");
+        assert_eq!(s.input["benchmark"], "arc-agi-2");
+        assert_eq!(s.input["hypothesis_id"], "hyp-9");
+        assert_eq!(s.input["sync_cloud"], true);
+
+        let plain = build(&a("--memory-gb 8 -- ./plain.sh"), 100).unwrap();
+        assert!(plain.input.get("candidate_id").is_none());
+        assert!(plain.input.get("study_id").is_none());
+        assert!(plain.input.get("benchmark").is_none());
+        assert!(plain.input.get("hypothesis_id").is_none());
+        assert!(plain.input.get("sync_cloud").is_none());
+    }
+
+    #[test]
+    fn get_and_cancel_resolve_distinct_run_id_and_reject_unsafe_ids() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!(
+            "http://{}/v1/workflow/namespaces/gpu-jobs",
+            listener.local_addr().unwrap()
+        );
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reqs_c = Arc::clone(&requests);
+        let stop_c = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                reqs_c.lock().unwrap().push(format!("{method} {path}"));
+
+                let (status, body) = match (method, path) {
+                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities") => (
+                        "200 OK",
+                        json!({
+                            "activities": [
+                                {
+                                    "execution": { "workflowId": "job-1", "runId": "a1b2c3d4e5f6" },
+                                    "status": "ACTIVITY_TASK_STATE_COMPLETED"
+                                },
+                                {
+                                    "execution": { "workflowId": "job-1", "runId": "9f8e7d6c5b4a" },
+                                    "status": "ACTIVITY_TASK_STATE_STARTED"
+                                },
+                                {
+                                    "execution": { "workflowId": "bad-run-job", "runId": "../../etc/passwd" },
+                                    "status": "ACTIVITY_TASK_STATE_STARTED"
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/9f8e7d6c5b4a") => (
+                        "200 OK",
+                        json!({
+                            "execution": { "workflowId": "job-1", "runId": "9f8e7d6c5b4a" },
+                            "status": "ACTIVITY_TASK_STATE_STARTED"
+                        })
+                        .to_string(),
+                    ),
+                    (
+                        "POST",
+                        "/v1/workflow/namespaces/gpu-jobs/activities/job-1/9f8e7d6c5b4a/cancel",
+                    ) => (
+                        "200 OK",
+                        json!({
+                            "execution": { "workflowId": "job-1", "runId": "9f8e7d6c5b4a" },
+                            "status": "ACTIVITY_TASK_STATE_CANCELED"
+                        })
+                        .to_string(),
+                    ),
+                    _ => ("404 Not Found", r#"{"error":"not found"}"#.to_string()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let got = get_activity(&base_url, "test-tok", "job-1").unwrap();
+        assert_eq!(got["execution"]["workflowId"], "job-1");
+        assert_eq!(got["execution"]["runId"], "9f8e7d6c5b4a");
+
+        let canceled = cancel_activity(&base_url, "test-tok", "job-1").unwrap();
+        assert_eq!(canceled["status"], "ACTIVITY_TASK_STATE_CANCELED");
+        assert_eq!(canceled["execution"]["runId"], "9f8e7d6c5b4a");
+
+        assert!(get_activity(&base_url, "test-tok", "../evil").is_err());
+        assert!(cancel_activity(&base_url, "test-tok", "a/b").is_err());
+        assert!(get_activity(&base_url, "test-tok", "bad-run-job").is_err());
+        assert!(cancel_activity(&base_url, "test-tok", "bad-run-job").is_err());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+
+        let seen = requests.lock().unwrap();
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.contains("evil") || r.contains("etc/passwd")),
+            "unsafe ids must never reach request paths: {seen:?}"
+        );
     }
 }

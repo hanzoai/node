@@ -16,6 +16,7 @@ struct MockTasksServer {
     completes: Arc<AtomicU64>,
     fleet_regs: Arc<AtomicU64>,
     fleet_hbs: Arc<AtomicU64>,
+    research_runs: Arc<Mutex<Vec<Value>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -31,6 +32,7 @@ impl MockTasksServer {
         let completes = Arc::new(AtomicU64::new(0));
         let fleet_regs = Arc::new(AtomicU64::new(0));
         let fleet_hbs = Arc::new(AtomicU64::new(0));
+        let research_runs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
         let q_c = Arc::clone(&queued);
@@ -40,6 +42,7 @@ impl MockTasksServer {
         let cp_c = Arc::clone(&completes);
         let fr_c = Arc::clone(&fleet_regs);
         let fh_c = Arc::clone(&fleet_hbs);
+        let rr_c = Arc::clone(&research_runs);
         let st_c = Arc::clone(&stop);
 
         std::thread::spawn(move || {
@@ -122,6 +125,12 @@ impl MockTasksServer {
                 } else if method == "POST" && path.ends_with("/fail") {
                     fl_c.fetch_add(1, Ordering::SeqCst);
                     (200, r#"{"status":"ACTIVITY_TASK_STATE_FAILED"}"#.to_string())
+                } else if method == "POST" && path == "/v1/research/runs" {
+                    let payload: Value = serde_json::from_str(body_str).unwrap_or_default();
+                    rr_c.lock().unwrap().push(payload);
+                    (200, r#"{"recorded":1}"#.to_string())
+                } else if method == "POST" && path == "/v1/research/artifacts" {
+                    (200, r#"{"ok":true}"#.to_string())
                 } else if method == "GET" && path.contains("/workflows") {
                     (200, r#"{"executions":[]}"#.to_string())
                 } else {
@@ -151,6 +160,7 @@ impl MockTasksServer {
             completes,
             fleet_regs,
             fleet_hbs,
+            research_runs,
             stop,
         }
     }
@@ -181,7 +191,8 @@ fn build_test_worker(
             ledger.clone(),
             notify.clone(),
         )
-        .allow_workspace_for_test(),
+        .allow_workspace_for_test()
+        .with_cloud_api_for_test(api),
     );
     let bot = Arc::new(Bot::with_db_path(
         dir.join("bot.sqlite"),
@@ -362,16 +373,58 @@ async fn claim_order_is_high_then_normal_then_low() {
         q,
         vec![
             "gpu:dgx-hanzod.high",
+            "gpu:dgx.high",
             "hanzod:dgx.high",
             "gpu-jobs.high",
             "gpu:dgx-hanzod",
+            "gpu:dgx",
             "hanzod:dgx",
             "gpu-jobs",
             "gpu:dgx-hanzod.low",
+            "gpu:dgx.low",
             "hanzod:dgx.low",
             "gpu-jobs.low",
         ]
     );
+    // When worker_id matches hostname, gpu:<hostname> is deduplicated.
+    worker.cfg.lock().unwrap().worker_id = "dgx".into();
+    assert_eq!(
+        worker.claim_queues(),
+        vec![
+            "gpu:dgx.high",
+            "hanzod:dgx.high",
+            "gpu-jobs.high",
+            "gpu:dgx",
+            "hanzod:dgx",
+            "gpu-jobs",
+            "gpu:dgx.low",
+            "hanzod:dgx.low",
+            "gpu-jobs.low",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn embedded_worker_claims_gpu_hostname_alias_when_worker_id_differs() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+
+    srv.queued.lock().unwrap().push((
+        "gpu:dgx".into(),
+        json!({
+            "execution": { "workflowId": "host-alias-1", "runId": "r-alias" },
+            "type": { "name": "echo" },
+            "taskQueue": "gpu:dgx",
+            "input": { "target_machine": "dgx" }
+        }),
+    ));
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -545,7 +598,10 @@ async fn queue_job_waits_while_the_gpu_lock_is_held_and_holds_it_while_running()
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
     assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
     drop(holder);
-    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
     assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
     // And it let go afterwards. A concurrent test's fork can share the descriptor
     // until its exec, so allow it a moment.
@@ -558,4 +614,141 @@ async fn queue_job_waits_while_the_gpu_lock_is_held_and_holds_it_while_running()
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(freed, "lock released after the job");
+}
+
+#[tokio::test]
+async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, research, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.queue_only();
+    worker.cfg.lock().unwrap().min_free_memory_gb = 0;
+
+    // A concurrent test's fork can briefly inherit the flock fd until exec.
+    async fn wait_lock_free(w: &TasksWorker) {
+        for _ in 0..40 {
+            if w.hold_gpu_lock().is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    let cmd = "printf 'HANZO_MEASURES: [{\"category\":\"all\",\"metric\":\"score\",\"value\":0.91}]\\n'";
+
+    // 1. Default queue job: sync_cloud remains false, no upload to /v1/research/runs.
+    srv.queued.lock().unwrap().push((
+        "queue:dgx.p3".into(),
+        json!({
+            "execution": { "workflowId": "q-default", "runId": "r-def" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": "queue:dgx.p3",
+            "input": { "memory_gb": 0, "command": cmd }
+        }),
+    ));
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+    assert_eq!(srv.research_runs.lock().unwrap().len(), 0);
+    let def_run = research.get_run("task_q-default").unwrap().unwrap();
+    assert!(!def_run.cloud_synced);
+
+    // 2. Opt-in via --candidate / --study / --benchmark / --hypothesis / --sync-cloud:
+    //    syncs receipt to /v1/research/runs while still ignoring submitter workspace/sandbox.
+    wait_lock_free(&worker).await;
+    srv.queued.lock().unwrap().push((
+        "queue:dgx.p1".into(),
+        json!({
+            "execution": { "workflowId": "q-synced", "runId": "r-sync" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": "queue:dgx.p1",
+            "input": {
+                "memory_gb": 0,
+                "command": cmd,
+                "candidate_id": "cand-101",
+                "study_id": "study-7",
+                "benchmark": "zen7-eval",
+                "hypothesis_id": "hyp-3",
+                "sync_cloud": true,
+                "workspace": "/tmp/must-be-ignored",
+                "sandbox": "hanzo-vm"
+            }
+        }),
+    ));
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+    let synced_run = research.get_run("task_q-synced").unwrap().unwrap();
+    assert!(synced_run.cloud_synced, "error={:?}", synced_run.error);
+    assert_eq!(synced_run.candidate_id.as_deref(), Some("cand-101"));
+    assert_eq!(synced_run.study_id.as_deref(), Some("study-7"));
+    assert_eq!(synced_run.hypothesis_id.as_deref(), Some("hyp-3"));
+    assert_eq!(synced_run.benchmark, "zen7-eval");
+    assert_ne!(synced_run.workspace, "/tmp/must-be-ignored");
+    assert_eq!(synced_run.sandbox, "workspace");
+
+    // 3. Opt-in implicitly via candidate_id (sync_cloud omitted).
+    wait_lock_free(&worker).await;
+    srv.queued.lock().unwrap().push((
+        "queue:dgx.p2".into(),
+        json!({
+            "execution": { "workflowId": "q-cand-only", "runId": "r-cand" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": "queue:dgx.p2",
+            "input": {
+                "memory_gb": 0,
+                "command": cmd,
+                "candidate_id": "cand-202",
+                "benchmark": "arc-mini"
+            }
+        }),
+    ));
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+
+    // 4. Explicit sync_cloud: false suppresses upload even when candidate_id is present.
+    wait_lock_free(&worker).await;
+    srv.queued.lock().unwrap().push((
+        "queue:dgx.p4".into(),
+        json!({
+            "execution": { "workflowId": "q-opt-out", "runId": "r-out" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": "queue:dgx.p4",
+            "input": {
+                "memory_gb": 0,
+                "command": cmd,
+                "candidate_id": "cand-303",
+                "sync_cloud": false
+            }
+        }),
+    ));
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+
+    let uploaded = srv.research_runs.lock().unwrap().clone();
+    assert_eq!(
+        uploaded.len(),
+        2,
+        "expected 2 synced runs, got {uploaded:?}"
+    );
+    let first = &uploaded[0]["runs"][0];
+    assert_eq!(first["id"], "task_q-synced");
+    assert_eq!(first["benchmark"], "zen7-eval");
+    assert_eq!(first["candidate_id"], "cand-101");
+    assert_eq!(first["study_id"], "study-7");
+    assert_eq!(first["hypothesis_id"], "hyp-3");
+    assert!(first["notes"]
+        .as_str()
+        .unwrap()
+        .contains("study_id=study-7"));
+
+    let second = &uploaded[1]["runs"][0];
+    assert_eq!(second["id"], "task_q-cand-only");
+    assert_eq!(second["candidate_id"], "cand-202");
 }
