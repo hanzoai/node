@@ -85,14 +85,24 @@ pub fn parse_models_json(body: &str) -> Vec<String> {
     ids
 }
 
-/// Collapses Enso routing tiers (`enso-flash`, `enso-pro`, `enso-max`, `enso-ultra`,
-/// etc.) into a single `"enso"` entry so routing levels are never shown as separate
-/// loaded weight models.
-pub fn normalize_endpoint_models(source: &str, ids: Vec<String>) -> Vec<String> {
+/// Normalizes endpoint model aliases for display:
+/// - Collapses Enso routing tiers (`enso-flash`, `enso-pro`, `enso-max`,
+///   `enso-ultra`, etc.) into a single `"enso-1"` entry.
+/// - Normalizes Kai's `"kai"` alias (served from `kai-2.0`) to `"kai-2"`.
+pub fn normalize_endpoint_models(source: &str, mut ids: Vec<String>) -> Vec<String> {
     if source == "enso" && !ids.is_empty() {
         if ids.iter().all(|id| id == "enso" || id.starts_with("enso-")) {
-            return vec!["enso".to_string()];
+            return vec!["enso-1".to_string()];
         }
+    }
+    if source == "kai" {
+        for id in &mut ids {
+            if id == "kai" {
+                *id = "kai-2".to_string();
+            }
+        }
+        ids.sort();
+        ids.dedup();
     }
     ids
 }
@@ -879,7 +889,11 @@ mod tests {
             "enso-pro".into(),
             "enso-ultra".into(),
         ];
-        assert_eq!(normalize_endpoint_models("enso", tiers), vec!["enso"]);
+        assert_eq!(normalize_endpoint_models("enso", tiers), vec!["enso-1"]);
+        assert_eq!(
+            normalize_endpoint_models("kai", vec!["kai".into()]),
+            vec!["kai-2"]
+        );
         assert_eq!(
             normalize_endpoint_models("engine", vec!["zen7".into()]),
             vec!["zen7"]
