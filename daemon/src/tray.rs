@@ -85,6 +85,18 @@ pub fn parse_models_json(body: &str) -> Vec<String> {
     ids
 }
 
+/// Collapses Enso routing tiers (`enso-flash`, `enso-pro`, `enso-max`, `enso-ultra`,
+/// etc.) into a single `"enso"` entry so routing levels are never shown as separate
+/// loaded weight models.
+pub fn normalize_endpoint_models(source: &str, ids: Vec<String>) -> Vec<String> {
+    if source == "enso" && !ids.is_empty() {
+        if ids.iter().all(|id| id == "enso" || id.starts_with("enso-")) {
+            return vec!["enso".to_string()];
+        }
+    }
+    ids
+}
+
 /// Parses Linux `/proc/meminfo` text into `(used_gib, total_gib)` using
 /// `MemTotal - MemAvailable`.
 pub fn parse_meminfo_gib(text: &str) -> Option<(f64, f64)> {
@@ -235,7 +247,7 @@ fn probe_local_models(port: u16, source: &str) -> Vec<LoadedModel> {
     let Ok(body) = r.into_string() else {
         return Vec::new();
     };
-    parse_models_json(&body)
+    normalize_endpoint_models(source, parse_models_json(&body))
         .into_iter()
         .map(|id| LoadedModel {
             id,
@@ -857,6 +869,21 @@ mod tests {
         assert_eq!(parse_models_json(only_default), vec!["default"]);
 
         assert!(parse_models_json("not json").is_empty());
+    }
+
+    #[test]
+    fn enso_tiers_collapse_into_single_enso_entry() {
+        let tiers = vec![
+            "enso-flash".into(),
+            "enso-max".into(),
+            "enso-pro".into(),
+            "enso-ultra".into(),
+        ];
+        assert_eq!(normalize_endpoint_models("enso", tiers), vec!["enso"]);
+        assert_eq!(
+            normalize_endpoint_models("engine", vec!["zen7".into()]),
+            vec!["zen7"]
+        );
     }
 
     #[test]
