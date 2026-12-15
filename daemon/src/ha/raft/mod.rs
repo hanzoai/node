@@ -6,8 +6,14 @@
 //! so a retry applies once and a lost response is unknown, never a rejection.
 
 mod keys;
+pub mod backend;
 pub mod log;
 pub mod machine;
 pub mod net;
 pub mod node;
 pub mod types;
+
+#[cfg(test)]
+mod sim;
+#[cfg(test)]
+mod tests;
