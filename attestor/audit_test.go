@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -144,5 +146,38 @@ func TestAuditNoticesASettlementTheChainDoesNotHold(t *testing.T) {
 	rep := audit(t, w, s, j, empty)
 	if len(rep.Problems) != 5 || rep.OnChain != 0 {
 		t.Fatalf("%+v", rep)
+	}
+}
+
+// Accepts racing a close: whatever was accepted is in the commitment, whatever
+// was refused as closed is not, and the audit agrees.
+func TestAcceptsRacingAClose(t *testing.T) {
+	w := newWorld()
+	chain := newFakeChain(t, genesis0+dayLen+1)
+	j := filepath.Join(t.TempDir(), "j.jsonl")
+	s := service(t, w, chain, j)
+	var wg sync.WaitGroup
+	var accepted atomic.Int32
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ev := w.evidence("race"+string(rune('A'+i%26))+string(rune('a'+i/26)), genesis0+500, nil)
+			if _, err := s.Accept(t.Context(), ev, genesis0+600); err == nil {
+				accepted.Add(1)
+			} else if Reason(err) != ReasonClosed {
+				t.Errorf("%v", err)
+			}
+		}()
+		if i == 20 {
+			if err := s.Close(t.Context()); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	wg.Wait()
+	rep := audit(t, w, s, j, chain)
+	if len(rep.Problems) != 0 || rep.Evidence != int(accepted.Load()) {
+		t.Fatalf("accepted %d, %+v", accepted.Load(), rep)
 	}
 }

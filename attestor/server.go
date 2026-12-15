@@ -43,6 +43,10 @@ type Service struct {
 	Store   Store        // evidence, commitments and settlements; a failed write fails the operation
 	Archive Archive      // replayed on boot
 
+	// gate keeps a claim's registration and its storage one step from the point
+	// of view of an epoch closing: Accept holds it shared, Close exclusive, so a
+	// commitment never covers a claim whose evidence is not yet kept.
+	gate    sync.RWMutex
 	mu      sync.Mutex
 	minted  []Minted
 	done    map[string]bool // claim ids settled, from the archive or the chain
@@ -85,6 +89,8 @@ func (s *Service) Accept(ctx context.Context, ev Evidence, now uint64) (uint32, 
 }
 
 func (s *Service) accept(ctx context.Context, ev Evidence, now uint64) (uint32, error) {
+	s.gate.RLock()
+	defer s.gate.RUnlock()
 	w, err := s.register(ev, now)
 	if err != nil {
 		return 0, err
@@ -126,6 +132,15 @@ func (s *Service) Close(ctx context.Context) error {
 		}
 	}
 	slices.Sort(due)
+	if err := s.issue(due, now); err != nil {
+		return err
+	}
+	return s.drain(ctx)
+}
+
+func (s *Service) issue(due []uint32, now uint64) error {
+	s.gate.Lock()
+	defer s.gate.Unlock()
 	for _, e := range due {
 		recs, c, err := s.Ledger.Issue(e, s.ChainID, now)
 		if err != nil {
@@ -136,7 +151,7 @@ func (s *Service) Close(ctx context.Context) error {
 		s.commits = append(s.commits, c)
 		s.mu.Unlock()
 	}
-	return s.drain(ctx)
+	return nil
 }
 
 // drain stores each closed epoch's commitment, then settles pending records in
