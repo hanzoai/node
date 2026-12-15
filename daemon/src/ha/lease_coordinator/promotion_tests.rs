@@ -17,6 +17,8 @@ pub(crate) struct Eng {
     pub(crate) primary: bool,
     pub(crate) position: u64,
     pub(crate) fenced_epoch: u64,
+    /// Epoch of the last successful promote; a keepalive above it is refused.
+    pub(crate) promoted_epoch: u64,
     pub(crate) ready: bool,
     pub(crate) fail_promote: bool,
     pub(crate) promotes: Vec<u64>,
@@ -94,6 +96,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                         } else {
                             e.primary = true;
                             e.fenced_epoch = epoch;
+                            e.promoted_epoch = epoch;
                             e.promotes.push(epoch);
                             e.deadline = e.ttl.map(|t| std::time::Instant::now() + t);
                             (200, "{}".into())
@@ -104,7 +107,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                         e.demotes.push(epoch);
                         (200, "{}".into())
                     } else if line.starts_with("POST /keepalive") {
-                        if epoch < e.fenced_epoch {
+                        if epoch < e.fenced_epoch || epoch > e.promoted_epoch {
                             (409, String::new())
                         } else {
                             e.keepalives.push(epoch);
@@ -228,7 +231,11 @@ async fn failover_promotes_the_best_placed_member_exactly_once() {
         assert_eq!(d.outcome, Outcome::Follower);
         assert_eq!(n.eng.lock().unwrap().fenced_epoch, 5);
     }
-    assert!(!t.a.eng.lock().unwrap().keepalives.is_empty(), "holder keeps its engine alive");
+    {
+        let a = t.a.eng.lock().unwrap();
+        assert!(!a.keepalives.is_empty(), "holder keeps its engine alive");
+        assert_eq!(a.promoted_epoch, 5, "an engine already primary is promoted at the lease epoch first");
+    }
 
     // a dies: it is never stepped again. The lease ends at t0+30.
     let late = t0 + s(40);

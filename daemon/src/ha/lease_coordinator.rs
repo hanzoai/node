@@ -886,11 +886,28 @@ impl Elector {
             Outcome::Renewed | Outcome::Held | Outcome::Reacquired | Outcome::TookOver | Outcome::Granted
                 if d.authorized =>
             {
-                if let Err(e) = hook
-                    .keepalive(name, lease.epoch, &self.node_id, key, self.lease_ttl)
-                    .await
-                {
-                    self.hook_failed("keepalive", &e);
+                let ka = |h: &Hook| {
+                    let h = h.clone();
+                    let (n, e, id, k, ttl) = (name, lease.epoch, self.node_id.clone(), key, self.lease_ttl);
+                    async move { h.keepalive(n, e, &id, k, ttl).await }
+                };
+                match ka(hook).await {
+                    Ok(()) => {}
+                    // The lease is this node's at an epoch the engine has not
+                    // yet been promoted at (a re-acquisition, or an engine that
+                    // was already primary): promote at the lease epoch, which
+                    // is idempotent for the holder, then keep alive.
+                    Err(crate::ha::promoter::HookError::Stale) => {
+                        match hook.promote(name, lease.epoch, &self.node_id, key).await {
+                            Ok(()) => {
+                                if let Err(e) = ka(hook).await {
+                                    self.hook_failed("keepalive", &e);
+                                }
+                            }
+                            Err(e) => self.hook_failed("promote at lease epoch", &e),
+                        }
+                    }
+                    Err(e) => self.hook_failed("keepalive", &e),
                 }
             }
             Outcome::Withheld => {
