@@ -10,7 +10,10 @@
 //! sees them.
 
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::time::Duration;
+
+const MAX_LIST_PAGES: usize = 50;
 
 fn api() -> String {
     let host = std::env::var("HANZO_API_URL")
@@ -24,7 +27,7 @@ const USAGE: &str = "usage:
         [--backend NVFP4|CUDA|ROCM|METAL|VULKAN] [--memory-gb N] [--disk-gb N]
         [--timeout SECS] [--model PATH] [--out DIR]
         [--candidate ID] [--study ID] [--benchmark NAME] [--hypothesis ID] [--sync-cloud] -- COMMAND...
-  hanzod queue ls
+  hanzod queue ls [--limit N]
   hanzod queue get ID
   hanzod queue cancel ID
   hanzod admit [--memory-gb N] [--disk-gb N] [--min-memory-gb N] [--min-disk-gb N]";
@@ -187,15 +190,37 @@ fn is_terminal_status(status: &str) -> bool {
         || up.contains("TIMED_OUT")
 }
 
-fn resolve_execution(base_url: &str, tok: &str, id: &str) -> Result<(String, String), String> {
-    let listed = request_json(base_url, tok, "GET", "/activities", None).map_err(String::from)?;
-    let empty = Vec::new();
-    let entries = listed
-        .get("activities")
-        .and_then(Value::as_array)
-        .or_else(|| listed.as_array())
-        .unwrap_or(&empty);
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
 
+fn activities_list_path(cursor: Option<&str>) -> String {
+    match cursor {
+        Some(c) if !c.is_empty() => format!("/activities?cursor={}", encode_query_component(c)),
+        _ => "/activities".to_string(),
+    }
+}
+
+fn extract_next_cursor(listed: &Value) -> Option<String> {
+    listed
+        .get("nextCursor")
+        .or_else(|| listed.get("next_cursor"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn resolve_execution(base_url: &str, tok: &str, id: &str) -> Result<(String, String), String> {
     let extract = |x: &Value| -> Option<(String, String, bool)> {
         let exec = x.get("execution")?;
         let wf = exec.get("workflowId").and_then(Value::as_str)?;
@@ -208,31 +233,123 @@ fn resolve_execution(base_url: &str, tok: &str, id: &str) -> Result<(String, Str
         Some((wf.to_string(), run.to_string(), active))
     };
 
-    let mut fallback: Option<(String, String)> = None;
-    for entry in entries {
-        let Some((wf, run, active)) = extract(entry) else {
-            continue;
-        };
-        if wf == id {
-            if active {
-                if !crate::tasks_worker::safe_id(&wf) || !crate::tasks_worker::safe_id(&run) {
-                    return Err("unsafe activity execution id returned by server".into());
-                }
-                return Ok((wf, run));
-            }
-            if fallback.is_none() {
-                fallback = Some((wf, run));
-            }
-        } else if run == id && fallback.is_none() {
-            fallback = Some((wf, run));
+    let validate = |wf: String, run: String| -> Result<(String, String), String> {
+        if !crate::tasks_worker::safe_id(&wf) || !crate::tasks_worker::safe_id(&run) {
+            return Err("unsafe activity execution id returned by server".into());
         }
+        Ok((wf, run))
+    };
+
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+    let mut run_fallback: Option<(String, String)> = None;
+
+    for _ in 0..MAX_LIST_PAGES {
+        let path = activities_list_path(cursor.as_deref());
+        let listed = request_json(base_url, tok, "GET", &path, None).map_err(String::from)?;
+        let empty = Vec::new();
+        let entries = listed
+            .get("activities")
+            .and_then(Value::as_array)
+            .or_else(|| listed.as_array())
+            .unwrap_or(&empty);
+
+        let mut wf_fallback: Option<(String, String)> = None;
+        for entry in entries {
+            let Some((wf, run, active)) = extract(entry) else {
+                continue;
+            };
+            if wf == id {
+                if active {
+                    return validate(wf, run);
+                }
+                if wf_fallback.is_none() {
+                    wf_fallback = Some((wf, run));
+                }
+            } else if run == id && run_fallback.is_none() {
+                run_fallback = Some((wf, run));
+            }
+        }
+
+        if let Some((wf, run)) = wf_fallback {
+            return validate(wf, run);
+        }
+
+        let Some(next) = extract_next_cursor(&listed) else {
+            break;
+        };
+        if !seen_cursors.insert(next.clone()) {
+            break;
+        }
+        cursor = Some(next);
     }
 
-    let (wf, run) = fallback.ok_or_else(|| format!("activity {id} not found"))?;
-    if !crate::tasks_worker::safe_id(&wf) || !crate::tasks_worker::safe_id(&run) {
-        return Err("unsafe activity execution id returned by server".into());
+    let (wf, run) = run_fallback.ok_or_else(|| format!("activity {id} not found"))?;
+    validate(wf, run)
+}
+
+fn parse_ls_limit(args: &[String]) -> Result<Option<usize>, String> {
+    let mut limit = None;
+    let mut it = args.iter();
+    while let Some(f) = it.next() {
+        match f.as_str() {
+            "--limit" => {
+                let raw = it
+                    .next()
+                    .ok_or_else(|| "--limit needs a value".to_string())?;
+                let n: usize = raw
+                    .parse()
+                    .map_err(|_| "--limit must be a positive whole number".to_string())?;
+                if n == 0 {
+                    return Err("--limit must be a positive whole number".into());
+                }
+                limit = Some(n);
+            }
+            other => return Err(format!("unknown flag {other}")),
+        }
     }
-    Ok((wf, run))
+    Ok(limit)
+}
+
+fn list_activities(base_url: &str, tok: &str, limit: Option<usize>) -> Result<Value, String> {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+
+    for _ in 0..MAX_LIST_PAGES {
+        let path = activities_list_path(cursor.as_deref());
+        let listed = request_json(base_url, tok, "GET", &path, None).map_err(String::from)?;
+        let empty = Vec::new();
+        let entries = listed
+            .get("activities")
+            .and_then(Value::as_array)
+            .or_else(|| listed.as_array())
+            .unwrap_or(&empty);
+
+        for x in entries {
+            rows.push(json!({
+                "id": x["execution"]["workflowId"],
+                "queue": x["taskQueue"],
+                "status": x["status"],
+                "type": x["type"]["name"],
+            }));
+            if let Some(max) = limit {
+                if rows.len() >= max {
+                    return Ok(json!(rows));
+                }
+            }
+        }
+
+        let Some(next) = extract_next_cursor(&listed) else {
+            break;
+        };
+        if !seen_cursors.insert(next.clone()) {
+            break;
+        }
+        cursor = Some(next);
+    }
+
+    Ok(json!(rows))
 }
 
 fn get_activity(base_url: &str, tok: &str, id: &str) -> Result<Value, String> {
@@ -357,22 +474,8 @@ pub fn run(args: &[String]) -> i32 {
             )
             .map(|_| json!({ "id": s.id, "queue": s.queue }))
         }),
-        Some("ls") => call("GET", "/activities", None).map(|v| {
-            let rows: Vec<Value> = v["activities"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .map(|x| json!({
-                            "id": x["execution"]["workflowId"],
-                            "queue": x["taskQueue"],
-                            "status": x["status"],
-                            "type": x["type"]["name"],
-                        }))
-                        .collect()
-                })
-                .unwrap_or_default();
-            json!(rows)
-        }),
+        Some("ls") => parse_ls_limit(&args[1..])
+            .and_then(|limit| auth_token().and_then(|tok| list_activities(&api(), &tok, limit))),
         Some("get") if args.len() > 1 => {
             auth_token().and_then(|tok| get_activity(&api(), &tok, &args[1]))
         }
@@ -584,5 +687,186 @@ mod tests {
                 .any(|r| r.contains("evil") || r.contains("etc/passwd")),
             "unsafe ids must never reach request paths: {seen:?}"
         );
+    }
+
+    #[test]
+    fn resolve_execution_and_list_follow_next_cursor_across_pages() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!(
+            "http://{}/v1/workflow/namespaces/gpu-jobs",
+            listener.local_addr().unwrap()
+        );
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reqs_c = Arc::clone(&requests);
+        let stop_c = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                reqs_c.lock().unwrap().push(format!("{method} {path}"));
+
+                let (status, body) = match (method, path) {
+                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities") => (
+                        "200 OK",
+                        json!({
+                            "activities": [
+                                {
+                                    "execution": { "workflowId": "job-p1-a", "runId": "run-p1-a" },
+                                    "taskQueue": "queue:dgx.p1",
+                                    "status": "ACTIVITY_TASK_STATE_COMPLETED",
+                                    "type": { "name": "hanzod.run" }
+                                },
+                                {
+                                    "execution": { "workflowId": "job-p1-b", "runId": "run-p1-b" },
+                                    "taskQueue": "queue:dgx.p2",
+                                    "status": "ACTIVITY_TASK_STATE_COMPLETED",
+                                    "type": { "name": "hanzod.run" }
+                                }
+                            ],
+                            "nextCursor": "job-p1-b|run-p1-b"
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities?cursor=job-p1-b%7Crun-p1-b") => (
+                        "200 OK",
+                        json!({
+                            "activities": [
+                                {
+                                    "execution": { "workflowId": "job-p2-a", "runId": "run-p2-a" },
+                                    "taskQueue": "queue:evo.p2",
+                                    "status": "ACTIVITY_TASK_STATE_COMPLETED",
+                                    "type": { "name": "hanzod.run" }
+                                }
+                            ],
+                            "nextCursor": "job-p2-a|run-p2-a"
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities?cursor=job-p2-a%7Crun-p2-a") => (
+                        "200 OK",
+                        json!({
+                            "activities": [
+                                {
+                                    "execution": { "workflowId": "job-p3-target", "runId": "run-p3-999" },
+                                    "taskQueue": "queue:dgx.p1",
+                                    "status": "ACTIVITY_TASK_STATE_COMPLETED",
+                                    "type": { "name": "hanzod.run" }
+                                }
+                            ],
+                            "nextCursor": "job-p3-target|run-p3-999"
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities?cursor=job-p3-target%7Crun-p3-999") => (
+                        "200 OK",
+                        json!({
+                            "activities": [
+                                {
+                                    "execution": { "workflowId": "job-p4-last", "runId": "run-p4-last" },
+                                    "taskQueue": "queue:any.p3",
+                                    "status": "ACTIVITY_TASK_STATE_STARTED",
+                                    "type": { "name": "hanzod.run" }
+                                }
+                            ],
+                            "nextCursor": ""
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities/job-p3-target/run-p3-999") => (
+                        "200 OK",
+                        json!({
+                            "execution": { "workflowId": "job-p3-target", "runId": "run-p3-999" },
+                            "status": "ACTIVITY_TASK_STATE_COMPLETED"
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", "/v1/workflow/namespaces/gpu-jobs/activities/job-p3-target/run-p3-999/cancel") => (
+                        "200 OK",
+                        json!({
+                            "execution": { "workflowId": "job-p3-target", "runId": "run-p3-999" },
+                            "status": "ACTIVITY_TASK_STATE_CANCELED"
+                        })
+                        .to_string(),
+                    ),
+                    _ => ("404 Not Found", r#"{"error":"not found"}"#.to_string()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        // 1. resolve_execution finds a workflow on page 3 via nextCursor and stops before page 4.
+        requests.lock().unwrap().clear();
+        let (wf, run) = resolve_execution(&base_url, "test-tok", "job-p3-target").unwrap();
+        assert_eq!(wf, "job-p3-target");
+        assert_eq!(run, "run-p3-999");
+        {
+            let seen = requests.lock().unwrap();
+            assert_eq!(seen.len(), 3, "should stop immediately on page 3: {seen:?}");
+            assert!(!seen
+                .iter()
+                .any(|r| r.contains("job-p3-target%7Crun-p3-999")));
+        }
+
+        // 2. get_activity and cancel_activity both resolve page-3 workflow cleanly.
+        let got = get_activity(&base_url, "test-tok", "job-p3-target").unwrap();
+        assert_eq!(got["execution"]["runId"], "run-p3-999");
+        let canceled = cancel_activity(&base_url, "test-tok", "job-p3-target").unwrap();
+        assert_eq!(canceled["status"], "ACTIVITY_TASK_STATE_CANCELED");
+
+        // 3. Exhausted pagination returns clean not-found error.
+        let err = resolve_execution(&base_url, "test-tok", "nonexistent-job").unwrap_err();
+        assert_eq!(err, "activity nonexistent-job not found");
+
+        // 4. list_activities follows all pages when limit is None and honors --limit early.
+        let all = list_activities(&base_url, "test-tok", None).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 5);
+        assert_eq!(all[4]["id"], "job-p4-last");
+
+        requests.lock().unwrap().clear();
+        let limited = list_activities(&base_url, "test-tok", Some(3)).unwrap();
+        assert_eq!(limited.as_array().unwrap().len(), 3);
+        assert_eq!(limited[2]["id"], "job-p2-a");
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            2,
+            "list_activities(--limit 3) should stop after page 2"
+        );
+
+        assert_eq!(parse_ls_limit(&[]).unwrap(), None);
+        assert_eq!(parse_ls_limit(&a("--limit 25")).unwrap(), Some(25));
+        assert!(parse_ls_limit(&a("--limit 0")).is_err());
+        assert!(parse_ls_limit(&a("--limit nope")).is_err());
+        assert!(parse_ls_limit(&a("--bogus")).is_err());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
     }
 }
