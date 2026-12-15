@@ -2681,14 +2681,14 @@ fn sync_to_cloud(
         "measures": run.measures,
         "notes": notes,
     });
-    if let Some(h) = &run.hypothesis_id {
-        run_entry["hypothesis_id"] = json!(h);
-    }
+    // The cloud Run names these `candidate` and `study`; under those keys a run joins its
+    // study's improvement review and the candidate's promotion gate. The hypothesis has no
+    // field on a Run and travels in `notes`.
     if let Some(c) = &run.candidate_id {
-        run_entry["candidate_id"] = json!(c);
+        run_entry["candidate"] = json!(c);
     }
     if let Some(s) = &run.study_id {
-        run_entry["study_id"] = json!(s);
+        run_entry["study"] = json!(s);
     }
     let run_payload = json!({ "runs": [run_entry] });
     let mut req = agent.post(&format!("{cloud_api}/v1/research/runs"))
