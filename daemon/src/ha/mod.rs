@@ -15,6 +15,7 @@ pub mod etcd_proto;
 pub mod keeper_adapter;
 pub mod kine;
 pub mod lease_coordinator;
+pub mod promoter;
 pub mod quasar_bft;
 pub mod state_ledger;
 pub mod store;
