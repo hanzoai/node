@@ -47,6 +47,7 @@ pub const MIN_BFT_COMMITTEE: usize = 4;
 
 const BFT_STATE_DIR: &str = "quasar_bft_state";
 const KS_VOTES: &str = "bft_votes";
+const KS_HEIGHT_LOCKS: &str = "bft_height_locks";
 const KS_CERTS: &str = "bft_certs";
 const KS_BUNDLES: &str = "bft_bundles";
 const KS_META: &str = "bft_meta";
@@ -343,6 +344,156 @@ fn slot_key(slot: &Slot) -> [u8; 44] {
     k
 }
 
+fn height_lock_key(chain_id: &Id, height: u64) -> [u8; 40] {
+    let mut k = [0u8; 40];
+    k[0..32].copy_from_slice(chain_id);
+    k[32..40].copy_from_slice(&height.to_be_bytes());
+    k
+}
+
+/// Durable per-height vote lock persisted with `PersistMode::SyncAll` before
+/// signing in single-phase BFT. Prevents a voter from signing a conflicting value
+/// or block identity at another round of the same height when a prior round's
+/// `QuorumCert` was delayed or withheld across crash/restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeightVoteLock {
+    pub chain_id: Id,
+    pub height: u64,
+    pub locked_round: u32,
+    pub canonical_id: Id,
+    pub parent_canonical_id: Id,
+    pub execution_state_root: Id,
+    pub payload_root: Id,
+    pub validator_set_root: Id,
+    pub accept: bool,
+}
+
+const HEIGHT_LOCK_LEN: usize = 32 + 8 + 4 + 32 * 5 + 1;
+
+impl HeightVoteLock {
+    fn from_position(pos: &Position, accept: bool) -> Self {
+        let parent_canonical_id = if pos.parent_canonical_id == EMPTY {
+            pos.parent_id
+        } else {
+            pos.parent_canonical_id
+        };
+        Self {
+            chain_id: pos.chain_id,
+            height: pos.height,
+            locked_round: pos.round,
+            canonical_id: pos.signed_identity(),
+            parent_canonical_id,
+            execution_state_root: pos.execution_state_root,
+            payload_root: pos.payload_root,
+            validator_set_root: pos.validator_set_root,
+            accept,
+        }
+    }
+
+    fn from_vote_message(msg: &[u8; VOTE_MESSAGE_LEN]) -> Result<Self, BftError> {
+        let slot = Slot::read(msg).map_err(|e| BftError::InvalidPosition(e.to_string()))?;
+        let mut canonical_id = [0u8; 32];
+        canonical_id.copy_from_slice(&msg[65..97]);
+        let mut parent_canonical_id = [0u8; 32];
+        parent_canonical_id.copy_from_slice(&msg[97..129]);
+        let mut execution_state_root = [0u8; 32];
+        execution_state_root.copy_from_slice(&msg[129..161]);
+        let mut payload_root = [0u8; 32];
+        payload_root.copy_from_slice(&msg[161..193]);
+        let mut validator_set_root = [0u8; 32];
+        validator_set_root.copy_from_slice(&msg[193..225]);
+        let accept = match msg[225] {
+            0x01 => true,
+            0x00 => false,
+            other => {
+                return Err(BftError::InvalidPosition(format!(
+                    "invalid vote accept byte {other}"
+                )))
+            }
+        };
+        Ok(Self {
+            chain_id: slot.chain,
+            height: slot.height,
+            locked_round: slot.round,
+            canonical_id,
+            parent_canonical_id,
+            execution_state_root,
+            payload_root,
+            validator_set_root,
+            accept,
+        })
+    }
+
+    fn encode(&self) -> [u8; HEIGHT_LOCK_LEN] {
+        let mut out = [0u8; HEIGHT_LOCK_LEN];
+        out[0..32].copy_from_slice(&self.chain_id);
+        out[32..40].copy_from_slice(&self.height.to_be_bytes());
+        out[40..44].copy_from_slice(&self.locked_round.to_be_bytes());
+        out[44..76].copy_from_slice(&self.canonical_id);
+        out[76..108].copy_from_slice(&self.parent_canonical_id);
+        out[108..140].copy_from_slice(&self.execution_state_root);
+        out[140..172].copy_from_slice(&self.payload_root);
+        out[172..204].copy_from_slice(&self.validator_set_root);
+        out[204] = if self.accept { 0x01 } else { 0x00 };
+        out
+    }
+
+    fn decode(raw: &[u8]) -> Result<Self, BftError> {
+        if raw.len() != HEIGHT_LOCK_LEN {
+            return Err(BftError::InvalidPosition(format!(
+                "corrupt height vote lock length {}, expected {HEIGHT_LOCK_LEN}",
+                raw.len()
+            )));
+        }
+        let mut chain_id = [0u8; 32];
+        chain_id.copy_from_slice(&raw[0..32]);
+        let height = u64::from_be_bytes(raw[32..40].try_into().unwrap());
+        let locked_round = u32::from_be_bytes(raw[40..44].try_into().unwrap());
+        let mut canonical_id = [0u8; 32];
+        canonical_id.copy_from_slice(&raw[44..76]);
+        let mut parent_canonical_id = [0u8; 32];
+        parent_canonical_id.copy_from_slice(&raw[76..108]);
+        let mut execution_state_root = [0u8; 32];
+        execution_state_root.copy_from_slice(&raw[108..140]);
+        let mut payload_root = [0u8; 32];
+        payload_root.copy_from_slice(&raw[140..172]);
+        let mut validator_set_root = [0u8; 32];
+        validator_set_root.copy_from_slice(&raw[172..204]);
+        let accept = match raw[204] {
+            0x01 => true,
+            0x00 => false,
+            other => {
+                return Err(BftError::InvalidPosition(format!(
+                    "corrupt height vote lock accept byte {other}"
+                )))
+            }
+        };
+        Ok(Self {
+            chain_id,
+            height,
+            locked_round,
+            canonical_id,
+            parent_canonical_id,
+            execution_state_root,
+            payload_root,
+            validator_set_root,
+            accept,
+        })
+    }
+
+    fn same_locked_statement(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.height == other.height
+            && self.locked_round == other.locked_round
+            && self.canonical_id == other.canonical_id
+            && self.parent_canonical_id == other.parent_canonical_id
+            && self.execution_state_root == other.execution_state_root
+            && self.payload_root == other.payload_root
+            && self.validator_set_root == other.validator_set_root
+            && self.accept == other.accept
+    }
+}
+
 fn read_u64_meta(ks: &Keyspace, key: &[u8]) -> io::Result<u64> {
     match ks.get(key).map_err(zapdb_io)? {
         Some(v) => {
@@ -487,6 +638,7 @@ pub fn decode_quorum_cert(bytes: &[u8]) -> Result<QuorumCert, BftError> {
 struct BftDbHandles {
     db: Database,
     votes: Keyspace,
+    height_locks: Keyspace,
     certs: Keyspace,
     bundles: Keyspace,
     meta: Keyspace,
@@ -496,6 +648,8 @@ struct BftStateInner {
     storage: Option<BftDbHandles>,
     /// In-memory mirror of durably persisted vote statements per slot.
     said: BTreeMap<Slot, [u8; VOTE_MESSAGE_LEN]>,
+    /// Durable per-height vote locks (`(chain_id, height)`) persisted before signing.
+    height_locks: BTreeMap<(Id, u64), HeightVoteLock>,
     /// Durably persisted finalized certificates indexed by height.
     committed_certs: BTreeMap<u64, QuorumCert>,
     persisted_term: u64,
@@ -535,6 +689,10 @@ impl QuasarBftEngine {
             .keyspace(KS_VOTES, KeyspaceCreateOptions::default)
             .map_err(zapdb_io)
             .map_err(|e| BackendError::Internal(format!("quasar-bft ks votes: {e}")))?;
+        let height_locks_ks = db
+            .keyspace(KS_HEIGHT_LOCKS, KeyspaceCreateOptions::default)
+            .map_err(zapdb_io)
+            .map_err(|e| BackendError::Internal(format!("quasar-bft ks height_locks: {e}")))?;
         let certs = db
             .keyspace(KS_CERTS, KeyspaceCreateOptions::default)
             .map_err(zapdb_io)
@@ -547,6 +705,19 @@ impl QuasarBftEngine {
             .keyspace(KS_META, KeyspaceCreateOptions::default)
             .map_err(zapdb_io)
             .map_err(|e| BackendError::Internal(format!("quasar-bft ks meta: {e}")))?;
+
+        let mut height_locks: BTreeMap<(Id, u64), HeightVoteLock> = BTreeMap::new();
+        for item in height_locks_ks.iter() {
+            let (k, v) = item.into_inner().map_err(zapdb_io)
+                .map_err(|e| BackendError::Internal(format!("quasar-bft replay height_lock: {e}")))?;
+            let lock = HeightVoteLock::decode(v.as_ref()).map_err(BackendError::from)?;
+            if k.as_ref() != &height_lock_key(&lock.chain_id, lock.height)[..] {
+                return Err(BackendError::Internal(
+                    "quasar-bft: height vote lock key mismatch in durable store".into(),
+                ));
+            }
+            height_locks.insert((lock.chain_id, lock.height), lock);
+        }
 
         let mut said = BTreeMap::new();
         for item in votes.iter() {
@@ -564,6 +735,16 @@ impl QuasarBftEngine {
                         "quasar-bft: conflicting votes persisted for same slot".into(),
                     ));
                 }
+            }
+            let derived_lock = HeightVoteLock::from_vote_message(&msg).map_err(BackendError::from)?;
+            if let Some(existing_lock) = height_locks.get(&(derived_lock.chain_id, derived_lock.height)) {
+                if !existing_lock.same_locked_statement(&derived_lock) {
+                    return Err(BackendError::Internal(
+                        "quasar-bft: conflicting cross-round votes persisted for same height".into(),
+                    ));
+                }
+            } else {
+                height_locks.insert((derived_lock.chain_id, derived_lock.height), derived_lock);
             }
         }
 
@@ -604,11 +785,13 @@ impl QuasarBftEngine {
                 storage: Some(BftDbHandles {
                     db,
                     votes,
+                    height_locks: height_locks_ks,
                     certs,
                     bundles,
                     meta,
                 }),
                 said,
+                height_locks,
                 committed_certs,
                 persisted_term,
                 committed_height,
@@ -660,6 +843,15 @@ impl QuasarBftEngine {
 
     pub fn standing_vote_count(&self) -> usize {
         self.inner.lock().unwrap().said.len()
+    }
+
+    pub fn height_lock(&self, height: u64) -> Option<HeightVoteLock> {
+        self.inner
+            .lock()
+            .unwrap()
+            .height_locks
+            .get(&(self.cfg.chain_id, height))
+            .cloned()
     }
 
     /// Returns the next unused round `>= min_round` (and `>= 1`) for `height` on this chain,
@@ -784,6 +976,16 @@ impl QuasarBftEngine {
             });
         }
 
+        let candidate_lock = HeightVoteLock::from_position(pos, accept);
+        if let Some(existing_lock) = guard.height_locks.get(&(pos.chain_id, pos.height)) {
+            if !existing_lock.same_locked_statement(&candidate_lock) {
+                return Err(BftError::Equivocation {
+                    height: pos.height,
+                    round: pos.round,
+                });
+            }
+        }
+
         // Refuse voting for a height that is already finalized on a different block.
         if let Some(committed) = guard.committed_certs.get(&pos.height) {
             if committed.position.signed_identity() != pos.signed_identity() {
@@ -803,11 +1005,17 @@ impl QuasarBftEngine {
             )));
         }
 
-        // Persist BEFORE signing.
+        // Persist slot vote AND per-height vote lock BEFORE signing.
         {
             let st = guard.storage.as_ref().ok_or(BftError::BrokenJournal)?;
+            let lock_bytes = candidate_lock.encode();
             let mut batch = st.db.batch();
             batch.insert(&st.votes, slot_key(&slot), &msg_arr[..]);
+            batch.insert(
+                &st.height_locks,
+                height_lock_key(&pos.chain_id, pos.height),
+                &lock_bytes[..],
+            );
             if let Err(e) = batch.commit().map_err(zapdb_io) {
                 guard.broken = true;
                 return Err(BftError::NotDurable(e));
@@ -818,6 +1026,9 @@ impl QuasarBftEngine {
             }
         }
         guard.said.insert(slot, msg_arr);
+        guard
+            .height_locks
+            .insert((pos.chain_id, pos.height), candidate_lock);
 
         // Only sign AFTER durable fsync succeeded.
         let sig = self.secret_key.sign(&msg, DST, &[]).compress().to_vec();
