@@ -141,7 +141,7 @@ One queue: the `gpu-jobs` namespace of the cloud workflow engine. The embedded w
 `gpu:<id>`, `hanzod:<host>`, `gpu-jobs`; `hanzod worker` is the same `TasksWorker` in queue-only
 mode and serves only `queue:<host>` and `queue:any` (each with `.high` / `.low` tiers), so the two
 never contend. Submit with `hanzod queue submit --target dgx --priority high --backend NVFP4
---memory-gb N --disk-gb N --timeout S -- CMD`; `hanzod queue ls|get|cancel`; `hanzod admit` exits 1
+--cpus N --memory-gb N --disk-gb N --timeout S -- CMD`; `hanzod queue ls|get|cancel`; `hanzod admit` exits 1
 when a caller must wait. A queue job must declare an integer `memory_gb`. NVFP4 is advertised only
 on sm_100+ devices. Starting it never restarts hanzod.
 
@@ -154,3 +154,20 @@ Run it as a dedicated unprivileged user (e.g. `hanzo-jobs`), outside systemd, ni
   by default), and `HANZO_STORAGE_MIN_FREE_PCT=0` with `HANZO_STORAGE_MIN_FREE_GIB=N` for an absolute floor;
 - `HANZO_RESEARCH_ALLOW_WORKSPACE=1` (jobs run on the host: GPU jobs need it) and `HANZO_WORKER_ID` unset.
 The worker holds the GPU lock for the length of each job; the embedded worker defers while it is held.
+
+## Schedulable capacity (`/v1/node/capacity`)
+
+`node.capacity` in `hanzod.json` (`daemon/src/capacity.rs`) says how much of the machine the
+schedulers may use: `{"gpu": bool, "cpus": N, "memory_gib": N, "windows": [{"days":
+"mon-fri"|"sat,sun"|"daily"|"fri-mon", "from": "22:00", "to": "07:00", "gpu"|"cpus"|"memory_gib"}]}`.
+Absent fields are the physical value; the first window active in local time overrides the base field
+by field; a window whose `to` is not after `from` crosses midnight and belongs to its start day.
+`GET` returns `{physical, policy, effective, active_window}`; `PUT` replaces the policy (strict JSON,
+400 on unknown fields or bad windows). Effective capacity is what the mesh card (`cpus`, `gpus`,
+`memory_bytes`, plus `physical`) and fleet registration advertise. The task worker releases GPU jobs
+(`required_backend` other than CPU) while a GPU the machine has is offline, releases jobs whose
+declared `cpus`/`memory_gb` exceed the allowance, stops watching the GPU lock and utilisation, and
+pins job processes to the first N allowed CPUs (Linux). The managed engine is stopped and not started
+while the policy has `gpu: false`; memory admission (engine budget and job reservations) takes
+`memory_gib` as its ceiling. Running jobs finish when a window closes. The tray's Capacity menu
+toggles the base `gpu`.

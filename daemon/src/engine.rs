@@ -546,7 +546,7 @@ impl Engine {
 
     /// Choose `id`, persist it, and move a running engine onto it.
     pub async fn select(&self, id: &str) -> io::Result<()> {
-        persist_engine_field("model", json!(id))?;
+        persist_field("engine", "model", json!(id))?;
         if self.port().is_some() {
             self.start_model(Some(id)).await?;
         }
@@ -629,6 +629,11 @@ impl Engine {
             })?,
         };
         if !skip_pin_check {
+            if !crate::capacity::gpu_allowed() {
+                let why = "ERR_GPU_OFFLINE: the node capacity policy has the GPU offline; PUT /v1/node/capacity turns it on";
+                self.logs.push("WARN", format!("refused hanzo-engine start: {why}"));
+                return Err(io::Error::other(why));
+            }
             if let Err(err) = crate::memory_admission::check_spawn_admission(
                 spec.id(),
                 spec.estimated_weights_bytes(),
@@ -1068,6 +1073,8 @@ impl Engine {
     /// Supervise resident `hanzo-engine` when `engine.autostart == true` in `hanzod.json`:
     /// boots `engine.model` (e.g. `zen7-35b-a3b`) on `hanzod` startup and restarts it cleanly
     /// if the process ever exits, while strictly respecting `maintenance_paused` and `memory_admission`.
+    /// While the node capacity policy has the GPU offline the managed engine is stopped and
+    /// not started; autostart resumes on the first tick after the GPU comes back.
     pub fn spawn_autostart_supervisor(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
@@ -1077,7 +1084,15 @@ impl Engine {
                     .get("autostart")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if engine.autostart_should_run(autostart) {
+                if !crate::capacity::gpu_allowed() {
+                    if engine.port().is_some() {
+                        engine.logs.push(
+                            "INFO",
+                            "GPU offline by the node capacity policy; stopping hanzo-engine",
+                        );
+                        engine.unload().await;
+                    }
+                } else if engine.autostart_should_run(autostart) {
                     // Serialize under lifecycle lock and re-check maintenance_paused to prevent
                     // TOCTOU respawn races with concurrent unload/reload operations.
                     let _guard = engine.lifecycle.lock().await;
@@ -1673,7 +1688,7 @@ impl Engine {
                 // Persisted only once the engine is generation-ready: a failed load must not
                 // leave a bad model for the autostart supervisor to loop on.
                 if let Some(ref id) = model_id {
-                    let _ = persist_engine_field("model", json!(id));
+                    let _ = persist_field("engine", "model", json!(id));
                 }
                 Response::json(
                     200,
@@ -1751,7 +1766,7 @@ impl Engine {
         match self.reload_model(model_id.as_deref()).await {
             Ok(port) => {
                 if let Some(ref id) = model_id {
-                    let _ = persist_engine_field("model", json!(id));
+                    let _ = persist_field("engine", "model", json!(id));
                 }
                 Response::json(
                     200,
@@ -1786,12 +1801,12 @@ impl Engine {
                 Err(_) => return Response::error(400, "body must be valid JSON"),
             };
             if let Some(rt) = body.get("default_runtime").and_then(|v| v.as_str()) {
-                if let Err(e) = persist_engine_field("default_runtime", json!(rt)) {
+                if let Err(e) = persist_field("engine", "default_runtime", json!(rt)) {
                     return Response::error(500, &e.to_string());
                 }
             }
             if let Some(map) = body.get("runtimes").and_then(|v| v.as_object()) {
-                if let Err(e) = persist_engine_field("runtimes", Value::Object(map.clone())) {
+                if let Err(e) = persist_field("engine", "runtimes", Value::Object(map.clone())) {
                     return Response::error(500, &e.to_string());
                 }
             }
@@ -2475,7 +2490,7 @@ pub fn is_streamed_inference(method: &str, path: &str) -> bool {
     )
 }
 
-fn config() -> Value {
+pub(crate) fn config() -> Value {
     std::fs::read(paths::data().join("hanzod.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -2490,16 +2505,17 @@ fn http_addr() -> String {
         .unwrap_or_else(|| paths::HTTP_ADDR.into())
 }
 
-fn persist_engine_field(key: &str, val: Value) -> io::Result<()> {
+/// Sets `<section>.<key>` in `hanzod.json`, written whole and renamed into place.
+pub(crate) fn persist_field(section: &str, key: &str, val: Value) -> io::Result<()> {
     let path = paths::data().join("hanzod.json");
     let mut cfg = config();
     if !cfg.is_object() {
         cfg = json!({});
     }
-    if !cfg.get("engine").is_some_and(|v| v.is_object()) {
-        cfg["engine"] = json!({});
+    if !cfg.get(section).is_some_and(|v| v.is_object()) {
+        cfg[section] = json!({});
     }
-    cfg["engine"][key] = val;
+    cfg[section][key] = val;
     let tmp = path.with_extension("json.tmp");
     std::fs::create_dir_all(paths::data())?;
     std::fs::write(

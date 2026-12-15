@@ -222,6 +222,15 @@ impl AdmissionPolicy {
             max_concurrent_large_models,
         }
     }
+
+    /// The same policy with the budget held to `ceiling`, the memory the node
+    /// capacity policy allows (`crate::capacity`).
+    pub fn within(mut self, ceiling: Option<usize>) -> Self {
+        if let Some(c) = ceiling {
+            self.host_budget_bytes = self.host_budget_bytes.min(c);
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -450,8 +459,15 @@ fn write_ledger(path: &Path, l: &AdmissionLedgerFile) -> io::Result<()> {
 /// that engines also take, so two admissions cannot both claim the same free
 /// memory. `headroom_bytes` is what must remain after the reservation. The lease
 /// carries zero weights, so a job never counts as a large served model.
+/// The node capacity policy's memory is a ceiling on everything reserved at once.
 pub fn reserve_job(job_id: &str, bytes: usize, headroom_bytes: usize) -> io::Result<JobReservation> {
-    reserve_job_at(default_ledger_path(), job_id, bytes, headroom_bytes)
+    reserve_job_at(
+        default_ledger_path(),
+        job_id,
+        bytes,
+        headroom_bytes,
+        crate::capacity::memory_ceiling(),
+    )
 }
 
 fn reserve_job_at(
@@ -459,11 +475,30 @@ fn reserve_job_at(
     job_id: &str,
     bytes: usize,
     headroom_bytes: usize,
+    ceiling: Option<usize>,
 ) -> io::Result<JobReservation> {
     let phys = PhysicalMemory::read_host()?;
     let _g = FlockGuard::lock(&ledger_path)?;
     let mut ledger = read_ledger(&ledger_path);
     ledger.leases.retain(|l| is_pid_alive(l.pid, l.process_start_ticks));
+    if let Some(cap) = ceiling {
+        let reserved = ledger
+            .leases
+            .iter()
+            .map(|l| l.total_bytes)
+            .fold(0usize, usize::saturating_add);
+        if reserved.saturating_add(bytes) > cap {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "ERR_JOB_ADMISSION_DENIED: '{job_id}' needs {:.1} GiB, {:.1} GiB already reserved of the {:.1} GiB the node capacity policy allows",
+                    to_gib(bytes),
+                    to_gib(reserved),
+                    to_gib(cap)
+                ),
+            ));
+        }
+    }
     let avail = effective_available(phys, &ledger.leases);
     if avail < bytes.saturating_add(headroom_bytes) {
         return Err(io::Error::new(
@@ -524,7 +559,7 @@ fn read_live_leases_locked(ledger_path: &Path) -> Vec<MemoryLeaseRecord> {
 pub fn snapshot() -> io::Result<AdmissionSnapshot> {
     let ledger_path = default_ledger_path();
     let phys = PhysicalMemory::read_host()?;
-    let policy = AdmissionPolicy::for_host(phys);
+    let policy = AdmissionPolicy::for_host(phys).within(crate::capacity::memory_ceiling());
     let _guard = FlockGuard::lock(&ledger_path)?;
     let active_leases = read_live_leases_locked(&ledger_path);
     let reserved_total_bytes = active_leases
@@ -556,7 +591,7 @@ pub fn check_spawn_admission(model_id: &str, estimated_weights_bytes: usize) -> 
     if phys.total_bytes == 0 {
         return Ok(());
     }
-    let policy = AdmissionPolicy::for_host(phys);
+    let policy = AdmissionPolicy::for_host(phys).within(crate::capacity::memory_ceiling());
     let _guard = FlockGuard::lock(&ledger_path)?;
     let active_leases = read_live_leases_locked(&ledger_path);
     check_admission_math(
@@ -610,7 +645,7 @@ where
             io::ErrorKind::OutOfMemory,
             format!(
                 "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: refusing to spawn '{model_id}' ({:.2} GiB) — \
-                 active leases ({:.2} GiB) + requested reaches {:.2} GiB > host physical budget {:.2} GiB \
+                 active leases ({:.2} GiB) + requested reaches {:.2} GiB > host budget {:.2} GiB \
                  (infra reserve {:.2} GiB; swap {:.2} GiB excluded)",
                 to_gib(requested_total),
                 to_gib(active_reserved),
@@ -723,14 +758,43 @@ mod tests {
         let avail = measured_available_at(&ledger).unwrap();
         // Half of what is free is admitted and held ...
         let half = avail / 2;
-        let held = reserve_job_at(ledger.clone(), "a", half, 0).unwrap();
+        let held = reserve_job_at(ledger.clone(), "a", half, 0, None).unwrap();
         // ... so asking for most of the free memory again is refused: the reservation holds.
-        assert!(reserve_job_at(ledger.clone(), "b", avail - half / 2, 0).is_err());
+        assert!(reserve_job_at(ledger.clone(), "b", avail - half / 2, 0, None).is_err());
         assert!(measured_available_at(&ledger).unwrap() < avail - half / 2);
         // An oversize ask is refused outright.
-        assert!(reserve_job_at(ledger.clone(), "c", avail.saturating_add(1 << 30), 0).is_err());
+        assert!(reserve_job_at(ledger.clone(), "c", avail.saturating_add(1 << 30), 0, None).is_err());
         drop(held);
         // Released: the same ask fits again.
-        assert!(reserve_job_at(ledger.clone(), "d", half, 0).is_ok());
+        assert!(reserve_job_at(ledger.clone(), "d", half, 0, None).is_ok());
+    }
+
+    #[test]
+    fn the_capacity_ceiling_bounds_everything_reserved_at_once() {
+        let dir = std::env::temp_dir().join(format!("hanzo-resv-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.join("m.json");
+        let ceiling = Some(2 * MIB);
+        let held = reserve_job_at(ledger.clone(), "a", MIB + MIB / 2, 0, ceiling).unwrap();
+        let err = reserve_job_at(ledger.clone(), "b", MIB, 0, ceiling)
+            .err()
+            .expect("past the ceiling")
+            .to_string();
+        assert!(err.contains("node capacity policy"), "{err}");
+        assert!(reserve_job_at(ledger.clone(), "c", MIB / 2, 0, ceiling).is_ok());
+        drop(held);
+        assert!(reserve_job_at(ledger.clone(), "d", MIB, 0, ceiling).is_ok());
+    }
+
+    #[test]
+    fn the_capacity_ceiling_lowers_the_engine_budget() {
+        let p = AdmissionPolicy {
+            infra_reserve_bytes: 24 * GIB,
+            host_budget_bytes: 96 * GIB,
+            max_concurrent_large_models: 1,
+        };
+        assert_eq!(p.within(None), p);
+        assert_eq!(p.within(Some(48 * GIB)).host_budget_bytes, 48 * GIB);
+        assert_eq!(p.within(Some(200 * GIB)).host_budget_bytes, 96 * GIB);
     }
 }

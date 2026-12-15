@@ -338,6 +338,22 @@ impl TasksWorker {
         self.wake_notify.notify_one();
     }
 
+    /// This machine as detected: GPUs, CPUs, memory.
+    pub fn physical(&self) -> crate::capacity::Capacity {
+        crate::capacity::Capacity::of(&self.hw)
+    }
+
+    /// What the node capacity policy leaves to this worker now.
+    pub(super) fn effective(&self) -> crate::capacity::Capacity {
+        crate::capacity::effective(self.physical())
+    }
+
+    /// True while the policy holds back a GPU this machine has: GPU work waits,
+    /// and the GPU's lock and utilisation are not this worker's to watch.
+    pub(super) fn gpu_withheld(&self) -> bool {
+        !self.hw.gpus.is_empty() && self.effective().gpus == 0
+    }
+
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.wake_notify.notify_waiters();
@@ -476,7 +492,7 @@ impl TasksWorker {
     #[cfg(unix)]
     pub(super) fn hold_gpu_lock(&self) -> Result<Option<std::fs::File>, ()> {
         use std::os::unix::io::AsRawFd;
-        if !self.cfg.lock().unwrap().queue_only {
+        if !self.cfg.lock().unwrap().queue_only || self.gpu_withheld() {
             return Ok(None);
         }
         if let Some(dir) = self.gpu_lock_path.parent() {
@@ -576,6 +592,12 @@ impl TasksWorker {
         if let Some(forced) = cfg.force_busy_reason.clone().filter(|s| !s.trim().is_empty()) {
             return (Some(forced), None);
         }
+        let cap = self.effective();
+        if cap.cpus == 0 || (cap.memory_bytes == 0 && self.hw.memory_bytes > 0) {
+            return (Some("capacity: no cpus or memory scheduled".into()), None);
+        }
+        // A withheld GPU is someone else's: CPU work runs whatever it is doing.
+        let watch_gpu = !self.gpu_withheld();
         if let Err(reason) = crate::storage_admission::check_workload_admission("tasks_worker_claim", 0) {
             return (Some(format!("storage_admission: {reason}")), None);
         }
@@ -585,7 +607,7 @@ impl TasksWorker {
           }
         }
         if !cfg.when_idle_only {
-            let util = self.sample_gpu_util(cfg.probe_gpu_util).await;
+            let util = self.sample_gpu_util(cfg.probe_gpu_util && watch_gpu).await;
             return (None, util);
         }
         if self.dev.active_sessions_count() > 0 {
@@ -594,10 +616,10 @@ impl TasksWorker {
         if self.research.active_runs() > 0 {
             return (Some("active_research_run".into()), None);
         }
-        if self.gpu_lock_held_externally() {
+        if watch_gpu && self.gpu_lock_held_externally() {
             return (Some("local_gpu_lock_held".into()), None);
         }
-        let util = self.sample_gpu_util(cfg.probe_gpu_util).await;
+        let util = self.sample_gpu_util(cfg.probe_gpu_util && watch_gpu).await;
         if let Some(u) = util {
             if u > cfg.max_gpu_util_pct {
                 return (Some("gpu_utilization_high".into()), Some(u));
@@ -717,17 +739,22 @@ impl TasksWorker {
         Ok(self.status_json())
     }
 
+    /// The fleet registration advertises what the capacity policy allows now;
+    /// `physical` is the machine as detected.
     pub(super) fn registration_payload(&self, worker_id: &str) -> Value {
+        let cap = self.effective();
+        let gpus: &[hardware::GpuInventory] = if cap.gpus == 0 { &[] } else { &self.hw.gpus };
         let mut reg = json!({
             "hostname": worker_id,
             "os": self.hw.os,
             "arch": self.hw.arch,
-            "cpus": self.hw.cpus,
+            "cpus": cap.cpus,
             "cpuModel": self.hw.cpu_model,
-            "memory": self.hw.memory_bytes,
+            "memory": cap.memory_bytes,
+            "physical": self.physical(),
             "version": format!("hanzod/{}", env!("CARGO_PKG_VERSION")),
             "jobQueue": JOBS_NS,
-            "gpus": self.hw.gpus,
+            "gpus": gpus,
             "capabilities": self.capabilities(),
         });
         if !self.hw.cuda.is_empty() {

@@ -222,6 +222,7 @@ impl Daemon {
                     | "/v1/node"
                     | "/v1/node/health"
                     | "/v1/node/inventory"
+                    | "/v1/node/capacity"
                     | "/v1/node/worker"
                     | "/v1/node/share-policy"
                     | "/v1/node/tee"
@@ -301,7 +302,8 @@ impl Daemon {
             && (path.starts_with("/v1/engine")
                 || path.starts_with("/v1/models")
                 || path.starts_with("/v1/pulls")
-                || path.starts_with("/v1/mesh"));
+                || path.starts_with("/v1/mesh")
+                || path == "/v1/node/capacity");
         let (sub, busy) = match self.table.route(&path).await {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return refuse(404, "no such route"),
@@ -607,6 +609,7 @@ mod tests {
             "/v1/node",
             "/v1/node/health",
             "/v1/node/inventory",
+            "/v1/node/capacity",
             "/v1/node/worker",
             "/v1/node/share-policy",
             "/v1/ai/models",
