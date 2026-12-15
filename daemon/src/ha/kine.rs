@@ -69,6 +69,16 @@ async fn bind_reuseaddr(listen_addr: &str) -> Result<TcpListener, String> {
         .map_err(|e| format!("listen {listen_addr}: {e}"))
 }
 
+/// A client that proved the read-only role may not change anything. A
+/// plaintext connection (permissive rollout) carries no role and is not judged.
+fn require_rw<T>(req: &Request<T>) -> Result<(), Status> {
+    use crate::ha::tls::{ConnRole, Role};
+    match req.extensions().get::<ConnRole>() {
+        Some(ConnRole(Some(Role::Ro(_)))) => Err(Status::permission_denied("read-only client")),
+        _ => Ok(()),
+    }
+}
+
 /// Anti-amplification pacing for `Unavailable` (`etcdserver: no leader`) errors:
 /// adds a jittered 75..150ms delay before returning Unavailable so etcd/k3s
 /// retry loops cannot amplify a transient quorum loss into a host CPU storm.
@@ -103,6 +113,7 @@ impl KineAdapter {
         self: Arc<Self>,
         listen_addr: &str,
         metrics_addr: &str,
+        tls: Option<Arc<crate::ha::tls::HaTls>>,
     ) -> Result<KineServerHandle, String> {
         let ln = bind_reuseaddr(listen_addr)
             .await
@@ -112,8 +123,6 @@ impl KineAdapter {
             .map_err(|e| format!("kine grpc local_addr: {e}"))?;
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let incoming = TcpListenerStream::new(ln);
-
         let router = tonic::transport::Server::builder()
             .tcp_nodelay(true)
             .http2_adaptive_window(Some(true))
@@ -126,21 +135,57 @@ impl KineAdapter {
             .add_service(ClusterServer::new(Arc::clone(&self)))
             .add_service(GrpcHealthServer::new(Arc::clone(&self)));
 
-        let grpc_task = tokio::spawn(async move {
-            let _ = router
-                .serve_with_incoming_shutdown(incoming, async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
-        });
+        let (grpc_task, accept_task) = match tls.clone() {
+            None => {
+                let incoming = TcpListenerStream::new(ln);
+                let task = tokio::spawn(async move {
+                    let _ = router
+                        .serve_with_incoming_shutdown(incoming, async move {
+                            let _ = shutdown_rx.await;
+                        })
+                        .await;
+                });
+                (task, None)
+            }
+            Some(tls) => {
+                // Handshakes run per connection so a slow client cannot hold
+                // up the accept loop; only a finished handshake with a known
+                // role reaches the gRPC server.
+                let (tx, rx) = mpsc::channel::<std::io::Result<crate::ha::tls::KineConn>>(64);
+                let accept = tokio::spawn(async move {
+                    loop {
+                        let Ok((tcp, _)) = ln.accept().await else {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        };
+                        let _ = tcp.set_nodelay(true);
+                        let (tls, tx) = (Arc::clone(&tls), tx.clone());
+                        tokio::spawn(async move {
+                            if let Ok((stream, role)) = tls.accept_kine(tcp).await {
+                                let _ = tx.send(Ok(crate::ha::tls::KineConn { stream, role })).await;
+                            }
+                        });
+                    }
+                });
+                let task = tokio::spawn(async move {
+                    let _ = router
+                        .serve_with_incoming_shutdown(ReceiverStream::new(rx), async move {
+                            let _ = shutdown_rx.await;
+                        })
+                        .await;
+                });
+                (task, Some(accept))
+            }
+        };
 
         let metrics_task = if !metrics_addr.is_empty() && metrics_addr != "0" {
             let mln = bind_reuseaddr(metrics_addr)
                 .await
                 .map_err(|e| format!("kine metrics {e}"))?;
             let backend = Arc::clone(&self.backend);
+            let tls_metrics = tls.clone();
             Some(tokio::spawn(async move {
-                serve_metrics_http(mln, backend).await;
+                serve_metrics_http(mln, backend, tls_metrics).await;
             }))
         } else {
             None
@@ -150,6 +195,7 @@ impl KineAdapter {
             grpc_addr,
             shutdown_tx: StdMutex::new(Some(shutdown_tx)),
             grpc_task,
+            accept_task,
             metrics_task,
         })
     }
@@ -159,6 +205,7 @@ pub struct KineServerHandle {
     pub grpc_addr: SocketAddr,
     shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
     grpc_task: JoinHandle<()>,
+    accept_task: Option<JoinHandle<()>>,
     metrics_task: Option<JoinHandle<()>>,
 }
 
@@ -166,6 +213,9 @@ impl KineServerHandle {
     pub async fn stop(self) {
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
+        }
+        if let Some(at) = self.accept_task {
+            at.abort();
         }
         if let Some(mt) = self.metrics_task {
             mt.abort();
@@ -176,13 +226,18 @@ impl KineServerHandle {
 
 // ── Metrics & Healthz HTTP Server (:2381) ────────────────────────────────────
 
-async fn serve_metrics_http(ln: TcpListener, backend: Arc<dyn StorageBackend>) {
+async fn serve_metrics_http(
+    ln: TcpListener,
+    backend: Arc<dyn StorageBackend>,
+    tls: Option<Arc<crate::ha::tls::HaTls>>,
+) {
     loop {
         let Ok((mut stream, _)) = ln.accept().await else {
             tokio::time::sleep(Duration::from_millis(20)).await;
             continue;
         };
         let b = Arc::clone(&backend);
+        let tls = tls.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let Ok(Ok(n)) =
@@ -246,6 +301,10 @@ hanzo_ha_db_size_bytes {}\n",
                         st.alive_peers.len(),
                         st.db_size,
                     );
+                    let body = match &tls {
+                        Some(t) => format!("{body}{}", t.metrics()),
+                        None => body,
+                    };
                     ("200 OK", "text/plain; version=0.0.4", body)
                 }
                 _ => ("404 Not Found", "text/plain", "not found\n".to_string()),
@@ -675,6 +734,7 @@ impl KvService for KineAdapter {
     }
 
     async fn put(&self, req: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
+        require_rw(&req)?;
         pace_unavailable(self.put_inner(req.into_inner()).await).await
     }
 
@@ -686,6 +746,7 @@ impl KvService for KineAdapter {
     }
 
     async fn txn(&self, req: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
+        require_rw(&req)?;
         pace_unavailable(self.txn_inner(req.into_inner()).await).await
     }
 
@@ -693,6 +754,7 @@ impl KvService for KineAdapter {
         &self,
         req: Request<CompactionRequest>,
     ) -> Result<Response<CompactionResponse>, Status> {
+        require_rw(&req)?;
         let r = req.into_inner();
         let rev = pace_unavailable(
             self.backend

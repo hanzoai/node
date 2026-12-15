@@ -84,6 +84,7 @@ fn make_bft_cluster_configs(
             lease_timeout: Duration::from_millis(450),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: true,
+            tls: None,
             bft: Some(QuasarBftConfig {
                 chain_id,
                 epoch_height: 1,
@@ -163,6 +164,7 @@ async fn min_bft_committee_four_enforced_and_under_four_fails_closed() {
             lease_timeout: Duration::from_millis(300),
             rpc_timeout: Duration::from_secs(1),
             sync_writes: false,
+            tls: None,
             bft: Some(cfg),
         };
         assert!(

@@ -98,6 +98,8 @@ struct Cluster {
     listen: Vec<String>,
     links: Vec<Vec<Option<Link>>>,
     nodes: Vec<Option<Arc<Arc<QuasarBackend>>>>,
+    tls: Vec<Option<Arc<crate::ha::tls::HaTls>>>,
+    _pki: Option<tempfile::TempDir>,
 }
 
 fn timing(i: &mut QuasarConfig) {
@@ -108,6 +110,12 @@ fn timing(i: &mut QuasarConfig) {
 
 impl Cluster {
     async fn new(n: usize) -> Cluster {
+        Self::with_tls(n, vec![None; n]).await
+    }
+
+    /// `modes[i]` is the TLS mode member i runs (`permissive`/`required`), or
+    /// `None` for a member that has not been upgraded.
+    async fn with_tls(n: usize, modes: Vec<Option<&'static str>>) -> Cluster {
         let ids: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
         let dirs: Vec<_> = (0..n).map(|_| tempfile::tempdir().unwrap()).collect();
         let mut listen = Vec::new();
@@ -127,12 +135,29 @@ impl Cluster {
             }
             links.push(row);
         }
+        let pki_dir = modes.iter().any(Option::is_some).then(|| tempfile::tempdir().unwrap());
+        let mut tls = Vec::new();
+        if let Some(dir) = &pki_dir {
+            let pki = crate::ha::tls::testpki::Pki::new();
+            for (i, mode) in modes.iter().enumerate() {
+                tls.push(mode.map(|m| {
+                    let f = pki.issue(dir.path(), &ids[i], &format!("spiffe://hanzo/quasar/peer/{}", ids[i]));
+                    let mode_file = dir.path().join(format!("{}.mode", ids[i]));
+                    std::fs::write(&mode_file, m).unwrap();
+                    crate::ha::tls::HaTls::load(&ids[i], &ids, &f.ca, &f.cert, &f.key, mode_file).unwrap()
+                }));
+            }
+        } else {
+            tls = (0..n).map(|_| None).collect();
+        }
         let mut c = Cluster {
             ids,
             dirs,
             listen,
             links,
             nodes: (0..n).map(|_| None).collect(),
+            tls,
+            _pki: pki_dir,
         };
         for i in 0..n {
             c.boot(i).await;
@@ -165,6 +190,7 @@ impl Cluster {
             lease_timeout: Duration::ZERO,
             rpc_timeout: Duration::ZERO,
             sync_writes: true,
+            tls: None,
             bft: None,
         };
         timing(&mut cfg);
@@ -369,7 +395,15 @@ where
     F: FnOnce(Arc<Mutex<Cluster>>) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let cluster = Cluster::new(n).await;
+    run_on(Cluster::new(n).await, window, chaos).await
+}
+
+async fn run_on<F, Fut>(cluster: Cluster, window: Duration, chaos: F)
+where
+    F: FnOnce(Arc<Mutex<Cluster>>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let n = cluster.ids.len();
     seed(&cluster).await;
     let led = Arc::new(Ledger::default());
     let stop = Arc::new(AtomicBool::new(false));
@@ -728,4 +762,102 @@ mod promotion {
         assert!(n >= 2, "two failovers expected, saw {n}");
         cluster.stop().await;
     }
+}
+
+/// Commit latency and throughput of a 3-node group with durable (fsync) writes,
+/// with and without group commit. Run with
+/// `cargo test --release -p hanzod --lib group_commit_bench -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn group_commit_bench() {
+    let cluster = Cluster::new(3).await;
+    seed(&cluster).await;
+    let writer = cluster.backend(0);
+    for (label, group_max) in [("one write per commit", 1usize), ("group commit", 256)] {
+        cluster.nodes[0].as_ref().unwrap().set_group_max(group_max);
+        for clients in [1usize, 8, 32] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut tasks = Vec::new();
+            for c in 0..clients {
+                let (b, stop) = (Arc::clone(&writer), Arc::clone(&stop));
+                let tag = format!("{label}-{clients}-{c}");
+                tasks.push(tokio::spawn(async move {
+                    let mut lat = Vec::new();
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::Acquire) {
+                        let t = std::time::Instant::now();
+                        if b.create(&format!("/bench/{tag}/{n}"), vec![7; 256], 0).await.is_ok() {
+                            lat.push(t.elapsed());
+                        }
+                        n += 1;
+                    }
+                    lat
+                }));
+            }
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            stop.store(true, Ordering::Release);
+            let mut all = Vec::new();
+            for t in tasks {
+                all.extend(t.await.unwrap());
+            }
+            all.sort();
+            let p = |q: f64| all.get(((all.len() as f64) * q) as usize).copied().unwrap_or_default();
+            println!(
+                "{label:22} clients={clients:3} writes/s={:7.0} p50={:?} p99={:?}",
+                all.len() as f64 / 4.0,
+                p(0.50),
+                p(0.99)
+            );
+        }
+    }
+    let mut cluster = cluster;
+    cluster.stop().await;
+}
+
+/// Every member on mutual TLS and refusing plaintext: the same invariants hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tls_required_cluster_is_linearizable() {
+    let c = Cluster::with_tls(3, vec![Some("required"); 3]).await;
+    run_on(c, Duration::from_secs(3), |_| async {}).await;
+}
+
+/// A rolling upgrade: one member has not been upgraded yet, the others take both
+/// kinds of connection and dial the old one in plaintext.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_tls_and_plaintext_members_stay_linearizable() {
+    let c = Cluster::with_tls(3, vec![Some("permissive"), None, Some("permissive")]).await;
+    run_on(c, Duration::from_secs(3), |_| async {}).await;
+}
+
+/// A partition under TLS: the acknowledged writes behave exactly as without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tls_cluster_survives_a_partition() {
+    let c = Cluster::with_tls(3, vec![Some("required"); 3]).await;
+    run_on(c, Duration::from_secs(2), |c| async move {
+        with(&c, |k| k.cut_both(0, 1, REJECT));
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        with(&c, |k| k.heal());
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+    })
+    .await;
+}
+
+/// A member still on plaintext cannot join members that require TLS, and the
+/// two that do keep a majority and keep writing. Nothing is taken in plaintext.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn required_members_refuse_a_plaintext_peer_and_keep_quorum() {
+    let mut c = Cluster::with_tls(3, vec![Some("required"), None, Some("required")]).await;
+    let mut acked = 0;
+    for i in 0..40 {
+        if c.backend(0).create(&format!("/tls/{i}"), b"v".to_vec(), 0).await.is_ok() {
+            acked += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(acked >= 30, "n0 and n2 hold a majority; only {acked}/40 writes were acknowledged");
+    for i in [0usize, 2] {
+        let t = c.tls[i].as_ref().unwrap();
+        assert_eq!(t.plaintext_accepts(), 0, "node {i} took a plaintext connection");
+    }
+    c.stop().await;
 }

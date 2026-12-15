@@ -1698,6 +1698,7 @@ mod tests {
             lease_timeout: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
+            tls: None,
             bft: None,
         };
         Arc::new(QuasarBackend::open(qcfg).await.unwrap())
@@ -2257,6 +2258,7 @@ mod tests {
                 lease_timeout: Duration::from_millis(600),
                 rpc_timeout: Duration::from_millis(800),
                 sync_writes: false,
+                tls: None,
                 bft: None,
             };
             nodes.push(Arc::new(QuasarBackend::open(cfg).await.unwrap()));
@@ -2320,6 +2322,7 @@ mod tests {
             lease_timeout: Duration::from_millis(600),
             rpc_timeout: Duration::from_millis(800),
             sync_writes: true,
+            tls: None,
             bft: None,
         };
 
@@ -2409,6 +2412,7 @@ mod tests {
             lease_timeout: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: true,
+            tls: None,
             bft: None,
         };
 
@@ -2493,6 +2497,7 @@ mod tests {
             lease_timeout: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: true,
+            tls: None,
             bft: None,
         }
     }

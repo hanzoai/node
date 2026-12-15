@@ -322,6 +322,160 @@ impl MvccStore {
         )
     }
 
+    /// Prepares many independent writes as one batch. Each write sees the
+    /// effect of the ones before it, and fails or succeeds on its own: a
+    /// rejected write consumes no revision and does not abort the batch. The
+    /// caller holds the cluster write lock and replicates all returned records
+    /// together, so the whole batch pays for one quorum round and one fsync per
+    /// member. Returns (records, revision before the batch, term of the last
+    /// entry before it, one result per op in order).
+    pub fn prepare_group(
+        &self,
+        term: u64,
+        ops: &[GroupOp],
+    ) -> (Vec<WalRecord>, i64, u64, Vec<GroupResult>) {
+        #[derive(Clone)]
+        struct Cur {
+            revision: i64,
+            create_revision: i64,
+            version: i64,
+            lease: i64,
+            deleted: bool,
+            value: Option<Vec<u8>>,
+        }
+        fn kv(key: &str, c: &Cur) -> KeyValue {
+            KeyValue {
+                key: key.to_string(),
+                value: c.value.clone().unwrap_or_default(),
+                create_revision: c.create_revision,
+                mod_revision: c.revision,
+                version: c.version,
+                lease: c.lease,
+            }
+        }
+        let inner = self.inner.read().unwrap();
+        let start_rev = self.current_revision.load(Ordering::Acquire);
+        let prev_term = self.last_entry_term.load(Ordering::Acquire);
+        let mut rev = start_rev;
+        let mut seen: BTreeMap<String, Option<Cur>> = BTreeMap::new();
+        let mut records = Vec::with_capacity(ops.len());
+        let mut results = Vec::with_capacity(ops.len());
+        let current = |seen: &mut BTreeMap<String, Option<Cur>>, key: &str| -> Option<Cur> {
+            seen.entry(key.to_string())
+                .or_insert_with(|| {
+                    latest_in(&inner, key).map(|e| Cur {
+                        revision: e.revision,
+                        create_revision: e.create_revision,
+                        version: e.version,
+                        lease: e.lease,
+                        deleted: e.deleted,
+                        value: e.value.clone(),
+                    })
+                })
+                .clone()
+        };
+        for op in ops {
+            match op {
+                GroupOp::Create { key, value, lease } => {
+                    if current(&mut seen, key).is_some_and(|c| !c.deleted) {
+                        results.push(Err(BackendError::KeyExists));
+                        continue;
+                    }
+                    rev += 1;
+                    records.push(WalRecord {
+                        rec_type: MSG_LOG_ENTRY,
+                        term,
+                        revision: rev,
+                        create_revision: rev,
+                        version: 1,
+                        lease: *lease,
+                        created: true,
+                        deleted: false,
+                        key: key.clone(),
+                        value: Some(value.clone()),
+                        compact_revision: 0,
+                    });
+                    seen.insert(
+                        key.clone(),
+                        Some(Cur {
+                            revision: rev,
+                            create_revision: rev,
+                            version: 1,
+                            lease: *lease,
+                            deleted: false,
+                            value: Some(value.clone()),
+                        }),
+                    );
+                    results.push(Ok(GroupOut::Created(rev)));
+                }
+                GroupOp::Update { key, value, revision, lease } => {
+                    let Some(c) = current(&mut seen, key).filter(|c| !c.deleted) else {
+                        results.push(Ok(GroupOut::Changed(rev, None, false)));
+                        continue;
+                    };
+                    if c.revision != *revision {
+                        results.push(Ok(GroupOut::Changed(rev, Some(kv(key, &c)), false)));
+                        continue;
+                    }
+                    rev += 1;
+                    let next = Cur {
+                        revision: rev,
+                        create_revision: c.create_revision,
+                        version: c.version + 1,
+                        lease: *lease,
+                        deleted: false,
+                        value: Some(value.clone()),
+                    };
+                    records.push(WalRecord {
+                        rec_type: MSG_LOG_ENTRY,
+                        term,
+                        revision: rev,
+                        create_revision: next.create_revision,
+                        version: next.version,
+                        lease: *lease,
+                        created: false,
+                        deleted: false,
+                        key: key.clone(),
+                        value: Some(value.clone()),
+                        compact_revision: 0,
+                    });
+                    results.push(Ok(GroupOut::Changed(rev, Some(kv(key, &next)), true)));
+                    seen.insert(key.clone(), Some(next));
+                }
+                GroupOp::Delete { key, revision } => {
+                    let Some(c) = current(&mut seen, key).filter(|c| !c.deleted) else {
+                        results.push(Ok(GroupOut::Changed(rev, None, false)));
+                        continue;
+                    };
+                    if *revision != 0 && c.revision != *revision {
+                        results.push(Ok(GroupOut::Changed(rev, Some(kv(key, &c)), false)));
+                        continue;
+                    }
+                    rev += 1;
+                    records.push(WalRecord {
+                        rec_type: MSG_LOG_ENTRY,
+                        term,
+                        revision: rev,
+                        create_revision: c.create_revision,
+                        version: c.version,
+                        lease: c.lease,
+                        created: false,
+                        deleted: true,
+                        key: key.clone(),
+                        value: None,
+                        compact_revision: 0,
+                    });
+                    results.push(Ok(GroupOut::Changed(rev, Some(kv(key, &c)), true)));
+                    seen.insert(
+                        key.clone(),
+                        Some(Cur { revision: rev, deleted: true, value: None, ..c }),
+                    );
+                }
+            }
+        }
+        (records, start_rev, prev_term, results)
+    }
+
     pub fn prepare_compact(
         &self,
         term: u64,
@@ -1089,4 +1243,65 @@ fn apply_compact_into(
     }
     *compact_rev = revision;
     (promoted_floor, removed_floor_keys)
+}
+
+/// One client write, as the writer groups them.
+#[derive(Debug, Clone)]
+pub enum GroupOp {
+    Create { key: String, value: Vec<u8>, lease: i64 },
+    Update { key: String, value: Vec<u8>, revision: i64, lease: i64 },
+    Delete { key: String, revision: i64 },
+}
+
+#[derive(Debug, Clone)]
+pub enum GroupOut {
+    Created(i64),
+    /// (revision, key as the write left it or found it, applied)
+    Changed(i64, Option<KeyValue>, bool),
+}
+
+pub type GroupResult = Result<GroupOut, BackendError>;
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    fn rev_of(r: &GroupResult) -> i64 {
+        match r {
+            Ok(GroupOut::Created(r)) | Ok(GroupOut::Changed(r, _, _)) => *r,
+            Err(e) => panic!("unexpected {e:?}"),
+        }
+    }
+
+    /// Writes in one group see each other, and a rejected write neither
+    /// consumes a revision nor takes the rest of the group down with it.
+    #[test]
+    fn writes_in_a_group_are_independent_and_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MvccStore::open(dir.path(), false).unwrap();
+        let k = |s: &str| s.to_string();
+        let ops = vec![
+            GroupOp::Create { key: k("/a"), value: b"1".to_vec(), lease: 0 },
+            GroupOp::Create { key: k("/a"), value: b"dup".to_vec(), lease: 0 },
+            GroupOp::Update { key: k("/a"), value: b"2".to_vec(), revision: 1, lease: 0 },
+            GroupOp::Update { key: k("/a"), value: b"stale".to_vec(), revision: 1, lease: 0 },
+            GroupOp::Delete { key: k("/a"), revision: 2 },
+            GroupOp::Delete { key: k("/a"), revision: 0 },
+            GroupOp::Create { key: k("/a"), value: b"again".to_vec(), lease: 0 },
+        ];
+        let (records, prev_rev, _, results) = store.prepare_group(1, &ops);
+        assert_eq!(prev_rev, 0);
+        assert_eq!(results.len(), ops.len());
+        assert_eq!(rev_of(&results[0]), 1);
+        assert!(matches!(results[1], Err(BackendError::KeyExists)));
+        assert_eq!(rev_of(&results[2]), 2);
+        assert!(matches!(&results[3], Ok(GroupOut::Changed(2, Some(kv), false)) if kv.mod_revision == 2));
+        assert!(matches!(&results[4], Ok(GroupOut::Changed(3, Some(_), true))));
+        assert!(matches!(&results[5], Ok(GroupOut::Changed(3, None, false))));
+        assert_eq!(rev_of(&results[6]), 4);
+        let revs: Vec<i64> = records.iter().map(|r| r.revision).collect();
+        assert_eq!(revs, vec![1, 2, 3, 4], "contiguous, no gap for rejected writes");
+        assert!(records[2].deleted);
+        assert_eq!(records[3].create_revision, 4, "recreated key starts a new generation");
+    }
 }

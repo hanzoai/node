@@ -11,7 +11,8 @@ use crate::ha::quasar_bft::{
     compute_records_digest, decode_quorum_cert, encode_quorum_cert, QuasarBftConfig,
     QuasarBftEngine, MIN_BFT_COMMITTEE,
 };
-use crate::ha::store::MvccStore;
+use crate::ha::tls::{HaTls, PeerStream};
+use crate::ha::store::{GroupOp, GroupOut, GroupResult, MvccStore};
 use crate::ha::zap::{
     code_to_error, decode_append_req, decode_append_resp, decode_batch_ops,
     decode_bft_commit_req, decode_bft_sync_req, decode_bft_sync_resp, decode_bft_vote_req,
@@ -41,11 +42,19 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 pub const HEALTH_KEY: &str = "/registry/health";
 pub const HEALTH_VAL: &[u8] = br#"{"health":"true"}"#;
+
+/// Most writes one group commit takes; the rest wait for the next.
+const GROUP_MAX: usize = 256;
+
+struct GroupSlot {
+    op: GroupOp,
+    tx: oneshot::Sender<GroupResult>,
+}
 
 const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_POOL_IDLE: Duration = Duration::from_secs(20);
@@ -69,6 +78,8 @@ pub struct QuasarConfig {
     pub lease_timeout: Duration,
     pub rpc_timeout: Duration,
     pub sync_writes: bool,
+    /// Mutual TLS for the peer port and the etcd client port; `None` is plaintext.
+    pub tls: Option<Arc<crate::ha::tls::HaTls>>,
     /// Optional Full Lux Quasar 4-Voter BFT configuration (`lux-consensus`).
     /// When `Some`, enforces `MIN_BFT_COMMITTEE = 4`, BLS `QuorumCert::verify_weighted`,
     /// `PersistMode::SyncAll` before signing, and `PersistMode::SyncData` before commit ack.
@@ -258,6 +269,7 @@ pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
         lease_timeout,
         rpc_timeout,
         sync_writes,
+        tls: None,
         bft: None,
     })
 }
@@ -302,12 +314,13 @@ async fn bind_reuseaddr_listener(listen_addr: &str) -> io::Result<TcpListener> {
 }
 
 struct PooledConn {
-    stream: BufReader<TcpStream>,
+    stream: BufReader<PeerStream>,
     last_used: Instant,
 }
 
 struct ZapTransport {
     rpc_timeout: Duration,
+    tls: Option<Arc<HaTls>>,
     pools: StdMutex<HashMap<String, Vec<PooledConn>>>,
     req_seq: AtomicU32,
     closed: AtomicBool,
@@ -316,9 +329,10 @@ struct ZapTransport {
 }
 
 impl ZapTransport {
-    fn new(rpc_timeout: Duration) -> Arc<Self> {
+    fn new(rpc_timeout: Duration, tls: Option<Arc<HaTls>>) -> Arc<Self> {
         Arc::new(Self {
             rpc_timeout,
+            tls,
             pools: StdMutex::new(HashMap::new()),
             req_seq: AtomicU32::new(1),
             closed: AtomicBool::new(false),
@@ -347,6 +361,13 @@ impl ZapTransport {
                         let tr_conn = Arc::clone(&tr);
                         let b_conn = Arc::clone(&backend);
                         tokio::spawn(async move {
+                            let stream = match &tr_conn.tls {
+                                Some(tls) => match tls.accept_peer(stream).await {
+                                    Ok(s) => s,
+                                    Err(_) => return,
+                                },
+                                None => PeerStream::Plain(stream),
+                            };
                             tr_conn.serve_conn(stream, b_conn).await;
                         });
                     }
@@ -363,7 +384,7 @@ impl ZapTransport {
         Ok(local)
     }
 
-    async fn serve_conn(&self, stream: TcpStream, backend: Arc<QuasarBackend>) {
+    async fn serve_conn(&self, stream: PeerStream, backend: Arc<QuasarBackend>) {
         let mut br = BufReader::with_capacity(64 * 1024, stream);
         loop {
             if self.closed.load(Ordering::Acquire) {
@@ -386,6 +407,23 @@ impl ZapTransport {
                 return;
             }
         }
+    }
+
+    async fn dial(&self, addr: &str, timeout: Duration) -> io::Result<PeerStream> {
+        if let Some(tls) = &self.tls {
+            return tls.dial_peer(addr, timeout).await;
+        }
+        let tcp = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("quasar dial {addr} timed out"),
+                ))
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        Ok(PeerStream::Plain(tcp))
     }
 
     fn take_pooled(&self, addr: &str) -> Option<PooledConn> {
@@ -434,44 +472,12 @@ impl ZapTransport {
 
         let mut last_err = None;
         for attempt in 0..2 {
-            let mut pc = if attempt == 0 {
-                if let Some(c) = self.take_pooled(addr) {
-                    c
-                } else {
-                    match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-                        Ok(Ok(s)) => {
-                            let _ = s.set_nodelay(true);
-                            PooledConn {
-                                stream: BufReader::with_capacity(64 * 1024, s),
-                                last_used: Instant::now(),
-                            }
-                        }
-                        Ok(Err(e)) => return Err(e),
-                        Err(_) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                format!("quasar dial {addr} timed out"),
-                            ))
-                        }
-                    }
-                }
-            } else {
-                match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-                    Ok(Ok(s)) => {
-                        let _ = s.set_nodelay(true);
-                        PooledConn {
-                            stream: BufReader::with_capacity(64 * 1024, s),
-                            last_used: Instant::now(),
-                        }
-                    }
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("quasar dial {addr} timed out"),
-                        ))
-                    }
-                }
+            let mut pc = match if attempt == 0 { self.take_pooled(addr) } else { None } {
+                Some(c) => c,
+                None => PooledConn {
+                    stream: BufReader::with_capacity(64 * 1024, self.dial(addr, timeout).await?),
+                    last_used: Instant::now(),
+                },
             };
 
             let io_res = tokio::time::timeout(timeout, async {
@@ -559,6 +565,9 @@ pub struct QuasarBackend {
     write_mu: AsyncMutex<()>,
     /// Revisions this node has proposed and not yet committed locally.
     inflight: StdMutex<Option<(i64, i64)>>,
+    /// Writes waiting for the next group commit.
+    group: StdMutex<Vec<GroupSlot>>,
+    group_max: std::sync::atomic::AtomicUsize,
     sync_mu: AsyncMutex<()>,
     probe_mu: AsyncMutex<()>,
     peer_rep_sem: HashMap<String, Arc<Semaphore>>,
@@ -619,7 +628,7 @@ impl QuasarBackend {
             },
         );
 
-        let transport = ZapTransport::new(cfg.rpc_timeout);
+        let transport = ZapTransport::new(cfg.rpc_timeout, cfg.tls.clone());
         let listen_addr = cfg.listen_addr.clone();
 
         // Placeholder before listener binds if port 0 was requested.
@@ -640,6 +649,8 @@ impl QuasarBackend {
             }),
             write_mu: AsyncMutex::new(()),
             inflight: StdMutex::new(None),
+            group: StdMutex::new(Vec::new()),
+            group_max: std::sync::atomic::AtomicUsize::new(GROUP_MAX),
             sync_mu: AsyncMutex::new(()),
             probe_mu: AsyncMutex::new(()),
             peer_rep_sem,
@@ -1849,6 +1860,64 @@ impl QuasarBackend {
 
     // ── Write Implementations (local or forwarded) ───────────────────────────
 
+    /// Writes that arrive while another batch is replicating wait on the write
+    /// lock; the first to get it takes every queued write and commits them
+    /// together, so a burst costs one quorum round and one fsync per member.
+    /// An idle writer commits at once: there is no batching delay.
+    async fn grouped(self: &Arc<Self>, op: GroupOp) -> GroupResult {
+        let (tx, mut rx) = oneshot::channel();
+        self.group.lock().unwrap().push(GroupSlot { op, tx });
+        let _wg = self.write_mu.lock().await;
+        if let Ok(done) = rx.try_recv() {
+            return done;
+        }
+        let batch = {
+            let mut q = self.group.lock().unwrap();
+            let n = q.len().min(self.group_max.load(Ordering::Relaxed).max(1));
+            q.drain(..n).collect::<Vec<_>>()
+        };
+        self.commit_group(batch).await;
+        rx.try_recv().unwrap_or(Err(BackendError::NoLeader))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_group_max(&self, n: usize) {
+        self.group_max.store(n, Ordering::Relaxed);
+    }
+
+    async fn commit_group(self: &Arc<Self>, batch: Vec<GroupSlot>) {
+        if batch.is_empty() {
+            return;
+        }
+        let fail_all = |batch: Vec<GroupSlot>, e: BackendError| {
+            for slot in batch {
+                let _ = slot.tx.send(Err(e.clone()));
+            }
+        };
+        let term = match self.ensure_writer_synced().await {
+            Ok(t) => t,
+            Err(e) => return fail_all(batch, e),
+        };
+        let ops: Vec<GroupOp> = batch.iter().map(|s| s.op.clone()).collect();
+        let (records, prev_rev, prev_term, results) = self.store.prepare_group(term, &ops);
+        let replicated = if records.is_empty() {
+            Ok(())
+        } else {
+            self.replicate_batch_to_quorum(term, prev_rev, prev_term, records)
+                .await
+        };
+        for (slot, result) in batch.into_iter().zip(results) {
+            let out = match (&replicated, result) {
+                // A write that changed nothing needs no quorum.
+                (_, Ok(GroupOut::Changed(rev, kv, false))) => Ok(GroupOut::Changed(rev, kv, false)),
+                (_, Err(e)) => Err(e),
+                (Ok(()), ok) => ok,
+                (Err(e), Ok(_)) => Err(e.clone()),
+            };
+            let _ = slot.tx.send(out);
+        }
+    }
+
     async fn create_inner(
         self: &Arc<Self>,
         key: &str,
@@ -1911,28 +1980,17 @@ impl QuasarBackend {
                 }
             }
 
-            let _wg = self.write_mu.lock().await;
-            let term = match self.ensure_writer_synced().await {
-                Ok(t) => t,
-                Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
-                    self.wait_retry().await?;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let (rec, prev_rev, prev_term) = self
-                .store
-                .prepare_create(term, key, value.clone(), lease)
-                .map_err(|(_, e)| e)?;
-            let rev = rec.revision;
             match self
-                .replicate_batch_to_quorum(term, prev_rev, prev_term, vec![rec])
+                .grouped(GroupOp::Create {
+                    key: key.to_string(),
+                    value: value.clone(),
+                    lease,
+                })
                 .await
             {
-                Ok(()) => return Ok(rev),
+                Ok(GroupOut::Created(rev)) => return Ok(rev),
+                Ok(_) => return Err(BackendError::Internal("group commit: unexpected result".into())),
                 Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
                     self.wait_retry().await?;
                     continue;
                 }
@@ -2007,31 +2065,18 @@ impl QuasarBackend {
                 }
             }
 
-            let _wg = self.write_mu.lock().await;
-            let term = match self.ensure_writer_synced().await {
-                Ok(t) => t,
-                Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
-                    self.wait_retry().await?;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let (rec_opt, prev_rev, prev_term, kv, ok) =
-                self.store
-                    .prepare_update(term, key, value.clone(), revision, lease);
-            if !ok {
-                return Ok((prev_rev, kv, false));
-            }
-            let rec = rec_opt.unwrap();
-            let rev = rec.revision;
             match self
-                .replicate_batch_to_quorum(term, prev_rev, prev_term, vec![rec])
+                .grouped(GroupOp::Update {
+                    key: key.to_string(),
+                    value: value.clone(),
+                    revision,
+                    lease,
+                })
                 .await
             {
-                Ok(()) => return Ok((rev, kv, true)),
+                Ok(GroupOut::Changed(rev, kv, ok)) => return Ok((rev, kv, ok)),
+                Ok(_) => return Err(BackendError::Internal("group commit: unexpected result".into())),
                 Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
                     self.wait_retry().await?;
                     continue;
                 }
@@ -2103,30 +2148,16 @@ impl QuasarBackend {
                 }
             }
 
-            let _wg = self.write_mu.lock().await;
-            let term = match self.ensure_writer_synced().await {
-                Ok(t) => t,
-                Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
-                    self.wait_retry().await?;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let (rec_opt, prev_rev, prev_term, kv, ok) =
-                self.store.prepare_delete(term, key, revision);
-            if !ok {
-                return Ok((prev_rev, kv, false));
-            }
-            let rec = rec_opt.unwrap();
-            let rev = rec.revision;
             match self
-                .replicate_batch_to_quorum(term, prev_rev, prev_term, vec![rec])
+                .grouped(GroupOp::Delete {
+                    key: key.to_string(),
+                    revision,
+                })
                 .await
             {
-                Ok(()) => return Ok((rev, kv, true)),
+                Ok(GroupOut::Changed(rev, kv, ok)) => return Ok((rev, kv, ok)),
+                Ok(_) => return Err(BackendError::Internal("group commit: unexpected result".into())),
                 Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
                     self.wait_retry().await?;
                     continue;
                 }

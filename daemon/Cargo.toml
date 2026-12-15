@@ -61,6 +61,9 @@ blst = "0.3"
 hex = "0.4"
 zapdb = { git = "https://github.com/lux-rs/zapdb.git", tag = "v3.1.13" }
 prost = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+x509-parser = "0.18"
 tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost"] }
 tokio-stream = { version = "0.1", features = ["sync", "net"] }
 # HA writer leases verify `pg_is_in_recovery()` with an authenticated query.
@@ -75,6 +78,7 @@ wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs
 ksni = "0.3"
 
 [dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"
 ring = "0.17"
 wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs", "self-signed", "dangerous-configuration"] }

@@ -17,6 +17,7 @@ pub mod keeper_adapter;
 pub mod kine;
 pub mod lease_coordinator;
 pub mod promoter;
+pub mod tls;
 pub mod quasar_bft;
 pub mod state_ledger;
 pub mod store;
@@ -69,6 +70,8 @@ pub struct HaConfig {
     pub config_error: Option<String>,
     /// Writer-lease domains this node may hold; `None` when none is declared.
     pub coordinator: Option<LeaseCoordinatorConfig>,
+    /// Mutual TLS for the peer and etcd client ports; `None` is plaintext.
+    pub tls: Option<Arc<tls::HaTls>>,
 }
 
 enum RetiredReason {
@@ -414,6 +417,18 @@ impl HaConfig {
             }
         };
 
+        let tls = match tls::HaTls::from_lookup(&node_id, &members, &env_fn) {
+            Ok(t) => t,
+            Err(e) => {
+                let e = format!("hanzod HA TLS: {e}");
+                config_error = Some(match config_error {
+                    Some(prev) => format!("{prev}; {e}"),
+                    None => e,
+                });
+                None
+            }
+        };
+
         Self {
             disabled,
             backend,
@@ -433,6 +448,7 @@ impl HaConfig {
             endpoint_override,
             config_error,
             coordinator,
+            tls,
         }
     }
 
@@ -595,11 +611,13 @@ impl Ha {
         }
 
         let dsn = self.cfg.client_endpoint();
-        let qcfg = parse_quasar_dsn(&dsn).map_err(|e| {
+        let mut qcfg = parse_quasar_dsn(&dsn).map_err(|e| {
             *self.last_error.lock().unwrap() = Some(e.clone());
             *self.mode.lock().unwrap() = "error".into();
             io::Error::new(io::ErrorKind::InvalidInput, e)
         })?;
+
+        qcfg.tls = self.cfg.tls.clone();
 
         // Run Quasar consensus + etcd v3 gRPC + metrics on a dedicated isolated Tokio
         // runtime so blocking I/O in other hanzod subsystems can never starve HA.
@@ -618,6 +636,7 @@ impl Ha {
                 io::Error::other(msg)
             })?;
         let ha_handle = ha_rt.handle().clone();
+        let serve_tls = self.cfg.tls.clone();
         let listen_addr = self.cfg.listen_addr.clone();
         let metrics_addr = self.cfg.metrics_addr.clone();
 
@@ -630,7 +649,7 @@ impl Ha {
                     return Err(e.to_string());
                 }
                 let adapter = KineAdapter::new(Arc::clone(&backend));
-                let server = match adapter.serve(&listen_addr, &metrics_addr).await {
+                let server = match adapter.serve(&listen_addr, &metrics_addr, serve_tls).await {
                     Ok(h) => h,
                     Err(e) => {
                         backend.stop().await;
@@ -1049,7 +1068,7 @@ mod tests {
         let qcfg = parse_quasar_dsn(&dsn).unwrap();
         let backend: Arc<dyn StorageBackend> = Arc::new(QuasarBackend::open(qcfg).await.unwrap());
         let adapter = KineAdapter::new(Arc::clone(&backend));
-        let handle = adapter.serve("127.0.0.1:0", "0").await.unwrap();
+        let handle = adapter.serve("127.0.0.1:0", "0", None).await.unwrap();
         let endpoint = format!("http://{}", handle.grpc_addr);
         let ch = tonic::transport::Endpoint::from_shared(endpoint).unwrap().connect().await.unwrap();
 
@@ -1344,6 +1363,7 @@ mod tests {
             endpoint_override: None,
             config_error: None,
             coordinator: None,
+            tls: None,
         };
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
         let ha = Ha::with_config(ledger, cfg);
@@ -1518,6 +1538,7 @@ mod tests {
                     lease_timeout: Duration::from_secs(2),
                     rpc_timeout: Duration::from_secs(2),
                     sync_writes: false,
+                    tls: None,
                     bft: None,
                 };
                 let b = QuasarBackend::open(cfg).await.expect("open quasar");
@@ -1598,6 +1619,7 @@ mod tests {
             lease_timeout: Duration::from_millis(600),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
+            tls: None,
             bft: None,
         };
 
@@ -1699,6 +1721,7 @@ mod tests {
             lease_timeout: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
+            tls: None,
             bft: None,
         };
         let quasar = Arc::new(QuasarBackend::open(cfg).await.unwrap());
@@ -1708,7 +1731,7 @@ mod tests {
         let grpc_listen = free_addr();
         let metrics_listen = free_addr();
         let adapter = KineAdapter::new(Arc::clone(&backend));
-        let handle = adapter.serve(&grpc_listen, &metrics_listen).await.unwrap();
+        let handle = adapter.serve(&grpc_listen, &metrics_listen, None).await.unwrap();
 
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_listen}"))
             .unwrap()
@@ -1995,6 +2018,7 @@ mod tests {
             endpoint_override: None,
             config_error: None,
             coordinator: None,
+            tls: None,
         };
 
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
@@ -2069,6 +2093,7 @@ mod tests {
             lease_timeout: Duration::from_millis(300),
             rpc_timeout: Duration::from_millis(100),
             sync_writes: false,
+            tls: None,
             bft: None,
         };
 
@@ -2155,6 +2180,7 @@ mod tests {
                     lease_timeout: Duration::from_secs(2),
                     rpc_timeout: Duration::from_secs(2),
                     sync_writes: false,
+                    tls: None,
                     bft: None,
                 };
                 let backend = QuasarBackend::open(cfg).await.unwrap();
