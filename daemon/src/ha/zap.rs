@@ -4,7 +4,7 @@
 //! Byte-for-byte wire-compatible ZAP1 binary framing and Quasar RPC codecs.
 //! Matches `pkg/drivers/quasar/zap.go`.
 
-use crate::ha::backend::{BackendError, KeyValue};
+use crate::ha::backend::{BackendError, BatchOp, KeyValue};
 use std::io::{self, Read, Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -29,6 +29,12 @@ pub const MSG_FORWARD_WRITE_REQ: u8 = 0x16;
 pub const MSG_FORWARD_WRITE_RESP: u8 = 0x17;
 pub const MSG_READ_INDEX_REQ: u8 = 0x18;
 pub const MSG_READ_INDEX_RESP: u8 = 0x19;
+pub const MSG_BFT_VOTE_REQ: u8 = 0x20;
+pub const MSG_BFT_VOTE_RESP: u8 = 0x21;
+pub const MSG_BFT_COMMIT_REQ: u8 = 0x22;
+pub const MSG_BFT_COMMIT_RESP: u8 = 0x23;
+pub const MSG_BFT_SYNC_REQ: u8 = 0x24;
+pub const MSG_BFT_SYNC_RESP: u8 = 0x25;
 
 // Entry flags encoded inside WalRecord.
 pub const ENTRY_FLAG_CREATED: u8 = 1 << 0;
@@ -39,6 +45,7 @@ pub const WRITE_OP_CREATE: u8 = 1;
 pub const WRITE_OP_UPDATE: u8 = 2;
 pub const WRITE_OP_DELETE: u8 = 3;
 pub const WRITE_OP_COMPACT: u8 = 4;
+pub const WRITE_OP_BATCH: u8 = 5;
 
 // Compact error codes sent across ZAP peer RPCs.
 pub const ERR_CODE_NONE: u8 = 0;
@@ -868,4 +875,391 @@ pub fn code_to_error(code: u8, msg: &str) -> Option<BackendError> {
             msg.to_string()
         })),
     }
+}
+
+// ── BFT & Batch Wire Codecs ──────────────────────────────────────────────────
+
+pub fn encode_batch_ops(ops: &[BatchOp]) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(64 * ops.len());
+    w.u32(ops.len() as u32);
+    for op in ops {
+        match op {
+            BatchOp::Create { key, value, lease } => {
+                w.u8(1);
+                w.str(key);
+                w.opt_bytes(Some(value));
+                w.i64(*lease);
+            }
+            BatchOp::PutOrUpdate {
+                key,
+                value,
+                expected_rev,
+                lease,
+            } => {
+                w.u8(2);
+                w.str(key);
+                w.opt_bytes(Some(value));
+                w.bool(expected_rev.is_some());
+                w.i64(expected_rev.unwrap_or(0));
+                w.i64(*lease);
+            }
+            BatchOp::Delete { key, expected_rev } => {
+                w.u8(3);
+                w.str(key);
+                w.bool(expected_rev.is_some());
+                w.i64(expected_rev.unwrap_or(0));
+            }
+            BatchOp::CheckRev { key, expected_rev } => {
+                w.u8(4);
+                w.str(key);
+                w.i64(*expected_rev);
+            }
+        }
+    }
+    w.buf
+}
+
+pub fn decode_batch_ops(b: &[u8]) -> io::Result<Vec<BatchOp>> {
+    let mut r = BinReader::new(b);
+    let cnt = r.u32()? as usize;
+    let mut ops = Vec::with_capacity(cnt.min(1 << 16));
+    for _ in 0..cnt {
+        match r.u8()? {
+            1 => {
+                let key = r.str()?;
+                let value = r.opt_bytes()?.unwrap_or_default();
+                let lease = r.i64()?;
+                ops.push(BatchOp::Create { key, value, lease });
+            }
+            2 => {
+                let key = r.str()?;
+                let value = r.opt_bytes()?.unwrap_or_default();
+                let has_rev = r.bool()?;
+                let rev = r.i64()?;
+                let lease = r.i64()?;
+                ops.push(BatchOp::PutOrUpdate {
+                    key,
+                    value,
+                    expected_rev: if has_rev { Some(rev) } else { None },
+                    lease,
+                });
+            }
+            3 => {
+                let key = r.str()?;
+                let has_rev = r.bool()?;
+                let rev = r.i64()?;
+                ops.push(BatchOp::Delete {
+                    key,
+                    expected_rev: if has_rev { Some(rev) } else { None },
+                });
+            }
+            4 => {
+                let key = r.str()?;
+                let expected_rev = r.i64()?;
+                ops.push(BatchOp::CheckRev { key, expected_rev });
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("zap: unknown batch op tag {other}"),
+                ));
+            }
+        }
+    }
+    Ok(ops)
+}
+
+#[derive(Debug, Clone)]
+pub struct BftVoteReq {
+    pub writer_id: String,
+    pub term: u64,
+    pub epoch_height: u64,
+    pub prev_rev: i64,
+    pub prev_term: u64,
+    pub position_bytes: Vec<u8>,
+    pub records: Vec<WalRecord>,
+}
+
+pub fn encode_position_bytes(pos: &lux_consensus::finality::Position) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(32 * 8 + 12);
+    buf.extend_from_slice(&pos.chain_id);
+    buf.extend_from_slice(&pos.height.to_be_bytes());
+    buf.extend_from_slice(&pos.round.to_be_bytes());
+    buf.extend_from_slice(&pos.block_id);
+    buf.extend_from_slice(&pos.parent_id);
+    buf.extend_from_slice(&pos.canonical_id);
+    buf.extend_from_slice(&pos.parent_canonical_id);
+    buf.extend_from_slice(&pos.execution_state_root);
+    buf.extend_from_slice(&pos.payload_root);
+    buf.extend_from_slice(&pos.validator_set_root);
+    buf
+}
+
+pub fn decode_position_bytes(b: &[u8]) -> io::Result<lux_consensus::finality::Position> {
+    if b.len() != 32 * 8 + 12 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "zap: invalid BFT position length",
+        ));
+    }
+    let id = |off: usize| -> [u8; 32] { b[off..off + 32].try_into().unwrap() };
+    Ok(lux_consensus::finality::Position {
+        chain_id: id(0),
+        height: u64::from_be_bytes(b[32..40].try_into().unwrap()),
+        round: u32::from_be_bytes(b[40..44].try_into().unwrap()),
+        block_id: id(44),
+        parent_id: id(76),
+        canonical_id: id(108),
+        parent_canonical_id: id(140),
+        execution_state_root: id(172),
+        payload_root: id(204),
+        validator_set_root: id(236),
+    })
+}
+
+pub fn encode_bft_vote_req(req: &BftVoteReq) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(
+        64 + req.writer_id.len() + req.position_bytes.len() + req.records.len() * 64,
+    );
+    w.str(&req.writer_id);
+    w.u64(req.term);
+    w.u64(req.epoch_height);
+    w.i64(req.prev_rev);
+    w.u64(req.prev_term);
+    w.opt_bytes(Some(&req.position_bytes));
+    w.u32(req.records.len() as u32);
+    for rec in &req.records {
+        w.u8(rec.rec_type);
+        if rec.rec_type == MSG_COMPACT {
+            w.u64(rec.term);
+            w.i64(rec.compact_revision);
+            w.i64(rec.revision);
+        } else {
+            write_entry_payload(&mut w, rec);
+        }
+    }
+    w.buf
+}
+
+pub fn decode_bft_vote_req(b: &[u8]) -> io::Result<BftVoteReq> {
+    let mut r = BinReader::new(b);
+    let writer_id = r.str()?;
+    let term = r.u64()?;
+    let epoch_height = r.u64()?;
+    let prev_rev = r.i64()?;
+    let prev_term = r.u64()?;
+    let position_bytes = r.opt_bytes()?.unwrap_or_default();
+    let cnt = r.u32()? as usize;
+    let mut records = Vec::with_capacity(cnt.min(1 << 16));
+    for _ in 0..cnt {
+        let typ = r.u8()?;
+        if typ == MSG_COMPACT {
+            let term = r.u64()?;
+            let compact_revision = r.i64()?;
+            let revision = r.i64()?;
+            records.push(WalRecord {
+                rec_type: MSG_COMPACT,
+                term,
+                revision,
+                compact_revision,
+                ..Default::default()
+            });
+        } else {
+            records.push(read_entry_payload(&mut r)?);
+        }
+    }
+    Ok(BftVoteReq {
+        writer_id,
+        term,
+        epoch_height,
+        prev_rev,
+        prev_term,
+        position_bytes,
+        records,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BftVoteResp {
+    pub ok: bool,
+    pub stale_term: bool,
+    pub need_sync: bool,
+    pub term: u64,
+    pub revision: i64,
+    pub vote_bytes: Vec<u8>,
+    pub err_msg: String,
+}
+
+pub fn encode_bft_vote_resp(resp: &BftVoteResp) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(48 + resp.vote_bytes.len() + resp.err_msg.len());
+    w.bool(resp.ok);
+    w.bool(resp.stale_term);
+    w.bool(resp.need_sync);
+    w.u64(resp.term);
+    w.i64(resp.revision);
+    w.opt_bytes(Some(&resp.vote_bytes));
+    w.str(&resp.err_msg);
+    w.buf
+}
+
+pub fn decode_bft_vote_resp(b: &[u8]) -> io::Result<BftVoteResp> {
+    let mut r = BinReader::new(b);
+    Ok(BftVoteResp {
+        ok: r.bool()?,
+        stale_term: r.bool()?,
+        need_sync: r.bool()?,
+        term: r.u64()?,
+        revision: r.i64()?,
+        vote_bytes: r.opt_bytes()?.unwrap_or_default(),
+        err_msg: r.str()?,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BftCommitReq {
+    pub writer_id: String,
+    pub term: u64,
+    pub cert_bytes: Vec<u8>,
+    pub records: Vec<WalRecord>,
+}
+
+pub fn encode_bft_commit_req(req: &BftCommitReq) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(
+        64 + req.writer_id.len() + req.cert_bytes.len() + req.records.len() * 64,
+    );
+    w.str(&req.writer_id);
+    w.u64(req.term);
+    w.opt_bytes(Some(&req.cert_bytes));
+    w.u32(req.records.len() as u32);
+    for rec in &req.records {
+        w.u8(rec.rec_type);
+        if rec.rec_type == MSG_COMPACT {
+            w.u64(rec.term);
+            w.i64(rec.compact_revision);
+            w.i64(rec.revision);
+        } else {
+            write_entry_payload(&mut w, rec);
+        }
+    }
+    w.buf
+}
+
+pub fn decode_bft_commit_req(b: &[u8]) -> io::Result<BftCommitReq> {
+    let mut r = BinReader::new(b);
+    let writer_id = r.str()?;
+    let term = r.u64()?;
+    let cert_bytes = r.opt_bytes()?.unwrap_or_default();
+    let cnt = r.u32()? as usize;
+    let mut records = Vec::with_capacity(cnt.min(1 << 16));
+    for _ in 0..cnt {
+        let typ = r.u8()?;
+        if typ == MSG_COMPACT {
+            let term = r.u64()?;
+            let compact_revision = r.i64()?;
+            let revision = r.i64()?;
+            records.push(WalRecord {
+                rec_type: MSG_COMPACT,
+                term,
+                revision,
+                compact_revision,
+                ..Default::default()
+            });
+        } else {
+            records.push(read_entry_payload(&mut r)?);
+        }
+    }
+    Ok(BftCommitReq {
+        writer_id,
+        term,
+        cert_bytes,
+        records,
+    })
+}
+
+pub fn encode_records_bundle(records: &[WalRecord]) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(16 + records.len() * 64);
+    w.u32(records.len() as u32);
+    for rec in records {
+        w.u8(rec.rec_type);
+        if rec.rec_type == MSG_COMPACT {
+            w.u64(rec.term);
+            w.i64(rec.compact_revision);
+            w.i64(rec.revision);
+        } else {
+            write_entry_payload(&mut w, rec);
+        }
+    }
+    w.buf
+}
+
+pub fn decode_records_bundle(b: &[u8]) -> io::Result<Vec<WalRecord>> {
+    let mut r = BinReader::new(b);
+    let cnt = r.u32()? as usize;
+    let mut records = Vec::with_capacity(cnt.min(1 << 16));
+    for _ in 0..cnt {
+        let typ = r.u8()?;
+        if typ == MSG_COMPACT {
+            let term = r.u64()?;
+            let compact_revision = r.i64()?;
+            let revision = r.i64()?;
+            records.push(WalRecord {
+                rec_type: MSG_COMPACT,
+                term,
+                revision,
+                compact_revision,
+                ..Default::default()
+            });
+        } else {
+            records.push(read_entry_payload(&mut r)?);
+        }
+    }
+    Ok(records)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BftSyncReq {
+    pub from_height: u64,
+}
+
+pub fn encode_bft_sync_req(req: &BftSyncReq) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(8);
+    w.u64(req.from_height);
+    w.buf
+}
+
+pub fn decode_bft_sync_req(b: &[u8]) -> io::Result<BftSyncReq> {
+    let mut r = BinReader::new(b);
+    Ok(BftSyncReq {
+        from_height: r.u64()?,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BftSyncResp {
+    pub term: u64,
+    pub bundles: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+pub fn encode_bft_sync_resp(resp: &BftSyncResp) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(16 + resp.bundles.len() * 512);
+    w.u64(resp.term);
+    w.u32(resp.bundles.len() as u32);
+    for (cert_bytes, rec_bytes) in &resp.bundles {
+        w.opt_bytes(Some(cert_bytes));
+        w.opt_bytes(Some(rec_bytes));
+    }
+    w.buf
+}
+
+pub fn decode_bft_sync_resp(b: &[u8]) -> io::Result<BftSyncResp> {
+    let mut r = BinReader::new(b);
+    let term = r.u64()?;
+    let cnt = r.u32()? as usize;
+    let mut bundles = Vec::with_capacity(cnt.min(1 << 16));
+    for _ in 0..cnt {
+        let cert_bytes = r.opt_bytes()?.unwrap_or_default();
+        let rec_bytes = r.opt_bytes()?.unwrap_or_default();
+        bundles.push((cert_bytes, rec_bytes));
+    }
+    Ok(BftSyncResp { term, bundles })
 }

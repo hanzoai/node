@@ -2930,6 +2930,7 @@ name = "hanzod"
 version = "0.6.3"
 dependencies = [
  "base64 0.22.1",
+ "blst",
  "bytes",
  "crc32fast",
  "dev-core",
@@ -2940,8 +2941,10 @@ dependencies = [
  "hanzo-gen 0.2.3 (git+https://github.com/hanzoai/gen?rev=5ab99a30a2e6cc3e0394f6ce245b423cdc54f96a)",
  "hanzo-identity",
  "hanzo-mcp",
+ "hex",
  "jsonwebtoken",
  "libc",
+ "lux-consensus",
  "prost",
  "ring",
  "rusqlite",
