@@ -24,7 +24,7 @@ fn api() -> String {
 }
 const USAGE: &str = "usage:
   hanzod queue submit [--name N] [--target HOST] [--class p1|p2|p3|p4] [--attempts N]
-        [--backend NVFP4|CUDA|ROCM|METAL|VULKAN] [--memory-gb N] [--disk-gb N]
+        [--backend NVFP4|CUDA|ROCM|METAL|VULKAN|CPU] [--cpus N] [--memory-gb N] [--disk-gb N]
         [--timeout SECS] [--model PATH] [--out DIR]
         [--candidate ID] [--study ID] [--benchmark NAME] [--hypothesis ID] [--sync-cloud] -- COMMAND...
   hanzod queue ls [--limit N]
@@ -60,8 +60,9 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
             "--class" => prio = val()?.to_ascii_lowercase(),
             "--attempts" => attempts = val()?.parse().map_err(|_| "--attempts must be a whole number".to_string())?,
             "--backend" => input["required_backend"] = json!(val()?.to_ascii_uppercase()),
-            "--memory-gb" | "--disk-gb" | "--timeout" => {
+            "--cpus" | "--memory-gb" | "--disk-gb" | "--timeout" => {
                 let key = match f.as_str() {
+                    "--cpus" => "cpus",
                     "--memory-gb" => "memory_gb",
                     "--disk-gb" => "disk_gb",
                     _ => "max_compute_seconds",
@@ -519,6 +520,14 @@ mod tests {
         assert_eq!(q.input["command"], "'echo' 'a b' 'it'\\''s'");
         let t = build(&a("--target dgx.local -- x"), 1).unwrap();
         assert_eq!(t.queue, "queue:dgx.p3");
+    }
+
+    #[test]
+    fn cpu_job_declares_its_cpus() {
+        let s = build(&a("--backend cpu --cpus 8 --memory-gb 16 -- make -j8"), 1).unwrap();
+        assert_eq!(s.input["required_backend"], "CPU");
+        assert_eq!(s.input["cpus"], 8);
+        assert!(build(&a("--cpus many -- x"), 1).is_err());
     }
 
     #[test]

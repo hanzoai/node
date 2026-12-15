@@ -7,6 +7,7 @@
 //! transitive gossip), tracks live RTT latency and per-node storage capacity,
 //! and computes rack-diverse S3 replication & Raft quorum placement dynamically.
 
+use crate::capacity::Capacity;
 use crate::ledger::Ledger;
 use crate::paths;
 use crate::table::{Fut, Reply, Subsystem};
@@ -447,6 +448,7 @@ pub struct NodeCard {
     pub mesh_addr: String,
     pub os: String,
     pub arch: String,
+    /// What the node capacity policy lets schedulers use now (`crate::capacity`).
     pub cpus: usize,
     pub memory_bytes: u64,
     pub gpus: usize,
@@ -457,6 +459,9 @@ pub struct NodeCard {
     pub gpu_names: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cpu_model: String,
+    /// The machine as detected; absent from a peer that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical: Option<Capacity>,
     pub free_disk_bytes: u64,
     pub total_disk_bytes: u64,
     pub min_free_bytes: u64,
@@ -505,6 +510,7 @@ impl PeerEntry {
             "gpu_model": self.card.gpu_model,
             "gpu_names": self.card.gpu_names,
             "cpu_model": self.card.cpu_model,
+            "physical": self.card.physical,
             "free_disk_bytes": self.card.free_disk_bytes,
             "total_disk_bytes": self.card.total_disk_bytes,
             "s3": self.card.s3,
@@ -629,9 +635,7 @@ pub struct MeshFabric {
     rack: String,
     os: String,
     arch: String,
-    cpus: usize,
-    memory_bytes: u64,
-    gpus: usize,
+    physical: Capacity,
     gpu_model: String,
     gpu_names: Vec<String>,
     cpu_model: String,
@@ -681,11 +685,9 @@ impl MeshFabric {
             node_id,
             hostname,
             rack,
+            physical: Capacity::of(&hw),
             os: hw.os,
             arch: hw.arch,
-            cpus: hw.cpus,
-            memory_bytes: hw.memory_bytes,
-            gpus: hw.gpus.len(),
             gpu_model,
             gpu_names: hw.gpus.iter().map(|g| g.name.clone()).collect(),
             cpu_model: hw.cpu_model.clone(),
@@ -756,6 +758,7 @@ impl MeshFabric {
     }
 
     pub fn self_card(&self) -> NodeCard {
+        let cap = crate::capacity::effective(self.physical);
         let cfg = self.cfg.lock().unwrap();
         let port = self.mesh_port();
         let mesh_addr = SocketAddr::new(cfg.advertise_ip, port).to_string();
@@ -792,12 +795,13 @@ impl MeshFabric {
             mesh_addr,
             os: self.os.clone(),
             arch: self.arch.clone(),
-            cpus: self.cpus,
-            memory_bytes: self.memory_bytes,
-            gpus: self.gpus,
+            cpus: cap.cpus,
+            memory_bytes: cap.memory_bytes,
+            gpus: cap.gpus,
             gpu_model: self.gpu_model.clone(),
             gpu_names: self.gpu_names.clone(),
             cpu_model: self.cpu_model.clone(),
+            physical: Some(self.physical),
             free_disk_bytes: free_disk,
             total_disk_bytes: total_disk,
             min_free_bytes: cfg.min_free_bytes,

@@ -11,6 +11,8 @@
 //!   desktop inference endpoints such as Zen7 `:36900` and Kai `:8082`), live
 //!   GPU/RAM telemetry, local models on disk (click to load/unload), and local
 //!   Hanzo service toggles.
+//! - A Capacity submenu shows what the node capacity policy lets schedulers use
+//!   and toggles the policy's GPU (`crate::capacity`).
 //! - On headless servers/containers without a session D-Bus (or when
 //!   `HANZOD_TRAY=0` / `HANZOD_NO_TRAY=1`), this module is a zero-cost no-op.
 
@@ -94,6 +96,7 @@ struct HanzoTray {
     node: String,
     http_addr: String,
     has_desktop: bool,
+    physical: crate::capacity::Capacity,
     snapshot: Arc<NodeEventSnapshot>,
     engine: Arc<Engine>,
     rt: tokio::runtime::Handle,
@@ -317,6 +320,35 @@ impl ksni::Tray for HanzoTray {
             );
         }
 
+        // Capacity: what the schedulers may use now, and the policy's GPU toggle.
+        let mut cap_items: Vec<MenuItem<Self>> = crate::capacity::describe(self.physical)
+            .into_iter()
+            .map(|label| StandardItem { label, enabled: false, ..Default::default() }.into())
+            .collect();
+        if self.physical.gpus > 0 {
+            let on = crate::capacity::load().is_ok_and(|p| p.gpu != Some(false));
+            let label = if on {
+                "GPU: available — click to take offline"
+            } else {
+                "GPU: offline — click to make available"
+            };
+            cap_items.push(MenuItem::Separator);
+            cap_items.push(
+                StandardItem {
+                    label: label.into(),
+                    activate: Box::new(|this: &mut Self| {
+                        if let Err(e) = crate::capacity::toggle_gpu() {
+                            eprintln!("hanzod tray: capacity policy not changed: {e}");
+                        }
+                        this.refresh_notify.notify_one();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.push(SubMenu { label: "Capacity".into(), submenu: cap_items, ..Default::default() }.into());
+
         // Fleet peers submenu (live mesh state pushed via StateBus)
         if !self.snapshot.peers.is_empty() {
             let mut peer_items: Vec<MenuItem<Self>> = Vec::new();
@@ -457,6 +489,7 @@ pub fn maybe_spawn(
     http_addr: String,
     engine: Arc<Engine>,
     events: Arc<StateBus>,
+    physical: crate::capacity::Capacity,
 ) -> Option<TrayHandle> {
     if !tray_enabled() {
         return None;
@@ -488,6 +521,7 @@ pub fn maybe_spawn(
                     node: initial.node.clone(),
                     http_addr: http_addr.clone(),
                     has_desktop: desktop_binary().is_some(),
+                    physical,
                     snapshot: initial.clone(),
                     engine: engine.clone(),
                     rt: rt.clone(),
@@ -536,7 +570,7 @@ pub fn maybe_spawn(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (http_addr, engine, events);
+        let _ = (http_addr, engine, events, physical);
         None
     }
 }
