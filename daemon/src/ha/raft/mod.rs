@@ -5,4 +5,6 @@
 //! entries, and every client write carries an immutable (client id, request id)
 //! so a retry applies once and a lost response is unknown, never a rejection.
 
+mod keys;
+pub mod log;
 pub mod types;

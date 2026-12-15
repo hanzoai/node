@@ -5,7 +5,7 @@
 //! Semantics match `pkg/drivers/quasar/store.go` with atomic LSM compaction.
 
 use crate::ha::backend::{key_in_range, BackendError, BatchOp, Event, EventBatch, KeyValue};
-use crate::ha::zapdb_store::ZapdbWal;
+use crate::ha::zapdb_store::{RaftWrite, ZapdbWal};
 use crate::ha::wal::ReplayStats;
 use crate::ha::zap::{SnapshotData, SyncResp, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY};
 use std::collections::BTreeMap;
@@ -566,6 +566,22 @@ impl MvccStore {
         if records.is_empty() {
             return Ok(());
         }
+        self.commit_records_with(records, None)
+    }
+
+    /// The Raft keyspace of this store's database.
+    pub fn wal(&self) -> &ZapdbWal {
+        &self.wal
+    }
+
+    /// Apply `records` and commit `extra` Raft keys in the same atomic write,
+    /// so `last_applied` and the session table can never disagree with the
+    /// data. Commits `extra` alone when `records` change nothing.
+    pub fn commit_records_with(
+        self: &Arc<Self>,
+        records: &[WalRecord],
+        extra: Option<&RaftWrite>,
+    ) -> Result<(), BackendError> {
         let _cguard = self.commit_mu.lock().unwrap();
         let mut expected_rev = self.current_revision.load(Ordering::Acquire);
         let mut compact_rev = self.compact_revision.load(Ordering::Acquire);
@@ -606,12 +622,17 @@ impl MvccStore {
         }
 
         if log_to_apply.is_empty() && max_compact_target == 0 {
+            if let Some(w) = extra {
+                self.wal
+                    .append_records_with(&[], max_term, expected_rev, next_last_term, Some(w))
+                    .map_err(|e| BackendError::Internal(format!("quasar zapdb raft: {e}")))?;
+            }
             return Ok(());
         }
 
         if !log_to_apply.is_empty() {
             self.wal
-                .append_records(&log_to_apply, max_term, expected_rev, next_last_term)
+                .append_records_with(&log_to_apply, max_term, expected_rev, next_last_term, extra)
                 .map_err(|e| BackendError::Internal(format!("quasar zapdb append: {e}")))?;
         }
 
@@ -639,8 +660,9 @@ impl MvccStore {
         }
 
         if let Some((crev, promoted_floor, removed_floor_keys)) = compact_plan {
+            let compact_extra = if applied_entry { None } else { extra };
             self.wal
-                .compact_prune(crev, &promoted_floor, &removed_floor_keys)
+                .compact_prune_with(crev, &promoted_floor, &removed_floor_keys, compact_extra)
                 .map_err(|e| BackendError::Internal(format!("quasar zapdb compact_prune: {e}")))?;
         }
         drop(_cguard);
@@ -667,9 +689,18 @@ impl MvccStore {
     }
 
     pub fn install_snapshot(&self, snap: &SnapshotData) -> Result<(), BackendError> {
+        self.install_snapshot_with(snap, None, None)
+    }
+
+    pub fn install_snapshot_with(
+        &self,
+        snap: &SnapshotData,
+        begin: Option<&RaftWrite>,
+        end: Option<&RaftWrite>,
+    ) -> Result<(), BackendError> {
         let _cguard = self.commit_mu.lock().unwrap();
         self.wal
-            .install_snapshot(snap)
+            .install_snapshot_with(snap, begin, end)
             .map_err(|e| BackendError::Internal(format!("quasar zapdb install_snapshot: {e}")))?;
 
         let cur_rev = {

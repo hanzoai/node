@@ -34,6 +34,7 @@ const MIGRATING_DIR_NAME: &str = "zapdb.migrating";
 const KS_META: &str = "meta";
 const KS_FLOOR: &str = "floor";
 const KS_LOG: &str = "log";
+const KS_RAFT: &str = "raft";
 
 const META_TERM: &[u8] = b"term";
 const META_COMPACT_REV: &[u8] = b"compact_rev";
@@ -47,11 +48,63 @@ struct ZapdbInner {
     meta: Keyspace,
     floor: Keyspace,
     log: Keyspace,
+    raft: Keyspace,
+}
+
+/// Raft state written in the same atomic batch as the state it describes.
+#[derive(Debug, Default, Clone)]
+pub struct RaftWrite {
+    pub puts: Vec<(Vec<u8>, Vec<u8>)>,
+    pub dels: Vec<Vec<u8>>,
+    /// Half-open `[lo, hi)` key ranges to remove.
+    pub del_ranges: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl RaftWrite {
+    pub fn is_empty(&self) -> bool {
+        self.puts.is_empty() && self.dels.is_empty() && self.del_ranges.is_empty()
+    }
 }
 
 pub struct ZapdbWal {
     inner: RwLock<Option<ZapdbInner>>,
     sync_writes: bool,
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed")
+}
+
+/// Stage Raft keys into a batch. A macro because the batch type is private
+/// to zapdb.
+macro_rules! stage_raft {
+    ($ks:expr, $batch:expr, $w:expr) => {{
+        let (ks, w) = (&$ks, &$w);
+        let collected = (|| -> Result<Vec<Vec<u8>>, zapdb::Error> {
+            let mut doomed: Vec<Vec<u8>> = Vec::new();
+            for (lo, hi) in &w.del_ranges {
+                for item in ks.range(lo.clone()..hi.clone()) {
+                    doomed.push(item.key()?.as_ref().to_vec());
+                }
+            }
+            Ok(doomed)
+        })();
+        match collected {
+            Err(e) => Err::<(), zapdb::Error>(e),
+            Ok(doomed) => {
+                for key in &doomed {
+                    $batch.remove(ks, key.as_slice());
+                }
+                for k in &w.dels {
+                    $batch.remove(ks, k.as_slice());
+                }
+                for (k, v) in &w.puts {
+                    $batch.insert(ks, k.as_slice(), v.as_slice());
+                }
+                Ok(())
+            }
+        }
+    }};
 }
 
 fn zapdb_err(err: zapdb::Error) -> io::Error {
@@ -102,7 +155,7 @@ fn read_i64_be(ks: &Keyspace, key: &[u8]) -> io::Result<Option<i64>> {
     }
 }
 
-fn open_db(path: &Path) -> io::Result<(Database, Keyspace, Keyspace, Keyspace)> {
+fn open_db(path: &Path) -> io::Result<(Database, Keyspace, Keyspace, Keyspace, Keyspace)> {
     let db = Database::builder(path).open().map_err(zapdb_err)?;
     let meta = db
         .keyspace(KS_META, KeyspaceCreateOptions::default)
@@ -113,7 +166,10 @@ fn open_db(path: &Path) -> io::Result<(Database, Keyspace, Keyspace, Keyspace)> 
     let log = db
         .keyspace(KS_LOG, KeyspaceCreateOptions::default)
         .map_err(zapdb_err)?;
-    Ok((db, meta, floor, log))
+    let raft = db
+        .keyspace(KS_RAFT, KeyspaceCreateOptions::default)
+        .map_err(zapdb_err)?;
+    Ok((db, meta, floor, log, raft))
 }
 
 fn write_snapshot_to(
@@ -121,7 +177,9 @@ fn write_snapshot_to(
     meta: &Keyspace,
     floor: &Keyspace,
     log: &Keyspace,
+    raft: &Keyspace,
     snap: &SnapshotData,
+    extra: Option<&RaftWrite>,
 ) -> io::Result<()> {
     for chunk in snap.floor_entries.chunks(BATCH_CHUNK) {
         let mut batch = db.batch();
@@ -150,6 +208,9 @@ fn write_snapshot_to(
         META_LAST_ENTRY_TERM,
         snap.last_entry_term.to_be_bytes(),
     );
+    if let Some(w) = extra {
+        stage_raft!(raft, meta_batch, w).map_err(zapdb_err)?;
+    }
     meta_batch.commit().map_err(zapdb_err)?;
     db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
     Ok(())
@@ -362,8 +423,8 @@ fn migrate_legacy_wal(dir: &Path, legacy_wal: &Path, zapdb_dir: &Path) -> io::Re
 
     let (snap, stats) = replay_legacy_wal(legacy_wal)?;
     {
-        let (db, meta, floor, log) = open_db(&migrating_dir)?;
-        write_snapshot_to(&db, &meta, &floor, &log, &snap)?;
+        let (db, meta, floor, log, _raft) = open_db(&migrating_dir)?;
+        write_snapshot_to(&db, &meta, &floor, &log, &_raft, &snap, None)?;
         // Drop db before atomic directory rename so lock/handles are cleanly released.
     }
 
@@ -409,13 +470,14 @@ impl ZapdbWal {
             migrate_legacy_wal(dir, &legacy_wal, &zapdb_dir)?;
         }
 
-        let (db, meta, floor, log) = open_db(&zapdb_dir)?;
+        let (db, meta, floor, log, raft) = open_db(&zapdb_dir)?;
         Ok(Self {
             inner: RwLock::new(Some(ZapdbInner {
                 db,
                 meta,
                 floor,
                 log,
+                raft,
             })),
             sync_writes,
         })
@@ -479,7 +541,21 @@ impl ZapdbWal {
         current_rev: i64,
         last_entry_term: u64,
     ) -> io::Result<()> {
-        if records.is_empty() {
+        self.append_records_with(records, term, current_rev, last_entry_term, None)
+    }
+
+    /// As `append_records`, with Raft keys committed in the same batch. The
+    /// batch is atomic, so a member never holds an applied effect without the
+    /// `last_applied` and session record that account for it.
+    pub fn append_records_with(
+        &self,
+        records: &[WalRecord],
+        term: u64,
+        current_rev: i64,
+        last_entry_term: u64,
+        extra: Option<&RaftWrite>,
+    ) -> io::Result<()> {
+        if records.is_empty() && extra.map_or(true, RaftWrite::is_empty) {
             return Ok(());
         }
         let guard = self.inner.read().unwrap();
@@ -497,13 +573,18 @@ impl ZapdbWal {
                 );
             }
         }
-        batch.insert(&inner.meta, META_TERM, term.to_be_bytes());
-        batch.insert(&inner.meta, META_CURRENT_REV, current_rev.to_be_bytes());
-        batch.insert(
-            &inner.meta,
-            META_LAST_ENTRY_TERM,
-            last_entry_term.to_be_bytes(),
-        );
+        if !records.is_empty() {
+            batch.insert(&inner.meta, META_TERM, term.to_be_bytes());
+            batch.insert(&inner.meta, META_CURRENT_REV, current_rev.to_be_bytes());
+            batch.insert(
+                &inner.meta,
+                META_LAST_ENTRY_TERM,
+                last_entry_term.to_be_bytes(),
+            );
+        }
+        if let Some(w) = extra {
+            stage_raft!(inner.raft, batch, w).map_err(zapdb_err)?;
+        }
         batch.commit().map_err(zapdb_err)?;
 
         let mode = if self.sync_writes {
@@ -515,11 +596,68 @@ impl ZapdbWal {
         Ok(())
     }
 
+    /// Raft key read.
+    pub fn raft_get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let guard = self.inner.read().unwrap();
+        let inner = guard.as_ref().ok_or_else(closed)?;
+        Ok(inner.raft.get(key).map_err(zapdb_err)?.map(|v| v.as_ref().to_vec()))
+    }
+
+    /// Raft keys in `[lo, hi)`, ascending.
+    pub fn raft_scan(&self, lo: &[u8], hi: &[u8]) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let guard = self.inner.read().unwrap();
+        let inner = guard.as_ref().ok_or_else(closed)?;
+        let mut out = Vec::new();
+        for item in inner.raft.range(lo.to_vec()..hi.to_vec()) {
+            let (k, v) = item.into_inner().map_err(zapdb_err)?;
+            out.push((k.as_ref().to_vec(), v.as_ref().to_vec()));
+        }
+        Ok(out)
+    }
+
+    /// Last raft key in `[lo, hi)`.
+    pub fn raft_last(&self, lo: &[u8], hi: &[u8]) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let guard = self.inner.read().unwrap();
+        let inner = guard.as_ref().ok_or_else(closed)?;
+        match inner.raft.range(lo.to_vec()..hi.to_vec()).next_back() {
+            None => Ok(None),
+            Some(item) => {
+                let (k, v) = item.into_inner().map_err(zapdb_err)?;
+                Ok(Some((k.as_ref().to_vec(), v.as_ref().to_vec())))
+            }
+        }
+    }
+
+    /// Commit Raft keys and `fsync` before returning, whatever `sync_writes`
+    /// says: a vote or a log entry that is not on disk must not be answered.
+    pub fn raft_commit_durable(&self, w: &RaftWrite) -> io::Result<()> {
+        if w.is_empty() {
+            return Ok(());
+        }
+        let guard = self.inner.read().unwrap();
+        let inner = guard.as_ref().ok_or_else(closed)?;
+        let mut batch = inner.db.batch();
+        stage_raft!(inner.raft, batch, w).map_err(zapdb_err)?;
+        batch.commit().map_err(zapdb_err)?;
+        inner.db.persist(PersistMode::SyncData).map_err(zapdb_err)?;
+        Ok(())
+    }
+
     pub fn compact_prune(
         &self,
         compact_rev: i64,
         promoted_floor: &[WalRecord],
         removed_floor_keys: &[String],
+    ) -> io::Result<()> {
+        self.compact_prune_with(compact_rev, promoted_floor, removed_floor_keys, None)
+    }
+
+    pub fn compact_prune_with(
+        &self,
+        compact_rev: i64,
+        promoted_floor: &[WalRecord],
+        removed_floor_keys: &[String],
+        extra: Option<&RaftWrite>,
     ) -> io::Result<()> {
         let guard = self.inner.read().unwrap();
         let inner = guard
@@ -545,6 +683,9 @@ impl ZapdbWal {
         }
 
         batch.insert(&inner.meta, META_COMPACT_REV, compact_rev.to_be_bytes());
+        if let Some(w) = extra {
+            stage_raft!(inner.raft, batch, w).map_err(zapdb_err)?;
+        }
         batch.commit().map_err(zapdb_err)?;
 
         let mode = if self.sync_writes {
@@ -557,13 +698,26 @@ impl ZapdbWal {
     }
 
     pub fn install_snapshot(&self, snap: &SnapshotData) -> io::Result<()> {
+        self.install_snapshot_with(snap, None, None)
+    }
+
+    /// Replace the state with `snap`. `begin` is committed durably first and
+    /// `end` lands in the final batch, so a crash in between leaves `begin`
+    /// behind for the caller to find at open and treat the state as unusable.
+    pub fn install_snapshot_with(
+        &self,
+        snap: &SnapshotData,
+        begin: Option<&RaftWrite>,
+        end: Option<&RaftWrite>,
+    ) -> io::Result<()> {
+        if let Some(b) = begin {
+            self.raft_commit_durable(b)?;
+        }
         let guard = self.inner.read().unwrap();
-        let inner = guard
-            .as_ref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
+        let inner = guard.as_ref().ok_or_else(closed)?;
         inner.floor.clear().map_err(zapdb_err)?;
         inner.log.clear().map_err(zapdb_err)?;
-        write_snapshot_to(&inner.db, &inner.meta, &inner.floor, &inner.log, snap)
+        write_snapshot_to(&inner.db, &inner.meta, &inner.floor, &inner.log, &inner.raft, snap, end)
     }
 
     pub fn size(&self) -> i64 {

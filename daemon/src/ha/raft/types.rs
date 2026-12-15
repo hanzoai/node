@@ -24,6 +24,13 @@ pub enum Op {
     Compact { revision: i64 },
     /// Entries committed together or not at all.
     Batch(Vec<Op>),
+    /// Writer lease, SPEC 10.2: succeeds iff the lease is vacant or its expiry
+    /// is at or before the entry timestamp. Increments the epoch by one.
+    Acquire { name: String, holder: String, ttl_ms: u64 },
+    /// Succeeds iff the lease is held at exactly this epoch. Vacates it.
+    Expire { name: String, epoch: u64 },
+    /// Extends the lease for its holder at the same epoch; never changes it.
+    Renew { name: String, holder: String, epoch: u64, ttl_ms: u64 },
 }
 
 /// A client proposal. `(client_id, request_id)` is the idempotency key: a
@@ -32,6 +39,9 @@ pub enum Op {
 pub struct Command {
     pub client_id: u64,
     pub request_id: u64,
+    /// Leader-stamped milliseconds (SPEC 10.2.1). The only clock the state
+    /// machine ever reads; it is clamped to be non-decreasing at apply.
+    pub ts: u64,
     pub op: Op,
 }
 
@@ -51,8 +61,12 @@ pub enum Reply {
     Changed { revision: i64, kv: Option<Kv>, ok: bool },
     Compacted { revision: i64 },
     Batch { revision: i64, ok: bool },
+    /// A lease operation. `ok` false means the precondition did not hold and
+    /// nothing changed; `epoch` and `holder` are the lease after the entry.
+    Lease { ok: bool, epoch: u64, holder: Option<String> },
     KeyExists,
     Compacted_ { compact_revision: i64 },
+    FutureRev,
     /// A request id older than the client's last applied one: its outcome is
     /// no longer recorded.
     Expired,

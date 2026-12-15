@@ -62,7 +62,7 @@ hex = "0.4"
 zapdb = { git = "https://github.com/lux-rs/zapdb.git", tag = "v3.1.13" }
 # Standard Raft core for the infrastructure HA group (legacy Quasar engine stays default).
 # Exact pin: every bump re-reads the upstream change-log (IMPL_MAP section 7).
-openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt", "serde"] }
+openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
 prost = "0.13"
 tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost"] }
 tokio-stream = { version = "0.1", features = ["sync", "net"] }
