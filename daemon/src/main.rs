@@ -476,7 +476,7 @@ async fn run() -> std::io::Result<()> {
     let _ = mesh_fabric.spawn_background().await;
     storage_core.spawn_watcher();
     sync_core.spawn_background();
-    let tray_handle = tray::maybe_spawn(http.clone());
+    let tray_handle = tray::maybe_spawn(http.clone(), engine.clone());
 
     tokio::task::spawn_blocking({
         let s = steward.clone();
