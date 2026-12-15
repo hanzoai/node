@@ -31,8 +31,10 @@ pub const DEFAULT_MIN_FREE_GIB: u64 = 64;
 pub const DEFAULT_MAX_IO_PSI_FULL_AVG10: f64 = 25.0;
 pub const DEFAULT_MAX_IO_PSI_FULL_AVG60: f64 = 20.0;
 pub const DEFAULT_CLEAR_IO_PSI_FULL_AVG10: f64 = 15.0;
+/// Ceiling for a drive that exposes no warning threshold; a drive's own `temp1_max` wins.
 pub const DEFAULT_MAX_NVME_TEMP_C: f64 = 65.0;
-pub const DEFAULT_CLEAR_NVME_TEMP_C: f64 = 58.0;
+/// Degrees below the ceiling the composite temperature must fall to clear the cooldown.
+pub const NVME_CLEAR_MARGIN_C: f64 = 7.0;
 pub const DEFAULT_COOLDOWN_SECS: u64 = 60;
 pub const DEFAULT_MAX_CONCURRENT_HEAVY_IO_JOBS: usize = 1;
 
@@ -53,7 +55,10 @@ pub struct StorageMetrics {
     pub used_pct: f64,
     pub free_pct: f64,
     pub io_psi: Option<IoPressure>,
+    /// Composite temperature of the NVMe drive nearest its own warning threshold.
     pub nvme_max_temp_c: Option<f64>,
+    /// That drive's warning threshold (hwmon `temp1_max`, the controller's WCTEMP), when exposed.
+    pub nvme_temp_ceiling_c: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,8 +68,8 @@ pub struct StoragePolicy {
     pub max_io_psi_full_avg10: f64,
     pub max_io_psi_full_avg60: f64,
     pub clear_io_psi_full_avg10: f64,
-    pub max_nvme_temp_c: f64,
-    pub clear_nvme_temp_c: f64,
+    /// Explicit ceiling; `None` defers to each drive's own warning threshold.
+    pub max_nvme_temp_c: Option<f64>,
     pub cooldown_secs: u64,
     pub max_concurrent_heavy_io_jobs: usize,
     pub require_psi_telemetry: bool,
@@ -78,8 +83,7 @@ impl Default for StoragePolicy {
             max_io_psi_full_avg10: DEFAULT_MAX_IO_PSI_FULL_AVG10,
             max_io_psi_full_avg60: DEFAULT_MAX_IO_PSI_FULL_AVG60,
             clear_io_psi_full_avg10: DEFAULT_CLEAR_IO_PSI_FULL_AVG10,
-            max_nvme_temp_c: DEFAULT_MAX_NVME_TEMP_C,
-            clear_nvme_temp_c: DEFAULT_CLEAR_NVME_TEMP_C,
+            max_nvme_temp_c: None,
             cooldown_secs: DEFAULT_COOLDOWN_SECS,
             max_concurrent_heavy_io_jobs: DEFAULT_MAX_CONCURRENT_HEAVY_IO_JOBS,
             require_psi_telemetry: cfg!(target_os = "linux"),
@@ -114,8 +118,7 @@ impl StoragePolicy {
         if let Ok(v) = std::env::var("HANZO_STORAGE_MAX_NVME_TEMP_C") {
             if let Ok(n) = v.trim().parse::<f64>() {
                 if (30.0..=95.0).contains(&n) {
-                    p.max_nvme_temp_c = n;
-                    p.clear_nvme_temp_c = (n - 7.0).max(25.0);
+                    p.max_nvme_temp_c = Some(n);
                 }
             }
         }
@@ -315,38 +318,45 @@ fn read_host_io_psi() -> Option<IoPressure> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_host_nvme_max_temp_c() -> Option<f64> {
-    let mut max_c: Option<f64> = None;
-    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
+fn read_host_nvme_temps_c() -> (Option<f64>, Option<f64>) {
+    // The composite (temp1) is what the controller throttles on; per-sensor readings such as the
+    // controller die run 15-20C hotter and are not the spec's number. The drive with the least
+    // headroom to its own warning threshold decides.
+    let mut best: Option<(f64, Option<f64>, f64)> = None;
+    let Ok(entries) = fs::read_dir("/sys/class/hwmon") else {
+        return (None, None);
+    };
     for entry in entries.flatten() {
         let dir = entry.path();
         let name = fs::read_to_string(dir.join("name")).unwrap_or_default();
         if !name.trim().starts_with("nvme") {
             continue;
         }
-        if let Ok(files) = fs::read_dir(&dir) {
-            for f in files.flatten() {
-                let fname = f.file_name();
-                let s = fname.to_string_lossy();
-                if s.starts_with("temp") && s.ends_with("_input") {
-                    if let Ok(raw) = fs::read_to_string(f.path()) {
-                        if let Ok(millic) = raw.trim().parse::<f64>() {
-                            let c = millic / 1000.0;
-                            if (0.0..=150.0).contains(&c) {
-                                max_c = Some(max_c.map_or(c, |m| m.max(c)));
-                            }
-                        }
-                    }
-                }
-            }
+        let millic = |f: &str| {
+            fs::read_to_string(dir.join(f))
+                .ok()
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+                .map(|m| m / 1000.0)
+                .filter(|c| (0.0..=150.0).contains(c))
+        };
+        let Some(temp) = millic("temp1_input") else {
+            continue;
+        };
+        let ceiling = millic("temp1_max");
+        let headroom = ceiling.unwrap_or(DEFAULT_MAX_NVME_TEMP_C) - temp;
+        if best.map_or(true, |(_, _, h)| headroom < h) {
+            best = Some((temp, ceiling, headroom));
         }
     }
-    max_c
+    match best {
+        Some((temp, ceiling, _)) => (Some(temp), ceiling),
+        None => (None, None),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_host_nvme_max_temp_c() -> Option<f64> {
-    None
+fn read_host_nvme_temps_c() -> (Option<f64>, Option<f64>) {
+    (None, None)
 }
 
 #[cfg(unix)]
@@ -380,6 +390,7 @@ pub fn sample_host_metrics(mount_path: &str) -> io::Result<StorageMetrics> {
         0.0
     };
     let used_pct = (100.0 - free_pct).clamp(0.0, 100.0);
+    let (nvme_temp, nvme_ceiling) = read_host_nvme_temps_c();
     Ok(StorageMetrics {
         mount_path: mount_path.to_string(),
         device_id,
@@ -388,7 +399,8 @@ pub fn sample_host_metrics(mount_path: &str) -> io::Result<StorageMetrics> {
         used_pct,
         free_pct,
         io_psi: read_host_io_psi(),
-        nvme_max_temp_c: read_host_nvme_max_temp_c(),
+        nvme_max_temp_c: nvme_temp,
+        nvme_temp_ceiling_c: nvme_ceiling,
     })
 }
 
@@ -398,6 +410,13 @@ pub fn reserved_bytes_for_device(active_leases: &[StorageLeaseRecord], device_id
         .iter()
         .filter(|l| device_id == 0 || l.device_id == 0 || l.device_id == device_id)
         .fold(0u64, |acc, l| acc.saturating_add(l.estimated_write_bytes))
+}
+
+fn nvme_ceiling_c(policy: &StoragePolicy, metrics: &StorageMetrics) -> f64 {
+    policy
+        .max_nvme_temp_c
+        .or(metrics.nvme_temp_ceiling_c)
+        .unwrap_or(DEFAULT_MAX_NVME_TEMP_C)
 }
 
 /// Pure, deterministic, fail-closed storage admission gate with cumulative per-device
@@ -474,11 +493,10 @@ pub fn evaluate_admission_with_hysteresis(
     }
     if tripped_reason.is_none() {
         if let Some(temp_c) = metrics.nvme_max_temp_c {
-            if temp_c >= policy.max_nvme_temp_c {
+            let ceiling = nvme_ceiling_c(policy, metrics);
+            if temp_c >= ceiling {
                 tripped_reason = Some(format!(
-                    "ERR_STORAGE_THERMAL_DENIED: workload '{workload_id}' deferred — NVMe temperature {:.1}C >= ceiling {:.1}C",
-                    temp_c,
-                    policy.max_nvme_temp_c,
+                    "ERR_STORAGE_THERMAL_DENIED: workload '{workload_id}' deferred — NVMe composite {temp_c:.1}C >= warning threshold {ceiling:.1}C"
                 ));
             }
         }
@@ -497,7 +515,7 @@ pub fn evaluate_admission_with_hysteresis(
             .unwrap_or(true);
         let temp_cleared = metrics
             .nvme_max_temp_c
-            .map(|t| t < policy.clear_nvme_temp_c)
+            .map(|t| t < nvme_ceiling_c(policy, metrics) - NVME_CLEAR_MARGIN_C)
             .unwrap_or(true);
         if now_unix < cooldown_until_unix || !psi_cleared || !temp_cleared {
             return (
@@ -737,6 +755,7 @@ pub fn snapshot() -> Result<StorageAdmissionSnapshot, String> {
         ledger.cooldown_until_unix,
     );
     let reserved = reserved_bytes_for_device(&ledger.leases, metrics.device_id);
+    let nvme_ceiling = nvme_ceiling_c(&policy, &metrics);
     Ok(StorageAdmissionSnapshot {
         ledger_path: ledger_path.display().to_string(),
         admitted: check.is_ok(),
@@ -748,7 +767,7 @@ pub fn snapshot() -> Result<StorageAdmissionSnapshot, String> {
         protected_infra_reserve_bytes: policy.protected_infra_reserve_bytes,
         max_io_psi_full_avg10: policy.max_io_psi_full_avg10,
         max_io_psi_full_avg60: policy.max_io_psi_full_avg60,
-        max_nvme_temp_c: policy.max_nvme_temp_c,
+        max_nvme_temp_c: nvme_ceiling,
         max_concurrent_heavy_io_jobs: policy.max_concurrent_heavy_io_jobs,
         active_leases: ledger.leases,
     })
@@ -794,6 +813,7 @@ mod tests {
                 full_avg60: 2.8,
             }),
             nvme_max_temp_c: Some(48.0),
+            nvme_temp_ceiling_c: None,
         }
     }
 
@@ -928,5 +948,21 @@ mod tests {
         let (res, cd) = evaluate_admission_with_hysteresis(&m, &[], &StoragePolicy::default(), "cloud-build", 0, 2000, 0);
         assert!(res.unwrap_err().contains("ERR_STORAGE_THERMAL_DENIED"));
         assert_eq!(cd, 2060);
+    }
+
+    #[test]
+    fn drive_warning_threshold_is_the_ceiling() {
+        let mut m = healthy_metrics();
+        m.nvme_max_temp_c = Some(74.0);
+        m.nvme_temp_ceiling_c = Some(84.0);
+        let (res, _) = evaluate_admission_with_hysteresis(&m, &[], &StoragePolicy::default(), "cloud-build", 0, 2000, 0);
+        assert!(res.is_ok());
+        m.nvme_max_temp_c = Some(84.0);
+        let (res, _) = evaluate_admission_with_hysteresis(&m, &[], &StoragePolicy::default(), "cloud-build", 0, 2000, 0);
+        assert!(res.unwrap_err().contains("84.0C"));
+        let explicit = StoragePolicy { max_nvme_temp_c: Some(70.0), ..StoragePolicy::default() };
+        m.nvme_max_temp_c = Some(74.0);
+        let (res, _) = evaluate_admission_with_hysteresis(&m, &[], &explicit, "cloud-build", 0, 2000, 0);
+        assert!(res.is_err());
     }
 }
