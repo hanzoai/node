@@ -44,12 +44,14 @@ pub mod genesis;
 pub mod handler;
 pub mod header;
 pub mod mldsa;
+pub mod mlkem;
 pub mod poai;
 pub mod precompile;
 pub mod root;
 pub mod rules;
 pub mod state;
 pub mod trie;
+pub mod xwing;
 
 pub use block::{Built, Env, Invalid};
 pub use genesis::{Alloc, Genesis};

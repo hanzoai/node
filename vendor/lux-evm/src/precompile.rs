@@ -68,8 +68,10 @@ use revm::precompile::{PrecompileError, PrecompileId};
 use revm::primitives::{address, hardfork::SpecId, Address, Bytes, U256};
 
 use crate::mldsa;
+use crate::mlkem;
 use crate::poai;
 use crate::state::{Account, World};
+use crate::xwing;
 
 // revm's EIP-2537 operations, which sit at the addresses the final assignment
 // gives them. The modules below reuse this arithmetic and re-key and re-price
@@ -321,12 +323,10 @@ pub const MODULES: &[Module] = &[
     },
 ];
 
-/// The modules a chain turns on by a config key of its own and that no
-/// network's `upgrade.json` carries today: `mldsaConfig`, the ML-DSA verifier
-/// the Guardian calls. Served like [`MODULES`] where the chain has activated
-/// them, and nowhere else — a chain without the key has no code at the address,
-/// and a call there succeeds and returns nothing.
-pub const LATTICE: &[Module] = &[mldsa::MODULE];
+/// Post-quantum lattice and hybrid KEM modules (`mldsaConfig`, `mlkemConfig`,
+/// `xwingConfig`). Served like [`MODULES`] where the chain has activated them,
+/// and nowhere else — a chain without the key has no code at the address.
+pub const LATTICE: &[Module] = &[mldsa::MODULE, mlkem::MODULE, xwing::MODULE];
 
 /// The address `n` sits at: twenty bytes, big-endian, left-padded with zeros.
 const fn at(n: u16) -> Address {
@@ -585,7 +585,12 @@ impl Precompiles {
 ///
 /// The second half of the pair is the message to park for a refusal, which the
 /// caller can only write once it has stopped borrowing the input.
-fn serve(m: &Module, input: &[u8], limit: u64) -> (InterpreterResult, Option<String>) {
+fn serve(
+    m: &Module,
+    caller: Address,
+    input: &[u8],
+    limit: u64,
+) -> (InterpreterResult, Option<String>) {
     let mut gas = Gas::new(limit);
     if !gas.record_cost((m.gas)(input)) {
         // The offer was below the price, so nothing was charged and nothing
@@ -600,7 +605,14 @@ fn serve(m: &Module, input: &[u8], limit: u64) -> (InterpreterResult, Option<Str
             None,
         );
     }
-    match (m.run)(input) {
+    let res = if m.address == mlkem::ADDRESS {
+        mlkem::run_with_caller(caller, input)
+    } else if m.address == xwing::ADDRESS {
+        xwing::run_with_caller(caller, input)
+    } else {
+        (m.run)(input)
+    };
+    match res {
         Ok(output) => (
             InterpreterResult {
                 result: InstructionResult::Return,
@@ -632,6 +644,10 @@ struct JournalHost<'a, J: JournalTr> {
 
 impl<J: JournalTr> poai::Ledger for JournalHost<'_, J> {
     fn get(&mut self, who: Address, key: revm::primitives::B256) -> revm::primitives::B256 {
+        if let Err(e) = self.journal.load_account(who) {
+            self.fatal.get_or_insert_with(|| format!("{e:?}"));
+            return revm::primitives::B256::ZERO;
+        }
         match self.journal.sload(who, key.into()) {
             Ok(v) => revm::primitives::B256::from(v.data),
             Err(e) => {
@@ -642,6 +658,10 @@ impl<J: JournalTr> poai::Ledger for JournalHost<'_, J> {
     }
 
     fn set(&mut self, who: Address, key: revm::primitives::B256, value: revm::primitives::B256) {
+        if let Err(e) = self.journal.load_account(who) {
+            self.fatal.get_or_insert_with(|| format!("{e:?}"));
+            return;
+        }
         if let Err(e) = self.journal.sstore(who, key.into(), value.into()) {
             self.fatal.get_or_insert_with(|| format!("{e:?}"));
         }
@@ -710,11 +730,18 @@ fn serve_poai<CTX: ContextTr>(
             gas,
             output: Bytes::new(),
         },
-        Err(_) => InterpreterResult {
-            result: InstructionResult::PrecompileError,
-            gas,
-            output: Bytes::new(),
-        },
+        Err(e) => {
+            if context.journal().depth() == 1 {
+                context
+                    .local_mut()
+                    .set_precompile_error_context(format!("{}: {}", poai::CONFIG_KEY, e.name()));
+            }
+            InterpreterResult {
+                result: InstructionResult::PrecompileError,
+                gas,
+                output: Bytes::new(),
+            }
+        }
     })
 }
 
@@ -758,7 +785,7 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Precompiles {
                     }
                     CallInput::Bytes(b) => b.as_ref(),
                 };
-                serve(m, bytes, inputs.gas_limit)
+                serve(m, inputs.caller, bytes, inputs.gas_limit)
             };
             // Where revm parks a refusal's message, and on the same terms: the
             // top frame only, so a nested call cannot overwrite what the
@@ -1113,13 +1140,13 @@ mod tests {
             .iter()
             .find(|m| m.key == "bls12381G1AddConfig")
             .unwrap();
-        let (refused, why) = serve(m, &[0u8; 7], 1_000_000);
+        let (refused, why) = serve(m, Address::ZERO, &[0u8; 7], 1_000_000);
         assert_eq!(refused.result, InstructionResult::PrecompileError);
         assert_eq!(refused.gas.spent(), 375);
         assert!(refused.output.is_empty());
         assert!(why.unwrap().starts_with("bls12381G1AddConfig: "));
 
-        let (poor, why) = serve(m, &[0u8; 7], 374);
+        let (poor, why) = serve(m, Address::ZERO, &[0u8; 7], 374);
         assert_eq!(poor.result, InstructionResult::PrecompileOOG);
         assert_eq!(poor.gas.spent(), 0);
         assert!(why.is_none());

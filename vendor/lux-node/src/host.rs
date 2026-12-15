@@ -76,12 +76,35 @@ pub struct Host {
     listener: TcpListener,
     addr: SocketAddr,
     mesh: Mesh,
+    wire_v2: Option<WireV2Policy>,
+}
+
+#[derive(Clone)]
+struct WireV2Policy {
+    chain: [u8; pq::CHAIN_ID_LEN],
+    aead_seal: bool,
+    allow_legacy_v1: bool,
 }
 
 impl Host {
-    /// Bind the listener. A port of 0 is resolved here and reported by
-    /// [`Host::addr`]; the config keeps the request, the host reports the fact.
+    /// Bind the listener (legacy v1 validator mesh mode, backwards compatible).
     pub fn bind(cfg: Config) -> io::Result<Host> {
+        Self::bind_inner(cfg, None)
+    }
+
+    /// Bind the listener with canonical wire_v2 (LP-10602 v2 + explicit ChainID
+    /// domain binding + MsgGreeting negotiation + optional ChaCha20-Poly1305
+    /// AEAD frame sealing).
+    pub fn bind_wire_v2(
+        cfg: Config,
+        chain: [u8; pq::CHAIN_ID_LEN],
+        aead_seal: bool,
+        allow_legacy_v1: bool,
+    ) -> io::Result<Host> {
+        Self::bind_inner(cfg, Some(WireV2Policy { chain, aead_seal, allow_legacy_v1 }))
+    }
+
+    fn bind_inner(cfg: Config, wire_v2: Option<WireV2Policy>) -> io::Result<Host> {
         let listener = TcpListener::bind(cfg.bind)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -91,6 +114,7 @@ impl Host {
             listener,
             addr,
             mesh: Mesh::new(),
+            wire_v2,
         })
     }
 
@@ -179,16 +203,19 @@ impl Host {
             let _ = stream.set_nonblocking(false);
             // The accepting side does not know who is calling, so it learns
             // the peer's name from the key the peer signs with.
-            let Ok(session) = self.prove(&stream, pq::Role::Responder, None) else {
+            let Ok((who, sealer)) = self.prove(&stream, pq::Role::Responder, None) else {
                 continue;
             };
-            let who = session.peer;
             // A claim we were not waiting for: an unknown validator, or a
             // second connection from one we already hold.
             if !expect.remove(&who) {
                 continue;
             }
-            if self.mesh.add(who, stream).is_err() {
+            let added = match sealer {
+                Some(s) => self.mesh.add_sealed(who, stream, s),
+                None => self.mesh.add(who, stream),
+            };
+            if added.is_err() {
                 expect.insert(who); // put the slot back; a later pass may fill it
             }
         }
@@ -201,10 +228,13 @@ impl Host {
         };
         // We dialed a specific validator, and say so: the handshake refuses
         // anyone else, whatever they claim, because the name is the key.
-        if self.prove(&stream, pq::Role::Initiator, Some(who)).is_err() {
+        let Ok((_, sealer)) = self.prove(&stream, pq::Role::Initiator, Some(who)) else {
             return false;
+        };
+        match sealer {
+            Some(s) => self.mesh.add_sealed(who, stream, s).is_ok(),
+            None => self.mesh.add(who, stream).is_ok(),
         }
-        self.mesh.add(who, stream).is_ok()
     }
 
     /// Record this statement, sign it, and disseminate it.
@@ -313,13 +343,38 @@ impl Host {
         stream: &TcpStream,
         role: pq::Role,
         expect: Option<NodeId>,
-    ) -> Result<pq::Session, pq::Error> {
+    ) -> Result<(NodeId, Option<crate::wire_v2::Sealer>), pq::Error> {
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        let session =
-            pq::greet(&mut &*stream, &pq::Config::strict_pq(), &self.identity, role, expect)?;
+        let out = if let Some(policy) = &self.wire_v2 {
+            let mut opts = pq::GreetOptions::strict_pq_v2(policy.chain, Vec::new());
+            opts.allow_legacy_v1 = policy.allow_legacy_v1;
+            let flags = if policy.aead_seal {
+                crate::wire_v2::FLAG_AEAD_SEALED
+                    | crate::wire_v2::FLAG_SIGNED_PROPOSAL
+                    | crate::wire_v2::FLAG_LP0117_VOTE
+            } else {
+                crate::wire_v2::FLAG_SIGNED_PROPOSAL | crate::wire_v2::FLAG_LP0117_VOTE
+            };
+            let sess = crate::wire_v2::Session::open(
+                stream,
+                &opts,
+                &self.identity,
+                role,
+                expect,
+                flags,
+                crate::wire_v2::LINK_MAX,
+                policy.aead_seal,
+            )
+            .map_err(|e| pq::Error::Io(e.to_string()))?;
+            (sess.peer_node_id, sess.sealer)
+        } else {
+            let session =
+                pq::greet(&mut &*stream, &pq::Config::strict_pq(), &self.identity, role, expect)?;
+            (session.peer, None)
+        };
         stream.set_read_timeout(None)?;
-        Ok(session)
+        Ok(out)
     }
 }
 

@@ -97,6 +97,9 @@ const ANSWER: u8 = ASK | zap::RESPONSE_FLAG;
 /// include it. 58, beside the block, for the block's reasons.
 pub const TRANSACTION: u8 = 58;
 
+/// Wire v2 greeting / capability negotiation message type (`63`).
+pub const GREETING: u8 = crate::wire_v2::MSG_GREETING;
+
 /// A proposal, pushed to the validators that must vote on it and relayed by
 /// them: `version(1) ‖ height(u64) ‖ slot(u64) ‖ signature(3309) ‖ block`,
 /// big-endian. The signature is the proposer's ML-DSA-65 over
@@ -299,9 +302,9 @@ impl Seen {
 /// One connected validator.
 struct Peer {
     node: NodeId,
-    /// The write half. Held under a lock so two broadcasts cannot interleave
-    /// halfway through a frame.
-    out: Mutex<TcpStream>,
+    /// The write half (with optional wire_v2 AEAD sealer). Held under a lock so
+    /// two broadcasts cannot interleave halfway through a frame.
+    out: Mutex<(TcpStream, Option<crate::wire_v2::SendSealer>)>,
     /// A second handle on the same socket, used for nothing but shutdown, so
     /// eviction never waits on a broadcast that is stuck in a write.
     ctl: TcpStream,
@@ -455,9 +458,17 @@ impl Core {
         if !p.is_live() {
             return false;
         }
-        let sent = p.out.lock().map_err(|_| io::Error::other("peer lock")).and_then(|mut s| {
-            zap::write_frame(&mut *s, kind, payload)?;
-            s.flush()
+        let sent = p.out.lock().map_err(|_| io::Error::other("peer lock")).and_then(|mut guard| {
+            let (ref mut s, ref mut sealer) = *guard;
+            if let Some(sealer) = sealer.as_mut() {
+                sealer
+                    .write_sealed_frame(s, kind, payload)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+            } else {
+                zap::write_frame(&mut *s, kind, payload)?;
+                s.flush()?;
+            }
+            Ok(())
         });
         if sent.is_err() {
             // The socket will not take it. That peer is gone.
@@ -688,16 +699,42 @@ impl Mesh {
         got
     }
 
-    /// Take one connected peer, and start reading it.
+    /// Take one connected peer, and start reading it (plaintext ZAP framing).
     pub fn add(&self, node: NodeId, stream: TcpStream) -> io::Result<()> {
+        self.add_with_sealer(node, stream, None)
+    }
+
+    /// Take one connected peer with a negotiated wire_v2 AEAD sealer.
+    pub fn add_sealed(
+        &self,
+        node: NodeId,
+        stream: TcpStream,
+        sealer: crate::wire_v2::Sealer,
+    ) -> io::Result<()> {
+        self.add_with_sealer(node, stream, Some(sealer))
+    }
+
+    fn add_with_sealer(
+        &self,
+        node: NodeId,
+        stream: TcpStream,
+        sealer: Option<crate::wire_v2::Sealer>,
+    ) -> io::Result<()> {
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         stream.set_read_timeout(None)?;
         stream.set_nodelay(true)?;
         let rx = stream.try_clone()?;
         let ctl = stream.try_clone()?;
+        let (send_sealer, recv_sealer) = match sealer {
+            Some(s) => {
+                let (tx, rx_s) = s.split();
+                (Some(tx), Some(rx_s))
+            }
+            None => (None, None),
+        };
         let peer = Arc::new(Peer {
             node,
-            out: Mutex::new(stream),
+            out: Mutex::new((stream, send_sealer)),
             ctl,
             live: AtomicBool::new(true),
             awaiting: AtomicU64::new(NONE),
@@ -708,8 +745,13 @@ impl Mesh {
             reader: Mutex::new(None),
             writer: Mutex::new(None),
         });
-        let handle =
-            spawn_reader(Arc::clone(&peer), rx, Arc::clone(&self.core), self.reply.clone());
+        let handle = spawn_reader(
+            Arc::clone(&peer),
+            rx,
+            recv_sealer,
+            Arc::clone(&self.core),
+            self.reply.clone(),
+        );
         *peer.reader.lock().expect("reader slot") = Some(handle);
         let handle = spawn_writer(Arc::clone(&peer), Arc::clone(&self.core));
         *peer.writer.lock().expect("writer slot") = Some(handle);
@@ -857,11 +899,18 @@ fn spawn_writer(peer: Arc<Peer>, core: Arc<Core>) -> JoinHandle<()> {
 fn spawn_reader(
     peer: Arc<Peer>,
     mut rx: TcpStream,
+    mut recv_sealer: Option<crate::wire_v2::RecvSealer>,
     core: Arc<Core>,
     reply: Sender<(NodeId, Vec<u8>)>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || loop {
-        match zap::read_frame(&mut rx, LINK_MAX) {
+        let next_frame = match recv_sealer.as_mut() {
+            Some(sealer) => sealer
+                .read_sealed_frame(&mut rx, LINK_MAX)
+                .map_err(|e| io::Error::other(e.to_string())),
+            None => zap::read_frame(&mut rx, LINK_MAX),
+        };
+        match next_frame {
             // An answer, taken only if it answers the question awaited.
             Ok((ANSWER, payload)) => {
                 let Some(from) =

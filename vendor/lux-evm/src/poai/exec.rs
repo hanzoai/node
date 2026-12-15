@@ -20,6 +20,8 @@ use super::{selector, Error};
 
 /// `GasVerifyMLDSA`.
 pub const GAS_VERIFY_MLDSA: u64 = 3000;
+/// `GasComputeWorkId` (legacy `aiMiningConfig` pre-HIP-1479 BLAKE3 work-id).
+pub const GAS_COMPUTE_WORK_ID: u64 = 50;
 /// The flat, worst-case price of an attested entry point: the state writes and
 /// a quorum of up to the most attesters a config may pin.
 pub const GAS_ATTESTED: u64 = 60_000 + super::store::MAX_ATTESTERS as u64 * GAS_VERIFY_MLDSA;
@@ -84,6 +86,9 @@ pub fn run<H: Host>(
     let data = &input[4..];
     match selector {
         selector::VERIFY_MLDSA => verify_mldsa_call(data, gas),
+        selector::COMPUTE_WORK_ID if Store(h).get_u64(slot_of("cfg.chain", &[])) == 0 => {
+            compute_work_id_call(data, gas)
+        }
         selector::MINT => mint(h, data, gas, read_only),
         selector::CLAIMED => claimed(h, data, gas),
         selector::PARAMS => params(h, data, gas),
@@ -150,6 +155,22 @@ fn verify_mldsa_call(data: &[u8], gas: u64) -> Outcome {
     let mut out = vec![0u8; 32];
     out[31] = u8::from(verify_mldsa(pk, msg, sig));
     done(rem, out)
+}
+
+/// Legacy `computeWorkId(bytes32 deviceId, bytes32 nonce, uint64 chainId)` —
+/// `BLAKE3(deviceId || nonce || chainId_be)` for 50 gas when Proof-of-AI has
+/// not been configured in state (`cfg.chain == 0`), matching
+/// `luxfi/precompile/ai/module.go` delegating to `ai/legacy`.
+fn compute_work_id_call(data: &[u8], gas: u64) -> Outcome {
+    if gas < GAS_COMPUTE_WORK_ID {
+        return fail(0, Error::OutOfGas);
+    }
+    let rem = gas - GAS_COMPUTE_WORK_ID;
+    if data.len() < 72 {
+        return fail(rem, Error::Short);
+    }
+    let hash = blake3::hash(&data[..72]);
+    done(rem, hash.as_bytes().to_vec())
 }
 
 /// `mint(envelope) -> (user, provider)`.
@@ -572,5 +593,38 @@ fn apply_attesters<H: Host>(h: &mut H, input: &[u8], gas: u64, read_only: bool) 
     Outcome {
         result: r,
         gas: rem,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::hex;
+
+    #[test]
+    fn legacy_compute_work_id_matches_go_corpus() {
+        let mut payload = [0u8; 72];
+        for i in 0..32 {
+            payload[i] = i as u8;
+            payload[32 + i] = (0xff - i) as u8;
+        }
+        payload[64..72].copy_from_slice(&96369u64.to_be_bytes());
+        let out = compute_work_id_call(&payload, 1_000_000);
+        assert_eq!(out.gas, 1_000_000 - GAS_COMPUTE_WORK_ID);
+        assert_eq!(
+            out.result.unwrap(),
+            hex!("604248bb3ec9abe5e13097decd9ad4bddcec0dec1dbfc21f9488acd1e6b67740").to_vec()
+        );
+
+        payload[64..72].copy_from_slice(&200200u64.to_be_bytes());
+        let out2 = compute_work_id_call(&payload, 1_000_000);
+        assert_eq!(out2.gas, 1_000_000 - GAS_COMPUTE_WORK_ID);
+        assert_eq!(
+            out2.result.unwrap(),
+            hex!("8a96f24c2b46139a74050e1a1afea5a025d5f73c28b54c3f731c6adec061e24a").to_vec()
+        );
+
+        let oog = compute_work_id_call(&payload, GAS_COMPUTE_WORK_ID - 1);
+        assert_eq!(oog.result, Err(Error::OutOfGas));
     }
 }

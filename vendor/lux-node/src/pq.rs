@@ -56,9 +56,13 @@ use ml_kem::{
 };
 use sha3::digest::{core_api::CoreWrapper, ExtendableOutput, Update, XofReader};
 
-/// The protocol version byte. A peer that does not understand the version it
-/// receives stops before any lattice arithmetic runs.
-pub const PROTOCOL_VERSION: u8 = 0x01;
+/// The canonical LP-10602 v2 protocol version byte (3-message INIT -> RESP -> FINISH
+/// with RFC 5705 TLS channel binding). V1 (0x01) downgrade is refused by default.
+pub const PROTOCOL_VERSION: u8 = PROTOCOL_VERSION_V2;
+/// Explicit alias for retired LP-10602 v1 (2-message INIT -> RESP).
+pub const PROTOCOL_VERSION_V1: u8 = 0x01;
+/// Explicit alias for canonical LP-10602 v2.
+pub const PROTOCOL_VERSION_V2: u8 = 0x02;
 
 /// The canonical node id width.
 pub const NODE_ID_LEN: usize = 20;
@@ -80,11 +84,25 @@ pub const IDENTITY_SIGNATURE_LEN: usize = 3309;
 /// memory with — and the cap is checked before the buffer is allocated.
 pub const FRAME_MAX: usize = 16 * 1024;
 
-/// The FIPS 204 context an initiator signs under.
-pub const CONTEXT_INITIATOR: &[u8] = b"NODE_PQ_HANDSHAKE_V1/initiator";
+/// Retired LP-10602 v1 FIPS 204 signing contexts (opt-in legacy negotiation only).
+pub const CONTEXT_V1_INITIATOR: &[u8] = b"NODE_PQ_HANDSHAKE_V1/initiator";
+pub const CONTEXT_V1_RESPONDER: &[u8] = b"NODE_PQ_HANDSHAKE_V1/responder";
 
-/// The FIPS 204 context a responder signs under.
-pub const CONTEXT_RESPONDER: &[u8] = b"NODE_PQ_HANDSHAKE_V1/responder";
+/// The FIPS 204 contexts for canonical LP-10602 v2 (channel-bound 3-message handshake).
+pub const CONTEXT_V2_INITIATOR: &[u8] = b"NODE_PQ_HANDSHAKE_V2/initiator";
+pub const CONTEXT_V2_RESPONDER: &[u8] = b"NODE_PQ_HANDSHAKE_V2/responder";
+pub const CONTEXT_V2_FINISH: &[u8] = b"NODE_PQ_HANDSHAKE_V2/finish";
+
+/// Canonical FIPS 204 contexts (aliases for V2).
+pub const CONTEXT_INITIATOR: &[u8] = CONTEXT_V2_INITIATOR;
+pub const CONTEXT_RESPONDER: &[u8] = CONTEXT_V2_RESPONDER;
+pub const CONTEXT_FINISH: &[u8] = CONTEXT_V2_FINISH;
+
+/// RFC 5705 TLS 1.3 exporter label binding PQHandshake V2 to its transport.
+pub const TLS_EXPORTER_LABEL: &[u8] = b"EXPERIMENTAL lux pq handshake v2";
+
+/// Byte width of the RFC 5705 TLS 1.3 channel-binding exporter.
+pub const TLS_EXPORTER_LEN: usize = 32;
 
 /// The SP 800-185 customization the node id digest is taken under.
 const NODE_ID_DOMAIN: &[u8] = b"NODE_ID_V1";
@@ -205,12 +223,15 @@ impl core::fmt::Debug for Kem {
 ///
 /// One value per connection. The remote must advertise the same profile, the
 /// same chain and the same scheme, or the handshake stops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub profile: Profile,
     pub chain: [u8; CHAIN_ID_LEN],
     pub kem: Kem,
     pub forbid_classical_kem: bool,
+    /// RFC 5705 TLS 1.3 channel exporter bound into every V2 signature
+    /// (`msg ‖ u32BE(channel.len()) ‖ channel`).
+    pub channel: Vec<u8>,
 }
 
 impl Config {
@@ -227,7 +248,32 @@ impl Config {
             chain: [0u8; CHAIN_ID_LEN],
             kem: Kem::MLKEM768,
             forbid_classical_kem: true,
+            channel: Vec::new(),
         }
+    }
+
+    /// Strict-PQ configuration pinned to an explicit 32-byte ChainID domain
+    /// binding (for example HIP-1484's `p2pHandshakeDigest`).
+    pub fn for_chain(chain: [u8; CHAIN_ID_LEN]) -> Self {
+        Self {
+            profile: Profile::STRICT_PQ,
+            chain,
+            kem: Kem::MLKEM768,
+            forbid_classical_kem: true,
+            channel: Vec::new(),
+        }
+    }
+
+    /// Attach the RFC 5705 TLS 1.3 channel exporter for this connection.
+    pub fn with_channel(mut self, channel: Vec<u8>) -> Self {
+        self.channel = channel;
+        self
+    }
+
+    /// Append the length-prefixed TLS channel exporter to `msg`, matching Go's
+    /// `HandshakeConfig.channelBound`.
+    pub fn channel_bound(&self, msg: &[u8]) -> Vec<u8> {
+        channel_bound(msg, &self.channel)
     }
 
     /// Refuse a local configuration that could not produce a valid handshake,
@@ -263,7 +309,7 @@ pub enum Role {
 /// identity that changed every restart would be a new validator every restart.
 pub struct Identity {
     seed: Seed,
-    signing: ExpandedSigningKey<MlDsa65>,
+    signing: Box<ExpandedSigningKey<MlDsa65>>,
     public: Vec<u8>,
     node: NodeId,
 }
@@ -278,7 +324,7 @@ impl Identity {
 
     /// The identity a seed names.
     pub fn from_seed(seed: &Seed) -> Self {
-        let signing = ExpandedSigningKey::<MlDsa65>::from_seed(seed);
+        let signing = Box::new(ExpandedSigningKey::<MlDsa65>::from_seed(seed));
         let public = signing.verifying_key().encode().to_vec();
         Self { node: name(&public), seed: *seed, signing, public }
     }
@@ -643,33 +689,95 @@ impl From<io::Error> for Error {
     }
 }
 
-/// Perform the handshake over `link`.
-///
-/// `role` is the dial direction. `expect` is the identity we believe we
-/// dialed; an accepting side passes `None` because it does not know yet.
-pub fn greet<L: Read + Write>(
+/// Extended handshake options supporting explicit LP-10602 v2 (3-message,
+/// channel-bound) and opt-in legacy v1 negotiation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GreetOptions {
+    pub config: Config,
+    pub version: u8,
+    pub allow_legacy_v1: bool,
+    pub channel: Vec<u8>,
+}
+
+impl GreetOptions {
+    /// Canonical LP-10602 v2 strict-PQ handshake bound to `chain` and `channel`.
+    pub fn strict_pq_v2(chain: [u8; CHAIN_ID_LEN], channel: Vec<u8>) -> Self {
+        Self {
+            config: Config::for_chain(chain),
+            version: PROTOCOL_VERSION_V2,
+            allow_legacy_v1: false,
+            channel,
+        }
+    }
+
+    /// Legacy v1 strict-PQ handshake (preserved for backwards compatibility).
+    pub fn legacy_v1(chain: [u8; CHAIN_ID_LEN]) -> Self {
+        Self {
+            config: Config::for_chain(chain),
+            version: PROTOCOL_VERSION_V1,
+            allow_legacy_v1: true,
+            channel: Vec::new(),
+        }
+    }
+
+    fn version_allowed(&self, v: u8) -> bool {
+        if v == self.version {
+            return true;
+        }
+        v == PROTOCOL_VERSION_V1 && self.allow_legacy_v1
+    }
+
+    fn sign_input(&self, ver: u8, raw: &[u8], role: Role) -> (Vec<u8>, &'static [u8]) {
+        if ver == PROTOCOL_VERSION_V1 {
+            let ctx = match role {
+                Role::Initiator => CONTEXT_V1_INITIATOR,
+                Role::Responder => CONTEXT_V1_RESPONDER,
+            };
+            (raw.to_vec(), ctx)
+        } else {
+            let ctx = match role {
+                Role::Initiator => CONTEXT_V2_INITIATOR,
+                Role::Responder => CONTEXT_V2_RESPONDER,
+            };
+            (channel_bound(raw, &self.channel), ctx)
+        }
+    }
+}
+
+/// Bind `msg` to `channel` as `msg ‖ u32BE(channel.len()) ‖ channel`, matching
+/// Go's `HandshakeConfig.channelBound` byte for byte.
+pub fn channel_bound(msg: &[u8], channel: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(msg.len() + 4 + channel.len());
+    out.extend_from_slice(msg);
+    append_length_prefixed(&mut out, channel);
+    out
+}
+
+/// Perform the handshake over `link` with explicit LP-10602 v1/v2 version
+/// negotiation and optional TLS channel binding.
+pub fn greet_with<L: Read + Write>(
     link: &mut L,
-    cfg: &Config,
+    opts: &GreetOptions,
     me: &Identity,
     role: Role,
     expect: Option<NodeId>,
 ) -> Result<Session, Error> {
-    cfg.check()?;
+    opts.config.check()?;
+    if opts.version != PROTOCOL_VERSION_V1 && opts.version != PROTOCOL_VERSION_V2 {
+        return Err(Error::BadVersion(opts.version));
+    }
+    if opts.version == PROTOCOL_VERSION_V1 && !opts.allow_legacy_v1 {
+        return Err(Error::BadVersion(opts.version));
+    }
     let (peer_claimed, peer_key, secret) = match role {
-        Role::Initiator => initiate(link, cfg, me)?,
-        Role::Responder => respond(link, cfg, me)?,
+        Role::Initiator => initiate_with(link, opts, me)?,
+        Role::Responder => respond_with(link, opts, me)?,
     };
 
-    // THE NAME IS THE KEY. The signature proves the peer holds the key it
-    // sent; nothing so far ties that key to the name it claimed. Re-derive the
-    // name and require it, or a throwaway key could sign a validator's name.
     let derived = name(&peer_key);
     if derived != peer_claimed {
         return Err(Error::Impersonation { claimed: peer_claimed, derived });
     }
-    // A MIRROR IS NOT A PEER. A link to ourselves completes honestly and
-    // counts as a validator; the only thing that distinguishes it is that the
-    // far end holds our key.
     if peer_key == me.public() {
         return Err(Error::Reflected);
     }
@@ -681,18 +789,16 @@ pub fn greet<L: Read + Write>(
     Ok(Session { peer: derived, key: peer_key, secret })
 }
 
-/// Send INIT, read RESP, derive the key.
-fn initiate<L: Read + Write>(
+fn initiate_with<L: Read + Write>(
     link: &mut L,
-    cfg: &Config,
+    opts: &GreetOptions,
     me: &Identity,
 ) -> Result<(NodeId, Vec<u8>, [u8; AEAD_KEY_LEN]), Error> {
-    // A fresh KEM key per link. Reusing one would make every session with this
-    // node openable by whoever once opened any of them.
+    let cfg = &opts.config;
     let (secret, kem_key) = Ephemeral::generate(cfg.kem)?;
 
     let mut init = Init {
-        version: PROTOCOL_VERSION,
+        version: opts.version,
         profile: cfg.profile,
         chain: cfg.chain,
         kem: cfg.kem,
@@ -701,33 +807,41 @@ fn initiate<L: Read + Write>(
         kem_key,
         signature: Vec::new(),
     };
-    init.signature = me.sign(&init.prefix(), CONTEXT_INITIATOR)?;
+    let (init_input, init_ctx) = opts.sign_input(init.version, &init.prefix(), Role::Initiator);
+    init.signature = me.sign(&init_input, init_ctx)?;
     write_frame(link, &init.canonical())?;
 
     let resp = Resp::decode(&read_frame(link)?, cfg.kem)?;
-    check_resp(cfg, &init, &resp)?;
-    verify(&resp.identity_key, &resp.prefix(&init), CONTEXT_RESPONDER, &resp.signature)?;
+    check_resp_version(cfg, &init, &resp)?;
+    let (resp_input, resp_ctx) =
+        opts.sign_input(resp.version, &resp.prefix(&init), Role::Responder);
+    verify(&resp.identity_key, &resp_input, resp_ctx, &resp.signature)?;
 
     let shared = secret.decapsulate(&resp.kem_ciphertext)?;
-    let hash = hash_transcript(&bind_aead_transcript(&init, &resp));
+    let bound = bind_aead_transcript(&init, &resp);
+    if resp.version >= PROTOCOL_VERSION_V2 {
+        let finish_input = channel_bound(&bound, &opts.channel);
+        let finish_sig = me.sign(&finish_input, CONTEXT_V2_FINISH)?;
+        write_frame(link, &finish_sig)?;
+    }
+    let hash = hash_transcript(&bound);
     Ok((resp.node, resp.identity_key, derive_aead_key(cfg.kem, &shared, &hash)))
 }
 
-/// Read INIT, send RESP, derive the key.
-fn respond<L: Read + Write>(
+fn respond_with<L: Read + Write>(
     link: &mut L,
-    cfg: &Config,
+    opts: &GreetOptions,
     me: &Identity,
 ) -> Result<(NodeId, Vec<u8>, [u8; AEAD_KEY_LEN]), Error> {
+    let cfg = &opts.config;
     let init = Init::decode(&read_frame(link)?, cfg.kem)?;
-    // Every cheap check runs before the signature does, so a peer cannot spend
-    // this node's cycles on lattice arithmetic over a message it already lost.
-    check_init(cfg, &init)?;
-    verify(&init.identity_key, &init.prefix(), CONTEXT_INITIATOR, &init.signature)?;
+    check_init_version(opts, &init)?;
+    let (init_input, init_ctx) = opts.sign_input(init.version, &init.prefix(), Role::Initiator);
+    verify(&init.identity_key, &init_input, init_ctx, &init.signature)?;
 
     let (kem_ciphertext, shared) = encapsulate(cfg.kem, &init.kem_key)?;
     let mut resp = Resp {
-        version: PROTOCOL_VERSION,
+        version: init.version,
         profile: cfg.profile,
         chain: cfg.chain,
         kem: cfg.kem,
@@ -736,14 +850,109 @@ fn respond<L: Read + Write>(
         kem_ciphertext,
         signature: Vec::new(),
     };
-    resp.signature = me.sign(&resp.prefix(&init), CONTEXT_RESPONDER)?;
+    let (resp_input, resp_ctx) =
+        opts.sign_input(resp.version, &resp.prefix(&init), Role::Responder);
+    resp.signature = me.sign(&resp_input, resp_ctx)?;
     write_frame(link, &resp.canonical())?;
 
-    let hash = hash_transcript(&bind_aead_transcript(&init, &resp));
+    let bound = bind_aead_transcript(&init, &resp);
+    if init.version >= PROTOCOL_VERSION_V2 {
+        let finish_sig = read_frame(link)?;
+        if finish_sig.len() != IDENTITY_SIGNATURE_LEN {
+            return Err(Error::BadIdentity("the finish signature is not ML-DSA-65 wide"));
+        }
+        let finish_input = channel_bound(&bound, &opts.channel);
+        verify(&init.identity_key, &finish_input, CONTEXT_V2_FINISH, &finish_sig)?;
+    }
+    let hash = hash_transcript(&bound);
     Ok((init.node, init.identity_key, derive_aead_key(cfg.kem, &shared, &hash)))
 }
 
+fn check_init_version(opts: &GreetOptions, init: &Init) -> Result<(), Error> {
+    let cfg = &opts.config;
+    if !opts.version_allowed(init.version) {
+        return Err(Error::BadVersion(init.version));
+    }
+    if init.profile != cfg.profile {
+        return Err(Error::ProfileMismatch { want: cfg.profile, got: init.profile });
+    }
+    if init.chain != cfg.chain {
+        return Err(Error::ChainMismatch);
+    }
+    if cfg.forbid_classical_kem && init.kem.is_forbidden_in_pq_mode() {
+        return Err(Error::ClassicalKem(init.kem));
+    }
+    if init.kem != cfg.kem {
+        return Err(Error::KemScheme { want: cfg.kem, got: init.kem });
+    }
+    if init.node == [0u8; NODE_ID_LEN] {
+        return Err(Error::NodeIdZero);
+    }
+    if init.identity_key.len() != IDENTITY_KEY_LEN {
+        return Err(Error::BadIdentity("the identity key is not ML-DSA-65 wide"));
+    }
+    if Some(init.kem_key.len()) != init.kem.key_len() {
+        return Err(Error::KemScheme { want: cfg.kem, got: init.kem });
+    }
+    if init.signature.len() != IDENTITY_SIGNATURE_LEN {
+        return Err(Error::BadIdentity("the signature is not ML-DSA-65 wide"));
+    }
+    Ok(())
+}
+
+fn check_resp_version(cfg: &Config, init: &Init, resp: &Resp) -> Result<(), Error> {
+    if resp.version != init.version {
+        return Err(Error::BadVersion(resp.version));
+    }
+    if resp.profile != cfg.profile {
+        return Err(Error::ProfileMismatch { want: cfg.profile, got: resp.profile });
+    }
+    if resp.chain != cfg.chain {
+        return Err(Error::ChainMismatch);
+    }
+    if cfg.forbid_classical_kem && resp.kem.is_forbidden_in_pq_mode() {
+        return Err(Error::ClassicalKem(resp.kem));
+    }
+    if resp.kem != init.kem {
+        return Err(Error::KemScheme { want: init.kem, got: resp.kem });
+    }
+    if resp.node == [0u8; NODE_ID_LEN] {
+        return Err(Error::NodeIdZero);
+    }
+    if resp.identity_key.len() != IDENTITY_KEY_LEN {
+        return Err(Error::BadIdentity("the identity key is not ML-DSA-65 wide"));
+    }
+    if Some(resp.kem_ciphertext.len()) != resp.kem.ciphertext_len() {
+        return Err(Error::KemScheme { want: init.kem, got: resp.kem });
+    }
+    if resp.signature.len() != IDENTITY_SIGNATURE_LEN {
+        return Err(Error::BadIdentity("the signature is not ML-DSA-65 wide"));
+    }
+    Ok(())
+}
+
+/// Perform the canonical V2 (0x02) handshake over `link`.
+///
+/// Strictly refuses V1 (0x01) downgrade; binds every signature to `cfg.channel`
+/// and exchanges the 3rd `FINISH` frame.
+pub fn greet<L: Read + Write>(
+    link: &mut L,
+    cfg: &Config,
+    me: &Identity,
+    role: Role,
+    expect: Option<NodeId>,
+) -> Result<Session, Error> {
+    let opts = GreetOptions {
+        config: cfg.clone(),
+        version: PROTOCOL_VERSION_V2,
+        allow_legacy_v1: false,
+        channel: cfg.channel.clone(),
+    };
+    greet_with(link, &opts, me, role, expect)
+}
+
 /// Every cross-field rule an INIT has to satisfy.
+#[cfg(test)]
 fn check_init(cfg: &Config, init: &Init) -> Result<(), Error> {
     if init.version != PROTOCOL_VERSION {
         return Err(Error::BadVersion(init.version));
@@ -777,6 +986,7 @@ fn check_init(cfg: &Config, init: &Init) -> Result<(), Error> {
 
 /// Every cross-field rule a RESP has to satisfy, including the one that stops
 /// a responder answering with a weaker scheme than was offered.
+#[cfg(test)]
 fn check_resp(cfg: &Config, init: &Init, resp: &Resp) -> Result<(), Error> {
     if resp.version != PROTOCOL_VERSION {
         return Err(Error::BadVersion(resp.version));
@@ -1007,6 +1217,11 @@ fn right_encode(x: u64) -> Vec<u8> {
 }
 
 /// cSHAKE256 with a function name, per SP 800-185.
+pub fn cshake256_xof(function: &[u8], customization: &[u8], input: &[u8], out: &mut [u8]) {
+    cshake256(function, customization, input, out);
+}
+
+/// cSHAKE256 with a function name, per SP 800-185.
 fn cshake256(function: &[u8], customization: &[u8], input: &[u8], out: &mut [u8]) {
     let mut h = CoreWrapper::from_core(sha3::CShake256Core::new_with_function_name(
         function,
@@ -1182,7 +1397,7 @@ mod tests {
                 signature: Vec::new(),
             };
             init.signature = impostor
-                .sign(&init.prefix(), CONTEXT_INITIATOR)
+                .sign(&cfg.channel_bound(&init.prefix()), CONTEXT_INITIATOR)
                 .expect("the impostor can sign, just not as the victim");
             let _ = write_frame(&mut s, &init.canonical());
             // Held open until the responder lets go. Hanging up after a fixed
@@ -1222,8 +1437,17 @@ mod tests {
                 kem_key,
                 signature: Vec::new(),
             };
-            init.signature = liar.sign(&init.prefix(), CONTEXT_INITIATOR).expect("sign");
+            init.signature =
+                liar.sign(&cfg.channel_bound(&init.prefix()), CONTEXT_INITIATOR).expect("sign");
             let _ = write_frame(&mut s, &init.canonical());
+            if let Ok(resp_bytes) = read_frame(&mut s) {
+                if let Ok(resp) = Resp::decode(&resp_bytes, cfg.kem) {
+                    let bound = bind_aead_transcript(&init, &resp);
+                    let finish =
+                        liar.sign(&cfg.channel_bound(&bound), CONTEXT_FINISH).expect("finish");
+                    let _ = write_frame(&mut s, &finish);
+                }
+            }
             // Held open until the responder lets go. Hanging up after a fixed
             // wait races the refusal under test: a responder slower than the
             // wait writes into a closed socket and reports a broken pipe.
@@ -1262,7 +1486,7 @@ mod tests {
     fn ml_kem_1024_is_a_handshake_this_node_can_run() {
         let mut wide = Config::strict_pq();
         wide.kem = Kem::MLKEM1024;
-        let (mine, theirs, an, bn) = run_with(wide, wide);
+        let (mine, theirs, an, bn) = run_with(wide.clone(), wide);
         let mine = mine.expect("the dialer completes");
         let theirs = theirs.expect("the accepter completes");
         assert_eq!(mine.peer, bn);
@@ -1327,9 +1551,10 @@ mod tests {
 
     #[test]
     fn a_protocol_version_this_node_does_not_speak_stops_the_handshake() {
+        // V1 (0x01) downgrade MUST be refused before any lattice arithmetic runs.
         let cfg = Config::strict_pq();
-        let init = Init {
-            version: 0x02,
+        let v1_init = Init {
+            version: 0x01,
             profile: cfg.profile,
             chain: cfg.chain,
             kem: cfg.kem,
@@ -1338,7 +1563,90 @@ mod tests {
             kem_key: vec![0u8; 1184],
             signature: vec![0u8; IDENTITY_SIGNATURE_LEN],
         };
-        assert!(matches!(check_init(&cfg, &init), Err(Error::BadVersion(2))));
+        assert!(matches!(check_init(&cfg, &v1_init), Err(Error::BadVersion(0x01))));
+
+        let v2_init = Init { version: PROTOCOL_VERSION, ..v1_init.clone() };
+        let v1_resp = Resp {
+            version: 0x01,
+            profile: cfg.profile,
+            chain: cfg.chain,
+            kem: cfg.kem,
+            node: [2u8; NODE_ID_LEN],
+            identity_key: vec![0u8; IDENTITY_KEY_LEN],
+            kem_ciphertext: vec![0u8; 1088],
+            signature: vec![0u8; IDENTITY_SIGNATURE_LEN],
+        };
+        assert!(matches!(check_resp(&cfg, &v2_init, &v1_resp), Err(Error::BadVersion(0x01))));
+
+        let honest = Identity::generate().expect("identity");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).expect("dial");
+            let _ = write_frame(&mut s, &v1_init.canonical());
+            let _ = std::io::copy(&mut s, &mut std::io::sink());
+        });
+        let (mut s, _) = listener.accept().expect("accept");
+        let refused = greet(&mut s, &cfg, &honest, Role::Responder, None)
+            .expect_err("V1 downgrade must be refused");
+        assert!(matches!(refused, Error::BadVersion(0x01)), "{refused}");
+    }
+
+    #[test]
+    fn tls_channel_binding_must_match_on_both_sides() {
+        let same = Config::strict_pq().with_channel(vec![0x42u8; TLS_EXPORTER_LEN]);
+        let (mine, theirs, an, bn) = run_with(same.clone(), same);
+        let mine = mine.expect("matching channel completes on initiator");
+        let theirs = theirs.expect("matching channel completes on responder");
+        assert_eq!(mine.peer, bn);
+        assert_eq!(theirs.peer, an);
+        assert_eq!(mine.secret, theirs.secret);
+
+        let ch_a = Config::strict_pq().with_channel(vec![0x42u8; TLS_EXPORTER_LEN]);
+        let ch_b = Config::strict_pq().with_channel(vec![0x43u8; TLS_EXPORTER_LEN]);
+        let (_, accepter, _, _) = run_with(ch_a, ch_b);
+        assert!(matches!(accepter, Err(Error::Unproven)), "{accepter:?}");
+    }
+
+    #[test]
+    fn a_corrupted_finish_frame_is_refused() {
+        let a = Identity::generate().expect("identity");
+        let b = Identity::generate().expect("identity");
+        let cfg = Config::strict_pq().with_channel(vec![0x77u8; TLS_EXPORTER_LEN]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let cfg_clone = cfg.clone();
+        std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).expect("dial");
+            let (_secret, kem_key) = Ephemeral::generate(Kem::MLKEM768).expect("kem");
+            let mut init = Init {
+                version: PROTOCOL_VERSION,
+                profile: cfg_clone.profile,
+                chain: cfg_clone.chain,
+                kem: cfg_clone.kem,
+                node: a.node(),
+                identity_key: a.public().to_vec(),
+                kem_key,
+                signature: Vec::new(),
+            };
+            init.signature =
+                a.sign(&cfg_clone.channel_bound(&init.prefix()), CONTEXT_INITIATOR).expect("sign");
+            let _ = write_frame(&mut s, &init.canonical());
+            let resp_bytes = read_frame(&mut s).expect("resp");
+            let resp = Resp::decode(&resp_bytes, cfg_clone.kem).expect("decode resp");
+            let bound = bind_aead_transcript(&init, &resp);
+            let mut finish =
+                a.sign(&cfg_clone.channel_bound(&bound), CONTEXT_FINISH).expect("finish");
+            finish[0] ^= 0x01;
+            let _ = write_frame(&mut s, &finish);
+            let _ = std::io::copy(&mut s, &mut std::io::sink());
+        });
+
+        let (mut s, _) = listener.accept().expect("accept");
+        let refused = greet(&mut s, &cfg, &b, Role::Responder, None)
+            .expect_err("corrupted FINISH must be refused");
+        assert!(matches!(refused, Error::Unproven), "{refused}");
     }
 
     #[test]
@@ -1443,6 +1751,10 @@ mod tests {
         assert!(verify(me.public(), b"transcript", CONTEXT_INITIATOR, &sig).is_ok());
         assert!(matches!(
             verify(me.public(), b"transcript", CONTEXT_RESPONDER, &sig),
+            Err(Error::Unproven)
+        ));
+        assert!(matches!(
+            verify(me.public(), b"transcript", CONTEXT_FINISH, &sig),
             Err(Error::Unproven)
         ));
     }
