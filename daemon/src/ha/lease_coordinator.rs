@@ -27,6 +27,7 @@
 //! grant on the new primary. Takeover is off by default for both domains.
 
 use crate::ha::backend::{BackendError, StorageBackend};
+use crate::ha::state_ledger::{StateLedger, StateLedgerEntry};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::PathBuf;
@@ -40,10 +41,16 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 pub const CANONICAL_PG_WRITER_KEY: &str = "/hanzo/ha/pg/writer";
 pub const CANONICAL_KV_MASTER_KEY: &str = "/hanzo/ha/kv/master";
+pub const CANONICAL_S3_LEADER_KEY: &str = "/hanzo/ha/s3/leader";
+pub const CANONICAL_DATASTORE_LEADER_KEY: &str = "/hanzo/ha/datastore/leader";
+pub const CANONICAL_BASE_LEADER_KEY: &str = "/hanzo/ha/base/leader";
+pub const CANONICAL_CLOUD_LEADER_KEY: &str = "/hanzo/ha/cloud/leader";
+pub const CANONICAL_CHAIN_LEADER_KEY: &str = "/hanzo/ha/chain/leader";
 
-pub const DEFAULT_LEASE_TTL_SECS: u64 = 15;
-pub const DEFAULT_RENEW_INTERVAL_SECS: u64 = 4;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_LEASE_TTL_SECS: u64 = 30;
+pub const DEFAULT_RENEW_INTERVAL_SECS: u64 = 5;
+pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 4;
+const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// What this node's local writer is, as verified just now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -65,10 +72,19 @@ pub enum Probe {
         addr: String,
         password_file: Option<PathBuf>,
     },
+    /// HTTP health probe (`GET <url>`). A 2xx response verifies authority
+    /// (`Primary`), any non-2xx HTTP status fails closed (`NotPrimary`), and
+    /// transport/timeout errors yield `Unreachable`.
+    Http { url: String },
 }
 
 impl Probe {
     pub async fn verify(&self) -> Verdict {
+        self.verify_with_timeout(Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS))
+            .await
+    }
+
+    pub async fn verify_with_timeout(&self, timeout: Duration) -> Verdict {
         let fut = async {
             match self {
                 Probe::Pg { conninfo_file } => verify_pg(conninfo_file).await,
@@ -76,12 +92,27 @@ impl Probe {
                     addr,
                     password_file,
                 } => verify_kv(addr, password_file.as_deref()).await,
+                Probe::Http { url } => verify_http(url, timeout).await,
             }
         };
-        tokio::time::timeout(PROBE_TIMEOUT, fut)
+        tokio::time::timeout(timeout, fut)
             .await
             .unwrap_or(Verdict::Unreachable)
     }
+}
+
+async fn verify_http(url: &str, timeout: Duration) -> Verdict {
+    let url = url.to_string();
+    tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+        match agent.get(&url).call() {
+            Ok(resp) if (200..300).contains(&resp.status()) => Verdict::Primary,
+            Ok(_) | Err(ureq::Error::Status(_, _)) => Verdict::NotPrimary,
+            Err(ureq::Error::Transport(_)) => Verdict::Unreachable,
+        }
+    })
+    .await
+    .unwrap_or(Verdict::Unreachable)
 }
 
 async fn verify_pg(conninfo_file: &std::path::Path) -> Verdict {
@@ -150,7 +181,8 @@ async fn verify_kv(addr: &str, password_file: Option<&std::path::Path>) -> Verdi
 /// One writer-authority domain this node may hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Domain {
-    /// `pg` or `kv`; the name `POST /v1/ha/grant` takes.
+    /// Canonical service domain (`pg`, `kv`, `s3`, `datastore`, `base`, `cloud`,
+    /// `chain`); the name `POST /v1/ha/grant` takes.
     pub name: &'static str,
     pub key: &'static str,
     /// The address published in the lease: where ingress sends writers.
@@ -168,6 +200,7 @@ pub struct LeaseCoordinatorConfig {
     pub domains: Vec<Domain>,
     pub lease_ttl: Duration,
     pub renew_interval: Duration,
+    pub probe_timeout: Duration,
 }
 
 fn flag(v: Option<String>) -> bool {
@@ -187,12 +220,91 @@ fn host_port(name: &str, v: &str) -> Result<String, String> {
     }
 }
 
+fn health_url(name: &str, v: &str) -> Result<String, String> {
+    let v = v.trim();
+    let rest = v
+        .strip_prefix("http://")
+        .or_else(|| v.strip_prefix("https://"));
+    match rest {
+        Some(r) if !r.is_empty() && !r.starts_with('/') && !r.bytes().any(|b| b.is_ascii_whitespace()) => {
+            Ok(v.to_string())
+        }
+        _ => Err(format!("{name}={v:?} must be an http:// or https:// URL")),
+    }
+}
+
+fn parse_positive_secs(name: &str, raw: Option<String>, default: u64) -> Result<u64, String> {
+    match raw {
+        None => Ok(default),
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(format!("{name}={v:?} must be a positive integer (seconds)")),
+        },
+    }
+}
+
+struct HttpDomainSpec {
+    name: &'static str,
+    key: &'static str,
+    default_port: u16,
+    addr_env: &'static str,
+    health_env: &'static str,
+    takeover_env: &'static str,
+}
+
+const HTTP_DOMAINS: &[HttpDomainSpec] = &[
+    HttpDomainSpec {
+        name: "s3",
+        key: CANONICAL_S3_LEADER_KEY,
+        default_port: 9000,
+        addr_env: "HANZO_HA_S3_ADDR",
+        health_env: "HANZO_HA_S3_HEALTH_URL",
+        takeover_env: "HANZO_HA_S3_TAKEOVER",
+    },
+    HttpDomainSpec {
+        name: "datastore",
+        key: CANONICAL_DATASTORE_LEADER_KEY,
+        default_port: 8123,
+        addr_env: "HANZO_HA_DATASTORE_ADDR",
+        health_env: "HANZO_HA_DATASTORE_HEALTH_URL",
+        takeover_env: "HANZO_HA_DATASTORE_TAKEOVER",
+    },
+    HttpDomainSpec {
+        name: "base",
+        key: CANONICAL_BASE_LEADER_KEY,
+        default_port: 8090,
+        addr_env: "HANZO_HA_BASE_ADDR",
+        health_env: "HANZO_HA_BASE_HEALTH_URL",
+        takeover_env: "HANZO_HA_BASE_TAKEOVER",
+    },
+    HttpDomainSpec {
+        name: "cloud",
+        key: CANONICAL_CLOUD_LEADER_KEY,
+        default_port: 8000,
+        addr_env: "HANZO_HA_CLOUD_ADDR",
+        health_env: "HANZO_HA_CLOUD_HEALTH_URL",
+        takeover_env: "HANZO_HA_CLOUD_TAKEOVER",
+    },
+    HttpDomainSpec {
+        name: "chain",
+        key: CANONICAL_CHAIN_LEADER_KEY,
+        default_port: 9650,
+        addr_env: "HANZO_HA_CHAIN_ADDR",
+        health_env: "HANZO_HA_CHAIN_HEALTH_URL",
+        takeover_env: "HANZO_HA_CHAIN_TAKEOVER",
+    },
+];
+
 impl LeaseCoordinatorConfig {
     /// Topology comes from configuration, never from built-in addresses:
-    /// `HANZO_HA_PG_ADDR` + `HANZO_HA_PG_CONNINFO_FILE` enable the SQL writer
-    /// domain, `HANZO_HA_KV_ADDR` (+ optional `HANZO_HA_KV_PROBE_ADDR`,
-    /// `HANZO_HA_KV_PASSWORD_FILE`) the KV domain; `HANZO_HA_{PG,KV}_TAKEOVER`
-    /// opt in to automatic takeover. `members` are the quorum's member ids
+    /// - `pg`: `HANZO_HA_PG_ADDR` + `HANZO_HA_PG_CONNINFO_FILE` (+ `HANZO_HA_PG_TAKEOVER`)
+    /// - `kv`: `HANZO_HA_KV_ADDR` (+ `HANZO_HA_KV_PROBE_ADDR`, `HANZO_HA_KV_PASSWORD_FILE`, `HANZO_HA_KV_TAKEOVER`)
+    /// - `s3`, `datastore`, `base`, `cloud`, `chain`: `HANZO_HA_<SVC>_ADDR` +
+    ///   `HANZO_HA_<SVC>_HEALTH_URL` (+ `HANZO_HA_<SVC>_TAKEOVER`)
+    ///
+    /// Timing is configurable via `HANZO_HA_LEASE_TTL_SECS` (default 30),
+    /// `HANZO_HA_RENEW_INTERVAL_SECS` (default 5), and `HANZO_HA_PROBE_TIMEOUT_SECS`
+    /// (default 4), with `renew < ttl / 2`. `members` are the quorum's member ids
     /// (empty for a single node); this node must be one of them.
     ///
     /// `Ok(None)` when no domain is configured.
@@ -202,6 +314,29 @@ impl LeaseCoordinatorConfig {
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<Self>, String> {
         let get = |k: &str| env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+
+        let ttl_raw = get("HANZO_HA_LEASE_TTL_SECS");
+        let renew_raw = get("HANZO_HA_RENEW_INTERVAL_SECS");
+        let probe_raw = get("HANZO_HA_PROBE_TIMEOUT_SECS");
+
+        let lease_ttl_secs = parse_positive_secs("HANZO_HA_LEASE_TTL_SECS", ttl_raw, DEFAULT_LEASE_TTL_SECS)?;
+        let renew_interval_secs = parse_positive_secs(
+            "HANZO_HA_RENEW_INTERVAL_SECS",
+            renew_raw,
+            DEFAULT_RENEW_INTERVAL_SECS,
+        )?;
+        let probe_timeout_secs = parse_positive_secs(
+            "HANZO_HA_PROBE_TIMEOUT_SECS",
+            probe_raw,
+            DEFAULT_PROBE_TIMEOUT_SECS,
+        )?;
+        if renew_interval_secs >= lease_ttl_secs / 2 {
+            return Err(format!(
+                "HANZO_HA_RENEW_INTERVAL_SECS ({renew_interval_secs}) must be < HANZO_HA_LEASE_TTL_SECS / 2 ({})",
+                lease_ttl_secs / 2
+            ));
+        }
+
         let mut domains = Vec::new();
 
         match (get("HANZO_HA_PG_ADDR"), get("HANZO_HA_PG_CONNINFO_FILE")) {
@@ -242,6 +377,28 @@ impl LeaseCoordinatorConfig {
             });
         }
 
+        for spec in HTTP_DOMAINS {
+            match (get(spec.addr_env), get(spec.health_env)) {
+                (Some(addr), Some(url)) => domains.push(Domain {
+                    name: spec.name,
+                    key: spec.key,
+                    addr: host_port(spec.addr_env, &addr)?,
+                    default_port: spec.default_port,
+                    probe: Probe::Http {
+                        url: health_url(spec.health_env, &url)?,
+                    },
+                    takeover: flag(get(spec.takeover_env)),
+                }),
+                (None, None) => {}
+                _ => {
+                    return Err(format!(
+                        "{} and {} must be set together",
+                        spec.addr_env, spec.health_env
+                    ))
+                }
+            }
+        }
+
         if domains.is_empty() {
             return Ok(None);
         }
@@ -254,8 +411,9 @@ impl LeaseCoordinatorConfig {
         Ok(Some(Self {
             node_id: node_id.to_string(),
             domains,
-            lease_ttl: Duration::from_secs(DEFAULT_LEASE_TTL_SECS),
-            renew_interval: Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS),
+            lease_ttl: Duration::from_secs(lease_ttl_secs),
+            renew_interval: Duration::from_secs(renew_interval_secs),
+            probe_timeout: Duration::from_secs(probe_timeout_secs),
         }))
     }
 }
@@ -311,6 +469,11 @@ pub struct Decision {
 
 type Verifier = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Verdict> + Send>> + Send + Sync>;
 
+struct ElectorState {
+    high_water: u64,
+    last_recorded: Option<(Outcome, u64)>,
+}
+
 /// The fenced writer-lease state machine for one domain on this node.
 pub struct Elector {
     node_id: String,
@@ -318,9 +481,9 @@ pub struct Elector {
     lease_ttl: Duration,
     renew_interval: Duration,
     verify: Verifier,
-    /// Highest epoch observed; held across a whole step so a reconcile and a
-    /// grant on this node never interleave.
-    high_water: AsyncMutex<u64>,
+    /// Highest epoch observed and last ledgered transition; held across a whole
+    /// step so a reconcile and a grant on this node never interleave.
+    state: AsyncMutex<ElectorState>,
 }
 
 enum Read {
@@ -332,9 +495,10 @@ enum Read {
 impl Elector {
     pub fn new(cfg: &LeaseCoordinatorConfig, domain: Domain) -> Self {
         let probe = domain.probe.clone();
+        let probe_timeout = cfg.probe_timeout;
         let verify: Verifier = Arc::new(move || {
             let p = probe.clone();
-            Box::pin(async move { p.verify().await })
+            Box::pin(async move { p.verify_with_timeout(probe_timeout).await })
         });
         Self::with_verifier(cfg, domain, verify)
     }
@@ -346,12 +510,95 @@ impl Elector {
             lease_ttl: cfg.lease_ttl,
             renew_interval: cfg.renew_interval,
             verify,
-            high_water: AsyncMutex::new(0),
+            state: AsyncMutex::new(ElectorState {
+                high_water: 0,
+                last_recorded: None,
+            }),
         }
     }
 
     pub fn domain(&self) -> &Domain {
         &self.domain
+    }
+
+    /// Verify the local service once, retrying once after 250ms on a transient
+    /// `Verdict::Unreachable` (e.g. brief CPU/IO stall under load).
+    /// NEVER retries `Verdict::NotPrimary` — fails closed immediately.
+    async fn verify_local(&self) -> Verdict {
+        match (self.verify)().await {
+            Verdict::Primary => Verdict::Primary,
+            Verdict::NotPrimary => Verdict::NotPrimary,
+            Verdict::Unreachable => {
+                tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
+                (self.verify)().await
+            }
+        }
+    }
+
+    fn ledger_action(outcome: Outcome) -> Option<&'static str> {
+        match outcome {
+            Outcome::Granted => Some("grant"),
+            Outcome::Reacquired => Some("reacquire"),
+            Outcome::TookOver => Some("takeover"),
+            Outcome::Withheld => Some("withheld"),
+            Outcome::Expired => Some("expired"),
+            _ => None,
+        }
+    }
+
+    async fn record_ledger_transition(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        state: &mut ElectorState,
+        now: SystemTime,
+        outcome: Outcome,
+        lease: &HaWriterLease,
+        quorum_revision: i64,
+        detail: &str,
+    ) {
+        let Some(action) = Self::ledger_action(outcome) else {
+            return;
+        };
+        if matches!(outcome, Outcome::Withheld | Outcome::Expired)
+            && state.last_recorded == Some((outcome, lease.epoch))
+        {
+            return;
+        }
+        let bstat = backend.status();
+        let entry = StateLedgerEntry {
+            timestamp_ms: now
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            node_id: self.node_id.clone(),
+            domain: self.domain.name.to_string(),
+            key: self.domain.key.to_string(),
+            action: action.to_string(),
+            epoch: lease.epoch,
+            owner: lease.node.clone(),
+            addr: lease.effective_addr(self.domain.default_port),
+            quorum_term: bstat.term,
+            quorum_revision: if quorum_revision > 0 {
+                quorum_revision
+            } else {
+                bstat.current_revision
+            },
+            detail: detail.to_string(),
+        };
+        match StateLedger::append(backend, entry).await {
+            Ok(_) => {
+                state.last_recorded = Some((outcome, lease.epoch));
+            }
+            Err(e) => {
+                crate::proc::rate_limited_eprintln(
+                    "ha.state_ledger",
+                    &format!(
+                        "hanzod ha state ledger append failed ({}/{action} epoch={}): {e}",
+                        self.domain.name, lease.epoch
+                    ),
+                );
+            }
+        }
     }
 
     fn decide(&self, outcome: Outcome, lease: Option<HaWriterLease>, detail: String) -> Decision {
@@ -402,7 +649,8 @@ impl Elector {
     async fn swap(
         &self,
         backend: &Arc<dyn StorageBackend>,
-        high_water: &mut u64,
+        state: &mut ElectorState,
+        now: SystemTime,
         rev: Option<i64>,
         next: HaWriterLease,
         won: Outcome,
@@ -413,18 +661,20 @@ impl Elector {
         };
         let result = match rev {
             None => match backend.create(self.domain.key, payload, 0).await {
-                Ok(_) => Ok(true),
-                Err(BackendError::KeyExists) => Ok(false),
+                Ok(new_rev) => Ok(Some(new_rev)),
+                Err(BackendError::KeyExists) => Ok(None),
                 Err(e) => Err(e),
             },
             Some(rev) => backend
                 .update(self.domain.key, payload, rev, 0)
                 .await
-                .map(|(_, _, ok)| ok),
+                .map(|(new_rev, _, ok)| if ok { Some(new_rev) } else { None }),
         };
         match result {
-            Ok(true) => {
-                *high_water = (*high_water).max(next.epoch);
+            Ok(Some(committed_rev)) => {
+                state.high_water = state.high_water.max(next.epoch);
+                self.record_ledger_transition(backend, state, now, won, &next, committed_rev, "")
+                    .await;
                 Decision {
                     domain: self.domain.name,
                     outcome: won,
@@ -433,7 +683,7 @@ impl Elector {
                     detail: String::new(),
                 }
             }
-            Ok(false) => self.decide(
+            Ok(None) => self.decide(
                 Outcome::Lost,
                 None,
                 "the record changed first; re-read next step".into(),
@@ -444,27 +694,37 @@ impl Elector {
 
     /// One step of the loop. Never creates a missing lease.
     pub async fn reconcile(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
-        let mut hw = self.high_water.lock().await;
+        let mut st = self.state.lock().await;
         let (rev, lease) = match self.read(backend).await {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
             Ok(Read::Absent) => return self.decide(Outcome::NoGrant, None, String::new()),
             Ok(Read::Invalid(why)) => return self.decide(Outcome::InvalidGrant, None, why),
             Ok(Read::Valid(rev, lease)) => (rev, lease),
         };
-        if lease.epoch < *hw {
-            let detail = format!("epoch {} below high water {}", lease.epoch, *hw);
+        if lease.epoch < st.high_water {
+            let detail = format!("epoch {} below high water {}", lease.epoch, st.high_water);
             return self.decide(Outcome::StaleRead, Some(lease), detail);
         }
-        *hw = lease.epoch;
+        st.high_water = lease.epoch;
         let mine = lease.node == self.node_id;
 
         if !lease.is_expired(now) {
             if !mine {
                 return self.decide(Outcome::Follower, Some(lease), String::new());
             }
-            let verdict = (self.verify)().await;
+            let verdict = self.verify_local().await;
             if verdict != Verdict::Primary {
                 let detail = format!("local writer is {verdict:?}; letting the lease expire");
+                self.record_ledger_transition(
+                    backend,
+                    &mut st,
+                    now,
+                    Outcome::Withheld,
+                    &lease,
+                    rev,
+                    &detail,
+                )
+                .await;
                 return self.decide(Outcome::Withheld, Some(lease), detail);
             }
             let published = lease.effective_addr(self.domain.default_port);
@@ -473,6 +733,16 @@ impl Elector {
                     "lease names {published}, this node serves {}; a new address needs a new epoch",
                     self.domain.addr
                 );
+                self.record_ledger_transition(
+                    backend,
+                    &mut st,
+                    now,
+                    Outcome::Withheld,
+                    &lease,
+                    rev,
+                    &detail,
+                )
+                .await;
                 return self.decide(Outcome::Withheld, Some(lease), detail);
             }
             let updated = parse_rfc3339_utc(&lease.updated_at).unwrap_or(UNIX_EPOCH);
@@ -491,22 +761,38 @@ impl Elector {
                 };
             }
             let next = self.mint(lease.epoch, now);
-            return self.swap(backend, &mut hw, Some(rev), next, Outcome::Renewed).await;
+            return self
+                .swap(backend, &mut st, now, Some(rev), next, Outcome::Renewed)
+                .await;
         }
 
-        let verdict = (self.verify)().await;
+        let verdict = self.verify_local().await;
         if verdict != Verdict::Primary {
             let detail = format!("local writer is {verdict:?}");
+            self.record_ledger_transition(
+                backend,
+                &mut st,
+                now,
+                Outcome::Expired,
+                &lease,
+                rev,
+                &detail,
+            )
+            .await;
             return self.decide(Outcome::Expired, Some(lease), detail);
         }
-        let epoch = lease.epoch.max(*hw) + 1;
+        let epoch = lease.epoch.max(st.high_water) + 1;
         if mine {
             let next = self.mint(epoch, now);
-            return self.swap(backend, &mut hw, Some(rev), next, Outcome::Reacquired).await;
+            return self
+                .swap(backend, &mut st, now, Some(rev), next, Outcome::Reacquired)
+                .await;
         }
         if self.domain.takeover {
             let next = self.mint(epoch, now);
-            return self.swap(backend, &mut hw, Some(rev), next, Outcome::TookOver).await;
+            return self
+                .swap(backend, &mut st, now, Some(rev), next, Outcome::TookOver)
+                .await;
         }
         let detail = format!(
             "{}'s lease expired; takeover is disabled, an operator grant is required",
@@ -518,7 +804,7 @@ impl Elector {
     /// Operator grant: creates the lease, or re-grants an expired one, to this
     /// node. Requires a verified primary; never preempts an unexpired lease.
     pub async fn grant(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
-        let mut hw = self.high_water.lock().await;
+        let mut st = self.state.lock().await;
         let current = match self.read(backend).await {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
             Ok(r) => r,
@@ -530,11 +816,11 @@ impl Elector {
                 return self.decide(Outcome::Refused, None, detail);
             }
             Read::Valid(rev, lease) => {
-                if lease.epoch < *hw {
-                    let detail = format!("epoch {} below high water {}", lease.epoch, *hw);
+                if lease.epoch < st.high_water {
+                    let detail = format!("epoch {} below high water {}", lease.epoch, st.high_water);
                     return self.decide(Outcome::StaleRead, Some(lease), detail);
                 }
-                *hw = lease.epoch;
+                st.high_water = lease.epoch;
                 if !lease.is_expired(now) {
                     if lease.node != self.node_id {
                         let detail = format!("{} holds an unexpired lease; grants never preempt", lease.node);
@@ -560,7 +846,7 @@ impl Elector {
                             detail,
                         };
                     }
-                    let verdict = (self.verify)().await;
+                    let verdict = self.verify_local().await;
                     if verdict != Verdict::Primary {
                         let detail = format!(
                             "local writer is {verdict:?}; unexpired lease holder is no longer primary"
@@ -584,13 +870,14 @@ impl Elector {
                 (Some(rev), lease.epoch)
             }
         };
-        let verdict = (self.verify)().await;
+        let verdict = self.verify_local().await;
         if verdict != Verdict::Primary {
             let detail = format!("local writer is {verdict:?}; only a verified primary is granted");
             return self.decide(Outcome::Refused, None, detail);
         }
-        let next = self.mint(floor.max(*hw) + 1, now);
-        self.swap(backend, &mut hw, rev, next, Outcome::Granted).await
+        let next = self.mint(floor.max(st.high_water) + 1, now);
+        self.swap(backend, &mut st, now, rev, next, Outcome::Granted)
+            .await
     }
 }
 
@@ -877,6 +1164,7 @@ mod tests {
     fn ha_sources_carry_no_private_topology() {
         for (name, src) in [
             ("lease_coordinator.rs", include_str!("lease_coordinator.rs")),
+            ("state_ledger.rs", include_str!("state_ledger.rs")),
             ("mod.rs", include_str!("mod.rs")),
         ] {
             // Spelled in pieces so this list does not match itself.
@@ -1042,6 +1330,7 @@ mod tests {
             domains: vec![domain.clone()],
             lease_ttl: Duration::from_secs(15),
             renew_interval: Duration::from_secs(4),
+            probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
         };
         Local { verdict, elector: Elector::with_verifier(&cfg, domain, verify) }
     }
@@ -1716,5 +2005,254 @@ mod tests {
             assert_eq!(kv.value, format!("v-{i}").into_bytes());
         }
         assert!(acked.len() >= 40);
+    }
+
+    #[test]
+    fn all_seven_service_domains_parse_with_canonical_keys_and_defaults() {
+        let cfg = LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &members(&["a", "b", "c"]),
+            env_of(&[
+                ("HANZO_HA_PG_ADDR", "192.0.2.1:5432"),
+                ("HANZO_HA_PG_CONNINFO_FILE", "/run/hanzo/pg-probe"),
+                ("HANZO_HA_KV_ADDR", "192.0.2.1:6380"),
+                ("HANZO_HA_S3_ADDR", "192.0.2.1:9000"),
+                ("HANZO_HA_S3_HEALTH_URL", "http://127.0.0.1:9000/minio/health/live"),
+                ("HANZO_HA_S3_TAKEOVER", "true"),
+                ("HANZO_HA_DATASTORE_ADDR", "192.0.2.1:8123"),
+                ("HANZO_HA_DATASTORE_HEALTH_URL", "http://127.0.0.1:8123/ping"),
+                ("HANZO_HA_BASE_ADDR", "192.0.2.1:8090"),
+                ("HANZO_HA_BASE_HEALTH_URL", "http://127.0.0.1:8090/api/health"),
+                ("HANZO_HA_CLOUD_ADDR", "192.0.2.1:8000"),
+                ("HANZO_HA_CLOUD_HEALTH_URL", "http://127.0.0.1:8000/healthz"),
+                ("HANZO_HA_CHAIN_ADDR", "192.0.2.1:9650"),
+                ("HANZO_HA_CHAIN_HEALTH_URL", "http://127.0.0.1:9650/ext/health"),
+                ("HANZO_HA_CHAIN_TAKEOVER", "1"),
+            ]),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(cfg.lease_ttl, Duration::from_secs(DEFAULT_LEASE_TTL_SECS));
+        assert_eq!(cfg.lease_ttl, Duration::from_secs(30));
+        assert_eq!(cfg.renew_interval, Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS));
+        assert_eq!(cfg.renew_interval, Duration::from_secs(5));
+        assert_eq!(cfg.probe_timeout, Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS));
+        assert_eq!(cfg.probe_timeout, Duration::from_secs(4));
+
+        assert_eq!(cfg.domains.len(), 7);
+        let summary: Vec<(&str, &str, bool)> = cfg
+            .domains
+            .iter()
+            .map(|d| (d.name, d.key, d.takeover))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("pg", CANONICAL_PG_WRITER_KEY, false),
+                ("kv", CANONICAL_KV_MASTER_KEY, false),
+                ("s3", CANONICAL_S3_LEADER_KEY, true),
+                ("datastore", CANONICAL_DATASTORE_LEADER_KEY, false),
+                ("base", CANONICAL_BASE_LEADER_KEY, false),
+                ("cloud", CANONICAL_CLOUD_LEADER_KEY, false),
+                ("chain", CANONICAL_CHAIN_LEADER_KEY, true),
+            ]
+        );
+
+        // Half-declared HTTP domain or invalid URL is refused fail-closed.
+        let half = LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &members(&["a"]),
+            env_of(&[("HANZO_HA_S3_ADDR", "192.0.2.1:9000")]),
+        );
+        assert!(half.unwrap_err().contains("set together"));
+
+        let bad_url = LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &members(&["a"]),
+            env_of(&[
+                ("HANZO_HA_BASE_ADDR", "192.0.2.1:8090"),
+                ("HANZO_HA_BASE_HEALTH_URL", "ftp://127.0.0.1:8090/health"),
+            ]),
+        );
+        assert!(bad_url.unwrap_err().contains("http://"));
+    }
+
+    #[test]
+    fn configurable_ttl_renew_and_probe_timeout_are_validated() {
+        let m = members(&["a"]);
+        let ok = LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &m,
+            env_of(&[
+                ("HANZO_HA_KV_ADDR", "192.0.2.1:6380"),
+                ("HANZO_HA_LEASE_TTL_SECS", "45"),
+                ("HANZO_HA_RENEW_INTERVAL_SECS", "10"),
+                ("HANZO_HA_PROBE_TIMEOUT_SECS", "6"),
+            ]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.lease_ttl, Duration::from_secs(45));
+        assert_eq!(ok.renew_interval, Duration::from_secs(10));
+        assert_eq!(ok.probe_timeout, Duration::from_secs(6));
+
+        // renew >= ttl / 2 must be rejected.
+        let bad = LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &m,
+            env_of(&[
+                ("HANZO_HA_KV_ADDR", "192.0.2.1:6380"),
+                ("HANZO_HA_LEASE_TTL_SECS", "20"),
+                ("HANZO_HA_RENEW_INTERVAL_SECS", "10"),
+            ]),
+        );
+        assert!(bad.unwrap_err().contains("must be < HANZO_HA_LEASE_TTL_SECS / 2"));
+
+        let zero_probe = LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &m,
+            env_of(&[
+                ("HANZO_HA_KV_ADDR", "192.0.2.1:6380"),
+                ("HANZO_HA_PROBE_TIMEOUT_SECS", "0"),
+            ]),
+        );
+        assert!(zero_probe.unwrap_err().contains("positive integer"));
+    }
+
+    #[tokio::test]
+    async fn http_probe_distinguishes_primary_not_primary_and_unreachable() {
+        async fn serve_status(status_line: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!("HTTP/1.1 {status_line}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}/health")
+        }
+
+        let ok_url = serve_status("200 OK").await;
+        let unavail_url = serve_status("503 Service Unavailable").await;
+        let dead_url = format!("http://{}/health", closed_addr());
+
+        assert_eq!(Probe::Http { url: ok_url }.verify().await, Verdict::Primary);
+        assert_eq!(Probe::Http { url: unavail_url }.verify().await, Verdict::NotPrimary);
+        assert_eq!(Probe::Http { url: dead_url }.verify().await, Verdict::Unreachable);
+    }
+
+    #[tokio::test]
+    async fn transient_unreachable_gets_one_retry_while_not_primary_fails_closed_immediately() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "a", A_PG, 5, at(5)).await;
+
+        // 1. First probe returns Unreachable, second returns Primary -> retry saves the renewal!
+        let calls_transient = Arc::new(AtomicUsize::new(0));
+        let c1 = Arc::clone(&calls_transient);
+        let verify_transient: Verifier = Arc::new(move || {
+            let n = c1.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    Verdict::Unreachable
+                } else {
+                    Verdict::Primary
+                }
+            })
+        });
+        let domain = Domain {
+            name: "pg",
+            key: CANONICAL_PG_WRITER_KEY,
+            addr: A_PG.into(),
+            default_port: 5432,
+            probe: Probe::Pg { conninfo_file: PathBuf::from("/unused") },
+            takeover: false,
+        };
+        let cfg = LeaseCoordinatorConfig {
+            node_id: "a".into(),
+            domains: vec![domain.clone()],
+            lease_ttl: Duration::from_secs(DEFAULT_LEASE_TTL_SECS),
+            renew_interval: Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS),
+            probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
+        };
+        let elector_ok = Elector::with_verifier(&cfg, domain.clone(), verify_transient);
+        let d = elector_ok.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Renewed, true));
+        assert_eq!(calls_transient.load(Ordering::SeqCst), 2, "must retry exactly once on Unreachable");
+
+        // 2. First probe returns NotPrimary -> NEVER retry, fail closed immediately!
+        let calls_not_primary = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::clone(&calls_not_primary);
+        let verify_not_primary: Verifier = Arc::new(move || {
+            let n = c2.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    Verdict::NotPrimary
+                } else {
+                    Verdict::Primary
+                }
+            })
+        });
+        let elector_demoted = Elector::with_verifier(&cfg, domain, verify_not_primary);
+        let d2 = elector_demoted.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d2.outcome, d2.authorized), (Outcome::Withheld, false));
+        assert_eq!(
+            calls_not_primary.load(Ordering::SeqCst),
+            1,
+            "NotPrimary must fail closed immediately without any retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn elector_commits_state_transitions_to_verifiable_state_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let t0 = SystemTime::now();
+
+        let a = local("a", A_PG, false, Verdict::Primary);
+        let b = local("b", B_PG, true, Verdict::Primary);
+
+        // 1. Granted -> block 1 ("grant")
+        let d1 = a.elector.grant(&store, t0).await;
+        assert_eq!(d1.outcome, Outcome::Granted);
+
+        // 2. Withheld -> block 2 ("withheld")
+        a.set(Verdict::NotPrimary);
+        let d2 = a.elector.reconcile(&store, t0 + Duration::from_secs(5)).await;
+        assert_eq!(d2.outcome, Outcome::Withheld);
+
+        // 3. Expired -> block 3 ("expired")
+        let t_exp = t0 + Duration::from_secs(60);
+        let d3 = a.elector.reconcile(&store, t_exp).await;
+        assert_eq!(d3.outcome, Outcome::Expired);
+
+        // 4. TookOver by b -> block 4 ("takeover")
+        let d4 = b.elector.reconcile(&store, t_exp).await;
+        assert_eq!(d4.outcome, Outcome::TookOver);
+
+        // 5. Reacquired by b after expiry -> block 5 ("reacquire")
+        let t_exp2 = t_exp + Duration::from_secs(60);
+        let d5 = b.elector.reconcile(&store, t_exp2).await;
+        assert_eq!(d5.outcome, Outcome::Reacquired);
+
+        let report = StateLedger::verify(&store).await.unwrap();
+        assert!(report.valid);
+        assert_eq!(report.height, 5);
+        assert_eq!(report.verified_blocks, 5);
+
+        let blocks = StateLedger::list(&store, 1, 20).await.unwrap();
+        let actions: Vec<&str> = blocks.iter().map(|blk| blk.action.as_str()).collect();
+        assert_eq!(actions, vec!["grant", "withheld", "expired", "takeover", "reacquire"]);
+
+        let snap = StateLedger::current_state(&store).await.unwrap();
+        assert_eq!(snap.height, 5);
+        assert_eq!(snap.domains[CANONICAL_PG_WRITER_KEY].owner, "b");
+        assert_eq!(snap.domains[CANONICAL_PG_WRITER_KEY].epoch, 3);
     }
 }

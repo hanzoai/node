@@ -1,0 +1,933 @@
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! Immutable, SHA-256 hash-chained Quasar state ledger persisted in `StorageBackend`.
+//!
+//! Every committed HA writer/leader state transition is appended as an immutable
+//! block at `/hanzo/ha/ledger/blocks/<20-digit-zero-padded-height>` using
+//! create-only semantics (`StorageBackend::create`), with the tip tracked at
+//! `/hanzo/ha/ledger/head`.
+//!
+//! Block keys are never overwritten and never removed by MVCC compaction. Any
+//! missing block, mutated field, broken parent link, or mismatched state root
+//! fails verification closed.
+
+use crate::ha::backend::{BackendError, StorageBackend};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const LEDGER_PREFIX: &str = "/hanzo/ha/ledger/";
+pub const LEDGER_BLOCKS_PREFIX: &str = "/hanzo/ha/ledger/blocks/";
+pub const LEDGER_BLOCKS_END: &str = "/hanzo/ha/ledger/blocks0";
+pub const LEDGER_HEAD_KEY: &str = "/hanzo/ha/ledger/head";
+pub const GENESIS_PREV_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+const MAX_APPEND_RETRIES: usize = 16;
+
+/// Canonical storage key for a ledger block at `height` (1-indexed, 20-digit zero-padded).
+pub fn block_key(height: u64) -> String {
+    format!("{LEDGER_BLOCKS_PREFIX}{height:020}")
+}
+
+fn parse_block_height_key(key: &str) -> Option<u64> {
+    let suffix = key.strip_prefix(LEDGER_BLOCKS_PREFIX)?;
+    if suffix.len() != 20 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u64>().ok().filter(|&h| h > 0)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn now_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Active committed authority for a single HA lease/domain key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommittedDomainState {
+    pub domain: String,
+    pub epoch: u64,
+    pub owner: String,
+    pub addr: String,
+}
+
+/// Input entry appended to the immutable Quasar state ledger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StateLedgerEntry {
+    pub timestamp_ms: u64,
+    pub node_id: String,
+    pub domain: String,
+    pub key: String,
+    pub action: String,
+    pub epoch: u64,
+    pub owner: String,
+    pub addr: String,
+    pub quorum_term: u64,
+    pub quorum_revision: i64,
+    pub detail: String,
+}
+
+/// One immutable, SHA-256 hash-chained ledger block.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StateLedgerBlock {
+    pub height: u64,
+    pub prev_hash: String,
+    pub timestamp_ms: u64,
+    pub node_id: String,
+    pub domain: String,
+    pub key: String,
+    pub action: String,
+    pub epoch: u64,
+    pub owner: String,
+    pub addr: String,
+    pub quorum_term: u64,
+    pub quorum_revision: i64,
+    pub detail: String,
+    pub state_root: String,
+    pub block_hash: String,
+}
+
+#[derive(Serialize)]
+struct CanonicalBlockHeader<'a> {
+    height: u64,
+    prev_hash: &'a str,
+    timestamp_ms: u64,
+    node_id: &'a str,
+    domain: &'a str,
+    key: &'a str,
+    action: &'a str,
+    epoch: u64,
+    owner: &'a str,
+    addr: &'a str,
+    quorum_term: u64,
+    quorum_revision: i64,
+    detail: &'a str,
+    state_root: &'a str,
+}
+
+/// Persisted tip record at `/hanzo/ha/ledger/head`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StateLedgerHead {
+    pub height: u64,
+    pub head_hash: String,
+    pub state_root: String,
+    pub timestamp_ms: u64,
+    pub domains: BTreeMap<String, CommittedDomainState>,
+}
+
+/// Result of verifying the complete state ledger chain from genesis to head.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LedgerVerifyReport {
+    pub valid: bool,
+    pub height: u64,
+    pub head_hash: String,
+    pub state_root: String,
+    pub verified_blocks: u64,
+}
+
+/// Current committed network HA state across all active domains.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LedgerStateSnapshot {
+    pub height: u64,
+    pub head_hash: String,
+    pub state_root: String,
+    pub domains: BTreeMap<String, CommittedDomainState>,
+}
+
+/// Compute the deterministic SHA-256 state root over the sorted map of active
+/// `key -> {domain, epoch, owner, addr}`.
+pub fn compute_state_root(domains: &BTreeMap<String, CommittedDomainState>) -> String {
+    let encoded = serde_json::to_vec(domains).expect("BTreeMap<String, CommittedDomainState> serialization cannot fail");
+    sha256_hex(&encoded)
+}
+
+/// Compute the canonical SHA-256 block hash over all header fields excluding `block_hash`.
+pub fn compute_block_hash(block: &StateLedgerBlock) -> String {
+    let header = CanonicalBlockHeader {
+        height: block.height,
+        prev_hash: &block.prev_hash,
+        timestamp_ms: block.timestamp_ms,
+        node_id: &block.node_id,
+        domain: &block.domain,
+        key: &block.key,
+        action: &block.action,
+        epoch: block.epoch,
+        owner: &block.owner,
+        addr: &block.addr,
+        quorum_term: block.quorum_term,
+        quorum_revision: block.quorum_revision,
+        detail: &block.detail,
+        state_root: &block.state_root,
+    };
+    let encoded = serde_json::to_vec(&header).expect("CanonicalBlockHeader serialization cannot fail");
+    sha256_hex(&encoded)
+}
+
+/// Deterministic state transition function applied identically during `append` and `verify`.
+fn apply_transition(
+    domains: &mut BTreeMap<String, CommittedDomainState>,
+    key: &str,
+    domain: &str,
+    action: &str,
+    epoch: u64,
+    owner: &str,
+    addr: &str,
+) {
+    if key.is_empty() {
+        return;
+    }
+    match action {
+        "grant" | "renew" | "reacquire" | "takeover" | "membership" => {
+            domains.insert(
+                key.to_string(),
+                CommittedDomainState {
+                    domain: domain.to_string(),
+                    epoch,
+                    owner: owner.to_string(),
+                    addr: addr.to_string(),
+                },
+            );
+        }
+        "expired" | "fence" => {
+            domains.remove(key);
+        }
+        // "withheld" keeps existing unexpired lease state intact until expiry or takeover.
+        _ => {}
+    }
+}
+
+/// Immutable Quasar blockchain state ledger backed by `StorageBackend`.
+pub struct StateLedger;
+
+impl StateLedger {
+    /// Write a pre-built block with strict create-only semantics.
+    /// Existing heights can NEVER be overwritten.
+    pub async fn write_block_immutable(
+        backend: &Arc<dyn StorageBackend>,
+        block: &StateLedgerBlock,
+    ) -> Result<i64, String> {
+        if block.height == 0 {
+            return Err("ledger block height must be >= 1".into());
+        }
+        let key = block_key(block.height);
+        let payload = serde_json::to_vec(block).map_err(|e| format!("marshal ledger block: {e}"))?;
+        match backend.create(&key, payload, 0).await {
+            Ok(rev) => Ok(rev),
+            Err(BackendError::KeyExists) => Err(format!(
+                "immutable ledger block at height {} already exists",
+                block.height
+            )),
+            Err(e) => Err(format!("write ledger block {}: {e}", block.height)),
+        }
+    }
+
+    async fn read_head(
+        backend: &Arc<dyn StorageBackend>,
+    ) -> Result<(i64, Option<(i64, StateLedgerHead)>), String> {
+        let (cur_rev, kv) = backend
+            .get(LEDGER_HEAD_KEY, 0, false)
+            .await
+            .map_err(|e| format!("read ledger head: {e}"))?;
+        match kv {
+            None => Ok((cur_rev, None)),
+            Some(kv) => {
+                let head: StateLedgerHead = serde_json::from_slice(&kv.value)
+                    .map_err(|e| format!("corrupt ledger head: {e}"))?;
+                Ok((cur_rev, Some((kv.mod_revision, head))))
+            }
+        }
+    }
+
+    async fn persist_head(
+        backend: &Arc<dyn StorageBackend>,
+        head_rev: Option<i64>,
+        new_head: &StateLedgerHead,
+    ) -> Result<(), String> {
+        let payload =
+            serde_json::to_vec(new_head).map_err(|e| format!("marshal ledger head: {e}"))?;
+        match head_rev {
+            None => match backend.create(LEDGER_HEAD_KEY, payload, 0).await {
+                Ok(_) => return Ok(()),
+                Err(BackendError::KeyExists) => {}
+                Err(e) => return Err(format!("create ledger head: {e}")),
+            },
+            Some(rev) => match backend.update(LEDGER_HEAD_KEY, payload, rev, 0).await {
+                Ok((_, _, true)) => return Ok(()),
+                Ok((_, _, false)) => {}
+                Err(e) => return Err(format!("update ledger head: {e}")),
+            },
+        }
+
+        // CAS retry so a concurrent append never regresses head to a lower height.
+        for _ in 0..MAX_APPEND_RETRIES {
+            let (_, current) = Self::read_head(backend).await?;
+            match current {
+                None => {
+                    let payload = serde_json::to_vec(new_head)
+                        .map_err(|e| format!("marshal ledger head: {e}"))?;
+                    match backend.create(LEDGER_HEAD_KEY, payload, 0).await {
+                        Ok(_) => return Ok(()),
+                        Err(BackendError::KeyExists) => continue,
+                        Err(e) => return Err(format!("create ledger head: {e}")),
+                    }
+                }
+                Some((_, existing)) if existing.height >= new_head.height => return Ok(()),
+                Some((rev, _)) => {
+                    let payload = serde_json::to_vec(new_head)
+                        .map_err(|e| format!("marshal ledger head: {e}"))?;
+                    match backend.update(LEDGER_HEAD_KEY, payload, rev, 0).await {
+                        Ok((_, _, true)) => return Ok(()),
+                        Ok((_, _, false)) => continue,
+                        Err(e) => return Err(format!("update ledger head: {e}")),
+                    }
+                }
+            }
+        }
+        Err("failed to advance ledger head after retries".into())
+    }
+
+    /// Append a new state transition block to the immutable hash chain and
+    /// atomically advance `/hanzo/ha/ledger/head`.
+    pub async fn append(
+        backend: &Arc<dyn StorageBackend>,
+        entry: StateLedgerEntry,
+    ) -> Result<StateLedgerBlock, String> {
+        for _ in 0..MAX_APPEND_RETRIES {
+            let (cur_rev, head_opt) = Self::read_head(backend).await?;
+            let (head_rev, prev_height, prev_hash, mut domains) = match head_opt {
+                None => (None, 0u64, GENESIS_PREV_HASH.to_string(), BTreeMap::new()),
+                Some((rev, head)) => (Some(rev), head.height, head.head_hash, head.domains),
+            };
+
+            let next_height = prev_height
+                .checked_add(1)
+                .ok_or_else(|| "ledger height overflow".to_string())?;
+            let timestamp_ms = if entry.timestamp_ms == 0 {
+                now_timestamp_ms()
+            } else {
+                entry.timestamp_ms
+            };
+            let bstat = backend.status();
+            let quorum_term = if entry.quorum_term == 0 {
+                bstat.term
+            } else {
+                entry.quorum_term
+            };
+            let quorum_revision = if entry.quorum_revision == 0 {
+                cur_rev.max(bstat.current_revision)
+            } else {
+                entry.quorum_revision
+            };
+
+            apply_transition(
+                &mut domains,
+                &entry.key,
+                &entry.domain,
+                &entry.action,
+                entry.epoch,
+                &entry.owner,
+                &entry.addr,
+            );
+            let state_root = compute_state_root(&domains);
+
+            let mut block = StateLedgerBlock {
+                height: next_height,
+                prev_hash: prev_hash.clone(),
+                timestamp_ms,
+                node_id: entry.node_id.clone(),
+                domain: entry.domain.clone(),
+                key: entry.key.clone(),
+                action: entry.action.clone(),
+                epoch: entry.epoch,
+                owner: entry.owner.clone(),
+                addr: entry.addr.clone(),
+                quorum_term,
+                quorum_revision,
+                detail: entry.detail.clone(),
+                state_root: state_root.clone(),
+                block_hash: String::new(),
+            };
+            block.block_hash = compute_block_hash(&block);
+
+            let key = block_key(next_height);
+            let payload =
+                serde_json::to_vec(&block).map_err(|e| format!("marshal ledger block: {e}"))?;
+            match backend.create(&key, payload, 0).await {
+                Ok(_) => {
+                    let new_head = StateLedgerHead {
+                        height: block.height,
+                        head_hash: block.block_hash.clone(),
+                        state_root,
+                        timestamp_ms: block.timestamp_ms,
+                        domains,
+                    };
+                    Self::persist_head(backend, head_rev, &new_head).await?;
+                    return Ok(block);
+                }
+                Err(BackendError::KeyExists) => {
+                    // Either another concurrent writer claimed `next_height`, or a prior writer
+                    // crashed between creating `next_height` and updating `/hanzo/ha/ledger/head`.
+                    // If head has not caught up yet, verify the committed block at `next_height`
+                    // and recover head before retrying at `next_height + 1`.
+                    let (_, existing_kv) = backend
+                        .get(&key, 0, false)
+                        .await
+                        .map_err(|e| format!("read contested ledger block {next_height}: {e}"))?;
+                    if let Some(existing_kv) = existing_kv {
+                        let existing: StateLedgerBlock = serde_json::from_slice(&existing_kv.value)
+                            .map_err(|e| format!("corrupt ledger block {next_height}: {e}"))?;
+                        if existing.height != next_height || existing.prev_hash != prev_hash {
+                            return Err(format!(
+                                "ledger fork or corruption at height {next_height}: expected prev_hash {prev_hash}, got {}",
+                                existing.prev_hash
+                            ));
+                        }
+                        if compute_block_hash(&existing) != existing.block_hash {
+                            return Err(format!(
+                                "corrupt block_hash on existing ledger block {next_height}"
+                            ));
+                        }
+                        let mut recovered_domains = match Self::read_head(backend).await?.1 {
+                            Some((_, h)) if h.height >= next_height => continue,
+                            Some((_, h)) => h.domains,
+                            None => BTreeMap::new(),
+                        };
+                        apply_transition(
+                            &mut recovered_domains,
+                            &existing.key,
+                            &existing.domain,
+                            &existing.action,
+                            existing.epoch,
+                            &existing.owner,
+                            &existing.addr,
+                        );
+                        let recovered_root = compute_state_root(&recovered_domains);
+                        if recovered_root != existing.state_root {
+                            return Err(format!(
+                                "corrupt state_root on existing ledger block {next_height}"
+                            ));
+                        }
+                        let recovered_head = StateLedgerHead {
+                            height: existing.height,
+                            head_hash: existing.block_hash,
+                            state_root: recovered_root,
+                            timestamp_ms: existing.timestamp_ms,
+                            domains: recovered_domains,
+                        };
+                        Self::persist_head(backend, head_rev, &recovered_head).await?;
+                    }
+                    continue;
+                }
+                Err(e) => return Err(format!("append ledger block {next_height}: {e}")),
+            }
+        }
+
+        Err(format!(
+            "failed to append ledger block after {MAX_APPEND_RETRIES} contention retries"
+        ))
+    }
+
+    /// Verify every block from genesis (`height = 1`) through `head`, recomputing
+    /// `prev_hash`, `state_root`, and `block_hash`. Fails closed if any block is
+    /// missing, extra, altered, or unlinked.
+    pub async fn verify(backend: &Arc<dyn StorageBackend>) -> Result<LedgerVerifyReport, String> {
+        let (_, head_opt) = Self::read_head(backend).await?;
+        let (_, raw_blocks) = backend
+            .list(LEDGER_BLOCKS_PREFIX, LEDGER_BLOCKS_END, 0, 0, false)
+            .await
+            .map_err(|e| format!("list ledger blocks: {e}"))?;
+
+        let Some((_, head)) = head_opt else {
+            if !raw_blocks.is_empty() {
+                return Err(format!(
+                    "ledger head missing while {} block(s) exist",
+                    raw_blocks.len()
+                ));
+            }
+            return Ok(LedgerVerifyReport {
+                valid: true,
+                height: 0,
+                head_hash: GENESIS_PREV_HASH.to_string(),
+                state_root: compute_state_root(&BTreeMap::new()),
+                verified_blocks: 0,
+            });
+        };
+
+        if head.height == 0 {
+            if !raw_blocks.is_empty() {
+                return Err(format!(
+                    "ledger head height is 0 while {} block(s) exist",
+                    raw_blocks.len()
+                ));
+            }
+            let empty_root = compute_state_root(&BTreeMap::new());
+            if head.head_hash != GENESIS_PREV_HASH || head.state_root != empty_root || !head.domains.is_empty() {
+                return Err("corrupt genesis ledger head".into());
+            }
+            return Ok(LedgerVerifyReport {
+                valid: true,
+                height: 0,
+                head_hash: head.head_hash,
+                state_root: head.state_root,
+                verified_blocks: 0,
+            });
+        }
+
+        let mut blocks_by_height: BTreeMap<u64, StateLedgerBlock> = BTreeMap::new();
+        for kv in raw_blocks {
+            let key_height = parse_block_height_key(&kv.key)
+                .ok_or_else(|| format!("malformed ledger block key {:?}", kv.key))?;
+            if key_height > head.height {
+                return Err(format!(
+                    "unexpected ledger block at height {key_height} above head height {}",
+                    head.height
+                ));
+            }
+            let block: StateLedgerBlock = serde_json::from_slice(&kv.value)
+                .map_err(|e| format!("corrupt ledger block at height {key_height}: {e}"))?;
+            if block.height != key_height {
+                return Err(format!(
+                    "ledger block height mismatch: key {key_height} carries block height {}",
+                    block.height
+                ));
+            }
+            blocks_by_height.insert(key_height, block);
+        }
+
+        let mut expected_prev = GENESIS_PREV_HASH.to_string();
+        let mut domains: BTreeMap<String, CommittedDomainState> = BTreeMap::new();
+
+        for h in 1..=head.height {
+            let block = blocks_by_height
+                .get(&h)
+                .ok_or_else(|| format!("missing ledger block at height {h}"))?;
+            if block.prev_hash != expected_prev {
+                return Err(format!(
+                    "broken prev_hash at height {h}: expected {expected_prev}, got {}",
+                    block.prev_hash
+                ));
+            }
+            apply_transition(
+                &mut domains,
+                &block.key,
+                &block.domain,
+                &block.action,
+                block.epoch,
+                &block.owner,
+                &block.addr,
+            );
+            let expected_state_root = compute_state_root(&domains);
+            if block.state_root != expected_state_root {
+                return Err(format!(
+                    "state_root mismatch at height {h}: expected {expected_state_root}, got {}",
+                    block.state_root
+                ));
+            }
+            let expected_block_hash = compute_block_hash(block);
+            if block.block_hash != expected_block_hash {
+                return Err(format!(
+                    "block_hash mismatch at height {h}: expected {expected_block_hash}, got {}",
+                    block.block_hash
+                ));
+            }
+            expected_prev = block.block_hash.clone();
+        }
+
+        let final_state_root = compute_state_root(&domains);
+        if head.head_hash != expected_prev {
+            return Err(format!(
+                "ledger head_hash mismatch: expected {expected_prev}, got {}",
+                head.head_hash
+            ));
+        }
+        if head.state_root != final_state_root {
+            return Err(format!(
+                "ledger head state_root mismatch: expected {final_state_root}, got {}",
+                head.state_root
+            ));
+        }
+        if head.domains != domains {
+            return Err("ledger head domains diverge from replayed block state".into());
+        }
+
+        Ok(LedgerVerifyReport {
+            valid: true,
+            height: head.height,
+            head_hash: head.head_hash,
+            state_root: head.state_root,
+            verified_blocks: head.height,
+        })
+    }
+
+    /// List ledger blocks starting from `from_height` (1-indexed), up to `limit`
+    /// blocks (`0` means unbounded).
+    pub async fn list(
+        backend: &Arc<dyn StorageBackend>,
+        from_height: u64,
+        limit: usize,
+    ) -> Result<Vec<StateLedgerBlock>, String> {
+        let start_key = block_key(from_height.max(1));
+        let (_, kvs) = backend
+            .list(&start_key, LEDGER_BLOCKS_END, limit as i64, 0, false)
+            .await
+            .map_err(|e| format!("list ledger blocks: {e}"))?;
+        let mut out = Vec::with_capacity(kvs.len());
+        for kv in kvs {
+            let block: StateLedgerBlock = serde_json::from_slice(&kv.value)
+                .map_err(|e| format!("corrupt ledger block {:?}: {e}", kv.key))?;
+            out.push(block);
+        }
+        Ok(out)
+    }
+
+    /// Return the current committed HA network state snapshot across all domains.
+    pub async fn current_state(
+        backend: &Arc<dyn StorageBackend>,
+    ) -> Result<LedgerStateSnapshot, String> {
+        let (_, head_opt) = Self::read_head(backend).await?;
+        match head_opt {
+            None => Ok(LedgerStateSnapshot {
+                height: 0,
+                head_hash: GENESIS_PREV_HASH.to_string(),
+                state_root: compute_state_root(&BTreeMap::new()),
+                domains: BTreeMap::new(),
+            }),
+            Some((_, head)) => Ok(LedgerStateSnapshot {
+                height: head.height,
+                head_hash: head.head_hash,
+                state_root: head.state_root,
+                domains: head.domains,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ha::cluster::{QuasarBackend, QuasarConfig};
+    use std::time::Duration;
+
+    async fn open_quasar(dir: &std::path::Path) -> Arc<dyn StorageBackend> {
+        let cfg = QuasarConfig {
+            data_dir: dir.to_path_buf(),
+            node_id: "ledger-node-a".into(),
+            listen_addr: String::new(),
+            advertise_addr: String::new(),
+            peers: Vec::new(),
+            quorum: 1,
+            heartbeat_interval: Duration::from_millis(100),
+            lease_timeout: Duration::from_secs(2),
+            rpc_timeout: Duration::from_secs(2),
+            sync_writes: false,
+        };
+        let b = QuasarBackend::open(cfg).await.unwrap();
+        Arc::new(b)
+    }
+
+    fn mk_entry(
+        domain: &str,
+        key: &str,
+        action: &str,
+        epoch: u64,
+        owner: &str,
+        addr: &str,
+    ) -> StateLedgerEntry {
+        StateLedgerEntry {
+            timestamp_ms: 1_797_026_400_000 + epoch * 1000,
+            node_id: owner.to_string(),
+            domain: domain.to_string(),
+            key: key.to_string(),
+            action: action.to_string(),
+            epoch,
+            owner: owner.to_string(),
+            addr: addr.to_string(),
+            quorum_term: 1,
+            quorum_revision: 0,
+            detail: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn genesis_and_multi_domain_chain_append_and_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open_quasar(dir.path()).await;
+
+        // Empty ledger verifies cleanly at height 0.
+        let empty = StateLedger::verify(&backend).await.unwrap();
+        assert!(empty.valid);
+        assert_eq!(empty.height, 0);
+        assert_eq!(empty.verified_blocks, 0);
+        assert_eq!(empty.head_hash, GENESIS_PREV_HASH);
+
+        // Append genesis block (pg grant) and subsequent multi-domain transitions.
+        let b1 = StateLedger::append(
+            &backend,
+            mk_entry("pg", "/hanzo/ha/pg/writer", "grant", 1, "node-a", "192.0.2.1:5432"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b1.height, 1);
+        assert_eq!(b1.prev_hash, GENESIS_PREV_HASH);
+        assert_eq!(b1.block_hash.len(), 64);
+
+        let b2 = StateLedger::append(
+            &backend,
+            mk_entry("kv", "/hanzo/ha/kv/master", "grant", 1, "node-b", "192.0.2.2:6380"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b2.height, 2);
+        assert_eq!(b2.prev_hash, b1.block_hash);
+
+        let b3 = StateLedger::append(
+            &backend,
+            mk_entry("s3", "/hanzo/ha/s3/leader", "grant", 1, "node-c", "192.0.2.3:9000"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b3.height, 3);
+        assert_eq!(b3.prev_hash, b2.block_hash);
+
+        let b4 = StateLedger::append(
+            &backend,
+            mk_entry("pg", "/hanzo/ha/pg/writer", "takeover", 2, "node-b", "192.0.2.2:5432"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b4.height, 4);
+        assert_eq!(b4.prev_hash, b3.block_hash);
+        assert_ne!(b4.state_root, b3.state_root);
+
+        // Full chain verification passes.
+        let report = StateLedger::verify(&backend).await.unwrap();
+        assert!(report.valid);
+        assert_eq!(report.height, 4);
+        assert_eq!(report.verified_blocks, 4);
+        assert_eq!(report.head_hash, b4.block_hash);
+        assert_eq!(report.state_root, b4.state_root);
+
+        // List pagination works accurately.
+        let page = StateLedger::list(&backend, 2, 2).await.unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].height, 2);
+        assert_eq!(page[1].height, 3);
+
+        // Current state reflects all 3 domains with updated pg takeover.
+        let state = StateLedger::current_state(&backend).await.unwrap();
+        assert_eq!(state.height, 4);
+        assert_eq!(state.domains.len(), 3);
+        assert_eq!(state.domains["/hanzo/ha/pg/writer"].owner, "node-b");
+        assert_eq!(state.domains["/hanzo/ha/pg/writer"].epoch, 2);
+        assert_eq!(state.domains["/hanzo/ha/kv/master"].owner, "node-b");
+        assert_eq!(state.domains["/hanzo/ha/s3/leader"].owner, "node-c");
+    }
+
+    #[tokio::test]
+    async fn tamper_detection_catches_corrupted_block_hash_prev_hash_and_state_root() {
+        // 1. Corrupted block_hash
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = open_quasar(dir.path()).await;
+            let _ = StateLedger::append(
+                &backend,
+                mk_entry("pg", "/hanzo/ha/pg/writer", "grant", 1, "node-a", "192.0.2.1:5432"),
+            )
+            .await
+            .unwrap();
+            let b2 = StateLedger::append(
+                &backend,
+                mk_entry("kv", "/hanzo/ha/kv/master", "grant", 1, "node-b", "192.0.2.2:6380"),
+            )
+            .await
+            .unwrap();
+
+            let key2 = block_key(2);
+            let (_, kv) = backend.get(&key2, 0, false).await.unwrap();
+            let kv = kv.unwrap();
+            let mut tampered = b2.clone();
+            tampered.detail = "tampered-payload".into();
+            let (_, _, ok) = backend
+                .update(&key2, serde_json::to_vec(&tampered).unwrap(), kv.mod_revision, 0)
+                .await
+                .unwrap();
+            assert!(ok);
+
+            let err = StateLedger::verify(&backend).await.unwrap_err();
+            assert!(err.contains("block_hash mismatch"), "unexpected error: {err}");
+        }
+
+        // 2. Broken prev_hash (even if block_hash is recomputed!)
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = open_quasar(dir.path()).await;
+            let _ = StateLedger::append(
+                &backend,
+                mk_entry("pg", "/hanzo/ha/pg/writer", "grant", 1, "node-a", "192.0.2.1:5432"),
+            )
+            .await
+            .unwrap();
+            let mut b2 = StateLedger::append(
+                &backend,
+                mk_entry("kv", "/hanzo/ha/kv/master", "grant", 1, "node-b", "192.0.2.2:6380"),
+            )
+            .await
+            .unwrap();
+
+            let key2 = block_key(2);
+            let (_, kv) = backend.get(&key2, 0, false).await.unwrap();
+            let kv = kv.unwrap();
+            b2.prev_hash = "f".repeat(64);
+            b2.block_hash = compute_block_hash(&b2);
+            let (_, _, ok) = backend
+                .update(&key2, serde_json::to_vec(&b2).unwrap(), kv.mod_revision, 0)
+                .await
+                .unwrap();
+            assert!(ok);
+
+            let err = StateLedger::verify(&backend).await.unwrap_err();
+            assert!(err.contains("broken prev_hash"), "unexpected error: {err}");
+        }
+
+        // 3. Corrupted state_root (even if block_hash is recomputed!)
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = open_quasar(dir.path()).await;
+            let mut b1 = StateLedger::append(
+                &backend,
+                mk_entry("pg", "/hanzo/ha/pg/writer", "grant", 1, "node-a", "192.0.2.1:5432"),
+            )
+            .await
+            .unwrap();
+
+            let key1 = block_key(1);
+            let (_, kv) = backend.get(&key1, 0, false).await.unwrap();
+            let kv = kv.unwrap();
+            b1.state_root = "a".repeat(64);
+            b1.block_hash = compute_block_hash(&b1);
+            let (_, _, ok) = backend
+                .update(&key1, serde_json::to_vec(&b1).unwrap(), kv.mod_revision, 0)
+                .await
+                .unwrap();
+            assert!(ok);
+
+            let err = StateLedger::verify(&backend).await.unwrap_err();
+            assert!(err.contains("state_root mismatch"), "unexpected error: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn immutability_forbids_overwriting_existing_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open_quasar(dir.path()).await;
+
+        let b1 = StateLedger::append(
+            &backend,
+            mk_entry("pg", "/hanzo/ha/pg/writer", "grant", 1, "node-a", "192.0.2.1:5432"),
+        )
+        .await
+        .unwrap();
+
+        let mut forged = b1.clone();
+        forged.owner = "node-evil".into();
+        forged.block_hash = compute_block_hash(&forged);
+
+        let err = StateLedger::write_block_immutable(&backend, &forged)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("already exists"),
+            "expected immutability error, got: {err}"
+        );
+
+        // Original block remains intact and chain verifies cleanly.
+        let report = StateLedger::verify(&backend).await.unwrap();
+        assert!(report.valid);
+        assert_eq!(report.height, 1);
+        let blocks = StateLedger::list(&backend, 1, 10).await.unwrap();
+        assert_eq!(blocks[0].owner, "node-a");
+    }
+
+    #[tokio::test]
+    async fn ledger_blocks_survive_mvcc_compaction_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected_hash: String;
+        let expected_root: String;
+        {
+            let backend = open_quasar(dir.path()).await;
+            for i in 1..=5u64 {
+                let _ = StateLedger::append(
+                    &backend,
+                    mk_entry(
+                        "pg",
+                        "/hanzo/ha/pg/writer",
+                        if i == 1 { "grant" } else { "reacquire" },
+                        i,
+                        "node-a",
+                        "192.0.2.1:5432",
+                    ),
+                )
+                .await
+                .unwrap();
+                // Interleave unrelated churn keys.
+                let rev = backend
+                    .create(&format!("/churn/k-{i}"), b"v1".to_vec(), 0)
+                    .await
+                    .unwrap();
+                let _ = backend
+                    .update(&format!("/churn/k-{i}"), b"v2".to_vec(), rev, 0)
+                    .await
+                    .unwrap();
+            }
+
+            // Compact aggressively to current revision, append more blocks, compact again.
+            let rev1 = backend.current_revision().await.unwrap();
+            backend.compact(rev1).await.unwrap();
+
+            let b6 = StateLedger::append(
+                &backend,
+                mk_entry("datastore", "/hanzo/ha/datastore/leader", "grant", 1, "node-b", "192.0.2.2:8123"),
+            )
+            .await
+            .unwrap();
+            expected_hash = b6.block_hash;
+            expected_root = b6.state_root;
+
+            let rev2 = backend.current_revision().await.unwrap();
+            backend.compact(rev2).await.unwrap();
+
+            let report = StateLedger::verify(&backend).await.unwrap();
+            assert!(report.valid);
+            assert_eq!(report.height, 6);
+            assert_eq!(report.verified_blocks, 6);
+            backend.stop().await;
+        }
+
+        // Reopen from ZAPDB on disk and verify every single block from genesis still passes!
+        let reopened = open_quasar(dir.path()).await;
+        let report = StateLedger::verify(&reopened).await.unwrap();
+        assert!(report.valid);
+        assert_eq!(report.height, 6);
+        assert_eq!(report.verified_blocks, 6);
+        assert_eq!(report.head_hash, expected_hash);
+        assert_eq!(report.state_root, expected_root);
+        let blocks = StateLedger::list(&reopened, 1, 100).await.unwrap();
+        assert_eq!(blocks.len(), 6);
+        assert_eq!(blocks[0].height, 1);
+        assert_eq!(blocks[5].height, 6);
+        reopened.stop().await;
+    }
+}

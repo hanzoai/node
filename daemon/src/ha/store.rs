@@ -766,6 +766,8 @@ fn apply_entry_into(
     inner.log.push(e);
 }
 
+use crate::ha::state_ledger::{LEDGER_BLOCKS_PREFIX, LEDGER_PREFIX as LEDGER_IMMUTABLE_PREFIX};
+
 fn apply_compact_into(
     inner: &mut StoreInner,
     compact_rev: &mut i64,
@@ -777,6 +779,18 @@ fn apply_compact_into(
     let mut removed_floor_keys = Vec::new();
 
     for (k, hist) in inner.keys.iter_mut() {
+        // Immutable Quasar HA ledger block keys (`/hanzo/ha/ledger/blocks/...`) are
+        // never compacted away or deleted: preserve their full history in memory and
+        // promote live blocks to the durable floor before log entries `< revision`
+        // are pruned on disk.
+        if k.starts_with(LEDGER_BLOCKS_PREFIX) {
+            if let Some(latest_live) = hist.iter().rev().find(|e| !e.deleted) {
+                if latest_live.revision < revision && latest_live.revision >= old_compact_rev {
+                    promoted_floor.push(latest_live.to_wal_record());
+                }
+            }
+            continue;
+        }
         let mut floor_idx: Option<usize> = None;
         for (i, e) in hist.iter().enumerate() {
             if e.revision <= revision {
@@ -789,12 +803,13 @@ fn apply_compact_into(
         if start > 0 {
             hist.drain(0..start);
         }
-        if hist.is_empty()
-            || (hist.len() == 1 && hist[0].deleted && hist[0].revision < revision)
+        if !k.starts_with(LEDGER_IMMUTABLE_PREFIX)
+            && (hist.is_empty()
+                || (hist.len() == 1 && hist[0].deleted && hist[0].revision < revision))
         {
             to_remove.push(k.clone());
             removed_floor_keys.push(k.clone());
-        } else {
+        } else if !hist.is_empty() {
             if start > 0 && hist[0].prev.is_some() {
                 let mut first = (*hist[0]).clone();
                 first.prev = None;
@@ -807,10 +822,10 @@ fn apply_compact_into(
                     if start > 0 || first.revision >= old_compact_rev {
                         promoted_floor.push(first.to_wal_record());
                     }
-                } else {
+                } else if !k.starts_with(LEDGER_IMMUTABLE_PREFIX) {
                     removed_floor_keys.push(k.clone());
                 }
-            } else if start > 0 {
+            } else if start > 0 && !k.starts_with(LEDGER_IMMUTABLE_PREFIX) {
                 // Earliest surviving entry is now in `log` (>= revision); remove superseded floor entry.
                 removed_floor_keys.push(k.clone());
             }

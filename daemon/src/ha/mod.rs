@@ -10,6 +10,7 @@ pub mod cluster;
 pub mod etcd_proto;
 pub mod kine;
 pub mod lease_coordinator;
+pub mod state_ledger;
 pub mod store;
 pub mod zapdb_store;
 pub mod wal;
@@ -19,6 +20,7 @@ use crate::ha::backend::{BackendKind, BackendStatus, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend};
 use crate::ha::kine::{KineAdapter, KineServerHandle};
 use crate::ha::lease_coordinator::{LeaseCoordinatorConfig, LeaseCoordinatorHandle};
+use crate::ha::state_ledger::StateLedger;
 use crate::ledger::Ledger;
 use crate::paths;
 use crate::table::{Fut, Reply, Subsystem};
@@ -61,31 +63,37 @@ pub struct HaConfig {
     pub coordinator: Option<LeaseCoordinatorConfig>,
 }
 
-/// Names retired with the embedded HA proxy, the Go kine sidecar and the
-/// peer-list lease coordinator. The outer
-/// `Some` marks a key as retired; the inner value is its replacement, `None`
-/// where the setting has no successor.
-fn retired_setting(key: &str) -> Option<Option<String>> {
+enum RetiredReason {
+    Rename(String),
+    Remove(&'static str),
+}
+
+/// Names retired with the embedded HA proxy, the Go kine sidecar, Patroni, and
+/// the peer-list lease coordinator.
+fn retired_setting(key: &str) -> Option<RetiredReason> {
+    const NO_SUCCESSOR: &str = "remove it: hanzoai/ingress quasarHA owns HA listeners";
+    const PATRONI_RETIRED: &str = "remove Patroni: hanzod + hanzoai/ha Quasar consensus owns SQL HA";
     match key {
-        "HANZO_HA_PROXY_PEERS" | "HANZO_HA_PEERS_PG" => Some(Some(
+        "HANZO_HA_PROXY_PEERS" | "HANZO_HA_PEERS_PG" => Some(RetiredReason::Rename(
             "HANZO_HA_PG_ADDR + HANZO_HA_PG_CONNINFO_FILE (this node only)".into(),
         )),
         "HANZO_HA_PROXY_SENTINELS"
         | "HANZO_HA_PROXY_SENTINEL_NAME"
         | "HANZO_KV_SENTINELS"
-        | "HANZO_KV_SENTINEL_NAME" => Some(Some(
+        | "HANZO_KV_SENTINEL_NAME" => Some(RetiredReason::Rename(
             "HANZO_HA_KV_ADDR (KV authority is verified locally with ROLE)".into(),
         )),
-        "HANZO_HA_LEASE_COORDINATOR" => Some(Some(
-            "nothing: the coordinator runs exactly when HANZO_HA_PG_ADDR or HANZO_HA_KV_ADDR is set"
+        "HANZO_HA_LEASE_COORDINATOR" => Some(RetiredReason::Rename(
+            "nothing: the coordinator runs whenever any HANZO_HA_<DOMAIN>_ADDR is set"
                 .into(),
         )),
-        "HANZO_KINE_LISTEN" => Some(Some("HANZO_HA_LISTEN_ADDRESS".into())),
-        "HANZO_KINE_METRICS" => Some(Some("HANZO_HA_METRICS_BIND_ADDRESS".into())),
-        k if k.starts_with("HANZO_HA_PROXY") => Some(None),
+        "HANZO_KINE_LISTEN" => Some(RetiredReason::Rename("HANZO_HA_LISTEN_ADDRESS".into())),
+        "HANZO_KINE_METRICS" => Some(RetiredReason::Rename("HANZO_HA_METRICS_BIND_ADDRESS".into())),
+        k if k.starts_with("PATRONI_") => Some(RetiredReason::Remove(PATRONI_RETIRED)),
+        k if k.starts_with("HANZO_HA_PROXY") => Some(RetiredReason::Remove(NO_SUCCESSOR)),
         k => k
             .strip_prefix("HANZO_KINE_")
-            .map(|rest| Some(format!("HANZO_HA_{rest}"))),
+            .map(|rest| RetiredReason::Rename(format!("HANZO_HA_{rest}"))),
     }
 }
 
@@ -98,8 +106,8 @@ fn retired_settings_error<'a>(
     let mut found: Vec<String> = env_keys
         .filter_map(|k| {
             retired_setting(k).map(|r| match r {
-                Some(new) => format!("{k} (rename to {new})"),
-                None => format!("{k} ({NO_SUCCESSOR})"),
+                RetiredReason::Rename(new) => format!("{k} (rename to {new})"),
+                RetiredReason::Remove(msg) => format!("{k} ({msg})"),
             })
         })
         .collect();
@@ -346,7 +354,7 @@ impl HaConfig {
             &["HANZO_HA_LEASE_TIMEOUT"],
             "lease_timeout",
         )
-        .unwrap_or_else(|| "15s".to_string());
+        .unwrap_or_else(|| "30s".to_string());
 
         let rpc_timeout = str_opt(
             &["HANZO_HA_RPC_TIMEOUT"],
@@ -824,14 +832,18 @@ impl Ha {
     }
 
     /// Operator grant of a writer lease to this node (`POST /v1/ha/grant`,
-    /// body `{"domain":"pg"|"kv"}`). The coordinator still requires a verified
-    /// local primary and never preempts an unexpired lease.
+    /// body `{"domain":"pg"|"kv"|"s3"|"datastore"|"base"|"cloud"|"chain"}`).
+    /// The coordinator still requires a verified local primary and never
+    /// preempts an unexpired lease.
     async fn grant(&self, who: &str, body: &[u8]) -> Response {
         let domain = serde_json::from_slice::<Value>(body)
             .ok()
             .and_then(|v| v.get("domain").and_then(|d| d.as_str()).map(str::to_string));
         let Some(domain) = domain else {
-            return Response::error(400, "body must be {\"domain\":\"pg\"|\"kv\"}");
+            return Response::error(
+                400,
+                "body must be {\"domain\":\"pg\"|\"kv\"|\"s3\"|\"datastore\"|\"base\"|\"cloud\"|\"chain\"}",
+            );
         };
         let coord = self.coord_ref.lock().unwrap().clone();
         let Some(coord) = coord else {
@@ -847,6 +859,81 @@ impl Ha {
         self.ledger.record(who, "ha.grant", &what);
         let code = if decision.authorized { 200 } else { 409 };
         Response::json(code, &json!(decision))
+    }
+
+    fn parse_query_u64(target: &str, name: &str) -> Option<u64> {
+        let query = target.split_once('?')?.1;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == name {
+                    return v.parse::<u64>().ok();
+                }
+            }
+        }
+        None
+    }
+
+    async fn ledger_list_response(&self, target: &str) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        let from = Self::parse_query_u64(target, "from").unwrap_or(1).max(1);
+        let limit = Self::parse_query_u64(target, "limit")
+            .map(|l| (l as usize).min(1000))
+            .unwrap_or(100);
+        let snap = match StateLedger::current_state(&backend).await {
+            Ok(s) => s,
+            Err(e) => return Response::error(500, &e),
+        };
+        let blocks = match StateLedger::list(&backend, from, limit).await {
+            Ok(b) => b,
+            Err(e) => return Response::error(500, &e),
+        };
+        Response::json(
+            200,
+            &json!({
+                "head": {
+                    "height": snap.height,
+                    "head_hash": snap.head_hash,
+                    "state_root": snap.state_root,
+                },
+                "state_root": snap.state_root,
+                "blocks": blocks,
+            }),
+        )
+    }
+
+    async fn ledger_verify_response(&self) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        match StateLedger::verify(&backend).await {
+            Ok(report) => Response::json(200, &json!(report)),
+            Err(err) => Response::json(
+                409,
+                &json!({
+                    "valid": false,
+                    "height": 0,
+                    "head_hash": "",
+                    "state_root": "",
+                    "verified_blocks": 0,
+                    "error": err,
+                }),
+            ),
+        }
+    }
+
+    async fn ledger_state_response(&self) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        match StateLedger::current_state(&backend).await {
+            Ok(snap) => Response::json(200, &json!(snap)),
+            Err(e) => Response::error(500, &e),
+        }
     }
 }
 
@@ -876,6 +963,15 @@ impl Subsystem for Ha {
             match (req.method.as_str(), path) {
                 ("GET", "/v1/ha") | ("GET", "/v1/ha/health") => {
                     Ok(Reply::Whole(Response::json(200, &self.status())))
+                }
+                ("GET", "/v1/ha/ledger") => {
+                    Ok(Reply::Whole(self.ledger_list_response(&req.target).await))
+                }
+                ("GET", "/v1/ha/ledger/verify") => {
+                    Ok(Reply::Whole(self.ledger_verify_response().await))
+                }
+                ("GET", "/v1/ha/state") => {
+                    Ok(Reply::Whole(self.ledger_state_response().await))
                 }
                 ("POST", "/v1/ha/grant") => Ok(Reply::Whole(self.grant(who, &req.body).await)),
                 _ => Ok(Reply::Whole(Response::error(404, "not found"))),
@@ -1168,6 +1264,126 @@ mod tests {
         assert!(err.contains("HANZO_HA_PEERS_PG (rename to HANZO_HA_PG_ADDR"));
         assert!(err.contains("HANZO_KV_SENTINELS (rename to HANZO_HA_KV_ADDR"));
         assert!(err.contains("HANZO_HA_LEASE_COORDINATOR (rename to nothing"));
+    }
+
+    #[test]
+    fn retired_patroni_env_vars_are_rejected_with_explicit_message() {
+        let env = env_of(&[
+            ("HANZO_HA_NODE_ID", "b"),
+            ("PATRONI_SCOPE", "hanzo-pg"),
+            ("PATRONI_NAME", "pg-1"),
+        ]);
+        let err = HaConfig::from_sources(&Value::Null, &env)
+            .config_error
+            .expect("PATRONI_* env vars must be refused");
+        assert!(
+            err.contains("PATRONI_SCOPE (remove Patroni: hanzod + hanzoai/ha Quasar consensus owns SQL HA)"),
+            "{err}"
+        );
+        assert!(
+            err.contains("PATRONI_NAME (remove Patroni: hanzod + hanzoai/ha Quasar consensus owns SQL HA)"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ha_http_routes_serve_ledger_verify_and_state() {
+        use crate::ha::state_ledger::StateLedgerEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let grpc_port = crate::proc::free_port().unwrap();
+        let metrics_port = crate::proc::free_port().unwrap();
+        let cfg = HaConfig {
+            disabled: false,
+            backend: BackendKind::Quasar,
+            adapter: "kine".into(),
+            node_id: "route-node".into(),
+            listen_addr: format!("127.0.0.1:{grpc_port}"),
+            metrics_addr: format!("127.0.0.1:{metrics_port}"),
+            data_dir: dir.path().to_path_buf(),
+            quasar_listen: String::new(),
+            quasar_advertise: String::new(),
+            peers: String::new(),
+            quorum: 1,
+            heartbeat_interval: "200ms".into(),
+            lease_timeout: "30s".into(),
+            rpc_timeout: "5s".into(),
+            sync_writes: Some(false),
+            endpoint_override: None,
+            config_error: None,
+            coordinator: None,
+        };
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
+        let ha = Ha::with_config(ledger, cfg);
+        assert!(ha.ensure_running().await.unwrap());
+
+        let backend = ha.backend_ref.lock().unwrap().clone().unwrap();
+        let _ = StateLedger::append(
+            &backend,
+            StateLedgerEntry {
+                timestamp_ms: 1_797_026_400_000,
+                node_id: "route-node".into(),
+                domain: "s3".into(),
+                key: "/hanzo/ha/s3/leader".into(),
+                action: "grant".into(),
+                epoch: 1,
+                owner: "route-node".into(),
+                addr: "192.0.2.10:9000".into(),
+                quorum_term: 1,
+                quorum_revision: 0,
+                detail: "initial grant".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let req_get = |target: &str| Request {
+            method: "GET".into(),
+            target: target.into(),
+            headers: vec![],
+            body: vec![],
+        };
+
+        // GET /v1/ha/ledger?from=1&limit=10
+        let Reply::Whole(r_ledger) = ha
+            .frame("test", req_get("/v1/ha/ledger?from=1&limit=10"))
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(r_ledger.status, 200);
+        let j_ledger: Value = serde_json::from_slice(&r_ledger.body).unwrap();
+        assert_eq!(j_ledger["head"]["height"], 1);
+        assert_eq!(j_ledger["blocks"].as_array().unwrap().len(), 1);
+        assert_eq!(j_ledger["blocks"][0]["domain"], "s3");
+        assert_eq!(j_ledger["state_root"], j_ledger["head"]["state_root"]);
+
+        // GET /v1/ha/ledger/verify
+        let Reply::Whole(r_verify) = ha
+            .frame("test", req_get("/v1/ha/ledger/verify"))
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(r_verify.status, 200);
+        let j_verify: Value = serde_json::from_slice(&r_verify.body).unwrap();
+        assert_eq!(j_verify["valid"], true);
+        assert_eq!(j_verify["height"], 1);
+        assert_eq!(j_verify["verified_blocks"], 1);
+
+        // GET /v1/ha/state
+        let Reply::Whole(r_state) = ha.frame("test", req_get("/v1/ha/state")).await.unwrap() else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(r_state.status, 200);
+        let j_state: Value = serde_json::from_slice(&r_state.body).unwrap();
+        assert_eq!(j_state["height"], 1);
+        assert_eq!(j_state["domains"]["/hanzo/ha/s3/leader"]["owner"], "route-node");
+        assert_eq!(j_state["domains"]["/hanzo/ha/s3/leader"]["addr"], "192.0.2.10:9000");
+
+        ha.stop_embedded().await;
     }
 
     #[tokio::test]
