@@ -9,7 +9,12 @@
 //! The rules follow `hanzoai/ha` `lease.Elector`:
 //! - an unexpired lease held by another node is never preempted;
 //! - the holder renews at the same epoch while it stays a verified primary,
-//!   and withholds renewal the moment it is not, so the lease expires;
+//!   and withholds renewal the moment it is not, so the lease expires. A slow
+//!   answer is waited for while a renewal can still commit; no answer renews
+//!   nothing, and a lease too close to its end is left to expire;
+//! - a lease is dated from when its probe was sent, so it names a server for at
+//!   most one TTL after the last probe that found it primary was sent;
+//! - each domain runs on its own loop, so one slow server delays only itself;
 //! - an expired lease is reacquired by its former holder, or taken over by
 //!   another node only when that domain's takeover is enabled, always at an
 //!   epoch above every epoch this node has seen, so ingress drains the old
@@ -38,6 +43,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::time::Instant;
 
 pub const CANONICAL_PG_WRITER_KEY: &str = "/hanzo/ha/pg/writer";
 pub const CANONICAL_KV_MASTER_KEY: &str = "/hanzo/ha/kv/master";
@@ -49,7 +55,10 @@ pub const CANONICAL_CHAIN_LEADER_KEY: &str = "/hanzo/ha/chain/leader";
 
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 30;
 pub const DEFAULT_RENEW_INTERVAL_SECS: u64 = 5;
-pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 4;
+/// Long enough for a healthy server on a busy disk to answer.
+pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 10;
+/// Lease time kept back from a probe so the renewal can still commit.
+const COMMIT_MARGIN: Duration = Duration::from_secs(2);
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// What this node's local writer is, as verified just now.
@@ -87,7 +96,7 @@ impl Probe {
     pub async fn verify_with_timeout(&self, timeout: Duration) -> Verdict {
         let fut = async {
             match self {
-                Probe::Pg { conninfo_file } => verify_pg(conninfo_file).await,
+                Probe::Pg { conninfo_file } => verify_pg(conninfo_file, timeout).await,
                 Probe::Kv {
                     addr,
                     password_file,
@@ -115,29 +124,43 @@ async fn verify_http(url: &str, timeout: Duration) -> Verdict {
     .unwrap_or(Verdict::Unreachable)
 }
 
-async fn verify_pg(conninfo_file: &std::path::Path) -> Verdict {
+async fn verify_pg(conninfo_file: &std::path::Path, timeout: Duration) -> Verdict {
     let Ok(conninfo) = std::fs::read_to_string(conninfo_file) else {
         return Verdict::Unreachable;
     };
-    let Ok((client, conn)) = tokio_postgres::connect(conninfo.trim(), tokio_postgres::NoTls).await
-    else {
+    let Ok(mut config) = conninfo.trim().parse::<tokio_postgres::Config>() else {
         return Verdict::Unreachable;
     };
-    let driver = tokio::spawn(conn);
+    config.connect_timeout(timeout);
+    let Ok((client, conn)) = config.connect(tokio_postgres::NoTls).await else {
+        return Verdict::Unreachable;
+    };
+    // The connection is driven here rather than on a task of its own, so it
+    // closes with the probe however the probe ends.
+    tokio::select! {
+        biased;
+        verdict = ask_pg(&client, timeout) => verdict,
+        _ = conn => Verdict::Unreachable,
+    }
+}
+
+async fn ask_pg(client: &tokio_postgres::Client, timeout: Duration) -> Verdict {
+    // The server gives up on its side too.
+    let limit = format!("SET statement_timeout = {}", timeout.as_millis());
+    if client.batch_execute(&limit).await.is_err() {
+        return Verdict::Unreachable;
+    }
     // A primary is out of recovery AND accepts writes: a primary forced
     // read-only (default_transaction_read_only) is no writer either.
     let sql = "SELECT pg_is_in_recovery(), current_setting('transaction_read_only')";
-    let verdict = match client.query_one(sql, &[]).await {
+    match client.query_one(sql, &[]).await {
         Ok(row) => match (row.try_get::<_, bool>(0), row.try_get::<_, String>(1)) {
             (Ok(false), Ok(ro)) if ro == "off" => Verdict::Primary,
             (Ok(_), Ok(_)) => Verdict::NotPrimary,
             _ => Verdict::Unreachable,
         },
         Err(_) => Verdict::Unreachable,
-    };
-    drop(client);
-    driver.abort();
-    verdict
+    }
 }
 
 async fn verify_kv(addr: &str, password_file: Option<&std::path::Path>) -> Verdict {
@@ -304,7 +327,7 @@ impl LeaseCoordinatorConfig {
     ///
     /// Timing is configurable via `HANZO_HA_LEASE_TTL_SECS` (default 30),
     /// `HANZO_HA_RENEW_INTERVAL_SECS` (default 5), and `HANZO_HA_PROBE_TIMEOUT_SECS`
-    /// (default 4), with `renew < ttl / 2`. `members` are the quorum's member ids
+    /// (default 10), with `renew < ttl / 2`. `members` are the quorum's member ids
     /// (empty for a single node); this node must be one of them.
     ///
     /// `Ok(None)` when no domain is configured.
@@ -535,6 +558,13 @@ impl Elector {
         }
     }
 
+    /// [`Self::verify_local`], retry included, waiting no longer than `budget`.
+    async fn verified(&self, budget: Duration) -> Verdict {
+        tokio::time::timeout(budget, self.verify_local())
+            .await
+            .unwrap_or(Verdict::Unreachable)
+    }
+
     fn ledger_action(outcome: Outcome) -> Option<&'static str> {
         match outcome {
             Outcome::Granted => Some("grant"),
@@ -692,8 +722,10 @@ impl Elector {
         }
     }
 
-    /// One step of the loop. Never creates a missing lease.
+    /// One step of the loop, started at `now`. Never creates a missing lease.
     pub async fn reconcile(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
+        let began = Instant::now();
+        let clock = || now + began.elapsed();
         let mut st = self.state.lock().await;
         let (rev, lease) = match self.read(backend).await {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
@@ -708,11 +740,15 @@ impl Elector {
         st.high_water = lease.epoch;
         let mine = lease.node == self.node_id;
 
-        if !lease.is_expired(now) {
+        if !lease.is_expired(clock()) {
             if !mine {
                 return self.decide(Outcome::Follower, Some(lease), String::new());
             }
-            let verdict = self.verify_local().await;
+            let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+            let sent = clock();
+            let left = expires.duration_since(sent).unwrap_or_default();
+            let verdict = self.verified(left.saturating_sub(COMMIT_MARGIN)).await;
+            let now = clock();
             if verdict != Verdict::Primary {
                 let detail = format!("local writer is {verdict:?}; letting the lease expire");
                 self.record_ledger_transition(
@@ -745,8 +781,23 @@ impl Elector {
                 .await;
                 return self.decide(Outcome::Withheld, Some(lease), detail);
             }
+            // An expired lease is only re-taken at a higher epoch, so one that
+            // may end before a renewal commits is not renewed.
+            if now + COMMIT_MARGIN >= expires {
+                let detail = "the lease ends before a renewal can commit".to_string();
+                self.record_ledger_transition(
+                    backend,
+                    &mut st,
+                    now,
+                    Outcome::Withheld,
+                    &lease,
+                    rev,
+                    &detail,
+                )
+                .await;
+                return self.decide(Outcome::Withheld, Some(lease), detail);
+            }
             let updated = parse_rfc3339_utc(&lease.updated_at).unwrap_or(UNIX_EPOCH);
-            let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
             let due = now.duration_since(updated).unwrap_or_default() >= self.renew_interval
                 || expires.duration_since(now).unwrap_or_default() <= self.lease_ttl / 2
                 || lease.key.is_empty()
@@ -760,13 +811,15 @@ impl Elector {
                     detail: String::new(),
                 };
             }
-            let next = self.mint(lease.epoch, now);
+            let next = self.mint(lease.epoch, sent);
             return self
                 .swap(backend, &mut st, now, Some(rev), next, Outcome::Renewed)
                 .await;
         }
 
+        let sent = clock();
         let verdict = self.verify_local().await;
+        let now = clock();
         if verdict != Verdict::Primary {
             let detail = format!("local writer is {verdict:?}");
             self.record_ledger_transition(
@@ -783,13 +836,13 @@ impl Elector {
         }
         let epoch = lease.epoch.max(st.high_water) + 1;
         if mine {
-            let next = self.mint(epoch, now);
+            let next = self.mint(epoch, sent);
             return self
                 .swap(backend, &mut st, now, Some(rev), next, Outcome::Reacquired)
                 .await;
         }
         if self.domain.takeover {
-            let next = self.mint(epoch, now);
+            let next = self.mint(epoch, sent);
             return self
                 .swap(backend, &mut st, now, Some(rev), next, Outcome::TookOver)
                 .await;
@@ -804,6 +857,8 @@ impl Elector {
     /// Operator grant: creates the lease, or re-grants an expired one, to this
     /// node. Requires a verified primary; never preempts an unexpired lease.
     pub async fn grant(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
+        let began = Instant::now();
+        let clock = || now + began.elapsed();
         let mut st = self.state.lock().await;
         let current = match self.read(backend).await {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
@@ -821,7 +876,7 @@ impl Elector {
                     return self.decide(Outcome::StaleRead, Some(lease), detail);
                 }
                 st.high_water = lease.epoch;
-                if !lease.is_expired(now) {
+                if !lease.is_expired(clock()) {
                     if lease.node != self.node_id {
                         let detail = format!("{} holds an unexpired lease; grants never preempt", lease.node);
                         return Decision {
@@ -846,7 +901,9 @@ impl Elector {
                             detail,
                         };
                     }
-                    let verdict = self.verify_local().await;
+                    let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+                    let left = expires.duration_since(clock()).unwrap_or_default();
+                    let verdict = self.verified(left.saturating_sub(COMMIT_MARGIN)).await;
                     if verdict != Verdict::Primary {
                         let detail = format!(
                             "local writer is {verdict:?}; unexpired lease holder is no longer primary"
@@ -870,12 +927,14 @@ impl Elector {
                 (Some(rev), lease.epoch)
             }
         };
+        let sent = clock();
         let verdict = self.verify_local().await;
+        let now = clock();
         if verdict != Verdict::Primary {
             let detail = format!("local writer is {verdict:?}; only a verified primary is granted");
             return self.decide(Outcome::Refused, None, detail);
         }
-        let next = self.mint(floor.max(st.high_water) + 1, now);
+        let next = self.mint(floor.max(st.high_water) + 1, sent);
         self.swap(backend, &mut st, now, rev, next, Outcome::Granted)
             .await
     }
@@ -886,7 +945,7 @@ pub struct LeaseCoordinatorHandle {
     notify: Arc<Notify>,
     electors: Vec<Arc<Elector>>,
     backend: Arc<dyn StorageBackend>,
-    last: Arc<StdMutex<Vec<Decision>>>,
+    last: Arc<StdMutex<Vec<Option<Decision>>>>,
 }
 
 impl LeaseCoordinatorHandle {
@@ -903,28 +962,27 @@ impl LeaseCoordinatorHandle {
             .collect();
         let shutdown = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
-        let last = Arc::new(StdMutex::new(Vec::new()));
-        let (s, n, e, b, l) = (
-            Arc::clone(&shutdown),
-            Arc::clone(&notify),
-            electors.clone(),
-            Arc::clone(&backend),
-            Arc::clone(&last),
-        );
+        let last = Arc::new(StdMutex::new(vec![None; electors.len()]));
         let every = cfg.renew_interval;
-        ha_handle.spawn(async move {
-            while !s.load(Ordering::Acquire) {
-                let mut step = Vec::with_capacity(e.len());
-                for elector in &e {
-                    step.push(elector.reconcile(&b, SystemTime::now()).await);
+        for (slot, elector) in electors.iter().cloned().enumerate() {
+            let (s, n, b, l) = (
+                Arc::clone(&shutdown),
+                Arc::clone(&notify),
+                Arc::clone(&backend),
+                Arc::clone(&last),
+            );
+            ha_handle.spawn(async move {
+                while !s.load(Ordering::Acquire) {
+                    let began = Instant::now();
+                    let step = elector.reconcile(&b, SystemTime::now()).await;
+                    l.lock().unwrap()[slot] = Some(step);
+                    tokio::select! {
+                        _ = tokio::time::sleep(every.saturating_sub(began.elapsed())) => {}
+                        _ = n.notified() => {}
+                    }
                 }
-                *l.lock().unwrap() = step;
-                tokio::select! {
-                    _ = tokio::time::sleep(every) => {}
-                    _ = n.notified() => {}
-                }
-            }
-        });
+            });
+        }
         Self {
             shutdown,
             notify,
@@ -936,7 +994,7 @@ impl LeaseCoordinatorHandle {
 
     /// The decisions of the latest step, for `/v1/ha` status.
     pub fn decisions(&self) -> Vec<Decision> {
-        self.last.lock().unwrap().clone()
+        self.last.lock().unwrap().iter().flatten().cloned().collect()
     }
 
     /// `POST /v1/ha/grant`: `None` when this node does not serve `domain`.
@@ -1226,6 +1284,63 @@ mod tests {
         addr
     }
 
+    /// A KV server that answers `ROLE` after `delay`.
+    async fn slow_kv(role: &'static str, delay: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = s.into_split();
+                    let mut r = BufReader::new(r);
+                    let mut line = String::new();
+                    // `*1`, `$4`, `ROLE`.
+                    for _ in 0..3 {
+                        r.read_line(&mut line).await.unwrap();
+                    }
+                    tokio::time::sleep(delay).await;
+                    let reply = format!("*3\r\n${}\r\n{}\r\n:0\r\n*0\r\n", role.len(), role);
+                    let _ = w.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// A Postgres server that completes the startup handshake and then never
+    /// answers. The receiver fires when the client closes the connection.
+    async fn mute_pg() -> (String, tokio::sync::oneshot::Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed, seen) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let len = s.read_i32().await.unwrap();
+            let mut startup = vec![0u8; len as usize - 4];
+            s.read_exact(&mut startup).await.unwrap();
+            // AuthenticationOk, then ReadyForQuery.
+            s.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await.unwrap();
+            let mut buf = [0u8; 256];
+            while s.read(&mut buf).await.unwrap_or(0) > 0 {}
+            let _ = closed.send(());
+        });
+        let dsn = "user=probe dbname=postgres sslmode=disable";
+        (format!("host=127.0.0.1 port={port} {dsn}"), seen)
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_pg_probe_closes_its_connection() {
+        let (conninfo, closed) = mute_pg().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("conninfo");
+        std::fs::write(&file, conninfo).unwrap();
+        let probe = Probe::Pg { conninfo_file: file };
+        let waited = tokio::time::timeout(Duration::from_secs(1), probe.verify()).await;
+        assert!(waited.is_err(), "the server never answers: {waited:?}");
+        let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
+        closed.expect("connection left open").unwrap();
+    }
+
     fn closed_addr() -> String {
         std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -1390,6 +1505,200 @@ mod tests {
             .await
             .unwrap();
         assert!(ok);
+    }
+
+    fn probed(key: &'static str, addr: &str) -> Domain {
+        Domain {
+            name: "pg",
+            key,
+            addr: addr.into(),
+            default_port: 5432,
+            probe: Probe::Kv { addr: addr.into(), password_file: None },
+            takeover: false,
+        }
+    }
+
+    fn only(domains: Vec<Domain>) -> LeaseCoordinatorConfig {
+        LeaseCoordinatorConfig {
+            node_id: "a".into(),
+            domains,
+            lease_ttl: Duration::from_secs(15),
+            renew_interval: Duration::from_secs(1),
+            probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
+        }
+    }
+
+    /// Seeds a lease held by `a` for `server`, lets `a` reconcile once against
+    /// that server, and returns the decision, the revision before and after, and
+    /// how long the step took.
+    async fn holder_steps(server: &str, lasts: i64) -> (Decision, i64, i64, Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "a", server, 7, at(lasts)).await;
+        let (before, _) = stored(&store).await.unwrap();
+        let domain = probed(CANONICAL_PG_WRITER_KEY, server);
+        let elector = Elector::new(&only(vec![domain.clone()]), domain);
+        let began = Instant::now();
+        let d = elector.reconcile(&store, SystemTime::now()).await;
+        let took = began.elapsed();
+        let (after, _) = stored(&store).await.unwrap();
+        (d, before, after, took)
+    }
+
+    #[tokio::test]
+    async fn a_slow_primary_keeps_its_lease() {
+        let server = slow_kv("master", Duration::from_secs(4)).await;
+        let (d, before, after, _) = holder_steps(&server, 12).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Renewed, true), "{}", d.detail);
+        assert!(after > before);
+        let lease = d.lease.unwrap();
+        assert_eq!(lease.epoch, 7);
+        // Dated from when the probe was sent: the 4s it took is already spent.
+        let expires = parse_rfc3339_utc(&lease.expires_at).unwrap();
+        let answered = SystemTime::now();
+        assert!(expires > answered && expires <= answered + Duration::from_secs(11));
+    }
+
+    #[tokio::test]
+    async fn a_sustained_slow_primary_never_lapses() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let server = slow_kv("master", Duration::from_secs(5)).await;
+        seed(&store, "a", &server, 7, at(15)).await;
+        let (_, seeded) = stored(&store).await.unwrap();
+        let mut cfg = only(vec![probed(CANONICAL_PG_WRITER_KEY, &server)]);
+        cfg.renew_interval = Duration::from_secs(4);
+        let rt = tokio::runtime::Handle::current();
+        let handle = LeaseCoordinatorHandle::start(cfg, Arc::clone(&store), &rt);
+        let began = Instant::now();
+        let mut lease = seeded.clone();
+        while began.elapsed() < Duration::from_secs(18) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            lease = stored(&store).await.unwrap().1;
+            assert_eq!(lease.epoch, 7);
+            assert!(!lease.is_expired(SystemTime::now()), "lapsed: {}", lease.expires_at);
+        }
+        handle.stop();
+        assert!(parse_rfc3339_utc(&lease.expires_at) > parse_rfc3339_utc(&seeded.expires_at));
+    }
+
+    #[tokio::test]
+    async fn a_lease_with_under_two_seconds_left_is_not_renewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let a = local("a", A_PG, false, Verdict::Primary);
+        seed(&store, "a", A_PG, 7, at(2)).await;
+        let (before, _) = stored(&store).await.unwrap();
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{}", d.detail);
+        assert_eq!(stored(&store).await.unwrap().0, before);
+    }
+
+    /// A probe that blocks its thread cannot be cut off, so the answer can
+    /// arrive after the lease has ended.
+    #[tokio::test]
+    async fn an_answer_after_expiry_takes_a_new_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let stall = Arc::new(AtomicBool::new(true));
+        let verify: Verifier = Arc::new(move || {
+            let stall = Arc::clone(&stall);
+            Box::pin(async move {
+                if stall.swap(false, Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                Verdict::Primary
+            })
+        });
+        let domain = probed(CANONICAL_PG_WRITER_KEY, A_PG);
+        let elector = Elector::with_verifier(&only(vec![domain.clone()]), domain, verify);
+        seed(&store, "a", A_PG, 7, at(4)).await;
+        let (before, _) = stored(&store).await.unwrap();
+
+        let d = elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{}", d.detail);
+        assert_eq!(stored(&store).await.unwrap().0, before);
+
+        let d = elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!(d.outcome, Outcome::Reacquired, "{}", d.detail);
+        assert_eq!(d.lease.unwrap().epoch, 8);
+    }
+
+    #[tokio::test]
+    async fn a_grant_does_not_wait_past_the_held_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let verify: Verifier = Arc::new(|| Box::pin(std::future::pending()));
+        let domain = probed(CANONICAL_PG_WRITER_KEY, A_PG);
+        let elector = Elector::with_verifier(&only(vec![domain.clone()]), domain, verify);
+        seed(&store, "a", A_PG, 5, at(5)).await;
+        let began = Instant::now();
+        let d = elector.grant(&store, SystemTime::now()).await;
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!((d.outcome, d.authorized), (Outcome::Refused, false), "{}", d.detail);
+    }
+
+    #[tokio::test]
+    async fn a_grant_judges_expiry_after_it_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let a = local("a", A_PG, false, Verdict::Primary);
+        seed(&store, "a", A_PG, 5, at(2)).await;
+        let lock = a.elector.state.lock().await;
+        let (d, ()) = tokio::join!(a.elector.grant(&store, SystemTime::now()), async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(lock);
+        });
+        assert_eq!(d.outcome, Outcome::Granted, "{}", d.detail);
+        assert_eq!(d.lease.unwrap().epoch, 6);
+    }
+
+    #[tokio::test]
+    async fn a_dead_or_read_only_writer_is_not_renewed() {
+        for server in [closed_addr(), slow_kv("slave", Duration::ZERO).await] {
+            let (d, before, after, _) = holder_steps(&server, 12).await;
+            assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{}", d.detail);
+            assert_eq!(before, after);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_writer_is_given_up_on_before_its_lease_ends() {
+        let server = slow_kv("master", Duration::from_secs(60)).await;
+        let (d, before, after, took) = holder_steps(&server, 6).await;
+        assert!(took < Duration::from_secs(6), "{took:?}");
+        assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{}", d.detail);
+        assert_eq!(before, after);
+    }
+
+    #[tokio::test]
+    async fn a_hung_domain_does_not_hold_back_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let hung = slow_kv("master", Duration::from_secs(60)).await;
+        let healthy = slow_kv("master", Duration::ZERO).await;
+        seed(&store, "a", &hung, 1, at(9)).await;
+        let (_, mut lease) = stored(&store).await.unwrap();
+        lease.key = CANONICAL_KV_MASTER_KEY.into();
+        lease.addr = healthy.clone();
+        store
+            .create(CANONICAL_KV_MASTER_KEY, serde_json::to_vec(&lease).unwrap(), 0)
+            .await
+            .unwrap();
+
+        let cfg = only(vec![
+            probed(CANONICAL_PG_WRITER_KEY, &hung),
+            probed(CANONICAL_KV_MASTER_KEY, &healthy),
+        ]);
+        let rt = tokio::runtime::Handle::current();
+        let handle = LeaseCoordinatorHandle::start(cfg, Arc::clone(&store), &rt);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        handle.stop();
+        let (_, kv) = store.get(CANONICAL_KV_MASTER_KEY, 0, false).await.unwrap();
+        let kv: HaWriterLease = serde_json::from_slice(&kv.unwrap().value).unwrap();
+        let expires = parse_rfc3339_utc(&kv.expires_at).unwrap();
+        let fresh = SystemTime::now() + Duration::from_secs(10);
+        assert!(expires > fresh, "not renewed: {}", kv.expires_at);
     }
 
     #[tokio::test]
@@ -2038,7 +2347,7 @@ mod tests {
         assert_eq!(cfg.renew_interval, Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS));
         assert_eq!(cfg.renew_interval, Duration::from_secs(5));
         assert_eq!(cfg.probe_timeout, Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS));
-        assert_eq!(cfg.probe_timeout, Duration::from_secs(4));
+        assert_eq!(cfg.probe_timeout, Duration::from_secs(10));
 
         assert_eq!(cfg.domains.len(), 7);
         let summary: Vec<(&str, &str, bool)> = cfg
