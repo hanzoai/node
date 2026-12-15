@@ -26,7 +26,7 @@ pub enum Authority {
     /// CANNOT override, downgrade, or clear hazards established by Verified or Inferred consequences.
     #[default]
     Asserted = 0,
-    /// Inferred by neural model or capability adapter (e.g. Kai-2 / zKai-2), with uncertainty bounds.
+    /// Inferred by neural model or capability adapter (e.g. Kai-2), with uncertainty bounds.
     Inferred = 1,
     /// Verified by cryptographic signature, authenticated gateway, or trusted system telemetry/sensors.
     Verified = 2,
