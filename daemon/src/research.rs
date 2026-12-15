@@ -1030,6 +1030,8 @@ pub struct LocalResearchRun {
     pub hypothesis_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub study_id: Option<String>,
     pub benchmark: String,
     pub split: String,
     pub system: String,
@@ -1058,6 +1060,8 @@ pub struct ExecuteResearchReq {
     pub id: Option<String>,
     pub hypothesis_id: Option<String>,
     pub candidate_id: Option<String>,
+    #[serde(default)]
+    pub study_id: Option<String>,
     pub benchmark: String,
     #[serde(default = "default_split")]
     pub split: String,
@@ -1222,6 +1226,12 @@ impl Research {
     #[cfg(test)]
     pub fn allow_workspace_for_test(mut self) -> Self {
         self.allow_workspace = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_cloud_api_for_test(mut self, api: impl Into<String>) -> Self {
+        self.cloud_api = api.into();
         self
     }
 
@@ -2113,6 +2123,7 @@ impl Research {
             id: run_id.clone(),
             hypothesis_id: req.hypothesis_id.clone(),
             candidate_id: req.candidate_id.clone(),
+            study_id: req.study_id.clone(),
             benchmark: benchmark.clone(),
             split: req.split.trim().to_string(),
             system: req.system.trim().to_string(),
@@ -2651,28 +2662,39 @@ fn sync_to_cloud(
     if let Some(c) = &run.candidate_id {
         notes.push_str(&format!(" candidate_id={c}"));
     }
+    if let Some(s) = &run.study_id {
+        notes.push_str(&format!(" study_id={s}"));
+    }
     let facts_digest = run
         .artifacts
         .first()
         .map(|a| a.r#ref.clone())
         .unwrap_or_default();
 
-    let run_payload = json!({
-        "runs": [{
-            "id": run.id,
-            "benchmark": run.benchmark,
-            "split": run.split,
-            "system": run.system,
-            "commit": run.commit_sha,
-            "questions": run.questions,
-            "answered": run.answered,
-            "when": run.started_at,
-            "ended": run.ended_at.clone().unwrap_or_default(),
-            "facts_digest": facts_digest,
-            "measures": run.measures,
-            "notes": notes,
-        }]
+    let mut run_entry = json!({
+        "id": run.id,
+        "benchmark": run.benchmark,
+        "split": run.split,
+        "system": run.system,
+        "commit": run.commit_sha,
+        "questions": run.questions,
+        "answered": run.answered,
+        "when": run.started_at,
+        "ended": run.ended_at.clone().unwrap_or_default(),
+        "facts_digest": facts_digest,
+        "measures": run.measures,
+        "notes": notes,
     });
+    if let Some(h) = &run.hypothesis_id {
+        run_entry["hypothesis_id"] = json!(h);
+    }
+    if let Some(c) = &run.candidate_id {
+        run_entry["candidate_id"] = json!(c);
+    }
+    if let Some(s) = &run.study_id {
+        run_entry["study_id"] = json!(s);
+    }
+    let run_payload = json!({ "runs": [run_entry] });
     let mut req = agent.post(&format!("{cloud_api}/v1/research/runs"))
         .timeout(Duration::from_secs(15))
         .set("Authorization", &auth_header)
@@ -2836,6 +2858,7 @@ mod tests {
                     id: Some("exp-do-001".into()),
                     hypothesis_id: Some("sha256:hyp123".into()),
                     candidate_id: Some("sha256:cand456".into()),
+                    study_id: None,
                     benchmark: "swe-bench-verified".into(),
                     split: "test".into(),
                     system: "gen-local".into(),
@@ -2882,6 +2905,7 @@ mod tests {
                 id: Some("exp-do-001".into()),
                 hypothesis_id: None,
                 candidate_id: None,
+                study_id: None,
                 benchmark: "duplicate".into(),
                 split: "test".into(),
                 system: "gen-local".into(),
@@ -2909,6 +2933,7 @@ mod tests {
                     id: Some("exp-timeout".into()),
                     hypothesis_id: None,
                     candidate_id: None,
+                    study_id: None,
                     benchmark: "swe-bench-verified".into(),
                     split: "test".into(),
                     system: "gen-local".into(),
@@ -4296,6 +4321,7 @@ echo "bench ok"
                     id: Some("exp-fail".into()),
                     hypothesis_id: None,
                     candidate_id: None,
+                    study_id: None,
                     benchmark: "mini-bench".into(),
                     split: "test".into(),
                     system: "hanzod-local".into(),

@@ -25,6 +25,7 @@ use crate::me;
 use crate::paths;
 use crate::research::Research;
 use crate::team::Team;
+pub(crate) use claim::safe_id;
 pub(crate) use hardware::companion_hanzo_link_running;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -411,10 +412,10 @@ impl TasksWorker {
     /// tasks engine is FIFO per queue, so this gives FIFO within a priority and
     /// strict priority across them.
     ///
-    /// The embedded worker serves `gpu:<id>`, `hanzod:<host>` and `gpu-jobs`. A
-    /// queue-only worker serves `queue:<host>` and `queue:any` instead, so the
-    /// two never contend for a job: a job on a `queue:` name is invisible to the
-    /// embedded worker.
+    /// The embedded worker serves `gpu:<id>`, `gpu:<host>`, `hanzod:<host>` and
+    /// `gpu-jobs`. A queue-only worker serves `queue:<host>` and `queue:any`
+    /// instead, so the two never contend for a job: a job on a `queue:` name is
+    /// invisible to the embedded worker.
     /// Switches this worker to queue-only mode (see [`Self::claim_queues`]).
     pub fn queue_only(&self) {
         let mut c = self.cfg.lock().unwrap();
@@ -433,6 +434,10 @@ impl TasksWorker {
             vec![format!("queue:{}", self.hw.hostname), "queue:any".to_string()]
         } else {
             let mut b = vec![format!("gpu:{}", cfg.worker_id)];
+            let host_gpu = format!("gpu:{}", self.hw.hostname);
+            if !b.contains(&host_gpu) {
+                b.push(host_gpu);
+            }
             let host_q = format!("hanzod:{}", self.hw.hostname);
             if !b.contains(&host_q) {
                 b.push(host_q);
