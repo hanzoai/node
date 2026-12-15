@@ -252,9 +252,9 @@ fn detect_hardware_macos() -> HardwareFingerprint {
 
     let chip_gen = slugify(&chip);
     HardwareFingerprint {
-        os: "macos".to_string(),
+        os: crate::tasks_worker::canonical_os("macos"),
         os_version,
-        arch: std::env::consts::ARCH.to_string(),
+        arch: crate::tasks_worker::canonical_arch(std::env::consts::ARCH),
         chip,
         chip_gen,
         cpu_cores,
@@ -439,9 +439,9 @@ fn detect_hardware_other() -> HardwareFingerprint {
 
     let chip_gen = slugify(&chip);
     HardwareFingerprint {
-        os: std::env::consts::OS.to_string(),
+        os: crate::tasks_worker::canonical_os(std::env::consts::OS),
         os_version,
-        arch: std::env::consts::ARCH.to_string(),
+        arch: crate::tasks_worker::canonical_arch(std::env::consts::ARCH),
         chip,
         chip_gen,
         cpu_cores,
@@ -1189,7 +1189,7 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(hw.os, "macos");
+            assert_eq!(hw.os, "darwin");
             assert!(hw.gpu_cores > 0, "expected Apple Silicon GPU core count > 0, got {}", hw.gpu_cores);
         }
 

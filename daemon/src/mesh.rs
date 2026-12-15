@@ -450,6 +450,12 @@ pub struct NodeCard {
     pub cpus: usize,
     pub memory_bytes: u64,
     pub gpus: usize,
+    /// GPU product names as the driver reports them (`NVIDIA GB10`, `Radeon 8060S`,
+    /// `Apple M4 Max`), one per GPU; empty on a node that predates the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cpu_model: String,
     pub free_disk_bytes: u64,
     pub total_disk_bytes: u64,
     pub min_free_bytes: u64,
@@ -495,6 +501,9 @@ impl PeerEntry {
             "cpus": self.card.cpus,
             "memory_bytes": self.card.memory_bytes,
             "gpus": self.card.gpus,
+            "gpu_names": self.card.gpu_names,
+            "gpu_model": self.card.gpu_model(),
+            "cpu_model": self.card.cpu_model,
             "free_disk_bytes": self.card.free_disk_bytes,
             "total_disk_bytes": self.card.total_disk_bytes,
             "s3": self.card.s3,
@@ -622,6 +631,8 @@ pub struct MeshFabric {
     cpus: usize,
     memory_bytes: u64,
     gpus: usize,
+    gpu_names: Vec<String>,
+    cpu_model: String,
     cfg: Mutex<MeshConfig>,
     bound_port: AtomicU64,
     seq: AtomicU64,
@@ -635,6 +646,18 @@ pub struct MeshFabric {
     stopped: AtomicBool,
 }
 
+impl NodeCard {
+    /// The GPU column as one string: the product name, counted when there are several
+    /// (`2× NVIDIA GB10`); empty when the node reported no GPU.
+    pub fn gpu_model(&self) -> String {
+        match self.gpu_names.first() {
+            None => String::new(),
+            Some(name) if self.gpu_names.len() > 1 => format!("{}× {name}", self.gpu_names.len()),
+            Some(name) => name.clone(),
+        }
+    }
+}
+
 impl MeshFabric {
     pub fn new(cfg: MeshConfig, ledger: Arc<Ledger>) -> Arc<Self> {
         let hw = detect_hardware();
@@ -646,13 +669,12 @@ impl MeshFabric {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("{hostname}-{short}"));
 
+        // `<os>-<arch>` in the canonical spelling, the hostname, and the `uname -m`
+        // spelling older runner configs still select by (`linux-x86_64`, `linux-aarch64`).
         let mut default_labels = vec![format!("{}-{}", hw.os, hw.arch), hostname.clone()];
-        if hw.os == "linux" && hw.arch == "x86_64" {
-            default_labels.push("linux-amd64".into());
-        } else if hw.os == "linux" && hw.arch == "aarch64" {
-            default_labels.push("linux-arm64".into());
-        } else if hw.os == "windows" && hw.arch == "x86_64" {
-            default_labels.push("windows-amd64".into());
+        let legacy = format!("{}-{}", hw.os, crate::tasks_worker::uname_arch(&hw.arch));
+        if legacy != default_labels[0] {
+            default_labels.push(legacy);
         }
         let seeds: BTreeSet<String> = cfg.seed_peers.iter().cloned().collect();
         let port = cfg.bind_addr.port() as u64;
@@ -666,6 +688,8 @@ impl MeshFabric {
             cpus: hw.cpus,
             memory_bytes: hw.memory_bytes,
             gpus: hw.gpus.len(),
+            gpu_names: hw.gpus.iter().map(|g| g.name.clone()).collect(),
+            cpu_model: hw.cpu_model.clone(),
             cfg: Mutex::new(cfg),
             bound_port: AtomicU64::new(port),
             seq: AtomicU64::new(1),
@@ -760,6 +784,8 @@ impl MeshFabric {
             cpus: self.cpus,
             memory_bytes: self.memory_bytes,
             gpus: self.gpus,
+            gpu_names: self.gpu_names.clone(),
+            cpu_model: self.cpu_model.clone(),
             free_disk_bytes: free_disk,
             total_disk_bytes: total_disk,
             min_free_bytes: cfg.min_free_bytes,

@@ -15,7 +15,7 @@ mod tests;
 
 #[cfg(test)]
 pub use hardware::GpuInventory;
-pub use hardware::{detect_hardware, sanitize_hostname, HardwareInventory};
+pub use hardware::{canonical_arch, canonical_os, detect_hardware, sanitize_hostname, uname_arch, HardwareInventory};
 
 use crate::bot::Bot;
 use crate::cluster::ClusterCore;
