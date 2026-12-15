@@ -217,6 +217,7 @@ impl Daemon {
                     | "/v1/node/health"
                     | "/v1/node/inventory"
                     | "/v1/node/worker"
+                    | "/v1/node/share-policy"
                     | "/v1/node/tee"
                     | "/v1/dev/health"
                     | "/v1/agent/health"
@@ -224,6 +225,7 @@ impl Daemon {
                     | "/v1/research/health"
                     | "/v1/research/standard"
                     | "/v1/research/runs"
+                    | "/v1/research/harnesses"
                     | "/v1/bot/health"
                     | "/v1/team/health"
                     | "/v1/ha"
@@ -303,6 +305,129 @@ impl Daemon {
 }
 
 #[cfg(test)]
+pub(crate) mod test_oidc {
+    use base64::Engine as _;
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+    use serde::Serialize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Public IETF RFC 8037 Appendix A.1 Ed25519 test vector (not a real secret).
+    const RFC8037_D_B64: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
+    const RFC8037_X_B64: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+    const KID: &str = "test-ed25519-k1";
+
+    #[derive(Serialize)]
+    struct TestClaims<'a> {
+        iss: &'a str,
+        exp: usize,
+        owner: &'a str,
+        name: &'a str,
+    }
+
+    pub struct MockOidc {
+        pub origin: String,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockOidc {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    impl MockOidc {
+        pub async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let origin = format!("http://{addr}");
+            let origin_clone = origin.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else { continue };
+                    let origin_req = origin_clone.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let path = req_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let body = if path == "/.well-known/openid-configuration" {
+                            serde_json::json!({
+                                "issuer": origin_req,
+                                "jwks_uri": format!("{origin_req}/jwks.json"),
+                            })
+                            .to_string()
+                        } else if path == "/jwks.json" {
+                            serde_json::json!({
+                                "keys": [{
+                                    "kty": "OKP",
+                                    "crv": "Ed25519",
+                                    "kid": KID,
+                                    "use": "sig",
+                                    "alg": "EdDSA",
+                                    "x": RFC8037_X_B64,
+                                }]
+                            })
+                            .to_string()
+                        } else {
+                            "{}".to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            Self { origin, handle }
+        }
+
+        pub fn sign(&self, owner: &str, name: &str) -> String {
+            let d = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(RFC8037_D_B64)
+                .unwrap();
+            let x = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(RFC8037_X_B64)
+                .unwrap();
+            let mut pkcs8_v2 = Vec::with_capacity(83);
+            pkcs8_v2.extend_from_slice(&[
+                0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+                0x04, 0x20,
+            ]);
+            pkcs8_v2.extend_from_slice(&d);
+            pkcs8_v2.extend_from_slice(&[0x81, 0x21, 0x00]);
+            pkcs8_v2.extend_from_slice(&x);
+
+            let key = EncodingKey::from_ed_der(&pkcs8_v2);
+            let mut header = Header::new(Algorithm::EdDSA);
+            header.kid = Some(KID.to_string());
+            let exp = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600) as usize;
+            jsonwebtoken::encode(
+                &header,
+                &TestClaims {
+                    iss: &self.origin,
+                    exp,
+                    owner,
+                    name,
+                },
+                &key,
+            )
+            .unwrap()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::table::{Fut, Subsystem};
@@ -310,6 +435,19 @@ mod tests {
     struct StubSub {
         name: &'static str,
         prefix: &'static str,
+        start_err: Option<io::ErrorKind>,
+        frame_err: bool,
+    }
+
+    impl StubSub {
+        fn ok(name: &'static str, prefix: &'static str) -> Self {
+            Self {
+                name,
+                prefix,
+                start_err: None,
+                frame_err: false,
+            }
+        }
     }
 
     impl Subsystem for StubSub {
@@ -320,17 +458,28 @@ mod tests {
             self.prefix
         }
         fn resident(&self) -> bool {
-            true
+            self.start_err.is_none()
         }
         fn start(&self) -> Fut<'_, io::Result<()>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn frame<'a>(&'a self, _who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
+            let err = self.start_err;
             Box::pin(async move {
-                Ok(Reply::Whole(Response::json(
-                    200,
-                    &serde_json::json!({ "subsystem": self.name, "path": req.path() }),
-                )))
+                match err {
+                    Some(k) => Err(io::Error::new(k, "start refused")),
+                    None => Ok(()),
+                }
+            })
+        }
+        fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
+            let fail = self.frame_err;
+            Box::pin(async move {
+                if fail {
+                    Err(io::Error::other("subsystem crashed"))
+                } else {
+                    Ok(Reply::Whole(Response::json(
+                        200,
+                        &serde_json::json!({ "subsystem": self.name, "path": req.path(), "who": who }),
+                    )))
+                }
             })
         }
         fn stop(&self) -> Fut<'_, ()> {
@@ -339,22 +488,30 @@ mod tests {
     }
 
     fn req(method: &str, target: &str) -> Request {
+        req_with_bearer(method, target, None)
+    }
+
+    fn req_with_bearer(method: &str, target: &str, bearer: Option<&str>) -> Request {
+        let mut headers = Vec::new();
+        if let Some(b) = bearer {
+            headers.push(("Authorization".into(), format!("Bearer {b}")));
+        }
         Request {
             method: method.into(),
             target: target.into(),
-            headers: vec![],
+            headers,
             body: vec![],
         }
     }
 
     fn test_daemon() -> Daemon {
         let table = Table::new(vec![
-            Arc::new(StubSub { name: "platform", prefix: "/v1/platform" }),
-            Arc::new(StubSub { name: "node", prefix: "/v1/node" }),
-            Arc::new(StubSub { name: "iam", prefix: "/v1/iam" }),
-            Arc::new(StubSub { name: "ai", prefix: "/v1/ai" }),
-            Arc::new(StubSub { name: "ai-catalog", prefix: "/v1/ai/catalog" }),
-            Arc::new(StubSub { name: "cloud", prefix: "/v1" }),
+            Arc::new(StubSub::ok("platform", "/v1/platform")),
+            Arc::new(StubSub::ok("node", "/v1/node")),
+            Arc::new(StubSub::ok("iam", "/v1/iam")),
+            Arc::new(StubSub::ok("ai", "/v1/ai")),
+            Arc::new(StubSub::ok("ai-catalog", "/v1/ai/catalog")),
+            Arc::new(StubSub::ok("cloud", "/v1")),
         ]);
         Daemon {
             table: Arc::new(table),
@@ -421,7 +578,16 @@ mod tests {
         let d = test_daemon();
 
         // Open probes over HTTP
-        for open in ["/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/inventory", "/v1/node/worker", "/v1/ai/models"] {
+        for open in [
+            "/v1/platform/health",
+            "/v1/platform/capabilities",
+            "/v1/node",
+            "/v1/node/health",
+            "/v1/node/inventory",
+            "/v1/node/worker",
+            "/v1/node/share-policy",
+            "/v1/ai/models",
+        ] {
             let (Reply::Whole(r), _) = d.handle(Via::Http, req("GET", open)).await else {
                 panic!("expected response for {open}");
             };
@@ -505,5 +671,87 @@ mod tests {
                 "unauthenticated HTTP POST {target} must require bearer auth"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn daemon_handle_covers_healthz_standard_auth_socket_only_and_errors() {
+        let oidc = test_oidc::MockOidc::start().await;
+        let table = Arc::new(Table::new(vec![
+            Arc::new(StubSub::ok("ok", "/v1/ok")),
+            Arc::new(StubSub { name: "denied", prefix: "/v1/denied", start_err: Some(io::ErrorKind::PermissionDenied), frame_err: false }),
+            Arc::new(StubSub { name: "startfail", prefix: "/v1/startfail", start_err: Some(io::ErrorKind::ConnectionRefused), frame_err: false }),
+            Arc::new(StubSub { name: "crash", prefix: "/v1/crash", start_err: None, frame_err: true }),
+        ]));
+        let d = Daemon {
+            table,
+            verifier: Arc::new(Verifier::new(oidc.origin.clone())),
+            engine: Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}")))),
+            apps: Arc::new(crate::app_services::AppServices::new()),
+        };
+
+        // /healthz & /.well-known/hanzo-standard.json
+        let (Reply::Whole(hz), _) = d.handle(Via::Http, req("GET", "/healthz")).await else { panic!() };
+        assert_eq!(hz.status, 200);
+        let (Reply::Whole(std_doc), _) =
+            d.handle(Via::Http, req("GET", "/.well-known/hanzo-standard.json")).await
+        else {
+            panic!()
+        };
+        assert_eq!(std_doc.status, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&std_doc.body).unwrap()["spec_version"], "1.0.0");
+
+        // HTTP without bearer -> 401; bad bearer -> 401
+        let (Reply::Whole(no_auth), _) = d.handle(Via::Http, req("POST", "/v1/ok")).await else { panic!() };
+        assert_eq!(no_auth.status, 401);
+        let (Reply::Whole(bad_auth), _) = d.handle(Via::Http, req_with_bearer("POST", "/v1/ok", Some("not.a.jwt"))).await else { panic!() };
+        assert_eq!(bad_auth.status, 401);
+
+        // Wrong-principal signed JWT -> 401
+        let wrong_tok = oidc.sign("wrong-org", "wrong-user");
+        let (Reply::Whole(wrong_auth), _) =
+            d.handle(Via::Http, req_with_bearer("POST", "/v1/ok", Some(&wrong_tok))).await
+        else {
+            panic!()
+        };
+        assert_eq!(wrong_auth.status, 401);
+
+        // Valid signed JWT matching active machine identity (if signed in on host) -> 200, and socket-only routes -> 403
+        if let Some(active) = me::effective_identity() {
+            let valid_tok = oidc.sign(&active.owner, &active.name);
+            let (Reply::Whole(ok_r), _) =
+                d.handle(Via::Http, req_with_bearer("POST", "/v1/ok", Some(&valid_tok))).await
+            else {
+                panic!()
+            };
+            assert_eq!(ok_r.status, 200);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&ok_r.body).unwrap()["who"],
+                me::label(&active)
+            );
+
+            for sock_only in [
+                "/v1/iam/token",
+                "/v1/identity/token",
+                "/v1/node/upstream",
+                "/v1/hanzod/upstream",
+            ] {
+                let (Reply::Whole(r403), _) =
+                    d.handle(Via::Http, req_with_bearer("GET", sock_only, Some(&valid_tok))).await
+                else {
+                    panic!()
+                };
+                assert_eq!(r403.status, 403, "{sock_only} must be 403 over HTTP");
+            }
+        }
+
+        // Socket route errors: 404 NotFound, 403 PermissionDenied, 502 start error, 502 frame crash
+        let (Reply::Whole(r404), _) = d.handle(Via::Socket, req("GET", "/v1/missing")).await else { panic!() };
+        assert_eq!(r404.status, 404);
+        let (Reply::Whole(r403), _) = d.handle(Via::Socket, req("GET", "/v1/denied")).await else { panic!() };
+        assert_eq!(r403.status, 403);
+        let (Reply::Whole(r502_start), _) = d.handle(Via::Socket, req("GET", "/v1/startfail")).await else { panic!() };
+        assert_eq!(r502_start.status, 502);
+        let (Reply::Whole(r502_crash), _) = d.handle(Via::Socket, req("GET", "/v1/crash")).await else { panic!() };
+        assert_eq!(r502_crash.status, 502);
     }
 }

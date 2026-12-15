@@ -363,6 +363,7 @@ async fn run() -> std::io::Result<()> {
             mesh: mesh_fabric.clone(),
             sync: sync_core.clone(),
             ha: Some(ha_sub.clone()),
+            research: research_sub.clone(),
         }),
         Arc::new(routes::Iam),
         Arc::new(mesh::MeshSub {
