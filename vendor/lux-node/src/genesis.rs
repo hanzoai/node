@@ -38,15 +38,21 @@
 //! registry, the dead-address and FHE precompiles). Any other one is marked
 //! when it turns on, as Go marks it, and a transaction that calls it is
 //! refused (`lux_evm::precompile`).
+//!
+//! PROOF-OF-AI. `aiMiningConfig` turns on the HIP-1479 precompile at
+//! 0x0300..00. A Rust chain runs the ML-DSA-65 cert-set lane ONLY: it must pin
+//! `attesters` and `threshold`, and a `coronaGroupKey` is refused at start,
+//! because a Go node would accept a Corona-signed envelope this node cannot
+//! verify. `contractNativeMinterConfig` and `rewardManagerConfig` are replaced
+//! by it and stay refused.
 
+use crate::document::{self, Doc};
+use crate::precompile::REGISTRY;
 use alloy_primitives::{Address, Bytes, B256, U256};
 use lux_evm::fee;
 use lux_evm::genesis::{Alloc, Genesis};
 use lux_evm::precompile::{Activation, ALWAYS_ON};
 use lux_evm::rules::Chain;
-use serde_json::Value;
-
-use crate::precompile::REGISTRY;
 
 /// Precompile config keys whose `Configure` writes state or can refuse the
 /// activation, and the predicaters: not run here.
@@ -96,41 +102,30 @@ const UNSCHEDULED: u64 = i64::MAX as u64;
 /// every other precompile, a disable, a state upgrade and a network-upgrade
 /// override are refused.
 pub fn upgrade(genesis: &mut Genesis, raw: &str) -> Result<(), String> {
-    let doc: Value = serde_json::from_str(raw).map_err(|e| format!("not JSON: {e}"))?;
-    let doc = doc.as_object().ok_or("an upgrade document is an object")?;
-    for (field, value) in doc {
-        match field.as_str() {
-            "precompileUpgrades" => {}
-            "stateUpgrades" if value.as_array().is_some_and(|a| a.is_empty()) => {}
-            "stateUpgrades" => return Err("stateUpgrades are not run here".into()),
-            "networkUpgradeOverrides" if value.is_null() => {}
-            "networkUpgradeOverrides" => {
-                return Err("networkUpgradeOverrides are not run here".into());
-            }
-            other => return Err(format!("{other} is not a field of an upgrade document")),
+    let doc = Doc::parse(raw)?;
+    if !matches!(doc, Doc::Object(_)) {
+        return Err("an upgrade document is an object".into());
+    }
+    const FIELDS: [&str; 3] = ["precompileUpgrades", "stateUpgrades", "networkUpgradeOverrides"];
+    for (key, _) in doc.members() {
+        if !FIELDS.iter().any(|tag| document::names(key, tag)) {
+            return Err(format!("{key} is not a field of an upgrade document"));
         }
     }
-    let entries = match doc.get("precompileUpgrades") {
-        None | Some(Value::Null) => return Ok(()),
-        Some(Value::Array(a)) => a,
-        Some(_) => return Err("precompileUpgrades is not a list".into()),
-    };
+    if field(&doc, "stateUpgrades", list)?.is_some_and(|a| !a.is_empty()) {
+        return Err("stateUpgrades are not run here".into());
+    }
+    if field(&doc, "networkUpgradeOverrides", |v| Ok(v.clone()))?.is_some() {
+        return Err("networkUpgradeOverrides are not run here".into());
+    }
+    // Every list is decoded, and the last is the one that stands.
+    let lists = doc.fields("precompileUpgrades");
+    let mut last = Vec::new();
+    for list in lists {
+        last = if list.is_null() { Vec::new() } else { entries(list)? };
+    }
     let mut previous: Option<u64> = None;
-    for entry in entries {
-        let (key, config) = match entry.as_object().map(|o| o.iter().collect::<Vec<_>>()) {
-            Some(one) if one.len() == 1 => one[0],
-            _ => return Err("a precompile upgrade names exactly one precompile".into()),
-        };
-        let address = crate::precompile::address_of(key)
-            .ok_or_else(|| format!("{key} is not a precompile luxd registers"))?;
-        let at = seconds(config, "blockTimestamp")?
-            .ok_or_else(|| format!("{key} has no blockTimestamp"))?;
-        if !enabled(&serde_json::json!({ key.as_str(): config }), key)? {
-            return Err(format!("{key} at {at}: disabling a precompile is not run here"));
-        }
-        if !lux_evm::precompile::MODULES.iter().any(|m| m.address == address) {
-            return Err(format!("{key} at {at}: a precompile this node does not run"));
-        }
+    for (key, address, at, config) in last {
         // What luxd's `verifyPrecompileUpgrades` refuses of what is left
         // (params/extras/precompile_upgrade.go:77-150): an entry dated before
         // the one ahead of it, and turning on a precompile already on — with
@@ -143,8 +138,46 @@ pub fn upgrade(genesis: &mut Genesis, raw: &str) -> Result<(), String> {
         }
         previous = Some(at);
         genesis.activations.push(Activation { address, at });
+        if address == lux_evm::poai::ADDRESS {
+            let c = read_poai(config).map_err(|e| format!("{key} at {at}: {e}"))?;
+            if c.chain_id != genesis.chain_id {
+                return Err(format!("{key} at {at}: chainId is not the chain this genesis names"));
+            }
+            genesis.poai = Some(c);
+        }
     }
     Ok(())
+}
+
+/// The entries of a `precompileUpgrades` list, each as its key, address and
+/// time. An entry is a map (`PrecompileUpgrade.UnmarshalJSON`): exactly one
+/// distinct key, found exactly, naming a precompile luxd registers.
+fn entries(list: &Doc) -> Result<Vec<(String, Address, u64, &Doc)>, String> {
+    let Doc::Array(items) = list else {
+        return Err("precompileUpgrades is not a list".into());
+    };
+    let mut out = Vec::new();
+    for entry in items {
+        let mut keys: Vec<&str> = entry.members().map(|(k, _)| k).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let [key] = keys[..] else {
+            return Err("a precompile upgrade names exactly one precompile".into());
+        };
+        let config = entry.member(key).expect("a key it has");
+        let address = crate::precompile::address_of(key)
+            .ok_or_else(|| format!("{key} is not a precompile luxd registers"))?;
+        let (at, on) = timing(config, key)?;
+        let at = at.ok_or_else(|| format!("{key} has no blockTimestamp"))?;
+        if !on {
+            return Err(format!("{key} at {at}: disabling a precompile is not run here"));
+        }
+        if !runs(&address) {
+            return Err(format!("{key} at {at}: a precompile this node does not run"));
+        }
+        out.push((key.to_string(), address, at, config));
+    }
+    Ok(out)
 }
 
 /// The precompiles `genesis` turns on, now or later, that lux-evm does not
@@ -156,9 +189,19 @@ pub fn refused(genesis: &Genesis) -> Vec<String> {
     genesis
         .activations
         .iter()
-        .filter(|a| !lux_evm::precompile::MODULES.iter().any(|m| m.address == a.address))
+        .filter(|a| !runs(&a.address))
         .map(|a| format!("{} {} from {}", name_of(&a.address), a.address, a.at))
         .collect()
+}
+
+/// Whether lux-evm runs the precompile at `address`: Proof-of-AI, a BLS12-381
+/// module, or the ML-DSA verifier.
+fn runs(address: &Address) -> bool {
+    *address == lux_evm::poai::ADDRESS
+        || lux_evm::precompile::MODULES
+            .iter()
+            .chain(lux_evm::precompile::LATTICE)
+            .any(|m| &m.address == address)
 }
 
 /// The name luxd registers the precompile at `address` under.
@@ -172,63 +215,86 @@ fn name_of(address: &Address) -> String {
 
 /// Read a C-chain genesis out of `raw`.
 pub fn parse(raw: &str) -> Result<Genesis, String> {
-    let doc: Value = serde_json::from_str(raw).map_err(|e| format!("not JSON: {e}"))?;
-    parse_value(&doc)
+    read(&Doc::parse(raw)?)
 }
 
-fn parse_value(doc: &Value) -> Result<Genesis, String> {
+/// A genesis as `core.Genesis`'s decoder reads it (core/gen_genesis.go:71-140)
+/// and `parseGenesis` then reads its config again (plugin/evm/vm.go).
+fn read(doc: &Doc) -> Result<Genesis, String> {
     // A network genesis carries the C-chain's inside it, and Go writes that
     // field either as an object or as a string holding the document.
-    if let Some(inner) = doc.get("cChainGenesis") {
+    if let Some(inner) = object_or_string(doc, "cChainGenesis")? {
         return match inner {
-            Value::String(s) => parse(s),
-            other => parse_value(other),
+            Doc::String(s) => parse(s),
+            other => read(other),
         };
     }
 
-    let config = doc.get("config").ok_or("no config")?;
-    let chain_id = config.get("chainId").and_then(|c| c.as_u64()).ok_or("no config.chainId")?;
-    let timestamp = quantity(doc, "timestamp")?.unwrap_or(0);
+    let config = object(doc, "config")?.ok_or("no config")?;
+    // The document's own fields: every one Go reads, required where gencodec
+    // requires it, and those this node does not build a genesis from refused
+    // unless zero.
+    let chain_id = field(config, "chainId", number)?.ok_or("no config.chainId")?;
+    let timestamp = field(doc, "timestamp", hex64)?.unwrap_or(0);
+    for tag in ["number", "gasUsed", "excessBlobGas", "blobGasUsed"] {
+        if field(doc, tag, hex64)?.is_some_and(|v| v != 0) {
+            return Err(format!("{tag} at the genesis is not run here"));
+        }
+    }
+    if field(doc, "parentHash", hash)?.is_some_and(|h| h != B256::ZERO) {
+        return Err("parentHash at the genesis is not run here".into());
+    }
+    // An airdrop is balances read from a file beside the document
+    // (core/genesis.go:373-391); this node reads none.
+    if field(doc, "airdropHash", hash)?.is_some_and(|h| h != B256::ZERO) {
+        return Err("airdropHash: an airdrop is not run here".into());
+    }
+    if field(doc, "airdropAmount", hex256)?.is_some_and(|a| !a.is_zero()) {
+        return Err("airdropAmount: an airdrop is not run here".into());
+    }
     let chain = upgrades(config)?;
     if !chain.at(timestamp).evm {
         return Err("config.evmTimestamp is after the genesis; pre-EVM rules are not run".into());
     }
     let activations = activations(config)?;
-    let blob = match config.get("blobSchedule").and_then(|b| b.get("cancun")) {
-        None | Some(Value::Null) => fee::Blob::CANCUN,
-        Some(v) => fee::Blob {
-            target: seconds(v, "target")?.ok_or("config.blobSchedule.cancun has no target")?,
-            max: seconds(v, "max")?.ok_or("config.blobSchedule.cancun has no max")?,
-            fraction: seconds(v, "baseFeeUpdateFraction")?
+    let poai = poai_config(config, &activations)?;
+    if poai.as_ref().is_some_and(|c| c.chain_id != chain_id) {
+        return Err("config.aiMiningConfig.chainId is not the chain this genesis names".into());
+    }
+    let blob = match object(config, "blobSchedule")?.map(|b| object(b, "cancun")).transpose()? {
+        None | Some(None) => fee::Blob::CANCUN,
+        Some(Some(v)) => fee::Blob {
+            target: plain(v, "target", number)?
+                .ok_or("config.blobSchedule.cancun has no target")?,
+            max: plain(v, "max", number)?.ok_or("config.blobSchedule.cancun has no max")?,
+            fraction: plain(v, "baseFeeUpdateFraction", number)?
                 .ok_or("config.blobSchedule.cancun has no baseFeeUpdateFraction")?,
         },
     };
-    let post_merge = match doc.get("skipPostMergeFields") {
-        None | Some(Value::Null) => true,
-        Some(Value::Bool(b)) => !b,
-        Some(_) => return Err("skipPostMergeFields is not a boolean".into()),
+    let post_merge = !field(doc, "skipPostMergeFields", boolean)?.unwrap_or(false);
+    // `parseGenesis` reads `feeConfig` and `allowFeeRecipients` a second time
+    // by their exact keys, and what it finds there stands.
+    let fee = match exact(config, "feeConfig", object_at)? {
+        Some(Some(v)) => Some(v),
+        Some(None) => return Err("config.feeConfig is null".into()),
+        None => object(config, "feeConfig")?,
     };
-    for field in ["excessBlobGas", "blobGasUsed"] {
-        if quantity(doc, field)?.is_some_and(|v| v != 0) {
-            return Err(format!("{field} at the genesis is not run here"));
-        }
-    }
-    let fee = match config.get("feeConfig") {
-        None | Some(Value::Null) => fee::Config::DEFAULT,
+    let fee = match fee {
+        None => fee::Config::DEFAULT,
         Some(v) => schedule(v).map_err(|e| format!("config.feeConfig: {e}"))?,
     };
-    let allow_fee_recipients = match config.get("allowFeeRecipients") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err("config.allowFeeRecipients is not a boolean".into()),
+    let allow_fee_recipients = match exact(config, "allowFeeRecipients", boolean_at)? {
+        Some(Some(b)) => b,
+        _ => plain(config, "allowFeeRecipients", boolean)?.unwrap_or(false),
     };
 
-    let mut alloc = Vec::new();
-    if let Some(entries) = doc.get("alloc").and_then(|a| a.as_object()) {
-        for (who, entry) in entries {
-            let address = address(who)?;
-            alloc.push((address, one(entry).map_err(|e| format!("alloc {who}: {e}"))?));
-        }
+    let mut alloc: Vec<(Address, Alloc)> = Vec::new();
+    for (who, entry) in object(doc, "alloc")?.ok_or("no alloc")?.members() {
+        let address = unprefixed(who)?;
+        let entry = one(entry).map_err(|e| format!("alloc {who}: {e}"))?;
+        // A map: the last entry for an address stands.
+        alloc.retain(|(a, _)| *a != address);
+        alloc.push((address, entry));
     }
     // The trie sorts on its own, but a stable order makes two dumps of one
     // genesis comparable.
@@ -240,31 +306,20 @@ fn parse_value(doc: &Value) -> Result<Genesis, String> {
         fee,
         blob,
         activations,
+        poai,
         allow_fee_recipients,
         post_merge,
         timestamp,
-        gas_limit: quantity(doc, "gasLimit")?.ok_or("no gasLimit")?,
-        difficulty: big(doc, "difficulty")?.unwrap_or(U256::ZERO),
-        base_fee: quantity(doc, "baseFeePerGas")?.unwrap_or(25_000_000_000),
-        coinbase: match doc.get("coinbase") {
-            Some(v) => address(v.as_str().ok_or("coinbase is a string")?)?,
-            None => Address::ZERO,
+        gas_limit: field(doc, "gasLimit", hex64)?.ok_or("no gasLimit")?,
+        difficulty: field(doc, "difficulty", hex256)?.ok_or("no difficulty")?,
+        base_fee: match field(doc, "baseFeePerGas", hex256)? {
+            Some(f) => u64::try_from(f).map_err(|_| "baseFeePerGas is wider than 64 bits")?,
+            None => 25_000_000_000,
         },
-        extra_data: match doc.get("extraData") {
-            Some(v) => Bytes::from(data(v)?),
-            None => Bytes::new(),
-        },
-        mix_hash: match doc.get("mixHash") {
-            Some(v) => {
-                let b = data(v)?;
-                if b.len() != 32 {
-                    return Err("mixHash is 32 bytes".into());
-                }
-                B256::from_slice(&b)
-            }
-            None => B256::ZERO,
-        },
-        nonce: quantity(doc, "nonce")?.unwrap_or(0),
+        coinbase: field(doc, "coinbase", prefixed_address)?.unwrap_or(Address::ZERO),
+        extra_data: Bytes::from(field(doc, "extraData", bytes)?.unwrap_or_default()),
+        mix_hash: field(doc, "mixHash", hash)?.unwrap_or(B256::ZERO),
+        nonce: field(doc, "nonce", hex64)?.unwrap_or(0),
         alloc,
     })
 }
@@ -274,170 +329,456 @@ fn parse_value(doc: &Value) -> Result<Genesis, String> {
 /// is Durango and Cancun is Quasar where those are scheduled
 /// (`SetEthUpgrades`); otherwise the document's times stand, 0 where it names
 /// none (`parseGenesis`).
-fn upgrades(config: &Value) -> Result<Chain, String> {
+///
+/// `parseGenesis` reads the Lux upgrades a second time by their exact keys,
+/// and a number found there stands over the struct's; `durangoTimestamp` it
+/// sets to 0 when that exact key is absent.
+fn upgrades(config: &Doc) -> Result<Chain, String> {
     for key in AT_ZERO {
-        if config.get(*key).is_some_and(|v| !v.is_null() && v.as_u64() != Some(0)) {
+        if field(config, key, number)?.is_some_and(|v| v != 0) {
             return Err(format!(
                 "config.{key} is not 0; only chains at London from genesis are run"
             ));
         }
     }
     for key in LATER {
-        if config.get(*key).is_some_and(|v| !v.is_null()) {
+        if field(config, key, |v| Ok(v.clone()))?.is_some() {
             return Err(format!("config.{key}: forks after Cancun are not run here"));
         }
     }
-    let durango = seconds(config, "durangoTimestamp")?.unwrap_or(0);
-    let shanghai =
-        if durango < UNSCHEDULED { durango } else { seconds(config, "shanghaiTime")?.unwrap_or(0) };
-    let cancun = match seconds(config, "quasarTimestamp")? {
+    let lux = |tag: &str| -> Result<Option<u64>, String> {
+        let folded = field(config, tag, number)?;
+        Ok(exact(config, tag, number_at)?.flatten().or(folded))
+    };
+    field(config, "durangoTimestamp", number)?;
+    let durango = match exact(config, "durangoTimestamp", number_at)? {
+        None => 0,
+        Some(Some(t)) => t,
+        Some(None) => return Err("config.durangoTimestamp is not a number".into()),
+    };
+    let shanghai = if durango < UNSCHEDULED {
+        durango
+    } else {
+        field(config, "shanghaiTime", number)?.unwrap_or(0)
+    };
+    let cancun = match lux("quasarTimestamp")? {
         Some(q) if q < UNSCHEDULED => q,
-        _ => seconds(config, "cancunTime")?.unwrap_or(0),
+        _ => field(config, "cancunTime", number)?.unwrap_or(0),
     };
     if cancun < shanghai {
         return Err("Cancun before Shanghai".into());
     }
+    if object(config, "addressBook")?.is_some_and(|b| b.members().next().is_some()) {
+        return Err("config.addressBook moves precompiles, which is not run here".into());
+    }
     Ok(Chain {
-        evm: Some(seconds(config, "evmTimestamp")?.unwrap_or(0)),
+        evm: Some(lux("evmTimestamp")?.unwrap_or(0)),
         durango: Some(durango),
-        split: seconds(config, "feeSplitTimestamp")?,
+        split: lux("feeSplitTimestamp")?,
         shanghai: Some(shanghai),
         cancun: Some(cancun),
     })
 }
 
 /// Every stateful precompile the config turns on, at its `blockTimestamp`,
-/// then the protocol's system precompiles. A key luxd does not register is
-/// not a precompile config, and Go reads none from it either.
-fn activations(config: &Value) -> Result<Vec<Activation>, String> {
+/// then the protocol's system precompiles. A precompile's config is found by
+/// its exact key, as Go finds it in a map: at the config's top level, or else
+/// in `genesisPrecompiles` where the config has one (extras/config.go:311-345,
+/// and `parseGenesis` again). A key luxd does not register is not a precompile
+/// config, and Go reads none from it either.
+fn activations(config: &Doc) -> Result<Vec<Activation>, String> {
+    let listed = config.member("genesisPrecompiles");
     let mut out = Vec::new();
     for (key, address) in REGISTRY {
-        if !enabled(config, key)? {
+        let found = config.member(key).or_else(|| listed.and_then(|l| l.member(key)));
+        let Some(found) = found.filter(|f| !f.is_null()) else {
+            continue;
+        };
+        let (at, on) = timing(found, key)?;
+        if !on {
             continue;
         }
         if REFUSED.contains(key) {
-            return Err(format!("config.{key} turns on a precompile this node does not run"));
+            let why = if matches!(*key, "contractNativeMinterConfig" | "rewardManagerConfig") {
+                " — a chain issues $AI through aiMiningConfig, attested by the A-chain, not by an allow-listed minter"
+            } else {
+                ""
+            };
+            return Err(format!("config.{key} turns on a precompile this node does not run{why}"));
         }
-        let at = seconds(&config[*key], "blockTimestamp")?
-            .ok_or_else(|| format!("config.{key} has no blockTimestamp"))?;
+        let at = at.ok_or_else(|| format!("config.{key} has no blockTimestamp"))?;
         out.push(Activation { address: address.parse().expect("a registry address literal"), at });
     }
     out.extend_from_slice(&ALWAYS_ON);
     Ok(out)
 }
 
-/// Whether the precompile config at `key` turns its precompile on: present,
-/// and not `"disable": true`.
-fn enabled(config: &Value, key: &str) -> Result<bool, String> {
-    match config.get(key) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Object(o)) => match o.get("disable") {
-            None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(true),
-            Some(Value::Bool(true)) => Ok(false),
-            Some(_) => Err(format!("config.{key}.disable is not a boolean")),
-        },
-        Some(_) => Err(format!("config.{key} is not an object")),
+/// `aiMiningConfig`: what Proof-of-AI is told when it turns on.
+///
+/// Absent unless the precompile is on, and then required: a chain that turns
+/// it on without saying which A-chain to trust would credit nobody, so it is
+/// refused at start rather than at the first claim. Unknown members are
+/// refused too — a misspelt `threshold` must not read as a weaker quorum. This
+/// node verifies the ML-DSA-65 cert-set lane, so `attesters` and `threshold`
+/// are required; a Corona group key may ride along for Go nodes.
+fn poai_config(
+    config: &Doc,
+    activations: &[Activation],
+) -> Result<Option<lux_evm::poai::Config>, String> {
+    if !activations.iter().any(|a| a.address == lux_evm::poai::ADDRESS) {
+        return Ok(None);
     }
+    let listed = config.member("genesisPrecompiles");
+    let key = lux_evm::poai::CONFIG_KEY;
+    let found = config
+        .member(key)
+        .or_else(|| listed.and_then(|l| l.member(key)))
+        .ok_or_else(|| format!("config.{key} is on but absent"))?;
+    read_poai(found).map(Some)
 }
 
-/// A timestamp in the config: a JSON number, as Go reads one.
-fn seconds(at: &Value, field: &str) -> Result<Option<u64>, String> {
-    match at.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => {
-            n.as_u64().map(Some).ok_or_else(|| format!("{field} is not a whole number of seconds"))
+/// The members of one `aiMiningConfig` object, read.
+fn read_poai(found: &Doc) -> Result<lux_evm::poai::Config, String> {
+    use lux_evm::poai::{Asset, Config};
+    let key = lux_evm::poai::CONFIG_KEY;
+    const FIELDS: [&str; 15] = [
+        "chainId",
+        "networkId",
+        "aChainId",
+        "generation",
+        "coronaGroupKey",
+        "coronaKeyEra",
+        "attesters",
+        "threshold",
+        "asset",
+        "token",
+        "balanceSlot",
+        "supplySlot",
+        "genesisStart",
+        "params",
+        "upgrade",
+    ];
+    for (k, _) in found.members() {
+        if !FIELDS.contains(&k) {
+            return Err(format!("config.{key}.{k} is not a field of {key}"));
         }
-        Some(_) => Err(format!("{field} is not a number")),
     }
+    let at = |tag: &str| format!("config.{key}.{tag}");
+    let num = |tag: &str| -> Result<u64, String> {
+        plain(found, tag, number)?.ok_or_else(|| format!("{} is required", at(tag)))
+    };
+    let text = |tag: &str| -> Result<Option<String>, String> {
+        plain(found, tag, |v| {
+            v.as_str().map(str::to_owned).ok_or_else(|| "not a string".to_string())
+        })
+    };
+    let hex = |tag: &str| -> Result<Option<Vec<u8>>, String> {
+        text(tag)?
+            .map(|s| bytes(&Doc::String(s)))
+            .transpose()
+            .map_err(|e| format!("{}: {e}", at(tag)))
+    };
+    let a_chain: [u8; 32] = hex("aChainId")?
+        .ok_or_else(|| format!("{} is required", at("aChainId")))?
+        .try_into()
+        .map_err(|_| format!("{} is not 32 bytes", at("aChainId")))?;
+    let mut attesters = Vec::new();
+    match found.fields("attesters")[..] {
+        [] | [Doc::Null] => {}
+        [Doc::Array(items)] => {
+            for item in items {
+                attesters.push(bytes(item).map_err(|e| format!("{}: {e}", at("attesters")))?);
+            }
+        }
+        _ => return Err(format!("{} is not a list", at("attesters"))),
+    }
+    let asset = match text("asset")?.as_deref() {
+        Some("native") => {
+            if text("token")?.is_some() {
+                return Err(format!("{}: a native asset takes no token", at("token")));
+            }
+            Asset::Native
+        }
+        Some("erc20") => {
+            let token: [u8; 20] = hex("token")?
+                .ok_or_else(|| format!("{} is required for erc20", at("token")))?
+                .try_into()
+                .map_err(|_| format!("{} is not 20 bytes", at("token")))?;
+            Asset::Erc20 {
+                token: token.into(),
+                balance_slot: num("balanceSlot")?,
+                supply_slot: num("supplySlot")?,
+            }
+        }
+        _ => return Err(format!("{} is \"native\" or \"erc20\"", at("asset"))),
+    };
+    let params = text("params")?
+        .map(|_| {
+            let raw = hex("params")?.unwrap_or_default();
+            lux_evm::poai::value::Params::unmarshal(&raw)
+                .map_err(|e| format!("{}: {e}", at("params")))
+        })
+        .transpose()?;
+    let out = Config {
+        chain_id: num("chainId")?,
+        network_id: u32::try_from(num("networkId")?)
+            .map_err(|_| format!("{} is wider than 32 bits", at("networkId")))?,
+        a_chain,
+        generation: num("generation")?,
+        corona_group_key: hex("coronaGroupKey")?.unwrap_or_default(),
+        corona_key_era: plain(found, "coronaKeyEra", number)?.unwrap_or(0),
+        attesters,
+        threshold: u32::try_from(num("threshold")?)
+            .map_err(|_| format!("{} is wider than 32 bits", at("threshold")))?,
+        asset,
+        genesis_start: num("genesisStart")?,
+        params,
+    };
+    out.verify().map_err(|e| format!("config.{key}: {e}"))?;
+    Ok(out)
+}
+
+/// When a precompile's config turns it on, and whether it does. Most carry
+/// `blockTimestamp` and `disable` at their own level; `aiMiningConfig` carries
+/// them under `upgrade`, as Go's `ai.Config` does, and a flat one is refused
+/// rather than read as no timestamp. Proof-of-AI is never disabled: that would
+/// wipe the spent set and let every unexpired record mint again.
+fn timing(config: &Doc, key: &str) -> Result<(Option<u64>, bool), String> {
+    if !matches!(config, Doc::Object(_)) {
+        return Err(format!("config.{key} is not an object"));
+    }
+    let nested = key == lux_evm::poai::CONFIG_KEY;
+    let at = if nested {
+        for flat in ["blockTimestamp", "disable"] {
+            if config.member(flat).is_some() {
+                return Err(format!("config.{key}.{flat} belongs under upgrade"));
+            }
+        }
+        match object(config, "upgrade")? {
+            None => return Err(format!("config.{key} has no upgrade.blockTimestamp")),
+            Some(u) => u,
+        }
+    } else {
+        config
+    };
+    let on =
+        !plain(at, "disable", boolean).map_err(|e| format!("config.{key}.{e}"))?.unwrap_or(false);
+    if nested && !on {
+        return Err(format!(
+            "config.{key}: Proof-of-AI cannot be disabled: its replay state would be wiped"
+        ));
+    }
+    Ok((field(at, "blockTimestamp", number)?, on))
 }
 
 /// `feeConfig`: every field present, each a JSON number that fits the width Go
 /// computes it at, and the whole passing `FeeConfig.Verify`.
-fn schedule(v: &Value) -> Result<fee::Config, String> {
-    let field = |name: &str| -> Result<u64, String> {
-        match v.get(name) {
-            Some(Value::Number(n)) => {
-                n.as_u64().ok_or_else(|| format!("{name} is not a 64-bit whole number"))
-            }
-            Some(_) => Err(format!("{name} is not a number")),
-            None => Err(format!("no {name}")),
-        }
+fn schedule(v: &Doc) -> Result<fee::Config, String> {
+    // `targetBlockRate` is a plain `uint64`; the rest are `*big.Int`.
+    let get = |tag: &str| {
+        let read = if tag == "targetBlockRate" { plain } else { field };
+        read(v, tag, number)?.ok_or_else(|| format!("no {tag}"))
     };
     let config = fee::Config {
-        gas_limit: field("gasLimit")?,
-        target_block_rate: field("targetBlockRate")?,
-        min_base_fee: field("minBaseFee")?,
-        target_gas: field("targetGas")?,
-        base_fee_change_denominator: field("baseFeeChangeDenominator")?,
-        min_block_gas_cost: field("minBlockGasCost")?,
-        max_block_gas_cost: field("maxBlockGasCost")?,
-        block_gas_cost_step: field("blockGasCostStep")?,
+        gas_limit: get("gasLimit")?,
+        target_block_rate: get("targetBlockRate")?,
+        min_base_fee: get("minBaseFee")?,
+        target_gas: get("targetGas")?,
+        base_fee_change_denominator: get("baseFeeChangeDenominator")?,
+        min_block_gas_cost: get("minBlockGasCost")?,
+        max_block_gas_cost: get("maxBlockGasCost")?,
+        block_gas_cost_step: get("blockGasCostStep")?,
     };
     config.verify()?;
     Ok(config)
 }
 
-/// One allocation entry.
-fn one(entry: &Value) -> Result<Alloc, String> {
-    let mut storage = Vec::new();
-    if let Some(slots) = entry.get("storage").and_then(|s| s.as_object()) {
-        for (slot, value) in slots {
-            storage.push((word(slot)?, word(value.as_str().ok_or("a slot is a string")?)?));
+/// One allocation entry: `types.Account`, whose balance is required.
+fn one(entry: &Doc) -> Result<Alloc, String> {
+    if !matches!(entry, Doc::Object(_)) {
+        return Err("an allocation is an object".into());
+    }
+    let mut storage: Vec<(U256, U256)> = Vec::new();
+    if let Some(slots) = object(entry, "storage")? {
+        for (slot, value) in slots.members() {
+            let slot = word(slot)?;
+            let value = word(value.as_str().ok_or("a slot is a string")?)?;
+            storage.retain(|(s, _)| *s != slot);
+            storage.push((slot, value));
         }
     }
     Ok(Alloc {
-        balance: match entry.get("balance") {
-            Some(v) => parse_u256(v.as_str().ok_or("balance is a string")?)?,
-            None => U256::ZERO,
-        },
-        nonce: match entry.get("nonce") {
-            Some(v) => parse_u64(v.as_str().ok_or("nonce is a string")?)?,
-            None => 0,
-        },
-        code: match entry.get("code") {
-            Some(v) => Bytes::from(data(v)?),
-            None => Bytes::new(),
-        },
+        balance: field(entry, "balance", hex256)?.ok_or("no balance")?,
+        nonce: field(entry, "nonce", hex64)?.unwrap_or(0),
+        code: Bytes::from(field(entry, "code", bytes)?.unwrap_or_default()),
         storage,
     })
 }
 
-fn quantity(doc: &Value, field: &str) -> Result<Option<u64>, String> {
-    match doc.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_u64()),
-        Some(Value::String(s)) => parse_u64(s).map(Some).map_err(|e| format!("{field}: {e}")),
-        Some(_) => Err(format!("{field} is not a quantity")),
+/// How Go decodes one struct field: every member naming it decodes, in
+/// document order, and the last stands — `None` where none names it or the
+/// last is null.
+fn field<T>(
+    at: &Doc,
+    tag: &str,
+    read: impl Fn(&Doc) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let mut out = None;
+    for v in at.fields(tag) {
+        out = if v.is_null() { None } else { Some(read(v).map_err(|e| format!("{tag}: {e}"))?) };
+    }
+    Ok(out)
+}
+
+/// A struct field that is not a pointer — a `bool`, an `int`, a `uint64` —
+/// where Go passes over a null rather than clearing it: every other member
+/// decodes, and the last stands.
+fn plain<T>(
+    at: &Doc,
+    tag: &str,
+    read: impl Fn(&Doc) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let mut out = None;
+    for v in at.fields(tag).into_iter().filter(|v| !v.is_null()) {
+        out = Some(read(v).map_err(|e| format!("{tag}: {e}"))?);
+    }
+    Ok(out)
+}
+
+/// A struct field holding an object. Go decodes a second member INTO the
+/// first one's value, merging the two; a document that names one twice is
+/// refused rather than merged.
+fn object<'a>(at: &'a Doc, tag: &str) -> Result<Option<&'a Doc>, String> {
+    match at.fields(tag)[..] {
+        [] | [Doc::Null] => Ok(None),
+        [v @ Doc::Object(_)] => Ok(Some(v)),
+        [_] => Err(format!("{tag} is not an object")),
+        _ => Err(format!("{tag} is named more than once")),
     }
 }
 
-fn big(doc: &Value, field: &str) -> Result<Option<U256>, String> {
-    match doc.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_u64().map(U256::from)),
-        Some(Value::String(s)) => parse_u256(s).map(Some).map_err(|e| format!("{field}: {e}")),
-        Some(_) => Err(format!("{field} is not a quantity")),
+/// `cChainGenesis`: one member, an object or a string.
+fn object_or_string<'a>(at: &'a Doc, tag: &str) -> Result<Option<&'a Doc>, String> {
+    match at.fields(tag)[..] {
+        [] | [Doc::Null] => Ok(None),
+        [v @ (Doc::Object(_) | Doc::String(_))] => Ok(Some(v)),
+        [_] => Err(format!("{tag} is neither an object nor a string")),
+        _ => Err(format!("{tag} is named more than once")),
     }
 }
 
-fn parse_u64(s: &str) -> Result<u64, String> {
-    let raw = s.strip_prefix("0x").unwrap_or(s);
-    u64::from_str_radix(raw, 16).map_err(|e| format!("{s}: {e}"))
+/// What `parseGenesis` finds at the exact key `key` of the config
+/// (`configData[key]`) — `None` where the key is absent — read by `read`.
+fn exact<'a, T>(
+    config: &'a Doc,
+    key: &str,
+    read: impl Fn(&'a Doc) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    config.member(key).map(read).transpose()
 }
 
-fn parse_u256(s: &str) -> Result<U256, String> {
-    let raw = s.strip_prefix("0x").unwrap_or(s);
-    U256::from_str_radix(raw, 16).map_err(|e| format!("{s}: {e}"))
+/// A number at an exact key, as `parseGenesis`'s `val.(float64)` takes one:
+/// anything else is passed over.
+fn number_at(v: &Doc) -> Result<Option<u64>, String> {
+    Ok(number(v).ok())
 }
 
-fn data(v: &Value) -> Result<Vec<u8>, String> {
-    let s = v.as_str().ok_or("data is a string")?;
-    alloy_primitives::hex::decode(s).map_err(|e| format!("{s}: {e}"))
+/// A boolean at an exact key, as `val.(bool)` takes one.
+fn boolean_at(v: &Doc) -> Result<Option<bool>, String> {
+    Ok(boolean(v).ok())
 }
 
-/// An address, with or without the `0x` Go writes inconsistently.
-fn address(s: &str) -> Result<Address, String> {
-    let raw = s.strip_prefix("0x").unwrap_or(s);
+/// An object at an exact key; `None` for null.
+fn object_at(v: &Doc) -> Result<Option<&Doc>, String> {
+    match v {
+        Doc::Null => Ok(None),
+        Doc::Object(_) => Ok(Some(v)),
+        _ => Err("not an object".into()),
+    }
+}
+
+/// A JSON number that is a whole number of 64 bits: `*uint64`, `int`, and a
+/// `*big.Int` this node computes in 64 bits.
+fn number(v: &Doc) -> Result<u64, String> {
+    match v {
+        Doc::Number(n) => n.as_u64().ok_or_else(|| format!("{n} is not a 64-bit whole number")),
+        _ => Err("not a number".into()),
+    }
+}
+
+fn boolean(v: &Doc) -> Result<bool, String> {
+    match v {
+        Doc::Bool(b) => Ok(*b),
+        _ => Err("not a boolean".into()),
+    }
+}
+
+/// `math.HexOrDecimal64`: a string, hex after `0x` or `0X` and decimal
+/// otherwise, empty for zero — or a bare JSON number, read as decimal.
+fn hex64(v: &Doc) -> Result<u64, String> {
+    let n = hex256(v)?;
+    u64::try_from(n).map_err(|_| format!("{n} is wider than 64 bits"))
+}
+
+/// `math.HexOrDecimal256`, as [`hex64`] reads, up to 256 bits.
+fn hex256(v: &Doc) -> Result<U256, String> {
+    let s = match v {
+        Doc::String(s) => s.as_str(),
+        Doc::Number(n) => {
+            return n.as_u64().map(U256::from).ok_or_else(|| format!("{n} is not a whole number"))
+        }
+        _ => return Err("not a quantity".into()),
+    };
+    if s.is_empty() {
+        return Ok(U256::ZERO);
+    }
+    let (digits, radix) = match s.get(..2) {
+        Some("0x" | "0X") => (&s[2..], 16),
+        _ => (s, 10),
+    };
+    // `strconv.ParseUint` and `big.Int.SetString` at a fixed base take digits
+    // alone; Rust's parsers would also take a leading `+`.
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return Err(format!("{s} is not a quantity"));
+    }
+    U256::from_str_radix(digits, radix as u64).map_err(|e| format!("{s}: {e}"))
+}
+
+/// `hexutil.Bytes`: `0x`-prefixed hex, whole bytes — or the empty string.
+fn bytes(v: &Doc) -> Result<Vec<u8>, String> {
+    let s = v.as_str().ok_or("not a string")?;
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    let digits = match s.get(..2) {
+        Some("0x" | "0X") => &s[2..],
+        _ => return Err(format!("{s}: hex string without 0x prefix")),
+    };
+    alloy_primitives::hex::decode(digits).map_err(|e| format!("{s}: {e}"))
+}
+
+/// `common.Hash`: `0x`-prefixed, exactly 32 bytes.
+fn hash(v: &Doc) -> Result<B256, String> {
+    let b = bytes(v)?;
+    if b.len() != 32 {
+        return Err(format!("{} bytes, not 32", b.len()));
+    }
+    Ok(B256::from_slice(&b))
+}
+
+/// `common.Address` in a field: `0x`-prefixed, exactly 20 bytes.
+fn prefixed_address(v: &Doc) -> Result<Address, String> {
+    let b = bytes(v)?;
+    if b.len() != 20 {
+        return Err(format!("{} bytes, not 20", b.len()));
+    }
+    Ok(Address::from_slice(&b))
+}
+
+/// `common.UnprefixedAddress`, an allocation's key: 20 bytes, with or without
+/// the `0x` Go writes inconsistently.
+fn unprefixed(s: &str) -> Result<Address, String> {
+    let raw = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     let bytes = alloy_primitives::hex::decode(raw).map_err(|e| format!("{s}: {e}"))?;
     if bytes.len() != 20 {
         return Err(format!("{s} is not 20 bytes"));
@@ -445,8 +786,23 @@ fn address(s: &str) -> Result<Address, String> {
     Ok(Address::from_slice(&bytes))
 }
 
+/// A storage slot or value, as `storageJSON` reads one: an optional `0x`, at
+/// most 32 bytes of whole-byte hex, padded on the left.
 fn word(s: &str) -> Result<U256, String> {
-    parse_u256(s)
+    let digits = s.strip_prefix("0x").unwrap_or(s);
+    if digits.len() > 64 {
+        return Err(format!("too many hex characters in storage key/value {s}"));
+    }
+    let b = alloy_primitives::hex::decode(digits).map_err(|e| format!("{s}: {e}"))?;
+    Ok(U256::from_be_slice(&b))
+}
+
+/// Whether `v` is a list, and its items: `stateUpgrades` is one.
+fn list(v: &Doc) -> Result<Vec<Doc>, String> {
+    match v {
+        Doc::Array(a) => Ok(a.clone()),
+        _ => Err("not a list".into()),
+    }
 }
 
 #[cfg(test)]
@@ -511,9 +867,94 @@ mod tests {
     #[test]
     fn an_address_is_read_with_or_without_its_prefix() {
         assert_eq!(
-            address("0x9011E888251AB053B7bD1cdB598Db4f9DEd94714").expect("prefixed"),
-            address("9011E888251AB053B7bD1cdB598Db4f9DEd94714").expect("bare")
+            unprefixed("0x9011E888251AB053B7bD1cdB598Db4f9DEd94714").expect("prefixed"),
+            unprefixed("9011E888251AB053B7bD1cdB598Db4f9DEd94714").expect("bare")
         );
+    }
+
+    #[test]
+    fn a_document_is_read_as_gos_decoder_reads_it() {
+        let config = |fields: &str| {
+            LIVE.replace(
+                "\"config\": {\"chainId\": 36963, \"shanghaiTime\": 0, \"cancunTime\": 0}",
+                &format!("\"config\": {{\"chainId\": 36963, {fields}}}"),
+            )
+        };
+        let at = |address: Address, g: &Genesis| {
+            g.activations.iter().find(|a| a.address == address).map(|a| a.at)
+        };
+        let warp = lux_evm::rules::WARP;
+
+        // A struct field is named by any key that folds to its tag, and of
+        // several the last stands.
+        let folded = LIVE
+            .replace(
+                "\"gasLimit\": \"0xb71b00\"",
+                "\"GASLIMIT\": \"0x1\", \"gaslimit\": \"0xb71b00\"",
+            )
+            .replace("\"chainId\"", "\"ChainID\"");
+        let g = parse(&folded).expect("folded");
+        assert_eq!((g.chain_id, g.gas_limit), (36963, 0xb71b00));
+        assert_eq!(g.hash(), parse(LIVE).expect("live").hash());
+        // A quantity is hex after 0x or 0X and decimal otherwise, as
+        // `math.HexOrDecimal64` reads it; a sign is not a digit.
+        let g = parse(&LIVE.replace("\"0xb71b00\"", "\"12000000\"")).expect("decimal");
+        assert_eq!(g.gas_limit, 12_000_000);
+        assert_eq!(
+            parse(&LIVE.replace("\"0xb71b00\"", "\"0XB71B00\"")).expect("0X").gas_limit,
+            0xb71b00
+        );
+        assert!(parse(&LIVE.replace("\"0xb71b00\"", "\"+12000000\"")).is_err());
+
+        // `parseGenesis` reads the Lux upgrades again by their exact keys, and
+        // a number there stands over any other spelling; Durango is 0 unless
+        // that exact key names it.
+        let split = |doc: &str| parse(&config(doc)).expect("parses").chain.split;
+        assert_eq!(split("\"FeeSplitTimestamp\": 9, \"feeSplitTimestamp\": 5"), Some(5));
+        assert_eq!(split("\"feeSplitTimestamp\": 5, \"FeeSplitTimestamp\": 9"), Some(5));
+        assert_eq!(split("\"FEESPLITTIMESTAMP\": 9"), Some(9));
+        assert_eq!(
+            parse(&config("\"DurangoTimestamp\": 5")).expect("durango").chain.durango,
+            Some(0)
+        );
+
+        // A precompile's config is found by its exact key — at the top level,
+        // or else in `genesisPrecompiles` — and its own fields fold.
+        assert_eq!(
+            at(warp, &parse(&config("\"WarpConfig\": {\"blockTimestamp\": 3}")).expect("w")),
+            None
+        );
+        let listed = config("\"genesisPrecompiles\": {\"warpConfig\": {\"blockTimestamp\": 3}}");
+        assert_eq!(at(warp, &parse(&listed).expect("listed")), Some(3));
+        let over = config(
+            "\"genesisPrecompiles\": {\"warpConfig\": {\"blockTimestamp\": 3}}, \
+             \"warpConfig\": {\"BlockTimestamp\": 4}",
+        );
+        assert_eq!(at(warp, &parse(&over).expect("over")), Some(4));
+        let off = config("\"warpConfig\": {\"blockTimestamp\": 4, \"DISABLE\": true}");
+        assert_eq!(at(warp, &parse(&off).expect("off")), None);
+
+        // What this node does not build a genesis from is refused unless zero
+        // or absent; what gencodec requires is required.
+        for (from, to) in [
+            ("\"nonce\": \"0x0\"", "\"nonce\": \"0x0\", \"airdropHash\": \"0x0100000000000000000000000000000000000000000000000000000000000000\""),
+            ("\"nonce\": \"0x0\"", "\"nonce\": \"0x0\", \"airdropAmount\": \"0x1\""),
+            ("\"nonce\": \"0x0\"", "\"nonce\": \"0x0\", \"number\": \"0x1\""),
+            ("\"nonce\": \"0x0\"", "\"nonce\": \"0x0\", \"gasUsed\": \"0x1\""),
+            ("\"difficulty\": \"0x0\",", ""),
+            ("\"balance\": \"0x3635c9adc5dea00000\"", "\"nonce\": \"0x1\""),
+            ("\"cancunTime\": 0", "\"cancunTime\": 0, \"addressBook\": {\"warpConfig\": \"0x0000000000000000000000000000000000000001\"}"),
+            ("\"config\":", "\"Config\": {}, \"config\":"),
+        ] {
+            let doc = LIVE.replace(from, to);
+            assert_ne!(doc, LIVE, "{to}");
+            assert!(parse(&doc).is_err(), "{to}");
+        }
+        let zero = LIVE.replace(
+            "\"nonce\": \"0x0\"",
+            "\"nonce\": \"0x0\", \"number\": \"0x0\", \"airdropAmount\": \"0x0\", \"parentHash\": \"0x0000000000000000000000000000000000000000000000000000000000000000\"",
+        );
+        parse(&zero).expect("zero is nothing to run");
     }
 
     #[test]
@@ -582,6 +1023,111 @@ mod tests {
         );
         let zoo = parse(&zoo).expect("zoo");
         assert_eq!((zoo.chain.shanghai, zoo.chain.cancun), (Some(0), Some(253_399_622_400)));
+    }
+
+    #[test]
+    fn the_ml_dsa_verifier_turns_on_from_its_config_key() {
+        let with = |config: &str| {
+            LIVE.replace(
+                "\"config\": {\"chainId\": 36963, \"shanghaiTime\": 0, \"cancunTime\": 0}",
+                &format!("\"config\": {config}"),
+            )
+        };
+        let mldsa = lux_evm::mldsa::ADDRESS;
+        let at = |g: &Genesis| g.activations.iter().find(|a| a.address == mldsa).map(|a| a.at);
+        for chain in [36962, 36963, 36964] {
+            let on = parse(&with(&format!(
+                "{{\"chainId\":{chain},\"durangoTimestamp\":0,\"mldsaConfig\":{{\"blockTimestamp\":0}},\"quasarTimestamp\":0}}"
+            )))
+            .expect("a Hanzo chain config");
+            assert_eq!(at(&on), Some(0));
+            assert!(
+                !refused(&on).iter().any(|r| r.contains("mldsaConfig")),
+                "the verifier is run, not refused"
+            );
+            // Absent: nothing installed, nothing refused. A key luxd does not
+            // register is not a precompile config and is read as nothing.
+            for body in [
+                format!("{{\"chainId\":{chain},\"durangoTimestamp\":0,\"quasarTimestamp\":0}}"),
+                format!("{{\"chainId\":{chain},\"durangoTimestamp\":0,\"unknownConfig\":{{\"blockTimestamp\":0}},\"quasarTimestamp\":0}}"),
+            ] {
+                assert_eq!(at(&parse(&with(&body)).expect("parses")), None);
+            }
+        }
+        let mut g =
+            parse(&with("{\"chainId\":36963,\"durangoTimestamp\":0,\"quasarTimestamp\":0}"))
+                .expect("parses");
+        upgrade(&mut g, r#"{"precompileUpgrades":[{"mldsaConfig":{"blockTimestamp":5}}]}"#)
+            .expect("an upgrade turns it on");
+        assert_eq!(at(&g), Some(5));
+    }
+
+    fn ai(extra: &str) -> String {
+        let keys = (0..4u8)
+            .map(|i| format!("\"0x{}\"", format!("{:02x}", i + 1).repeat(1952)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = format!(
+            "{{\"upgrade\": {{\"blockTimestamp\": 0}}, \"chainId\": 36963, \"networkId\": 7, \
+             \"aChainId\": \"0x{}\", \"generation\": 1, \"attesters\": [{keys}], \
+             \"threshold\": 3, \"asset\": \"native\", \"genesisStart\": 1789776000{extra}}}",
+            "ac01".to_string() + &"00".repeat(30)
+        );
+        LIVE.replace(
+            "\"chainId\": 36963",
+            &format!("\"chainId\": 36963, \"aiMiningConfig\": {body}"),
+        )
+    }
+
+    #[test]
+    fn proof_of_ai_turns_on_from_its_config_key() {
+        let g = parse(&ai("")).expect("a Proof-of-AI chain");
+        let c = g.poai.clone().expect("configured");
+        assert_eq!((c.chain_id, c.network_id, c.generation, c.threshold), (36963, 7, 1, 3));
+        assert_eq!(c.attesters.len(), 4);
+        assert_eq!(c.genesis_start, 1_789_776_000);
+        assert!(g.activations.iter().any(|a| a.address == lux_evm::poai::ADDRESS && a.at == 0));
+        assert!(g.verify().is_ok(), "the genesis is self-consistent");
+        let erc = parse(
+            &ai(", \"token\": \"0x00000000000000000000000000000000000a1a1a\"")
+                .replace("\"native\"", "\"erc20\", \"balanceSlot\": 0, \"supplySlot\": 2"),
+        )
+        .expect("erc20");
+        assert!(matches!(
+            erc.poai.expect("on").asset,
+            lux_evm::poai::Asset::Erc20 { supply_slot: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn proof_of_ai_is_refused_when_it_is_underspecified() {
+        for bad in [
+            ai(", \"unknownField\": 1"),
+            // Not Go's shape: the timestamp and disable live under `upgrade`.
+            ai(", \"blockTimestamp\": 0"),
+            ai("").replace("\"upgrade\": {\"blockTimestamp\": 0}", "\"upgrade\": {\"blockTimestamp\": 0, \"disable\": true}"),
+            ai("").replace("\"upgrade\": {\"blockTimestamp\": 0}", "\"upgrade\": {}"),
+            ai("").replace("\"asset\": \"native\"", "\"asset\": \"erc20\", \"token\": \"0x00000000000000000000000000000000000a1a1a\", \"balanceSlot\": 2, \"supplySlot\": 2"),
+            ai(", \"params\": \"0x0102\""),
+            // Rust chains verify the ML-DSA-65 lane only: a Corona key is refused.
+            ai(", \"coronaGroupKey\": \"0x0102\""),
+            ai("").replace("\"threshold\": 3", "\"threshold\": 2"), // not more than 2/3
+            ai("").replace("\"chainId\": 36963, \"networkId\"", "\"chainId\": 1, \"networkId\""),
+            ai("").replace("\"asset\": \"native\"", "\"asset\": \"gold\""),
+            ai("").replace("\"genesisStart\": 1789776000", "\"genesisStart\": \"soon\""),
+            ai(", \"token\": \"0x00000000000000000000000000000000000a1a1a\""), // native takes no token
+        ] {
+            assert!(parse(&bad).is_err(), "{}", &bad[bad.find("aiMiningConfig").unwrap()..][..60]);
+        }
+        // The keys it replaces say so.
+        for key in ["contractNativeMinterConfig", "rewardManagerConfig"] {
+            let doc = LIVE.replace(
+                "\"chainId\": 36963",
+                &format!("\"chainId\": 36963, \"{key}\": {{\"blockTimestamp\": 0}}"),
+            );
+            let e = parse(&doc).expect_err("refused");
+            assert!(e.contains("aiMiningConfig"), "{e}");
+        }
     }
 
     #[test]
@@ -656,6 +1202,7 @@ mod tests {
         let doc = r#"{
           "config": {"chainId": 1},
           "gasLimit": "0x1",
+          "difficulty": "0x0",
           "alloc": {
             "0x0000000000000000000000000000000000000009": {
               "balance": "0x1", "nonce": "0x2", "code": "0xdead",
@@ -665,7 +1212,7 @@ mod tests {
         }"#;
         let g = parse(doc).expect("parses");
         let w = g.world();
-        let who = address("0x0000000000000000000000000000000000000009").expect("addr");
+        let who = unprefixed("0x0000000000000000000000000000000000000009").expect("addr");
         assert_eq!(w.nonce(&who), 2);
         assert_eq!(w.storage(&who, U256::from(1u64)), U256::from(42u64));
         assert_ne!(w.root(), lux_evm::root::EMPTY);
@@ -852,7 +1399,7 @@ mod luxd_block_one {
         // derived, and this crate derives the same.
         let g = super::parse(include_str!("../tests/vectors/luxd_localnet_cchain.json"))
             .expect("luxd's genesis");
-        let env = lux_evm::block::rule(&g.env(), &g.sealed(), None, &block_one(), None)
+        let env = lux_evm::block::rule(&g.env(), &g.sealed(), 0, &block_one(), None)
             .expect("luxd's block one passes");
         assert_eq!(env.base_fee, 0x3b9aca00);
         assert_eq!(env.block_gas_cost, 0);

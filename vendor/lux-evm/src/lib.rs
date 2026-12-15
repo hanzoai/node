@@ -16,6 +16,8 @@
 //! - [`fee`] — what a block owes, and the header fields Go derives from its
 //!   parent; [`block::rule`] holds a header to them.
 //! - [`precompile`] — which precompile answers where, and at what price.
+//! - [`mldsa`] — the ML-DSA verify precompile, `mldsaConfig`.
+//! - [`poai`] — Proof-of-AI crediting, the one stateful precompile it runs.
 //! - [`header`] and [`root`] — how a block is named and what it commits to.
 //! - [`state`] and [`trie`] — the world, kept as the tries its root is over.
 //!
@@ -41,6 +43,8 @@ pub mod gas;
 pub mod genesis;
 pub mod handler;
 pub mod header;
+pub mod mldsa;
+pub mod poai;
 pub mod precompile;
 pub mod root;
 pub mod rules;

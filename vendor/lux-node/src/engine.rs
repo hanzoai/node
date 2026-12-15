@@ -1611,6 +1611,22 @@ impl Committee {
         &self.members
     }
 
+    /// The chain these validators are entitled on — what their proofs bind.
+    pub fn chain(&self) -> Id {
+        self.chain
+    }
+
+    /// Verify one validator's LP-10603 chain-scoped BLS proof of possession
+    /// over `chain ‖ node ‖ key` under [`lux_consensus::pop::POP_DST`].
+    pub fn verify_pop(
+        chain: &Id,
+        node: &NodeId,
+        key: &[u8],
+        proof: &[u8],
+    ) -> Result<(), lux_consensus::pop::PopError> {
+        lux_consensus::pop::verify_over(&Self::claim(chain, node, key), key, proof)
+    }
+
     /// The verifier this description produces.
     pub fn set(&self) -> Result<ValidatorSet, String> {
         let mut set = ValidatorSet::new();
@@ -1702,6 +1718,19 @@ fn uncompressed(key: &[u8]) -> Vec<u8> {
 /// Supply the real id with `--chain-id` to talk to a Go network.
 pub fn stand_in(genesis_hash: [u8; 32]) -> Id {
     genesis_hash
+}
+
+/// The deterministic 32-byte LP-10603 consensus chain ID derived from an EVM
+/// chain ID: `keccak256("lux-evm:" ‖ eth_be64)`.
+///
+/// Matches `lux-cpp/node`'s `lux::node::chain_id(eth)` byte for byte so C++
+/// (`zood` / `luxd`) and Rust committee files verify against the same 32-byte
+/// chain scope.
+pub fn evm_chain_id(eth: u64) -> Id {
+    let mut preimage = [0u8; 16];
+    preimage[..8].copy_from_slice(b"lux-evm:");
+    preimage[8..].copy_from_slice(&eth.to_be_bytes());
+    alloy_primitives::keccak256(preimage).0
 }
 
 /// Where every validator listens, by identity.
@@ -2083,5 +2112,58 @@ mod entitlement_tests {
             &lux_consensus::pop::sign_over(&sk, &Committee::claim(&HERE, &id.node(), &pk)),
         );
         assert!(Committee::read(&mine, HERE).expect("read").set().is_ok());
+    }
+
+    /// LP-10603 strictly requires `chain ‖ node ‖ key` (100 bytes). A legacy
+    /// node-bound registration proof over `node ‖ key` (68 bytes) is refused.
+    #[test]
+    fn legacy_node_bound_pop_is_refused_by_committee() {
+        const CHAIN: crate::vm::Id = [0x42u8; 32];
+        let id = Identity::generate().expect("identity");
+        let sk = blst::min_pk::SecretKey::key_gen(&[9u8; 32], &[]).expect("key");
+        let pk = sk.sk_to_pk().compress();
+
+        let claim = Committee::claim(&CHAIN, &id.node(), &pk);
+        assert_eq!(claim.len(), 32 + 20 + 48);
+        assert_eq!(&claim[..32], &CHAIN);
+        assert_eq!(&claim[32..52], &id.node());
+        assert_eq!(&claim[52..100], &pk);
+
+        let node_bound = lux_consensus::pop::sign(&sk, &id.node(), &pk);
+        assert_eq!(
+            Committee::verify_pop(&CHAIN, &id.node(), &pk, &node_bound),
+            Err(lux_consensus::pop::PopError::Possession)
+        );
+        let legacy_line = Committee::line(id.public(), &pk, &node_bound);
+        let err = Committee::read(&legacy_line, CHAIN)
+            .expect("parses")
+            .set()
+            .expect_err("node-bound PoP must not admit a committee member");
+        assert!(err.contains("PopInvalid"), "{err}");
+
+        let chain_scoped = lux_consensus::pop::sign_over(&sk, &claim);
+        Committee::verify_pop(&CHAIN, &id.node(), &pk, &chain_scoped)
+            .expect("chain-scoped LP-10603 PoP verifies");
+    }
+
+    /// Cross-client KAT: `evm_chain_id(31337)` and the real `lux-cpp/node`
+    /// `zood --publish` committee file `four.txt` verify identically in Rust.
+    #[test]
+    fn cpp_zood_committee_kat_verifies_in_rust() {
+        let chain = evm_chain_id(31337);
+        assert_eq!(
+            alloy_primitives::hex::encode(chain),
+            "c066f0c6c80088c742bf27c7e3f8d5ad18a903a4162ba17dba4168e1c51ede87"
+        );
+        let four_txt = include_str!("../tests/vectors/committee/four.txt");
+        let committee = Committee::read(four_txt, chain).expect("read cpp four.txt");
+        assert_eq!(committee.chain(), chain);
+        assert_eq!(committee.len(), 4);
+        assert_eq!(
+            alloy_primitives::hex::encode(committee.root()),
+            "de34e8d1948f90d09610c8737c6487d494e093ba01680f1a54095a1cdfa696e7"
+        );
+        let set = committee.set().expect("all four C++ LP-10603 PoPs verify in Rust");
+        assert_eq!(set.len(), 4);
     }
 }

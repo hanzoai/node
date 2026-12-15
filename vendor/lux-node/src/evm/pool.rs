@@ -23,6 +23,14 @@
 //! walking the pool front to back, and a nonce met before the one below it is
 //! a transaction that cannot run.
 //!
+//! A SENDER THAT MADE THE NODE WORK FOR NOTHING IS REFUSED FOR A WHILE. A
+//! transaction that reaches a precompile this node does not run is found out
+//! only by running it, and no block may carry it, so it pays nothing for the
+//! run. Its sender is refused for [`REFUSAL`] seconds ([`Pool::refuse`]): what
+//! it has waiting goes, and nothing of its is admitted until then. That bounds
+//! the free work to one transaction per sender per [`REFUSAL`], and every
+//! sender must hold gas × fee to be admitted at all.
+//!
 //! THE SENDER IS RECOVERED ONCE. A signature recovery is the dearest thing a
 //! transaction costs, so it is done at intake and kept, by the transaction's
 //! hash — which covers the signature, so one hash is one signer — for as long
@@ -48,6 +56,10 @@ pub const GAP_MAX: u64 = 16;
 
 /// The percentage a replacement raises its fee cap and its tip by, at least.
 pub const BUMP: u128 = 10;
+
+/// How long a sender whose transaction reached a precompile this node does not
+/// run is refused, in seconds.
+pub const REFUSAL: u64 = 600;
 
 /// A transaction waiting for a block, and the sender its signature recovered
 /// to. The recovery is done once, when it arrives, because doing it again per
@@ -96,6 +108,8 @@ pub(super) struct Pool {
     /// What a block charges per gas. A transaction is ranked by what it pays
     /// above this.
     base: u128,
+    /// Senders refused, and until when: [`Pool::refuse`].
+    refused: HashMap<Address, u64>,
 }
 
 impl Pool {
@@ -108,7 +122,15 @@ impl Pool {
     /// A pool held to `most` in all, `each` per sender, and nonces at most
     /// `gap` past the next one a sender can run.
     pub fn bounded(most: usize, each: usize, gap: u64, base: u128) -> Self {
-        Self { txs: Vec::new(), senders: HashMap::new(), most, each, gap, base }
+        Self {
+            txs: Vec::new(),
+            senders: HashMap::new(),
+            most,
+            each,
+            gap,
+            base,
+            refused: HashMap::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -285,6 +307,39 @@ impl Pool {
         }
     }
 
+    /// Refuse `who` until `until`: what it has waiting goes, and
+    /// [`Pool::barred`] names it until then. At most as many senders are held
+    /// as transactions; when full, the refusal that ends first goes first.
+    pub fn refuse(&mut self, who: Address, until: u64) {
+        let senders = &mut self.senders;
+        self.txs.retain(|p| {
+            let keep = p.sender != who;
+            if !keep {
+                senders.remove(p.hash());
+            }
+            keep
+        });
+        if !self.refused.contains_key(&who) && self.refused.len() >= self.most {
+            let first = self.refused.iter().min_by_key(|(_, until)| **until).map(|(a, _)| *a);
+            if let Some(first) = first {
+                self.refused.remove(&first);
+            }
+        }
+        self.refused.insert(who, until);
+    }
+
+    /// When `who`'s refusal ends, if it has not by `now`.
+    pub fn barred(&mut self, who: &Address, now: u64) -> Option<u64> {
+        match self.refused.get(who).copied() {
+            Some(until) if until > now => Some(until),
+            Some(_) => {
+                self.refused.remove(who);
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Let go of every transaction whose nonce its sender has already used,
     /// as `nonce` says.
     pub fn prune(&mut self, nonce: impl Fn(&Address) -> u64) {
@@ -437,5 +492,27 @@ mod tests {
         assert_eq!(pool.len(), 2, "held to the bound");
         assert!(pool.iter().next().is_some_and(|p| p.hash() == back.hash()), "in front");
         assert!(!holds(&pool, &tx(1, 0, GWEI)), "the cheapest went");
+    }
+
+    #[test]
+    fn a_refused_sender_loses_what_it_has_waiting_and_is_barred_until_its_time() {
+        let mut pool = Pool::bounded(3, 8, 4, BASE);
+        let (a0, a1, b0) = (tx(1, 0, GWEI), tx(1, 1, GWEI), tx(2, 0, GWEI));
+        let (a, b) = (a0.sender, b0.sender);
+        for p in [a0.clone(), a1.clone(), b0.clone()] {
+            pool.admit(p, 0).expect("admitted");
+        }
+        pool.refuse(a, 100);
+        assert!(!holds(&pool, &a0) && !holds(&pool, &a1) && holds(&pool, &b0));
+        assert_eq!(pool.barred(&a, 99), Some(100));
+        assert_eq!(pool.barred(&a, 100), None, "over at its time");
+        assert_eq!(pool.barred(&b, 0), None);
+        // Held to as many senders as the pool holds transactions: the
+        // refusal that ends first goes first.
+        let mut small = Pool::bounded(2, 8, 4, BASE);
+        small.refuse(a, 50);
+        small.refuse(b, 70);
+        small.refuse(tx(3, 0, GWEI).sender, 60);
+        assert_eq!((small.barred(&a, 0), small.barred(&b, 0)), (None, Some(70)));
     }
 }

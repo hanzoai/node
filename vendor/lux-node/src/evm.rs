@@ -120,6 +120,10 @@ const _: () = assert!(UNDECIDED_MAX >= 2 * crate::mesh::BATCH_MAX as usize);
 /// string, so this is one constant and not two.
 pub const VERSION: &str = concat!("lux-evm/v", env!("CARGO_PKG_VERSION"));
 
+/// The most gas an `eth_call` or `eth_estimateGas` runs with: luxd's default
+/// `rpc-gas-cap` (plugin/evm/config/config.go:28).
+pub const RPC_GAS_CAP: u64 = 50_000_000;
+
 /// A block of this chain.
 #[derive(Clone, Debug)]
 pub struct Sealed {
@@ -127,8 +131,9 @@ pub struct Sealed {
     id: Id,
     raw: Vec<u8>,
     /// The block gas cost the block is under, once derived: what Go's VM keeps
-    /// beside a header that need not carry it (`ensureBlockGasCost`). `None`
-    /// for the genesis, which holds none, and for a block not yet verified.
+    /// beside a header that need not carry it (`ensureBlockGasCost`). Zero for
+    /// the genesis, as Go sets it (core/genesis.go:509-514); `None` for a block
+    /// not yet verified.
     cost: Option<u64>,
 }
 
@@ -149,14 +154,11 @@ impl Sealed {
         Self { built, id, raw, cost }
     }
 
-    /// The block gas cost a child of this block derives from: `None` for the
-    /// genesis. A later block whose cost is not known has not been verified,
-    /// and nothing is built or verified on it.
-    fn cost_for_child(&self) -> Result<Option<u64>, Error> {
-        if self.height() == 0 {
-            return Ok(None);
-        }
-        self.cost.map(Some).ok_or_else(|| Error::Invalid("the parent is not verified".into()))
+    /// The block gas cost a child of this block derives from. A block whose
+    /// cost is not known has not been verified, and nothing is built or
+    /// verified on it.
+    fn cost_for_child(&self) -> Result<u64, Error> {
+        self.cost.ok_or_else(|| Error::Invalid("the parent is not verified".into()))
     }
 
     /// The header in the shape the chain accepts.
@@ -509,7 +511,7 @@ impl Evm {
         let world = genesis.world();
         let first = Sealed::new(
             Built { header: genesis.sealed(), transactions: Vec::new(), receipts: Vec::new() },
-            None,
+            Some(0),
         );
         let id = first.id();
         let env = genesis.env();
@@ -713,6 +715,12 @@ impl Evm {
         let mut held = self.lock();
         if held.pending.get(&hash).is_some() {
             return Ok(hash);
+        }
+        if let Some(until) = held.pending.barred(&sender, unix_now()) {
+            return Err(Error::Invalid(format!(
+                "a transaction from this sender reached a precompile this node does not run; \
+                 its transactions are refused until {until}"
+            )));
         }
         let world = held.ahead(&sender);
         let nonce = world.nonce(&sender);
@@ -1111,6 +1119,9 @@ impl Vm for Evm {
         let mut gas = 0u64;
         let mut taken = Vec::new();
         let mut dropped = Vec::new();
+        // Senders whose transaction ran to a precompile this node does not
+        // run: refused for a while, so the run is not free again (pool.rs).
+        let mut unrun = Vec::new();
 
         for (i, p) in held.pending.iter().enumerate() {
             // Behind a gap: it waits for the nonce below it, and keeps its
@@ -1130,16 +1141,21 @@ impl Vm for Evm {
                 // include and carries on. A verifier does not, which is why
                 // this loop is here and not in `lux-evm`.
                 Err(Invalid::GasLimit { .. }) => break,
-                Err(_) => {
+                Err(e) => {
+                    if matches!(e, Invalid::Unrun(_)) {
+                        unrun.push(p.sender);
+                    }
                     taken.push(i);
                     dropped.push(i);
                 }
             }
         }
+        let until = unix_now().saturating_add(pool::REFUSAL);
         if kept.is_empty() {
             // Everything that could run was unusable. Drop it rather than
             // retrying it on every build.
             held.pending.take(&taken);
+            unrun.into_iter().for_each(|who| held.pending.refuse(who, until));
             return Err(Error::Empty);
         }
 
@@ -1151,6 +1167,7 @@ impl Vm for Evm {
             Ok(b) => b,
             Err(e) => {
                 held.pending.take(&dropped);
+                unrun.into_iter().for_each(|who| held.pending.refuse(who, until));
                 return Err(Error::Invalid(format!("not yet: {e}")));
             }
         };
@@ -1158,6 +1175,7 @@ impl Vm for Evm {
         let id = sealed.id();
 
         held.pending.take(&taken);
+        unrun.into_iter().for_each(|who| held.pending.refuse(who, until));
         // Executed before it is held, so it is never the first let go.
         held.verified.insert(id, world);
         held.hold(sealed.clone());
@@ -1578,9 +1596,11 @@ impl Evm {
             Some(v) => parse_u256(v)?,
             None => U256::ZERO,
         };
+        // The gas the call names, held to the RPC gas cap, and the cap where
+        // it names none (transaction_args.go:391-402).
         let gas = match call.get("gas") {
-            Some(v) => parse_u256(v)?.saturating_to::<u64>(),
-            None => self.env.gas_limit,
+            Some(v) => parse_u256(v)?.saturating_to::<u64>().min(RPC_GAS_CAP),
+            None => RPC_GAS_CAP,
         };
 
         // Go runs a call in the context of the block it names — the tip —
@@ -1591,13 +1611,48 @@ impl Evm {
             (held.world.clone(), self.env.of(tip.sealed()))
         };
 
+        // The price is the one the call names, as Go's `ToMessage` reads it
+        // (internal/ethapi/transaction_args.go:383-440): `gasPrice`, or the
+        // tip over the base fee held to the fee cap — and zero when it names
+        // none, so GASPRICE answers 0 and nothing is owed for gas.
+        let fee = |k: &str| call.get(k).map(parse_u256).transpose();
+        let (price, cap, tip) =
+            (fee("gasPrice")?, fee("maxFeePerGas")?, fee("maxPriorityFeePerGas")?);
+        if price.is_some() && (cap.is_some() || tip.is_some()) {
+            return Err(Error::BadRequest(
+                "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified".into(),
+            ));
+        }
+        let (price, cap) = match price {
+            Some(p) => (p, p),
+            None => {
+                let (cap, tip) = (cap.unwrap_or_default(), tip.unwrap_or_default());
+                let price = if cap.is_zero() && tip.is_zero() {
+                    U256::ZERO
+                } else {
+                    tip.saturating_add(U256::from(env.base_fee)).min(cap)
+                };
+                (price, cap)
+            }
+        };
+        // What Go's `buyGas` holds a caller to even in a call: gas at the fee
+        // cap, plus the value (core/state_transition.go). revm's relaxed
+        // check would instead raise the balance to the value.
+        let owed = U256::from(gas).saturating_mul(cap).saturating_add(value);
+        let have = world.balance(&from);
+        if have < owed {
+            return Err(Error::Invalid(format!(
+                "insufficient funds for gas * price + value: address {from} have {have} want {owed}"
+            )));
+        }
+
         let tx = TxEnv::builder()
             .caller(from)
             .kind(to)
             .data(data)
             .value(value)
             .gas_limit(gas)
-            .gas_price(env.base_fee as u128)
+            .gas_price(price.saturating_to::<u128>())
             .nonce(world.nonce(&from))
             // A call is not signed, so it carries no EIP-155 binding.
             .chain_id(None)
@@ -1873,7 +1928,11 @@ fn block_json(b: &Sealed, full: bool) -> Value {
     } else {
         b.transactions().iter().map(|t| json!(format!("{:#x}", t.tx_hash()))).collect()
     };
-    json!({
+    // Go's field set (`RPCMarshalHeader`, `RPCMarshalBlock` and
+    // `rpcMarshalBlock`, internal/ethapi/api.go:1265-1359): the post-merge
+    // fields where the header has them — never the withdrawals root — and a
+    // total difficulty that is the height, every block's difficulty being 1.
+    let mut out = json!({
         "number": quantity(h.number),
         "hash": format!("{:#x}", name),
         "parentHash": format!("{:#x}", h.parent_hash),
@@ -1885,22 +1944,31 @@ fn block_json(b: &Sealed, full: bool) -> Value {
         "receiptsRoot": format!("{:#x}", h.receipts_root),
         "miner": format!("{:#x}", h.beneficiary),
         "difficulty": big(h.difficulty),
-        "totalDifficulty": "0x0",
+        "totalDifficulty": quantity(h.number),
         "extraData": format!("0x{}", hex(&h.extra_data)),
         "size": quantity(b.raw.len() as u64),
         "gasLimit": quantity(h.gas_limit),
         "gasUsed": quantity(h.gas_used),
         "timestamp": quantity(h.timestamp),
-        "baseFeePerGas": h.base_fee_per_gas.map(quantity),
         "mixHash": format!("{:#x}", h.mix_hash),
-        // What Go serves: the cost verification wrote, the header's, zero
-        // where it carries none. Block zero was never verified.
-        // What Go serves: the cost it derived, which a header built here
-        // carries when it is not zero. Block zero has none.
-        "blockGasCost": (h.number > 0).then(|| quantity(b.cost.unwrap_or_default())),
+        // What Go serves (`RPCMarshalHeader`): the cost it derived, which a
+        // header built here carries when it is not zero; zero for the genesis.
+        "blockGasCost": quantity(b.cost.unwrap_or_default()),
         "transactions": txs,
         "uncles": [],
-    })
+    });
+    let optional = [
+        ("baseFeePerGas", h.base_fee_per_gas.map(quantity)),
+        ("blobGasUsed", h.blob_gas_used.map(quantity)),
+        ("excessBlobGas", h.excess_blob_gas.map(quantity)),
+        ("parentBeaconBlockRoot", h.parent_beacon_block_root.map(|r| json!(format!("{r:#x}")))),
+    ];
+    for (field, value) in optional {
+        if let Some(value) = value {
+            out[field] = value;
+        }
+    }
+    out
 }
 
 /// Transaction `i` of an accepted block.
@@ -2210,6 +2278,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sender_whose_transaction_reaches_an_unrun_precompile_is_refused_a_while() {
+        // The DEX settlement precompile is on from 2025-12-26, and only running
+        // a transaction finds out that it gets there; no block may carry it.
+        let c = chain();
+        let dex = lux_evm::precompile::ALWAYS_ON[0].address;
+        let send = |nonce: u64, to: Address| {
+            let raw = raw_transfer(nonce, c.chain_id(), to, U256::from(1u64));
+            c.call("eth_sendRawTransaction", &json!([format!("0x{}", hex(&raw))]))
+        };
+        send(0, dex).expect("admitted: nothing short of running it tells");
+        send(1, who(9)).expect("admitted");
+        assert_eq!(c.build().err(), Some(Error::Empty), "nonce 0 dropped, nonce 1 behind it");
+        assert_eq!(c.pending(), 0, "what its sender had waiting went with it");
+        let refused = send(0, who(9)).expect_err("refused for a while");
+        assert!(refused.to_string().contains("refused until"), "{refused}");
+    }
+
+    #[test]
     fn a_transaction_becomes_a_block_and_the_height_advances() {
         let c = chain();
         let to = who(9);
@@ -2294,7 +2380,7 @@ mod tests {
         let held = a.lock().blocks[&two.id()].clone();
         let want = lux_evm::fee::cost(
             &lux_evm::fee::Config::DEFAULT,
-            Some(0),
+            0,
             h1.timestamp,
             held.header().timestamp,
         );
@@ -3119,39 +3205,25 @@ mod durable {
         Evm::open(genesis(), &dir).expect("and allowed once the first is gone");
     }
 
-    fn read_all_records(dir: &std::path::Path, keyspace: &str) -> Vec<(u64, Vec<u8>)> {
-        let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("open evm.zapdb");
-        let ks = db.keyspace(keyspace, zapdb::KeyspaceCreateOptions::default).expect("ks");
-        let mut out = Vec::new();
-        for g in ks.iter() {
-            let (k, v) = g.into_inner().expect("kv");
-            let at = u64::from_be_bytes(k.as_ref().try_into().expect("u64"));
-            out.push((at, v.to_vec()));
-        }
-        out
-    }
-
     #[test]
     fn a_torn_last_record_is_dropped_and_the_chain_goes_on() {
-        let lived = Evm::new(genesis());
-        for n in 0..3 {
-            land(&lived, &[raw_transfer(n, lived.chain_id(), who(9), U256::from(1u64))]);
-        }
-        let head = lived.last_accepted();
-        let raws: Vec<Vec<u8>> = (1..=3)
-            .map(|h| lived.get(&lived.block_id_at(h).expect("id")).expect("b").bytes())
-            .collect();
-
-        // Legacy blocks log with a crash mid-write: a length promising more bytes than follow it.
         let dir = scratch("torn");
-        write_hanzod(&dir, &raws);
+        let c = Evm::open(genesis(), &dir).expect("open");
+        for n in 0..3 {
+            land(&c, &[raw_transfer(n, c.chain_id(), who(9), U256::from(1u64))]);
+        }
+        let head = c.last_accepted();
+        drop(c);
+        let whole = std::fs::metadata(dir.join("blocks")).expect("blocks").len();
+
+        // A crash mid-write: a length promising more bytes than follow it.
         let mut f = OpenOptions::new().append(true).open(dir.join("blocks")).expect("raw");
         f.write_all(&[0, 0, 0, 90, 0xf9, 0x02]).expect("tear");
         drop(f);
 
         let c = Evm::open(genesis(), &dir).expect("reopen");
         assert_eq!(c.last_accepted(), head, "the torn record was never accepted");
-        assert!(dir.join("blocks.pre-zapdb").exists(), "legacy migrated");
+        assert_eq!(std::fs::metadata(dir.join("blocks")).expect("blocks").len(), whole, "cut");
         let next = land(&c, &[raw_transfer(3, c.chain_id(), who(9), U256::from(1u64))]);
         drop(c);
 
@@ -3162,23 +3234,16 @@ mod durable {
 
     #[test]
     fn a_last_record_whose_bytes_never_arrived_is_a_torn_write() {
+        // The length reached the device and the bytes did not: a file extended
+        // with zeros. It is the last write, so it is the one that was never
+        // accepted.
         let dir = scratch("zeros");
         let c = Evm::open(genesis(), &dir).expect("open");
         let head = land(&c, &[raw_transfer(0, c.chain_id(), who(9), U256::from(1u64))]);
         drop(c);
-
-        // Append a zeroed final record in evm.zapdb.
-        {
-            let mut l = Ledger::open(&dir).expect("ledger");
-            let mut scan = l.blocks.scan().expect("scan");
-            let mut end = 0u64;
-            while let Some((span, _)) = scan.next().expect("next") {
-                end = span.at + 4 + u64::from(span.len);
-            }
-            drop(scan);
-            l.blocks.cut(end).expect("cut");
-            l.blocks.append(&[0, 0, 0, 0], true).expect("zeros");
-        }
+        let mut f = OpenOptions::new().append(true).open(dir.join("blocks")).expect("raw");
+        f.write_all(&[0, 0, 0, 4, 0, 0, 0, 0]).expect("zeros");
+        drop(f);
 
         let c = Evm::open(genesis(), &dir).expect("reopen");
         assert_eq!(c.last_accepted(), head);
@@ -3196,34 +3261,31 @@ mod durable {
     #[test]
     fn a_run_of_history_a_crash_cut_short_ends_where_it_is_whole() {
         // Two blocks accepted and waited for, then three of history nobody
-        // synced. A crash that zeroed blocks 4 & 5 reopens at block 3 and goes on.
+        // synced. A crash that wrote the first and zeroed the rest — what an
+        // unsynced tail can look like — reopens at the first, and goes on.
         let dir = scratch("history");
+        let blocks = dir.join("blocks");
         let c = Evm::open(genesis(), &dir).expect("open");
         for n in 0..2 {
             land(&c, &[raw_transfer(n, c.chain_id(), who(9), U256::from(1u64))]);
         }
         let third = imported(&c, raw_transfer(2, c.chain_id(), who(9), U256::from(1u64)));
+        let whole = std::fs::metadata(&blocks).expect("blocks").len();
         for n in 3..5 {
             imported(&c, raw_transfer(n, c.chain_id(), who(9), U256::from(1u64)));
         }
-        assert!(c.lock().ledger.blocks.loose().is_some(), "the run is marked");
+        assert!(dir.join("blocks.loose").exists(), "the run is marked");
         drop(c);
-
-        // Overwrite records 4 & 5 in evm.zapdb with zeros.
-        {
-            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
-            let ks = db.keyspace("blocks", zapdb::KeyspaceCreateOptions::default).expect("ks");
-            let keys: Vec<Vec<u8>> = ks.iter().map(|g| g.key().unwrap().to_vec()).collect();
-            assert_eq!(keys.len(), 5);
-            for k in &keys[3..] {
-                ks.insert(k.as_slice(), &[0u8; 32]).expect("zero tail");
-            }
-            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
-        }
+        let len = std::fs::metadata(&blocks).expect("blocks").len();
+        let f = OpenOptions::new().write(true).open(&blocks).expect("raw");
+        let zeros = vec![0u8; (len - whole) as usize];
+        std::os::unix::fs::FileExt::write_all_at(&f, &zeros, whole).expect("a zeroed tail");
+        drop(f);
 
         let c = Evm::open(genesis(), &dir).expect("reopen");
         assert_eq!((c.last_accepted(), c.height()), (third, 3), "the whole records, and no more");
-        assert!(c.lock().ledger.blocks.loose().is_none(), "and the run is over");
+        assert_eq!(std::fs::metadata(&blocks).expect("blocks").len(), whole, "cut");
+        assert!(!dir.join("blocks.loose").exists(), "and the run is over");
         let next = land(&c, &[raw_transfer(3, c.chain_id(), who(9), U256::from(1u64))]);
         drop(c);
         let c = Evm::open(genesis(), &dir).expect("reopen after writing past it");
@@ -3239,20 +3301,14 @@ mod durable {
             tip = imported(&c, raw_transfer(n, c.chain_id(), who(9), U256::from(1u64)));
         }
         c.sync().expect("sync");
-        assert!(c.lock().ledger.blocks.loose().is_none());
+        assert!(!dir.join("blocks.loose").exists());
         drop(c);
         // Damage before the end is damage again once the run is synced.
+        let f = OpenOptions::new().write(true).open(dir.join("blocks")).expect("raw");
         let c = Evm::open(genesis(), &dir).expect("reopen");
         assert_eq!((c.last_accepted(), c.height()), (tip, 3));
         drop(c);
-        {
-            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
-            let ks = db.keyspace("blocks", zapdb::KeyspaceCreateOptions::default).expect("ks");
-            let mut b1 = ks.get(0u64.to_be_bytes()).unwrap().unwrap().to_vec();
-            b1[0] = 0x00;
-            ks.insert(0u64.to_be_bytes(), b1).expect("damage block 1");
-            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
-        }
+        std::os::unix::fs::FileExt::write_all_at(&f, &[0x00], 4).expect("damage block 1");
         let refused = Evm::open(genesis(), &dir).err().expect("refused");
         assert!(refused.contains("block 1 is not a block"), "{refused}");
     }
@@ -3267,14 +3323,9 @@ mod durable {
             land(&c, &[raw_transfer(n, c.chain_id(), who(9), U256::from(1u64))]);
         }
         drop(c);
-        {
-            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
-            let ks = db.keyspace("blocks", zapdb::KeyspaceCreateOptions::default).expect("ks");
-            let mut b1 = ks.get(0u64.to_be_bytes()).unwrap().unwrap().to_vec();
-            b1[0] = 0x00;
-            ks.insert(0u64.to_be_bytes(), b1).expect("damage block 1");
-            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
-        }
+        let f = OpenOptions::new().write(true).open(dir.join("blocks")).expect("raw");
+        std::os::unix::fs::FileExt::write_all_at(&f, &[0x00], 4).expect("damage block 1");
+        drop(f);
 
         let refused = Evm::open(genesis(), &dir).err().expect("refused");
         assert!(refused.contains("block 1 is not a block"), "{refused}");
@@ -3350,20 +3401,17 @@ mod durable {
 
         let c = Evm::open(genesis(), &dir).expect("open");
         assert_eq!(c.last_accepted(), lived.last_accepted());
-        assert!(dir.join("blocks.pre-zapdb").exists(), "legacy blocks migrated");
         forget(&c);
         assert_eq!(picture(&c, &hashes), picture(&lived, &hashes));
+        let written = std::fs::read(dir.join("receipts")).expect("rebuilt");
         drop(c);
-        let written = read_all_records(&dir, "receipts");
-        assert_eq!(written.len(), 4);
 
-        // And the receipts it wrote are the ones it keeps: a second open agrees
-        // with every record and rewrites nothing.
+        // And the file it wrote is the one it keeps: a second open agrees with
+        // every record and rewrites nothing.
         let c = Evm::open(genesis(), &dir).expect("reopen");
+        assert_eq!(std::fs::read(dir.join("receipts")).expect("receipts"), written);
         forget(&c);
         assert_eq!(picture(&c, &hashes), picture(&lived, &hashes));
-        drop(c);
-        assert_eq!(read_all_records(&dir, "receipts"), written);
     }
 
     #[test]
@@ -3373,25 +3421,18 @@ mod durable {
         let hashes = history(&c);
         let before = picture(&c, &hashes);
         drop(c);
-        let good = read_all_records(&dir, "receipts");
-        assert!(good.len() >= 2);
+        let good = std::fs::read(dir.join("receipts")).expect("receipts");
 
-        // Keep the first record, replace the second with garbage, drop the rest.
-        {
-            let db = zapdb::Database::builder(dir.join("evm.zapdb")).open().expect("db");
-            let ks = db.keyspace("receipts", zapdb::KeyspaceCreateOptions::default).expect("ks");
-            for (at, _) in &good[1..] {
-                ks.remove(at.to_be_bytes()).expect("remove");
-            }
-            ks.insert(good[1].0.to_be_bytes(), &[0xc2, 0xc0, 0xc0]).expect("damage");
-            db.persist(zapdb::PersistMode::SyncAll).expect("persist");
-        }
+        // Keep the first record, then garbage in the shape of a record.
+        let first = 4 + u32::from_be_bytes(good[..4].try_into().expect("four")) as usize;
+        let mut bad = good[..first].to_vec();
+        bad.extend_from_slice(&[0, 0, 0, 3, 0xc2, 0xc0, 0xc0]);
+        std::fs::write(dir.join("receipts"), &bad).expect("damage");
 
         let c = Evm::open(genesis(), &dir).expect("reopen");
         forget(&c);
         assert_eq!(picture(&c, &hashes), before);
-        drop(c);
-        assert_eq!(read_all_records(&dir, "receipts"), good, "rewritten");
+        assert_eq!(std::fs::read(dir.join("receipts")).expect("receipts"), good, "rewritten");
     }
 
     #[test]
@@ -3721,6 +3762,12 @@ mod durable {
     // -- the cost of a restart ----------------------------------------------
 
     /// Bytes this process's allocator has handed out and not had back.
+    #[cfg(not(target_os = "linux"))]
+    fn heap() -> usize {
+        0
+    }
+
+    #[cfg(target_os = "linux")]
     fn heap() -> usize {
         // SAFETY: mallinfo2 reads the allocator's own counters and takes no
         // arguments.

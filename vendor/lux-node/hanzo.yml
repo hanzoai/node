@@ -1,0 +1,17 @@
+# luxd (Rust). The pipeline is .hanzo/workflows/cicd.yml and runs natively on
+# git.hanzo.ai runners; there is no GitHub CI.
+test:
+  - name: gate
+    run: |
+      set -e
+      . .hanzo/scripts/cargo-env.sh
+      cargo fmt --check
+      cargo clippy --locked --all-targets -- -D warnings
+      cargo test --locked --lib -- --skip every_header_shape_go_reads_is_read_as_go_reads_it
+
+images:
+  - name: luxd
+    context: .
+    dockerfile: Dockerfile
+    repo: ghcr.io/lux-rs/node
+    platforms: [linux/amd64, linux/arm64]

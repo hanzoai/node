@@ -32,9 +32,9 @@ const ZETA: Spec = Spec::new(
         Network { name: "testnet", id: 8, chain: 7778, genesis: ZETA_TESTNET },
     ],
 );
-const ZETA_MAINNET: &str = r#"{"config":{"chainId":7777},"gasLimit":"0xb71b00",
+const ZETA_MAINNET: &str = r#"{"config":{"chainId":7777},"gasLimit":"0xb71b00","difficulty":"0x0",
     "alloc":{"0x9011E888251AB053B7bD1cdB598Db4f9DEd94714":{"balance":"0x1"}}}"#;
-const ZETA_TESTNET: &str = r#"{"config":{"chainId":7778},"gasLimit":"0xb71b00",
+const ZETA_TESTNET: &str = r#"{"config":{"chainId":7778},"gasLimit":"0xb71b00","difficulty":"0x0",
     "alloc":{"0x9011E888251AB053B7bD1cdB598Db4f9DEd94714":{"balance":"0x2"}}}"#;
 
 fn scratch(tag: &str) -> PathBuf {
@@ -320,7 +320,7 @@ fn funded() -> &'static Spec {
         r#"{{"config":{{"chainId":7779,"feeConfig":{{"gasLimit":12000000,"targetBlockRate":2,
             "minBaseFee":25000000000,"targetGas":1000000000000,"baseFeeChangeDenominator":36,
             "minBlockGasCost":0,"maxBlockGasCost":1000000,"blockGasCostStep":0}}}},
-            "gasLimit":"0xb71b00",
+            "gasLimit":"0xb71b00","difficulty":"0x0",
             "alloc":{{"{from:#x}":{{"balance":"0x3635c9adc5dea00000"}}}}}}"#
     );
     let networks: &'static [Network] = Box::leak(Box::new([Network {
@@ -460,4 +460,26 @@ fn a_chain_with_blocks_and_no_certificates_and_no_gate_is_an_ordinary_validator(
     assert!(spoke, "it built on what it holds, and signed");
     assert!(!dir.join("uncertified").exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unified_cli_starts_hanzo_and_zoo_from_lux_spec_with_no_brand_refusal() {
+    on_main_stack(|| {
+        for (brand, env, expected_net_id, expected_chain_hex, expected_route) in [
+            ("hanzo", "mainnet", 1u64, "0x9063", "/v1/chain/hanzo/rpc"),
+            ("zoo", "devnet", 3u64, "0x30e0a", "/v1/chain/zoo/rpc"),
+            ("lux", "testnet", 2u64, "0x17870", "/v1/chain/c/rpc"),
+        ] {
+            let dir = scratch(&format!("unified-{brand}-{env}"));
+            let node = up(&LUX, &dir, &["--network", brand, "--environment", env]);
+            let at = node.rpc();
+            let (code, chain_id) = ask(at, expected_route, "eth_chainId");
+            assert_eq!(code, 200, "{brand}/{env} {expected_route}");
+            assert_eq!(chain_id["result"], expected_chain_hex, "{brand}/{env}");
+            let (_, doc) = http(at, "GET", "/", "");
+            assert_eq!(doc["networkId"], expected_net_id, "{brand}/{env}");
+            drop(node);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    });
 }

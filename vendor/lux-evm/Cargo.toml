@@ -1,6 +1,6 @@
 [package]
 name = "lux-evm"
-version = "0.1.2"
+version = "0.1.13"
 edition = "2021"
 description = "The Lux EVM in Rust. revm as the machine; the Lux rules as values on top of it."
 license = "BSD-3-Clause"
@@ -19,6 +19,7 @@ revm = { version = "36", features = [
     "optional_balance_check",
     "optional_no_base_fee",
     "optional_eip3607",
+    "optional_block_gas_limit",
 ] }
 
 # The encodings the network is defined over. A header is keccak of its RLP and
@@ -36,8 +37,15 @@ alloy-consensus = { version = "2.4", default-features = false, features = ["k256
 alloy-eips = { version = "2.4", default-features = false }
 alloy-trie = { version = "0.9", features = ["ethereum"] }
 
+# Proof-of-AI (HIP-1479). FIPS 204 ML-DSA to read an A-chain attestation, and
+# FIPS 202 SHA3-256 for the claim id, the record digest and the storage slots.
+# Both are RustCrypto; neither is written again here.
+ml-dsa = "0.1"
+sha3 = "0.10"
+
 [dev-dependencies]
 serde_json = "1"
+sha2 = "0.10"
 
 # Signing a test transaction. Already in the tree under alloy's `k256`
 # feature, so this names what is there rather than adding to it.

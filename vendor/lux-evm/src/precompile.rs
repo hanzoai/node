@@ -44,8 +44,8 @@
 //! marker Go writes (`ApplyPrecompileActivations`, luxfi/evm
 //! core/state_processor_ext.go:29-119: nonce 1 and one code byte), at the
 //! genesis when the time is not after it. From then on Go answers calls there
-//! with the precompile; this crate answers the BLS12-381 [`MODULES`] and
-//! REFUSES every other one: a transaction that reaches it cannot be in a
+//! with the precompile; this crate answers the BLS12-381 [`MODULES`], the ML-DSA
+//! verifier ([`LATTICE`]) and Proof-of-AI, and REFUSES every other one: a transaction that reaches it cannot be in a
 //! block here, where running the marker byte as code would answer something
 //! Go does not.
 //!
@@ -54,7 +54,7 @@
 //! which every profile admits. A [`Module`] falls there too — see [`Op::of`].
 
 use revm::bytecode::Bytecode;
-use revm::context::{Cfg, ContextTr, JournalTr, LocalContextTr};
+use revm::context::{Block, Cfg, ContextTr, JournalTr, LocalContextTr};
 use revm::handler::{EthPrecompiles, PrecompileProvider};
 use revm::interpreter::{CallInput, CallInputs, Gas, InstructionResult, InterpreterResult};
 use revm::precompile::bls12_381_const::{
@@ -67,6 +67,8 @@ use revm::precompile::bls12_381_utils::msm_required_gas;
 use revm::precompile::{PrecompileError, PrecompileId};
 use revm::primitives::{address, hardfork::SpecId, Address, Bytes, U256};
 
+use crate::mldsa;
+use crate::poai;
 use crate::state::{Account, World};
 
 // revm's EIP-2537 operations, which sit at the addresses the final assignment
@@ -319,6 +321,13 @@ pub const MODULES: &[Module] = &[
     },
 ];
 
+/// The modules a chain turns on by a config key of its own and that no
+/// network's `upgrade.json` carries today: `mldsaConfig`, the ML-DSA verifier
+/// the Guardian calls. Served like [`MODULES`] where the chain has activated
+/// them, and nowhere else — a chain without the key has no code at the address,
+/// and a call there succeeds and returns nothing.
+pub const LATTICE: &[Module] = &[mldsa::MODULE];
+
 /// The address `n` sits at: twenty bytes, big-endian, left-padded with zeros.
 const fn at(n: u16) -> Address {
     let mut a = [0u8; 20];
@@ -501,6 +510,9 @@ pub struct Precompiles {
     /// Active precompiles this crate does not run: a call that reaches one
     /// makes its transaction one no block here can carry.
     refused: Vec<Address>,
+    /// Whether Proof-of-AI crediting is turned on: the one stateful precompile
+    /// this crate runs, because it is the one every chain needs.
+    poai: bool,
 }
 
 impl Precompiles {
@@ -509,9 +521,10 @@ impl Precompiles {
     pub fn new(spec: SpecId, profile: Profile) -> Self {
         Self {
             inner: EthPrecompiles::new(spec),
-            modules: MODULES.iter().collect(),
+            modules: MODULES.iter().chain(LATTICE).collect(),
             profile,
             refused: Vec::new(),
+            poai: false,
         }
     }
 
@@ -520,6 +533,7 @@ impl Precompiles {
     /// before that its address is an account like any other.
     pub fn serving(mut self, active: &[Address]) -> Self {
         self.modules.retain(|m| active.contains(&m.address));
+        self.poai = active.contains(&poai::ADDRESS);
         self
     }
 
@@ -539,7 +553,7 @@ impl Precompiles {
 
     /// The family the precompile at `address` belongs to, if one lives there.
     pub fn op(&self, address: &Address) -> Option<Op> {
-        if self.module(address).is_some() {
+        if self.module(address).is_some() || self.serves_poai(address) {
             // Go's `opForPrecompile` type-switches on the implementation and
             // has no case for the `precompileAdapter` an overrider installs, so
             // a module falls to the arm every profile admits. The consequence
@@ -551,9 +565,14 @@ impl Precompiles {
         self.inner.precompiles.get(address).map(|p| Op::of(p.id()))
     }
 
+    /// Whether `address` is Proof-of-AI and it is turned on.
+    pub fn serves_poai(&self, address: &Address) -> bool {
+        self.poai && *address == poai::ADDRESS
+    }
+
     /// Whether anything answers at `address`.
     pub fn contains(&self, address: &Address) -> bool {
-        self.module(address).is_some() || self.inner.contains(address)
+        self.module(address).is_some() || self.serves_poai(address) || self.inner.contains(address)
     }
 
     /// The profile this set is gated by.
@@ -602,6 +621,103 @@ fn serve(m: &Module, input: &[u8], limit: u64) -> (InterpreterResult, Option<Str
     }
 }
 
+/// The journal, as the Proof-of-AI call sees it: storage words, native
+/// balances, logs and the block's clock. A database error cannot be answered
+/// from inside the call, so the first one is parked and ends the transaction.
+struct JournalHost<'a, J: JournalTr> {
+    journal: &'a mut J,
+    timestamp: u64,
+    fatal: Option<String>,
+}
+
+impl<J: JournalTr> poai::Ledger for JournalHost<'_, J> {
+    fn get(&mut self, who: Address, key: revm::primitives::B256) -> revm::primitives::B256 {
+        match self.journal.sload(who, key.into()) {
+            Ok(v) => revm::primitives::B256::from(v.data),
+            Err(e) => {
+                self.fatal.get_or_insert_with(|| format!("{e:?}"));
+                revm::primitives::B256::ZERO
+            }
+        }
+    }
+
+    fn set(&mut self, who: Address, key: revm::primitives::B256, value: revm::primitives::B256) {
+        if let Err(e) = self.journal.sstore(who, key.into(), value.into()) {
+            self.fatal.get_or_insert_with(|| format!("{e:?}"));
+        }
+    }
+}
+
+impl<J: JournalTr> poai::Host for JournalHost<'_, J> {
+    fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+
+    fn credit_native(&mut self, to: Address, amount: U256) {
+        if let Err(e) = self.journal.balance_incr(to, amount) {
+            self.fatal.get_or_insert_with(|| format!("{e:?}"));
+        }
+    }
+
+    fn log(&mut self, log: revm::primitives::Log) {
+        self.journal.log(log);
+    }
+}
+
+/// One call to Proof-of-AI. The price is flat and charged first; a refusal
+/// keeps it, as every module's does, and the journal checkpoint the frame
+/// opened is what makes the call all-or-nothing.
+fn serve_poai<CTX: ContextTr>(
+    context: &mut CTX,
+    inputs: &CallInputs,
+) -> Result<InterpreterResult, String> {
+    let input: Vec<u8> = match &inputs.input {
+        CallInput::SharedBuffer(range) => context
+            .local()
+            .shared_memory_buffer_slice(range.clone())
+            .map_or_else(Vec::new, |s| s.to_vec()),
+        CallInput::Bytes(b) => b.to_vec(),
+    };
+    let timestamp = context.block().timestamp().saturating_to::<u64>();
+    let mut host = JournalHost {
+        journal: context.journal_mut(),
+        timestamp,
+        fatal: None,
+    };
+    let out = poai::run(
+        &mut host,
+        inputs.caller,
+        &input,
+        inputs.gas_limit,
+        inputs.is_static,
+    );
+    if let Some(why) = host.fatal {
+        return Err(format!(
+            "the state under Proof-of-AI could not be read: {why}"
+        ));
+    }
+    let mut gas = Gas::new(inputs.gas_limit);
+    // The call returns what is left; what it spent is the difference.
+    let _ = gas.record_cost(inputs.gas_limit - out.gas);
+    Ok(match out.result {
+        Ok(bytes) => InterpreterResult {
+            result: InstructionResult::Return,
+            gas,
+            output: Bytes::from(bytes),
+        },
+        Err(poai::Error::OutOfGas) => InterpreterResult {
+            result: InstructionResult::PrecompileOOG,
+            gas,
+            output: Bytes::new(),
+        },
+        Err(_) => InterpreterResult {
+            result: InstructionResult::PrecompileError,
+            gas,
+            output: Bytes::new(),
+        },
+    })
+}
+
 impl<CTX: ContextTr> PrecompileProvider<CTX> for Precompiles {
     type Output = InterpreterResult;
 
@@ -621,6 +737,9 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Precompiles {
                 "a call to the stateful precompile at {}, which this node does not run",
                 inputs.bytecode_address
             ));
+        }
+        if self.serves_poai(&inputs.bytecode_address) {
+            return serve_poai(context, inputs).map(Some);
         }
         if let Some(m) = self.module(&inputs.bytecode_address) {
             // A module answers alone. The gate is not consulted because Go's
@@ -842,8 +961,14 @@ mod tests {
     fn an_msm_over_no_pairs_is_free_and_then_refused() {
         // Go prices an MSM from a floor division and never rejects on price,
         // so an empty input costs nothing and the routine is what refuses it.
-        let g1 = MODULES.iter().find(|m| m.key == "bls12381G1MSMConfig").unwrap();
-        let g2 = MODULES.iter().find(|m| m.key == "bls12381G2MSMConfig").unwrap();
+        let g1 = MODULES
+            .iter()
+            .find(|m| m.key == "bls12381G1MSMConfig")
+            .unwrap();
+        let g2 = MODULES
+            .iter()
+            .find(|m| m.key == "bls12381G2MSMConfig")
+            .unwrap();
         for m in [g1, g2] {
             assert_eq!((m.gas)(&[]), 0);
             assert!((m.run)(&[]).is_err());
@@ -888,12 +1013,18 @@ mod tests {
         // only thing left that can refuse it.
         let mut g1 = [0u8; 2 * PADDED_G1_LENGTH];
         g1[..PADDED_G1_LENGTH].copy_from_slice(&STRAY_G1);
-        assert!(eth_g1_add(&g1, PAID).is_ok(), "the final EIP-2537 admits it");
+        assert!(
+            eth_g1_add(&g1, PAID).is_ok(),
+            "the final EIP-2537 admits it"
+        );
         assert!(g1_add(&g1).is_err(), "the chain does not");
 
         let mut g2 = [0u8; 2 * PADDED_G2_LENGTH];
         g2[..PADDED_G2_LENGTH].copy_from_slice(&STRAY_G2);
-        assert!(eth_g2_add(&g2, PAID).is_ok(), "the final EIP-2537 admits it");
+        assert!(
+            eth_g2_add(&g2, PAID).is_ok(),
+            "the final EIP-2537 admits it"
+        );
         assert!(g2_add(&g2).is_err(), "the chain does not");
     }
 
@@ -965,7 +1096,11 @@ mod tests {
             .unwrap()
             .expect("0x0d is served");
         assert_eq!(msm.result, InstructionResult::Return);
-        assert_eq!(msm.gas.spent(), 2 * 12_000 * 949 / 1_000, "the k=2 discount");
+        assert_eq!(
+            msm.gas.spent(),
+            2 * 12_000 * 949 / 1_000,
+            "the k=2 discount"
+        );
         assert_eq!(msm.output.len(), PADDED_G1_LENGTH);
     }
 

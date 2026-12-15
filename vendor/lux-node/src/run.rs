@@ -45,7 +45,7 @@ use crate::keys::Keys;
 use crate::ledger::Ledger;
 use crate::relay::Relay;
 use crate::rpc::{Rpc, Serving};
-use crate::spec::{self, Network, Spec};
+use crate::spec::{self, Network, NetworkRegistry, Spec};
 use crate::vm::{Id, Vm};
 
 /// Where JSON-RPC listens when `--rpc` does not say.
@@ -128,7 +128,8 @@ pub fn usage(spec: &Spec) -> String {
         "\
 {client} — a validator of the {name} network
 
-  --network <name>     {networks}   (default {default})
+  --network <name>     {networks} | lux | hanzo | zoo   (default {default})
+  --environment <env>  mainnet | testnet | devnet  (with --network <lux|hanzo|zoo>)
   --data <dir>         where this validator's keys and journal live  (default ~/.{client})
   --committee <file>   L1: the validators, one published line each
   --pchain <addr>      L2: read the validators from the Lux P-chain at this luxd
@@ -188,6 +189,7 @@ pub enum Command {
 #[derive(Clone, Debug, Default)]
 pub struct Flags {
     pub network: Option<String>,
+    pub environment: Option<String>,
     pub data: Option<PathBuf>,
     pub committee: Option<PathBuf>,
     pub pchain: Option<SocketAddr>,
@@ -235,6 +237,7 @@ impl Command {
             let value = || it.clone().next().ok_or_else(|| format!("{arg} needs a value"));
             let v = match name {
                 "--network"
+                | "--environment"
                 | "--data"
                 | "--committee"
                 | "--pchain"
@@ -254,6 +257,7 @@ impl Command {
             it.next();
             match name {
                 "--network" => flags.network = Some(v),
+                "--environment" => flags.environment = Some(v),
                 "--data" => flags.data = Some(v.into()),
                 "--committee" => flags.committee = Some(v.into()),
                 "--pchain" => flags.pchain = Some(address(name, &v)?),
@@ -302,6 +306,8 @@ fn hex<const N: usize>(flag: &str, text: &str) -> Result<[u8; N], String> {
 /// The network, its genesis, and the chain it runs: what a node is on before
 /// it is anything else.
 struct On {
+    brand: &'static str,
+    chain_alias: &'static str,
     net: &'static Network,
     /// Where the genesis came from, for the startup line.
     source: String,
@@ -313,13 +319,64 @@ struct On {
 }
 
 impl On {
-    fn read(spec: &Spec, flags: &Flags) -> Result<Self, String> {
-        let net = match &flags.network {
-            Some(name) => spec.network(name).ok_or_else(|| {
-                format!("{name} is not a {} network; try {}", spec.name(), spec.names())
-            })?,
-            None => spec.default_network().ok_or("this spec runs no network")?,
+    fn resolve(
+        spec: &Spec,
+        flags: &Flags,
+    ) -> Result<(&'static str, &'static str, &'static Network), String> {
+        let (active_spec, net) = match (&flags.network, &flags.environment) {
+            (Some(brand), Some(env)) => {
+                // Unified CLI: `--network <lux|hanzo|zoo> --environment <mainnet|testnet|devnet>`
+                // (or the caller's own custom spec when `brand == spec.name()`).
+                let target = if brand == spec.name() {
+                    spec
+                } else {
+                    NetworkRegistry::spec(brand).ok_or_else(|| {
+                        format!(
+                            "{brand} is not a known network; try lux | hanzo | zoo (or {})",
+                            spec.name()
+                        )
+                    })?
+                };
+                target.check()?;
+                let net = target.network(env).ok_or_else(|| {
+                    format!("{env} is not a {} environment; try {}", target.name(), target.names())
+                })?;
+                (target, net)
+            }
+            (None, Some(env)) => {
+                let net = spec.network(env).ok_or_else(|| {
+                    format!("{env} is not a {} environment; try {}", spec.name(), spec.names())
+                })?;
+                (spec, net)
+            }
+            (Some(name), None) => {
+                // Backward-compatible: `--network mainnet|testnet|devnet|localnet`
+                // on the binary's spec first; if not an environment name, allow
+                // selecting a canonical brand (`lux | hanzo | zoo`).
+                if let Some(net) = spec.network(name) {
+                    (spec, net)
+                } else if let Some(target) = NetworkRegistry::spec(name) {
+                    target.check()?;
+                    let net = target.default_network().ok_or("this spec runs no network")?;
+                    (target, net)
+                } else {
+                    return Err(format!(
+                        "{name} is not a {} network; try {}",
+                        spec.name(),
+                        spec.names()
+                    ));
+                }
+            }
+            (None, None) => {
+                let net = spec.default_network().ok_or("this spec runs no network")?;
+                (spec, net)
+            }
         };
+        Ok((active_spec.name(), active_spec.chain(), net))
+    }
+
+    fn read(spec: &Spec, flags: &Flags) -> Result<Self, String> {
+        let (brand, chain_alias, net) = Self::resolve(spec, flags)?;
         // A file replaces the compiled-in document, and is held to this network
         // before it is used.
         let (source, raw) = match &flags.genesis {
@@ -329,7 +386,7 @@ impl On {
                     std::fs::read_to_string(path).map_err(|e| format!("cannot read {at}: {e}"))?;
                 (at, raw)
             }
-            None => (format!("{}'s own", net.name), net.genesis.to_string()),
+            None => (format!("{brand}/{}'s own", net.name), net.genesis.to_string()),
         };
         net.check(&raw).map_err(|e| format!("{source}: {e}"))?;
         let mut genesis = crate::genesis::parse(&raw).map_err(|e| format!("{source}: {e}"))?;
@@ -348,7 +405,7 @@ impl On {
             Some(id) => (id, true),
             None => (engine::stand_in(genesis.hash().0), false),
         };
-        Ok(Self { net, source, raw, genesis, chain, issued })
+        Ok(Self { brand, chain_alias, net, source, raw, genesis, chain, issued })
     }
 }
 
@@ -512,7 +569,7 @@ impl Node {
         let chain: Arc<dyn Vm> = Relay::attach(chain, ledger, &host);
 
         let mut rpc =
-            Rpc::new(u64::from(on.net.id), spec.agent()).with(spec.chain(), chain.clone());
+            Rpc::new(u64::from(on.net.id), spec.agent()).with(on.chain_alias, chain.clone());
         if let Some(url) = &flags.archive {
             rpc = rpc.with_archive(url).map_err(|e| format!("--archive {e}"))?;
         }
@@ -522,7 +579,10 @@ impl Node {
         let n = committee.len();
         let net = on.net;
         println!("{} {}", spec.client(), spec.version());
-        println!("  network       {}, network id {}, chain id {}", net.name, net.id, net.chain);
+        println!(
+            "  network       {}/{}, network id {}, chain id {}",
+            on.brand, net.name, net.id, net.chain
+        );
         println!(
             "  genesis       {}, {} accounts, {genesis_hash}",
             on.source,
@@ -546,7 +606,7 @@ impl Node {
         println!("  quorum        {} of {n}", engine.quorum());
         println!("  window        {} ms a proposer", window.as_millis());
         println!("  mesh          {}", host.addr());
-        println!("  rpc           http://{}/v1/chain/{}", serving.addr(), spec.chain());
+        println!("  rpc           http://{}/v1/chain/{}", serving.addr(), on.chain_alias);
         println!(
             "  runs          {}",
             match &flags.plugin {
@@ -825,5 +885,60 @@ mod tests {
         assert!(err.contains("proof of possession") && err.contains("--committee"), "{err}");
         let neither = committee(&Flags::default(), &on).expect_err("no source");
         assert!(neither.contains("--committee") && neither.contains("--pchain"), "{neither}");
+    }
+
+    #[test]
+    fn unified_network_and_environment_flags_resolve_all_nine_environments() {
+        let matrix = [
+            ("lux", "mainnet", 1u32, 96369u64, "c"),
+            ("lux", "testnet", 2, 96368, "c"),
+            ("lux", "devnet", 3, 96367, "c"),
+            ("hanzo", "mainnet", 1, 36963, "hanzo"),
+            ("hanzo", "testnet", 2, 36962, "hanzo"),
+            ("hanzo", "devnet", 3, 36964, "hanzo"),
+            ("zoo", "mainnet", 1, 200200, "zoo"),
+            ("zoo", "testnet", 2, 200201, "zoo"),
+            ("zoo", "devnet", 3, 200202, "zoo"),
+        ];
+
+        // Any binary (Lux, Hanzo, or Zoo default spec) can target all 9 environments
+        // with zero hardcoded single-brand refusal.
+        for host_spec in [&spec::LUX, &spec::HANZO, &spec::ZOO] {
+            for (brand, env, net_id, chain_id, chain_alias) in matrix {
+                let f = flags(&["--network", brand, "--environment", env]).expect("flags");
+                assert_eq!(f.network.as_deref(), Some(brand));
+                assert_eq!(f.environment.as_deref(), Some(env));
+                let (resolved_brand, resolved_alias, net) = On::resolve(host_spec, &f)
+                    .unwrap_or_else(|e| panic!("{} -> {brand}/{env}: {e}", host_spec.name()));
+                assert_eq!(resolved_brand, brand);
+                assert_eq!(resolved_alias, chain_alias);
+                assert_eq!(net.id, net_id);
+                assert_eq!(net.chain, chain_id);
+
+                let parsed = crate::genesis::parse(net.genesis).expect("genesis parses");
+                assert_eq!(parsed.chain_id, chain_id);
+                if parsed.chain.split.is_some() && !parsed.allow_fee_recipients {
+                    let err = On::read(host_spec, &f).err().expect("feeSplitTimestamp guard");
+                    assert!(err.contains("feeSplitTimestamp"), "{brand}/{env}: {err}");
+                } else {
+                    let on = On::read(host_spec, &f)
+                        .unwrap_or_else(|e| panic!("{} -> {brand}/{env}: {e}", host_spec.name()));
+                    assert_eq!(on.brand, brand);
+                    assert_eq!(on.chain_alias, chain_alias);
+                    assert_eq!(on.net.id, net_id);
+                    assert_eq!(on.net.chain, chain_id);
+                    assert_eq!(on.genesis.chain_id, chain_id);
+                }
+            }
+        }
+
+        // Duplicate or missing --environment is refused.
+        assert!(Command::parse(&argv(&["--environment"])).is_err());
+        assert!(Command::parse(&argv(&["--environment", "mainnet", "--environment", "testnet"]))
+            .is_err());
+        let bad = flags(&["--network", "unknown", "--environment", "mainnet"]).expect("parses");
+        assert!(On::read(&spec::LUX, &bad).is_err());
+        let bad_env = flags(&["--network", "zoo", "--environment", "staging"]).expect("parses");
+        assert!(On::read(&spec::LUX, &bad_env).is_err());
     }
 }

@@ -26,6 +26,7 @@
 //! checked against that network before it is used ([`Network::check`]): a
 //! genesis is data, and data from outside is checked, not trusted.
 
+use alloy_primitives::{keccak256, B256};
 use serde_json::Value;
 
 /// One network a brand runs.
@@ -89,9 +90,310 @@ pub const LUX: Spec = Spec {
             chain: 96368,
             genesis: include_str!("../genesis/testnet.json"),
         },
+        Network {
+            name: "devnet",
+            id: 3,
+            chain: 96367,
+            genesis: include_str!("../genesis/devnet.json"),
+        },
     ],
     chain: "c",
 };
+
+/// Hanzo: its sovereign AI chain across mainnet, testnet and devnet.
+pub const HANZO: Spec = Spec::new(
+    "hanzo",
+    "hanzod",
+    env!("CARGO_PKG_VERSION"),
+    &[
+        Network {
+            name: "mainnet",
+            id: 1,
+            chain: 36963,
+            genesis: include_str!("../genesis/hanzo/mainnet.json"),
+        },
+        Network {
+            name: "testnet",
+            id: 2,
+            chain: 36962,
+            genesis: include_str!("../genesis/hanzo/testnet.json"),
+        },
+        Network {
+            name: "devnet",
+            id: 3,
+            chain: 36964,
+            genesis: include_str!("../genesis/hanzo/devnet.json"),
+        },
+    ],
+);
+
+/// Zoo: its sovereign research chain across mainnet, testnet and devnet.
+pub const ZOO: Spec = Spec::new(
+    "zoo",
+    "zood",
+    env!("CARGO_PKG_VERSION"),
+    &[
+        Network {
+            name: "mainnet",
+            id: 1,
+            chain: 200200,
+            genesis: include_str!("../genesis/zoo/mainnet.json"),
+        },
+        Network {
+            name: "testnet",
+            id: 2,
+            chain: 200201,
+            genesis: include_str!("../genesis/zoo/testnet.json"),
+        },
+        Network {
+            name: "devnet",
+            id: 3,
+            chain: 200202,
+            genesis: include_str!("../genesis/zoo/devnet.json"),
+        },
+    ],
+);
+
+/// A canonical ecosystem network brand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Brand {
+    Lux,
+    Hanzo,
+    Zoo,
+}
+
+impl Brand {
+    pub const ALL: [Self; 3] = [Self::Lux, Self::Hanzo, Self::Zoo];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lux => "lux",
+            Self::Hanzo => "hanzo",
+            Self::Zoo => "zoo",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "lux" => Some(Self::Lux),
+            "hanzo" => Some(Self::Hanzo),
+            "zoo" => Some(Self::Zoo),
+            _ => None,
+        }
+    }
+
+    pub const fn spec(self) -> &'static Spec {
+        match self {
+            Self::Lux => &LUX,
+            Self::Hanzo => &HANZO,
+            Self::Zoo => &ZOO,
+        }
+    }
+}
+
+/// A canonical deployment environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Environment {
+    Mainnet,
+    Testnet,
+    Devnet,
+}
+
+impl Environment {
+    pub const ALL: [Self; 3] = [Self::Mainnet, Self::Testnet, Self::Devnet];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mainnet => "mainnet",
+            Self::Testnet => "testnet",
+            Self::Devnet => "devnet",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "mainnet" => Some(Self::Mainnet),
+            "testnet" => Some(Self::Testnet),
+            "devnet" => Some(Self::Devnet),
+            _ => None,
+        }
+    }
+}
+
+/// Strictly separated signing domain for one `(brand, environment)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SigningDomain {
+    pub brand: Brand,
+    pub environment: Environment,
+    pub network_id: u32,
+    pub chain_id: u64,
+    pub blockchain_id: crate::vm::Id,
+    pub genesis_hash: B256,
+    pub domain_separator: B256,
+}
+
+/// One of the 9 canonical `{lux, hanzo, zoo} × {mainnet, testnet, devnet}`
+/// environments registered in [`NetworkRegistry`].
+#[derive(Clone, Copy, Debug)]
+pub struct NetworkEntry {
+    pub brand: Brand,
+    pub environment: Environment,
+    pub spec: &'static Spec,
+    pub network: &'static Network,
+}
+
+impl NetworkEntry {
+    /// Deterministic 32-byte LP-10603 consensus blockchain ID derived from this
+    /// environment's EVM chain ID (`keccak256("lux-evm:" ‖ chain_be64)`).
+    pub fn blockchain_id(&self) -> crate::vm::Id {
+        crate::engine::evm_chain_id(self.network.chain)
+    }
+
+    /// Block zero hash for this environment's compiled-in genesis document.
+    pub fn genesis_hash(&self) -> Result<B256, String> {
+        Ok(crate::genesis::parse(self.network.genesis)?.hash())
+    }
+
+    /// LP-10603 committee PoP preimage (`blockchain_id ‖ node ‖ key`) scoped to
+    /// this environment.
+    pub fn committee_claim(&self, node: &lux_consensus::cert::NodeId, key: &[u8]) -> Vec<u8> {
+        crate::engine::Committee::claim(&self.blockchain_id(), node, key)
+    }
+
+    /// Strictly separated signing domain for this environment, committing to
+    /// brand, environment, network_id, chain_id, blockchain_id, and genesis_hash.
+    pub fn signing_domain(&self) -> Result<SigningDomain, String> {
+        let blockchain_id = self.blockchain_id();
+        let genesis_hash = self.genesis_hash()?;
+        let mut preimage = Vec::with_capacity(128);
+        preimage.extend_from_slice(b"lux-signing-domain-v1:");
+        preimage.extend_from_slice(self.brand.as_str().as_bytes());
+        preimage.push(b':');
+        preimage.extend_from_slice(self.environment.as_str().as_bytes());
+        preimage.push(b':');
+        preimage.extend_from_slice(&self.network.id.to_be_bytes());
+        preimage.extend_from_slice(&self.network.chain.to_be_bytes());
+        preimage.extend_from_slice(&blockchain_id);
+        preimage.extend_from_slice(genesis_hash.as_slice());
+        let domain_separator = keccak256(&preimage);
+        Ok(SigningDomain {
+            brand: self.brand,
+            environment: self.environment,
+            network_id: self.network.id,
+            chain_id: self.network.chain,
+            blockchain_id,
+            genesis_hash,
+            domain_separator,
+        })
+    }
+}
+
+/// Canonical 9-environment registry (`{lux, hanzo, zoo} × {mainnet, testnet, devnet}`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetworkRegistry;
+
+const ENTRIES: [NetworkEntry; 9] = [
+    NetworkEntry {
+        brand: Brand::Lux,
+        environment: Environment::Mainnet,
+        spec: &LUX,
+        network: &LUX.networks[1],
+    },
+    NetworkEntry {
+        brand: Brand::Lux,
+        environment: Environment::Testnet,
+        spec: &LUX,
+        network: &LUX.networks[2],
+    },
+    NetworkEntry {
+        brand: Brand::Lux,
+        environment: Environment::Devnet,
+        spec: &LUX,
+        network: &LUX.networks[3],
+    },
+    NetworkEntry {
+        brand: Brand::Hanzo,
+        environment: Environment::Mainnet,
+        spec: &HANZO,
+        network: &HANZO.networks[0],
+    },
+    NetworkEntry {
+        brand: Brand::Hanzo,
+        environment: Environment::Testnet,
+        spec: &HANZO,
+        network: &HANZO.networks[1],
+    },
+    NetworkEntry {
+        brand: Brand::Hanzo,
+        environment: Environment::Devnet,
+        spec: &HANZO,
+        network: &HANZO.networks[2],
+    },
+    NetworkEntry {
+        brand: Brand::Zoo,
+        environment: Environment::Mainnet,
+        spec: &ZOO,
+        network: &ZOO.networks[0],
+    },
+    NetworkEntry {
+        brand: Brand::Zoo,
+        environment: Environment::Testnet,
+        spec: &ZOO,
+        network: &ZOO.networks[1],
+    },
+    NetworkEntry {
+        brand: Brand::Zoo,
+        environment: Environment::Devnet,
+        spec: &ZOO,
+        network: &ZOO.networks[2],
+    },
+];
+
+impl NetworkRegistry {
+    /// The canonical 9-environment registry.
+    pub const fn canonical() -> Self {
+        Self
+    }
+
+    /// All 9 registered environments.
+    pub const fn all() -> &'static [NetworkEntry; 9] {
+        &ENTRIES
+    }
+
+    /// All 9 registered environments (instance accessor).
+    pub const fn entries(&self) -> &'static [NetworkEntry] {
+        &ENTRIES
+    }
+
+    /// Look up one environment by typed `(brand, environment)`.
+    pub fn get(brand: Brand, environment: Environment) -> &'static NetworkEntry {
+        ENTRIES
+            .iter()
+            .find(|e| e.brand == brand && e.environment == environment)
+            .expect("all 9 canonical environments are registered")
+    }
+
+    /// Look up a brand's [`Spec`] by name (`lux`, `hanzo`, `zoo`).
+    pub fn spec(brand: &str) -> Option<&'static Spec> {
+        Brand::parse(brand).map(Brand::spec)
+    }
+
+    /// Resolve `--network <lux|hanzo|zoo> --environment <mainnet|testnet|devnet>`.
+    pub fn resolve(network: &str, environment: &str) -> Result<&'static NetworkEntry, String> {
+        let brand = Brand::parse(network).ok_or_else(|| {
+            format!("{network} is not a canonical network; try lux | hanzo | zoo")
+        })?;
+        let env = Environment::parse(environment).ok_or_else(|| {
+            format!("{environment} is not a canonical environment; try mainnet | testnet | devnet")
+        })?;
+        Ok(Self::get(brand, env))
+    }
+
+    /// Look up an environment by its unique EVM chain ID.
+    pub fn by_chain_id(chain_id: u64) -> Option<&'static NetworkEntry> {
+        ENTRIES.iter().find(|e| e.network.chain == chain_id)
+    }
+}
 
 impl Spec {
     /// A brand's spec. `version` is the client's own, usually
@@ -297,13 +599,13 @@ mod tests {
         name: "mainnet",
         id: 7,
         chain: 7777,
-        genesis: r#"{"config":{"chainId":7777},"gasLimit":"0xb71b00"}"#,
+        genesis: r#"{"config":{"chainId":7777},"gasLimit":"0xb71b00","difficulty":"0x0","alloc":{}}"#,
     };
     const TWO: Network = Network {
         name: "testnet",
         id: 8,
         chain: 7778,
-        genesis: r#"{"config":{"chainId":7778},"gasLimit":"0xb71b00"}"#,
+        genesis: r#"{"config":{"chainId":7778},"gasLimit":"0xb71b00","difficulty":"0x0","alloc":{}}"#,
     };
 
     fn net(chain: u64) -> Network {
@@ -418,18 +720,18 @@ mod tests {
     #[test]
     fn a_document_with_this_networks_numbers_and_another_body_is_refused() {
         // The ids agree and the allocation does not: another block zero.
-        let other = r#"{"config":{"chainId":7777},"gasLimit":"0xb71b00",
+        let other = r#"{"config":{"chainId":7777},"gasLimit":"0xb71b00","difficulty":"0x0",
             "alloc":{"0x9011E888251AB053B7bD1cdB598Db4f9DEd94714":{"balance":"0x1"}}}"#;
         let err = ONE.check(other).expect_err("another genesis block");
         assert!(err.contains("not mainnet's block zero"), "{err}");
-        let other = r#"{"config":{"chainId":7777},"gasLimit":"0xb71b01"}"#;
+        let other =
+            r#"{"config":{"chainId":7777},"gasLimit":"0xb71b01","difficulty":"0x0","alloc":{}}"#;
         assert!(ONE.check(other).is_err(), "a gas limit is part of block zero");
 
         // The same block zero, written the other way it comes: accepted.
-        let wrapped =
-            r#"{"networkID":7,"cChainGenesis":{"config":{"chainId":7777},"gasLimit":"0xb71b00"}}"#;
+        let wrapped = r#"{"networkID":7,"cChainGenesis":{"config":{"chainId":7777},"gasLimit":"0xb71b00","difficulty":"0x0","alloc":{}}}"#;
         ONE.check(wrapped).expect("the same genesis, in the network's wrapper");
-        let text = r#"{"networkID":7,"cChainGenesis":"{\"config\":{\"chainId\":7777},\"gasLimit\":\"0xb71b00\"}"}"#;
+        let text = r#"{"networkID":7,"cChainGenesis":"{\"config\":{\"chainId\":7777},\"gasLimit\":\"0xb71b00\",\"difficulty\":\"0x0\",\"alloc\":{}}"}"#;
         ONE.check(text).expect("and as the string Go writes it as");
     }
 
@@ -440,5 +742,103 @@ mod tests {
             wrapped = format!(r#"{{"cChainGenesis":{wrapped}}}"#);
         }
         assert!(net(36963).check(&wrapped).is_err());
+    }
+
+    #[test]
+    fn all_nine_environments_have_distinct_domains_network_ids_and_chain_ids() {
+        use std::collections::BTreeSet;
+
+        for spec in [&LUX, &HANZO, &ZOO] {
+            spec.check().unwrap_or_else(|e| panic!("{} spec failed: {e}", spec.name()));
+        }
+
+        let entries = NetworkRegistry::canonical().entries();
+        assert_eq!(entries.len(), 9);
+
+        let expected = [
+            ("lux", "mainnet", 1u32, 96369u64, "c"),
+            ("lux", "testnet", 2, 96368, "c"),
+            ("lux", "devnet", 3, 96367, "c"),
+            ("hanzo", "mainnet", 1, 36963, "hanzo"),
+            ("hanzo", "testnet", 2, 36962, "hanzo"),
+            ("hanzo", "devnet", 3, 36964, "hanzo"),
+            ("zoo", "mainnet", 1, 200200, "zoo"),
+            ("zoo", "testnet", 2, 200201, "zoo"),
+            ("zoo", "devnet", 3, 200202, "zoo"),
+        ];
+
+        let mut chain_ids = BTreeSet::new();
+        let mut blockchain_ids = BTreeSet::new();
+        let mut genesis_hashes = BTreeSet::new();
+        let mut domain_separators = BTreeSet::new();
+        let mut brand_network_ids = BTreeSet::new();
+
+        for (brand, env, net_id, chain_id, chain_alias) in expected {
+            let entry = NetworkRegistry::resolve(brand, env).expect("resolves");
+            assert_eq!(entry.brand.as_str(), brand);
+            assert_eq!(entry.environment.as_str(), env);
+            assert_eq!(entry.network.name, env);
+            assert_eq!(entry.network.id, net_id);
+            assert_eq!(entry.network.chain, chain_id);
+            assert_eq!(entry.spec.chain(), chain_alias);
+            assert_eq!(
+                NetworkRegistry::by_chain_id(chain_id).map(|e| e.network.chain),
+                Some(chain_id)
+            );
+
+            // Every genesis document parses cleanly with its exact chain ID.
+            let parsed = crate::genesis::parse(entry.network.genesis)
+                .unwrap_or_else(|e| panic!("{brand}/{env} genesis parse: {e}"));
+            assert_eq!(parsed.chain_id, chain_id);
+            if parsed.chain.split.is_some() && !parsed.allow_fee_recipients {
+                // Canonical Lux mainnet/devnet carry feeSplitTimestamp without
+                // allowFeeRecipients, which verify() refuses just like luxd.
+                let err = parsed.verify().expect_err("unbacked feeSplitTimestamp");
+                assert!(err.contains("feeSplitTimestamp"), "{brand}/{env}: {err}");
+            } else {
+                parsed.verify().unwrap_or_else(|e| panic!("{brand}/{env} genesis verify: {e}"));
+            }
+
+            let domain = entry.signing_domain().expect("signing domain");
+            assert_eq!(domain.network_id, net_id);
+            assert_eq!(domain.chain_id, chain_id);
+            assert!(
+                brand_network_ids.insert((brand, domain.network_id)),
+                "duplicate network_id within {brand}"
+            );
+            assert!(chain_ids.insert(domain.chain_id), "duplicate chain_id {chain_id}");
+            assert!(blockchain_ids.insert(domain.blockchain_id), "duplicate blockchain_id");
+            assert!(genesis_hashes.insert(domain.genesis_hash), "duplicate genesis_hash");
+            assert!(
+                domain_separators.insert(domain.domain_separator),
+                "duplicate signing domain separator"
+            );
+        }
+
+        assert_eq!(chain_ids.len(), 9);
+        assert_eq!(blockchain_ids.len(), 9);
+        assert_eq!(genesis_hashes.len(), 9);
+        assert_eq!(domain_separators.len(), 9);
+        assert_eq!(brand_network_ids.len(), 9);
+
+        // Cross-environment genesis isolation: no environment's genesis passes for another.
+        for (i, a) in entries.iter().enumerate() {
+            for (j, b) in entries.iter().enumerate() {
+                if i != j {
+                    assert!(
+                        b.network.check(a.network.genesis).is_err(),
+                        "{}/{} genesis accepted by {}/{}",
+                        a.brand.as_str(),
+                        a.environment.as_str(),
+                        b.brand.as_str(),
+                        b.environment.as_str()
+                    );
+                }
+            }
+        }
+
+        // Invalid network or environment names fail closed.
+        assert!(NetworkRegistry::resolve("unknown", "mainnet").is_err());
+        assert!(NetworkRegistry::resolve("hanzo", "staging").is_err());
     }
 }
