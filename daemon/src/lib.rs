@@ -16,6 +16,7 @@ mod daemon;
 mod dev;
 mod dev_native;
 mod engine;
+mod events;
 mod gen_runner;
 mod ha;
 mod http;
@@ -267,11 +268,14 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     .and_then(|v| v.as_str())
                     .map(str::to_owned)
                     .unwrap_or_else(|| SIGNIN_ORIGIN.into());
+                let addr = format!("127.0.0.1:{listen_port}");
+                let events_bus = events::StateBus::start(addr.clone(), engine.clone(), Some(mesh_fabric.clone()));
                 let d = Arc::new(daemon::Daemon {
                     table: table.clone(),
                     verifier: Arc::new(auth::Verifier::new(origin)),
                     engine: engine.clone(),
                     apps: apps_sub,
+                    events: events_bus,
                 });
 
                 if let Ok(sock) = socket::bind().await {
@@ -280,7 +284,6 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 let _ = mesh_fabric.spawn_background().await;
                 storage_core.spawn_watcher();
                 sync_core.spawn_background();
-                let addr = format!("127.0.0.1:{listen_port}");
                 match TcpListener::bind(&addr).await {
                     Ok(l) => {
                         tokio::spawn(http::serve(l, d.clone()));

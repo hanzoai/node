@@ -38,6 +38,7 @@ pub struct Daemon {
     pub verifier: Arc<Verifier>,
     pub engine: Arc<crate::engine::Engine>,
     pub apps: Arc<crate::app_services::AppServices>,
+    pub events: Arc<crate::events::StateBus>,
 }
 
 fn refuse(status: u16, why: &str) -> (Reply, Option<Busy>) {
@@ -170,6 +171,11 @@ impl Daemon {
         if raw_path == "/metrics" {
             return (Reply::Whole(render_metrics(&self.table)), None);
         }
+        if req.method == "GET" && raw_path == "/v1/events/snapshot" {
+            let snap = self.events.snapshot();
+            let v = serde_json::to_value(snap.as_ref()).unwrap_or_else(|_| serde_json::json!({}));
+            return (Reply::Whole(Response::json(200, &v)), None);
+        }
         if req.method == "GET" && raw_path == "/.well-known/hanzo-standard.json" {
             let doc: serde_json::Value = serde_json::from_str(crate::research::STANDARD_JSON)
                 .unwrap_or_else(|_| serde_json::json!({}));
@@ -278,11 +284,24 @@ impl Daemon {
         // /v1/messages, ...) route directly to local Engine without adding unregistered
         // prefixes to the canonical `/v1/<svc>` subsystem table.
         if crate::engine::is_top_level_inference_path(&path) {
+            let mutating = !req.method.eq_ignore_ascii_case("GET")
+                && !req.method.eq_ignore_ascii_case("HEAD");
             return match self.engine.dispatch(req).await {
-                Ok(r) => (r, None),
+                Ok(r) => {
+                    if mutating {
+                        self.events.notify();
+                    }
+                    (r, None)
+                }
                 Err(e) => refuse(502, &e.to_string()),
             };
         }
+        let mutating_state = !req.method.eq_ignore_ascii_case("GET")
+            && !req.method.eq_ignore_ascii_case("HEAD")
+            && (path.starts_with("/v1/engine")
+                || path.starts_with("/v1/models")
+                || path.starts_with("/v1/pulls")
+                || path.starts_with("/v1/mesh"));
         let (sub, busy) = match self.table.route(&path).await {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return refuse(404, "no such route"),
@@ -291,6 +310,9 @@ impl Daemon {
         };
         match sub.frame(&who, req).await {
             Ok(mut r) => {
+                if mutating_state {
+                    self.events.notify();
+                }
                 if let Some(successor) = aliased_successor {
                     attach_deprecation_headers(&mut r, &successor);
                 }
@@ -518,6 +540,7 @@ mod tests {
             verifier: Arc::new(Verifier::new("https://hanzo.ai".into())),
             engine: Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}")))),
             apps: Arc::new(crate::app_services::AppServices::new()),
+            events: crate::events::StateBus::detached(),
         }
     }
 
@@ -687,6 +710,7 @@ mod tests {
             verifier: Arc::new(Verifier::new(oidc.origin.clone())),
             engine: Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}")))),
             apps: Arc::new(crate::app_services::AppServices::new()),
+            events: crate::events::StateBus::detached(),
         };
 
         // /healthz & /.well-known/hanzo-standard.json

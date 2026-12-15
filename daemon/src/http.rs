@@ -227,7 +227,7 @@ fn cors_preflight_for(origin: Option<&str>) -> Response {
     headers.push(("Access-Control-Allow-Methods".into(), "GET, POST, PUT, DELETE, OPTIONS".into()));
     headers.push((
         "Access-Control-Allow-Headers".into(),
-        "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, Accept, Cache-Control, X-Hanzo-Guard, X-Hanzo-Guard-Mode, X-Hanzo-Approval-Token".into(),
+        "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, Accept, Cache-Control, Last-Event-ID, X-Hanzo-Guard, X-Hanzo-Guard-Mode, X-Hanzo-Approval-Token".into(),
     ));
     headers.push(("Access-Control-Allow-Private-Network".into(), "true".into()));
     headers.push(("Access-Control-Max-Age".into(), "86400".into()));
@@ -313,6 +313,11 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
     body.truncate(want);
 
     let path = head.target.split('?').next().unwrap_or("");
+    if head.method.eq_ignore_ascii_case("GET") && path == "/v1/events" {
+        let last_event_id = header(&head.headers, "last-event-id")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        return serve_sse(c, d.events.clone(), origin.as_deref(), last_event_id).await;
+    }
     if path == "/v1/decisions" || path.starts_with("/v1/decisions/") {
         let r = crate::kai_guard::proxy_decisions(&head.method, &head.target, &body).await;
         return respond(&mut c, &r, origin.as_deref()).await;
@@ -643,6 +648,78 @@ async fn proxy(
     Ok(())
 }
 
+/// Streams coalesced daemon state updates as Server-Sent Events (`GET /v1/events`).
+///
+/// Honors `Last-Event-ID` on reconnect, pushes `event: snapshot` only when state
+/// materially changes, and emits lightweight `: keepalive\n\n` comments every 25s.
+async fn serve_sse(
+    mut c: TcpStream,
+    bus: Arc<crate::events::StateBus>,
+    origin: Option<&str>,
+    last_event_id: Option<u64>,
+) -> io::Result<()> {
+    let mut head = String::from(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream; charset=utf-8\r\n\
+         Cache-Control: no-cache, no-store, must-revalidate\r\n\
+         Connection: keep-alive\r\n\
+         X-Accel-Buffering: no\r\n",
+    );
+    match origin {
+        Some(o) if local_origin(o) => {
+            head.push_str(&format!(
+                "Access-Control-Allow-Origin: {o}\r\n\
+                 Access-Control-Allow-Credentials: true\r\n\
+                 Access-Control-Allow-Private-Network: true\r\n\
+                 Vary: Origin\r\n"
+            ));
+        }
+        _ => {
+            head.push_str("Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\n");
+        }
+    }
+    head.push_str("\r\n");
+    c.write_all(head.as_bytes()).await?;
+    c.flush().await?;
+
+    let (mut rx, _guard) = bus.subscribe();
+
+    // Send initial snapshot immediately unless the client already holds this seq.
+    {
+        let snap = rx.borrow_and_update().clone();
+        if last_event_id != Some(snap.seq) {
+            let frame = snap.to_sse_frame();
+            c.write_all(frame.as_bytes()).await?;
+            c.flush().await?;
+        }
+    }
+
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(25));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive.tick().await; // consume immediate first tick
+
+    loop {
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let snap = rx.borrow_and_update().clone();
+                let frame = snap.to_sse_frame();
+                if c.write_all(frame.as_bytes()).await.is_err() || c.flush().await.is_err() {
+                    break;
+                }
+            }
+            _ = keepalive.tick() => {
+                if c.write_all(b": keepalive\n\n").await.is_err() || c.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,6 +879,7 @@ mod tests {
             verifier: Arc::new(Verifier::new("https://hanzo.ai".into())),
             engine,
             apps: Arc::new(AppServices::new()),
+            events: crate::events::StateBus::detached(),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -994,6 +1072,7 @@ echo "ok"
             verifier: Arc::new(Verifier::new(oidc.origin.clone())),
             engine,
             apps: Arc::new(AppServices::new()),
+            events: crate::events::StateBus::detached(),
         });
 
         // Start BOTH real loopback TCP HTTP server AND real Unix domain socket server.
@@ -1321,6 +1400,7 @@ echo "ok"
             verifier: Arc::new(Verifier::new("https://hanzo.ai".into())),
             engine: Arc::new(Engine::new(Arc::new(Pins::of("{}", "{}")))),
             apps: Arc::new(AppServices::new()),
+            events: crate::events::StateBus::detached(),
         });
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -1374,6 +1454,57 @@ echo "ok"
         let streamed_whole = raw_send(addr, b"GET /v1/bot/health?mode=whole HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
         assert!(streamed_whole.starts_with("HTTP/1.1 201 Created\r\n"), "got {streamed_whole}");
         assert!(streamed_whole.contains(r#"{"mode":"whole"}"#));
+
+        // GET /v1/events streams initial SSE snapshot and pushes live deltas with CORS for hanzo.app.
+        {
+            let mut sse = TcpStream::connect(addr).await.unwrap();
+            sse.write_all(
+                b"GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://hanzo.app\r\nAccept: text/event-stream\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sse.flush().await.unwrap();
+
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), sse.read(&mut buf))
+                .await
+                .expect("initial SSE frame")
+                .unwrap();
+            let first = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "got {first}");
+            assert!(first.contains("Content-Type: text/event-stream"), "got {first}");
+            assert!(first.contains("Access-Control-Allow-Origin: https://hanzo.app"), "got {first}");
+            assert!(first.contains("event: snapshot\n"), "got {first}");
+
+            // Publishing a real change pushes a second SSE frame immediately (zero polling).
+            let mut next = (*daemon.events.snapshot()).clone();
+            next.loaded.push(crate::events::LoadedModelInfo {
+                id: "zen-7".into(),
+                port: 36900,
+                source: "engine".into(),
+                managed: false,
+            });
+            assert!(daemon.events.publish_if_changed(next));
+
+            let mut acc = String::new();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !acc.contains("\"zen-7\"") && tokio::time::Instant::now() < deadline {
+                let mut chunk = vec![0u8; 4096];
+                let got = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    sse.read(&mut chunk),
+                )
+                .await
+                .expect("delta SSE frame")
+                .unwrap();
+                if got == 0 {
+                    break;
+                }
+                acc.push_str(&String::from_utf8_lossy(&chunk[..got]));
+            }
+            assert!(acc.contains("id: 2\nevent: snapshot\n"), "got {acc}");
+            assert!(acc.contains("\"zen-7\""), "got {acc}");
+        }
 
         srv.abort();
     }

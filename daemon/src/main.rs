@@ -26,6 +26,7 @@ mod daemon;
 mod dev;
 mod dev_native;
 mod engine;
+mod events;
 mod gen_runner;
 mod ha;
 mod http;
@@ -442,19 +443,21 @@ async fn run() -> std::io::Result<()> {
         .and_then(|v| v.as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| SIGNIN_ORIGIN.into());
-    let d = Arc::new(daemon::Daemon {
-        table: table.clone(),
-        verifier: Arc::new(auth::Verifier::new(origin)),
-        engine: engine.clone(),
-        apps: apps_sub,
-    });
-
-    let sock = socket::bind().await?;
     let http = config()
         .get("http_addr")
         .and_then(|v| v.as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| paths::HTTP_ADDR.into());
+    let events_bus = events::StateBus::start(http.clone(), engine.clone(), Some(mesh_fabric.clone()));
+    let d = Arc::new(daemon::Daemon {
+        table: table.clone(),
+        verifier: Arc::new(auth::Verifier::new(origin)),
+        engine: engine.clone(),
+        apps: apps_sub,
+        events: events_bus.clone(),
+    });
+
+    let sock = socket::bind().await?;
     let http_listener = match TcpListener::bind(&http).await {
         Ok(l) => Some(l),
         Err(e) => {
@@ -485,7 +488,7 @@ async fn run() -> std::io::Result<()> {
     let _ = mesh_fabric.spawn_background().await;
     storage_core.spawn_watcher();
     sync_core.spawn_background();
-    let tray_handle = tray::maybe_spawn(http.clone(), engine.clone());
+    let tray_handle = tray::maybe_spawn(http.clone(), engine.clone(), events_bus.clone());
 
     tokio::task::spawn_blocking({
         let s = steward.clone();

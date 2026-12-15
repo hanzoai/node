@@ -636,6 +636,7 @@ pub struct MeshFabric {
     storage_pressure: Mutex<StoragePressureState>,
     ledger: Arc<Ledger>,
     wake: Notify,
+    on_change: Mutex<Option<Arc<Notify>>>,
     stopped: AtomicBool,
 }
 
@@ -697,8 +698,20 @@ impl MeshFabric {
             storage_pressure: Mutex::new(StoragePressureState::default()),
             ledger,
             wake: Notify::new(),
+            on_change: Mutex::new(None),
             stopped: AtomicBool::new(false),
         })
+    }
+
+    /// Registers an event-bus notifier woken whenever a peer card changes.
+    pub fn set_change_notify(&self, n: Arc<Notify>) {
+        *self.on_change.lock().unwrap() = Some(n);
+    }
+
+    fn fire_change(&self) {
+        if let Some(n) = self.on_change.lock().unwrap().as_ref() {
+            n.notify_one();
+        }
     }
 
     pub fn rack(&self) -> &str {
@@ -829,6 +842,8 @@ impl MeshFabric {
                     last_seen_ms: now_ms(),
                 },
             );
+            drop(peers);
+            self.fire_change();
             return true;
         }
         false
