@@ -307,6 +307,10 @@ impl ModelLaunchSpec {
 pub struct Engine {
     pins: Arc<Pins>,
     child: Mutex<Option<Child>>,
+    #[cfg(feature = "embedded-engine")]
+    embedded: Mutex<Option<hanzo_cli::EmbeddedServerHandle>>,
+    running_embedded: AtomicBool,
+    embedded_models: StdMutex<Vec<String>>,
     child_pid: StdMutex<Option<u32>>,
     port: StdMutex<Option<u16>>,
     active_model: StdMutex<Option<String>>,
@@ -354,6 +358,10 @@ impl Engine {
         Engine {
             pins,
             child: Mutex::new(None),
+            #[cfg(feature = "embedded-engine")]
+            embedded: Mutex::new(None),
+            running_embedded: AtomicBool::new(false),
+            embedded_models: StdMutex::new(Vec::new()),
             child_pid: StdMutex::new(None),
             port: StdMutex::new(None),
             active_model: StdMutex::new(None),
@@ -407,8 +415,66 @@ impl Engine {
         *self.port.lock().unwrap() = port;
     }
 
-    /// Verify whether the managed child process is still alive and reap/clear stale state on exit.
+    /// True when this `hanzod` binary was compiled with `--features embedded-engine*`.
+    pub fn is_embedded_build() -> bool {
+        cfg!(feature = "embedded-engine")
+    }
+
+    /// True when the currently active engine instance is hosted in-process inside `hanzod`.
+    pub fn is_running_embedded(&self) -> bool {
+        self.running_embedded.load(Ordering::Acquire)
+    }
+
+    /// True when this start should run in-process rather than spawning an external `hanzo-engine`.
+    fn should_use_embedded(&self, ecfg: &Value, bin_override: Option<&PathBuf>) -> bool {
+        if !Self::is_embedded_build() || bin_override.is_some() {
+            return false;
+        }
+        if std::env::var("HANZOD_ENGINE_EXTERNAL").as_deref() == Ok("1") {
+            return false;
+        }
+        ecfg.get("bin")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    }
+
+    /// Verify whether the managed child or in-process embedded engine is still alive and clear stale state on exit.
     pub async fn refresh_liveness(&self) -> Option<u16> {
+        #[cfg(feature = "embedded-engine")]
+        {
+            let mut slot = self.embedded.lock().await;
+            if let Some(handle) = slot.as_ref() {
+                if handle.is_finished() {
+                    let finished = slot.take();
+                    drop(slot);
+                    if let Some(h) = finished {
+                        if let Err(err) = h.stop().await {
+                            self.logs.push(
+                                "WARN",
+                                format!("embedded hanzo-engine exited with error: {err}"),
+                            );
+                        } else {
+                            self.logs
+                                .push("WARN", "embedded hanzo-engine task exited unexpectedly");
+                        }
+                    }
+                    *self.port.lock().unwrap() = None;
+                    *self.child_pid.lock().unwrap() = None;
+                    *self.active_model.lock().unwrap() = None;
+                    self.embedded_models.lock().unwrap().clear();
+                    *self.engine_started.lock().unwrap() = None;
+                    self.running_embedded.store(false, Ordering::Release);
+                    return None;
+                }
+                let live_models = handle.models();
+                if !live_models.is_empty() {
+                    *self.embedded_models.lock().unwrap() = live_models;
+                }
+                return self.port();
+            }
+        }
         let exited = {
             let mut slot = self.child.lock().await;
             match slot.as_mut().map(|c| c.try_wait()) {
@@ -428,7 +494,9 @@ impl Engine {
             *self.port.lock().unwrap() = None;
             *self.child_pid.lock().unwrap() = None;
             *self.active_model.lock().unwrap() = None;
+            self.embedded_models.lock().unwrap().clear();
             *self.engine_started.lock().unwrap() = None;
+            self.running_embedded.store(false, Ordering::Release);
             *self.last_exit_code.lock().unwrap() = code;
             self.logs.push(
                 "WARN",
@@ -440,6 +508,17 @@ impl Engine {
 
     pub fn active_model_id(&self) -> Option<String> {
         self.active_model.lock().unwrap().clone()
+    }
+
+    /// All currently loaded model IDs (directly from in-process engine state when embedded,
+    /// or the active managed model ID when running an external child process).
+    pub fn loaded_model_ids(&self) -> Vec<String> {
+        let embedded = self.embedded_models.lock().unwrap();
+        if !embedded.is_empty() {
+            return embedded.clone();
+        }
+        drop(embedded);
+        self.active_model_id().into_iter().collect()
     }
 
     /// Touch activity timestamp so the idle reaper delays unload.
@@ -582,6 +661,12 @@ impl Engine {
 
         let full_cfg = config();
         let ecfg = full_cfg.get("engine").cloned().unwrap_or_default();
+
+        if self.should_use_embedded(&ecfg, bin_override.as_ref()) {
+            return self
+                .start_embedded_locked(model_hint, spec_override, &ecfg, my_epoch, startup_timeout)
+                .await;
+        }
 
         let (bin, skip_pin_check) = match bin_override {
             Some(p) => (p, true),
@@ -892,14 +977,275 @@ impl Engine {
         Ok(port)
     }
 
-    /// Ensure `hanzo-engine` child is running if not already alive.
+    #[cfg(feature = "embedded-engine")]
+    async fn start_embedded_locked(
+        &self,
+        model_hint: Option<&str>,
+        spec_override: Option<ModelLaunchSpec>,
+        ecfg: &Value,
+        my_epoch: u64,
+        startup_timeout: Duration,
+    ) -> io::Result<u16> {
+        let config_file = ecfg
+            .get("config_file")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+
+        let spec = match spec_override {
+            Some(s) => Some(s),
+            None => self.resolve_launch_spec(model_hint),
+        };
+        if spec.is_none() && config_file.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no compatible local model found; pull one via POST /v1/engine/catalog/pull or configure engine.config_file",
+            ));
+        }
+
+        if !crate::capacity::gpu_allowed() {
+            let why = "ERR_GPU_OFFLINE: the node capacity policy has the GPU offline; PUT /v1/node/capacity turns it on";
+            self.logs
+                .push("WARN", format!("refused embedded hanzo-engine start: {why}"));
+            return Err(io::Error::other(why));
+        }
+        if let Some(ref s) = spec {
+            if let Err(err) = crate::memory_admission::check_spawn_admission(
+                s.id(),
+                s.estimated_weights_bytes(),
+            ) {
+                self.logs
+                    .push("ERROR", format!("unified-memory admission denied: {err}"));
+                return Err(err);
+            }
+        }
+
+        let bind_host = ecfg
+            .get("bind_host")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1");
+        let port = match ecfg
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+        {
+            Some(cfg_port) => cfg_port,
+            None => proc::free_port()?,
+        };
+
+        let (label, is_llm, launch_args) = match (&spec, &config_file) {
+            (_, Some(cfg)) => (
+                spec.as_ref()
+                    .map(|s| s.id().to_string())
+                    .or_else(|| {
+                        cfg.file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "from-config".to_string()),
+                spec.as_ref().map_or(true, ModelLaunchSpec::is_llm),
+                vec![
+                    "from-config".into(),
+                    "--file".into(),
+                    cfg.to_string_lossy().to_string(),
+                ],
+            ),
+            (Some(s), None) => (s.id().to_string(), s.is_llm(), s.args(bind_host, port, ecfg)),
+            (None, None) => unreachable!(),
+        };
+
+        let probe_generation = ecfg
+            .get("generation_probe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.cached_engine_version.lock().unwrap() = Some(hanzo_cli::version().to_string());
+
+        if std::env::var_os("HF_HUB_OFFLINE").is_none() {
+            std::env::set_var("HF_HUB_OFFLINE", "1");
+        }
+        let active_profile = paths::data().join("profiles").join("active.json");
+        if active_profile.is_file() {
+            self.logs.push(
+                "INFO",
+                format!(
+                    "applying active optimization profile {}",
+                    active_profile.display()
+                ),
+            );
+            std::env::set_var("HANZO_OPT_PROFILE", &active_profile);
+        }
+        if let Some(env_map) = ecfg.get("env").and_then(|v| v.as_object()) {
+            for (k, v) in env_map {
+                if let Some(s) = v.as_str() {
+                    std::env::set_var(k, s);
+                }
+            }
+        }
+
+        self.logs.push(
+            "INFO",
+            format!(
+                "starting embedded hanzo-engine in-process on {bind_host}:{port} with `{label}` (generation={gen})"
+            ),
+        );
+
+        let argv: Vec<String> = std::iter::once("hanzo-engine".to_string())
+            .chain(launch_args)
+            .collect();
+        let deadline = Instant::now() + startup_timeout;
+
+        let handle = match tokio::time::timeout(startup_timeout, hanzo_cli::serve_from_args(argv))
+            .await
+        {
+            Ok(Ok(h)) => h,
+            Ok(Err(err)) => {
+                self.logs.push(
+                    "ERROR",
+                    format!("embedded hanzo-engine failed to start (generation={gen}): {err:#}"),
+                );
+                return Err(io::Error::other(format!(
+                    "embedded hanzo-engine failed to start: {err:#}"
+                )));
+            }
+            Err(_) => {
+                self.logs.push(
+                    "ERROR",
+                    format!(
+                        "embedded hanzo-engine timed out starting on {bind_host}:{port} (generation={gen})"
+                    ),
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "embedded hanzo-engine timed out starting; check GET /v1/engine/logs",
+                ));
+            }
+        };
+
+        if self.epoch.load(Ordering::Acquire) != my_epoch {
+            let _ = handle.stop().await;
+            self.logs.push(
+                "INFO",
+                format!("embedded hanzo-engine startup cancelled cleanly (generation={gen})"),
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "hanzo-engine startup cancelled by lifecycle operation",
+            ));
+        }
+
+        let bound_port = handle.port();
+        let live_models = handle.models();
+        let active_id = handle
+            .default_model_id()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| label.clone());
+
+        let mut up = false;
+        let mut cancelled = false;
+        while Instant::now() < deadline {
+            if self.epoch.load(Ordering::Acquire) != my_epoch {
+                cancelled = true;
+                break;
+            }
+            if handle.is_finished() {
+                break;
+            }
+            if verify_generation_ready(bound_port, is_llm, probe_generation).await {
+                if self.epoch.load(Ordering::Acquire) != my_epoch {
+                    cancelled = true;
+                    break;
+                }
+                up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        if !up {
+            let _ = handle.stop().await;
+            *self.port.lock().unwrap() = None;
+            *self.child_pid.lock().unwrap() = None;
+            *self.active_model.lock().unwrap() = None;
+            self.embedded_models.lock().unwrap().clear();
+            *self.engine_started.lock().unwrap() = None;
+            self.running_embedded.store(false, Ordering::Release);
+            if cancelled {
+                self.logs.push(
+                    "INFO",
+                    format!("embedded hanzo-engine startup cancelled cleanly (generation={gen})"),
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "hanzo-engine startup cancelled by lifecycle operation",
+                ));
+            }
+            self.logs.push(
+                "ERROR",
+                format!(
+                    "embedded hanzo-engine failed generation readiness on port {bound_port} (generation={gen})"
+                ),
+            );
+            return Err(io::Error::other(
+                "embedded engine did not become generation-ready; check GET /v1/engine/logs",
+            ));
+        }
+
+        *self.embedded.lock().await = Some(handle);
+        self.running_embedded.store(true, Ordering::Release);
+        *self.port.lock().unwrap() = Some(bound_port);
+        *self.child_pid.lock().unwrap() = Some(std::process::id());
+        *self.launch_hint.lock().unwrap() = model_hint.map(str::to_owned);
+        *self.active_model.lock().unwrap() = Some(active_id.clone());
+        *self.embedded_models.lock().unwrap() = live_models;
+        *self.engine_started.lock().unwrap() = Some(Instant::now());
+        *self.last_used.lock().unwrap() = Instant::now();
+        self.logs.push(
+            "INFO",
+            format!(
+                "embedded hanzo-engine ready in-process on {bind_host}:{bound_port} serving `{active_id}` (generation={gen})"
+            ),
+        );
+        Ok(bound_port)
+    }
+
+    #[cfg(not(feature = "embedded-engine"))]
+    async fn start_embedded_locked(
+        &self,
+        _model_hint: Option<&str>,
+        _spec_override: Option<ModelLaunchSpec>,
+        _ecfg: &Value,
+        _my_epoch: u64,
+        _startup_timeout: Duration,
+    ) -> io::Result<u16> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "hanzod was built without `--features embedded-engine`",
+        ))
+    }
+
+    /// Ensure `hanzo-engine` (in-process embedded or managed child) is running if not already alive.
     /// If a standalone `hanzo-engine` is already healthy on `127.0.0.1:36900`, reuse it.
     pub async fn ensure_native(&self, model_hint: Option<&str>) -> io::Result<u16> {
-        // Check if child is still alive on its port.
+        // Check if embedded server or managed child is still alive on its port.
         if let Some(port) = self.port() {
             let alive = {
-                let mut guard = self.child.lock().await;
-                matches!(guard.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+                #[cfg(feature = "embedded-engine")]
+                let emb_alive = {
+                    let guard = self.embedded.lock().await;
+                    guard.as_ref().is_some_and(|h| !h.is_finished())
+                };
+                #[cfg(not(feature = "embedded-engine"))]
+                let emb_alive = false;
+                if emb_alive {
+                    true
+                } else {
+                    let mut guard = self.child.lock().await;
+                    matches!(guard.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+                }
             };
             if alive {
                 self.touch();
@@ -908,7 +1254,9 @@ impl Engine {
             *self.port.lock().unwrap() = None;
             *self.child_pid.lock().unwrap() = None;
             *self.active_model.lock().unwrap() = None;
+            self.embedded_models.lock().unwrap().clear();
             *self.engine_started.lock().unwrap() = None;
+            self.running_embedded.store(false, Ordering::Release);
         }
         if let Some(port) = probe_standalone_engine().await {
             self.touch();
@@ -960,7 +1308,20 @@ impl Engine {
         *self.port.lock().unwrap() = None;
         *self.child_pid.lock().unwrap() = None;
         *self.active_model.lock().unwrap() = None;
+        self.embedded_models.lock().unwrap().clear();
         *self.engine_started.lock().unwrap() = None;
+        self.running_embedded.store(false, Ordering::Release);
+        #[cfg(feature = "embedded-engine")]
+        if let Some(handle) = self.embedded.lock().await.take() {
+            self.logs.push(
+                "INFO",
+                format!(
+                    "unloading model and stopping embedded hanzo-engine (maintenance_paused={pause_autostart})"
+                ),
+            );
+            let _ = handle.stop().await;
+            return true;
+        }
         if let Some(mut c) = self.child.lock().await.take() {
             self.logs.push(
                 "INFO",
@@ -1274,17 +1635,24 @@ impl Engine {
     }
 
     fn engine_version(&self) -> Option<String> {
-        if let Some(v) = self.cached_engine_version.lock().unwrap().clone() {
-            return Some(v);
+        #[cfg(feature = "embedded-engine")]
+        {
+            return Some(hanzo_cli::version().to_string());
         }
-        let bin = proc::find("hanzo-engine")?;
-        let out = proc::bg_std_cmd(&bin).arg("--version").output().ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.is_empty() {
-            return None;
+        #[cfg(not(feature = "embedded-engine"))]
+        {
+            if let Some(v) = self.cached_engine_version.lock().unwrap().clone() {
+                return Some(v);
+            }
+            let bin = proc::find("hanzo-engine")?;
+            let out = proc::bg_std_cmd(&bin).arg("--version").output().ok()?;
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.is_empty() {
+                return None;
+            }
+            *self.cached_engine_version.lock().unwrap() = Some(s.clone());
+            Some(s)
         }
-        *self.cached_engine_version.lock().unwrap() = Some(s.clone());
-        Some(s)
     }
 
     /// Build OpenAI-compatible `/v1/models` & `/v1/engine/models` response (always HTTP 200).
@@ -1517,15 +1885,19 @@ impl Engine {
             }
         }
 
-        // Build active_models array across native + running external runtimes (deduped by id).
+        // Build active_models array across native (embedded or managed) + running external runtimes (deduped by id).
         let mut active_models = Vec::new();
         let mut seen_active = HashSet::new();
-        if let Some(ref mid) = active_model {
+        let native_loaded = self.loaded_model_ids();
+        for mid in &native_loaded {
+            if !seen_active.insert(mid.to_ascii_lowercase()) {
+                continue;
+            }
             let meta = local_list.iter().find(|m| &m.id == mid);
-            seen_active.insert(mid.to_ascii_lowercase());
             active_models.push(json!({
                 "id": mid,
                 "runtime": "hanzo-engine",
+                "embedded": self.is_running_embedded(),
                 "format": meta.map(|m| m.format).unwrap_or("gguf"),
                 "model_type": meta.map(|m| m.model_type).unwrap_or("llm"),
                 "size_bytes": meta.map(|m| m.size_bytes).unwrap_or(0),
@@ -1565,12 +1937,21 @@ impl Engine {
         };
 
         let hanzo_port = runtimes::parse_loopback_port(&base_url).unwrap_or(3690);
-        let native_loaded: Vec<String> = active_model.clone().into_iter().collect();
+        let engine_installed = Self::is_embedded_build() || bin_path.is_some();
+        let engine_mode = if self.is_running_embedded() || Self::is_embedded_build() {
+            "embedded"
+        } else {
+            "managed"
+        };
         let mut all_runtimes = vec![runtimes::RuntimeStatus {
             id: "hanzo-engine".into(),
-            name: "Hanzo Engine (Metal/Rust)".into(),
+            name: if Self::is_embedded_build() {
+                "Hanzo Engine (Embedded In-Process)".into()
+            } else {
+                "Hanzo Engine (Metal/Rust)".into()
+            },
             default: default_rt == "hanzo-engine",
-            installed: bin_path.is_some(),
+            installed: engine_installed,
             running: native_running,
             port: hanzo_port,
             url: format!("{base_url}/v1/engine"),
@@ -1596,7 +1977,9 @@ impl Engine {
             "hanzod": env!("CARGO_PKG_VERSION"),
             "hanzo_engine": engine_version,
             "hanzo_engine_binary": bin_path.as_ref().map(|p| p.display().to_string()),
-            "hanzo_engine_installed": bin_path.is_some(),
+            "hanzo_engine_installed": engine_installed,
+            "hanzo_engine_embedded": Self::is_embedded_build(),
+            "hanzo_engine_mode": engine_mode,
         });
         let endpoints = json!({
             "base_url": base_url,
@@ -4032,5 +4415,72 @@ http.server.HTTPServer((host, port), H).serve_forever()
         }
         assert!(cleared && gone(pid));
         assert_eq!(e.last_exit_code(), None); // signalled: no exit code
+    }
+
+    #[tokio::test]
+    async fn embedded_mode_selection_and_status_metadata() {
+        let pins = Arc::new(Pins::load(&PathBuf::from("/nonexistent/pins.json")));
+        let eng = Engine::new(pins);
+
+        // Explicit external binary override always selects managed child path.
+        let with_bin = json!({ "bin": "/usr/local/bin/hanzo-engine" });
+        assert!(!eng.should_use_embedded(&with_bin, None));
+        assert!(!eng.should_use_embedded(&json!({}), Some(&PathBuf::from("/tmp/shim"))));
+
+        // Without overrides, embedded mode follows the compile-time feature flag.
+        let prev_ext = std::env::var("HANZOD_ENGINE_EXTERNAL").ok();
+        std::env::remove_var("HANZOD_ENGINE_EXTERNAL");
+        assert_eq!(
+            eng.should_use_embedded(&json!({}), None),
+            Engine::is_embedded_build()
+        );
+        std::env::set_var("HANZOD_ENGINE_EXTERNAL", "1");
+        assert!(!eng.should_use_embedded(&json!({}), None));
+        match prev_ext {
+            Some(v) => std::env::set_var("HANZOD_ENGINE_EXTERNAL", v),
+            None => std::env::remove_var("HANZOD_ENGINE_EXTERNAL"),
+        }
+
+        // Status endpoint exposes embedded capability and multi-model in-process list.
+        *eng.embedded_models.lock().unwrap() =
+            vec!["zen7".into(), "zen7-coder".into(), "kai-2".into()];
+        assert_eq!(
+            eng.loaded_model_ids(),
+            vec![
+                "zen7".to_string(),
+                "zen7-coder".to_string(),
+                "kai-2".to_string(),
+            ]
+        );
+        let resp = eng.handle_status().await;
+        assert_eq!(resp.status, 200);
+        let sv: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            sv["versions"]["hanzo_engine_embedded"],
+            Engine::is_embedded_build()
+        );
+        assert_eq!(
+            sv["versions"]["hanzo_engine_mode"],
+            if Engine::is_embedded_build() {
+                "embedded"
+            } else {
+                "managed"
+            }
+        );
+        if Engine::is_embedded_build() {
+            assert_eq!(sv["versions"]["hanzo_engine_installed"], true);
+            assert!(sv["versions"]["hanzo_engine"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("hanzo ")));
+        }
+        let active_ids: Vec<&str> = sv["active_models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(active_ids.contains(&"zen7"));
+        assert!(active_ids.contains(&"zen7-coder"));
+        assert!(active_ids.contains(&"kai-2"));
     }
 }

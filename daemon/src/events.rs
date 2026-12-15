@@ -441,13 +441,23 @@ fn collect_snapshot(
 ) -> NodeEventSnapshot {
     let mut loaded: Vec<LoadedModelInfo> = Vec::new();
 
-    if let (Some(id), Some(port)) = (engine.active_model_id(), engine.port()) {
-        loaded.push(LoadedModelInfo {
-            id: canonical_model_id(&id),
-            port,
-            source: "hanzod".into(),
-            managed: true,
-        });
+    if let Some(port) = engine.port() {
+        let model_ids = engine.loaded_model_ids();
+        for id in model_ids {
+            let cid = canonical_model_id(&id);
+            if !loaded.iter().any(|x| x.id == cid && x.port == port) {
+                loaded.push(LoadedModelInfo {
+                    id: cid,
+                    port,
+                    source: if engine.is_running_embedded() {
+                        "hanzod-embedded".into()
+                    } else {
+                        "hanzod".into()
+                    },
+                    managed: true,
+                });
+            }
+        }
     }
 
     for (port, src) in [(36900u16, "engine"), (8082u16, "kai"), (8080u16, "enso")] {

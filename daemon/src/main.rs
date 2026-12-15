@@ -105,12 +105,13 @@ fn main() -> ExitCode {
     match arg1.as_deref() {
         Some("--version") | Some("-V") | Some("version") => {
             println!(
-                "hanzod {} (dev={} harness={}/{} chain={} engine=managed)",
+                "hanzod {} (dev={} harness={}/{} chain={} engine={})",
                 env!("CARGO_PKG_VERSION"),
                 dev_native::HARNESS_NAME,
                 dev_native::HARNESS_NAME,
                 dev_native::HARNESS_VERSION,
-                if cfg!(feature = "embedded-chain") { "embedded" } else { "steward" }
+                if cfg!(feature = "embedded-chain") { "embedded" } else { "steward" },
+                if cfg!(feature = "embedded-engine") { "embedded" } else { "managed" }
             );
             return ExitCode::SUCCESS;
         }
