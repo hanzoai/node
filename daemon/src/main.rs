@@ -515,7 +515,7 @@ async fn run() -> std::io::Result<()> {
     sync_core.stop();
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
         ha_sub.stop_embedded().await;
         table.stop_all().await;
         engine.unload().await;
