@@ -51,6 +51,7 @@ mod reconcile;
 mod research;
 mod routes;
 mod runtimes;
+mod service;
 mod socket;
 mod storage;
 mod sync;
@@ -194,6 +195,14 @@ fn main() -> ExitCode {
             let (ok, report) = rt.block_on(ha::HaConfig::preflight(&root, &env));
             println!("{report:#}");
             return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
+        }
+        Some("install") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(service::run_install(&rest) as u8);
+        }
+        Some("uninstall") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(service::run_uninstall(&rest) as u8);
         }
         Some("status") => {
             let addr = config()
