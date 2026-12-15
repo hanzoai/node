@@ -158,20 +158,46 @@ pub(crate) fn companion_hanzo_link_running() -> bool {
     false
 }
 
+/// The one spelling of an architecture every card, label and row uses: `amd64` or `arm64`
+/// (a value already in that form, or one this does not know, is returned as it came).
+pub fn canonical_arch(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" | "x64" => "amd64".into(),
+        "aarch64" | "arm64" => "arm64".into(),
+        other => other.to_string(),
+    }
+}
+
+/// The one spelling of an OS: `linux`, `darwin` or `windows`.
+pub fn canonical_os(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "macos" | "darwin" | "osx" => "darwin".into(),
+        other => other.to_string(),
+    }
+}
+
+/// The `uname -m` spelling CI labels were minted with, for a canonical arch.
+pub fn uname_arch(canonical: &str) -> &str {
+    match canonical {
+        "amd64" => "x86_64",
+        "arm64" => "aarch64",
+        other => other,
+    }
+}
+
 pub fn detect_hardware() -> HardwareInventory {
     let hostname = detect_short_hostname();
-    let os = match std::env::consts::OS {
-        "macos" => "darwin".to_string(),
-        other => other.to_string(),
-    };
-    let arch = silent_cmd("uname")
-        .arg("-m")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| std::env::consts::ARCH.to_string());
+    let os = canonical_os(std::env::consts::OS);
+    let arch = canonical_arch(
+        &silent_cmd("uname")
+            .arg("-m")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::env::consts::ARCH.to_string()),
+    );
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -329,7 +355,7 @@ pub fn detect_hardware() -> HardwareInventory {
         }
     }
 
-    if gpus.is_empty() && cfg!(target_os = "macos") && (arch == "arm64" || arch == "aarch64") {
+    if gpus.is_empty() && cfg!(target_os = "macos") && arch == "arm64" {
         let name = if cpu_model.is_empty() {
             "Apple Silicon GPU".to_string()
         } else {

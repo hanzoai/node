@@ -3,9 +3,8 @@
 
 //! Native background service installer for `hanzod` across Linux, macOS, and Windows.
 //!
-//! - **Linux**: installs canonical `hanzo.service` (`~/.config/systemd/user/hanzo.service`
-//!   with `Alias=hanzo-hanzod.service` + `loginctl enable-linger`, or `/etc/systemd/system/hanzo.service`
-//!   with `--system`).
+//! - **Linux**: installs `hanzo.service` (`~/.config/systemd/user/hanzo.service` +
+//!   `loginctl enable-linger`, or `/etc/systemd/system/hanzo.service` with `--system`).
 //! - **macOS**: installs `ai.hanzo.hanzod.plist` (`~/Library/LaunchAgents/` or
 //!   `/Library/LaunchDaemons/` with `--system`) and bootstraps it via `launchctl`.
 //! - **Windows**: registers a hidden background Scheduled Task `HanzoNode` (`AtLogOn`, or
@@ -13,10 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// Canonical Linux systemd unit name.
+/// The one Linux systemd unit name.
 pub const LINUX_UNIT_NAME: &str = "hanzo.service";
-/// Legacy alias kept so older scripts referencing `hanzo-hanzod.service` keep working.
-pub const LINUX_UNIT_ALIAS: &str = "hanzo-hanzod.service";
 /// Canonical macOS launchd label.
 pub const MACOS_LABEL: &str = "ai.hanzo.hanzod";
 /// Canonical Windows Task Scheduler task name.
@@ -52,8 +49,7 @@ LimitNOFILE=65536\n\
 Nice=-10\n\
 \n\
 [Install]\n\
-WantedBy={wanted_by}\n\
-Alias={LINUX_UNIT_ALIAS}\n"
+WantedBy={wanted_by}\n"
     )
 }
 
@@ -409,7 +405,7 @@ mod tests {
         );
         assert!(u.contains("ExecStart=/home/z/.local/bin/hanzod"));
         assert!(u.contains("WantedBy=default.target"));
-        assert!(u.contains("Alias=hanzo-hanzod.service"));
+        assert!(!u.contains("Alias="));
         assert!(u.contains("Restart=always"));
     }
 

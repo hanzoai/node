@@ -452,6 +452,11 @@ pub struct NodeCard {
     pub gpus: usize,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub gpu_model: String,
+    /// One product name per GPU (`NVIDIA GB10`, `Radeon 8060S`, `Apple M4 Max`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cpu_model: String,
     pub free_disk_bytes: u64,
     pub total_disk_bytes: u64,
     pub min_free_bytes: u64,
@@ -498,6 +503,8 @@ impl PeerEntry {
             "memory_bytes": self.card.memory_bytes,
             "gpus": self.card.gpus,
             "gpu_model": self.card.gpu_model,
+            "gpu_names": self.card.gpu_names,
+            "cpu_model": self.card.cpu_model,
             "free_disk_bytes": self.card.free_disk_bytes,
             "total_disk_bytes": self.card.total_disk_bytes,
             "s3": self.card.s3,
@@ -626,6 +633,8 @@ pub struct MeshFabric {
     memory_bytes: u64,
     gpus: usize,
     gpu_model: String,
+    gpu_names: Vec<String>,
+    cpu_model: String,
     cfg: Mutex<MeshConfig>,
     bound_port: AtomicU64,
     seq: AtomicU64,
@@ -651,15 +660,6 @@ impl MeshFabric {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("{hostname}-{short}"));
 
-        let canon_os = match hw.os.to_ascii_lowercase().as_str() {
-            "macos" | "osx" | "darwin" => "darwin".to_string(),
-            other => other.to_string(),
-        };
-        let canon_arch = match hw.arch.to_ascii_lowercase().as_str() {
-            "aarch64" | "arm64" => "arm64".to_string(),
-            "x86_64" | "amd64" => "amd64".to_string(),
-            other => other.to_string(),
-        };
         let gpu_model = hw
             .gpus
             .first()
@@ -667,13 +667,12 @@ impl MeshFabric {
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
 
-        let mut default_labels = vec![format!("{canon_os}-{canon_arch}"), hostname.clone()];
-        if canon_os == "linux" && canon_arch == "amd64" {
-            default_labels.push("linux-x86_64".into());
-        } else if canon_os == "linux" && canon_arch == "arm64" {
-            default_labels.push("linux-aarch64".into());
-        } else if canon_os == "windows" && canon_arch == "amd64" {
-            default_labels.push("windows-x86_64".into());
+        // `<os>-<arch>` in the one spelling the detector already uses, the hostname, and
+        // the `uname -m` spelling older runner configs still select by (`linux-x86_64`).
+        let mut default_labels = vec![format!("{}-{}", hw.os, hw.arch), hostname.clone()];
+        let legacy = format!("{}-{}", hw.os, crate::tasks_worker::uname_arch(&hw.arch));
+        if legacy != default_labels[0] {
+            default_labels.push(legacy);
         }
         let seeds: BTreeSet<String> = cfg.seed_peers.iter().cloned().collect();
         let port = cfg.bind_addr.port() as u64;
@@ -682,12 +681,14 @@ impl MeshFabric {
             node_id,
             hostname,
             rack,
-            os: canon_os,
-            arch: canon_arch,
+            os: hw.os,
+            arch: hw.arch,
             cpus: hw.cpus,
             memory_bytes: hw.memory_bytes,
             gpus: hw.gpus.len(),
             gpu_model,
+            gpu_names: hw.gpus.iter().map(|g| g.name.clone()).collect(),
+            cpu_model: hw.cpu_model.clone(),
             cfg: Mutex::new(cfg),
             bound_port: AtomicU64::new(port),
             seq: AtomicU64::new(1),
@@ -795,6 +796,8 @@ impl MeshFabric {
             memory_bytes: self.memory_bytes,
             gpus: self.gpus,
             gpu_model: self.gpu_model.clone(),
+            gpu_names: self.gpu_names.clone(),
+            cpu_model: self.cpu_model.clone(),
             free_disk_bytes: free_disk,
             total_disk_bytes: total_disk,
             min_free_bytes: cfg.min_free_bytes,

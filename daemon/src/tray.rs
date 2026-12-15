@@ -77,19 +77,7 @@ fn open_url(url: &str) {
 
 #[cfg(target_os = "linux")]
 fn daemon_systemd_unit() -> &'static str {
-    let loaded = std::process::Command::new("systemctl")
-        .args(["--user", "show", "-p", "LoadState", "--value", "hanzo.service"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "loaded")
-        .unwrap_or(false);
-    if loaded {
-        "hanzo.service"
-    } else {
-        "hanzo-hanzod.service"
-    }
+    crate::service::LINUX_UNIT_NAME
 }
 
 #[cfg(target_os = "linux")]
