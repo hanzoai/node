@@ -219,7 +219,7 @@ fn cors_preflight_for(origin: Option<&str>) -> Response {
     headers.push(("Access-Control-Allow-Methods".into(), "GET, POST, PUT, DELETE, OPTIONS".into()));
     headers.push((
         "Access-Control-Allow-Headers".into(),
-        "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, Accept, Cache-Control, X-Hanzo-Guard, X-Hanzo-Guard-Mode".into(),
+        "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, Accept, Cache-Control, X-Hanzo-Guard, X-Hanzo-Guard-Mode, X-Hanzo-Approval-Token".into(),
     ));
     headers.push(("Access-Control-Allow-Private-Network".into(), "true".into()));
     headers.push(("Access-Control-Max-Age".into(), "86400".into()));
@@ -313,22 +313,30 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
     // Streamed inference endpoints (OpenAI chat/completions, completions, responses,
     // Anthropic /v1/messages, and their /v1/engine/* equivalents).
     if crate::engine::is_streamed_inference(&head.method, path) {
-        if let Some((guard_mode, req_json)) = crate::kai_guard::detect_guard_request(&head.headers, &body) {
-            let pre = match crate::kai_guard::evaluate_preflight(&req_json, guard_mode).await {
+        if let Some(guard_ctx) = crate::kai_guard::detect_guard_request(&head.headers, &body) {
+            let pre = match crate::kai_guard::evaluate_preflight(
+                &guard_ctx.req_json,
+                guard_ctx.mode,
+                guard_ctx.client_policy.as_ref(),
+                guard_ctx.approval_token.as_deref(),
+            )
+            .await
+            {
                 Ok(a) => a,
                 Err(r) => return respond(&mut c, &r, origin.as_deref()).await,
             };
-            if guard_mode == crate::kai_guard::GuardMode::Enforce
-                && pre.verdict == crate::kai_guard::Verdict::Deny
-            {
-                let denied = crate::kai_guard::build_denied_completion_response(&req_json, &pre);
+            if pre.should_block() {
+                let denied =
+                    crate::kai_guard::build_denied_completion_response(&guard_ctx.req_json, &pre);
                 return respond(&mut c, &denied, origin.as_deref()).await;
             }
-            let is_stream = req_json
+            let is_stream = guard_ctx
+                .req_json
                 .get("stream")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let rewritten = crate::kai_guard::rewrite_zen7_request_body(req_json.clone(), &pre);
+            let rewritten =
+                crate::kai_guard::rewrite_zen7_request_body(guard_ctx.req_json.clone(), &pre);
             let model_hint = crate::engine::extract_model_from_body(&rewritten);
             return match d.engine.resolve_inference_target(model_hint.as_deref()).await {
                 Ok((port, runtime)) => {
@@ -360,9 +368,8 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
                             &out_body,
                             port,
                             auth.as_deref(),
-                            &req_json,
+                            &guard_ctx,
                             &pre,
-                            guard_mode,
                         )
                         .await;
                         respond(&mut c, &r, origin.as_deref()).await
@@ -427,9 +434,8 @@ async fn proxy_guarded_json(
     body: &[u8],
     port: u16,
     upstream_auth: Option<&str>,
-    orig_req_json: &serde_json::Value,
+    guard_ctx: &crate::kai_guard::GuardContext,
     pre: &crate::kai_guard::Kai2Assessment,
-    guard_mode: crate::kai_guard::GuardMode,
 ) -> Response {
     let Ok(mut up) = TcpStream::connect(("127.0.0.1", port)).await else {
         return Response::error(502, "upstream inference engine unreachable");
@@ -480,29 +486,67 @@ async fn proxy_guarded_json(
 
     if status == 200 {
         if let Ok(mut resp_json) = serde_json::from_slice::<serde_json::Value>(resp_body) {
-            let post = crate::kai_guard::evaluate_postflight(&resp_json, guard_mode).await;
+            let post = crate::kai_guard::evaluate_postflight(
+                &resp_json,
+                guard_ctx.mode,
+                guard_ctx.client_policy.as_ref(),
+                guard_ctx.approval_token.as_deref(),
+            )
+            .await;
             if let Some(ref post_a) = post {
-                if guard_mode == crate::kai_guard::GuardMode::Enforce
-                    && post_a.verdict == crate::kai_guard::Verdict::Deny
-                {
-                    return crate::kai_guard::build_denied_completion_response(orig_req_json, post_a);
+                if post_a.should_block() {
+                    return crate::kai_guard::build_denied_completion_response(
+                        &guard_ctx.req_json,
+                        post_a,
+                    );
                 }
             }
             if let Some(obj) = resp_json.as_object_mut() {
-                if let Some(req_m) = orig_req_json.get("model").and_then(|v| v.as_str()) {
+                if let Some(req_m) = guard_ctx.req_json.get("model").and_then(|v| v.as_str()) {
                     obj.insert("model".into(), serde_json::json!(req_m));
                 }
                 let mut guard_meta = serde_json::json!({ "pre": pre.to_json() });
+                let mut nio_meta = serde_json::json!({
+                    "verdict": pre.nio_verdict.as_str(),
+                    "action": pre.nio_action,
+                    "gate": pre.nio_gate_status(),
+                    "authorized": pre.nio_blocked.is_none(),
+                    "pre": pre.nio_to_json(),
+                });
                 if let Some(post_a) = post {
                     let final_verdict = pre.verdict.max(post_a.verdict);
-                    resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-hanzo-kai2-verdict"));
+                    resp_headers.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case("x-hanzo-kai2-verdict")
+                            && !k.eq_ignore_ascii_case("x-hanzo-nio-verdict")
+                            && !k.eq_ignore_ascii_case("x-hanzo-nio-action")
+                            && !k.eq_ignore_ascii_case("x-hanzo-nio-gate")
+                    });
                     resp_headers.push(("X-Hanzo-Kai2-Verdict".into(), final_verdict.as_str().into()));
+                    let gov = if post_a.nio_blocked.is_some()
+                        || !post_a.tool_gates.is_empty()
+                        || post_a.approval_used
+                    {
+                        &post_a
+                    } else {
+                        pre
+                    };
+                    resp_headers.push(("X-Hanzo-Nio-Verdict".into(), gov.nio_verdict.as_str().into()));
+                    resp_headers.push(("X-Hanzo-Nio-Action".into(), gov.nio_action.clone()));
+                    resp_headers.push(("X-Hanzo-Nio-Gate".into(), gov.nio_gate_status().into()));
                     guard_meta["post"] = post_a.to_json();
                     guard_meta["verdict"] = serde_json::json!(final_verdict.as_str());
+                    nio_meta["post"] = post_a.nio_to_json();
+                    nio_meta["verdict"] = serde_json::json!(gov.nio_verdict.as_str());
+                    nio_meta["action"] = serde_json::json!(gov.nio_action);
+                    nio_meta["gate"] = serde_json::json!(gov.nio_gate_status());
+                    nio_meta["authorized"] =
+                        serde_json::json!(pre.nio_blocked.is_none() && post_a.nio_blocked.is_none());
+                    nio_meta["tool_gates"] = serde_json::json!(post_a.tool_gates);
                 } else {
                     guard_meta["verdict"] = serde_json::json!(pre.verdict.as_str());
                 }
                 obj.insert("kai2_guard".into(), guard_meta);
+                obj.insert("nio".into(), nio_meta);
             }
             if let Ok(encoded) = serde_json::to_vec(&resp_json) {
                 return Response {

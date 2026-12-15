@@ -41,6 +41,7 @@ mod storage_admission;
 mod mesh;
 mod mesh_cloud;
 mod mine;
+mod nio;
 mod paths;
 mod pins;
 mod proc;
