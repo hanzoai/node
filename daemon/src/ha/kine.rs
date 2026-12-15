@@ -279,7 +279,6 @@ async fn serve_metrics_http(
                         "db_size": st.db_size,
                         "last_sync_error": st.last_sync_error,
                         "sync_failures": st.sync_failures,
-                        "lagging": st.lagging,
                     });
                     (code, "application/json", json.to_string())
                 }
@@ -299,8 +298,7 @@ hanzo_ha_alive_peers {}\n\
 hanzo_ha_db_size_bytes {}\n\
 # TYPE hanzo_ha_sync_failures_total counter\n\
 hanzo_ha_sync_failures_total {}\n\
-# TYPE hanzo_ha_lagging_members gauge\n\
-hanzo_ha_lagging_members {}\n",
+",
                         st.current_revision,
                         st.compact_revision,
                         st.term,
@@ -308,7 +306,6 @@ hanzo_ha_lagging_members {}\n",
                         st.alive_peers.len(),
                         st.db_size,
                         st.sync_failures,
-                        st.lagging.len(),
                     );
                     let body = match &tls {
                         Some(t) => format!("{body}{}", t.metrics()),

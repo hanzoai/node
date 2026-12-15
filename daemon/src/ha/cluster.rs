@@ -568,12 +568,11 @@ pub struct QuasarBackend {
     /// Writes waiting for the next group commit.
     group: StdMutex<Vec<GroupSlot>>,
     group_max: std::sync::atomic::AtomicUsize,
-    /// When each member was first seen behind the most advanced one; cleared
-    /// when it catches up. A member behind for a lease timeout is not elected.
-    lag: StdMutex<HashMap<String, Instant>>,
     /// Members that took a write and could not commit it: consecutive
     /// failures, and until when the member is passed over for the role.
     serving: StdMutex<HashMap<String, (u32, Option<Instant>)>>,
+    /// Each member's last seen revision and when it last changed.
+    progress: StdMutex<HashMap<String, (i64, Instant)>>,
     /// The last reason this node could not become a synced writer.
     sync_error: StdMutex<String>,
     sync_failures: AtomicU64,
@@ -660,8 +659,8 @@ impl QuasarBackend {
             inflight: StdMutex::new(None),
             group: StdMutex::new(Vec::new()),
             group_max: std::sync::atomic::AtomicUsize::new(GROUP_MAX),
-            lag: StdMutex::new(HashMap::new()),
             serving: StdMutex::new(HashMap::new()),
+            progress: StdMutex::new(HashMap::new()),
             sync_error: StdMutex::new(String::new()),
             sync_failures: AtomicU64::new(0),
             sync_mu: AsyncMutex::new(()),
@@ -777,13 +776,31 @@ impl QuasarBackend {
         (has_quorum, writer_id, writer_addr, st.term, ids)
     }
 
-    /// The members the group will elect writer from. A member that stays
-    /// behind the most advanced one for a lease timeout is left out: it cannot
-    /// serve a write it has not yet applied, and its heartbeat alone must not
-    /// keep the role (a writer that rejoined behind otherwise holds the whole
-    /// group, because it is alive and has the lowest id). It is electable again
-    /// once it has caught up. Everyone applies the same rule to the same
-    /// heartbeats, so the choice agrees across members.
+    /// True when a majority of members report the same last entry as `ps`.
+    /// At one revision with differing tails, the tail a majority holds is the
+    /// committed one. A higher term alone proves nothing: a rival writer's
+    /// entry that no majority accepted carries a higher term too, and adopting
+    /// it would erase an entry that was acknowledged.
+    fn tail_supported(&self, st: &ClusterState, ps: &PeerState, now: Instant) -> bool {
+        st.alive
+            .values()
+            .filter(|q| {
+                q.revision == ps.revision
+                    && q.last_entry_term == ps.last_entry_term
+                    && (q.id == self.cfg.node_id
+                        || now.duration_since(q.last_seen) <= self.cfg.lease_timeout)
+            })
+            .count()
+            >= self.cfg.quorum
+    }
+
+    /// The members the group will elect writer from. A member is passed over
+    /// when it was handed writes and did not commit them (see `depose`), or
+    /// when its revision has not moved for a lease timeout while another
+    /// member's is ahead: it cannot serve what it has not applied, and being
+    /// alive and lowest-id must not hold the group. Both end when the member
+    /// moves again. If every member is passed over, all stay electable so the
+    /// group is never left leaderless.
     fn electable(&self, st: &ClusterState, ids: &[String], now: Instant) -> Vec<String> {
         let rev = |id: &String| {
             if *id == self.cfg.node_id {
@@ -794,19 +811,22 @@ impl QuasarBackend {
         };
         let top = ids.iter().map(rev).max().unwrap_or(0);
         let serving = self.serving.lock().unwrap();
-        let mut lag = self.lag.lock().unwrap();
-        lag.retain(|id, _| ids.contains(id));
+        let mut moved = self.progress.lock().unwrap();
+        moved.retain(|id, _| ids.contains(id));
         for id in ids {
-            if rev(id) < top {
-                lag.entry(id.clone()).or_insert(now);
-            } else {
-                lag.remove(id);
+            let r = rev(id);
+            let e = moved.entry(id.clone()).or_insert((r, now));
+            if e.0 != r {
+                *e = (r, now);
             }
         }
         let ok: Vec<String> = ids
             .iter()
-            .filter(|id| lag.get(*id).is_none_or(|t| now.duration_since(*t) <= self.cfg.lease_timeout))
             .filter(|id| serving.get(*id).and_then(|(_, until)| *until).is_none_or(|u| now >= u))
+            .filter(|id| {
+                let (r, since) = moved[*id];
+                r >= top || now.duration_since(since) <= self.cfg.lease_timeout
+            })
             .cloned()
             .collect();
         if ok.is_empty() {
@@ -838,20 +858,6 @@ impl QuasarBackend {
         if m.get(id).is_some_and(|e| e.0 != 0) {
             m.remove(id);
         }
-    }
-
-    fn lagging(&self) -> Vec<String> {
-        let now = Instant::now();
-        let mut v: Vec<String> = self
-            .lag
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, t)| now.duration_since(**t) > self.cfg.lease_timeout)
-            .map(|(id, _)| id.clone())
-            .collect();
-        v.sort();
-        v
     }
 
     /// Records why this node could not become a synced writer, so the reason is
@@ -1117,7 +1123,8 @@ impl QuasarBackend {
                     let ahead = ps.revision > cur_rev
                         || (ps.revision == cur_rev
                             && ps.term > st.term
-                            && ps.last_entry_term != cur_last_term);
+                            && ps.last_entry_term != cur_last_term
+                            && self.tail_supported(&st, ps, now));
                     if ahead
                         && best.as_ref().is_none_or(|b| {
                             ps.revision > b.revision
@@ -1257,6 +1264,19 @@ impl QuasarBackend {
 
         if !resp.entries.is_empty() {
             if let Err(commit_err) = self.store.commit_records_async(resp.entries).await {
+                // Replacing the whole state with a peer's is only safe when a
+                // majority holds that peer's tail.
+                let backed = {
+                    let st = self.state.read().unwrap();
+                    let now = Instant::now();
+                    st.alive
+                        .values()
+                        .find(|q| q.addr == peer_addr)
+                        .is_some_and(|q| self.tail_supported(&st, q, now))
+                };
+                if !backed {
+                    return Err(commit_err);
+                }
                 let snap_req = SyncReq {
                     from_rev: local_rev,
                     force_snapshot: true,
@@ -1326,7 +1346,8 @@ impl QuasarBackend {
                     let ahead = ps.revision > local_rev
                         || (ps.revision == local_rev
                             && ps.term > st.term
-                            && ps.last_entry_term != local_last_term);
+                            && ps.last_entry_term != local_last_term
+                            && self.tail_supported(&st, ps, now));
                     if ahead
                         && best.as_ref().is_none_or(|(b, _)| {
                             ps.revision > b.revision
@@ -1481,6 +1502,16 @@ impl QuasarBackend {
         let res = async {
             self.replicate_cft_records(term, prev_rev, prev_term, records.clone())
                 .await?;
+            // A rival's append can land between this batch being prepared and
+            // being committed here (an append that passed its claim check
+            // before ours was set finishes under `sync_mu`). Commit only if the
+            // store is still where the batch was prepared; otherwise the
+            // revisions now hold another writer's entries and this batch must
+            // not be acknowledged.
+            let _sync = self.sync_mu.lock().await;
+            if self.store.current_revision() != prev_rev {
+                return Err(BackendError::NoLeader);
+            }
             self.store.commit_records_async(records).await
         }
         .await;
@@ -3544,7 +3575,6 @@ impl StorageBackend for Arc<QuasarBackend> {
             db_size: self.store.db_size(),
             last_sync_error: self.sync_error.lock().unwrap().clone(),
             sync_failures: self.sync_failures.load(Ordering::Relaxed),
-            lagging: self.lagging(),
         }
     }
 }

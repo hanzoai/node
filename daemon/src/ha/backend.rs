@@ -109,8 +109,6 @@ pub struct BackendStatus {
     pub last_sync_error: String,
     /// How many times it failed since start.
     pub sync_failures: u64,
-    /// Members the group will not elect writer because they stay behind.
-    pub lagging: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
