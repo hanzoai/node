@@ -61,9 +61,15 @@ pub mod run;
 pub mod spec;
 pub mod validators;
 pub mod vm;
+pub mod vm_abi;
+pub mod vm_wasm;
 pub mod wire;
+pub mod wire_v2;
 
-pub use engine::{Engine, Event, Step};
+pub use engine::{
+    aggregate_bls_signature, verify_cert_bls_aggregate_weighted, Engine, Event, Step, VoteBinding,
+    VoteBindingPolicy,
+};
 pub use gate::Gate;
 pub use held::Held;
 pub use host::{Config, Host};

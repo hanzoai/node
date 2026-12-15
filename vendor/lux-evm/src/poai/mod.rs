@@ -35,6 +35,7 @@ pub const CONFIG_KEY: &str = "aiMiningConfig";
 /// The first four bytes of calldata, read as a big-endian `u32`.
 pub mod selector {
     pub const VERIFY_MLDSA: u32 = 0x0100_0000;
+    pub const COMPUTE_WORK_ID: u32 = 0x0600_0000;
     pub const MINT: u32 = 0x0700_0000;
     pub const CLAIMED: u32 = 0x0900_0000;
     pub const PARAMS: u32 = 0x0a00_0000;

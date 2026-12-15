@@ -86,35 +86,40 @@ impl Default for Client {
     }
 }
 
-/// This peer's TLS identity: a self-signed ECDSA P-256 certificate, and the key
-/// that signs both the TLS handshake and the signed IP.
+/// This peer's TLS identity: a self-signed ECDSA P-256 certificate, the key
+/// that signs both the TLS handshake and the signed IP, and the persistent
+/// ML-DSA-65 identity proven in `PQHandshake V2`.
 pub struct Staking {
     key: p256::ecdsa::SigningKey,
     der: Vec<u8>,
     pkcs8: Vec<u8>,
+    pq: crate::pq::Identity,
 }
 
 impl Staking {
     /// Load the staking identity in `dir`, or make one and keep it.
     ///
-    /// KEPT, because the node id is a function of the certificate: a node that
-    /// regenerated its certificate would be a different validator on every
-    /// restart, and a genesis naming it would name somebody who no longer
-    /// exists.
+    /// KEPT, because the node id is a function of the certificate (and, on
+    /// strict-PQ chains, the ML-DSA-65 key): a node that regenerated its keys
+    /// would be a different validator on every restart, and a genesis naming it
+    /// would name somebody who no longer exists.
     pub fn open(dir: impl AsRef<std::path::Path>) -> Result<Self, Error> {
         let dir = dir.as_ref();
         let der = dir.join("staker.der");
         let key = dir.join("staker.key");
+        let pq_path = dir.join("mldsa.seed");
+        let pq = crate::pq::Identity::open(&pq_path)
+            .map_err(|e| Error::Identity(format!("pq identity: {e}")))?;
         match (std::fs::read(&der), std::fs::read(&key)) {
             (Ok(der), Ok(pkcs8)) => {
                 use p256::pkcs8::DecodePrivateKey;
                 let signing = p256::SecretKey::from_pkcs8_der(&pkcs8)
                     .map(p256::ecdsa::SigningKey::from)
                     .map_err(|e| Error::Identity(format!("the staking key is not P-256: {e}")))?;
-                Ok(Self { key: signing, der, pkcs8 })
+                Ok(Self { key: signing, der, pkcs8, pq })
             }
             _ => {
-                let fresh = Self::generate()?;
+                let fresh = Self::generate_with_pq(pq)?;
                 std::fs::create_dir_all(dir).map_err(|e| Error::Identity(e.to_string()))?;
                 std::fs::write(&der, &fresh.der).map_err(|e| Error::Identity(e.to_string()))?;
                 crate::pq::write_private(&key, &fresh.pkcs8)
@@ -141,6 +146,16 @@ impl Staking {
         format!("NodeID-{}", cb58(&self.node_id()))
     }
 
+    /// This peer's persistent ML-DSA-65 identity for `PQHandshake V2`.
+    pub fn pq_identity(&self) -> &crate::pq::Identity {
+        &self.pq
+    }
+
+    /// How the ML-DSA-65-derived node id is written down: `NodeID-<cb58>`.
+    pub fn pq_node_name(&self) -> String {
+        format!("NodeID-{}", cb58(&self.pq.node()))
+    }
+
     /// A fresh staking identity.
     ///
     /// P-256 because that is the only elliptic curve `ValidateCertificate`
@@ -148,6 +163,12 @@ impl Staking {
     /// `ErrCurveMismatch` after the TLS handshake has already succeeded, which
     /// is a confusing way to fail.
     pub fn generate() -> Result<Self, Error> {
+        let pq = crate::pq::Identity::generate()
+            .map_err(|e| Error::Identity(format!("pq identity: {e}")))?;
+        Self::generate_with_pq(pq)
+    }
+
+    fn generate_with_pq(pq: crate::pq::Identity) -> Result<Self, Error> {
         let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
             .map_err(|e| Error::Identity(e.to_string()))?;
         let pkcs8 = pair.serialize_der();
@@ -162,7 +183,7 @@ impl Staking {
             .map_err(|e| Error::Identity(e.to_string()))?;
         params.distinguished_name = rcgen::DistinguishedName::new();
         let cert = params.self_signed(&pair).map_err(|e| Error::Identity(e.to_string()))?;
-        Ok(Self { key, der: cert.der().to_vec(), pkcs8 })
+        Ok(Self { key, der: cert.der().to_vec(), pkcs8, pq })
     }
 
     pub fn certificate(&self) -> &[u8] {
@@ -243,6 +264,7 @@ pub struct Ballot {
     pub key: SecretKey,
     pub chain: [u8; 32],
     pub set_root: [u8; 32],
+    pub binding: crate::engine::VoteBindingPolicy,
 }
 
 /// The bytes every signature over a peer's address covers.
@@ -362,9 +384,23 @@ pub struct Join {
 /// the bytes under it.
 pub type Heard = (Vec<u8>, u8, [u8; 32], Vec<u8>);
 
+/// Canonical security profile for `network_id`.
+///
+/// Mainnet (1), testnet (2), devnet (3 — since `genesis v1.16.27` `8dcc494`),
+/// and localnet (1337) all enforce `Profile::STRICT_PQ`.
+pub fn profile_of(_network_id: u32) -> crate::pq::Profile {
+    crate::pq::Profile::STRICT_PQ
+}
+
 pub struct Peer {
     conn: rustls::ClientConnection,
     sock: TcpStream,
+    /// This validator's active link NodeID: ML-DSA-65-derived once
+    /// `PQHandshake V2` succeeds, or the TLS-cert hash160 on permissive links.
+    pub node_id: NodeId,
+    /// The remote peer's verified ML-DSA-65-derived link NodeID adopted from
+    /// `session.peer` after `PQHandshake V2`. `None` on permissive links.
+    pub peer_node_id: Option<NodeId>,
     /// The chains this peer will answer consensus polls for, and the block it
     /// considers each one's tip. A chain that is not here is one this peer
     /// stays silent about.
@@ -448,7 +484,7 @@ impl Peer {
         bls: &SecretKey,
         me: &Join,
     ) -> Result<Self, Error> {
-        let mut peer = Self::connect(at, staking)?;
+        let mut peer = Self::connect_with_profile(at, staking, profile_of(me.network))?;
         peer.send_handshake(staking, bls, me)?;
         // Both sides send a handshake unprompted, so theirs may already be in
         // the buffer. Drive until they acknowledge or hang up.
@@ -456,19 +492,31 @@ impl Peer {
         Ok(peer)
     }
 
-    /// TCP and TLS only. Separate from the handshake so a caller can measure
-    /// exactly which layer refused it.
+    /// TCP, TLS 1.3 (`X25519MLKEM768`), and — on strict-PQ links — `PQHandshake V2`
+    /// bound to the RFC 5705 TLS exporter (`"EXPERIMENTAL lux pq handshake v2"`).
     pub fn connect(at: SocketAddr, staking: &Staking) -> Result<Self, Error> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        // The one group luxd offers. Named rather than left to the default so
-        // that a provider whose default drifts fails here, loudly, instead of
-        // at a handshake nobody can explain.
-        if !provider.kx_groups.iter().any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768) {
+        Self::connect_with_profile(at, staking, crate::pq::Profile::STRICT_PQ)
+    }
+
+    /// Connect under an explicit security profile (`STRICT_PQ` / `FIPS` run
+    /// `PQHandshake V2` over TLS 1.3 and adopt `session.peer` as link `NodeId`;
+    /// `PERMISSIVE` runs bare TLS 1.3).
+    pub fn connect_with_profile(
+        at: SocketAddr,
+        staking: &Staking,
+        profile: crate::pq::Profile,
+    ) -> Result<Self, Error> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        // Pin the single hybrid group luxd mandates (`CurvePreferences: [X25519MLKEM768]`)
+        // so TLS 1.3 never falls back to classical X25519 even if a peer offers it.
+        provider.kx_groups.retain(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
+        if provider.kx_groups.is_empty() {
             return Err(Error::Tls(
                 "this build cannot offer X25519MLKEM768, which is the only group luxd accepts"
                     .into(),
             ));
         }
+        let provider = Arc::new(provider);
 
         let chain = vec![rustls::pki_types::CertificateDer::from(staking.certificate().to_vec())];
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(staking.pkcs8.clone());
@@ -484,16 +532,46 @@ impl Peer {
 
         let name = rustls::pki_types::ServerName::try_from("lux")
             .map_err(|e| Error::Tls(e.to_string()))?;
-        let conn = rustls::ClientConnection::new(Arc::new(cfg), name)
+        let mut conn = rustls::ClientConnection::new(Arc::new(cfg), name)
             .map_err(|e| Error::Tls(e.to_string()))?;
-        let sock = TcpStream::connect_timeout(&at, TIMEOUT)?;
+        let mut sock = TcpStream::connect_timeout(&at, TIMEOUT)?;
         sock.set_read_timeout(Some(TIMEOUT))?;
         sock.set_write_timeout(Some(TIMEOUT))?;
         sock.set_nodelay(true)?;
 
+        // Complete the TLS 1.3 handshake before exporting RFC 5705 keying
+        // material or writing any application-layer frame.
+        while conn.is_handshaking() {
+            conn.complete_io(&mut sock)?;
+        }
+
+        let (node_id, peer_node_id) = if profile.is_strict() {
+            let mut ch = [0u8; crate::pq::TLS_EXPORTER_LEN];
+            conn.export_keying_material(&mut ch, crate::pq::TLS_EXPORTER_LABEL, None)
+                .map_err(|e| Error::Tls(format!("export TLS channel binding: {e}")))?;
+            let mut pq_cfg = crate::pq::Config::strict_pq().with_channel(ch.to_vec());
+            pq_cfg.profile = profile;
+            let session = {
+                let mut stream = rustls::Stream::new(&mut conn, &mut sock);
+                crate::pq::greet(
+                    &mut stream,
+                    &pq_cfg,
+                    staking.pq_identity(),
+                    crate::pq::Role::Initiator,
+                    None,
+                )
+                .map_err(|e| Error::Identity(format!("PQ handshake v2: {e}")))?
+            };
+            (staking.pq_identity().node(), Some(session.peer))
+        } else {
+            (staking.node_id(), None)
+        };
+
         Ok(Self {
             conn,
             sock,
+            node_id,
+            peer_node_id,
             tracked: Vec::new(),
             polled: Vec::new(),
             queried: Vec::new(),
@@ -598,7 +676,9 @@ impl Peer {
             parent_id: header.header.parent_hash.0,
             canonical_id: canonical,
             parent_canonical_id: header.header.parent_hash.0,
-            execution_state_root: [0u8; 32],
+            execution_state_root: ballot
+                .binding
+                .effective_state_root(height, header.header.state_root.0),
             payload_root: [0u8; 32],
             validator_set_root: ballot.set_root,
         };
@@ -1264,6 +1344,138 @@ mod tests {
         assert_eq!(r.bytes().map(<[u8]>::len), Some(96), "a compressed BLS signature");
         assert_eq!(r.bool(), Some(true), "all chains");
         assert!(!r.more(), "the legacy shape ends here");
+    }
+
+    #[test]
+    fn profile_of_enforces_strict_pq_including_devnet_3() {
+        assert_eq!(profile_of(1), crate::pq::Profile::STRICT_PQ);
+        assert_eq!(profile_of(2), crate::pq::Profile::STRICT_PQ);
+        assert_eq!(profile_of(3), crate::pq::Profile::STRICT_PQ);
+        assert_eq!(profile_of(1337), crate::pq::Profile::STRICT_PQ);
+    }
+
+    #[derive(Debug)]
+    struct AcceptAnyClientCert(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            &[]
+        }
+        fn verify_client_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+            Ok(rustls::server::danger::ClientCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    fn test_tls_server_config(staking: &Staking) -> Arc<rustls::ServerConfig> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups.retain(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
+        let provider = Arc::new(provider);
+        let verifier = Arc::new(AcceptAnyClientCert(provider.clone()));
+        let chain = vec![rustls::pki_types::CertificateDer::from(staking.certificate().to_vec())];
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(staking.pkcs8.clone());
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("tls 1.3")
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(chain, key.into())
+                .expect("server cert"),
+        )
+    }
+
+    #[test]
+    fn peer_connect_runs_tls13_exporter_bound_pq_handshake_v2_and_adopts_peer_node_id() {
+        let server_staking = Staking::generate().expect("server staking");
+        let client_staking = Staking::generate().expect("client staking");
+        let expected_server_node = server_staking.pq_identity().node();
+        let expected_client_node = client_staking.pq_identity().node();
+        let server_cfg = test_tls_server_config(&server_staking);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut conn = rustls::ServerConnection::new(server_cfg).expect("server conn");
+            while conn.is_handshaking() {
+                conn.complete_io(&mut sock).expect("server tls handshake");
+            }
+            let mut ch = [0u8; crate::pq::TLS_EXPORTER_LEN];
+            conn.export_keying_material(&mut ch, crate::pq::TLS_EXPORTER_LABEL, None)
+                .expect("server exporter");
+            let cfg = crate::pq::Config::strict_pq().with_channel(ch.to_vec());
+            let mut stream = rustls::Stream::new(&mut conn, &mut sock);
+            crate::pq::greet(
+                &mut stream,
+                &cfg,
+                server_staking.pq_identity(),
+                crate::pq::Role::Responder,
+                None,
+            )
+            .expect("server pq v2 handshake")
+        });
+
+        let peer = Peer::connect(addr, &client_staking).expect("client connect + pq v2");
+        let server_session = server_thread.join().expect("server thread");
+
+        assert_eq!(peer.group(), Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(peer.peer_node_id, Some(expected_server_node));
+        assert_eq!(peer.node_id, expected_client_node);
+        assert_eq!(server_session.peer, expected_client_node);
+    }
+
+    #[test]
+    fn peer_connect_refuses_mismatched_tls_channel_binding() {
+        let server_staking = Staking::generate().expect("server staking");
+        let client_staking = Staking::generate().expect("client staking");
+        let server_cfg = test_tls_server_config(&server_staking);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut conn = rustls::ServerConnection::new(server_cfg).expect("server conn");
+            while conn.is_handshaking() {
+                conn.complete_io(&mut sock).expect("server tls handshake");
+            }
+            let cfg = crate::pq::Config::strict_pq()
+                .with_channel(vec![0xFFu8; crate::pq::TLS_EXPORTER_LEN]);
+            let mut stream = rustls::Stream::new(&mut conn, &mut sock);
+            crate::pq::greet(
+                &mut stream,
+                &cfg,
+                server_staking.pq_identity(),
+                crate::pq::Role::Responder,
+                None,
+            )
+        });
+
+        let client_res = Peer::connect(addr, &client_staking);
+        assert!(client_res.is_err(), "client must fail when server refuses mismatched channel");
+        assert!(matches!(server_thread.join().expect("server"), Err(crate::pq::Error::Unproven)));
     }
 }
 

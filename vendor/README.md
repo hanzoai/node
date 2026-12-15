@@ -3,8 +3,8 @@
 These are exact tagged snapshots used by `hanzo-chain` and `hanzod`. They are
 vendored so CI does not need credentials for the private `lux-rs` GitHub repos.
 
-- `lux-node` — v0.2.12 + LP-10603 PoP KAT & 9-env `NetworkRegistry`, commit `b53fe3b72be61eb32a4afe438130545c8407f153`
-- `lux-evm` — v0.1.13 (PoAI v2 + ML-DSA verify `0x012202` + precompile v0.19.35), commit `3515b4ed84428c15b7b667f0dd874fad94d38495`
+- `lux-node` — PQHandshake V2 (0x02) + TLS 1.3 exporter binding + LP-10603 PoP KAT & 9-env `NetworkRegistry`, commit `64946dc90248597df0e4677b43d7506f148c2267`
+- `lux-evm` — LP-10600 precompile parity (`mlkemConfig`, `xwingConfig`, legacy `aiMining` `computeWorkId`, PoAI v2, ML-DSA verify `0x012202`), commit `c5ba28f437a32b780290c39b760685febb7b4413`
 
 Both are mirrored at the same tags on `git.hanzo.ai` under `lux-rs/`. Refresh
 from the forge mirror, not from GitHub.

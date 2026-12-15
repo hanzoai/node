@@ -84,9 +84,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use blst::min_pk::SecretKey;
-use lux_consensus::cert::{NodeId, QuorumCert, ValidatorSet};
-use lux_consensus::finality::{canonical_vote_message, Finality, Position, EMPTY};
+use blst::min_pk::{AggregateSignature, PublicKey, SecretKey, Signature};
+use blst::BLST_ERROR;
+use lux_consensus::cert::{NodeId, QuorumCert, ValidatorSet, DST};
+use lux_consensus::finality::{
+    canonical_vote_message, half_stake_floor, signer_floor, two_thirds_stake_floor, Finality,
+    Position, EMPTY, QC_FINALITY, QUORUM_CERT_VERSION,
+};
 use lux_consensus::vote::{SignedVote, VoteTransport as _};
 use lux_consensus::Tally;
 use sha2::{Digest, Sha256};
@@ -287,6 +291,217 @@ struct Instance {
     attempts: u32,
 }
 
+/// Whether consensus votes bind `execution_state_root` to the VM's
+/// post-execution state root (`Executed`) or leave it zeroed (`Transport`)
+/// for wire compatibility with existing Go/proposervm mainnets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoteBinding {
+    /// Leave `execution_state_root` as `[0u8; 32]`, matching existing Go
+    /// proposervm networks.
+    Transport,
+    /// Populate `execution_state_root` with the VM's post-execution state root.
+    Executed,
+}
+
+impl VoteBinding {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "transport" => Ok(Self::Transport),
+            "executed" => Ok(Self::Executed),
+            other => Err(format!(
+                "unknown vote binding {other:?} (expected \"transport\" or \"executed\")"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Transport => "transport",
+            Self::Executed => "executed",
+        }
+    }
+}
+
+/// Height-aware vote binding policy.
+///
+/// Precedence:
+/// 1. `mode == VoteBinding::Executed` -> `Executed` at all heights.
+/// 2. `executed_at_height == Some(h)` and `height >= h` -> `Executed`.
+/// 3. Otherwise -> `Transport`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoteBindingPolicy {
+    pub mode: VoteBinding,
+    pub executed_at_height: Option<u64>,
+}
+
+impl VoteBindingPolicy {
+    pub const fn transport() -> Self {
+        Self { mode: VoteBinding::Transport, executed_at_height: None }
+    }
+
+    pub const fn executed() -> Self {
+        Self { mode: VoteBinding::Executed, executed_at_height: None }
+    }
+
+    pub const fn upgrade_gated(activation_height: u64) -> Self {
+        Self { mode: VoteBinding::Transport, executed_at_height: Some(activation_height) }
+    }
+
+    pub const fn effective(self, height: u64) -> VoteBinding {
+        match self.mode {
+            VoteBinding::Executed => VoteBinding::Executed,
+            VoteBinding::Transport => match self.executed_at_height {
+                Some(h) if height >= h => VoteBinding::Executed,
+                _ => VoteBinding::Transport,
+            },
+        }
+    }
+
+    pub const fn effective_state_root(self, height: u64, executed_root: Id) -> Id {
+        match self.effective(height) {
+            VoteBinding::Executed => executed_root,
+            VoteBinding::Transport => EMPTY,
+        }
+    }
+
+    pub fn normalize_position(self, mut pos: Position) -> Position {
+        pos.execution_state_root = self.effective_state_root(pos.height, pos.execution_state_root);
+        pos
+    }
+}
+
+/// Aggregate a certificate's per-voter compressed 96-byte BLS12-381 G2
+/// signatures into one canonical 96-byte aggregate signature.
+pub fn aggregate_bls_signature(cert: &QuorumCert) -> Result<[u8; 96], String> {
+    if cert.votes.is_empty() {
+        return Err("quorum cert has no votes".into());
+    }
+    let mut sigs = Vec::with_capacity(cert.votes.len());
+    for (i, v) in cert.votes.iter().enumerate() {
+        let s = Signature::from_bytes(&v.signature)
+            .map_err(|e| format!("vote {i}: invalid BLS signature: {e:?}"))?;
+        sigs.push(s);
+    }
+    let refs: Vec<&Signature> = sigs.iter().collect();
+    let agg = AggregateSignature::aggregate(&refs, true)
+        .map_err(|e| format!("BLS aggregate signatures failed: {e:?}"))?;
+    Ok(agg.to_signature().compress())
+}
+
+/// Verify a `QuorumCert` using canonical BLS12-381 aggregate verification
+/// (`BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_`) with chain-scoped domain
+/// binding, derived signer floor, minimum BFT committee (`n >= 4` for Quasar),
+/// and strict `> 2/3` signer stake supermajority (or `> 1/2` for Nova).
+pub fn verify_cert_bls_aggregate_weighted(
+    cert: &QuorumCert,
+    expected_chain_id: Id,
+    committee: &Committee,
+    agg_sig_bytes: Option<&[u8; 96]>,
+) -> Result<(), String> {
+    if cert.position.chain_id != expected_chain_id {
+        return Err("quorum cert chain_id mismatch".into());
+    }
+    if cert.version != QUORUM_CERT_VERSION {
+        return Err(format!("quorum cert version {} != {}", cert.version, QUORUM_CERT_VERSION));
+    }
+    if cert.qc_type != QC_FINALITY {
+        return Err(format!("quorum cert type {} != {}", cert.qc_type, QC_FINALITY));
+    }
+    if cert.tier != Finality::Nova && cert.tier != Finality::Quasar {
+        return Err(format!("unknown quorum cert tier {:?}", cert.tier));
+    }
+    if cert.threshold == 0 {
+        return Err("quorum cert threshold is zero".into());
+    }
+    if cert.votes.is_empty() {
+        return Err("quorum cert has no votes".into());
+    }
+
+    // Ensure every committee member's key/PoP is admissible before using keys.
+    let _ = committee.set()?;
+
+    let mut by_node: BTreeMap<NodeId, (u64, PublicKey)> = BTreeMap::new();
+    let mut signer_stake: u64 = 0;
+    for m in committee.members() {
+        let pk = PublicKey::from_bytes(&m.key)
+            .map_err(|e| format!("invalid committee BLS key: {e:?}"))?;
+        signer_stake = signer_stake.checked_add(m.weight).ok_or("committee stake overflow")?;
+        by_node.insert(m.node, (m.weight, pk));
+    }
+    let n = by_node.len() as i64;
+    if n < 1 || signer_stake == 0 {
+        return Err("unresolved validator set".into());
+    }
+    let derived = signer_floor(cert.tier, n);
+    if derived <= 0 || i64::from(cert.threshold) != derived {
+        return Err(format!(
+            "quorum cert threshold {} != derived floor {} for n={n}",
+            cert.threshold, derived
+        ));
+    }
+
+    let mut pks: Vec<PublicKey> = Vec::with_capacity(cert.votes.len());
+    let mut voted_stake: u64 = 0;
+    let mut prev: Option<NodeId> = None;
+    for (i, v) in cert.votes.iter().enumerate() {
+        if let Some(p) = prev {
+            if v.node_id <= p {
+                return Err(format!("vote {i}: voter node_ids not strictly increasing"));
+            }
+        }
+        prev = Some(v.node_id);
+        if !v.accept {
+            return Err(format!("vote {i}: non-accept vote in finality cert"));
+        }
+        let Some((w, pk)) = by_node.get(&v.node_id) else {
+            return Err(format!("vote {i}: unknown validator"));
+        };
+        voted_stake = voted_stake.checked_add(*w).ok_or("voted stake overflow")?;
+        pks.push(*pk);
+    }
+
+    let voters = cert.votes.len() as u32;
+    if voters < cert.threshold {
+        return Err(format!("distinct voters {voters} < threshold {}", cert.threshold));
+    }
+
+    match cert.tier {
+        Finality::Nova => {
+            if voted_stake <= half_stake_floor(signer_stake) {
+                return Err(format!("nova voted stake {voted_stake} <= half of {signer_stake}"));
+            }
+        }
+        Finality::Quasar => {
+            if n < 4 {
+                return Err(format!("quasar requires at least 4 signers, got {n}"));
+            }
+            if voted_stake <= two_thirds_stake_floor(signer_stake) {
+                return Err(format!(
+                    "quasar voted stake {voted_stake} <= two-thirds of {signer_stake}"
+                ));
+            }
+        }
+        _ => return Err("unknown quorum cert tier".into()),
+    }
+
+    let owned_agg;
+    let agg_bytes = match agg_sig_bytes {
+        Some(b) => b,
+        None => {
+            owned_agg = aggregate_bls_signature(cert)?;
+            &owned_agg
+        }
+    };
+    let agg_sig = Signature::from_bytes(agg_bytes)
+        .map_err(|e| format!("invalid aggregate BLS signature: {e:?}"))?;
+    let pk_refs: Vec<&PublicKey> = pks.iter().collect();
+    let msg = cert.message();
+    if agg_sig.fast_aggregate_verify(true, &msg, DST, &pk_refs) != BLST_ERROR::BLST_SUCCESS {
+        return Err("BLS12-381 aggregate signature verification failed".into());
+    }
+    Ok(())
+}
+
 /// A validator driving one chain.
 ///
 /// Every member of a committee weighs one ([`Committee::read`]), so counting
@@ -303,6 +518,8 @@ pub struct Engine {
     chain: Id,
     /// A commitment to the validator set that produced a vote.
     set_root: Id,
+    /// Vote binding policy controlling `Position::execution_state_root`.
+    vote_binding: VoteBindingPolicy,
     /// Who proposes at each height and slot.
     windower: Windower,
     /// A slot's length on this validator's clock.
@@ -355,6 +572,7 @@ impl Engine {
             epoch,
             chain,
             set_root: committee.root(),
+            vote_binding: VoteBindingPolicy::executed(),
             windower: Windower::new(&chain, &weights)?,
             window: WINDOW,
             gate: Arc::new(Gate::memory()),
@@ -368,6 +586,17 @@ impl Engine {
             asked: None,
             looked: None,
         })
+    }
+
+    /// Set the explicit vote binding policy (`Transport`, `Executed`, or
+    /// upgrade-gated at an activation height).
+    pub fn with_vote_binding(mut self, policy: VoteBindingPolicy) -> Self {
+        self.vote_binding = policy;
+        self
+    }
+
+    pub fn vote_binding(&self) -> VoteBindingPolicy {
+        self.vote_binding
     }
 
     /// Keep the certificate of every block this node accepts in `ledger`,
@@ -479,7 +708,9 @@ impl Engine {
             // wrapper the two are the same value.
             canonical_id: block.id(),
             parent_canonical_id: block.parent(),
-            execution_state_root: block.state_root(),
+            execution_state_root: self
+                .vote_binding
+                .effective_state_root(block.height(), block.state_root()),
             payload_root: block.payload_root(),
             validator_set_root: self.set_root,
         }

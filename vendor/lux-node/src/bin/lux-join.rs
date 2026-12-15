@@ -465,6 +465,7 @@ fn daemon(args: &[String]) -> ExitCode {
     }
 
     println!("lux-join validator {}", staking.node_name());
+    println!("  pq identity   {}", staking.pq_node_name());
     println!("  luxd mesh     {at}");
     println!("  luxd rpc      {rpc}");
     println!("  chain         {}", alloy_primitives::hex::encode(chain));
@@ -528,12 +529,14 @@ fn serve(
         }
     };
 
-    let mut peer = Peer::connect(at, staking).map_err(|e| e.to_string())?;
+    let mut peer = Peer::connect_with_profile(at, staking, lux_node::luxd::profile_of(network))
+        .map_err(|e| e.to_string())?;
     peer.votes_with(lux_node::luxd::Ballot {
-        node: staking.node_id(),
+        node: peer.node_id,
         key: bls.clone(),
         chain,
         set_root,
+        binding: lux_node::VoteBindingPolicy::transport(),
     });
     peer.track(chain, tip);
 

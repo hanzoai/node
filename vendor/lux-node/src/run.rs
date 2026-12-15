@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
 
-use crate::engine::{self, Committee, Engine, Event, Peers};
+use crate::engine::{self, Committee, Engine, Event, Peers, VoteBinding, VoteBindingPolicy};
 use crate::evm::Evm;
 use crate::gate::Gate;
 use crate::held::Held;
@@ -146,6 +146,10 @@ pub fn usage(spec: &Spec) -> String {
   --produce <ms>       a proposer's window is {WINDOWS} of these; every validator
                        of a network runs the same one  (default {PRODUCE})
   --archive <url>      ask this http:// node for what this one does not hold
+  --vote-binding <transport|executed>
+                       vote execution_state_root binding mode (default executed)
+  --executed-binding-height <H>
+                       upgrade height at which binding transitions transport->executed
   --import-chain-data <file>
                        import an RLP export at startup, before consensus
   --publish            print this validator's committee line, and exit
@@ -204,6 +208,8 @@ pub struct Flags {
     pub produce: Option<Duration>,
     pub archive: Option<String>,
     pub import: Option<PathBuf>,
+    pub vote_binding: Option<VoteBinding>,
+    pub executed_binding_height: Option<u64>,
 }
 
 impl Command {
@@ -251,6 +257,8 @@ impl Command {
                 | "--plugin-id"
                 | "--produce"
                 | "--archive"
+                | "--vote-binding"
+                | "--executed-binding-height"
                 | "--import-chain-data" => value()?.clone(),
                 other => return Err(format!("{other} is not a flag; --help lists them")),
             };
@@ -285,6 +293,16 @@ impl Command {
                     flags.produce = Some(Duration::from_millis(ms));
                 }
                 "--archive" => flags.archive = Some(v),
+                "--vote-binding" => {
+                    flags.vote_binding =
+                        Some(VoteBinding::parse(&v).map_err(|e| format!("{name}: {e}"))?);
+                }
+                "--executed-binding-height" => {
+                    let h: u64 = v
+                        .parse()
+                        .map_err(|_| format!("{name}: {v} is not a non-negative integer"))?;
+                    flags.executed_binding_height = Some(h);
+                }
                 _ => flags.import = Some(v.into()),
             }
         }
@@ -542,7 +560,13 @@ impl Node {
                 aside.display()
             );
         }
+        let vote_binding = match (flags.vote_binding, flags.executed_binding_height) {
+            (Some(mode), h) => VoteBindingPolicy { mode, executed_at_height: h },
+            (None, Some(h)) => VoteBindingPolicy::upgrade_gated(h),
+            (None, None) => VoteBindingPolicy::executed(),
+        };
         let engine = Engine::new(me, keys.consensus.clone(), &committee, 1, on.chain)?
+            .with_vote_binding(vote_binding)
             .with_ledger(ledger.clone())
             .with_gate(gate.clone())
             .with_held(held)

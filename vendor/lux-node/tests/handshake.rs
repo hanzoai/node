@@ -24,8 +24,9 @@ use std::net::{TcpListener, TcpStream};
 
 use alloy_primitives::hex;
 use lux_node::pq::{
-    self, bind_aead_transcript, derive_aead_key, hash_transcript, name, verify, Config, Identity,
-    Init, Kem, Profile, Resp, Role, CONTEXT_INITIATOR, CONTEXT_RESPONDER,
+    self, bind_aead_transcript, channel_bound, derive_aead_key, hash_transcript, name, verify,
+    Config, Identity, Init, Kem, Profile, Resp, Role, CONTEXT_FINISH, CONTEXT_INITIATOR,
+    CONTEXT_RESPONDER, PROTOCOL_VERSION, TLS_EXPORTER_LABEL,
 };
 use ml_kem::{ml_kem_1024, ml_kem_768, Decapsulate, KeyExport};
 use serde_json::Value;
@@ -37,6 +38,7 @@ struct Vector {
     profile: Profile,
     chain: [u8; 32],
     kem: Kem,
+    channel: Vec<u8>,
     init_seed: [u8; 32],
     init_key: Vec<u8>,
     init_node: [u8; 20],
@@ -53,10 +55,12 @@ struct Vector {
     resp_prefix: Vec<u8>,
     resp_sig: Vec<u8>,
     resp_canonical: Vec<u8>,
+    finish_sig: Vec<u8>,
     shared: [u8; 32],
     transcript_hash: [u8; 48],
     aead_key: [u8; 32],
     legacy_sig: Vec<u8>,
+    v1_sig: Vec<u8>,
 }
 
 fn bytes(v: &Value, path: &[&str]) -> Vec<u8> {
@@ -79,8 +83,8 @@ fn byte(v: &Value, key: &str) -> u8 {
     v.get(key).and_then(Value::as_u64).unwrap_or_else(|| panic!("{key} is not a number")) as u8
 }
 
-/// The file, and the context it says the retired signatures were made under.
-fn load() -> (Vec<Vector>, Vec<u8>) {
+/// The file, and the retired contexts it carries for refusal proofs.
+fn load() -> (Vec<Vector>, Vec<u8>, Vec<u8>) {
     let raw = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/vectors/pq_handshake.json"
@@ -88,9 +92,6 @@ fn load() -> (Vec<Vector>, Vec<u8>) {
     .expect("the conformance vectors are part of the tree");
     let file: Value = serde_json::from_str(&raw).expect("the vector file is JSON");
 
-    // The file names the contexts it signed under, and this build has its own
-    // idea of them. If those two ever part, everything below would still pass
-    // while agreeing about nothing.
     assert_eq!(
         file["sigContextInitiator"].as_str().expect("initiator context"),
         std::str::from_utf8(CONTEXT_INITIATOR).expect("utf8")
@@ -99,7 +100,16 @@ fn load() -> (Vec<Vector>, Vec<u8>) {
         file["sigContextResponder"].as_str().expect("responder context"),
         std::str::from_utf8(CONTEXT_RESPONDER).expect("utf8")
     );
+    assert_eq!(
+        file["sigContextFinish"].as_str().expect("finish context"),
+        std::str::from_utf8(CONTEXT_FINISH).expect("utf8")
+    );
+    assert_eq!(
+        file["tlsExporterLabel"].as_str().expect("tls exporter label"),
+        std::str::from_utf8(TLS_EXPORTER_LABEL).expect("utf8")
+    );
     let legacy = file["legacyContext"].as_str().expect("legacy context").as_bytes().to_vec();
+    let v1_ctx = file["v1ContextInitiator"].as_str().expect("v1 context").as_bytes().to_vec();
 
     let vectors = file["vectors"]
         .as_array()
@@ -111,6 +121,7 @@ fn load() -> (Vec<Vector>, Vec<u8>) {
             profile: Profile(byte(v, "profile")),
             chain: fixed(v, &["chainId"]),
             kem: Kem(byte(v, "kemScheme")),
+            channel: bytes(v, &["channel"]),
             init_seed: fixed(v, &["init", "mldsaSeed"]),
             init_key: bytes(v, &["init", "mldsaPub"]),
             init_node: fixed(v, &["init", "nodeId"]),
@@ -127,10 +138,12 @@ fn load() -> (Vec<Vector>, Vec<u8>) {
             resp_prefix: bytes(v, &["resp", "transcriptPrefix"]),
             resp_sig: bytes(v, &["resp", "sig"]),
             resp_canonical: bytes(v, &["resp", "canonical"]),
+            finish_sig: bytes(v, &["finishSig"]),
             shared: fixed(v, &["sharedSecret"]),
             transcript_hash: fixed(v, &["transcriptHash"]),
             aead_key: fixed(v, &["aeadKey"]),
             legacy_sig: bytes(v, &["legacyContextSig"]),
+            v1_sig: bytes(v, &["v1ContextSig"]),
         })
         .collect::<Vec<_>>();
 
@@ -139,7 +152,7 @@ fn load() -> (Vec<Vector>, Vec<u8>) {
         "the file carries {} handshakes; twelve is the floor",
         vectors.len()
     );
-    (vectors, legacy)
+    (vectors, legacy, v1_ctx)
 }
 
 /// The INIT and RESP a vector describes, rebuilt from its parts.
@@ -219,13 +232,11 @@ impl Ephemeral {
 
 #[test]
 fn every_byte_the_go_node_produced_is_reproduced_here() {
-    let (vectors, _) = load();
+    let (vectors, _, _) = load();
     for v in &vectors {
         let at = &v.name;
+        assert_eq!(v.version, PROTOCOL_VERSION, "{at}: V2 protocol version");
 
-        // 1. The identities. A seed names a key, a key names a validator, and
-        //    the two implementations have to agree about both or nothing else
-        //    matters.
         let initiator = Identity::from_seed(&v.init_seed.into());
         assert_eq!(initiator.public(), v.init_key, "{at}: initiator key");
         assert_eq!(initiator.node(), v.init_node, "{at}: initiator name");
@@ -235,16 +246,15 @@ fn every_byte_the_go_node_produced_is_reproduced_here() {
         assert_eq!(responder.public(), v.resp_key, "{at}: responder key");
         assert_eq!(responder.node(), v.resp_node, "{at}: responder name");
 
-        // 2. The session keypair, from the same FIPS 203 seed.
         let (ephemeral, kem_key) = session_keypair(v);
         assert_eq!(kem_key, v.kem_key, "{at}: session key");
 
         let (init, resp) = messages(v);
 
-        // 3. What the initiator signs, what it signed, and what it sends.
         assert_eq!(init.prefix(), v.init_prefix, "{at}: INIT transcript prefix");
+        let init_bound = channel_bound(&init.prefix(), &v.channel);
         assert_eq!(
-            initiator.sign(&init.prefix(), CONTEXT_INITIATOR).expect("sign"),
+            initiator.sign(&init_bound, CONTEXT_INITIATOR).expect("sign"),
             v.init_sig,
             "{at}: INIT signature"
         );
@@ -254,21 +264,18 @@ fn every_byte_the_go_node_produced_is_reproduced_here() {
             init,
             "{at}: INIT reads back to what was written"
         );
-        verify(&v.init_key, &v.init_prefix, CONTEXT_INITIATOR, &v.init_sig)
+        verify(&v.init_key, &init_bound, CONTEXT_INITIATOR, &v.init_sig)
             .unwrap_or_else(|e| panic!("{at}: INIT signature does not verify: {e}"));
 
-        // 4. The encapsulation, both ways: the same ciphertext out of the same
-        //    randomness, and the same secret back out of the ciphertext.
         let (ct, ss) = ephemeral.encapsulate_deterministic(&v.encap_seed);
         assert_eq!(ct, v.kem_ciphertext, "{at}: ciphertext");
         assert_eq!(ss, v.shared, "{at}: encapsulated secret");
         assert_eq!(ephemeral.decapsulate(&v.kem_ciphertext), v.shared, "{at}: decapsulated secret");
 
-        // 5. The responder's half, which commits to the initiator's whole
-        //    message before it commits to its own fields.
         assert_eq!(resp.prefix(&init), v.resp_prefix, "{at}: RESP transcript prefix");
+        let resp_bound = channel_bound(&resp.prefix(&init), &v.channel);
         assert_eq!(
-            responder.sign(&resp.prefix(&init), CONTEXT_RESPONDER).expect("sign"),
+            responder.sign(&resp_bound, CONTEXT_RESPONDER).expect("sign"),
             v.resp_sig,
             "{at}: RESP signature"
         );
@@ -278,56 +285,80 @@ fn every_byte_the_go_node_produced_is_reproduced_here() {
             resp,
             "{at}: RESP reads back to what was written"
         );
-        verify(&v.resp_key, &v.resp_prefix, CONTEXT_RESPONDER, &v.resp_sig)
+        verify(&v.resp_key, &resp_bound, CONTEXT_RESPONDER, &v.resp_sig)
             .unwrap_or_else(|e| panic!("{at}: RESP signature does not verify: {e}"));
 
-        // 6. And the key the whole exchange exists to produce.
-        let hash = hash_transcript(&bind_aead_transcript(&init, &resp));
+        let bound = bind_aead_transcript(&init, &resp);
+        let finish_bound = channel_bound(&bound, &v.channel);
+        assert_eq!(
+            initiator.sign(&finish_bound, CONTEXT_FINISH).expect("finish sign"),
+            v.finish_sig,
+            "{at}: FINISH signature"
+        );
+        verify(&v.init_key, &finish_bound, CONTEXT_FINISH, &v.finish_sig)
+            .unwrap_or_else(|e| panic!("{at}: FINISH signature does not verify: {e}"));
+
+        let hash = hash_transcript(&bound);
         assert_eq!(hash, v.transcript_hash, "{at}: transcript commitment");
         assert_eq!(derive_aead_key(v.kem, &v.shared, &hash), v.aead_key, "{at}: session key");
     }
-    eprintln!("{} handshakes reproduced byte for byte", vectors.len());
+    eprintln!("{} V2 handshakes reproduced byte for byte", vectors.len());
 }
 
 #[test]
 fn a_signature_under_the_context_this_node_used_to_sign_with_is_refused() {
-    // The Rust node signed its transcript under "lux-validator-link-v1" before
-    // it spoke this protocol. The context is part of the message FIPS 204
-    // signs, so that signature is over different bytes — and every vector
-    // carries one, made by the same key over the same prefix, to prove it is
-    // refused rather than to assert it.
-    let (vectors, legacy) = load();
+    let (vectors, legacy, v1_ctx) = load();
     assert_eq!(legacy, b"lux-validator-link-v1");
+    assert_eq!(v1_ctx, b"NODE_PQ_HANDSHAKE_V1/initiator");
     for v in &vectors {
         let at = &v.name;
+        let init_bound = channel_bound(&v.init_prefix, &v.channel);
         assert!(
             matches!(
-                verify(&v.init_key, &v.init_prefix, CONTEXT_INITIATOR, &v.legacy_sig),
+                verify(&v.init_key, &init_bound, CONTEXT_INITIATOR, &v.legacy_sig),
                 Err(pq::Error::Unproven)
             ),
             "{at}: a signature under the old context was accepted"
         );
-        // It is a real signature — under the context it was made for.
-        verify(&v.init_key, &v.init_prefix, &legacy, &v.legacy_sig)
+        verify(&v.init_key, &init_bound, &legacy, &v.legacy_sig)
             .unwrap_or_else(|e| panic!("{at}: the legacy signature is not even valid: {e}"));
+
+        assert!(
+            matches!(
+                verify(&v.init_key, &init_bound, CONTEXT_INITIATOR, &v.v1_sig),
+                Err(pq::Error::Unproven)
+            ),
+            "{at}: a signature under the retired V1 context was accepted"
+        );
+        verify(&v.init_key, &init_bound, &v1_ctx, &v.v1_sig)
+            .unwrap_or_else(|e| panic!("{at}: the V1 signature is not even valid: {e}"));
     }
 }
 
 #[test]
 fn an_initiators_signature_is_not_a_responders() {
-    let (vectors, _) = load();
+    let (vectors, _, _) = load();
     for v in &vectors {
         let at = &v.name;
+        let init_bound = channel_bound(&v.init_prefix, &v.channel);
+        let resp_bound = channel_bound(&v.resp_prefix, &v.channel);
         assert!(
             matches!(
-                verify(&v.init_key, &v.init_prefix, CONTEXT_RESPONDER, &v.init_sig),
+                verify(&v.init_key, &init_bound, CONTEXT_RESPONDER, &v.init_sig),
                 Err(pq::Error::Unproven)
             ),
             "{at}: an initiator's signature passed as a responder's"
         );
         assert!(
             matches!(
-                verify(&v.resp_key, &v.resp_prefix, CONTEXT_INITIATOR, &v.resp_sig),
+                verify(&v.init_key, &init_bound, CONTEXT_FINISH, &v.init_sig),
+                Err(pq::Error::Unproven)
+            ),
+            "{at}: an initiator's INIT signature passed as FINISH"
+        );
+        assert!(
+            matches!(
+                verify(&v.resp_key, &resp_bound, CONTEXT_INITIATOR, &v.resp_sig),
                 Err(pq::Error::Unproven)
             ),
             "{at}: a responder's signature passed as an initiator's"
@@ -337,14 +368,13 @@ fn an_initiators_signature_is_not_a_responders() {
 
 #[test]
 fn one_byte_out_of_place_and_nothing_verifies() {
-    let (vectors, _) = load();
+    let (vectors, _, _) = load();
     for v in &vectors {
         let at = &v.name;
+        let init_bound = channel_bound(&v.init_prefix, &v.channel);
 
-        // A byte moved anywhere in what was signed: the fixed head, the
-        // identity key, the session key.
-        for at_byte in [0usize, 1, 2, 40, 55, 60, 1000, 2000, 3100, 3198] {
-            let mut tampered = v.init_prefix.clone();
+        for at_byte in [0usize, 1, 2, 40, 55, 60, 1000, 2000, 3100, 3198, init_bound.len() - 1] {
+            let mut tampered = init_bound.clone();
             tampered[at_byte] ^= 0x01;
             assert!(
                 matches!(
@@ -355,19 +385,15 @@ fn one_byte_out_of_place_and_nothing_verifies() {
             );
         }
 
-        // A byte moved in the signature itself.
         for at_byte in [0usize, 32, 1000, 3308] {
             let mut tampered = v.init_sig.clone();
             tampered[at_byte] ^= 0x01;
             assert!(
-                verify(&v.init_key, &v.init_prefix, CONTEXT_INITIATOR, &tampered).is_err(),
+                verify(&v.init_key, &init_bound, CONTEXT_INITIATOR, &tampered).is_err(),
                 "{at}: byte {at_byte} of the signature moved and it still verified"
             );
         }
 
-        // A byte moved in the bound transcript: a different commitment, and a
-        // different session key. This is the one that makes a downgrade fail
-        // closed instead of quietly succeeding.
         let (init, resp) = messages(v);
         let bound = bind_aead_transcript(&init, &resp);
         for at_byte in [0usize, 1, 6512, 12_000, bound.len() - 1] {
@@ -382,8 +408,6 @@ fn one_byte_out_of_place_and_nothing_verifies() {
             );
         }
 
-        // And a KEM secret that is off by one bit is a different key, even
-        // over the identical transcript.
         let mut other = v.shared;
         other[0] ^= 0x01;
         assert_ne!(
@@ -396,30 +420,25 @@ fn one_byte_out_of_place_and_nothing_verifies() {
 
 #[test]
 fn a_message_the_go_node_did_not_write_does_not_decode_as_one() {
-    let (vectors, _) = load();
+    let (vectors, _, _) = load();
     for v in &vectors {
         let at = &v.name;
 
-        // A scheme byte the reader did not offer stops the decode before any
-        // length in the message is trusted.
         let other = if v.kem == Kem::MLKEM768 { Kem::MLKEM1024 } else { Kem::MLKEM768 };
         assert!(
             matches!(Init::decode(&v.init_canonical, other), Err(pq::Error::KemScheme { .. })),
             "{at}: an INIT decoded under a scheme it does not name"
         );
 
-        // A tail nobody wrote.
         let mut trailing = v.init_canonical.clone();
         trailing.push(0);
         assert!(Init::decode(&trailing, v.kem).is_err(), "{at}: trailing bytes accepted");
 
-        // A message cut short.
         assert!(
             Init::decode(&v.init_canonical[..v.init_canonical.len() - 1], v.kem).is_err(),
             "{at}: a truncated INIT decoded"
         );
 
-        // A RESP is not an INIT, whatever the widths happen to be.
         let decoded = Init::decode(&v.resp_canonical, v.kem);
         assert!(
             decoded.is_err() || decoded.expect("checked").kem_key != v.kem_key,
@@ -430,11 +449,7 @@ fn a_message_the_go_node_did_not_write_does_not_decode_as_one() {
 
 #[test]
 fn this_node_answers_the_go_node_over_a_socket() {
-    // The whole responder path, driven by bytes the Go node wrote: its INIT
-    // goes on a real socket, this node's RESP comes back, and the far end
-    // decapsulates with the vector's own session secret. Both ends have to
-    // arrive at one key without ever having exchanged one.
-    let (vectors, _) = load();
+    let (vectors, _, _) = load();
     for v in &vectors {
         let at = &v.name;
         let cfg = Config {
@@ -442,8 +457,10 @@ fn this_node_answers_the_go_node_over_a_socket() {
             chain: v.chain,
             kem: v.kem,
             forbid_classical_kem: v.profile.is_strict(),
+            channel: v.channel.clone(),
         };
         let responder = Identity::from_seed(&v.resp_seed.into());
+        let initiator = Identity::from_seed(&v.init_seed.into());
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -461,25 +478,34 @@ fn this_node_answers_the_go_node_over_a_socket() {
         let mut body = vec![0u8; u32::from_be_bytes(header) as usize];
         wire.read_exact(&mut body).expect("RESP body");
 
-        let session = served
-            .join()
-            .expect("responder")
-            .unwrap_or_else(|e| panic!("{at}: this node refused the Go node's INIT: {e}"));
+        let (init, _) = messages(v);
+        let resp = Resp::decode(&body, v.kem).unwrap_or_else(|e| panic!("{at}: RESP: {e}"));
+        assert_eq!(resp.version, PROTOCOL_VERSION, "{at}: RESP version");
+        assert_eq!(resp.node, v.resp_node, "{at}: RESP names the wrong node");
+        assert_eq!(resp.kem, v.kem, "{at}: RESP answered with another scheme");
+        verify(
+            &resp.identity_key,
+            &channel_bound(&resp.prefix(&init), &v.channel),
+            CONTEXT_RESPONDER,
+            &resp.signature,
+        )
+        .unwrap_or_else(|e| panic!("{at}: this node's own RESP does not verify: {e}"));
+
+        let bound = bind_aead_transcript(&init, &resp);
+        let finish_sig =
+            initiator.sign(&channel_bound(&bound, &v.channel), CONTEXT_FINISH).expect("finish");
+        wire.write_all(&(finish_sig.len() as u32).to_be_bytes()).expect("FINISH length");
+        wire.write_all(&finish_sig).expect("FINISH");
+
+        let session = served.join().expect("responder").unwrap_or_else(|e| {
+            panic!("{at}: this node refused the Go node's V2 INIT/FINISH: {e}")
+        });
         assert_eq!(session.peer, v.init_node, "{at}: the responder learned the wrong name");
         assert_eq!(session.key, v.init_key, "{at}: the responder kept the wrong key");
 
-        // Now finish the initiator's side against that RESP, exactly as the
-        // initiator would: verify what it signed, decapsulate, bind, derive.
-        let (init, _) = messages(v);
-        let resp = Resp::decode(&body, v.kem).unwrap_or_else(|e| panic!("{at}: RESP: {e}"));
-        assert_eq!(resp.node, v.resp_node, "{at}: RESP names the wrong node");
-        assert_eq!(resp.kem, v.kem, "{at}: RESP answered with another scheme");
-        verify(&resp.identity_key, &resp.prefix(&init), CONTEXT_RESPONDER, &resp.signature)
-            .unwrap_or_else(|e| panic!("{at}: this node's own RESP does not verify: {e}"));
-
         let (ephemeral, _) = session_keypair(v);
         let shared = ephemeral.decapsulate(&resp.kem_ciphertext);
-        let hash = hash_transcript(&bind_aead_transcript(&init, &resp));
+        let hash = hash_transcript(&bound);
         assert_eq!(
             derive_aead_key(v.kem, &shared, &hash),
             session.secret,
@@ -490,13 +516,16 @@ fn this_node_answers_the_go_node_over_a_socket() {
 
 #[test]
 fn this_node_refuses_a_go_init_that_was_tampered_with_in_flight() {
-    // Same socket, one byte moved. The responder has to stop, and stop for the
-    // reason the byte broke rather than for some accident of parsing.
-    let (vectors, _) = load();
+    let (vectors, _, _) = load();
     let v = &vectors[0];
-    let cfg = Config { profile: v.profile, chain: v.chain, kem: v.kem, forbid_classical_kem: true };
+    let cfg = Config {
+        profile: v.profile,
+        chain: v.chain,
+        kem: v.kem,
+        forbid_classical_kem: true,
+        channel: v.channel.clone(),
+    };
 
-    // A byte inside the signed prefix: the signature no longer covers it.
     for at_byte in [2000usize, 3000] {
         let responder = Identity::from_seed(&v.resp_seed.into());
         let mut wire_bytes = v.init_canonical.clone();
@@ -504,9 +533,10 @@ fn this_node_refuses_a_go_init_that_was_tampered_with_in_flight() {
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
+        let cfg_clone = cfg.clone();
         let served = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().expect("accept");
-            pq::greet(&mut s, &cfg, &responder, Role::Responder, None)
+            pq::greet(&mut s, &cfg_clone, &responder, Role::Responder, None)
         });
         let mut wire = TcpStream::connect(addr).expect("dial");
         let _ = wire.write_all(&(wire_bytes.len() as u32).to_be_bytes());
@@ -518,7 +548,27 @@ fn this_node_refuses_a_go_init_that_was_tampered_with_in_flight() {
         );
     }
 
-    // The chain commitment: refused before any lattice arithmetic runs.
+    // Downgrade to V1 (0x01): refused before any lattice arithmetic runs.
+    {
+        let responder = Identity::from_seed(&v.resp_seed.into());
+        let mut wire_bytes = v.init_canonical.clone();
+        wire_bytes[0] = 0x01;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let cfg_clone = cfg.clone();
+        let served = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            pq::greet(&mut s, &cfg_clone, &responder, Role::Responder, None)
+        });
+        let mut wire = TcpStream::connect(addr).expect("dial");
+        let _ = wire.write_all(&(wire_bytes.len() as u32).to_be_bytes());
+        let _ = wire.write_all(&wire_bytes);
+        assert!(
+            matches!(served.join().expect("responder"), Err(pq::Error::BadVersion(0x01))),
+            "V1 downgrade (0x01) was not rejected with BadVersion(0x01)"
+        );
+    }
+
     let responder = Identity::from_seed(&v.resp_seed.into());
     let mut wire_bytes = v.init_canonical.clone();
     wire_bytes[2] ^= 0x01;

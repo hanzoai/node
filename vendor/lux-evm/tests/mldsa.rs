@@ -332,9 +332,13 @@ fn a_batch_answers_a_byte_a_signature_and_all_or_nothing() {
 
 #[test]
 fn the_module_answers_only_where_the_chain_has_turned_it_on() {
-    assert_eq!(LATTICE.len(), 1);
+    assert_eq!(LATTICE.len(), 3);
     assert_eq!(LATTICE[0].address, ADDRESS);
     assert_eq!(LATTICE[0].key, "mldsaConfig");
+    assert_eq!(LATTICE[1].address, lux_evm::mlkem::ADDRESS);
+    assert_eq!(LATTICE[1].key, "mlkemConfig");
+    assert_eq!(LATTICE[2].address, lux_evm::xwing::ADDRESS);
+    assert_eq!(LATTICE[2].key, "xwingConfig");
     let off = Precompiles::new(SpecId::CANCUN, Default::default()).serving(&[]);
     assert!(!off.contains(&ADDRESS));
     let on = Precompiles::new(SpecId::CANCUN, Default::default()).serving(&[ADDRESS]);
