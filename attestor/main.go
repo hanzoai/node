@@ -154,6 +154,27 @@ func serve() error {
 	for i := 0; i < ai.Threshold; i++ {
 		signers = append(signers, i)
 	}
+	var nodes *NodeRegistry
+	if p := env("ATTESTOR_NODES_FILE", ""); p != "" {
+		nodes, err = LoadNodeRegistryFile(p)
+		if err != nil {
+			return err
+		}
+	}
+	var models *ModelRegistry
+	if p := env("ATTESTOR_MODELS_FILE", ""); p != "" {
+		models, err = LoadModelRegistryFile(p)
+		if err != nil {
+			return err
+		}
+	}
+	var sink *DatastoreSink
+	if u := env("ATTESTOR_O11Y_URL", ""); u != "" {
+		sink = &DatastoreSink{Endpoint: u, Token: env("ATTESTOR_O11Y_TOKEN", "")}
+	}
+	o11yStore := NewLocalO11yStore(env("ATTESTOR_O11Y_JOURNAL", ""), sink)
+	strictV2 := env("ATTESTOR_ALLOW_LEGACY_V1", "") != "1"
+
 	set := &Set{NetworkID: ai.NetworkID, AChain: achain, Generation: ai.Generation, Keys: sks}
 	chain := &Chain{URLs: strings.Split(env("ATTESTOR_RPC", ""), ",")}
 	svc := &Service{
@@ -161,6 +182,7 @@ func serve() error {
 		Ledger: NewLedger(poai.Default(ai.GenesisStart), 1), Chain: chain,
 		Sub:  &Submitter{Chain: chain, Key: key, ChainID: new(big.Int).SetUint64(ai.ChainID)},
 		done: map[string]bool{}, Rate: rate, Journal: env("ATTESTOR_JOURNAL", ""),
+		Nodes: nodes, Models: models, O11y: o11yStore, StrictV2: strictV2,
 	}
 
 	if err := svc.replay(); err != nil {

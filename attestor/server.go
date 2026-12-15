@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -18,22 +19,26 @@ import (
 	"github.com/luxfi/precompile/poai"
 )
 
-// Service is the testnet attestor: it registers verified work while an epoch is
-// open and, once the chain's clock has closed it, issues the epoch's records,
-// signs them as the pinned attester set, and submits the mints.
-//
-// It is NOT the A-chain. On testnet it stands in for it, and says so: quality is
-// "receipt verified" (signature, freshness, one-shot), not a scored output.
+// Service is the attestor pipeline: it ingests signed compute receipts into
+// Hanzo O11y / Datastore, independently verifies node identity, model hash,
+// schema, signature, freshness, and replay protection, aggregates verified
+// claims into auditable epoch Merkle commitments, signs closed-epoch records
+// with the pinned ML-DSA-65 attester quorum, and submits idempotent settlement
+// transactions to the chain's PoAI precompile.
 type Service struct {
-	Network string
-	ChainID uint64
-	Set     *Set
-	Signers []int
-	Ledger  *Ledger
-	Chain   *Chain
-	Sub     *Submitter
-	Rate    *uint256.Int // AI wei per micro-USD of paid usage; DAO parameter (placeholder on testnet)
-	Journal string       // append-only jsonl of work and mints; replayed on boot
+	Network  string
+	ChainID  uint64
+	Set      *Set
+	Signers  []int
+	Ledger   *Ledger
+	Chain    *Chain
+	Sub      *Submitter
+	Rate     *uint256.Int // AI wei per micro-USD of paid usage; DAO parameter (placeholder on testnet)
+	Journal  string       // append-only jsonl of work and mints; replayed on boot
+	Nodes    *NodeRegistry
+	Models   *ModelRegistry
+	O11y     O11yStore
+	StrictV2 bool // when true, reject legacy v1 Ed25519 receipts and require v2 ML-DSA-65
 
 	mu      sync.Mutex
 	minted  []Minted
@@ -97,32 +102,100 @@ func (s *Service) epochEnd(e uint32) uint64 {
 	return poai.EpochEnd(p.GenesisStart, p.EraSeconds, e, p.EraEpochs)
 }
 
-// Accept verifies and registers one piece of work.
+func (s *Service) recordO11yReceipt(ctx context.Context, in WorkIn, epoch uint32, claimID, leaf string, verified bool, err error) {
+	if s.O11y == nil {
+		return
+	}
+	reason := ""
+	if err != nil {
+		reason = err.Error()
+	}
+	_ = s.O11y.IngestReceipt(ctx, IngestedReceipt{
+		IngestedAtUnix:  time.Now().Unix(),
+		Network:         s.Network,
+		Epoch:           epoch,
+		ClaimID:         claimID,
+		ReceiptLeaf:     leaf,
+		Verified:        verified,
+		RejectionReason: reason,
+		User:            in.User,
+		Provider:        in.Provider,
+		Requests:        in.Requests,
+		PaidMicroUSD:    in.PaidMicroUSD,
+		Receipt:         in.Receipt,
+	})
+}
+
+// Accept ingests, independently verifies, and registers one piece of compute work.
 func (s *Service) Accept(in WorkIn, now int64) (uint32, error) {
-	if err := in.Receipt.Verify(s.Network, now, 7*24*3600); err != nil {
+	ctx := context.Background()
+	epoch, epochOK := s.epochOf(in.Receipt.IssuedAtUnix)
+
+	var expectedEpoch *uint32
+	if epochOK {
+		e := epoch
+		expectedEpoch = &e
+	}
+	opts := VerifyOptions{
+		Nodes:         s.Nodes,
+		Models:        s.Models,
+		ExpectedEpoch: expectedEpoch,
+		AllowLegacyV1: !s.StrictV2,
+	}
+	if err := in.Receipt.VerifyStrict(s.Network, now, 7*24*3600, opts); err != nil {
+		s.recordO11yReceipt(ctx, in, epoch, "", "", false, err)
 		return 0, err
 	}
 	user, err := addr20(in.User)
 	if err != nil {
-		return 0, fmt.Errorf("user: %w", err)
+		err = fmt.Errorf("user: %w", err)
+		s.recordO11yReceipt(ctx, in, epoch, "", "", false, err)
+		return 0, err
 	}
 	prov, err := addr20(in.Provider)
 	if err != nil {
-		return 0, fmt.Errorf("provider: %w", err)
+		err = fmt.Errorf("provider: %w", err)
+		s.recordO11yReceipt(ctx, in, epoch, "", "", false, err)
+		return 0, err
 	}
-	epoch, ok := s.epochOf(in.Receipt.IssuedAtUnix)
-	if !ok {
-		return 0, fmt.Errorf("work predates genesisStart")
+	if !epochOK {
+		err := fmt.Errorf("work predates genesisStart")
+		s.recordO11yReceipt(ctx, in, 0, "", "", false, err)
+		return 0, err
 	}
 	if in.Requests == 0 {
 		in.Requests = 1
 	}
 	dev, nonce := in.Receipt.deviceAndNonce()
+	claimID := poai.ClaimID(dev, nonce)
 	paid := Convert(in.PaidMicroUSD, s.Rate)
-	w := Work{ClaimID: poai.ClaimID(dev, nonce), User: user, Provider: prov, Requests: in.Requests, Quality: 100, PaidAI: paid}
+	claimHex := "0x" + hex.EncodeToString(claimID[:])
+	leaf := ReceiptLeaf(claimID, in.Receipt.PayloadSHA256, in.Receipt.ModelHash, in.Receipt.InputTokens, in.Receipt.OutputTokens, in.Receipt.ComputeMs, &paid)
+	leafHex := "0x" + hex.EncodeToString(leaf[:])
+
+	w := Work{
+		ClaimID:       claimID,
+		User:          user,
+		Provider:      prov,
+		Requests:      in.Requests,
+		Quality:       100,
+		PaidAI:        paid,
+		ReceiptID:     in.Receipt.ReceiptID,
+		NodeID:        in.Receipt.NodeID,
+		WorkloadID:    in.Receipt.WorkloadID,
+		Model:         in.Receipt.Model,
+		ModelHash:     in.Receipt.ModelHash,
+		InputTokens:   in.Receipt.InputTokens,
+		OutputTokens:  in.Receipt.OutputTokens,
+		ComputeMs:     in.Receipt.ComputeMs,
+		PayloadSHA256: in.Receipt.PayloadSHA256,
+		WorkloadKey:   in.Receipt.workloadReplayKey(),
+	}
 	if err := s.Ledger.Register(epoch, w); err != nil {
+		s.recordO11yReceipt(ctx, in, epoch, claimHex, leafHex, false, err)
 		return 0, err
 	}
+	s.recordO11yReceipt(ctx, in, epoch, claimHex, leafHex, true, nil)
 	s.journal(map[string]any{"work": in, "epoch": epoch})
 	return epoch, nil
 }
@@ -138,10 +211,11 @@ func (s *Service) journal(v any) {
 	}
 	defer f.Close()
 	b, _ := json.Marshal(v)
-	f.Write(append(b, '\n'))
+	_, _ = f.Write(append(b, '\n'))
 }
 
-// Close issues and mints every epoch that has ended on the chain's clock.
+// Close issues and mints every epoch that has ended on the chain's clock,
+// persisting the auditable EpochCommitment and settlement receipts in O11y.
 func (s *Service) Close(ctx context.Context) error {
 	now, err := s.Chain.Timestamp(ctx)
 	if err != nil {
@@ -160,6 +234,11 @@ func (s *Service) Close(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if s.O11y != nil {
+			if c, ok := s.Ledger.Commitment(e); ok {
+				_ = s.O11y.IngestCommitment(ctx, c)
+			}
+		}
 		s.mu.Lock()
 		s.pending = append(s.pending, recs...)
 		s.mu.Unlock()
@@ -177,7 +256,8 @@ func (s *Service) drain(ctx context.Context) error {
 			return nil
 		}
 		r := s.pending[0]
-		if s.done[hex.EncodeToString(r.ClaimID[:])] {
+		claimHex := hex.EncodeToString(r.ClaimID[:])
+		if s.done[claimHex] {
 			s.pending = s.pending[1:]
 			s.mu.Unlock()
 			continue
@@ -191,12 +271,23 @@ func (s *Service) drain(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("mint seq %d: %w", r.Seq, err)
 		}
-		m := Minted{Epoch: r.Epoch, Seq: r.Seq, ClaimID: hex.EncodeToString(r.ClaimID[:]), User: hex.EncodeToString(r.User[:]),
-			Provider: hex.EncodeToString(r.Provider[:]), Gross: r.Gross.Dec(), Fee: r.Fee.Dec(), Tx: rc.TxHash.Hex(), Block: rc.BlockNumber.Uint64()}
+		m := Minted{
+			Epoch: r.Epoch, Seq: r.Seq, ClaimID: claimHex,
+			User: hex.EncodeToString(r.User[:]), Provider: hex.EncodeToString(r.Provider[:]),
+			Gross: r.Gross.Dec(), Fee: r.Fee.Dec(),
+			Tx: rc.TxHash.Hex(), Block: rc.BlockNumber.Uint64(),
+		}
 		s.mu.Lock()
+		if s.done == nil {
+			s.done = map[string]bool{}
+		}
+		s.done[claimHex] = true
 		s.minted = append(s.minted, m)
 		s.pending = s.pending[1:]
 		s.mu.Unlock()
+		if s.O11y != nil {
+			_ = s.O11y.IngestSettlement(ctx, m)
+		}
 		s.journal(map[string]any{"minted": m})
 	}
 }
@@ -205,7 +296,7 @@ func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/poai/work", func(w http.ResponseWriter, r *http.Request) {
 		var in WorkIn
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&in); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -214,11 +305,13 @@ func (s *Service) Handler() http.Handler {
 			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"accepted": true, "epoch": e, "closes": s.epochEnd(e)})
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"accepted": true, "epoch": e, "closes": s.epochEnd(e)})
 	})
 	mux.HandleFunc("GET /v1/poai/status", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		defer s.mu.Unlock()
+		minted := append([]Minted(nil), s.minted...)
+		s.mu.Unlock()
 		s.Ledger.mu.Lock()
 		open := map[uint32]int{}
 		for e, c := range s.Ledger.epochs {
@@ -226,8 +319,67 @@ func (s *Service) Handler() http.Handler {
 				open[e] = len(c)
 			}
 		}
+		committed := len(s.Ledger.commitments)
 		s.Ledger.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]any{"network": s.Network, "stand_in": "testnet attestor, not the A-chain", "open_epochs": open, "minted": s.minted})
+		resp := map[string]any{
+			"network":           s.Network,
+			"stand_in":          "testnet attestor, not the A-chain",
+			"strict_v2":         s.StrictV2,
+			"open_epochs":       open,
+			"committed_epochs":  committed,
+			"minted":            minted,
+		}
+		if s.O11y != nil {
+			resp["o11y"] = s.O11y.Stats()
+		}
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	mux.HandleFunc("GET /v1/poai/epochs/{epoch}/commitment", func(w http.ResponseWriter, r *http.Request) {
+		ep, err := strconv.ParseUint(r.PathValue("epoch"), 10, 32)
+		if err != nil {
+			http.Error(w, "invalid epoch", http.StatusBadRequest)
+			return
+		}
+		c, ok := s.Ledger.Commitment(uint32(ep))
+		if !ok {
+			http.Error(w, "epoch commitment not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(c)
+	})
+	mux.HandleFunc("GET /v1/poai/epochs/{epoch}/proof/{claim_id}", func(w http.ResponseWriter, r *http.Request) {
+		ep, err := strconv.ParseUint(r.PathValue("epoch"), 10, 32)
+		if err != nil {
+			http.Error(w, "invalid epoch", http.StatusBadRequest)
+			return
+		}
+		cid, err := parseHash32(r.PathValue("claim_id"))
+		if err != nil {
+			http.Error(w, "invalid claim_id", http.StatusBadRequest)
+			return
+		}
+		proof, err := s.Ledger.Proof(uint32(ep), cid)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(proof)
+	})
+	mux.HandleFunc("GET /v1/poai/receipts/{receipt_id}", func(w http.ResponseWriter, r *http.Request) {
+		if s.O11y == nil {
+			http.Error(w, "o11y store not configured", http.StatusNotFound)
+			return
+		}
+		rec, ok := s.O11y.GetReceipt(r.PathValue("receipt_id"))
+		if !ok {
+			http.Error(w, "receipt not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(rec)
 	})
 	return mux
 }
@@ -267,6 +419,9 @@ func (s *Service) replay() error {
 		case line.Minted != nil:
 			// Epochs re-issue identically (claims sort, seq counts from the floor), so
 			// a restart re-derives the records and skips the ones already minted.
+			if s.done == nil {
+				s.done = map[string]bool{}
+			}
 			s.minted = append(s.minted, *line.Minted)
 			s.done[line.Minted.ClaimID] = true
 		}
