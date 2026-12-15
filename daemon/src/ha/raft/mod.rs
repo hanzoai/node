@@ -11,9 +11,13 @@ pub mod log;
 pub mod machine;
 pub mod net;
 pub mod node;
+pub mod tcp;
+pub mod tls;
 pub mod types;
 
 #[cfg(test)]
 mod sim;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tls_tests;
