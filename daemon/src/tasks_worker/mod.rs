@@ -86,6 +86,10 @@ pub struct WorkerConfig {
     pub max_job_memory_gb: Option<u64>,
     /// Available physical memory that must remain after a job takes its share.
     pub min_free_memory_gb: u64,
+    /// Optional organization slug for org-scoped P1-P4 queues (`queue:<org>.<host>.p1..p4`).
+    /// Loaded from `tasks_worker.org` in `hanzod.json` or `HANZO_ORG`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub org: Option<String>,
     /// Queue-only worker: claims just the `queue:` families, never the legacy
     /// `gpu:`/`hanzod:`/`gpu-jobs` queues the embedded worker drains.
     #[serde(default)]
@@ -120,6 +124,7 @@ pub struct WorkerConfigPatch {
     pub min_free_memory_gb: Option<u64>,
     pub min_free_disk_gb: Option<Option<u64>>,
     pub p1_reserve_gb: Option<u64>,
+    pub org: Option<Option<String>>,
     pub force_busy_reason: Option<Option<String>>,
 }
 
@@ -164,6 +169,14 @@ pub struct TasksWorker {
     cached_cli_token: Mutex<Option<(String, i64)>>,
     gpu_lock_path: PathBuf,
     gpu_util_cache: Mutex<Option<(Instant, Option<f64>)>>,
+}
+
+pub(crate) fn sanitize_org_slug(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(sanitize_hostname(trimmed))
 }
 
 fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
@@ -225,6 +238,13 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
         .get("max_gpu_util_pct")
         .and_then(Value::as_f64)
         .unwrap_or(75.0);
+    let org = tw
+        .get("org")
+        .and_then(Value::as_str)
+        .or_else(|| file_cfg.get("org").and_then(Value::as_str))
+        .map(str::to_owned)
+        .or_else(|| std::env::var("HANZO_ORG").ok())
+        .and_then(|s| sanitize_org_slug(&s));
 
     WorkerConfig {
         enabled,
@@ -240,6 +260,7 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
             .and_then(Value::as_u64)
             .unwrap_or(0),
         min_free_disk_gb: tw.get("min_free_disk_gb").and_then(Value::as_u64),
+        org,
         queue_only: false,
         p1_reserve_gb: tw.get("p1_reserve_gb").and_then(Value::as_u64).unwrap_or(0),
         gpu_lock_path: tw
@@ -424,15 +445,15 @@ impl TasksWorker {
         caps
     }
 
-    /// Queues in claim order. Priority is the order itself: every `.high` queue
-    /// drains before its bare (normal) queue, and every `.low` queue last. The
-    /// tasks engine is FIFO per queue, so this gives FIFO within a priority and
-    /// strict priority across them.
+    /// Queues in claim order. Priority is the order itself: ordered P1-P4
+    /// `queue:*` tiers drain highest priority first (FIFO within a tier),
+    /// ahead of legacy `gpu:*` / `hanzod:*` / `gpu-jobs` queues (`high`,
+    /// normal, `low`).
     ///
-    /// The embedded worker serves `gpu:<id>`, `gpu:<host>`, `hanzod:<host>` and
-    /// `gpu-jobs`. A queue-only worker serves `queue:<host>` and `queue:any`
-    /// instead, so the two never contend for a job: a job on a `queue:` name is
-    /// invisible to the embedded worker.
+    /// Under `1-device-1-hanzod`, `hanzod`'s embedded worker claims ordered
+    /// `queue:<host>.p1..p4` + `queue:any.p1..p4` (plus `queue:<org>.<host>.p1..p4`
+    /// when `tasks_worker.org` / `HANZO_ORG` is set) first, then legacy queues.
+    /// A standalone `queue_only` worker serves ONLY `queue:*` tiers.
     /// Switches this worker to queue-only mode (see [`Self::claim_queues`]).
     pub fn queue_only(&self) {
         let mut c = self.cfg.lock().unwrap();
@@ -447,34 +468,53 @@ impl TasksWorker {
 
     pub fn claim_queues(&self) -> Vec<String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let bases = if cfg.queue_only {
-            vec![format!("queue:{}", self.hw.hostname), "queue:any".to_string()]
-        } else {
-            let mut b = vec![format!("gpu:{}", cfg.worker_id)];
-            let host_gpu = format!("gpu:{}", self.hw.hostname);
-            if !b.contains(&host_gpu) {
-                b.push(host_gpu);
+        let org = cfg.org.as_deref().and_then(sanitize_org_slug);
+
+        // 1. Ordered P1-P4 queues: P1 release qualification, P2 alignment
+        // evaluation, P3 training, P4 research.
+        let mut queue_bases = Vec::with_capacity(3);
+        if let Some(ref org_slug) = org {
+            queue_bases.push(format!("queue:{org_slug}.{}", self.hw.hostname));
+        }
+        queue_bases.push(format!("queue:{}", self.hw.hostname));
+        if cfg.queue_only || !cfg.targeted_only {
+            queue_bases.push("queue:any".to_string());
+        }
+
+        let mut q = Vec::new();
+        for tier in ["p1", "p2", "p3", "p4"] {
+            if !cfg.tiers.is_empty() && !cfg.tiers.iter().any(|t| t == tier) {
+                continue;
             }
-            let host_q = format!("hanzod:{}", self.hw.hostname);
-            if !b.contains(&host_q) {
-                b.push(host_q);
+            for b in &queue_bases {
+                q.push(format!("{b}.{tier}"));
             }
-            if !cfg.targeted_only {
-                b.push(JOBS_NS.to_string());
-            }
-            b
-        };
-        // Queue workers order by class: P1 release qualification, P2 alignment
-        // evaluation, P3 training, P4 research. The embedded worker keeps its
-        // high / normal / low tiers.
-        let tiers: &[&str] = if cfg.queue_only { &["p1", "p2", "p3", "p4"] } else { &["high", "", "low"] };
-        let mut q = Vec::with_capacity(bases.len() * tiers.len());
-        for tier in tiers {
+        }
+
+        if cfg.queue_only {
+            return q;
+        }
+
+        // 2. Legacy embedded queues (`gpu:*`, `hanzod:*`, `gpu-jobs`), high -> normal -> low.
+        let mut legacy_bases = vec![format!("gpu:{}", cfg.worker_id)];
+        let host_gpu = format!("gpu:{}", self.hw.hostname);
+        if !legacy_bases.contains(&host_gpu) {
+            legacy_bases.push(host_gpu);
+        }
+        let host_q = format!("hanzod:{}", self.hw.hostname);
+        if !legacy_bases.contains(&host_q) {
+            legacy_bases.push(host_q);
+        }
+        if !cfg.targeted_only {
+            legacy_bases.push(JOBS_NS.to_string());
+        }
+
+        for tier in ["high", "", "low"] {
             let name = if tier.is_empty() { "normal" } else { tier };
             if !cfg.tiers.is_empty() && !cfg.tiers.iter().any(|t| t == name) {
                 continue;
             }
-            for b in &bases {
+            for b in &legacy_bases {
                 q.push(if tier.is_empty() {
                     b.clone()
                 } else {
@@ -485,14 +525,21 @@ impl TasksWorker {
         q
     }
 
-    /// Takes the shared GPU lock for the length of one job (queue workers only).
+    /// Takes the shared GPU lock for the length of one queue job.
     /// `Ok(None)` when not needed, `Err` when someone else holds it: the embedded
     /// worker and `hanzo-research` already defer while it is held, so holding it
     /// here keeps them off the GPU and a job off theirs.
     #[cfg(unix)]
+    #[allow(dead_code)]
     pub(super) fn hold_gpu_lock(&self) -> Result<Option<std::fs::File>, ()> {
+        let require = self.cfg.lock().unwrap().queue_only;
+        self.hold_gpu_lock_for(require)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn hold_gpu_lock_for(&self, require: bool) -> Result<Option<std::fs::File>, ()> {
         use std::os::unix::io::AsRawFd;
-        if !self.cfg.lock().unwrap().queue_only || self.gpu_withheld() {
+        if !require || self.gpu_withheld() {
             return Ok(None);
         }
         if let Some(dir) = self.gpu_lock_path.parent() {
@@ -513,7 +560,13 @@ impl TasksWorker {
     }
 
     #[cfg(not(unix))]
+    #[allow(dead_code)]
     pub(super) fn hold_gpu_lock(&self) -> Result<Option<()>, ()> {
+        Ok(None)
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn hold_gpu_lock_for(&self, _require: bool) -> Result<Option<()>, ()> {
         Ok(None)
     }
 
@@ -662,6 +715,7 @@ impl TasksWorker {
             "max_job_memory_gb": cfg.max_job_memory_gb,
             "min_free_memory_gb": cfg.min_free_memory_gb,
             "min_free_disk_gb": cfg.min_free_disk_gb,
+            "org": cfg.org,
             "active_dev_sessions": self.dev.active_sessions_count(),
             "active_research_runs": self.research.active_runs(),
             "last_heartbeat": st.last_heartbeat,
@@ -727,6 +781,9 @@ impl TasksWorker {
             }
             if let Some(max_u) = patch.max_gpu_util_pct {
                 cfg.max_gpu_util_pct = max_u.clamp(1.0, 100.0);
+            }
+            if let Some(org_opt) = patch.org {
+                cfg.org = org_opt.and_then(|s| sanitize_org_slug(&s));
             }
             if let Some(force) = patch.force_busy_reason {
                 cfg.force_busy_reason = force;
@@ -904,7 +961,7 @@ fn persist_worker_config(cfg: &WorkerConfig) -> std::io::Result<()> {
     if !doc.is_object() {
         doc = json!({});
     }
-    doc["tasks_worker"] = json!({
+    let mut tw_obj = json!({
         "enabled": cfg.enabled,
         "cloud_api": cfg.cloud_api,
         "worker_id": cfg.worker_id,
@@ -912,6 +969,10 @@ fn persist_worker_config(cfg: &WorkerConfig) -> std::io::Result<()> {
         "targeted_only": cfg.targeted_only,
         "max_gpu_util_pct": cfg.max_gpu_util_pct,
     });
+    if let Some(ref org) = cfg.org {
+        tw_obj["org"] = json!(org);
+    }
+    doc["tasks_worker"] = tw_obj;
     std::fs::create_dir_all(paths::data())?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(

@@ -238,6 +238,7 @@ fn build_test_worker(
         max_job_memory_gb: None,
         min_free_memory_gb: 0,
         min_free_disk_gb: None,
+        org: None,
         queue_only: false,
         p1_reserve_gb: 0,
         gpu_lock_path: None,
@@ -364,7 +365,7 @@ async fn backend_mismatch_releases_without_failing() {
 }
 
 #[tokio::test]
-async fn claim_order_is_high_then_normal_then_low() {
+async fn claim_order_is_ordered_p1_to_p4_then_high_normal_low() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
@@ -372,6 +373,14 @@ async fn claim_order_is_high_then_normal_then_low() {
     assert_eq!(
         q,
         vec![
+            "queue:dgx.p1",
+            "queue:any.p1",
+            "queue:dgx.p2",
+            "queue:any.p2",
+            "queue:dgx.p3",
+            "queue:any.p3",
+            "queue:dgx.p4",
+            "queue:any.p4",
             "gpu:dgx-hanzod.high",
             "gpu:dgx.high",
             "hanzod:dgx.high",
@@ -391,6 +400,14 @@ async fn claim_order_is_high_then_normal_then_low() {
     assert_eq!(
         worker.claim_queues(),
         vec![
+            "queue:dgx.p1",
+            "queue:any.p1",
+            "queue:dgx.p2",
+            "queue:any.p2",
+            "queue:dgx.p3",
+            "queue:any.p3",
+            "queue:dgx.p4",
+            "queue:any.p4",
             "gpu:dgx.high",
             "hanzod:dgx.high",
             "gpu-jobs.high",
@@ -402,6 +419,64 @@ async fn claim_order_is_high_then_normal_then_low() {
             "gpu-jobs.low",
         ]
     );
+}
+
+#[tokio::test]
+async fn embedded_worker_claims_org_scoped_p1_to_p4_queues_when_configured() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.cfg.lock().unwrap().org = Some("hanzo".into());
+    let q = worker.claim_queues();
+    assert_eq!(
+        &q[..12],
+        &[
+            "queue:hanzo.dgx.p1",
+            "queue:dgx.p1",
+            "queue:any.p1",
+            "queue:hanzo.dgx.p2",
+            "queue:dgx.p2",
+            "queue:any.p2",
+            "queue:hanzo.dgx.p3",
+            "queue:dgx.p3",
+            "queue:any.p3",
+            "queue:hanzo.dgx.p4",
+            "queue:dgx.p4",
+            "queue:any.p4",
+        ]
+    );
+    // Legacy queues still follow ordered P1-P4 queues.
+    assert_eq!(q[12], "gpu:dgx-hanzod.high");
+
+    // Org-scoped P1 job is claimed before legacy normal jobs.
+    srv.queued.lock().unwrap().push((
+        "gpu:dgx-hanzod".into(),
+        json!({
+            "execution": { "workflowId": "legacy-job", "runId": "r-leg" },
+            "type": { "name": "echo" },
+            "taskQueue": "gpu:dgx-hanzod",
+            "input": {}
+        }),
+    ));
+    srv.queued.lock().unwrap().push((
+        "queue:hanzo.dgx.p1".into(),
+        json!({
+            "execution": { "workflowId": "org-p1-job", "runId": "r-p1" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": "queue:hanzo.dgx.p1",
+            "input": {
+                "memory_gb": 0,
+                "command": "printf 'HANZO_MEASURES: [{\"category\":\"all\",\"metric\":\"acc\",\"value\":1.0}]\\n'",
+                "sync_cloud": true,
+                "benchmark": "org.p1.test"
+            }
+        }),
+    ));
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    let left: Vec<String> = srv.queued.lock().unwrap().iter().map(|(tq, _)| tq.clone()).collect();
+    assert_eq!(left, vec!["gpu:dgx-hanzod".to_string()], "org P1 must drain before legacy");
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.research_runs.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -492,7 +567,7 @@ async fn device_cap_releases_oversized_job() {
 }
 
 #[tokio::test]
-async fn queue_only_worker_shares_no_queue_with_the_embedded_worker() {
+async fn queue_only_worker_serves_only_ordered_queue_tiers_while_embedded_includes_both() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (embedded, _, _) = build_test_worker(dir.path(), &srv.addr);
@@ -502,9 +577,16 @@ async fn queue_only_worker_shares_no_queue_with_the_embedded_worker() {
     let e = embedded.claim_queues();
     let q = queue.claim_queues();
     assert!(q.iter().all(|n| n.starts_with("queue:")), "{q:?}");
-    assert!(q.iter().all(|n| !e.contains(n)), "disjoint: {e:?} vs {q:?}");
     assert_eq!(q.first().unwrap(), "queue:dgx.p1");
     assert_eq!(q.last().unwrap(), "queue:any.p4");
+    assert!(
+        !q.iter().any(|n| n.starts_with("gpu:") || n.starts_with("hanzod:") || n.starts_with("gpu-jobs")),
+        "queue_only must never claim legacy queues: {q:?}"
+    );
+    // Unified 1-device-1-hanzod embedded worker claims all P1-P4 `queue:*` tiers first,
+    // followed by legacy queues.
+    assert_eq!(&e[..q.len()], &q[..]);
+    assert!(e.len() > q.len(), "embedded worker also serves legacy queues: {e:?}");
 }
 
 #[tokio::test]

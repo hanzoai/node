@@ -13,8 +13,8 @@
 //!   missing required Linux I/O PSI telemetry (`ERR_STORAGE_TELEMETRY_MISSING`) deny admission
 //!   rather than silently allowing overload.
 //! - **Hysteresis & cooldown**: tripping I/O PSI (`>=25%` full avg10 or `>=20%` avg60) or
-//!   NVMe temperature (`>=65C`) sets a persisted cooldown (`60s` default) and requires recovery
-//!   below clear thresholds (`<15%` PSI full, `<58C` NVMe) before re-admitting heavy workloads.
+//!   NVMe Composite temperature (`>=70C`) sets a persisted cooldown (`60s` default) and requires recovery
+//!   below clear thresholds (`<15%` PSI full, `<65C` NVMe Composite) before re-admitting heavy workloads.
 //! - **Unified resource governance**: `check_combined_resource_admission()` and
 //!   `combined_governance_snapshot()` evaluate storage + unified memory together.
 //! - Zero extra daemons and zero background polling loops.
@@ -31,8 +31,8 @@ pub const DEFAULT_MIN_FREE_GIB: u64 = 64;
 pub const DEFAULT_MAX_IO_PSI_FULL_AVG10: f64 = 25.0;
 pub const DEFAULT_MAX_IO_PSI_FULL_AVG60: f64 = 20.0;
 pub const DEFAULT_CLEAR_IO_PSI_FULL_AVG10: f64 = 15.0;
-pub const DEFAULT_MAX_NVME_TEMP_C: f64 = 65.0;
-pub const DEFAULT_CLEAR_NVME_TEMP_C: f64 = 58.0;
+pub const DEFAULT_MAX_NVME_TEMP_C: f64 = 70.0;
+pub const DEFAULT_CLEAR_NVME_TEMP_C: f64 = 65.0;
 pub const DEFAULT_COOLDOWN_SECS: u64 = 60;
 pub const DEFAULT_MAX_CONCURRENT_HEAVY_IO_JOBS: usize = 1;
 
@@ -115,7 +115,7 @@ impl StoragePolicy {
             if let Ok(n) = v.trim().parse::<f64>() {
                 if (30.0..=95.0).contains(&n) {
                     p.max_nvme_temp_c = n;
-                    p.clear_nvme_temp_c = (n - 7.0).max(25.0);
+                    p.clear_nvme_temp_c = (n - 5.0).max(25.0);
                 }
             }
         }
@@ -314,26 +314,29 @@ fn read_host_io_psi() -> Option<IoPressure> {
     None
 }
 
-#[cfg(target_os = "linux")]
-fn read_host_nvme_max_temp_c() -> Option<f64> {
-    let mut max_c: Option<f64> = None;
-    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let name = fs::read_to_string(dir.join("name")).unwrap_or_default();
-        if !name.trim().starts_with("nvme") {
-            continue;
-        }
-        if let Ok(files) = fs::read_dir(&dir) {
-            for f in files.flatten() {
-                let fname = f.file_name();
-                let s = fname.to_string_lossy();
-                if s.starts_with("temp") && s.ends_with("_input") {
-                    if let Ok(raw) = fs::read_to_string(f.path()) {
-                        if let Ok(millic) = raw.trim().parse::<f64>() {
-                            let c = millic / 1000.0;
-                            if (0.0..=150.0).contains(&c) {
-                                max_c = Some(max_c.map_or(c, |m| m.max(c)));
+fn read_temp_millic_file(path: &Path) -> Option<f64> {
+    let raw = fs::read_to_string(path).ok()?;
+    let millic = raw.trim().parse::<f64>().ok()?;
+    let c = millic / 1000.0;
+    (0.0..=150.0).contains(&c).then_some(c)
+}
+
+/// Reads the NVMe Composite (or primary `temp1_input`) temperature from a single
+/// storage hwmon directory. Ignores secondary ASIC/controller hotspot sensors
+/// (`temp2_input` / `Sensor 1`, etc.) when Composite / `temp1_input` is present.
+fn read_storage_hwmon_composite_c(hwmon_dir: &Path) -> Option<f64> {
+    if let Ok(files) = fs::read_dir(hwmon_dir) {
+        for f in files.flatten() {
+            let name = f.file_name();
+            let s = name.to_string_lossy();
+            if let Some(stem) = s.strip_suffix("_label") {
+                if stem.starts_with("temp") {
+                    if let Ok(label) = fs::read_to_string(f.path()) {
+                        if label.trim().eq_ignore_ascii_case("composite") {
+                            if let Some(c) =
+                                read_temp_millic_file(&hwmon_dir.join(format!("{stem}_input")))
+                            {
+                                return Some(c);
                             }
                         }
                     }
@@ -341,7 +344,55 @@ fn read_host_nvme_max_temp_c() -> Option<f64> {
             }
         }
     }
+    read_temp_millic_file(&hwmon_dir.join("temp1_input"))
+}
+
+/// Reads the maximum NVMe / storage Composite temperature from sysfs roots:
+/// 1. `<nvme_class_root>/nvme*/hwmon*/temp1_input` (direct NVMe class devices)
+/// 2. `<hwmon_root>/hwmon*` ONLY where `name` is `"nvme"` or `"drivetemp"`.
+///
+/// Non-storage sensors (`acpitz*`, `k10temp`, `coretemp`, `amdgpu`, `mt7925*`, etc.)
+/// and secondary NVMe controller sensors (`temp2_input`+) are strictly ignored.
+pub fn read_nvme_max_temp_c_from(nvme_class_root: &Path, hwmon_root: &Path) -> Option<f64> {
+    let mut max_c: Option<f64> = None;
+
+    if let Ok(nvmes) = fs::read_dir(nvme_class_root) {
+        for nvme in nvmes.flatten() {
+            if !nvme.file_name().to_string_lossy().starts_with("nvme") {
+                continue;
+            }
+            if let Ok(children) = fs::read_dir(nvme.path()) {
+                for child in children.flatten() {
+                    if !child.file_name().to_string_lossy().starts_with("hwmon") {
+                        continue;
+                    }
+                    if let Some(c) = read_storage_hwmon_composite_c(&child.path()) {
+                        max_c = Some(max_c.map_or(c, |m| m.max(c)));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(hwmon_root) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let name = fs::read_to_string(dir.join("name")).unwrap_or_default();
+            if !matches!(name.trim(), "nvme" | "drivetemp") {
+                continue;
+            }
+            if let Some(c) = read_storage_hwmon_composite_c(&dir) {
+                max_c = Some(max_c.map_or(c, |m| m.max(c)));
+            }
+        }
+    }
+
     max_c
+}
+
+#[cfg(target_os = "linux")]
+fn read_host_nvme_max_temp_c() -> Option<f64> {
+    read_nvme_max_temp_c_from(Path::new("/sys/class/nvme"), Path::new("/sys/class/hwmon"))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -928,5 +979,91 @@ mod tests {
         let (res, cd) = evaluate_admission_with_hysteresis(&m, &[], &StoragePolicy::default(), "cloud-build", 0, 2000, 0);
         assert!(res.unwrap_err().contains("ERR_STORAGE_THERMAL_DENIED"));
         assert_eq!(cd, 2060);
+    }
+
+    #[test]
+    fn non_nvme_acpitz_at_86c_never_trips_while_nvme_composite_at_56c_clears_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        let nvme_root = root.path().join("class_nvme");
+        let hwmon_root = root.path().join("class_hwmon");
+
+        // Non-NVMe thermal zones (CPU acpitz at 86C, GPU at 96C, Wi-Fi at 75C).
+        for (idx, name, millic) in [
+            (0, "acpitz_0", "86000"),
+            (1, "acpitz_2", "85400"),
+            (2, "amdgpu", "96000"),
+            (3, "mt7925_phy0", "75000"),
+        ] {
+            let h = hwmon_root.join(format!("hwmon{idx}"));
+            fs::create_dir_all(&h).unwrap();
+            fs::write(h.join("name"), format!("{name}\n")).unwrap();
+            fs::write(h.join("temp1_input"), format!("{millic}\n")).unwrap();
+        }
+
+        // Actual NVMe device: Composite temp1_input = 56.0C, secondary controller Sensor 1 = 84.85C.
+        let nvme_hwmon = nvme_root.join("nvme0").join("hwmon7");
+        fs::create_dir_all(&nvme_hwmon).unwrap();
+        fs::write(nvme_hwmon.join("name"), "nvme\n").unwrap();
+        fs::write(nvme_hwmon.join("temp1_label"), "Composite\n").unwrap();
+        fs::write(nvme_hwmon.join("temp1_input"), "56000\n").unwrap();
+        fs::write(nvme_hwmon.join("temp2_label"), "Sensor 1\n").unwrap();
+        fs::write(nvme_hwmon.join("temp2_input"), "84850\n").unwrap();
+
+        // Companion hwmon symlink/dir for nvme with identical readings.
+        let hwmon_nvme = hwmon_root.join("hwmon7");
+        fs::create_dir_all(&hwmon_nvme).unwrap();
+        fs::write(hwmon_nvme.join("name"), "nvme\n").unwrap();
+        fs::write(hwmon_nvme.join("temp1_label"), "Composite\n").unwrap();
+        fs::write(hwmon_nvme.join("temp1_input"), "56000\n").unwrap();
+        fs::write(hwmon_nvme.join("temp2_label"), "Sensor 1\n").unwrap();
+        fs::write(hwmon_nvme.join("temp2_input"), "84850\n").unwrap();
+
+        let measured = read_nvme_max_temp_c_from(&nvme_root, &hwmon_root)
+            .expect("must read NVMe Composite temperature");
+        assert!(
+            (measured - 56.0).abs() < 1e-6,
+            "expected NVMe Composite 56.0C (ignoring acpitz 86C & Sensor 1 84.85C), got {measured}"
+        );
+
+        let policy = StoragePolicy::default();
+        assert_eq!(policy.max_nvme_temp_c, 70.0);
+        assert_eq!(policy.clear_nvme_temp_c, 65.0);
+
+        let mut m = healthy_metrics();
+        m.nvme_max_temp_c = Some(measured);
+
+        // Fresh admission succeeds cleanly at 56C.
+        let (res_fresh, cd_fresh) =
+            evaluate_admission_with_hysteresis(&m, &[], &policy, "tasks_worker_claim", 0, 2000, 0);
+        assert!(res_fresh.is_ok(), "56C NVMe must admit: {res_fresh:?}");
+        assert_eq!(cd_fresh, 0);
+
+        // Even after a prior cooldown expires (remaining=0s), 56C < 65C clear threshold clears cleanly.
+        let (res_clear, cd_clear) = evaluate_admission_with_hysteresis(
+            &m,
+            &[],
+            &policy,
+            "tasks_worker_claim",
+            0,
+            2061,
+            2060,
+        );
+        assert!(
+            res_clear.is_ok(),
+            "56C NVMe must clear expired cooldown: {res_clear:?}"
+        );
+        assert_eq!(cd_clear, 0);
+
+        // If only non-NVMe sensors exist (no nvme/drivetemp), sensor reader returns None (never trips).
+        let only_acpitz_nvme = root.path().join("empty_nvme");
+        let only_acpitz_hwmon = root.path().join("only_acpitz_hwmon");
+        let h0 = only_acpitz_hwmon.join("hwmon0");
+        fs::create_dir_all(&h0).unwrap();
+        fs::write(h0.join("name"), "acpitz_0\n").unwrap();
+        fs::write(h0.join("temp1_input"), "86000\n").unwrap();
+        assert_eq!(
+            read_nvme_max_temp_c_from(&only_acpitz_nvme, &only_acpitz_hwmon),
+            None
+        );
     }
 }

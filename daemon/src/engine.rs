@@ -55,7 +55,7 @@ use tokio::sync::Mutex;
 
 const MAX_LOG_LINES: usize = 1000;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
-const DEFAULT_ENGINE_PORT: u16 = 36900;
+pub const DEFAULT_ENGINE_PORT: u16 = 36900;
 
 /// Probe whether a standalone `hanzo-engine` is already healthy on the canonical loopback port.
 async fn probe_standalone_engine() -> Option<u16> {
@@ -400,6 +400,11 @@ impl Engine {
     /// The private port the managed `hanzo-engine` child listens on, while running.
     pub fn port(&self) -> Option<u16> {
         *self.port.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_port_for_test(&self, port: Option<u16>) {
+        *self.port.lock().unwrap() = port;
     }
 
     /// Verify whether the managed child process is still alive and reap/clear stale state on exit.
@@ -2137,6 +2142,24 @@ impl Engine {
             _ => {}
         }
 
+        // Decision routes (`/v1/decisions`, `/v1/ai/decisions`, `/v1/engine/decisions`):
+        // route to managed `hanzo-engine` (:36900) first (without rewriting decision
+        // model names to the active LLM), with graceful 404 fallback to legacy `:8082`.
+        if is_decisions_path(&path)
+            || sub.is_some_and(|s| s == "/decisions" || s.starts_with("/decisions/"))
+        {
+            let target = upstream(&req.target);
+            let resp = crate::kai_guard::proxy_decisions_with_engine(
+                self.port(),
+                &req.method,
+                &target,
+                &req.body,
+            )
+            .await;
+            self.record_usage_from_response(&resp);
+            return Ok(Reply::Whole(resp));
+        }
+
         // Inference / passthrough routes.
         let model_hint = extract_model_from_body(&req.body);
         let (port, rt) = match self.resolve_inference_target(model_hint.as_deref()).await {
@@ -2333,7 +2356,12 @@ pub fn proxied(path: &str) -> bool {
     is_ai || is_legacy_engine
 }
 
-/// Whether `path` is a top-level OpenAI/Anthropic inference path routed to local [`Engine`].
+/// Whether `path` is a top-level decisions route (`/v1/decisions` or `/v1/decisions/*`).
+pub fn is_decisions_path(path: &str) -> bool {
+    path == "/v1/decisions" || path.starts_with("/v1/decisions/")
+}
+
+/// Whether `path` is a top-level OpenAI/Anthropic/Decisions inference path routed to local [`Engine`].
 pub fn is_top_level_inference_path(path: &str) -> bool {
     path == "/v1/models"
         || path == "/v1/chat/completions"
@@ -2342,6 +2370,7 @@ pub fn is_top_level_inference_path(path: &str) -> bool {
         || path == "/v1/responses"
         || path == "/v1/messages"
         || path.starts_with("/v1/messages/")
+        || is_decisions_path(path)
 }
 
 /// Verify the spawned engine child is truly generation-ready (not `/health` or `/models` alone):

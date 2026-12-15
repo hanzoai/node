@@ -285,7 +285,12 @@ impl TasksWorker {
         .await;
     }
 
-    fn post_claim_mismatch(&self, input: &Value, worker_id: &str) -> Option<(String, u64)> {
+    fn post_claim_mismatch(
+        &self,
+        input: &Value,
+        worker_id: &str,
+        is_queue_job: bool,
+    ) -> Option<(String, u64)> {
         let Some(obj) = input.as_object() else {
             return None;
         };
@@ -305,9 +310,9 @@ impl TasksWorker {
                 return Some((format!("backend_mismatch:{b}"), 5));
             }
         }
-        // Declared footprints are a queue-worker contract. The embedded worker keeps
-        // its original admission: a model ledger it consults only for engines.
-        if self.cfg.lock().unwrap().queue_only {
+        // Declared footprints are enforced for every `queue:*` job (both queue-only
+        // workers and unified embedded hanzod workers).
+        if is_queue_job {
             let cfg = self.cfg.lock().unwrap().clone();
             let need_gb = obj.get("memory_gb").and_then(Value::as_u64).unwrap_or(0);
             if let Some(cap) = cfg.max_job_memory_gb.filter(|c| need_gb > *c) {
@@ -413,7 +418,8 @@ impl TasksWorker {
         let Some(mut act) = claimed else {
             return Ok(false);
         };
-        if cfg.queue_only {
+        let is_queue_job = cfg.queue_only || act.task_queue.starts_with("queue:");
+        if is_queue_job {
             // The class is the queue the job was claimed from, not a field the
             // submitter can set: `queue:<host>.p2` is P2.
             let class = act.task_queue.rsplit_once('.').map(|(_, c)| c).unwrap_or("p4");
@@ -432,7 +438,9 @@ impl TasksWorker {
             return Ok(false);
         }
 
-        if let Some((reason, delay)) = self.post_claim_mismatch(&act.input, &cfg.worker_id) {
+        if let Some((reason, delay)) =
+            self.post_claim_mismatch(&act.input, &cfg.worker_id, is_queue_job)
+        {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
@@ -468,7 +476,7 @@ impl TasksWorker {
         }
 
         // Held until this function returns, so the job owns the GPU for its whole run.
-        let Ok(_gpu_lock) = self.hold_gpu_lock() else {
+        let Ok(_gpu_lock) = self.hold_gpu_lock_for(is_queue_job) else {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
@@ -484,7 +492,7 @@ impl TasksWorker {
 
         // Reserve the declared memory in the shared ledger for the whole run, so an
         // engine start or another worker sees it and cannot be admitted into it.
-        let _reservation = if cfg.queue_only {
+        let _reservation = if is_queue_job {
             let need = act.input.get("memory_gb").and_then(Value::as_u64).unwrap_or(0);
             let p1 = act.input.get("class").and_then(Value::as_str) == Some("p1");
             let keep = cfg.min_free_memory_gb + if p1 { 0 } else { cfg.p1_reserve_gb };
@@ -562,20 +570,20 @@ impl TasksWorker {
         // Dropping the run kills the job's whole process group (SIGTERM, then
         // SIGKILL after a grace period so a checkpointing job can save).
         let outcome = tokio::select! {
-            r = self.execute_claimed(&act.r#type.name, &wf_id, &act.input, &cfg, token) => r,
+            r = self.execute_claimed(&act.r#type.name, &wf_id, &act.input, &cfg, token, is_queue_job) => r,
             _ = canceled.notified() => Err("canceled".to_string()),
         };
         hb_stop.store(true, Ordering::Relaxed);
         hb_handle.abort();
 
         // Only the bridge above writes these; a submitter-supplied value would be
-        // spliced into a URL carrying this worker's token. Queue-only workers have
+        // spliced into a URL carrying this worker's token. Queue jobs have
         // no bridge, and anywhere else the value must be a plain identifier.
         let bridge_id = |k: &str| {
             act.input
                 .get(k)
                 .and_then(Value::as_str)
-                .filter(|v| !cfg.queue_only && safe_id(v))
+                .filter(|v| !is_queue_job && safe_id(v))
                 .map(str::to_owned)
         };
         let bridge_wf = bridge_id("_bridge_wf_id");
@@ -644,8 +652,9 @@ impl TasksWorker {
         input: &Value,
         cfg: &WorkerConfig,
         token: &str,
+        is_queue_job: bool,
     ) -> Result<Value, String> {
-        if cfg.queue_only {
+        if is_queue_job {
             // A queue job runs a command and nothing else: no model-driven coding
             // turns, bot or team tasks, and no submitter-chosen workspace.
             if !matches!(act_type, "hanzod.run" | "echo") {
@@ -761,7 +770,7 @@ impl TasksWorker {
                 // A queue job learns who it is and where to checkpoint. The
                 // directory is stable across attempts, so a job requeued after a
                 // lost worker (P2/P3) resumes instead of restarting.
-                let command = if cfg.queue_only && act_type == "hanzod.run" {
+                let command = if is_queue_job && act_type == "hanzod.run" {
                     let dir = crate::paths::data().join("checkpoints").join(wf_id);
                     let attempt = input.get("_attempt").and_then(Value::as_u64).unwrap_or(1);
                     format!(
@@ -808,7 +817,7 @@ impl TasksWorker {
                 // Queue jobs stay isolated from cloud research by default, and only
                 // sync immutable attempt receipts to `/v1/research` when explicitly
                 // opted in via `sync_cloud: true` or a `candidate_id` binding.
-                let sync_cloud = if cfg.queue_only {
+                let sync_cloud = if is_queue_job {
                     match input.get("sync_cloud").and_then(Value::as_bool) {
                         Some(v) => v,
                         None => candidate_id.is_some(),
@@ -834,16 +843,16 @@ impl TasksWorker {
                     workspace: input
                         .get("workspace")
                         .and_then(Value::as_str)
-                        .filter(|_| !cfg.queue_only)
+                        .filter(|_| !is_queue_job)
                         .map(str::to_owned),
                     command,
                     artifact_paths,
                     max_compute_seconds: input.get("max_compute_seconds").and_then(Value::as_u64),
                     questions: input.get("questions").and_then(Value::as_i64),
                     // The operator, not the submitter, picks the sandbox on a queue
-                    // worker: GPU jobs need the host, and running on it is the
+                    // job: GPU jobs need the host, and running on it is the
                     // operator's opt-in (HANZO_RESEARCH_ALLOW_WORKSPACE).
-                    sandbox: if cfg.queue_only {
+                    sandbox: if is_queue_job {
                         Some("workspace".to_string())
                     } else {
                         input.get("sandbox").and_then(Value::as_str).map(str::to_owned)
@@ -852,7 +861,7 @@ impl TasksWorker {
                     project: input
                         .get("project")
                         .and_then(Value::as_str)
-                        .filter(|_| !cfg.queue_only)
+                        .filter(|_| !is_queue_job)
                         .map(str::to_owned),
                     sync_cloud,
                 };
