@@ -633,6 +633,7 @@ mod tests {
             lease_timeout: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
+            bft: Default::default(),
         };
         let b = QuasarBackend::open(cfg).await.unwrap();
         Arc::new(b)
