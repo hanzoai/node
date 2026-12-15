@@ -10,6 +10,7 @@ mod bft_tests;
 pub mod backend;
 pub mod cluster;
 pub mod etcd_proto;
+pub mod hooks;
 pub mod keeper_adapter;
 pub mod kine;
 pub mod lease_coordinator;
