@@ -85,25 +85,46 @@ pub fn parse_models_json(body: &str) -> Vec<String> {
     ids
 }
 
+/// Normalizes model display IDs to the canonical hyphenated `family-version`
+/// convention (`zen-7`, `kai-2`, `enso-1`), while preserving backwards-compatible
+/// aliases on the wire (`zen7`, `zen7-mini`, `kai`, `kai-2.0`, `enso-*`).
+pub fn canonical_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("zen7") {
+        return "zen-7".to_string();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("zen7-")
+        .or_else(|| trimmed.strip_prefix("Zen7-"))
+    {
+        return format!("zen-7-{rest}");
+    }
+    if trimmed.eq_ignore_ascii_case("kai-2.0") {
+        return "kai-2".to_string();
+    }
+    trimmed.to_string()
+}
+
 /// Normalizes endpoint model aliases for display:
 /// - Collapses Enso routing tiers (`enso-flash`, `enso-pro`, `enso-max`,
 ///   `enso-ultra`, etc.) into a single `"enso-1"` entry.
 /// - Normalizes Kai's `"kai"` alias (served from `kai-2.0`) to `"kai-2"`.
+/// - Normalizes `"zen7"` / `"zen7-*"` to `"zen-7"` / `"zen-7-*"`.
 pub fn normalize_endpoint_models(source: &str, mut ids: Vec<String>) -> Vec<String> {
     if source == "enso" && !ids.is_empty() {
         if ids.iter().all(|id| id == "enso" || id.starts_with("enso-")) {
             return vec!["enso-1".to_string()];
         }
     }
-    if source == "kai" {
-        for id in &mut ids {
-            if id == "kai" {
-                *id = "kai-2".to_string();
-            }
+    for id in &mut ids {
+        if source == "kai" && id == "kai" {
+            *id = "kai-2".to_string();
+        } else {
+            *id = canonical_model_id(id);
         }
-        ids.sort();
-        ids.dedup();
     }
+    ids.sort();
+    ids.dedup();
     ids
 }
 
@@ -271,7 +292,7 @@ fn probe_local_models(port: u16, source: &str) -> Vec<LoadedModel> {
 #[cfg(target_os = "linux")]
 fn probe_user_services() -> Vec<LocalService> {
     const CANDIDATES: &[(&str, &str)] = &[
-        ("hanzo-engine-zen7.service", "Zen7 Engine (:36900)"),
+        ("hanzo-engine-zen7.service", "Zen 7 Engine (:36900)"),
         ("hanzo-local-kai.service", "Kai Decision (:8082)"),
         ("hanzo-local-enso.service", "Enso Engine (:8080)"),
         ("hanzo-local-zen.service", "Zen Router (:8081)"),
@@ -307,7 +328,7 @@ fn discover_disk_models() -> Vec<DiskModel> {
         .filter(|m| !m.is_drafter && !m.id.starts_with("adapters/"))
         .map(|m| DiskModel {
             id: m.id,
-            title: m.title,
+            title: canonical_model_id(&m.title),
             size_gib: m.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         })
         .collect();
@@ -332,7 +353,7 @@ fn collect_snapshot(
     // 1. Models actively managed by hanzod's own Engine.
     if let (Some(id), Some(port)) = (engine.active_model_id(), engine.port()) {
         loaded.push(LoadedModel {
-            id,
+            id: canonical_model_id(&id),
             port,
             source: "hanzod".into(),
             managed: true,
@@ -895,8 +916,8 @@ mod tests {
             vec!["kai-2"]
         );
         assert_eq!(
-            normalize_endpoint_models("engine", vec!["zen7".into()]),
-            vec!["zen7"]
+            normalize_endpoint_models("engine", vec!["zen7".into(), "zen7-mini".into()]),
+            vec!["zen-7", "zen-7-mini"]
         );
     }
 
