@@ -1,123 +1,208 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
-	"math/big"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
-	"github.com/holiman/uint256"
-	"github.com/luxfi/crypto"
-	"github.com/luxfi/precompile/poai"
+	"hanzo.ai/attestor/receipt"
 )
 
-// fakeChain answers the few JSON-RPC calls the submitter makes and counts mints.
-func fakeChain(t *testing.T, now uint64, sent *atomic.Int32) *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var q struct {
-			Method string `json:"method"`
-		}
-		json.NewDecoder(r.Body).Decode(&q)
-		var res any
-		switch q.Method {
-		case "eth_getBlockByNumber":
-			res = map[string]any{"timestamp": "0x" + big.NewInt(int64(now)).Text(16), "baseFeePerGas": "0x1"}
-		case "eth_getTransactionCount":
-			res = "0x0"
-		case "eth_sendRawTransaction":
-			sent.Add(1)
-			res = "0x" + strings.Repeat("ab", 32)
-		case "eth_getTransactionReceipt":
-			res = map[string]any{"status": "0x1", "transactionHash": "0x" + strings.Repeat("ab", 32), "blockNumber": "0x5", "blockHash": "0x" + strings.Repeat("cd", 32),
-				"transactionIndex": "0x0", "gasUsed": "0x1", "cumulativeGasUsed": "0x1", "logs": []any{}, "logsBloom": "0x" + strings.Repeat("00", 256), "type": "0x2"}
-		}
-		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": res})
-	}))
-}
+const epoch0End = genesis0 + dayLen // the chain's clock past this closes epoch 0
 
-func service(t *testing.T, url, journal string) *Service {
-	var keys []*mldsa65.PrivateKey
-	for range 4 {
-		_, sk, _ := mldsa65.GenerateKey(rand.Reader)
-		keys = append(keys, sk)
-	}
-	k, _ := crypto.GenerateKey()
-	chain := &Chain{URLs: []string{url}}
-	p := poai.Default(1_000)
-	return &Service{Network: "testnet", ChainID: 36962, Set: &Set{NetworkID: 36962, Generation: 1, Keys: keys}, Signers: []int{0, 1, 2},
-		Ledger: NewLedger(p, 1), Chain: chain, Sub: &Submitter{Chain: chain, Key: k, ChainID: big.NewInt(36962)},
-		Rate: uint256.NewInt(100_000_000_000_000), done: map[string]bool{}, Journal: journal}
-}
-
-func receipt(t *testing.T, at int64) WorkIn {
-	pub, sk, _ := ed25519.GenerateKey(nil)
-	var nonce [8]byte
-	rand.Read(nonce[:])
-	r := Receipt{Version: 1, NodeID: nodeID(pub), PublicKeyB64: base64.StdEncoding.EncodeToString(pub), Network: "testnet",
-		WorkloadID: "w", Model: "zen7", InputTokens: 1, OutputTokens: 1, ComputeMs: 1, IssuedAtUnix: at, Nonce: hex.EncodeToString(nonce[:])}
-	sum := sha256.Sum256([]byte(r.preimage()))
-	r.PayloadSHA256 = hex.EncodeToString(sum[:])
-	r.ReceiptID = "rcpt-" + r.PayloadSHA256[:16]
-	r.SignatureB64 = base64.StdEncoding.EncodeToString(ed25519.Sign(sk, []byte(r.PayloadSHA256)))
-	return WorkIn{Receipt: r, User: "0x" + strings.Repeat("11", 20), Provider: "0x" + strings.Repeat("22", 20), Requests: 1, PaidMicroUSD: 1_000_000}
-}
-
-func TestEpochClosesMintsOnceAndSurvivesRestart(t *testing.T) {
-	var sent atomic.Int32
-	// epoch 0 ends at genesisStart + one day; the chain's clock is past it
-	srv := fakeChain(t, 1_000+86_400+1, &sent)
-	defer srv.Close()
+func TestEpochClosesSettlesOnceAndSurvivesRestart(t *testing.T) {
+	w := newWorld()
+	chain := newFakeChain(t, epoch0End+1)
 	j := filepath.Join(t.TempDir(), "j.jsonl")
-	s := service(t, srv.URL, j)
-	in := receipt(t, 1_500)
-	if _, err := s.Accept(in, 1_600); err != nil {
+	s := service(t, w, chain, j)
+	ev := w.evidence("r1", genesis0+500, nil)
+	if _, err := s.Accept(t.Context(), ev, genesis0+600); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := s.Accept(in, 1_600); err == nil {
-		t.Fatal("the same receipt was accepted twice")
 	}
 	if err := s.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if sent.Load() != 1 || len(s.minted) != 1 {
-		t.Fatalf("sent %d minted %d", sent.Load(), len(s.minted))
+	if chain.sent.Load() != 1 || len(s.minted) != 1 || !chain.spent(claimOf(t, ev)) {
+		t.Fatalf("sent %d minted %d", chain.sent.Load(), len(s.minted))
 	}
-	if err := s.Close(t.Context()); err != nil || sent.Load() != 1 {
-		t.Fatal("an issued epoch minted again")
+	if err := s.Close(t.Context()); err != nil || chain.sent.Load() != 1 {
+		t.Fatal("an issued epoch settled again")
 	}
-	// restart: same journal, fresh process
-	s2 := service(t, srv.URL, j)
+	// restart: same journal, fresh process, same chain
+	s2 := service(t, w, chain, j)
 	s2.Set = s.Set
-	if err := s2.replay(); err != nil {
+	if err := s2.replay(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if err := s2.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if sent.Load() != 1 {
-		t.Fatalf("restart re-minted: %d sends", sent.Load())
+	if chain.sent.Load() != 1 || len(s2.minted) != 1 {
+		t.Fatalf("restart settled again: %d sends", chain.sent.Load())
+	}
+	// and the closed epoch takes no late work after the restart
+	if _, err := s2.Accept(t.Context(), w.evidence("late", genesis0+700, nil), genesis0+800); Reason(err) != ReasonClosed {
+		t.Fatalf("late work into a closed epoch: %v", err)
 	}
 }
 
 func TestEpochStaysOpenUntilTheChainClockPassesIt(t *testing.T) {
-	var sent atomic.Int32
-	srv := fakeChain(t, 1_000+100, &sent)
-	defer srv.Close()
-	s := service(t, srv.URL, "")
-	if _, err := s.Accept(receipt(t, 1_500), 1_600); err != nil {
+	w := newWorld()
+	chain := newFakeChain(t, genesis0+100)
+	s := service(t, w, chain, filepath.Join(t.TempDir(), "j"))
+	if _, err := s.Accept(t.Context(), w.evidence("r1", genesis0+500, nil), genesis0+600); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Close(t.Context()); err != nil || sent.Load() != 0 {
-		t.Fatalf("minted before the epoch closed: %v %d", err, sent.Load())
+	if err := s.Close(t.Context()); err != nil || chain.sent.Load() != 0 {
+		t.Fatalf("settled before the epoch closed: %v %d", err, chain.sent.Load())
+	}
+}
+
+// Replay: the same signed evidence, again, is refused. A node changing its
+// nonce, or a second node claiming the same workload, is refused too.
+func TestReplayAndDuplicatesAreRefused(t *testing.T) {
+	w := newWorld()
+	s := service(t, w, newFakeChain(t, genesis0), filepath.Join(t.TempDir(), "j"))
+	at := uint64(genesis0 + 500)
+	ev := w.evidence("r1", at, nil)
+	if _, err := s.Accept(t.Context(), ev, at+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Accept(t.Context(), ev, at+1); Reason(err) != ReasonDuplicate {
+		t.Fatalf("same evidence twice: %v", err)
+	}
+	if _, err := s.Accept(t.Context(), w.evidence("r1", at, nil), at+1); Reason(err) != ReasonDuplicate {
+		t.Fatalf("same workload, fresh nonce: %v", err)
+	}
+	// a second registered operator claiming the same request
+	n2 := key("node2")
+	w2 := *w
+	w2.node = n2
+	s.Policy.Operators[receipt.NodeID(n2.Public().(ed25519.PublicKey))] = w.provider
+	if _, err := s.Accept(t.Context(), w2.evidence("r1", at, nil), at+1); Reason(err) != ReasonWorkload {
+		t.Fatalf("same workload, another node: %v", err)
+	}
+	if got := s.counts["rejected_duplicate"]; got != 2 {
+		t.Fatalf("rejected_duplicate = %d", got)
+	}
+	if n := len(s.Ledger.Open()); n != 1 {
+		t.Fatalf("open epochs %d", n)
+	}
+}
+
+// Double settlement: the chain has already spent the claim (a restart that lost
+// its journal, a second attestor, a replayed transaction). Nothing is sent and
+// the claim is recorded as settled.
+func TestDoubleSettlementSendsNothing(t *testing.T) {
+	w := newWorld()
+	chain := newFakeChain(t, epoch0End+1)
+	ev := w.evidence("r1", genesis0+500, nil)
+	chain.claimed[claimOf(t, ev)] = true
+	s := service(t, w, chain, filepath.Join(t.TempDir(), "j"))
+	if _, err := s.Accept(t.Context(), ev, genesis0+600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if chain.sent.Load() != 0 {
+		t.Fatalf("settled a spent claim: %d sends", chain.sent.Load())
+	}
+	if len(s.minted) != 1 || s.minted[0].Tx != "" {
+		t.Fatalf("not recorded as already spent: %+v", s.minted)
+	}
+}
+
+// A settlement that landed but whose receipt never came back is recorded, not
+// repeated; and a journal lost entirely cannot re-mint what the chain holds.
+func TestLostReceiptAndLostJournalDoNotRemint(t *testing.T) {
+	w := newWorld()
+	chain := newFakeChain(t, epoch0End+1)
+	chain.failTx = true
+	s := service(t, w, chain, filepath.Join(t.TempDir(), "j"))
+	s.Sub.Polls, s.Sub.Every = 2, time.Millisecond // the send lands, its receipt never comes back
+	ctx := t.Context()
+	ev := w.evidence("r1", genesis0+500, nil)
+	if _, err := s.Accept(ctx, ev, genesis0+600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("a landed settlement was not recognised: %v", err)
+	}
+	if chain.sent.Load() != 1 || len(s.minted) != 1 {
+		t.Fatalf("sent %d minted %d", chain.sent.Load(), len(s.minted))
+	}
+	chain.failTx = false
+	// a fresh process with no journal at all: same evidence is re-accepted, and the chain refuses the rest
+	s2 := service(t, w, chain, filepath.Join(t.TempDir(), "empty"))
+	s2.Set = s.Set
+	if _, err := s2.Accept(t.Context(), ev, genesis0+600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if chain.sent.Load() != 1 {
+		t.Fatalf("a lost journal re-minted: %d sends", chain.sent.Load())
+	}
+}
+
+type failingStore struct{}
+
+func (failingStore) PutWork(_ context.Context, _ Entry) error { return errors.New("datastore down") }
+func (failingStore) PutEpoch(_ context.Context, _ Commitment) error {
+	return errors.New("datastore down")
+}
+func (failingStore) PutMint(_ context.Context, _ Minted) error { return errors.New("datastore down") }
+
+// Nothing is accepted that is not kept.
+func TestEvidenceThatCannotBeStoredIsNotAccepted(t *testing.T) {
+	w := newWorld()
+	s := service(t, w, newFakeChain(t, genesis0), filepath.Join(t.TempDir(), "j"))
+	s.Store = Stores{failingStore{}}
+	ev := w.evidence("r1", genesis0+500, nil)
+	if _, err := s.Accept(t.Context(), ev, genesis0+600); Reason(err) != ReasonStore {
+		t.Fatalf("%v", err)
+	}
+	if len(s.Ledger.Open()) != 0 {
+		t.Fatal("an unrecorded claim stands")
+	}
+	s.Store = Stores{&Journal{Path: filepath.Join(t.TempDir(), "j2")}}
+	if _, err := s.Accept(t.Context(), ev, genesis0+600); err != nil {
+		t.Fatalf("the same evidence, once the store is back: %v", err)
+	}
+}
+
+func TestHTTP(t *testing.T) {
+	w := newWorld()
+	s := service(t, w, newFakeChain(t, genesis0), filepath.Join(t.TempDir(), "j"))
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	post := func(ev Evidence) int {
+		b, _ := json.Marshal(ev)
+		r, err := http.Post(srv.URL+"/v1/poai/work", "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		return r.StatusCode
+	}
+	// the clock the handler uses is the wall clock, so this evidence is stale or from before genesis: refused, counted
+	if got := post(w.evidence("r1", genesis0+5, nil)); got != http.StatusUnprocessableEntity {
+		t.Fatalf("status %d", got)
+	}
+	r, _ := http.Get(srv.URL + "/metrics")
+	var b bytes.Buffer
+	b.ReadFrom(r.Body)
+	if !strings.Contains(b.String(), `hanzo_poai_rejected_total{reason="stale"} 1`) {
+		t.Fatalf("metrics: %s", b.String())
 	}
 }

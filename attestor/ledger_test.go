@@ -1,35 +1,37 @@
 package main
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/luxfi/precompile/poai"
+
+	"hanzo.ai/attestor/receipt"
 )
 
-func w(id byte, requests uint32, quality uint8, fee uint64) Work {
+var fee = *uint256.NewInt(0).SetAllOne()
+
+func w(id byte, epoch uint32, requests uint32, quality uint8, paid uint256.Int) Work {
 	var x Work
-	x.ClaimID[0], x.User[0], x.Provider[0] = id, id, 0xaa
-	x.Requests, x.Quality = requests, quality
-	x.PaidAI = *uint256.NewInt(fee)
+	x.Claim[0], x.Workload[0], x.Node[0] = id, id, id
+	x.User[0], x.Provider[0] = id, 0xaa
+	x.Epoch, x.Requests, x.Quality, x.PaidAI = epoch, requests, quality, paid
+	x.InputTokens, x.OutputTokens, x.ComputeMs, x.PaidMicroUSD = 10, 20, 30, 40
+	x.Leaf = receipt.ID{id, 1}
 	return x
 }
 
 func TestEpochIsSplitProRataAndEveryRecordChecks(t *testing.T) {
 	p := poai.Default(1_000)
-	l := NewLedger(p, 1)
-	// three claims: work 100, 300, 600 -> shares 10%, 30%, 60% of what the budget allows
-	for _, x := range []Work{w(1, 1, 100, 0), w(2, 3, 100, 0), w(3, 6, 100, 0)} {
-		if err := l.Register(90, x); err != nil {
+	l := NewLedger(36964, p, 1)
+	// three claims: work 100, 300, 600
+	for _, x := range []Work{w(1, 90, 1, 100, fee), w(2, 90, 3, 100, fee), w(3, 90, 6, 100, fee)} {
+		if err := l.Register(x); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// make fee cover gross: fee is value paid, set generously
-	l.epochs[90][0].PaidAI = *uint256.NewInt(0).SetAllOne()
-	for i := range l.epochs[90] {
-		l.epochs[90][i].PaidAI.SetAllOne()
-	}
-	recs, err := l.Issue(90, 36962, 5_000)
+	recs, c, err := l.Issue(90, 36964, 5_000)
 	if err != nil || len(recs) != 3 {
 		t.Fatalf("%v %d", err, len(recs))
 	}
@@ -51,33 +53,79 @@ func TestEpochIsSplitProRataAndEveryRecordChecks(t *testing.T) {
 		t.Fatal("cumulative_after is not the running total")
 	}
 	// the ceiling (1 AI a request) binds long before the daily budget does here
-	one := uint256.NewInt(1_000_000_000_000_000_000)
-	var want uint256.Int
-	want.Mul(one, uint256.NewInt(10)) // 1+3+6 requests
-	if !sum.Eq(&want) {
+	want := new(uint256.Int).Mul(uint256.NewInt(1_000_000_000_000_000_000), uint256.NewInt(10))
+	if !sum.Eq(want) {
 		t.Fatalf("sum %s want %s", sum.Dec(), want.Dec())
+	}
+	if c.Count != 3 || c.Requests != 10 || c.Work != 1000 || c.InputTokens != 30 || c.PaidMicroUSD != 120 {
+		t.Fatalf("commitment totals: %+v", c)
 	}
 }
 
 func TestRefusals(t *testing.T) {
-	l := NewLedger(poai.Default(0), 1)
-	if err := l.Register(1, w(1, 1, 100, 0)); err != nil {
+	l := NewLedger(36964, poai.Default(0), 1)
+	if err := l.Register(w(1, 1, 1, 100, fee)); err != nil {
 		t.Fatal(err)
 	}
-	if l.Register(1, w(1, 1, 100, 0)) != ErrDuplicate {
+	if !errors.Is(l.Register(w(1, 1, 1, 100, fee)), ErrDuplicate) {
 		t.Fatal("a claim registers once")
 	}
-	if l.Register(1, w(2, 0, 100, 0)) == nil || l.Register(1, w(3, 1, 0, 0)) == nil {
+	// another node, another claim id, the same workload
+	other := w(2, 1, 1, 100, fee)
+	other.Workload = w(1, 0, 0, 0, fee).Workload
+	if !errors.Is(l.Register(other), ErrWorkload) {
+		t.Fatal("a workload is claimed once, whoever claims it")
+	}
+	if l.Register(w(3, 1, 0, 100, fee)) == nil || l.Register(w(4, 1, 1, 0, fee)) == nil {
 		t.Fatal("empty or zero-quality work earns nothing")
 	}
-	if _, err := l.Issue(1, 1, 1); err != nil {
+	if _, _, err := l.Issue(1, 1, 1); err != nil {
 		t.Fatal(err)
 	}
-	if l.Register(1, w(4, 1, 100, 0)) != ErrClosed {
+	if !errors.Is(l.Register(w(5, 1, 1, 100, fee)), ErrClosed) {
 		t.Fatal("an issued epoch takes no more claims")
 	}
-	if _, err := l.Issue(1, 1, 1); err != ErrClosed {
+	if !errors.Is(l.Register(w(6, 0, 1, 100, fee)), ErrClosed) {
+		t.Fatal("an epoch behind the last closed one takes no claims")
+	}
+	if _, _, err := l.Issue(1, 1, 1); !errors.Is(err, ErrClosed) {
 		t.Fatal("an epoch is issued once")
+	}
+}
+
+func TestUnderpaidWorkEarnsNothingAndDoesNotBlockTheRest(t *testing.T) {
+	p := poai.Default(0)
+	l := NewLedger(36964, p, 1)
+	l.Register(w(1, 5, 1, 100, *uint256.NewInt(1))) // paid far less than it would emit
+	l.Register(w(2, 5, 1, 100, fee))
+	recs, c, err := l.Issue(5, 1, 1)
+	if err != nil || len(recs) != 1 || recs[0].ClaimID[0] != 2 || recs[0].Seq != 1 {
+		t.Fatalf("%v %+v", err, recs)
+	}
+	if c.Count != 2 {
+		t.Fatal("underpaid work is still verified evidence and stays in the commitment")
+	}
+}
+
+func TestCommitmentsChainAndRecompute(t *testing.T) {
+	l := NewLedger(36964, poai.Default(0), 1)
+	l.Register(w(1, 1, 1, 100, fee))
+	l.Register(w(2, 2, 1, 100, fee))
+	_, c1, _ := l.Issue(1, 1, 1)
+	_, c2, _ := l.Issue(2, 1, 1)
+	if c1.Prev != (receipt.ID{}) || c2.Prev != c1.Digest() {
+		t.Fatal("commitments are not chained")
+	}
+	if again := Summarize(36964, 1, receipt.ID{}, []Work{w(1, 1, 1, 100, fee)}); again.Digest() != c1.Digest() {
+		t.Fatal("a commitment does not recompute from its claims")
+	}
+	if path, leaf, ok := l.Proof(2, w(2, 0, 0, 0, fee).Claim); !ok || !receipt.VerifyProof(c2.Root, leaf, path) {
+		t.Fatal("a claim's proof does not verify under its epoch's root")
+	}
+	// changing one claim changes the digest of its epoch and of every later one
+	alt := Summarize(36964, 1, receipt.ID{}, []Work{w(9, 1, 1, 100, fee)})
+	if alt.Digest() == c1.Digest() {
+		t.Fatal("a different claim, the same digest")
 	}
 }
 

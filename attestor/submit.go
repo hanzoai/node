@@ -28,6 +28,7 @@ var precompile = common.HexToAddress("0x0300000000000000000000000000000000000000
 // Selectors, first four calldata bytes as a big-endian u32 (luxfi/precompile ai).
 const (
 	selMint        uint32 = 0x07000000
+	selClaimed     uint32 = 0x09000000
 	selApplyAnchor uint32 = 0x0c000000
 )
 
@@ -113,6 +114,24 @@ func (c *Chain) hexU64(ctx context.Context, method string, params ...any) (uint6
 	return hexutil.DecodeUint64(s)
 }
 
+// Claimed reports whether the chain has spent the claim: the settlement's own
+// memory, read from the chain rather than from this process.
+func (c *Chain) Claimed(ctx context.Context, claim [32]byte) (bool, error) {
+	r, err := c.call(ctx, "eth_call", map[string]string{"to": precompile.Hex(), "data": hexutil.Encode(calldata(selClaimed, claim[:]))}, "latest")
+	if err != nil {
+		return false, err
+	}
+	var s string
+	if err := json.Unmarshal(r, &s); err != nil {
+		return false, err
+	}
+	b, err := hexutil.Decode(s)
+	if err != nil || len(b) != 32 {
+		return false, errors.New("claimed: not a 32-byte answer")
+	}
+	return b[31] == 1, nil
+}
+
 // Timestamp is the latest block's time, the clock the precompile judges expiry
 // and epoch closure by.
 func (c *Chain) Timestamp(ctx context.Context) (uint64, error) {
@@ -135,6 +154,8 @@ type Submitter struct {
 	Chain   *Chain
 	Key     *ecdsa.PrivateKey
 	ChainID *big.Int
+	Polls   int           // receipt polls before giving up; 120 if zero
+	Every   time.Duration // between polls; one second if zero
 }
 
 func calldata(sel uint32, envelope []byte) []byte {
@@ -178,11 +199,18 @@ func (s *Submitter) Send(ctx context.Context, data []byte) (*types.Receipt, erro
 	if err := s.Chain.send(ctx, hexutil.Encode(raw)); err != nil {
 		return nil, err
 	}
-	for i := 0; i < 120; i++ {
+	polls, every := s.Polls, s.Every
+	if polls == 0 {
+		polls = 120
+	}
+	if every == 0 {
+		every = time.Second
+	}
+	for i := 0; i < polls; i++ {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(every):
 		}
 		rr, err := s.Chain.call(ctx, "eth_getTransactionReceipt", signed.Hash().Hex())
 		if err != nil || string(rr) == "null" {
@@ -197,5 +225,5 @@ func (s *Submitter) Send(ctx context.Context, data []byte) (*types.Receipt, erro
 		}
 		return &rc, nil
 	}
-	return nil, errors.New("no receipt in two minutes")
+	return nil, errors.New("no receipt seen")
 }

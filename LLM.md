@@ -132,6 +132,32 @@ the handshake proves them, so an address belonging to someone else is refused
 rather than believed. The mesh is not the quorum — `peers` reports who was
 reached and the rule already says how many are enough.
 
+## Proof-of-AI attestor (`attestor/`)
+
+Receipts to settlement, off mainnet. Spec: HIP-1483; emission rules: HIP-0001
+and HIP-1479 (this adds none).
+
+- `attestor/receipt` is the wire: Compute (node-signed) and Usage (cloud-signed)
+  statements, fixed-width, Ed25519, domain-separated, plus the Merkle root and
+  proofs. Any signer in any language matches `receipt/testdata/vectors.json`.
+- A claim exists only where both statements verify and agree (`policy.go`). The
+  verifier trusts its network, one pinned usage issuer key, and the operator
+  registry; it trusts nothing the submitter adds. `claimId` is the node and the
+  workload, so a fresh nonce does not make a second claim.
+- Epochs close in order, once (`ledger.go`). Each close yields a commitment
+  (counts, totals, Merkle root over verified pairs, digest of the previous
+  commitment). Underpaid claims earn nothing and stay in the commitment.
+- Nothing is accepted that is not kept (`sink.go`): a journal and/or Datastore
+  (`poai_receipt`, `poai_epoch`, `poai_mint`; the password comes from a file).
+- Settlement asks the chain's own spent set (`claimed`) before and after every
+  send, so a replayed or lost-receipt settlement is recorded, never repeated.
+- `attestor audit` re-derives a stored history and exits non-zero on any
+  disagreement (tampered or repeated evidence, edited commitment, settlement
+  that the rules do not give, claim the chain has not spent).
+- It refuses to run for network 36963. Mainnet settlement is the A-chain's.
+- Not built: the engine and cloud emitters (the Go signers in `receipt` are
+  what they call), an on-chain anchor of the commitment digest, a quality score.
+
 ## Building
 
     cargo build --release

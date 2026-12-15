@@ -7,42 +7,53 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
 	"net/http"
-	"os"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/luxfi/precompile/poai"
+
+	"hanzo.ai/attestor/receipt"
 )
 
-// Service is the testnet attestor: it registers verified work while an epoch is
-// open and, once the chain's clock has closed it, issues the epoch's records,
-// signs them as the pinned attester set, and submits the mints.
+// Service is the testnet and devnet attestor: it verifies evidence, keeps it,
+// and once the chain's clock has closed an epoch it commits the epoch, issues
+// its records, signs them as the pinned attester set, and settles the mints.
 //
-// It is NOT the A-chain. On testnet it stands in for it, and says so: quality is
-// "receipt verified" (signature, freshness, one-shot), not a scored output.
+// It is NOT the A-chain. Off mainnet it stands in for it, and says so: quality
+// is "both parties signed", not a scored output. Mainnet settlement is the
+// A-chain's and is not enabled here.
 type Service struct {
 	Network string
 	ChainID uint64
+	Policy  *Policy
 	Set     *Set
 	Signers []int
 	Ledger  *Ledger
 	Chain   *Chain
 	Sub     *Submitter
-	Rate    *uint256.Int // AI wei per micro-USD of paid usage; DAO parameter (placeholder on testnet)
-	Journal string       // append-only jsonl of work and mints; replayed on boot
+	Rate    *uint256.Int // AI wei per micro-USD of paid usage; DAO parameter (placeholder off mainnet)
+	Store   Store        // evidence, commitments and settlements; a failed write fails the operation
+	Archive Archive      // replayed on boot
 
 	mu      sync.Mutex
 	minted  []Minted
-	done    map[string]bool // claim ids already minted, from the journal
-	pending []poai.Record   // issued, not yet minted: retried until the chain takes them
+	done    map[string]bool // claim ids settled, from the archive or the chain
+	pending []poai.Record   // issued, not yet settled: retried until the chain takes them
+	commits []Commitment    // closed, not yet stored: stored before any mint of their epoch
+	unsaved []Minted        // settled on chain, not yet stored
+	counts  map[string]uint64
 }
 
 // Minted is one receipt of emission: the record and the transaction that
-// credited it.
+// credited it. Tx is empty when the chain had already spent the claim.
 type Minted struct {
 	Epoch    uint32 `json:"epoch"`
 	Seq      uint64 `json:"seq"`
@@ -55,121 +66,116 @@ type Minted struct {
 	Block    uint64 `json:"block"`
 }
 
-// WorkIn is what a miner submits: its signed receipt, who the work was for, who
-// is paid as provider, and what the customer paid for it.
-type WorkIn struct {
-	Receipt      Receipt `json:"receipt"`
-	User         string  `json:"user"`
-	Provider     string  `json:"provider"`
-	Requests     uint32  `json:"requests"`
-	PaidMicroUSD uint64  `json:"paid_usd_micros"`
+func (s *Service) count(k string) {
+	s.mu.Lock()
+	s.counts[k]++
+	s.mu.Unlock()
 }
 
-func addr20(s string) (a [20]byte, err error) {
-	b, err := hex.DecodeString(trim0x(s))
-	if err != nil || len(b) != 20 {
-		return a, fmt.Errorf("want a 20-byte hex address")
+// Accept verifies one piece of evidence and, if it stands, registers and keeps
+// it. It returns the epoch the work belongs to.
+func (s *Service) Accept(ctx context.Context, ev Evidence, now uint64) (uint32, error) {
+	e, err := s.accept(ctx, ev, now)
+	if err != nil {
+		s.count("rejected_" + Reason(err))
+		return 0, err
 	}
-	copy(a[:], b)
-	return a, nil
+	s.count("accepted")
+	return e, nil
 }
 
-func trim0x(s string) string {
-	if len(s) > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
-		return s[2:]
+func (s *Service) accept(ctx context.Context, ev Evidence, now uint64) (uint32, error) {
+	w, err := s.register(ev, now)
+	if err != nil {
+		return 0, err
 	}
-	return s
+	if err := s.Store.PutWork(ctx, Entry{Epoch: w.Epoch, Evidence: ev}); err != nil {
+		s.Ledger.Forget(w)
+		return 0, &Reject{Reason: ReasonStore, Err: err}
+	}
+	return w.Epoch, nil
 }
 
-// epochOf is the epoch of era 0 that contains t. Era 0 is the only era a
-// testnet reaches; the era length and epoch count are the params' own.
-func (s *Service) epochOf(t int64) (uint32, bool) {
-	p := s.Ledger.P
-	if t < int64(p.GenesisStart) {
-		return 0, false
+// register verifies evidence and enters it in the ledger, writing nothing.
+func (s *Service) register(ev Evidence, now uint64) (Work, error) {
+	sc, su := ev.Signed()
+	v, err := s.Policy.Verify(sc, su, now)
+	if err != nil {
+		return Work{}, err
 	}
-	secs := p.EraSeconds / uint64(p.EraEpochs)
-	return uint32((uint64(t) - p.GenesisStart) / secs), true
+	w := Work{Verified: v, Requests: 1, Quality: 100, PaidAI: Convert(v.PaidMicroUSD, s.Rate)}
+	return w, s.Ledger.Register(w)
 }
 
 func (s *Service) epochEnd(e uint32) uint64 {
-	p := s.Ledger.P
+	p := s.Policy.Params
 	return poai.EpochEnd(p.GenesisStart, p.EraSeconds, e, p.EraEpochs)
 }
 
-// Accept verifies and registers one piece of work.
-func (s *Service) Accept(in WorkIn, now int64) (uint32, error) {
-	if err := in.Receipt.Verify(s.Network, now, 7*24*3600); err != nil {
-		return 0, err
-	}
-	user, err := addr20(in.User)
-	if err != nil {
-		return 0, fmt.Errorf("user: %w", err)
-	}
-	prov, err := addr20(in.Provider)
-	if err != nil {
-		return 0, fmt.Errorf("provider: %w", err)
-	}
-	epoch, ok := s.epochOf(in.Receipt.IssuedAtUnix)
-	if !ok {
-		return 0, fmt.Errorf("work predates genesisStart")
-	}
-	if in.Requests == 0 {
-		in.Requests = 1
-	}
-	dev, nonce := in.Receipt.deviceAndNonce()
-	paid := Convert(in.PaidMicroUSD, s.Rate)
-	w := Work{ClaimID: poai.ClaimID(dev, nonce), User: user, Provider: prov, Requests: in.Requests, Quality: 100, PaidAI: paid}
-	if err := s.Ledger.Register(epoch, w); err != nil {
-		return 0, err
-	}
-	s.journal(map[string]any{"work": in, "epoch": epoch})
-	return epoch, nil
-}
-
-func (s *Service) journal(v any) {
-	if s.Journal == "" {
-		return
-	}
-	f, err := os.OpenFile(s.Journal, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		log.Printf("journal: %v", err)
-		return
-	}
-	defer f.Close()
-	b, _ := json.Marshal(v)
-	f.Write(append(b, '\n'))
-}
-
-// Close issues and mints every epoch that has ended on the chain's clock.
+// Close commits, issues and settles every epoch that has ended on the chain's
+// clock, oldest first.
 func (s *Service) Close(ctx context.Context) error {
 	now, err := s.Chain.Timestamp(ctx)
 	if err != nil {
 		return err
 	}
-	s.Ledger.mu.Lock()
 	var due []uint32
-	for e := range s.Ledger.epochs {
-		if !s.Ledger.issued[e] && now >= s.epochEnd(e) {
+	for e := range s.Ledger.Open() {
+		if now >= s.epochEnd(e) {
 			due = append(due, e)
 		}
 	}
-	s.Ledger.mu.Unlock()
+	slices.Sort(due)
 	for _, e := range due {
-		recs, err := s.Ledger.Issue(e, s.ChainID, now)
+		recs, c, err := s.Ledger.Issue(e, s.ChainID, now)
 		if err != nil {
 			return err
 		}
 		s.mu.Lock()
 		s.pending = append(s.pending, recs...)
+		s.commits = append(s.commits, c)
 		s.mu.Unlock()
 	}
 	return s.drain(ctx)
 }
 
-// drain mints pending records in sequence order. A record the chain refuses
-// stays pending and the loop stops, so seq stays gapless.
+// drain stores each closed epoch's commitment, then settles pending records in
+// sequence order. A commitment is durable before any of its records is minted.
+// A record the chain refuses stays pending and the loop stops, so seq stays
+// gapless. The chain's own spent set is consulted before every send and after
+// every failed one, so a settlement that landed but was not seen, or a replayed
+// one, is recorded rather than repeated.
 func (s *Service) drain(ctx context.Context) error {
+	for {
+		s.mu.Lock()
+		if len(s.commits) == 0 {
+			s.mu.Unlock()
+			break
+		}
+		c := s.commits[0]
+		s.mu.Unlock()
+		if err := s.Store.PutEpoch(ctx, c); err != nil {
+			return fmt.Errorf("commitment %d: %w", c.Epoch, err)
+		}
+		s.mu.Lock()
+		s.commits = s.commits[1:]
+		s.mu.Unlock()
+	}
+	for {
+		s.mu.Lock()
+		if len(s.unsaved) == 0 {
+			s.mu.Unlock()
+			break
+		}
+		m := s.unsaved[0]
+		s.mu.Unlock()
+		if err := s.Store.PutMint(ctx, m); err != nil {
+			return fmt.Errorf("settlement %d: %w", m.Seq, err)
+		}
+		s.mu.Lock()
+		s.unsaved = s.unsaved[1:]
+		s.mu.Unlock()
+	}
 	for {
 		s.mu.Lock()
 		if len(s.pending) == 0 {
@@ -177,99 +183,176 @@ func (s *Service) drain(ctx context.Context) error {
 			return nil
 		}
 		r := s.pending[0]
-		if s.done[hex.EncodeToString(r.ClaimID[:])] {
-			s.pending = s.pending[1:]
-			s.mu.Unlock()
+		id := hex.EncodeToString(r.ClaimID[:])
+		skip := s.done[id]
+		s.mu.Unlock()
+		if skip {
+			s.pop()
 			continue
 		}
-		s.mu.Unlock()
-		env, err := s.Set.Envelope(r.Marshal(), s.Signers)
+		m, err := s.settle(ctx, r)
 		if err != nil {
 			return err
 		}
-		rc, err := s.Sub.Send(ctx, calldata(selMint, env))
-		if err != nil {
-			return fmt.Errorf("mint seq %d: %w", r.Seq, err)
-		}
-		m := Minted{Epoch: r.Epoch, Seq: r.Seq, ClaimID: hex.EncodeToString(r.ClaimID[:]), User: hex.EncodeToString(r.User[:]),
-			Provider: hex.EncodeToString(r.Provider[:]), Gross: r.Gross.Dec(), Fee: r.Fee.Dec(), Tx: rc.TxHash.Hex(), Block: rc.BlockNumber.Uint64()}
 		s.mu.Lock()
 		s.minted = append(s.minted, m)
+		s.done[id] = true
+		s.unsaved = append(s.unsaved, m)
 		s.pending = s.pending[1:]
+		s.counts["settled"]++
 		s.mu.Unlock()
-		s.journal(map[string]any{"minted": m})
+		if err := s.Store.PutMint(ctx, m); err != nil {
+			return fmt.Errorf("settlement %d: %w", m.Seq, err)
+		}
+		s.mu.Lock()
+		s.unsaved = s.unsaved[:len(s.unsaved)-1]
+		s.mu.Unlock()
 	}
+}
+
+func (s *Service) pop() {
+	s.mu.Lock()
+	s.pending = s.pending[1:]
+	s.mu.Unlock()
+}
+
+// settle credits one record, once. If the chain has already spent the claim it
+// returns that fact and sends nothing.
+func (s *Service) settle(ctx context.Context, r poai.Record) (Minted, error) {
+	m := Minted{Epoch: r.Epoch, Seq: r.Seq, ClaimID: hex.EncodeToString(r.ClaimID[:]), User: hex.EncodeToString(r.User[:]),
+		Provider: hex.EncodeToString(r.Provider[:]), Gross: r.Gross.Dec(), Fee: r.Fee.Dec()}
+	spent, err := s.Chain.Claimed(ctx, r.ClaimID)
+	if err != nil {
+		return m, fmt.Errorf("claimed seq %d: %w", r.Seq, err)
+	}
+	if spent {
+		return m, nil
+	}
+	env, err := s.Set.Envelope(r.Marshal(), s.Signers)
+	if err != nil {
+		return m, err
+	}
+	rc, err := s.Sub.Send(ctx, calldata(selMint, env))
+	if err != nil {
+		// The send may have landed even though no receipt was seen.
+		if spent, cerr := s.Chain.Claimed(ctx, r.ClaimID); cerr == nil && spent {
+			return m, nil
+		}
+		return m, fmt.Errorf("mint seq %d: %w", r.Seq, err)
+	}
+	m.Tx, m.Block = rc.TxHash.Hex(), rc.BlockNumber.Uint64()
+	return m, nil
 }
 
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/poai/work", func(w http.ResponseWriter, r *http.Request) {
-		var in WorkIn
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
+		var ev Evidence
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&ev); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		e, err := s.Accept(in, time.Now().Unix())
+		e, err := s.Accept(r.Context(), ev, uint64(time.Now().Unix()))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			code := http.StatusUnprocessableEntity
+			var rj *Reject
+			if errors.As(err, &rj) && rj.Reason == ReasonStore {
+				code = http.StatusServiceUnavailable
+			}
+			http.Error(w, err.Error(), code)
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"accepted": true, "epoch": e, "closes": s.epochEnd(e)})
 	})
 	mux.HandleFunc("GET /v1/poai/status", func(w http.ResponseWriter, r *http.Request) {
+		open := s.Ledger.Open()
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.Ledger.mu.Lock()
-		open := map[uint32]int{}
-		for e, c := range s.Ledger.epochs {
-			if !s.Ledger.issued[e] {
-				open[e] = len(c)
+		json.NewEncoder(w).Encode(map[string]any{"network": s.Network, "stand_in": "attestor, not the A-chain", "open_epochs": open, "pending": len(s.pending), "minted": s.minted})
+	})
+	mux.HandleFunc("GET /v1/poai/proof", func(w http.ResponseWriter, r *http.Request) {
+		ep, err := strconv.ParseUint(r.URL.Query().Get("epoch"), 10, 32)
+		cl, cerr := unhexID(strings.TrimPrefix(r.URL.Query().Get("claim"), "0x"))
+		if err != nil || cerr != nil {
+			http.Error(w, "epoch and claim are required", http.StatusBadRequest)
+			return
+		}
+		path, leaf, ok := s.Ledger.Proof(uint32(ep), cl)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		hexes := make([]string, len(path))
+		for i, p := range path {
+			hexes[i] = hex.EncodeToString(p[:])
+		}
+		json.NewEncoder(w).Encode(map[string]any{"leaf": hex.EncodeToString(leaf[:]), "path": hexes})
+	})
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		keys := make([]string, 0, len(s.counts))
+		for k := range s.counts {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var b strings.Builder
+		for _, k := range keys {
+			if reason, ok := strings.CutPrefix(k, "rejected_"); ok {
+				fmt.Fprintf(&b, "hanzo_poai_rejected_total{reason=%q} %d\n", reason, s.counts[k])
+			} else {
+				fmt.Fprintf(&b, "hanzo_poai_%s_total %d\n", k, s.counts[k])
 			}
 		}
-		s.Ledger.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]any{"network": s.Network, "stand_in": "testnet attestor, not the A-chain", "open_epochs": open, "minted": s.minted})
+		fmt.Fprintf(&b, "hanzo_poai_pending_records %d\nhanzo_poai_unstored_commitments %d\n", len(s.pending), len(s.commits)+len(s.unsaved))
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		w.Write([]byte(b.String()))
 	})
 	return mux
 }
 
-// replay rebuilds the ledger from the journal, so a restart neither loses
-// registered work nor mints an epoch twice.
-func (s *Service) replay() error {
-	if s.Journal == "" {
+// replay rebuilds the ledger from the archive, so a restart neither loses
+// registered work, nor mints a claim twice, nor accepts a closed epoch's work
+// again. Each stored commitment is re-derived and must match byte for byte:
+// the archive is trusted for nothing it cannot prove.
+func (s *Service) replay(ctx context.Context) error {
+	if s.Archive == nil {
 		return nil
 	}
-	f, err := os.Open(s.Journal)
-	if os.IsNotExist(err) {
-		return nil
-	}
+	es, cs, ms, err := s.Archive.Load(ctx)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	j := s.Journal
-	s.Journal = "" // replaying must not write the journal again
-	defer func() { s.Journal = j }()
-	dec := json.NewDecoder(f)
-	for dec.More() {
-		var line struct {
-			Work   *WorkIn `json:"work"`
-			Minted *Minted `json:"minted"`
-			Epoch  uint32  `json:"epoch"`
+	var at uint64
+	for _, e := range es {
+		sc, su := e.Evidence.Signed()
+		c, cerr := receipt.UnmarshalCompute(sc.Body)
+		u, uerr := receipt.UnmarshalUsage(su.Body)
+		if cerr != nil || uerr != nil {
+			return errors.New("archive: unreadable evidence")
 		}
-		if err := dec.Decode(&line); err != nil {
-			return err
+		at = max(at, c.IssuedAt, u.IssuedAt)
+	}
+	for _, e := range es {
+		// A repeat is a write that reached one store and was retried, not new work.
+		if _, err := s.register(e.Evidence, at); err != nil && !errors.Is(err, ErrDuplicate) {
+			return fmt.Errorf("archive: %w", err)
 		}
-		switch {
-		case line.Work != nil:
-			if _, err := s.Accept(*line.Work, line.Work.Receipt.IssuedAtUnix); err != nil && err != ErrDuplicate && err != ErrClosed {
-				return fmt.Errorf("journal: %w", err)
-			}
-		case line.Minted != nil:
-			// Epochs re-issue identically (claims sort, seq counts from the floor), so
-			// a restart re-derives the records and skips the ones already minted.
-			s.minted = append(s.minted, *line.Minted)
-			s.done[line.Minted.ClaimID] = true
+	}
+	now := uint64(time.Now().Unix())
+	for _, c := range cs {
+		recs, got, err := s.Ledger.Issue(c.Epoch, s.ChainID, now)
+		if err != nil {
+			return fmt.Errorf("archive: epoch %d: %w", c.Epoch, err)
 		}
+		if got.Digest() != c.Digest() {
+			return fmt.Errorf("archive: epoch %d commitment does not match its evidence", c.Epoch)
+		}
+		s.pending = append(s.pending, recs...)
+	}
+	for _, m := range ms {
+		s.minted = append(s.minted, m)
+		s.done[m.ClaimID] = true
 	}
 	return nil
 }

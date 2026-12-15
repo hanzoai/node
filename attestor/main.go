@@ -6,6 +6,7 @@
 // signs each Record as the pinned attester set, and submits the mints.
 //
 //	attestor serve      run the service (configuration by environment)
+//	attestor audit      re-derive an epoch history from its stored evidence and report any disagreement
 //	attestor check-keys <genesis.json> <seedfile>...
 //	attestor decode <calldata-hex>
 package main
@@ -29,6 +30,8 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/luxfi/crypto"
 	"github.com/luxfi/precompile/poai"
+
+	"hanzo.ai/attestor/receipt"
 )
 
 func main() {
@@ -39,6 +42,8 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = serve()
+	case "audit":
+		err = auditCmd()
 	case "decode":
 		if len(os.Args) != 3 {
 			usage()
@@ -59,7 +64,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: attestor serve | decode <calldata-hex> | check-keys <genesis.json> <seedfile>...")
+	fmt.Fprintln(os.Stderr, "usage: attestor serve | audit | decode <calldata-hex> | check-keys <genesis.json> <seedfile>...")
 	os.Exit(2)
 }
 
@@ -156,14 +161,37 @@ func serve() error {
 	}
 	set := &Set{NetworkID: ai.NetworkID, AChain: achain, Generation: ai.Generation, Keys: sks}
 	chain := &Chain{URLs: strings.Split(env("ATTESTOR_RPC", ""), ",")}
+	pol, err := loadPolicy(ai.NetworkID, ai.GenesisStart)
+	if err != nil {
+		return err
+	}
+	ds, err := datastore(ai.NetworkID)
+	if err != nil {
+		return err
+	}
+	var stores Stores
+	var arch Archive
+	if j := env("ATTESTOR_JOURNAL", ""); j != "" {
+		jr := &Journal{Path: j}
+		stores, arch = append(stores, jr), jr
+	}
+	if ds != nil {
+		if err := ds.Ensure(context.Background()); err != nil {
+			return err
+		}
+		stores, arch = append(stores, ds), ds
+	}
+	if len(stores) == 0 {
+		return errors.New("no store: set ATTESTOR_JOURNAL or ATTESTOR_DATASTORE_URL; evidence that is not kept is not accepted")
+	}
 	svc := &Service{
-		Network: env("ATTESTOR_NETWORK", "testnet"), ChainID: ai.ChainID, Set: set, Signers: signers,
-		Ledger: NewLedger(poai.Default(ai.GenesisStart), 1), Chain: chain,
+		Network: env("ATTESTOR_NETWORK", "testnet"), ChainID: ai.ChainID, Policy: pol, Set: set, Signers: signers,
+		Ledger: NewLedger(ai.NetworkID, pol.Params, 1), Chain: chain,
 		Sub:  &Submitter{Chain: chain, Key: key, ChainID: new(big.Int).SetUint64(ai.ChainID)},
-		done: map[string]bool{}, Rate: rate, Journal: env("ATTESTOR_JOURNAL", ""),
+		done: map[string]bool{}, counts: map[string]uint64{}, Rate: rate, Store: stores, Archive: arch,
 	}
 
-	if err := svc.replay(); err != nil {
+	if err := svc.replay(context.Background()); err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -186,6 +214,121 @@ func serve() error {
 	log.Printf("attestor %s: %d attesters, threshold %d, listening %s", svc.Network, len(sks), ai.Threshold, srv.Addr)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err
+	}
+	return nil
+}
+
+type operator struct {
+	Node     string `json:"node"`     // 32-byte node id, hex
+	Provider string `json:"provider"` // payout address
+}
+
+// loadPolicy reads what the verifier trusts. All of it is public material: the
+// issuer's public key and the operator registry. Mainnet is refused outright,
+// with no switch: this process settles only the other networks.
+func loadPolicy(network uint32, genesisStart uint64) (*Policy, error) {
+	if network == 36963 {
+		return nil, errors.New("this attestor does not settle mainnet: the A-chain does")
+	}
+	issuer, err := hex.DecodeString(strings.TrimSpace(env("ATTESTOR_USAGE_ISSUER", "")))
+	if err != nil || len(issuer) != 32 {
+		return nil, errors.New("ATTESTOR_USAGE_ISSUER is not a hex Ed25519 public key")
+	}
+	raw, err := os.ReadFile(env("ATTESTOR_OPERATORS", ""))
+	if err != nil {
+		return nil, fmt.Errorf("operators: %w", err)
+	}
+	var ops []operator
+	if err := json.Unmarshal(raw, &ops); err != nil {
+		return nil, fmt.Errorf("operators: %w", err)
+	}
+	reg := map[receipt.ID][20]byte{}
+	for _, o := range ops {
+		id, err := unhexID(o.Node)
+		if err != nil {
+			return nil, fmt.Errorf("operators: node %q: %w", o.Node, err)
+		}
+		a, err := addr20(o.Provider)
+		if err != nil {
+			return nil, fmt.Errorf("operators: provider %q: %w", o.Provider, err)
+		}
+		reg[id] = a
+	}
+	if len(reg) == 0 {
+		return nil, errors.New("operators: none registered")
+	}
+	return &Policy{Network: network, Issuer: issuer, Operators: reg, Params: poai.Default(genesisStart), MaxAge: 7 * 24 * 3600, MaxSkew: 60}, nil
+}
+
+func addr20(s string) (a [20]byte, err error) {
+	b, err := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X"))
+	if err != nil || len(b) != 20 {
+		return a, errors.New("want a 20-byte hex address")
+	}
+	copy(a[:], b)
+	return a, nil
+}
+
+// datastore is the shared evidence store, or nil when none is configured. Its
+// password is read from a file mounted from KMS, never from argv or the
+// environment.
+func datastore(network uint32) (*Datastore, error) {
+	u := env("ATTESTOR_DATASTORE_URL", "")
+	if u == "" {
+		return nil, nil
+	}
+	d := &Datastore{URL: u, Database: env("ATTESTOR_DATASTORE_DB", "hanzo"), User: env("ATTESTOR_DATASTORE_USER", "default"), Network: network}
+	if f := env("ATTESTOR_DATASTORE_PASSWORD_FILE", ""); f != "" {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			return nil, err
+		}
+		d.Password = strings.TrimSpace(string(b))
+	}
+	return d, nil
+}
+
+// auditCmd re-derives the history in the store and exits non-zero on any
+// disagreement. It reads the same store the service writes, with the same
+// policy, and shares no memory with the service.
+func auditCmd() error {
+	g, err := readGenesis(env("ATTESTOR_GENESIS", "/genesis/genesis.json"))
+	if err != nil {
+		return err
+	}
+	ai := g.Config.AI
+	pol, err := loadPolicy(ai.NetworkID, ai.GenesisStart)
+	if err != nil {
+		return err
+	}
+	rate, overflow := uint256.FromDecimal(env("ATTESTOR_WEI_PER_MICRO_USD", "100000000000000"))
+	if overflow != nil {
+		return errors.New("bad ATTESTOR_WEI_PER_MICRO_USD")
+	}
+	var arch Archive
+	if ds, err := datastore(ai.NetworkID); err != nil {
+		return err
+	} else if ds != nil {
+		arch = ds
+	} else if j := env("ATTESTOR_JOURNAL", ""); j != "" {
+		arch = &Journal{Path: j}
+	} else {
+		return errors.New("nothing to audit: set ATTESTOR_DATASTORE_URL or ATTESTOR_JOURNAL")
+	}
+	var chain *Chain
+	if rpc := env("ATTESTOR_RPC", ""); rpc != "" {
+		chain = &Chain{URLs: strings.Split(rpc, ",")}
+	}
+	rep, err := Audit(context.Background(), pol, rate, arch, chain)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("evidence %d  epochs %d  settled %d  confirmed on chain %d  head %x\n", rep.Evidence, rep.Epochs, rep.Settled, rep.OnChain, rep.LastDigest[:8])
+	for _, p := range rep.Problems {
+		fmt.Println("PROBLEM:", p)
+	}
+	if len(rep.Problems) > 0 {
+		return fmt.Errorf("%d problems", len(rep.Problems))
 	}
 	return nil
 }
