@@ -7,6 +7,7 @@ use super::{
     rfc3339_now, sanitize_hostname, TasksWorker, WorkerConfig, CLAIM_LEASE_SECS, ENGINE_API,
     FLEET_NS, JOBS_NS, JOB_HEARTBEAT_SECS,
 };
+use crate::capacity::Capacity;
 use crate::dev_native::{CreateSessionReq, RunTurnReq};
 use crate::research::ExecuteResearchReq;
 use serde::Deserialize;
@@ -56,7 +57,7 @@ impl TasksWorker {
         let reg = self.registration_payload(&cfg.worker_id);
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
-        let gpus_count = self.hw.gpus.len();
+        let gpus_count = self.effective().gpus;
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
         let tok = token.to_string();
@@ -138,7 +139,7 @@ impl TasksWorker {
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
         let tok = token.to_string();
-        let gpus_count = self.hw.gpus.len();
+        let gpus_count = self.effective().gpus;
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
 
@@ -294,6 +295,10 @@ impl TasksWorker {
                 return Some((format!("target_machine_mismatch:{t}"), 0));
             }
         }
+        let physical = self.physical();
+        if let Some(m) = capacity_mismatch(obj, physical, crate::capacity::effective(physical)) {
+            return Some(m);
+        }
         if let Some(req_backend) = obj.get("required_backend").and_then(Value::as_str) {
             let b = req_backend.trim().to_ascii_uppercase();
             if !b.is_empty() && !self.hw.backends.iter().any(|have| have == &b) {
@@ -316,11 +321,6 @@ impl TasksWorker {
                 obj.get("class").and_then(Value::as_str) == Some("p1"),
             ) {
                 return Some((format!("headroom:{why}"), 30));
-            }
-        }
-        if let Some(min_gb) = obj.get("min_memory_gb").and_then(Value::as_u64) {
-            if self.hw.memory_bytes > 0 && self.hw.memory_bytes < min_gb.saturating_mul(1 << 30) {
-                return Some((format!("insufficient_memory:{min_gb}GB"), 10));
             }
         }
         None
@@ -872,6 +872,45 @@ impl TasksWorker {
             other => Err(format!("UnsupportedActivity: {other}")),
         }
     }
+}
+
+/// Holds a job's declared needs against what the node capacity policy allows
+/// now (`cap`) on this machine (`physical`). A job that cannot fit is released
+/// unfailed, with the delay before it is offered again: GPU work waits while a
+/// GPU the machine has is offline, and a job declaring more `cpus` or
+/// `memory_gb` (`min_memory_gb`) than allowed waits for a device that can hold it.
+/// A job that names a GPU backend needs the GPU; one that names none, or `CPU`,
+/// is CPU work.
+pub(super) fn capacity_mismatch(
+    job: &serde_json::Map<String, Value>,
+    physical: Capacity,
+    cap: Capacity,
+) -> Option<(String, u64)> {
+    let needs_gpu = job
+        .get("required_backend")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|b| !b.is_empty() && !b.eq_ignore_ascii_case("CPU"));
+    if needs_gpu && physical.gpus > 0 && cap.gpus == 0 {
+        return Some(("capacity:gpu_offline".to_string(), 60));
+    }
+    if let Some(n) = job.get("cpus").and_then(Value::as_u64) {
+        if n > cap.cpus as u64 {
+            return Some((format!("capacity:cpus:{n}>{}", cap.cpus), 30));
+        }
+    }
+    let gib = cap.memory_bytes >> 30;
+    if let Some(gb) = job.get("memory_gb").and_then(Value::as_u64) {
+        if cap.memory_bytes > 0 && gb.saturating_mul(1 << 30) > cap.memory_bytes {
+            return Some((format!("capacity:memory:{gb}GB>{gib}GB"), 30));
+        }
+    }
+    if let Some(min_gb) = job.get("min_memory_gb").and_then(Value::as_u64) {
+        if cap.memory_bytes > 0 && cap.memory_bytes < min_gb.saturating_mul(1 << 30) {
+            return Some((format!("insufficient_memory:{min_gb}GB"), 10));
+        }
+    }
+    None
 }
 
 pub(super) fn http_json_post(

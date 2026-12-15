@@ -183,6 +183,9 @@ struct TraySnapshot {
     gpu_mem_gib: Option<f64>,
     ram_used_gib: Option<f64>,
     ram_total_gib: Option<f64>,
+    /// `crate::capacity::describe` lines, and whether the policy's own GPU flag is on.
+    capacity: Vec<String>,
+    gpu_on: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -345,6 +348,7 @@ fn discover_disk_models() -> Vec<DiskModel> {
 #[cfg(target_os = "linux")]
 fn collect_snapshot(
     engine: &Arc<Engine>,
+    physical: crate::capacity::Capacity,
     prev_disk: &[DiskModel],
     refresh_disk: bool,
 ) -> TraySnapshot {
@@ -390,6 +394,8 @@ fn collect_snapshot(
         gpu_mem_gib,
         ram_used_gib,
         ram_total_gib,
+        capacity: crate::capacity::describe(physical),
+        gpu_on: crate::capacity::load().is_ok_and(|p| p.gpu != Some(false)),
     }
 }
 
@@ -398,6 +404,7 @@ struct HanzoTray {
     node: String,
     http_addr: String,
     has_desktop: bool,
+    physical: crate::capacity::Capacity,
     snapshot: TraySnapshot,
     engine: Arc<Engine>,
     rt: tokio::runtime::Handle,
@@ -621,6 +628,36 @@ impl ksni::Tray for HanzoTray {
             );
         }
 
+        // Capacity: what the schedulers may use now, and the policy's GPU toggle.
+        let mut cap_items: Vec<MenuItem<Self>> = self.snapshot.capacity.iter()
+            .map(|l| StandardItem { label: l.clone(), enabled: false, ..Default::default() }.into())
+            .collect();
+        if self.physical.gpus > 0 {
+            let label = if self.snapshot.gpu_on {
+                "GPU: available — click to take offline"
+            } else {
+                "GPU: offline — click to make available"
+            };
+            cap_items.push(MenuItem::Separator);
+            cap_items.push(
+                StandardItem {
+                    label: label.into(),
+                    activate: Box::new(|this: &mut Self| {
+                        let notify = this.refresh_notify.clone();
+                        this.rt.spawn_blocking(move || {
+                            if let Err(e) = crate::capacity::toggle_gpu() {
+                                eprintln!("hanzod tray: capacity policy not changed: {e}");
+                            }
+                            notify.notify_one();
+                        });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.push(SubMenu { label: "Capacity".into(), submenu: cap_items, ..Default::default() }.into());
+
         items.push(MenuItem::Separator);
 
         if self.has_desktop {
@@ -725,10 +762,16 @@ impl TrayHandle {
 
 /// Spawns the native `hanzod` system tray icon if enabled and a desktop session
 /// bus is present. Never blocks daemon startup or fails headless hosts.
-pub fn maybe_spawn(http_addr: String, engine: Arc<Engine>) -> Option<TrayHandle> {
+pub fn maybe_spawn(
+    http_addr: String,
+    engine: Arc<Engine>,
+    physical: crate::capacity::Capacity,
+) -> Option<TrayHandle> {
     if !tray_enabled() {
         return None;
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = physical;
     #[cfg(target_os = "linux")]
     {
         if !has_session_bus() {
@@ -742,7 +785,7 @@ pub fn maybe_spawn(http_addr: String, engine: Arc<Engine>) -> Option<TrayHandle>
 
             // Collect initial live snapshot before registering so the first click is populated.
             let eng_init = engine.clone();
-            let initial = tokio::task::spawn_blocking(move || collect_snapshot(&eng_init, &[], true))
+            let initial = tokio::task::spawn_blocking(move || collect_snapshot(&eng_init, physical, &[], true))
                 .await
                 .unwrap_or_default();
 
@@ -759,6 +802,7 @@ pub fn maybe_spawn(http_addr: String, engine: Arc<Engine>) -> Option<TrayHandle>
                     node: node_label(),
                     http_addr: http_addr.clone(),
                     has_desktop: desktop_binary().is_some(),
+                    physical,
                     snapshot: initial.clone(),
                     engine: engine.clone(),
                     rt: rt.clone(),
@@ -799,7 +843,7 @@ pub fn maybe_spawn(http_addr: String, engine: Arc<Engine>) -> Option<TrayHandle>
                     let eng_c = engine.clone();
                     let prev_disk = last_snap.disk_models.clone();
                     let next = match tokio::task::spawn_blocking(move || {
-                        collect_snapshot(&eng_c, &prev_disk, refresh_disk)
+                        collect_snapshot(&eng_c, physical, &prev_disk, refresh_disk)
                     })
                     .await
                     {

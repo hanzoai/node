@@ -1,6 +1,6 @@
 //! The canonical subsystems `hanzod` answers itself, with no process behind them:
 //! - `/v1/platform` (`/v1/platform/health`, `/v1/platform/capabilities`)
-//! - `/v1/node` (`/v1/node`, `/v1/node/health`, `/v1/node/inventory`, `/v1/node/worker`, `/v1/node/upstream`, `/v1/node/tee`, `/v1/node/share-policy`)
+//! - `/v1/node` (`/v1/node`, `/v1/node/health`, `/v1/node/inventory`, `/v1/node/capacity`, `/v1/node/worker`, `/v1/node/upstream`, `/v1/node/tee`, `/v1/node/share-policy`)
 //! - `/v1/iam` (`/v1/iam`, `/v1/iam/me`, `/v1/iam/list`, `/v1/iam/token`)
 
 use crate::me;
@@ -190,6 +190,36 @@ impl Hanzod {
     }
 }
 
+impl Hanzod {
+    /// `GET /v1/node/capacity` answers `{physical, policy, effective, active_window}`;
+    /// `PUT` replaces the policy (`crate::capacity::Policy`) and persists it.
+    fn capacity(&self, who: &str, req: &Request) -> Response {
+        let physical = self.tasks_worker.physical();
+        match req.method.as_str() {
+            "GET" => Response::json(200, &crate::capacity::status(physical)),
+            "PUT" => {
+                let policy: crate::capacity::Policy = match serde_json::from_slice(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => return Response::error(400, &format!("invalid policy: {e}")),
+                };
+                match crate::capacity::store(&policy) {
+                    Ok(()) => {
+                        let summary = serde_json::to_string(&policy).unwrap_or_default();
+                        self.ledger.record(who, "capacity.set", &summary);
+                        self.tasks_worker.wake();
+                        Response::json(200, &crate::capacity::status(physical))
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                        Response::error(400, &format!("invalid policy: {e}"))
+                    }
+                    Err(e) => Response::error(500, &e.to_string()),
+                }
+            }
+            _ => Response::error(405, "GET or PUT /v1/node/capacity"),
+        }
+    }
+}
+
 impl Subsystem for Hanzod {
     fn name(&self) -> &'static str {
         "node"
@@ -255,6 +285,9 @@ impl Subsystem for Hanzod {
                     }
                     _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/inventory"))),
                 };
+            }
+            if req.path() == "/v1/node/capacity" {
+                return Ok(Reply::Whole(self.capacity(who, &req)));
             }
             if req.path() == "/v1/node/upstream" {
                 return Ok(Reply::Whole(self.register(who, &req)));
@@ -757,6 +790,60 @@ mod tests {
 
         let w_405 = call_sub(node.as_ref(), "DELETE", "/v1/node/worker", vec![]).await;
         assert_eq!(w_405.status, 405);
+
+        // /v1/node/capacity: no policy means the machine as detected; PUT replaces
+        // the policy, persists it under `node.capacity`, and GET reads it back.
+        let c_get = call_sub(node.as_ref(), "GET", "/v1/node/capacity", vec![]).await;
+        assert_eq!(c_get.status, 200);
+        let c0: serde_json::Value = serde_json::from_slice(&c_get.body).unwrap();
+        assert_eq!(c0["policy"], json!({}));
+        assert_eq!(c0["effective"], c0["physical"]);
+        assert!(c0["active_window"].is_null());
+
+        let policy = json!({
+            "gpu": false,
+            "cpus": 1,
+            "memory_gib": 1,
+            "windows": [{ "days": "daily", "from": "00:00", "to": "00:00", "gpu": true }]
+        });
+        let c_put = call_sub(
+            node.as_ref(),
+            "PUT",
+            "/v1/node/capacity",
+            serde_json::to_vec(&policy).unwrap(),
+        )
+        .await;
+        assert_eq!(c_put.status, 200);
+        let c1: serde_json::Value = serde_json::from_slice(&c_put.body).unwrap();
+        assert_eq!(c1["policy"], policy);
+        assert_eq!(c1["active_window"], policy["windows"][0]);
+        assert_eq!(c1["effective"]["cpus"], 1);
+        assert_eq!(c1["effective"]["gpus"], c1["physical"]["gpus"]);
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("hanzod.json")).unwrap()).unwrap();
+        assert_eq!(stored["node"]["capacity"], policy);
+        let c_back = call_sub(node.as_ref(), "GET", "/v1/node/capacity", vec![]).await;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&c_back.body).unwrap(), c1);
+
+        // Base only: the GPU is offline.
+        let c_off = call_sub(node.as_ref(), "PUT", "/v1/node/capacity", br#"{"gpu":false}"#.to_vec()).await;
+        let c2: serde_json::Value = serde_json::from_slice(&c_off.body).unwrap();
+        assert_eq!(c2["effective"]["gpus"], 0);
+        assert!(!crate::capacity::gpu_allowed());
+
+        for bad in [
+            &br#"{"windows":[{"days":"weekdays","from":"22:00","to":"07:00"}]}"#[..],
+            br#"{"windows":[{"days":"daily","from":"25:00","to":"07:00"}]}"#,
+            br#"{"memory_gb":8}"#,
+            b"{bad",
+        ] {
+            let r = call_sub(node.as_ref(), "PUT", "/v1/node/capacity", bad.to_vec()).await;
+            assert_eq!(r.status, 400, "{}", String::from_utf8_lossy(bad));
+        }
+        // A refused PUT leaves the stored policy as it was.
+        let c_kept = call_sub(node.as_ref(), "GET", "/v1/node/capacity", vec![]).await;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&c_kept.body).unwrap()["policy"], json!({"gpu": false}));
+        assert_eq!(call_sub(node.as_ref(), "DELETE", "/v1/node/capacity", vec![]).await.status, 405);
 
         // Non-canonical /v1/node/research/* and legacy /v1/hanzod/* return 404 directly on Node subsystem
         for retired in [

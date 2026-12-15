@@ -2393,6 +2393,7 @@ async fn run_command_bounded(
             .arg("sh")
             .arg("-lc")
             .arg(command);
+        crate::capacity::confine(&mut vm_cmd);
         match run_process_bounded(vm_cmd, Duration::from_secs(max_secs), MAX_CAPTURE_BYTES).await {
             Ok(out) if out.exit_code != 2 => {
                 return Ok((out.exit_code, out.stdout, out.stderr, "hanzo-vm".to_string()));
@@ -2422,6 +2423,7 @@ async fn run_command_bounded(
         .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    crate::capacity::confine(&mut cmd);
     // A job is the first thing the kernel should kill under memory pressure, never
     // the served model or a validator: oom_score_adj 1000.
     #[cfg(target_os = "linux")]

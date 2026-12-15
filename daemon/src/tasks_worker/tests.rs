@@ -752,3 +752,58 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
     assert_eq!(second["id"], "task_q-cand-only");
     assert_eq!(second["candidate_id"], "cand-202");
 }
+
+#[test]
+fn capacity_admits_cpu_work_and_holds_gpu_work_while_the_gpu_is_offline() {
+    use crate::capacity::Capacity;
+    const GIB: u64 = 1 << 30;
+    let job = |v: Value| v.as_object().unwrap().clone();
+    let physical = Capacity { gpus: 1, cpus: 16, memory_bytes: 128 * GIB };
+    let offline = Capacity { gpus: 0, cpus: 8, memory_bytes: 48 * GIB };
+
+    // GPU offline: GPU work waits, CPU work (no backend, or CPU) runs.
+    let gpu_job = job(json!({ "required_backend": "CUDA", "memory_gb": 8 }));
+    assert_eq!(
+        claim::capacity_mismatch(&gpu_job, physical, offline),
+        Some(("capacity:gpu_offline".to_string(), 60))
+    );
+    assert_eq!(claim::capacity_mismatch(&gpu_job, physical, physical), None);
+    assert_eq!(claim::capacity_mismatch(&job(json!({ "command": "make" })), physical, offline), None);
+    assert_eq!(
+        claim::capacity_mismatch(&job(json!({ "required_backend": "cpu", "cpus": 8 })), physical, offline),
+        None
+    );
+    // A machine with no GPU is not "offline": the backend check answers for it.
+    let cpu_box = Capacity { gpus: 0, ..physical };
+    assert_eq!(claim::capacity_mismatch(&gpu_job, cpu_box, cpu_box), None);
+
+    // Declared CPUs and memory are held against what is allowed now.
+    assert_eq!(
+        claim::capacity_mismatch(&job(json!({ "cpus": 9 })), physical, offline),
+        Some(("capacity:cpus:9>8".to_string(), 30))
+    );
+    assert_eq!(
+        claim::capacity_mismatch(&job(json!({ "memory_gb": 49 })), physical, offline),
+        Some(("capacity:memory:49GB>48GB".to_string(), 30))
+    );
+    assert_eq!(claim::capacity_mismatch(&job(json!({ "memory_gb": 48 })), physical, offline), None);
+    assert_eq!(
+        claim::capacity_mismatch(&job(json!({ "min_memory_gb": 64 })), physical, offline),
+        Some(("insufficient_memory:64GB".to_string(), 10))
+    );
+}
+
+#[tokio::test]
+async fn fleet_registration_advertises_capacity_with_the_physical_machine() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let reg = worker.registration_payload("dgx-hanzod");
+    assert_eq!(reg["physical"]["gpus"], 1);
+    assert_eq!(reg["physical"]["cpus"], 20);
+    assert_eq!(reg["physical"]["memory_bytes"], 128u64 << 30);
+    let cap = worker.effective();
+    assert_eq!(reg["cpus"], cap.cpus);
+    assert_eq!(reg["memory"], cap.memory_bytes);
+    assert_eq!(reg["gpus"].as_array().unwrap().len(), cap.gpus);
+}

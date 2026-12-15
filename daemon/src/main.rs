@@ -16,6 +16,7 @@ mod admit;
 mod app_services;
 mod auth;
 mod bot;
+mod capacity;
 mod catalog;
 mod chain;
 mod cloud;
@@ -485,7 +486,7 @@ async fn run() -> std::io::Result<()> {
     let _ = mesh_fabric.spawn_background().await;
     storage_core.spawn_watcher();
     sync_core.spawn_background();
-    let tray_handle = tray::maybe_spawn(http.clone(), engine.clone());
+    let tray_handle = tray::maybe_spawn(http.clone(), engine.clone(), tasks_worker.physical());
 
     tokio::task::spawn_blocking({
         let s = steward.clone();

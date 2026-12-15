@@ -216,6 +216,7 @@ impl Daemon {
                     | "/v1/node"
                     | "/v1/node/health"
                     | "/v1/node/inventory"
+                    | "/v1/node/capacity"
                     | "/v1/node/worker"
                     | "/v1/node/share-policy"
                     | "/v1/node/tee"
@@ -584,6 +585,7 @@ mod tests {
             "/v1/node",
             "/v1/node/health",
             "/v1/node/inventory",
+            "/v1/node/capacity",
             "/v1/node/worker",
             "/v1/node/share-policy",
             "/v1/ai/models",
