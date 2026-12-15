@@ -149,6 +149,29 @@ impl BackendError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchOp {
+    Create {
+        key: String,
+        value: Vec<u8>,
+        lease: i64,
+    },
+    PutOrUpdate {
+        key: String,
+        value: Vec<u8>,
+        expected_rev: Option<i64>,
+        lease: i64,
+    },
+    Delete {
+        key: String,
+        expected_rev: Option<i64>,
+    },
+    CheckRev {
+        key: String,
+        expected_rev: i64,
+    },
+}
+
 #[tonic::async_trait]
 pub trait StorageBackend: Send + Sync {
     async fn start(&self) -> Result<(), BackendError>;
@@ -183,6 +206,10 @@ pub trait StorageBackend: Send + Sync {
         revision: i64,
     ) -> Result<(i64, Option<KeyValue>, bool), BackendError>;
     async fn compact(&self, revision: i64) -> Result<i64, BackendError>;
+    async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<(i64, bool), BackendError> {
+        let _ = ops;
+        Err(BackendError::Unsupported("commit_batch not supported".into()))
+    }
     async fn watch(&self, revision: i64) -> WatchResult;
     async fn db_size(&self) -> Result<i64, BackendError>;
     fn status(&self) -> BackendStatus;

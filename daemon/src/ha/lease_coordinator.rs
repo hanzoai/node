@@ -1468,6 +1468,7 @@ mod tests {
             lease_timeout: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
+            bft: None,
         };
         Arc::new(QuasarBackend::open(qcfg).await.unwrap())
     }
@@ -2025,6 +2026,7 @@ mod tests {
                 lease_timeout: Duration::from_millis(600),
                 rpc_timeout: Duration::from_millis(800),
                 sync_writes: false,
+                bft: None,
             };
             nodes.push(Arc::new(QuasarBackend::open(cfg).await.unwrap()));
         }
@@ -2087,6 +2089,7 @@ mod tests {
             lease_timeout: Duration::from_millis(600),
             rpc_timeout: Duration::from_millis(800),
             sync_writes: true,
+            bft: None,
         };
 
         let mut nodes = Vec::new();
@@ -2175,6 +2178,7 @@ mod tests {
             lease_timeout: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: true,
+            bft: None,
         };
 
         let expected_rev: i64;
@@ -2258,6 +2262,7 @@ mod tests {
             lease_timeout: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: true,
+            bft: None,
         }
     }
 

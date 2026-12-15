@@ -4,7 +4,7 @@
 //! In-memory MVCC B-tree index backed by ZAPDB v3 (`zapdb/`).
 //! Semantics match `pkg/drivers/quasar/store.go` with atomic LSM compaction.
 
-use crate::ha::backend::{key_in_range, BackendError, Event, EventBatch, KeyValue};
+use crate::ha::backend::{key_in_range, BackendError, BatchOp, Event, EventBatch, KeyValue};
 use crate::ha::zapdb_store::ZapdbWal;
 use crate::ha::wal::ReplayStats;
 use crate::ha::zap::{SnapshotData, SyncResp, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY};
@@ -345,6 +345,219 @@ impl MvccStore {
             ..Default::default()
         };
         Ok((rec, cur_rev, prev_term))
+    }
+
+    /// Atomically prepares an ordered multi-op batch against an isolated overlay.
+    /// Returns `(records, prev_rev, prev_term, succeeded)`. If any precondition fails
+    /// (`KeyExists`, version/revision mismatch, missing key on delete), `succeeded` is
+    /// `false` and `records` is empty (no partial mutation).
+    pub fn prepare_batch(
+        &self,
+        term: u64,
+        ops: &[BatchOp],
+    ) -> Result<(Vec<WalRecord>, i64, u64, bool), BackendError> {
+        let inner = self.inner.read().unwrap();
+        let start_rev = self.current_revision.load(Ordering::Acquire);
+        let prev_term = self.last_entry_term.load(Ordering::Acquire);
+        let mut next_rev = start_rev;
+
+        // Track live state per touched key within the batch so later ops see earlier ones.
+        #[derive(Clone)]
+        struct Overlay {
+            revision: i64,
+            create_revision: i64,
+            version: i64,
+            deleted: bool,
+        }
+        let mut overlay: BTreeMap<String, Option<Overlay>> = BTreeMap::new();
+        let resolve = |overlay: &mut BTreeMap<String, Option<Overlay>>,
+                       key: &str|
+         -> Option<Overlay> {
+            if let Some(cached) = overlay.get(key) {
+                return cached.clone();
+            }
+            let val = latest_in(&inner, key).map(|e| Overlay {
+                revision: e.revision,
+                create_revision: e.create_revision,
+                version: e.version,
+                deleted: e.deleted,
+            });
+            overlay.insert(key.to_string(), val.clone());
+            val
+        };
+
+        let mut records = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                BatchOp::CheckRev { key, expected_rev } => {
+                    let cur = resolve(&mut overlay, key);
+                    let live_rev = cur.filter(|o| !o.deleted).map_or(0, |o| o.revision);
+                    if live_rev != *expected_rev {
+                        return Ok((Vec::new(), start_rev, prev_term, false));
+                    }
+                }
+                BatchOp::Create { key, value, lease } => {
+                    let cur = resolve(&mut overlay, key);
+                    if cur.as_ref().is_some_and(|o| !o.deleted) {
+                        return Err(BackendError::KeyExists);
+                    }
+                    next_rev += 1;
+                    let rec = WalRecord {
+                        rec_type: MSG_LOG_ENTRY,
+                        term,
+                        revision: next_rev,
+                        create_revision: next_rev,
+                        version: 1,
+                        lease: *lease,
+                        created: true,
+                        deleted: false,
+                        key: key.clone(),
+                        value: Some(value.clone()),
+                        compact_revision: 0,
+                    };
+                    overlay.insert(
+                        key.clone(),
+                        Some(Overlay {
+                            revision: next_rev,
+                            create_revision: next_rev,
+                            version: 1,
+                            deleted: false,
+                        }),
+                    );
+                    records.push(rec);
+                }
+                BatchOp::PutOrUpdate {
+                    key,
+                    value,
+                    expected_rev,
+                    lease,
+                } => {
+                    let cur = resolve(&mut overlay, key);
+                    match (expected_rev, cur) {
+                        (Some(exp), Some(o)) if !o.deleted => {
+                            if o.revision != *exp {
+                                return Ok((Vec::new(), start_rev, prev_term, false));
+                            }
+                            next_rev += 1;
+                            let rec = WalRecord {
+                                rec_type: MSG_LOG_ENTRY,
+                                term,
+                                revision: next_rev,
+                                create_revision: o.create_revision,
+                                version: o.version + 1,
+                                lease: *lease,
+                                created: false,
+                                deleted: false,
+                                key: key.clone(),
+                                value: Some(value.clone()),
+                                compact_revision: 0,
+                            };
+                            overlay.insert(
+                                key.clone(),
+                                Some(Overlay {
+                                    revision: next_rev,
+                                    create_revision: o.create_revision,
+                                    version: o.version + 1,
+                                    deleted: false,
+                                }),
+                            );
+                            records.push(rec);
+                        }
+                        (Some(exp), _) if *exp != 0 => {
+                            return Ok((Vec::new(), start_rev, prev_term, false));
+                        }
+                        (None, Some(o)) if !o.deleted => {
+                            next_rev += 1;
+                            let rec = WalRecord {
+                                rec_type: MSG_LOG_ENTRY,
+                                term,
+                                revision: next_rev,
+                                create_revision: o.create_revision,
+                                version: o.version + 1,
+                                lease: *lease,
+                                created: false,
+                                deleted: false,
+                                key: key.clone(),
+                                value: Some(value.clone()),
+                                compact_revision: 0,
+                            };
+                            overlay.insert(
+                                key.clone(),
+                                Some(Overlay {
+                                    revision: next_rev,
+                                    create_revision: o.create_revision,
+                                    version: o.version + 1,
+                                    deleted: false,
+                                }),
+                            );
+                            records.push(rec);
+                        }
+                        _ => {
+                            next_rev += 1;
+                            let rec = WalRecord {
+                                rec_type: MSG_LOG_ENTRY,
+                                term,
+                                revision: next_rev,
+                                create_revision: next_rev,
+                                version: 1,
+                                lease: *lease,
+                                created: true,
+                                deleted: false,
+                                key: key.clone(),
+                                value: Some(value.clone()),
+                                compact_revision: 0,
+                            };
+                            overlay.insert(
+                                key.clone(),
+                                Some(Overlay {
+                                    revision: next_rev,
+                                    create_revision: next_rev,
+                                    version: 1,
+                                    deleted: false,
+                                }),
+                            );
+                            records.push(rec);
+                        }
+                    }
+                }
+                BatchOp::Delete { key, expected_rev } => {
+                    let cur = resolve(&mut overlay, key);
+                    let Some(o) = cur.filter(|o| !o.deleted) else {
+                        return Ok((Vec::new(), start_rev, prev_term, false));
+                    };
+                    if let Some(exp) = expected_rev {
+                        if *exp != 0 && o.revision != *exp {
+                            return Ok((Vec::new(), start_rev, prev_term, false));
+                        }
+                    }
+                    next_rev += 1;
+                    let rec = WalRecord {
+                        rec_type: MSG_LOG_ENTRY,
+                        term,
+                        revision: next_rev,
+                        create_revision: o.create_revision,
+                        version: o.version,
+                        lease: 0,
+                        created: false,
+                        deleted: true,
+                        key: key.clone(),
+                        value: None,
+                        compact_revision: 0,
+                    };
+                    overlay.insert(
+                        key.clone(),
+                        Some(Overlay {
+                            revision: next_rev,
+                            create_revision: o.create_revision,
+                            version: o.version,
+                            deleted: true,
+                        }),
+                    );
+                    records.push(rec);
+                }
+            }
+        }
+        Ok((records, start_rev, prev_term, true))
     }
 
     // ── Durable Commit & Snapshot Install ────────────────────────────────────

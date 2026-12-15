@@ -5,11 +5,15 @@
 //! pluggable `StorageBackend` trait (`quasar` default, `base` reserved) and
 //! etcd v3 gRPC adapter (`kine`) for Kubernetes / k3s. Zero Go FFI.
 
+#[cfg(test)]
+mod bft_tests;
 pub mod backend;
 pub mod cluster;
 pub mod etcd_proto;
+pub mod keeper_adapter;
 pub mod kine;
 pub mod lease_coordinator;
+pub mod quasar_bft;
 pub mod state_ledger;
 pub mod store;
 pub mod zapdb_store;
@@ -1489,6 +1493,7 @@ mod tests {
                     lease_timeout: Duration::from_secs(2),
                     rpc_timeout: Duration::from_secs(2),
                     sync_writes: false,
+                    bft: None,
                 };
                 let b = QuasarBackend::open(cfg).await.expect("open quasar");
                 Arc::new(b)
@@ -1568,6 +1573,7 @@ mod tests {
             lease_timeout: Duration::from_millis(600),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
+            bft: None,
         };
 
         let node_a = Arc::new(
@@ -1668,6 +1674,7 @@ mod tests {
             lease_timeout: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
+            bft: None,
         };
         let quasar = Arc::new(QuasarBackend::open(cfg).await.unwrap());
         let backend: Arc<dyn StorageBackend> = quasar;
@@ -2037,6 +2044,7 @@ mod tests {
             lease_timeout: Duration::from_millis(300),
             rpc_timeout: Duration::from_millis(100),
             sync_writes: false,
+            bft: None,
         };
 
         let backend_a: Arc<dyn StorageBackend> = Arc::new(
@@ -2122,6 +2130,7 @@ mod tests {
                     lease_timeout: Duration::from_secs(2),
                     rpc_timeout: Duration::from_secs(2),
                     sync_writes: false,
+                    bft: None,
                 };
                 let backend = QuasarBackend::open(cfg).await.unwrap();
                 let r1 = backend.create("/offload/k1", b"v1".to_vec(), 0).await.unwrap();

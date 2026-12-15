@@ -5,22 +5,33 @@
 //! Wire-compatible with `pkg/drivers/quasar/{config,transport,cluster,quasar}.go`.
 
 use crate::ha::backend::{
-    BackendError, BackendStatus, EventBatch, KeyValue, StorageBackend, WatchResult,
+    BackendError, BackendStatus, BatchOp, EventBatch, KeyValue, StorageBackend, WatchResult,
+};
+use crate::ha::quasar_bft::{
+    compute_records_digest, decode_quorum_cert, encode_quorum_cert, QuasarBftConfig,
+    QuasarBftEngine, MIN_BFT_COMMITTEE,
 };
 use crate::ha::store::MvccStore;
 use crate::ha::zap::{
-    code_to_error, decode_append_req, decode_append_resp, decode_forward_write_req,
-    decode_forward_write_resp, decode_heartbeat, decode_read_index_resp, decode_snapshot_payload,
-    decode_sync_req, decode_sync_resp, encode_append_req, encode_append_resp,
-    encode_forward_write_req, encode_forward_write_resp, encode_heartbeat, encode_read_index_resp,
-    encode_snapshot_payload, encode_sync_req, encode_sync_resp, error_to_code, read_frame_async,
-    write_frame_async, AppendReq, AppendResp, ForwardWriteReq, ForwardWriteResp, HeartbeatMsg,
-    ReadIndexResp, SyncReq, SyncResp, WalRecord, ZapFrame, ERR_CODE_NONE, ERR_CODE_NO_LEADER,
-    MSG_APPEND_REQ, MSG_APPEND_RESP, MSG_COMPACT, MSG_FORWARD_WRITE_REQ, MSG_FORWARD_WRITE_RESP,
-    MSG_HEARTBEAT_REQ, MSG_HEARTBEAT_RESP, MSG_READ_INDEX_REQ, MSG_READ_INDEX_RESP, MSG_SNAPSHOT,
-    MSG_SYNC_REQ, MSG_SYNC_RESP, WRITE_OP_COMPACT, WRITE_OP_CREATE, WRITE_OP_DELETE,
-    WRITE_OP_UPDATE,
+    code_to_error, decode_append_req, decode_append_resp, decode_batch_ops,
+    decode_bft_commit_req, decode_bft_sync_req, decode_bft_sync_resp, decode_bft_vote_req,
+    decode_bft_vote_resp, decode_forward_write_req, decode_forward_write_resp, decode_heartbeat,
+    decode_position_bytes, decode_read_index_resp, decode_records_bundle, decode_snapshot_payload,
+    decode_sync_req, decode_sync_resp, encode_append_req, encode_append_resp, encode_batch_ops,
+    encode_bft_commit_req, encode_bft_sync_req, encode_bft_sync_resp, encode_bft_vote_req,
+    encode_bft_vote_resp, encode_forward_write_req, encode_forward_write_resp, encode_heartbeat,
+    encode_position_bytes, encode_read_index_resp, encode_records_bundle, encode_snapshot_payload,
+    encode_sync_req, encode_sync_resp, error_to_code, read_frame_async, write_frame_async,
+    AppendReq, AppendResp, BftCommitReq, BftSyncReq, BftSyncResp, BftVoteReq, BftVoteResp,
+    ForwardWriteReq, ForwardWriteResp, HeartbeatMsg, ReadIndexResp, SyncReq, SyncResp, WalRecord,
+    ZapFrame, ERR_CODE_NONE, ERR_CODE_NO_LEADER, MSG_APPEND_REQ, MSG_APPEND_RESP,
+    MSG_BFT_COMMIT_REQ, MSG_BFT_COMMIT_RESP, MSG_BFT_SYNC_REQ, MSG_BFT_SYNC_RESP,
+    MSG_BFT_VOTE_REQ, MSG_BFT_VOTE_RESP, MSG_COMPACT, MSG_FORWARD_WRITE_REQ,
+    MSG_FORWARD_WRITE_RESP, MSG_HEARTBEAT_REQ, MSG_HEARTBEAT_RESP, MSG_READ_INDEX_REQ,
+    MSG_READ_INDEX_RESP, MSG_SNAPSHOT, MSG_SYNC_REQ, MSG_SYNC_RESP, WRITE_OP_BATCH,
+    WRITE_OP_COMPACT, WRITE_OP_CREATE, WRITE_OP_DELETE, WRITE_OP_UPDATE,
 };
+use lux_consensus::vote::SignedVote;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
@@ -58,6 +69,10 @@ pub struct QuasarConfig {
     pub lease_timeout: Duration,
     pub rpc_timeout: Duration,
     pub sync_writes: bool,
+    /// Optional Full Lux Quasar 4-Voter BFT configuration (`lux-consensus`).
+    /// When `Some`, enforces `MIN_BFT_COMMITTEE = 4`, BLS `QuorumCert::verify_weighted`,
+    /// `PersistMode::SyncAll` before signing, and `PersistMode::SyncData` before commit ack.
+    pub bft: Option<QuasarBftConfig>,
 }
 
 impl QuasarConfig {
@@ -224,6 +239,14 @@ pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
         None => true,
     };
 
+    if let Some(raw_bft) = params.get("bft").filter(|s| !s.is_empty()) {
+        if matches!(raw_bft.to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+            return Err(format!(
+                "quasar-bft: bft=true requires QuasarBftConfig with >= {MIN_BFT_COMMITTEE} validated BLS validators (MIN_BFT_COMMITTEE = {MIN_BFT_COMMITTEE})"
+            ));
+        }
+    }
+
     Ok(QuasarConfig {
         data_dir,
         node_id,
@@ -235,6 +258,7 @@ pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
         lease_timeout,
         rpc_timeout,
         sync_writes,
+        bft: None,
     })
 }
 
@@ -529,6 +553,7 @@ struct ClusterState {
 pub struct QuasarBackend {
     cfg: QuasarConfig,
     store: Arc<MvccStore>,
+    bft: Option<Arc<QuasarBftEngine>>,
     transport: Arc<ZapTransport>,
     state: StdRwLock<ClusterState>,
     write_mu: AsyncMutex<()>,
@@ -542,12 +567,34 @@ pub struct QuasarBackend {
 
 impl QuasarBackend {
     pub async fn open(mut cfg: QuasarConfig) -> Result<Arc<Self>, BackendError> {
+        let bft: Option<Arc<QuasarBftEngine>> = if let Some(bft_cfg) = cfg.bft.clone() {
+            if cfg.peers.len() < MIN_BFT_COMMITTEE {
+                return Err(BackendError::Internal(format!(
+                    "quasar-bft: peer list size {} is below MIN_BFT_COMMITTEE ({MIN_BFT_COMMITTEE})",
+                    cfg.peers.len()
+                )));
+            }
+            // Enforce durable commit before ack under Full Quasar BFT.
+            cfg.sync_writes = true;
+            let bft_dir = cfg.data_dir.clone();
+            let engine = tokio::task::spawn_blocking(move || QuasarBftEngine::open(&bft_dir, bft_cfg))
+                .await
+                .map_err(|e| BackendError::Internal(format!("quasar-bft open join: {e}")))??;
+            cfg.quorum = engine.quorum_count();
+            Some(Arc::new(engine))
+        } else {
+            None
+        };
+
         let data_dir = cfg.data_dir.clone();
         let sync_writes = cfg.sync_writes;
         let store = tokio::task::spawn_blocking(move || MvccStore::open(&data_dir, sync_writes))
             .await
             .map_err(|e| BackendError::Internal(format!("quasar open store join: {e}")))?
             .map_err(|e| BackendError::Internal(format!("quasar open store: {e}")))?;
+        if let Some(ref bft_eng) = bft {
+            store.set_term(bft_eng.persisted_term());
+        }
         let (term, rev, last_term, compact_rev) = store.meta();
         let now = Instant::now();
 
@@ -577,6 +624,7 @@ impl QuasarBackend {
         let backend = Arc::new(Self {
             cfg: cfg.clone(),
             store,
+            bft,
             transport: Arc::clone(&transport),
             state: StdRwLock::new(ClusterState {
                 term,
@@ -624,6 +672,21 @@ impl QuasarBackend {
 
     pub fn store(&self) -> &Arc<MvccStore> {
         &self.store
+    }
+
+    pub fn bft(&self) -> Option<&Arc<QuasarBftEngine>> {
+        self.bft.as_ref()
+    }
+
+    async fn persist_bft_term_if_needed(&self, term: u64) -> Result<(), BackendError> {
+        if let Some(ref bft) = self.bft {
+            let bft = Arc::clone(bft);
+            tokio::task::spawn_blocking(move || bft.persist_term(term))
+                .await
+                .map_err(|e| BackendError::Internal(format!("quasar-bft persist_term join: {e}")))?
+                .map_err(BackendError::from)?;
+        }
+        Ok(())
     }
 
     pub fn bound_peer_addr(&self) -> Option<SocketAddr> {
@@ -751,7 +814,7 @@ impl QuasarBackend {
         st.peer_next_probe.get(id).is_none_or(|&next| now >= next)
     }
 
-    fn ingest_heartbeat(&self, msg: HeartbeatMsg) {
+    async fn ingest_heartbeat(&self, msg: HeartbeatMsg) {
         if msg.node_id.is_empty() || msg.node_id == self.cfg.node_id {
             return;
         }
@@ -760,26 +823,35 @@ impl QuasarBackend {
         } else {
             msg.addr
         };
-        let mut st = self.state.write().unwrap();
-        if msg.term > st.term {
-            st.term = msg.term;
-            self.store.set_term(msg.term);
+        let raised_term = {
+            let mut st = self.state.write().unwrap();
+            let raised = if msg.term > st.term {
+                st.term = msg.term;
+                self.store.set_term(msg.term);
+                Some(msg.term)
+            } else {
+                None
+            };
+            st.alive.insert(
+                msg.node_id.clone(),
+                PeerState {
+                    id: msg.node_id.clone(),
+                    addr,
+                    last_seen: Instant::now(),
+                    term: msg.term,
+                    revision: msg.revision,
+                    last_entry_term: msg.last_entry_term,
+                    compact_revision: msg.compact_revision,
+                },
+            );
+            st.peer_fail.remove(&msg.node_id);
+            st.peer_fail_streak.remove(&msg.node_id);
+            st.peer_next_probe.remove(&msg.node_id);
+            raised
+        };
+        if let Some(t) = raised_term {
+            let _ = self.persist_bft_term_if_needed(t).await;
         }
-        st.alive.insert(
-            msg.node_id.clone(),
-            PeerState {
-                id: msg.node_id.clone(),
-                addr,
-                last_seen: Instant::now(),
-                term: msg.term,
-                revision: msg.revision,
-                last_entry_term: msg.last_entry_term,
-                compact_revision: msg.compact_revision,
-            },
-        );
-        st.peer_fail.remove(&msg.node_id);
-        st.peer_fail_streak.remove(&msg.node_id);
-        st.peer_next_probe.remove(&msg.node_id);
     }
 
     async fn heartbeat_loop(self: Arc<Self>) {
@@ -879,7 +951,7 @@ impl QuasarBackend {
             let _ = h.await;
         }
 
-        let best_peer: Option<(PeerState, bool)> = {
+        let (best_peer, raised_term): (Option<(PeerState, bool)>, Option<u64>) = {
             let mut st = self.state.write().unwrap();
             self.update_self_alive_locked(&mut st);
             let now = Instant::now();
@@ -916,7 +988,7 @@ impl QuasarBackend {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| self.cfg.node_id.clone());
-            if new_writer != st.current_writer {
+            let raised = if new_writer != st.current_writer {
                 crate::proc::rate_limited_eprintln(
                     "quasar.writer_changed",
                     &format!(
@@ -929,13 +1001,25 @@ impl QuasarBackend {
                     st.term = max_term + 1;
                     self.store.set_term(st.term);
                     st.writer_synced_term = 0;
+                    Some(st.term)
+                } else {
+                    None
                 }
-            }
-            best.map(|bp| {
-                let force_snap = bp.revision == cur_rev && bp.last_entry_term != cur_last_term;
-                (bp, force_snap)
-            })
+            } else {
+                None
+            };
+            (
+                best.map(|bp| {
+                    let force_snap = bp.revision == cur_rev && bp.last_entry_term != cur_last_term;
+                    (bp, force_snap)
+                }),
+                raised,
+            )
         };
+
+        if let Some(t) = raised_term {
+            let _ = self.persist_bft_term_if_needed(t).await;
+        }
 
         if let Some((bp, force_snap)) = best_peer {
             let _ = self
@@ -955,7 +1039,7 @@ impl QuasarBackend {
                     if resp.addr.is_empty() {
                         resp.addr = peer.addr.clone();
                     }
-                    self.ingest_heartbeat(resp);
+                    self.ingest_heartbeat(resp).await;
                     return;
                 }
             }
@@ -972,6 +1056,9 @@ impl QuasarBackend {
     ) -> Result<(), BackendError> {
         if peer_addr.is_empty() {
             return Ok(());
+        }
+        if let Some(ref bft) = self.bft {
+            return self.catch_up_bft_from(bft, peer_addr, min_rev).await;
         }
         let _sync_guard = self.sync_mu.lock().await;
         let (_, local_rev, _, local_compact) = self.store.meta();
@@ -1110,23 +1197,297 @@ impl QuasarBackend {
             self.catch_up_from(&bp.addr, bp.revision, force_snap).await?;
         }
 
-        let mut st = self.state.write().unwrap();
-        if max_term >= st.term {
-            st.term = max_term + 1;
-        } else if st.term == 0 {
-            st.term = 1;
-        }
-        self.store.set_term(st.term);
-        st.writer_synced_term = st.term;
-        Ok(st.term)
+        let new_term = {
+            let mut st = self.state.write().unwrap();
+            if max_term >= st.term {
+                st.term = max_term + 1;
+            } else if st.term == 0 {
+                st.term = 1;
+            }
+            self.store.set_term(st.term);
+            st.writer_synced_term = st.term;
+            st.term
+        };
+        self.persist_bft_term_if_needed(new_term).await?;
+        Ok(new_term)
     }
 
-    async fn replicate_to_quorum(
+    async fn catch_up_bft_from(
+        &self,
+        bft: &Arc<QuasarBftEngine>,
+        peer_addr: &str,
+        min_rev: i64,
+    ) -> Result<(), BackendError> {
+        let _sync_guard = self.sync_mu.lock().await;
+        let local_rev = self.store.current_revision();
+        if min_rev > 0 && local_rev >= min_rev {
+            return Ok(());
+        }
+        let from_height = bft.committed_tip().0;
+        let resp_frame = self
+            .transport
+            .call(
+                peer_addr,
+                MSG_BFT_SYNC_REQ,
+                encode_bft_sync_req(&BftSyncReq { from_height }),
+                self.cfg.rpc_timeout,
+            )
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar-bft sync rpc: {e}")))?;
+        if resp_frame.msg_type != MSG_BFT_SYNC_RESP {
+            return Err(BackendError::Internal(
+                "quasar-bft: unexpected sync response frame type".into(),
+            ));
+        }
+        let resp = decode_bft_sync_resp(&resp_frame.payload)
+            .map_err(|e| BackendError::Internal(format!("quasar-bft decode sync resp: {e}")))?;
+        if resp.term > 0 {
+            let raised = {
+                let mut st = self.state.write().unwrap();
+                if resp.term > st.term {
+                    st.term = resp.term;
+                    self.store.set_term(resp.term);
+                    Some(resp.term)
+                } else {
+                    None
+                }
+            };
+            if let Some(t) = raised {
+                self.persist_bft_term_if_needed(t).await?;
+            }
+        }
+        for (cert_bytes, rec_bytes) in resp.bundles {
+            let cert = decode_quorum_cert(&cert_bytes).map_err(BackendError::from)?;
+            let records = decode_records_bundle(&rec_bytes)
+                .map_err(|e| BackendError::Internal(format!("quasar-bft decode bundle: {e}")))?;
+            if compute_records_digest(&records) != cert.position.payload_root {
+                return Err(BackendError::Internal(
+                    "quasar-bft sync bundle payload_root mismatch".into(),
+                ));
+            }
+            let bft_clone = Arc::clone(bft);
+            let rec_bytes_clone = rec_bytes.clone();
+            tokio::task::spawn_blocking(move || {
+                bft_clone.admit_and_persist_cert_with_bundle(&cert, Some(&rec_bytes_clone))
+            })
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar-bft admit join: {e}")))?
+            .map_err(BackendError::from)?;
+            self.store.commit_records_async(records).await?;
+        }
+        Ok(())
+    }
+
+    async fn replicate_batch_to_quorum(
         self: &Arc<Self>,
         term: u64,
         prev_rev: i64,
         prev_term: u64,
-        rec: WalRecord,
+        records: Vec<WalRecord>,
+    ) -> Result<(), BackendError> {
+        if let Some(ref bft) = self.bft {
+            return self
+                .replicate_and_certify_bft(bft, term, prev_rev, prev_term, records)
+                .await;
+        }
+        self.replicate_cft_records(term, prev_rev, prev_term, records.clone())
+            .await?;
+        self.store.commit_records_async(records).await
+    }
+
+    async fn replicate_and_certify_bft(
+        self: &Arc<Self>,
+        bft: &Arc<QuasarBftEngine>,
+        term: u64,
+        prev_rev: i64,
+        prev_term: u64,
+        records: Vec<WalRecord>,
+    ) -> Result<(), BackendError> {
+        let remotes = self.cfg.remote_peers();
+        let quorum_count = bft.quorum_count();
+        if remotes.len() + 1 < quorum_count || remotes.len() + 1 < MIN_BFT_COMMITTEE {
+            return Err(BackendError::NoLeader);
+        }
+
+        let height = bft.committed_tip().0 + 1;
+        let round = bft.next_round_for_height(height, u32::try_from(term).unwrap_or(u32::MAX));
+        let pos = bft.build_next_position(height, round, term, &records);
+
+        // Durable vote persistence (PersistMode::SyncAll) BEFORE BLS signing.
+        let bft_sign = Arc::clone(bft);
+        let pos_for_sign = pos.clone();
+        let local_vote = tokio::task::spawn_blocking(move || {
+            bft_sign.reserve_and_sign(&pos_for_sign, true)
+        })
+        .await
+        .map_err(|e| BackendError::Internal(format!("quasar-bft sign join: {e}")))?
+        .map_err(BackendError::from)?;
+
+        let mut tally = bft
+            .new_tally(pos.clone())
+            .map_err(|e| BackendError::Internal(format!("quasar-bft tally: {e}")))?;
+        bft.record_vote(&mut tally, &local_vote)
+            .map_err(|e| BackendError::Internal(format!("quasar-bft record self vote: {e}")))?;
+
+        let pos_bytes = encode_position_bytes(&pos);
+        let vote_req_payload = encode_bft_vote_req(&BftVoteReq {
+            writer_id: self.cfg.node_id.clone(),
+            term,
+            epoch_height: bft.config().epoch_height,
+            prev_rev,
+            prev_term,
+            position_bytes: pos_bytes,
+            records: records.clone(),
+        });
+
+        let (tx, mut rx) = mpsc::channel::<Result<SignedVote, (bool, u64)>>(remotes.len());
+        for peer in remotes.iter().cloned() {
+            let this = Arc::clone(self);
+            let payload = vote_req_payload.clone();
+            let tx_clone = tx.clone();
+            tokio::spawn(async move {
+                let timeout = this.cfg.rpc_timeout.min(Duration::from_secs(2));
+                let res = this.bft_vote_one_peer(&peer, payload, timeout).await;
+                let _ = tx_clone.send(res).await;
+            });
+        }
+        drop(tx);
+
+        let mut cert_opt = bft.finalize_tally(&tally).ok();
+        if cert_opt.is_none() {
+            while let Some(res) = rx.recv().await {
+                match res {
+                    Ok(vote) => {
+                        if let Ok(true) = bft.record_vote(&mut tally, &vote) {
+                            if let Ok(cert) = bft.finalize_tally(&tally) {
+                                cert_opt = Some(cert);
+                                break;
+                            }
+                        }
+                    }
+                    Err((true, stale_term)) => {
+                        let raised = {
+                            let mut st = self.state.write().unwrap();
+                            let r = if stale_term > st.term {
+                                st.term = stale_term;
+                                self.store.set_term(stale_term);
+                                Some(stale_term)
+                            } else {
+                                None
+                            };
+                            st.writer_synced_term = 0;
+                            r
+                        };
+                        if let Some(t) = raised {
+                            let _ = self.persist_bft_term_if_needed(t).await;
+                        }
+                        return Err(BackendError::NoLeader);
+                    }
+                    Err((false, _)) => {}
+                }
+            }
+        }
+
+        let Some(cert) = cert_opt else {
+            self.state.write().unwrap().writer_synced_term = 0;
+            return Err(BackendError::NoLeader);
+        };
+
+        // Verify weighted cert, persist cert+bundle (SyncData), and commit local store (SyncData) BEFORE ack.
+        let cert_bytes = encode_quorum_cert(&cert);
+        let bundle_bytes = encode_records_bundle(&records);
+        let bft_commit = Arc::clone(bft);
+        let cert_clone = cert.clone();
+        let bundle_clone = bundle_bytes.clone();
+        tokio::task::spawn_blocking(move || {
+            bft_commit.admit_and_persist_cert_with_bundle(&cert_clone, Some(&bundle_clone))
+        })
+        .await
+        .map_err(|e| BackendError::Internal(format!("quasar-bft admit cert join: {e}")))?
+        .map_err(BackendError::from)?;
+
+        self.store.commit_records_async(records.clone()).await?;
+
+        // Replicate certified commit to peers and require >= quorum_count - 1 durable peer acks.
+        let commit_payload = encode_bft_commit_req(&BftCommitReq {
+            writer_id: self.cfg.node_id.clone(),
+            term,
+            cert_bytes,
+            records,
+        });
+        let needed_remote = quorum_count.saturating_sub(1);
+        if needed_remote > 0 {
+            let (ctx, mut crx) = mpsc::channel::<bool>(remotes.len());
+            for peer in remotes {
+                let this = Arc::clone(self);
+                let pl = commit_payload.clone();
+                let ctx_clone = ctx.clone();
+                tokio::spawn(async move {
+                    let timeout = this.cfg.rpc_timeout.min(Duration::from_secs(2));
+                    let ok = matches!(
+                        this.transport
+                            .call(&peer.addr, MSG_BFT_COMMIT_REQ, pl, timeout)
+                            .await,
+                        Ok(f) if f.msg_type == MSG_BFT_COMMIT_RESP
+                            && decode_append_resp(&f.payload).is_ok_and(|r| r.ok)
+                    );
+                    let _ = ctx_clone.send(ok).await;
+                });
+            }
+            drop(ctx);
+            let mut commit_acks = 0usize;
+            while let Some(ok) = crx.recv().await {
+                if ok {
+                    commit_acks += 1;
+                    if commit_acks >= needed_remote {
+                        break;
+                    }
+                }
+            }
+            if commit_acks < needed_remote {
+                return Err(BackendError::NoLeader);
+            }
+        }
+        Ok(())
+    }
+
+    async fn bft_vote_one_peer(
+        &self,
+        peer: &PeerInfo,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<SignedVote, (bool, u64)> {
+        let resp_frame = match self
+            .transport
+            .call(&peer.addr, MSG_BFT_VOTE_REQ, payload, timeout)
+            .await
+        {
+            Ok(f) if f.msg_type == MSG_BFT_VOTE_RESP => f,
+            _ => {
+                self.mark_peer_failed(&peer.id);
+                return Err((false, 0));
+            }
+        };
+        let Ok(resp) = decode_bft_vote_resp(&resp_frame.payload) else {
+            self.mark_peer_failed(&peer.id);
+            return Err((false, 0));
+        };
+        self.clear_peer_failed(&peer.id);
+        if resp.stale_term {
+            return Err((true, resp.term));
+        }
+        if !resp.ok {
+            return Err((false, 0));
+        }
+        SignedVote::decode(&resp.vote_bytes).map_err(|_| (false, 0))
+    }
+
+    async fn replicate_cft_records(
+        self: &Arc<Self>,
+        term: u64,
+        prev_rev: i64,
+        prev_term: u64,
+        records: Vec<WalRecord>,
     ) -> Result<(), BackendError> {
         let needed_remote = self.cfg.quorum.saturating_sub(1);
         if needed_remote == 0 || !self.cfg.is_clustered() {
@@ -1140,12 +1501,12 @@ impl QuasarBackend {
         let (tx, mut rx) = mpsc::channel::<(bool, u64)>(remotes.len());
         for peer in remotes.iter().cloned() {
             let this = Arc::clone(self);
-            let rec_clone = rec.clone();
+            let recs_clone = records.clone();
             let tx_clone = tx.clone();
             tokio::spawn(async move {
                 let timeout = this.cfg.rpc_timeout.min(Duration::from_secs(2));
                 let res = this
-                    .replicate_one_peer(&peer, term, prev_rev, prev_term, rec_clone, timeout)
+                    .replicate_one_peer_records(&peer, term, prev_rev, prev_term, recs_clone, timeout)
                     .await;
                 let _ = tx_clone.send(res).await;
             });
@@ -1173,13 +1534,13 @@ impl QuasarBackend {
         Err(BackendError::NoLeader)
     }
 
-    async fn replicate_one_peer(
+    async fn replicate_one_peer_records(
         &self,
         peer: &PeerInfo,
         term: u64,
         prev_rev: i64,
         prev_term: u64,
-        rec: WalRecord,
+        records: Vec<WalRecord>,
         timeout: Duration,
     ) -> (bool, u64) {
         let _permit = if let Some(sem) = self.peer_rep_sem.get(&peer.id) {
@@ -1203,7 +1564,7 @@ impl QuasarBackend {
             term,
             prev_rev,
             prev_term,
-            records: vec![rec.clone()],
+            records: records.clone(),
         };
         let resp_frame = match self
             .transport
@@ -1272,7 +1633,7 @@ impl QuasarBackend {
         }
 
         let mut batch = sync_payload.entries;
-        batch.push(rec);
+        batch.extend(records);
         let retry_req = AppendReq {
             writer_id: self.cfg.node_id.clone(),
             term,
@@ -1487,15 +1848,12 @@ impl QuasarBackend {
                 .store
                 .prepare_create(term, key, value.clone(), lease)
                 .map_err(|(_, e)| e)?;
+            let rev = rec.revision;
             match self
-                .replicate_to_quorum(term, prev_rev, prev_term, rec.clone())
+                .replicate_batch_to_quorum(term, prev_rev, prev_term, vec![rec])
                 .await
             {
-                Ok(()) => {
-                    let rev = rec.revision;
-                    self.store.commit_records_async(vec![rec]).await?;
-                    return Ok(rev);
-                }
+                Ok(()) => return Ok(rev),
                 Err(BackendError::NoLeader) if allow_forward => {
                     drop(_wg);
                     self.wait_retry().await?;
@@ -1589,15 +1947,12 @@ impl QuasarBackend {
                 return Ok((prev_rev, kv, false));
             }
             let rec = rec_opt.unwrap();
+            let rev = rec.revision;
             match self
-                .replicate_to_quorum(term, prev_rev, prev_term, rec.clone())
+                .replicate_batch_to_quorum(term, prev_rev, prev_term, vec![rec])
                 .await
             {
-                Ok(()) => {
-                    let rev = rec.revision;
-                    self.store.commit_records_async(vec![rec]).await?;
-                    return Ok((rev, kv, true));
-                }
+                Ok(()) => return Ok((rev, kv, true)),
                 Err(BackendError::NoLeader) if allow_forward => {
                     drop(_wg);
                     self.wait_retry().await?;
@@ -1687,15 +2042,12 @@ impl QuasarBackend {
                 return Ok((prev_rev, kv, false));
             }
             let rec = rec_opt.unwrap();
+            let rev = rec.revision;
             match self
-                .replicate_to_quorum(term, prev_rev, prev_term, rec.clone())
+                .replicate_batch_to_quorum(term, prev_rev, prev_term, vec![rec])
                 .await
             {
-                Ok(()) => {
-                    let rev = rec.revision;
-                    self.store.commit_records_async(vec![rec]).await?;
-                    return Ok((rev, kv, true));
-                }
+                Ok(()) => return Ok((rev, kv, true)),
                 Err(BackendError::NoLeader) if allow_forward => {
                     drop(_wg);
                     self.wait_retry().await?;
@@ -1775,13 +2127,108 @@ impl QuasarBackend {
             };
             let (rec, cur_rev, prev_term) = self.store.prepare_compact(term, revision)?;
             match self
-                .replicate_to_quorum(term, cur_rev, prev_term, rec.clone())
+                .replicate_batch_to_quorum(term, cur_rev, prev_term, vec![rec])
                 .await
             {
-                Ok(()) => {
-                    self.store.commit_records_async(vec![rec]).await?;
-                    return Ok(cur_rev);
+                Ok(()) => return Ok(cur_rev),
+                Err(BackendError::NoLeader) if allow_forward => {
+                    drop(_wg);
+                    self.wait_retry().await?;
+                    continue;
                 }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(BackendError::NoLeader)
+    }
+
+    async fn commit_batch_inner(
+        self: &Arc<Self>,
+        ops: Vec<BatchOp>,
+        allow_forward: bool,
+    ) -> Result<(i64, bool), BackendError> {
+        if !self.cfg.is_clustered() {
+            let _wg = self.write_mu.lock().await;
+            let term = self.store.meta().0.max(1);
+            let (records, _, _, ok) = self.store.prepare_batch(term, &ops)?;
+            if !ok {
+                return Ok((self.store.current_revision(), false));
+            }
+            if records.is_empty() {
+                return Ok((self.store.current_revision(), true));
+            }
+            let rev = records.last().map_or(self.store.current_revision(), |r| r.revision);
+            self.store.commit_records_async(records).await?;
+            return Ok((rev, true));
+        }
+
+        let max_attempts = if allow_forward { 6 } else { 1 };
+        let encoded_ops = encode_batch_ops(&ops);
+        for _ in 0..max_attempts {
+            let (mut has_quorum, mut writer_id, mut writer_addr, _, _) = self.cluster_role();
+            if !has_quorum {
+                self.probe_peers().await;
+                let r = self.cluster_role();
+                has_quorum = r.0;
+                writer_id = r.1;
+                writer_addr = r.2;
+                if !has_quorum {
+                    return Err(BackendError::NoLeader);
+                }
+            }
+            if writer_id != self.cfg.node_id {
+                if !allow_forward {
+                    return Err(BackendError::NoLeader);
+                }
+                match self
+                    .forward_write(
+                        &writer_addr,
+                        ForwardWriteReq {
+                            op: WRITE_OP_BATCH,
+                            key: String::new(),
+                            value: Some(encoded_ops.clone()),
+                            revision: 0,
+                            lease: 0,
+                        },
+                    )
+                    .await
+                {
+                    Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                        if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
+                            return Err(err);
+                        }
+                        return Ok((resp.rev, resp.ok));
+                    }
+                    _ => {
+                        self.wait_retry().await?;
+                        continue;
+                    }
+                }
+            }
+
+            let _wg = self.write_mu.lock().await;
+            let term = match self.ensure_writer_synced().await {
+                Ok(t) => t,
+                Err(BackendError::NoLeader) if allow_forward => {
+                    drop(_wg);
+                    self.wait_retry().await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let (records, prev_rev, prev_term, ok) = self.store.prepare_batch(term, &ops)?;
+            if !ok {
+                return Ok((prev_rev, false));
+            }
+            if records.is_empty() {
+                return Ok((prev_rev, true));
+            }
+            let rev = records.last().map_or(prev_rev, |r| r.revision);
+            match self
+                .replicate_batch_to_quorum(term, prev_rev, prev_term, records)
+                .await
+            {
+                Ok(()) => return Ok((rev, true)),
                 Err(BackendError::NoLeader) if allow_forward => {
                     drop(_wg);
                     self.wait_retry().await?;
@@ -1797,12 +2244,15 @@ impl QuasarBackend {
 
     async fn handle_frame(self: &Arc<Self>, req: ZapFrame) -> ZapFrame {
         match req.msg_type {
-            MSG_HEARTBEAT_REQ => self.handle_heartbeat(&req.payload),
+            MSG_HEARTBEAT_REQ => self.handle_heartbeat(&req.payload).await,
             MSG_APPEND_REQ => self.handle_append(&req.payload).await,
             MSG_SNAPSHOT => self.handle_install_snapshot(&req.payload).await,
             MSG_SYNC_REQ => self.handle_sync(&req.payload).await,
             MSG_FORWARD_WRITE_REQ => self.handle_forward_write(&req.payload).await,
             MSG_READ_INDEX_REQ => self.handle_read_index(),
+            MSG_BFT_VOTE_REQ => self.handle_bft_vote_req(&req.payload).await,
+            MSG_BFT_COMMIT_REQ => self.handle_bft_commit_req(&req.payload).await,
+            MSG_BFT_SYNC_REQ => self.handle_bft_sync(&req.payload),
             _ => ZapFrame {
                 msg_type: MSG_APPEND_RESP,
                 flags: 0,
@@ -1815,9 +2265,9 @@ impl QuasarBackend {
         }
     }
 
-    fn handle_heartbeat(&self, payload: &[u8]) -> ZapFrame {
+    async fn handle_heartbeat(&self, payload: &[u8]) -> ZapFrame {
         if let Ok(msg) = decode_heartbeat(payload) {
-            self.ingest_heartbeat(msg);
+            self.ingest_heartbeat(msg).await;
         }
         let (_, writer_id, _, term, alive) = self.cluster_role();
         let (_, rev, last_term, compact_rev) = self.store.meta();
@@ -1838,7 +2288,274 @@ impl QuasarBackend {
         }
     }
 
+    async fn handle_bft_vote_req(&self, payload: &[u8]) -> ZapFrame {
+        let fail = |stale_term: bool, need_sync: bool, term: u64, rev: i64, msg: String| ZapFrame {
+            msg_type: MSG_BFT_VOTE_RESP,
+            flags: 0,
+            req_id: 0,
+            payload: encode_bft_vote_resp(&BftVoteResp {
+                ok: false,
+                stale_term,
+                need_sync,
+                term,
+                revision: rev,
+                vote_bytes: Vec::new(),
+                err_msg: msg,
+            }),
+        };
+
+        let Some(ref bft) = self.bft else {
+            return fail(
+                false,
+                false,
+                0,
+                0,
+                "quasar-bft: node is not configured for BFT voting".into(),
+            );
+        };
+        let req = match decode_bft_vote_req(payload) {
+            Ok(r) => r,
+            Err(e) => return fail(false, false, 0, 0, e.to_string()),
+        };
+        let pos = match decode_position_bytes(&req.position_bytes) {
+            Ok(p) => p,
+            Err(e) => return fail(false, false, 0, 0, e.to_string()),
+        };
+
+        let (local_term, raised) = {
+            let mut st = self.state.write().unwrap();
+            if !req.writer_id.is_empty() && req.writer_id != self.cfg.node_id {
+                let fallback_addr = self.cfg.peer_addr(&req.writer_id).unwrap_or_default();
+                let entry = st
+                    .alive
+                    .entry(req.writer_id.clone())
+                    .or_insert_with(|| PeerState {
+                        id: req.writer_id.clone(),
+                        addr: fallback_addr.clone(),
+                        last_seen: Instant::now(),
+                        term: req.term,
+                        revision: 0,
+                        last_entry_term: 0,
+                        compact_revision: 0,
+                    });
+                if entry.addr.is_empty() {
+                    entry.addr = fallback_addr;
+                }
+                entry.last_seen = Instant::now();
+                if req.term > entry.term {
+                    entry.term = req.term;
+                }
+            }
+            if req.term < st.term {
+                return fail(
+                    true,
+                    false,
+                    st.term,
+                    self.store.current_revision(),
+                    "stale term".into(),
+                );
+            }
+            let raised = if req.term > st.term {
+                st.term = req.term;
+                self.store.set_term(req.term);
+                Some(req.term)
+            } else {
+                None
+            };
+            (st.term, raised)
+        };
+        if let Some(t) = raised {
+            if let Err(e) = self.persist_bft_term_if_needed(t).await {
+                return fail(false, false, local_term, self.store.current_revision(), e.to_string());
+            }
+        }
+
+        if req.epoch_height != bft.config().epoch_height
+            || pos.chain_id != bft.config().chain_id
+            || pos.validator_set_root != bft.validator_set_root()
+        {
+            return fail(
+                false,
+                false,
+                local_term,
+                self.store.current_revision(),
+                "quasar-bft: epoch/chain/validator_set_root mismatch".into(),
+            );
+        }
+        if compute_records_digest(&req.records) != pos.payload_root {
+            return fail(
+                false,
+                false,
+                local_term,
+                self.store.current_revision(),
+                "quasar-bft: payload_root does not match records".into(),
+            );
+        }
+
+        let local_rev = self.store.current_revision();
+        if req.prev_rev > local_rev {
+            return fail(
+                false,
+                true,
+                local_term,
+                local_rev,
+                "follower behind; sync required".into(),
+            );
+        }
+
+        let bft_clone = Arc::clone(bft);
+        let vote_res = tokio::task::spawn_blocking(move || bft_clone.reserve_and_sign(&pos, true))
+            .await
+            .map_err(|e| format!("quasar-bft sign join: {e}"));
+        match vote_res {
+            Ok(Ok(vote)) => ZapFrame {
+                msg_type: MSG_BFT_VOTE_RESP,
+                flags: 0,
+                req_id: 0,
+                payload: encode_bft_vote_resp(&BftVoteResp {
+                    ok: true,
+                    stale_term: false,
+                    need_sync: false,
+                    term: local_term,
+                    revision: local_rev,
+                    vote_bytes: vote.encode(),
+                    err_msg: String::new(),
+                }),
+            },
+            Ok(Err(e)) => fail(false, false, local_term, local_rev, e.to_string()),
+            Err(e) => fail(false, false, local_term, local_rev, e),
+        }
+    }
+
+    async fn handle_bft_commit_req(&self, payload: &[u8]) -> ZapFrame {
+        let resp_err = |stale_term: bool, term: u64, rev: i64, msg: String| ZapFrame {
+            msg_type: MSG_BFT_COMMIT_RESP,
+            flags: 0,
+            req_id: 0,
+            payload: encode_append_resp(&AppendResp {
+                ok: false,
+                need_sync: false,
+                stale_term,
+                term,
+                revision: rev,
+                err_msg: msg,
+            }),
+        };
+
+        let Some(ref bft) = self.bft else {
+            return resp_err(
+                false,
+                0,
+                0,
+                "quasar-bft: node is not configured for BFT commit".into(),
+            );
+        };
+        let req = match decode_bft_commit_req(payload) {
+            Ok(r) => r,
+            Err(e) => return resp_err(false, 0, 0, e.to_string()),
+        };
+        let (local_term, raised) = {
+            let mut st = self.state.write().unwrap();
+            if req.term < st.term {
+                return resp_err(true, st.term, self.store.current_revision(), "stale term".into());
+            }
+            let raised = if req.term > st.term {
+                st.term = req.term;
+                self.store.set_term(req.term);
+                Some(req.term)
+            } else {
+                None
+            };
+            (st.term, raised)
+        };
+        if let Some(t) = raised {
+            if let Err(e) = self.persist_bft_term_if_needed(t).await {
+                return resp_err(false, local_term, self.store.current_revision(), e.to_string());
+            }
+        }
+
+        let cert = match decode_quorum_cert(&req.cert_bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                return resp_err(false, local_term, self.store.current_revision(), e.to_string())
+            }
+        };
+        if compute_records_digest(&req.records) != cert.position.payload_root {
+            return resp_err(
+                false,
+                local_term,
+                self.store.current_revision(),
+                "quasar-bft: commit payload_root mismatch".into(),
+            );
+        }
+
+        let _sync_guard = self.sync_mu.lock().await;
+        let bundle_bytes = encode_records_bundle(&req.records);
+        let bft_clone = Arc::clone(bft);
+        let admit_res = tokio::task::spawn_blocking(move || {
+            bft_clone.admit_and_persist_cert_with_bundle(&cert, Some(&bundle_bytes))
+        })
+        .await
+        .map_err(|e| format!("quasar-bft admit join: {e}"));
+        match admit_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return resp_err(false, local_term, self.store.current_revision(), e.to_string())
+            }
+            Err(e) => return resp_err(false, local_term, self.store.current_revision(), e),
+        }
+
+        if let Err(e) = self.store.commit_records_async(req.records).await {
+            return resp_err(false, local_term, self.store.current_revision(), e.to_string());
+        }
+
+        ZapFrame {
+            msg_type: MSG_BFT_COMMIT_RESP,
+            flags: 0,
+            req_id: 0,
+            payload: encode_append_resp(&AppendResp {
+                ok: true,
+                term: local_term,
+                revision: self.store.current_revision(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn handle_bft_sync(&self, payload: &[u8]) -> ZapFrame {
+        let Some(ref bft) = self.bft else {
+            return ZapFrame {
+                msg_type: MSG_BFT_SYNC_RESP,
+                flags: 0,
+                req_id: 0,
+                payload: encode_bft_sync_resp(&BftSyncResp::default()),
+            };
+        };
+        let from_height = decode_bft_sync_req(payload)
+            .map(|r| r.from_height)
+            .unwrap_or(0);
+        let bundles = bft.certified_bundles_after(from_height);
+        let term = self.state.read().unwrap().term;
+        ZapFrame {
+            msg_type: MSG_BFT_SYNC_RESP,
+            flags: 0,
+            req_id: 0,
+            payload: encode_bft_sync_resp(&BftSyncResp { term, bundles }),
+        }
+    }
+
     async fn handle_append(&self, payload: &[u8]) -> ZapFrame {
+        if self.bft.is_some() {
+            return ZapFrame {
+                msg_type: MSG_APPEND_RESP,
+                flags: 0,
+                req_id: 0,
+                payload: encode_append_resp(&AppendResp {
+                    err_msg: "quasar-bft: uncertified append forbidden; QuorumCert required".into(),
+                    ..Default::default()
+                }),
+            };
+        }
         let req = match decode_append_req(payload) {
             Ok(r) => r,
             Err(e) => {
@@ -1960,6 +2677,17 @@ impl QuasarBackend {
     }
 
     async fn handle_install_snapshot(&self, payload: &[u8]) -> ZapFrame {
+        if self.bft.is_some() {
+            return ZapFrame {
+                msg_type: MSG_APPEND_RESP,
+                flags: 0,
+                req_id: 0,
+                payload: encode_append_resp(&AppendResp {
+                    err_msg: "quasar-bft: uncertified snapshot forbidden; QuorumCert required".into(),
+                    ..Default::default()
+                }),
+            };
+        }
         let snap = match decode_snapshot_payload(payload) {
             Ok(s) => s,
             Err(e) => {
@@ -2151,6 +2879,17 @@ impl QuasarBackend {
                 }
                 Err(e) => Some(e),
             },
+            WRITE_OP_BATCH => match decode_batch_ops(&req.value.unwrap_or_default()) {
+                Ok(ops) => match self.commit_batch_inner(ops, false).await {
+                    Ok((rev, ok)) => {
+                        resp.rev = rev;
+                        resp.ok = ok;
+                        None
+                    }
+                    Err(e) => Some(e),
+                },
+                Err(e) => Some(BackendError::Internal(format!("quasar decode batch ops: {e}"))),
+            },
             _ => Some(BackendError::Internal(
                 "quasar: unknown forwarded write op".into(),
             )),
@@ -2313,6 +3052,9 @@ impl StorageBackend for Arc<QuasarBackend> {
         }
         self.transport.close().await;
         let _ = self.store.close_async().await;
+        if let Some(ref bft) = self.bft {
+            bft.close_async().await;
+        }
     }
 
     async fn current_revision(&self) -> Result<i64, BackendError> {
@@ -2397,6 +3139,10 @@ impl StorageBackend for Arc<QuasarBackend> {
 
     async fn compact(&self, revision: i64) -> Result<i64, BackendError> {
         self.compact_inner(revision, true).await
+    }
+
+    async fn commit_batch(&self, ops: Vec<BatchOp>) -> Result<(i64, bool), BackendError> {
+        self.commit_batch_inner(ops, true).await
     }
 
     async fn watch(&self, revision: i64) -> WatchResult {
