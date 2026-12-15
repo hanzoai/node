@@ -552,6 +552,127 @@ fn durable_vote_persists_before_signing_and_prevents_equivocation_across_crash()
     assert!(engine_restarted.get_cert(1).is_some());
 }
 
+#[test]
+fn delayed_cert_withheld_across_restart_blocks_cross_round_equivocation() {
+    let names = ["A", "B", "C", "D"];
+    let kps = make_keypairs(&names);
+    let validators: Vec<ValidatorIdentity> = kps.iter().map(|kp| kp.registration(1)).collect();
+    let chain_id = derive_chain_id("delayed-cert-cross-round-lock");
+
+    let make_cfg = |idx: usize| QuasarBftConfig {
+        chain_id,
+        epoch_height: 1,
+        local_node_id: kps[idx].node_id,
+        local_secret_key: kps[idx].secret_key,
+        validators: validators.clone(),
+    };
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_c = tempfile::tempdir().unwrap();
+    let dir_d = tempfile::tempdir().unwrap();
+
+    let eng_a = QuasarBftEngine::open(dir_a.path(), make_cfg(0)).unwrap();
+    let eng_b = QuasarBftEngine::open(dir_b.path(), make_cfg(1)).unwrap();
+    let eng_c = QuasarBftEngine::open(dir_c.path(), make_cfg(2)).unwrap();
+    let eng_d = QuasarBftEngine::open(dir_d.path(), make_cfg(3)).unwrap();
+
+    // (1) Collector A obtains votes from A/B/C for X in round 1 (height=1, round=1)
+    //     and assembles a valid 3/4 QuorumCert(X).
+    let rec_x = sample_record(1, 1, "/cross-round/key", b"value-X");
+    let pos_x = eng_a.build_next_position(1, 1, 1, &[rec_x]);
+    let vote_a_x = eng_a.reserve_and_sign(&pos_x, true).unwrap();
+    let vote_b_x = eng_b.reserve_and_sign(&pos_x, true).unwrap();
+    let vote_c_x = eng_c.reserve_and_sign(&pos_x, true).unwrap();
+
+    let mut tally_x = eng_a.new_tally(pos_x.clone()).unwrap();
+    eng_a.record_vote(&mut tally_x, &vote_a_x).unwrap();
+    eng_a.record_vote(&mut tally_x, &vote_b_x).unwrap();
+    eng_a.record_vote(&mut tally_x, &vote_c_x).unwrap();
+    let cert_x = eng_a.finalize_tally(&tally_x).unwrap();
+    eng_a.verify_cert(&cert_x).unwrap();
+
+    // (2) Certificate for X is withheld from B (never committed locally), and B restarts.
+    assert_eq!(eng_b.committed_tip().0, 0);
+    assert!(eng_b.get_cert(1).is_none());
+    eng_b.close();
+    drop(eng_b);
+
+    let eng_b_restarted = QuasarBftEngine::open(dir_b.path(), make_cfg(1)).unwrap();
+    assert_eq!(eng_b_restarted.committed_tip().0, 0);
+    assert!(eng_b_restarted.get_cert(1).is_none());
+    assert_eq!(
+        eng_b_restarted
+            .height_lock(1)
+            .expect("per-height lock must survive restart")
+            .payload_root,
+        pos_x.payload_root
+    );
+
+    // (3) Collector A proposes conflicting Y != X in round 2 (height=1, round=2) to A/B/D.
+    let rec_y = sample_record(1, 2, "/cross-round/key", b"value-Y-fork");
+    let pos_y = eng_a.build_next_position(1, 2, 2, &[rec_y]);
+    assert_ne!(pos_y.payload_root, pos_x.payload_root);
+    assert_ne!(pos_y.signed_identity(), pos_x.signed_identity());
+
+    // D never voted at height 1 in round 1, so D signs Y.
+    let vote_d_y = eng_d.reserve_and_sign(&pos_y, true).unwrap();
+    // Honest A and restarted B MUST both reject Y at round 2 (and any higher round).
+    let err_a = eng_a.reserve_and_sign(&pos_y, true).unwrap_err();
+    assert!(matches!(
+        err_a,
+        BftError::Equivocation {
+            height: 1,
+            round: 2
+        }
+    ));
+    let err_b = eng_b_restarted.reserve_and_sign(&pos_y, true).unwrap_err();
+    assert!(matches!(
+        err_b,
+        BftError::Equivocation {
+            height: 1,
+            round: 2
+        }
+    ));
+    let pos_y_r3 = eng_a.build_next_position(1, 3, 2, &[sample_record(1, 2, "/cross-round/key", b"value-Y-fork")]);
+    assert!(matches!(
+        eng_b_restarted.reserve_and_sign(&pos_y_r3, true),
+        Err(BftError::Equivocation {
+            height: 1,
+            round: 3
+        })
+    ));
+    // Clone recovery for the locked statement at (1, 1) still succeeds.
+    assert_eq!(
+        eng_b_restarted
+            .reserve_and_sign(&pos_x, true)
+            .unwrap()
+            .position
+            .signed_identity(),
+        pos_x.signed_identity()
+    );
+
+    // (4) Prove no conflicting 3/4 QuorumCert(Y) can form even if Collector A itself is Byzantine
+    //     and signs Y directly with A's key: A + D = 2/4 < 3/4 quorum!
+    let mut tally_y = eng_a.new_tally(pos_y.clone()).unwrap();
+    let sk_a = blst::min_pk::SecretKey::from_bytes(&kps[0].secret_key).unwrap();
+    let byz_vote_a_y = SignedVote {
+        position: pos_y.clone(),
+        accept: true,
+        node: kps[0].node_id,
+        signature: sk_a
+            .sign(tally_y.message(), lux_consensus::cert::DST, &[])
+            .compress()
+            .to_vec(),
+    };
+    eng_a.record_vote(&mut tally_y, &byz_vote_a_y).unwrap();
+    eng_a.record_vote(&mut tally_y, &vote_d_y).unwrap();
+    assert!(
+        eng_a.finalize_tally(&tally_y).is_err(),
+        "conflicting 3/4 QuorumCert(Y) must NOT form when B refuses cross-round equivocation"
+    );
+}
+
 #[tokio::test]
 async fn four_voter_bft_cluster_quorum_loss_uncertified_append_and_crash_recovery() {
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
