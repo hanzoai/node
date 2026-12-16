@@ -31,6 +31,8 @@ jobs:
     name: Verify tag & security/HA tests
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      targets: ${{ steps.matrix.outputs.targets }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,6 +72,16 @@ jobs:
           cargo test --release --locked -p hanzod --bin hanzod research::tests
           cargo test --release --locked -p hanzod --lib ha::
 
+      - name: Select build matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo 'targets=[{"id":"linux-amd64","runner":"ubuntu-24.04","rust":"x86_64-unknown-linux-gnu","bin":"hanzod","os":"linux","chain":true}]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'targets=[{"id":"linux-amd64","runner":"ubuntu-24.04","rust":"x86_64-unknown-linux-gnu","bin":"hanzod","os":"linux","chain":true},{"id":"linux-arm64","runner":"ubuntu-24.04-arm","rust":"aarch64-unknown-linux-gnu","bin":"hanzod","os":"linux","chain":true},{"id":"darwin-arm64","runner":"macos-latest","rust":"aarch64-apple-darwin","bin":"hanzod","os":"darwin","chain":false},{"id":"darwin-amd64","runner":"macos-latest","rust":"x86_64-apple-darwin","bin":"hanzod","os":"darwin","chain":false},{"id":"windows-amd64","runner":"windows-2025","rust":"x86_64-pc-windows-msvc","bin":"hanzod.exe","os":"windows","chain":false}]' >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build ${{ matrix.target.id }}
     needs: [gate]
@@ -78,13 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - { id: linux-amd64,   runner: ubuntu-24.04,     rust: x86_64-unknown-linux-gnu,  bin: hanzod,     os: linux,   chain: true  }
-          - { id: linux-arm64,   runner: ubuntu-24.04-arm, rust: aarch64-unknown-linux-gnu, bin: hanzod,     os: linux,   chain: true  }
-          - { id: darwin-arm64,  runner: macos-latest,     rust: aarch64-apple-darwin,      bin: hanzod,     os: darwin,  chain: false }
-          - { id: darwin-amd64,  runner: macos-latest,     rust: x86_64-apple-darwin,       bin: hanzod,     os: darwin,  chain: false }
-          - { id: windows-amd64, runner: windows-2025,     rust: x86_64-pc-windows-msvc,    bin: hanzod.exe, os: windows, chain: false }
-    if: github.event_name != 'pull_request' || matrix.target.id == 'linux-amd64'
+        target: ${{ fromJSON(needs.gate.outputs.targets) }}
     steps:
       - uses: actions/checkout@v4
         with:
