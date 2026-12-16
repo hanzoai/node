@@ -38,9 +38,9 @@ mod ledger;
 mod lifecycle;
 mod link;
 mod local_models;
+mod machine;
 mod me;
 mod memory_admission;
-mod storage_admission;
 mod mesh;
 mod mesh_cloud;
 mod mine;
@@ -49,8 +49,8 @@ mod paths;
 mod pins;
 mod plugin;
 mod proc;
-mod queue;
 mod profiles;
+mod queue;
 mod reconcile;
 mod research;
 mod routes;
@@ -58,6 +58,7 @@ mod runtimes;
 mod service;
 mod socket;
 mod storage;
+mod storage_admission;
 mod sync;
 mod table;
 mod tasks_worker;
@@ -110,8 +111,16 @@ fn main() -> ExitCode {
                 dev_native::HARNESS_NAME,
                 dev_native::HARNESS_NAME,
                 dev_native::HARNESS_VERSION,
-                if cfg!(feature = "embedded-chain") { "embedded" } else { "steward" },
-                if cfg!(feature = "embedded-engine") { "embedded" } else { "managed" }
+                if cfg!(feature = "embedded-chain") {
+                    "embedded"
+                } else {
+                    "steward"
+                },
+                if cfg!(feature = "embedded-engine") {
+                    "embedded"
+                } else {
+                    "managed"
+                }
             );
             return ExitCode::SUCCESS;
         }
@@ -153,7 +162,10 @@ fn main() -> ExitCode {
         Some("worker") => {
             // Queue-only worker: claims `queue:` jobs and nothing else. No listener,
             // no engine supervisors, no chain; give it its own HANZO_DATA_DIR.
-            let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(rt) => rt,
                 Err(e) => {
                     eprintln!("hanzod worker: {e}");
@@ -190,7 +202,10 @@ fn main() -> ExitCode {
                     (raw, std::env::vars().collect())
                 }
             };
-            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(rt) => rt,
                 Err(e) => {
                     eprintln!("hanzod ha-preflight: {e}");
@@ -199,7 +214,11 @@ fn main() -> ExitCode {
             };
             let (ok, report) = rt.block_on(ha::HaConfig::preflight(&root, &env));
             println!("{report:#}");
-            return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
+            return if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            };
         }
         Some("install") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
@@ -461,7 +480,8 @@ async fn run() -> std::io::Result<()> {
         .and_then(|v| v.as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| paths::HTTP_ADDR.into());
-    let events_bus = events::StateBus::start(http.clone(), engine.clone(), Some(mesh_fabric.clone()));
+    let events_bus =
+        events::StateBus::start(http.clone(), engine.clone(), Some(mesh_fabric.clone()));
     let d = Arc::new(daemon::Daemon {
         table: table.clone(),
         verifier: Arc::new(auth::Verifier::new(origin)),
@@ -501,8 +521,12 @@ async fn run() -> std::io::Result<()> {
     let _ = mesh_fabric.spawn_background().await;
     storage_core.spawn_watcher();
     sync_core.spawn_background();
-    let tray_handle =
-        tray::maybe_spawn(http.clone(), engine.clone(), events_bus.clone(), tasks_worker.physical());
+    let tray_handle = tray::maybe_spawn(
+        http.clone(),
+        engine.clone(),
+        events_bus.clone(),
+        tasks_worker.physical(),
+    );
 
     tokio::task::spawn_blocking({
         let s = steward.clone();

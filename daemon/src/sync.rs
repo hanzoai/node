@@ -12,10 +12,10 @@
 //!    touching any live binary, atomically swap binaries (preserving a `.old`
 //!    rollback backup), and trigger a clean reload/restart when `hanzod` itself
 //!    updates.
-//! 3. Heartbeat local CPU/GPU/VRAM and inference-backend capacity to
-//!    `{cloud_api}/v1/compute/nodes/heartbeat` so Hanzo-owned and user-linked
-//!    nodes provide backend AI compute / mining capacity for `hanzo.ai` and
-//!    `api.hanzo.ai`.
+//! 3. Keep this host live on the fleet: a signed heartbeat to
+//!    `{cloud_api}/v1/machines/{id}/heartbeat` under the host's one machine
+//!    identity (`crate::machine`, shared with the `hanzo` CLI), so the console's
+//!    fleet view says what is here now rather than what was last typed on it.
 
 use crate::ledger::Ledger;
 use crate::me;
@@ -77,7 +77,12 @@ fn resolve_cloud_api() -> String {
 }
 
 fn resolve_bearer_token() -> Option<String> {
-    for var in ["HANZOD_SYNC_TOKEN", "HANZOD_MESH_TOKEN", "HANZOD_TASKS_TOKEN", "HANZO_API_KEY"] {
+    for var in [
+        "HANZOD_SYNC_TOKEN",
+        "HANZOD_MESH_TOKEN",
+        "HANZOD_TASKS_TOKEN",
+        "HANZO_API_KEY",
+    ] {
         if let Ok(v) = std::env::var(var) {
             if !v.trim().is_empty() {
                 return Some(v.trim().to_string());
@@ -282,6 +287,9 @@ pub struct ComponentSyncState {
 pub struct ComputeHeartbeatState {
     pub registered: bool,
     pub endpoint: String,
+    /// The cloud's id for this host once linked; cleared when a beat says the row is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
     pub last_heartbeat_unix: Option<u64>,
     pub last_status_code: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -430,6 +438,7 @@ impl SyncCore {
             "reload_pending": st.reload_pending,
             "compute_mining": cfg.compute_mining,
             "compute_registered": st.compute.registered,
+            "machine_id": st.compute.machine_id,
             "last_check_unix": st.last_check_unix,
             "last_heartbeat_unix": st.compute.last_heartbeat_unix,
         })
@@ -502,7 +511,8 @@ impl SyncCore {
                 skipped.push(art.name.clone());
                 continue;
             }
-            let target_path = current_path.unwrap_or_else(|| component_bin_path(&bin_dir, &art.name));
+            let target_path =
+                current_path.unwrap_or_else(|| component_bin_path(&bin_dir, &art.name));
             match download_verify_and_swap(art, &target_path, token.as_deref()) {
                 Ok(installed_sha) => {
                     self.ledger.record(
@@ -552,31 +562,61 @@ impl SyncCore {
         }))
     }
 
-    /// Send a compute-provider / mainnet-mining heartbeat advertising this node's
-    /// hardware, GPU/VRAM, inference backends, and mesh identity to Hanzo Cloud.
+    /// Keep this host live on the fleet: link it once (idempotent on the host's
+    /// machine key) and send one signed heartbeat to `/v1/machines/{id}/heartbeat`.
+    /// The local hardware inventory still rides in the answer for `GET /v1/sync`.
     pub fn send_compute_heartbeat(&self) -> Result<Value, String> {
         let cfg = self.config();
         let card = self.mesh.self_card();
         let mesh_peers = self.mesh.placement_plan().healthy_nodes.saturating_sub(1);
         let hw = detect_hardware();
-        let endpoint = format!(
-            "{}/v1/compute/nodes/heartbeat",
-            cfg.cloud_api.trim_end_matches('/')
-        );
-        let payload = build_compute_heartbeat_payload(&cfg, &card, &hw, mesh_peers);
+        let api = cfg.cloud_api.trim_end_matches('/').to_string();
         let token = resolve_bearer_token();
+        let version = env!("CARGO_PKG_VERSION");
+        let payload = build_compute_heartbeat_payload(&cfg, &card, &hw, mesh_peers);
 
-        let res = post_heartbeat(&endpoint, &payload, token.as_deref());
+        let post = |u: &str, b: &Value, t: Option<&str>| post_heartbeat(u, b, t);
+        let outcome: Result<(u16, Value, String), (Option<u16>, String)> = (|| {
+            let path = crate::machine::key_path()
+                .ok_or((None, "no config directory for the machine key".to_string()))?;
+            let kp = crate::machine::load_or_create_keypair(&path).map_err(|e| (None, e))?;
+            let id = match self.state.lock().unwrap().compute.machine_id.clone() {
+                Some(id) => id,
+                None => {
+                    crate::machine::link(
+                        &api,
+                        token.as_deref(),
+                        &kp,
+                        &crate::machine::host_name(),
+                        version,
+                        &post,
+                    )?
+                    .id
+                }
+            };
+            let zap = crate::machine::default_zap(&id);
+            let (code, body) =
+                crate::machine::beat(&api, token.as_deref(), &kp, &id, version, &zap, 0, &post)
+                    .map_err(|e| (None, e))?;
+            Ok((code, body, id))
+        })();
+
         let now = now_unix();
         let mut st = self.state.lock().unwrap();
-        st.compute.endpoint = endpoint;
         st.compute.hardware = Some(hw);
         st.compute.mesh_peers = mesh_peers;
-        match res {
-            Ok((code, body)) => {
+        st.compute.last_heartbeat_unix = Some(now);
+        match outcome {
+            Ok((code, body, id)) => {
+                st.compute.endpoint = format!("{api}/v1/machines/{id}/heartbeat");
                 st.compute.registered = (200..300).contains(&code);
-                st.compute.last_heartbeat_unix = Some(now);
                 st.compute.last_status_code = Some(code);
+                // 404 (row gone) and 410 (revoked): the id is dead, link again next time.
+                st.compute.machine_id = if matches!(code, 404 | 410) {
+                    None
+                } else {
+                    Some(id)
+                };
                 st.compute.last_error = if st.compute.registered {
                     None
                 } else {
@@ -585,14 +625,15 @@ impl SyncCore {
                 Ok(json!({
                     "registered": st.compute.registered,
                     "status": code,
+                    "machine_id": st.compute.machine_id,
                     "response": body,
                     "payload": payload,
                 }))
             }
-            Err(e) => {
+            Err((code, e)) => {
+                st.compute.endpoint = format!("{api}/v1/machines");
                 st.compute.registered = false;
-                st.compute.last_heartbeat_unix = Some(now);
-                st.compute.last_status_code = None;
+                st.compute.last_status_code = code;
                 st.compute.last_error = Some(e.clone());
                 Err(e)
             }
@@ -651,7 +692,7 @@ impl SyncCore {
                             if !unsupported_logged {
                                 unsupported_logged = true;
                                 eprintln!(
-                                    "hanzod sync: {}/v1/compute/nodes/heartbeat returned HTTP {code} (unsupported); backing off to {}s",
+                                    "hanzod sync: {}/v1/machines heartbeat returned HTTP {code} (unsupported); backing off to {}s",
                                     cfg.cloud_api.trim_end_matches('/'),
                                     UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
                                 );
@@ -696,9 +737,7 @@ impl Subsystem for SyncSub {
             let path = req.path().to_string();
             let method = req.method.clone();
             match (method.as_str(), path.as_str()) {
-                ("GET", "/v1/sync")
-                | ("GET", "/v1/sync/status")
-                | ("GET", "/v1/sync/health") => {
+                ("GET", "/v1/sync") | ("GET", "/v1/sync/status") | ("GET", "/v1/sync/health") => {
                     Ok(Reply::Whole(Response::json(200, &self.core.status_json())))
                 }
                 ("PUT", "/v1/sync/config") | ("PATCH", "/v1/sync/config") => {
@@ -802,7 +841,10 @@ fn inspect_installed_component(name: &str) -> (String, Option<PathBuf>, Option<S
 }
 
 fn read_binary_version(path: &Path) -> Option<String> {
-    let out = crate::proc::bg_std_cmd(path).arg("--version").output().ok()?;
+    let out = crate::proc::bg_std_cmd(path)
+        .arg("--version")
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -912,7 +954,11 @@ pub fn download_verify_and_swap(
     }
     drop(file);
 
-    let got_sha: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let got_sha: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     if got_sha != expected_sha {
         let _ = std::fs::remove_file(&staged);
         return Err(format!(
@@ -1191,7 +1237,9 @@ mod tests {
             compute_mining: true,
             ..Default::default()
         };
-        let ledger = Arc::new(Ledger::open(tempfile::tempdir().unwrap().path().to_path_buf()));
+        let ledger = Arc::new(Ledger::open(
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        ));
         let fabric = MeshFabric::new(crate::mesh::MeshConfig::from_env_and_disk(), ledger);
         let card = fabric.self_card();
         let hw = detect_hardware();
@@ -1215,9 +1263,18 @@ mod tests {
 
     #[test]
     fn compute_heartbeat_backs_off_to_1h_on_404_405_501() {
-        assert_eq!(next_heartbeat_sleep_secs(30, Some(404)), UNSUPPORTED_HEARTBEAT_BACKOFF_SECS);
-        assert_eq!(next_heartbeat_sleep_secs(30, Some(405)), UNSUPPORTED_HEARTBEAT_BACKOFF_SECS);
-        assert_eq!(next_heartbeat_sleep_secs(30, Some(501)), UNSUPPORTED_HEARTBEAT_BACKOFF_SECS);
+        assert_eq!(
+            next_heartbeat_sleep_secs(30, Some(404)),
+            UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
+        );
+        assert_eq!(
+            next_heartbeat_sleep_secs(30, Some(405)),
+            UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
+        );
+        assert_eq!(
+            next_heartbeat_sleep_secs(30, Some(501)),
+            UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
+        );
         assert_eq!(next_heartbeat_sleep_secs(30, Some(200)), 30);
         assert_eq!(next_heartbeat_sleep_secs(30, Some(503)), 30);
         assert_eq!(next_heartbeat_sleep_secs(30, None), 30);

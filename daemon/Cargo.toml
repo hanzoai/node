@@ -60,6 +60,8 @@ libc = "0.2"
 sha2 = "0.10"
 base64 = "0.22"
 dirs = "5"
+# The host's machine identity: an Ed25519 key shared with the hanzo CLI signs every fleet heartbeat.
+ring = "0.17"
 toml = "0.8"
 jsonwebtoken = "9"
 ureq = "2"
@@ -85,5 +87,4 @@ ksni = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
-ring = "0.17"
 wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs", "self-signed", "dangerous-configuration"] }
