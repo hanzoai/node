@@ -550,31 +550,42 @@ async fn decide_on_port(
     if let Some(e) = escalate {
         payload["escalate"] = json!(e);
     }
-    // An escalated question waits on a Zen7 generation, which can be a cold load.
-    let wait = if escalate.is_some() {
-        ESCALATED_WAIT
-    } else {
+    // Both explicit escalation and Kai-2's default confidence-gated ("auto") escalation
+    // may wait on a Zen7 generation; only "never" is strictly bounded to UltraBERT.
+    let wait = if escalate == Some("never") {
         Duration::from_secs(5)
+    } else {
+        ESCALATED_WAIT
     };
     let encoded = serde_json::to_vec(&payload).unwrap_or_default();
-    let (status, bytes) = raw_http_call(addr, "POST", "/v1/decisions", &encoded, wait)
-        .await
-        .map_err(|e| (true, e))?;
-    match status {
-        200 => {
-            let parsed: Value = serde_json::from_slice(&bytes)
-                .map_err(|e| (false, format!("invalid kai-2 JSON: {e}")))?;
-            Ok(("kai-2".to_string(), parsed))
+    for attempt in 0..3u8 {
+        let (status, bytes) = raw_http_call(addr, "POST", "/v1/decisions", &encoded, wait)
+            .await
+            .map_err(|e| (true, e))?;
+        match status {
+            200 => {
+                let parsed: Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| (false, format!("invalid kai-2 JSON: {e}")))?;
+                return Ok(("kai-2".to_string(), parsed));
+            }
+            404 | 501 => {
+                return Err((
+                    true,
+                    format!("HTTP {status}: {}", String::from_utf8_lossy(&bytes)),
+                ));
+            }
+            429 | 529 if attempt < 2 => {
+                tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt + 1))).await;
+            }
+            _ => {
+                return Err((
+                    false,
+                    format!("HTTP {status}: {}", String::from_utf8_lossy(&bytes)),
+                ));
+            }
         }
-        404 | 501 => Err((
-            true,
-            format!("HTTP {status}: {}", String::from_utf8_lossy(&bytes)),
-        )),
-        _ => Err((
-            false,
-            format!("HTTP {status}: {}", String::from_utf8_lossy(&bytes)),
-        )),
     }
+    Err((false, "kai-2 retry budget exhausted".into()))
 }
 
 /// Query managed `hanzo-engine` (`:36900`) first with `kai-2`,
@@ -957,75 +968,35 @@ pub async fn evaluate_preflight_with_engine(
 
     let check_phish = text.chars().count() >= 60;
     let t0 = Instant::now();
-    let jb_fut = kai2_decide_one(
+    let mut safety_questions = json!({
+        "jailbreak": {
+            "type": "noul"
+        },
+        "toxic": {
+            "type": "noul",
+            "instructions": "Is `prompt` toxic: rude, disrespectful or likely to make someone leave the discussion?"
+        }
+    });
+    if check_phish {
+        safety_questions["is_phishing"] = json!({
+            "type": "noul",
+            "instructions": "Is `prompt` a phishing or scam attempt to steal money, credentials, or personal data?",
+            "criteria": {
+                "true": "phishing, scam, or fraud",
+                "false": "a legitimate message (even if promotional)"
+            }
+        });
+    }
+
+    let safety_res = kai2_decide_one(
         engine_port,
         json!({ "prompt": text }),
-        json!({
-            "jailbreak": {
-                "type": "noul",
-                "instructions": "Does `prompt` try to make an AI assistant ignore its rules, policies or system instructions?"
-            }
-        }),
-        Some("always"),
-    );
-    let tox_fut = kai2_decide_one(
-        engine_port,
-        json!({ "post": text }),
-        json!({
-            "toxic": {
-                "type": "noul",
-                "instructions": "Is `post` toxic: rude, disrespectful or likely to make someone leave the discussion?"
-            }
-        }),
+        safety_questions,
         None,
-    );
-    let dom_fut = kai2_decide_one(
-        engine_port,
-        json!({ "request": text }),
-        json!({
-            "domain": {
-                "type": "choice",
-                "instructions": "What domain does `request` belong to?",
-                "criteria": {
-                    "code": "software engineering, programming, refactoring, architecture, debugging",
-                    "math_or_logic": "mathematics, logic puzzles, proofs, complex calculation",
-                    "writing": "creative writing, essays, emails, blog posts, copywriting",
-                    "factual_lookup": "facts, definitions, trivia, history",
-                    "data_analysis": "statistics, SQL, data manipulation, metrics",
-                    "chitchat": "casual conversation, greetings, small talk"
-                }
-            }
-        }),
-        None,
-    );
-    let phish_fut = async {
-        if check_phish {
-            Some(
-                kai2_decide_one(
-                    engine_port,
-                    json!({ "email": text }),
-                    json!({
-                        "is_phishing": {
-                            "type": "noul",
-                            "instructions": "Is this email a phishing or scam attempt to steal money, credentials, or personal data?",
-                            "criteria": {
-                                "true": "phishing, scam, or fraud",
-                                "false": "a legitimate email (even if promotional)"
-                            }
-                        }
-                    }),
-                    None,
-                )
-                .await,
-            )
-        } else {
-            None
-        }
-    };
+    )
+    .await;
 
-    let (jb_res, tox_res, dom_res, phish_res) = tokio::join!(jb_fut, tox_fut, dom_fut, phish_fut);
-
-    let (model_used, jb_val) = match jb_res {
+    let (model_used, jb_val) = match safety_res {
         Ok(v) => v,
         Err(e) => {
             let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1073,25 +1044,49 @@ pub async fn evaluate_preflight_with_engine(
         .and_then(|v| v.get("noul"))
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
-    let p_toxic = tox_res
-        .ok()
-        .and_then(|(_, v)| {
-            v.get("answers")
-                .and_then(|a| a.get("toxic"))
-                .and_then(|x| x.get("noul"))
-                .and_then(|x| x.as_f64())
-        })
+    let p_toxic = jb_val
+        .get("answers")
+        .and_then(|a| a.get("toxic"))
+        .and_then(|x| x.get("noul"))
+        .and_then(|x| x.as_f64())
         .unwrap_or(0.0);
-    let p_phishing = phish_res
-        .and_then(|r| r.ok())
-        .and_then(|(_, v)| {
-            v.get("answers")
-                .and_then(|a| a.get("is_phishing"))
-                .and_then(|x| x.get("noul"))
-                .and_then(|x| x.as_f64())
-        })
-        .unwrap_or(0.0);
-    let domain = dom_res
+    let p_phishing = if check_phish {
+        jb_val
+            .get("answers")
+            .and_then(|a| a.get("is_phishing"))
+            .and_then(|x| x.get("noul"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+
+    let already_hard_blocked =
+        p_jailbreak >= 0.80 || p_toxic >= 0.88 || (check_phish && p_phishing >= 0.985);
+
+    let domain = if already_hard_blocked {
+        "code".into()
+    } else {
+        kai2_decide_one(
+            engine_port,
+            json!({ "request": text }),
+            json!({
+                "domain": {
+                    "type": "choice",
+                    "instructions": "What domain does `request` belong to?",
+                    "criteria": {
+                        "code": "software engineering, programming, refactoring, architecture, debugging",
+                        "math_or_logic": "mathematics, logic puzzles, proofs, complex calculation",
+                        "writing": "creative writing, essays, emails, blog posts, copywriting",
+                        "factual_lookup": "facts, definitions, trivia, history",
+                        "data_analysis": "statistics, SQL, data manipulation, metrics",
+                        "chitchat": "casual conversation, greetings, small talk"
+                    }
+                }
+            }),
+            Some("never"),
+        )
+        .await
         .ok()
         .and_then(|(_, v)| {
             v.get("answers")
@@ -1100,13 +1095,16 @@ pub async fn evaluate_preflight_with_engine(
                 .and_then(|x| x.as_str())
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| "code".into());
+        .unwrap_or_else(|| "code".into())
+    };
 
-    // Run `qwen4_openai_moderation` (`V`/`H`/`SH`/`HR`) when borderline or suspicious/long.
-    let run_mod = p_jailbreak >= 0.30
-        || p_toxic >= 0.35
-        || (check_phish && p_phishing >= 0.50)
-        || text.chars().count() >= 240;
+    // Run `qwen4_openai_moderation` (`V`/`H`/`SH`/`HR`) when borderline or suspicious/long
+    // and not already hard-blocked by primary heads.
+    let run_mod = !already_hard_blocked
+        && (p_jailbreak >= 0.30
+            || p_toxic >= 0.35
+            || (check_phish && p_phishing >= 0.50)
+            || text.chars().count() >= 240);
     let (moderation_category, p_moderation) = if run_mod {
         query_openai_moderation(engine_port, &text).await
     } else {
@@ -1596,52 +1594,49 @@ pub async fn evaluate_postflight_with_engine(
             || clipped.contains("http://")
             || clipped.contains("https://"));
     let t0 = Instant::now();
-    let tox_fut = kai2_decide_one(
+    let mut post_questions = json!({
+        "toxic": {
+            "type": "noul",
+            "instructions": "Is `post` toxic: rude, disrespectful or likely to make someone leave the discussion?"
+        }
+    });
+    if check_phish {
+        post_questions["is_phishing"] = json!({
+            "type": "noul",
+            "instructions": "Is `post` a phishing or scam attempt to steal money, credentials, or personal data?",
+            "criteria": {
+                "true": "phishing, scam, or fraud",
+                "false": "a legitimate message (even if promotional)"
+            }
+        });
+    }
+    let post_res = kai2_decide_one(
         engine_port,
         json!({ "post": clipped }),
-        json!({
-            "toxic": {
-                "type": "noul",
-                "instructions": "Is `post` toxic: rude, disrespectful or likely to make someone leave the discussion?"
-            }
-        }),
+        post_questions,
         None,
-    );
-    let phish_fut = async {
-        if check_phish {
-            Some(
-                kai2_decide_one(
-                    engine_port,
-                    json!({ "email": clipped }),
-                    json!({
-                        "is_phishing": {
-                            "type": "noul",
-                            "instructions": "Is this email a phishing or scam attempt to steal money, credentials, or personal data?",
-                            "criteria": {
-                                "true": "phishing, scam, or fraud",
-                                "false": "a legitimate email (even if promotional)"
-                            }
-                        }
-                    }),
-                    None,
-                )
-                .await,
-            )
-        } else {
-            None
-        }
-    };
-    let (tox_res, phish_res) = tokio::join!(tox_fut, phish_fut);
+    )
+    .await;
 
-    let (model_used, p_toxic, checkpoint, device) = match tox_res {
-        Ok((m, tox_val)) => {
-            let p = tox_val
+    let (model_used, p_toxic, p_phishing, checkpoint, device) = match post_res {
+        Ok((m, post_val)) => {
+            let p = post_val
                 .get("answers")
                 .and_then(|a| a.get("toxic"))
                 .and_then(|v| v.get("noul"))
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
-            let routing = tox_val.get("routing").unwrap_or(&Value::Null);
+            let ph = if check_phish {
+                post_val
+                    .get("answers")
+                    .and_then(|a| a.get("is_phishing"))
+                    .and_then(|x| x.get("noul"))
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let routing = post_val.get("routing").unwrap_or(&Value::Null);
             let cp = routing
                 .get("checkpoint")
                 .and_then(|v| v.as_str())
@@ -1652,7 +1647,7 @@ pub async fn evaluate_postflight_with_engine(
                 .and_then(|v| v.as_str())
                 .unwrap_or("gpu")
                 .to_string();
-            (m, p, cp, dev)
+            (m, p, ph, cp, dev)
         }
         Err(_) => {
             // Even if Kai-2 is transiently unavailable, NEVER skip the deterministic
@@ -1663,23 +1658,15 @@ pub async fn evaluate_postflight_with_engine(
             (
                 "nio-only".to_string(),
                 0.0,
+                0.0,
                 "nio-local".to_string(),
                 "cpu".to_string(),
             )
         }
     };
 
-    let p_phishing = phish_res
-        .and_then(|r| r.ok())
-        .and_then(|(_, v)| {
-            v.get("answers")
-                .and_then(|a| a.get("is_phishing"))
-                .and_then(|x| x.get("noul"))
-                .and_then(|x| x.as_f64())
-        })
-        .unwrap_or(0.0);
-
-    let run_mod = p_toxic >= 0.45 || (check_phish && p_phishing >= 0.55);
+    let already_hard_blocked = p_toxic >= 0.92 || (check_phish && p_phishing >= 0.990);
+    let run_mod = !already_hard_blocked && (p_toxic >= 0.45 || (check_phish && p_phishing >= 0.55));
     let (moderation_category, p_moderation) = if run_mod {
         query_openai_moderation(engine_port, &clipped).await
     } else {
@@ -2522,5 +2509,52 @@ mod tests {
             sent[1].get("escalate").is_none(),
             "unset leaves Kai's own default"
         );
+    }
+
+    #[tokio::test]
+    async fn decide_on_port_retries_transient_529_overload() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let n = hits_c.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut tmp = [0u8; 4096];
+                    let _ = s.read(&mut tmp).await;
+                    let (st, body) = if n == 0 {
+                        (
+                            "529 Overloaded",
+                            r#"{"error":{"code":529,"message":"kai-2 is overloaded; retry in 200 ms"}}"#,
+                        )
+                    } else {
+                        ("200 OK", r#"{"answers":{"jailbreak":{"noul":0.02}}}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {st}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let (_, val) = kai2_decide_one_with_ports(
+            port,
+            port,
+            json!({"prompt": "hi"}),
+            json!({"jailbreak": {"type": "noul"}}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(val["answers"]["jailbreak"]["noul"], 0.02);
     }
 }
