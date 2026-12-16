@@ -81,6 +81,12 @@ pub enum Probe {
         addr: String,
         password_file: Option<PathBuf>,
     },
+    /// Named ACL authentication requires a password file. No legacy retry.
+    KvAcl {
+        addr: String,
+        user: String,
+        password_file: PathBuf,
+    },
     /// HTTP health probe (`GET <url>`). A 2xx response verifies authority
     /// (`Primary`), any non-2xx HTTP status fails closed (`NotPrimary`), and
     /// transport/timeout errors yield `Unreachable`.
@@ -100,7 +106,10 @@ impl Probe {
                 Probe::Kv {
                     addr,
                     password_file,
-                } => verify_kv(addr, password_file.as_deref()).await,
+                } => verify_kv(addr, password_file.as_deref(), None).await,
+                Probe::KvAcl { addr, user, password_file } => {
+                    verify_kv(addr, Some(password_file), Some(user)).await
+                }
                 Probe::Http { url } => verify_http(url, timeout).await,
             }
         };
@@ -166,11 +175,27 @@ async fn ask_pg(client: &tokio_postgres::Client, timeout: Duration) -> Verdict {
     }
 }
 
-async fn verify_kv(addr: &str, password_file: Option<&std::path::Path>) -> Verdict {
+async fn verify_kv(
+    addr: &str,
+    password_file: Option<&std::path::Path>,
+    user: Option<&str>,
+) -> Verdict {
     let Ok(stream) = TcpStream::connect(addr).await else {
         return Verdict::Unreachable;
     };
-    let (r, mut w) = stream.into_split();
+    let (r, w) = stream.into_split();
+    kv_role(r, w, password_file, user).await
+}
+
+async fn kv_role(
+    r: impl tokio::io::AsyncRead + Unpin,
+    mut w: impl tokio::io::AsyncWrite + Unpin,
+    password_file: Option<&std::path::Path>,
+    user: Option<&str>,
+) -> Verdict {
+    if user.is_some() && password_file.is_none() {
+        return Verdict::Unreachable;
+    }
     let mut reader = BufReader::new(r);
     let mut line = String::new();
     if let Some(path) = password_file {
@@ -181,10 +206,18 @@ async fn verify_kv(addr: &str, password_file: Option<&std::path::Path>) -> Verdi
             return Verdict::Unreachable;
         };
         let password = password.trim();
-        let auth = format!("*2\r\n$4\r\nAUTH\r\n${}\r\n{}\r\n", password.len(), password);
+        let auth = match user {
+            Some("") => return Verdict::Unreachable,
+            Some(_) if password.is_empty() => return Verdict::Unreachable,
+            Some(name) => format!(
+                "*3\r\n$4\r\nAUTH\r\n${}\r\n{}\r\n${}\r\n{}\r\n",
+                name.len(), name, password.len(), password
+            ),
+            None => format!("*2\r\n$4\r\nAUTH\r\n${}\r\n{}\r\n", password.len(), password),
+        };
         if w.write_all(auth.as_bytes()).await.is_err()
             || reader.read_line(&mut line).await.is_err()
-            || !line.starts_with("+OK")
+            || line != "+OK\r\n"
         {
             return Verdict::Unreachable;
         }
@@ -336,6 +369,8 @@ impl LeaseCoordinatorConfig {
     /// (default 10), with `renew < ttl / 2`. `members` are the quorum's member ids
     /// (empty for a single node); this node must be one of them.
     ///
+    /// Set `HANZO_HA_KV_USER` with `HANZO_HA_KV_PASSWORD_FILE` for a named
+    /// ROLE probe. Unset preserves the single-argument AUTH protocol.
     /// `Ok(None)` when no domain is configured.
     pub fn from_lookup(
         node_id: &str,
@@ -398,9 +433,19 @@ impl LeaseCoordinatorConfig {
                 key: CANONICAL_KV_MASTER_KEY,
                 addr,
                 default_port: 6380,
-                probe: Probe::Kv {
-                    addr: probe_addr,
-                    password_file: get("HANZO_HA_KV_PASSWORD_FILE").map(PathBuf::from),
+                probe: match env("HANZO_HA_KV_USER") {
+                    None => Probe::Kv {
+                        addr: probe_addr,
+                        password_file: get("HANZO_HA_KV_PASSWORD_FILE").map(PathBuf::from),
+                    },
+                    Some(user) => {
+                        if user.is_empty() || user.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                            return Err("HANZO_HA_KV_USER must be a nonempty ACL name without whitespace".into());
+                        }
+                        let file = get("HANZO_HA_KV_PASSWORD_FILE")
+                            .ok_or("HANZO_HA_KV_USER requires HANZO_HA_KV_PASSWORD_FILE")?;
+                        Probe::KvAcl { addr: probe_addr, user, password_file: file.into() }
+                    }
                 },
                 takeover: flag(get("HANZO_HA_KV_TAKEOVER")),
             });
@@ -1199,6 +1244,60 @@ mod tests {
             kv.probe,
             Probe::Kv { addr: "127.0.0.1:6380".into(), password_file: None }
         );
+    }
+
+    #[test]
+    fn kv_acl_requires_an_explicit_name_and_password_file() {
+        let parse = |user: &str, file: Option<&str>| {
+            LeaseCoordinatorConfig::from_lookup("a", &[], |key| match key {
+                "HANZO_HA_KV_ADDR" => Some("192.0.2.1:6380".into()),
+                "HANZO_HA_KV_USER" => Some(user.into()),
+                "HANZO_HA_KV_PASSWORD_FILE" => file.map(String::from),
+                _ => None,
+            })
+        };
+        assert!(parse("probe", None).is_err());
+        assert!(parse("probe", Some(" ")).is_err());
+        assert!(parse("", Some("/probe")).is_err());
+        assert!(parse("bad\nname", Some("/probe")).is_err());
+        let cfg = parse("probe", Some("/probe")).unwrap().unwrap();
+        assert_eq!(
+            cfg.domains[0].probe,
+            Probe::KvAcl {
+                addr: "192.0.2.1:6380".into(),
+                user: "probe".into(),
+                password_file: "/probe".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn kv_acl_auth_frames_and_refusal_are_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("probe");
+        let reply = b"+OK\r\n*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n";
+        let mut sent = Vec::new();
+        std::fs::write(&file, "abc\n").unwrap();
+        assert_eq!(kv_role(&reply[..], &mut sent, Some(&file), None).await, Verdict::Primary);
+        assert_eq!(sent, b"*2\r\n$4\r\nAUTH\r\n$3\r\nabc\r\n*1\r\n$4\r\nROLE\r\n");
+
+        sent.clear();
+        std::fs::write(&file, "next\n").unwrap();
+        let user = Some("rôle");
+        let auth = "*3\r\n$4\r\nAUTH\r\n$5\r\nrôle\r\n$4\r\nnext\r\n";
+        assert_eq!(kv_role(&reply[..], &mut sent, Some(&file), user).await, Verdict::Primary);
+        assert_eq!(sent, format!("{auth}*1\r\n$4\r\nROLE\r\n").as_bytes());
+        for err in ["-WRONGPASS\r\n", "+OKAY\r\n", "+OK"] {
+            sent.clear();
+            assert_eq!(kv_role(err.as_bytes(), &mut sent, Some(&file), user).await, Verdict::Unreachable);
+            assert_eq!(sent, auth.as_bytes());
+        }
+
+        sent.clear();
+        std::fs::write(&file, "\n").unwrap();
+        assert_eq!(kv_role(&reply[..], &mut sent, Some(&file), user).await, Verdict::Unreachable);
+        assert_eq!(kv_role(&reply[..], &mut sent, None, user).await, Verdict::Unreachable);
+        assert!(sent.is_empty());
     }
 
     #[test]
