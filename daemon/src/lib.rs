@@ -3,6 +3,7 @@
 
 //! In-process C-ABI library entry points for embedding `hanzod` inside iOS / mobile / desktop apps.
 
+mod admit;
 mod app_services;
 mod auth;
 mod bot;
@@ -28,11 +29,9 @@ mod ledger;
 mod lifecycle;
 mod link;
 mod local_models;
+mod machine;
 mod me;
-mod admit;
-mod queue;
 mod memory_admission;
-mod storage_admission;
 mod mesh;
 mod mesh_cloud;
 mod mine;
@@ -42,12 +41,14 @@ mod pins;
 mod plugin;
 mod proc;
 mod profiles;
+mod queue;
 mod reconcile;
 mod research;
 mod routes;
 mod runtimes;
 mod socket;
 mod storage;
+mod storage_admission;
 mod sync;
 mod table;
 mod tasks_worker;
@@ -117,7 +118,10 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
     let spawn_res = std::thread::Builder::new()
         .name("hanzod-embedded".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e.to_string()));
@@ -272,7 +276,11 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     .map(str::to_owned)
                     .unwrap_or_else(|| SIGNIN_ORIGIN.into());
                 let addr = format!("127.0.0.1:{listen_port}");
-                let events_bus = events::StateBus::start(addr.clone(), engine.clone(), Some(mesh_fabric.clone()));
+                let events_bus = events::StateBus::start(
+                    addr.clone(),
+                    engine.clone(),
+                    Some(mesh_fabric.clone()),
+                );
                 let d = Arc::new(daemon::Daemon {
                     table: table.clone(),
                     verifier: Arc::new(auth::Verifier::new(origin)),
@@ -350,7 +358,11 @@ pub extern "C" fn hanzod_ffi_stop() -> c_int {
 /// Returns 1 if the embedded `hanzod` daemon is currently running, 0 otherwise.
 #[no_mangle]
 pub extern "C" fn hanzod_ffi_running() -> c_int {
-    if RUNNING.load(Ordering::SeqCst) { 1 } else { 0 }
+    if RUNNING.load(Ordering::SeqCst) {
+        1
+    } else {
+        0
+    }
 }
 
 /// Returns a newly allocated JSON string describing daemon status; free with `hanzod_ffi_free_string`.
@@ -477,9 +489,14 @@ mod route_conformance_tests {
                 research: research_sub.clone(),
             }),
             Arc::new(routes::Iam),
-            Arc::new(mesh::MeshSub { fabric: mesh_fabric }),
+            Arc::new(mesh::MeshSub {
+                fabric: mesh_fabric,
+            }),
             Arc::new(storage::StorageSub { core: storage_core }),
-            Arc::new(sync::SyncSub { core: sync_core, ledger: ledger.clone() }),
+            Arc::new(sync::SyncSub {
+                core: sync_core,
+                ledger: ledger.clone(),
+            }),
             reconcile::UniverseReconciler::new(ledger.clone()),
             Arc::new(computer::Computer::new()),
             apps_sub.clone(),
@@ -487,13 +504,29 @@ mod route_conformance_tests {
             lifecycle_sub,
             Arc::new(cloud::Cloud::new(pins, upstream)),
             dev_sub,
-            Arc::new(coding::CodingSub { core: coding_core.clone(), prefix: "/v1/agent", name: "agent" }),
-            Arc::new(coding::CodingSub { core: coding_core, prefix: "/v1/agents", name: "agents" }),
+            Arc::new(coding::CodingSub {
+                core: coding_core.clone(),
+                prefix: "/v1/agent",
+                name: "agent",
+            }),
+            Arc::new(coding::CodingSub {
+                core: coding_core,
+                prefix: "/v1/agents",
+                name: "agents",
+            }),
             research_sub,
             bot_sub,
             team_sub,
-            Arc::new(cluster::ClusterSub { core: cluster_core.clone(), prefix: "/v1/cluster", name: "cluster" }),
-            Arc::new(cluster::ClusterSub { core: cluster_core, prefix: "/v1/k3s", name: "k3s" }),
+            Arc::new(cluster::ClusterSub {
+                core: cluster_core.clone(),
+                prefix: "/v1/cluster",
+                name: "cluster",
+            }),
+            Arc::new(cluster::ClusterSub {
+                core: cluster_core,
+                prefix: "/v1/k3s",
+                name: "k3s",
+            }),
             engine.clone(),
             Arc::new(catalog::Catalog::new(engine, ledger.clone())),
             Arc::new(profiles::Profiles::new(tmp.path().join("profiles"))),
@@ -507,11 +540,31 @@ mod route_conformance_tests {
             table.validate_canonical_prefixes()
         );
         let prefixes: Vec<&str> = table.prefixes().into_iter().map(|(p, _, _)| p).collect();
-        for required in ["/v1/platform", "/v1/node", "/v1/iam", "/v1/ai", "/v1/ai/catalog"] {
-            assert!(prefixes.contains(&required), "missing required canonical prefix {required}");
+        for required in [
+            "/v1/platform",
+            "/v1/node",
+            "/v1/iam",
+            "/v1/ai",
+            "/v1/ai/catalog",
+        ] {
+            assert!(
+                prefixes.contains(&required),
+                "missing required canonical prefix {required}"
+            );
         }
-        for forbidden in ["/__local", "/__cloud", "/api", "/v1/identity", "/v1/secrets", "/v1/hanzod", "/v1/engine"] {
-            assert!(!prefixes.contains(&forbidden), "forbidden prefix {forbidden} must not be registered");
+        for forbidden in [
+            "/__local",
+            "/__cloud",
+            "/api",
+            "/v1/identity",
+            "/v1/secrets",
+            "/v1/hanzod",
+            "/v1/engine",
+        ] {
+            assert!(
+                !prefixes.contains(&forbidden),
+                "forbidden prefix {forbidden} must not be registered"
+            );
         }
     }
 }

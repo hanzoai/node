@@ -1,0 +1,350 @@
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! This machine on Hanzo Cloud: `/v1/machines`.
+//!
+//! A host is ONE machine on the cloud however many binaries run on it. The
+//! identity is the Ed25519 key at `<config>/hanzo/source-key.ed25519` (PKCS#8),
+//! the same file the `hanzo` CLI links with, so the daemon and the CLI are one
+//! row in the fleet, not two. Linking is idempotent on the key; the cloud answers
+//! the same id for the same key, and refuses a second kind for it, which is why
+//! the daemon links as the kind the CLI uses.
+//!
+//! A heartbeat is signed with that key over the exact message the cloud rebuilds
+//! (`apps/device/device.go beatMessage`): any drift is a 401, never a stale row.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The kind the `hanzo` CLI links this host as. One key is one kind on the cloud.
+pub const KIND: &str = "desktop";
+
+/// Where the host's machine key lives: the CLI's path, so there is one identity.
+pub fn key_path() -> Option<PathBuf> {
+    dirs::config_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+        .map(|d| d.join("hanzo").join("source-key.ed25519"))
+}
+
+/// Load the PKCS#8 Ed25519 keypair at `path`, generating and writing one (0600)
+/// when none exists.
+pub fn load_or_create_keypair(path: &std::path::Path) -> Result<Ed25519KeyPair, String> {
+    if path.is_file() {
+        let pkcs8 = std::fs::read(path)
+            .map_err(|e| format!("reading machine key {}: {e}", path.display()))?;
+        return Ed25519KeyPair::from_pkcs8(&pkcs8)
+            .map_err(|_| format!("invalid Ed25519 keypair in {}", path.display()));
+    }
+    let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "generating Ed25519 machine keypair".to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    write_private(path, doc.as_ref())?;
+    Ed25519KeyPair::from_pkcs8(doc.as_ref())
+        .map_err(|_| "loading generated Ed25519 machine keypair".to_string())
+}
+
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("writing {}: {e}", path.display()))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("writing {}: {e}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes).map_err(|e| format!("writing {}: {e}", path.display()))
+    }
+}
+
+/// The cloud's spelling of this OS and CPU.
+pub fn canonical_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    }
+}
+pub fn canonical_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    }
+}
+
+/// The name this host goes by: `HOSTNAME`, else `/etc/hostname`, else (macOS)
+/// the local host name, else `hostname`.
+pub fn host_name() -> String {
+    let clean = |s: String| {
+        let t = s.trim().to_string();
+        (!t.is_empty()).then_some(t)
+    };
+    if let Some(h) = std::env::var("HOSTNAME").ok().and_then(clean) {
+        return h;
+    }
+    if let Some(h) = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .and_then(clean)
+    {
+        return h;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(h) = std::process::Command::new("scutil")
+        .args(["--get", "LocalHostName"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| clean(String::from_utf8_lossy(&o.stdout).to_string()))
+    {
+        return h;
+    }
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| clean(String::from_utf8_lossy(&o.stdout).to_string()))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// This host as the cloud now knows it.
+#[derive(Debug, Clone)]
+pub struct Linked {
+    pub id: String,
+    pub interval_secs: u64,
+    pub level: String,
+}
+
+/// Link this host (idempotent on the key) and learn its id.
+pub fn link(
+    api: &str,
+    bearer: Option<&str>,
+    kp: &Ed25519KeyPair,
+    name: &str,
+    version: &str,
+    post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
+) -> Result<Linked, (Option<u16>, String)> {
+    let body = json!({
+        "kind": KIND,
+        "name": name,
+        "os": canonical_os(),
+        "arch": canonical_arch(),
+        "version": version,
+        "key": URL_SAFE_NO_PAD.encode(kp.public_key().as_ref()),
+    });
+    let (code, val) = post(
+        &format!("{}/v1/machines", api.trim_end_matches('/')),
+        &body,
+        bearer,
+    )
+    .map_err(|e| (None, e))?;
+    if !(200..300).contains(&code) {
+        return Err((
+            Some(code),
+            format!(
+                "link machine: HTTP {code}: {}",
+                val.get("detail").and_then(Value::as_str).unwrap_or("")
+            ),
+        ));
+    }
+    let data = val.get("data").unwrap_or(&val);
+    let id = data
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                Some(code),
+                "link machine: the cloud answered no id".to_string(),
+            )
+        })?
+        .to_string();
+    Ok(Linked {
+        id,
+        interval_secs: data
+            .get("interval")
+            .and_then(Value::as_u64)
+            .unwrap_or(30)
+            .max(5),
+        level: data
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+/// The bytes the cloud signs over for a heartbeat (`beatMessage`), with no
+/// providers: the daemon advertises capacity through its own surfaces.
+pub fn signing_message(id: &str, at: &str, version: &str, zap: &str, busy: i32) -> String {
+    format!("hanzo-source-heartbeat/1\n{id}\n{at}\n{version}\n{zap}\n{busy}\n")
+}
+
+/// Now, as the cloud wants it: RFC 3339 UTC to the second.
+pub fn rfc3339_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // civil-from-days (Howard Hinnant), proleptic Gregorian.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// The dev-link address a machine answers on when it names none.
+pub fn default_zap(id: &str) -> String {
+    format!("https://zap.hanzo.ai/v1/dev/zap/{id}")
+}
+
+/// One signed heartbeat. Answers the HTTP status and body; a 404 or 410 means the
+/// row is gone or revoked and the caller links again.
+pub fn beat(
+    api: &str,
+    bearer: Option<&str>,
+    kp: &Ed25519KeyPair,
+    id: &str,
+    version: &str,
+    zap: &str,
+    busy: i32,
+    post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
+) -> Result<(u16, Value), String> {
+    let at = rfc3339_now();
+    let sig = URL_SAFE_NO_PAD.encode(
+        kp.sign(signing_message(id, &at, version, zap, busy).as_bytes())
+            .as_ref(),
+    );
+    let body = json!({
+        "id": id,
+        "at": at,
+        "version": version,
+        "zap": zap,
+        "providers": [],
+        "busy": busy,
+        "sig": sig,
+    });
+    post(
+        &format!("{}/v1/machines/{id}/heartbeat", api.trim_end_matches('/')),
+        &body,
+        bearer,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_message_is_byte_exact_with_the_cloud() {
+        // apps/device/device.go beatMessage: header, then id, at, version, zap, busy, each
+        // newline-terminated, then one line per provider (none here).
+        assert_eq!(
+            signing_message("tgt_1", "2026-12-16T08:00:00Z", "0.6.3", "https://zap.hanzo.ai/v1/dev/zap/tgt_1", 2),
+            "hanzo-source-heartbeat/1\ntgt_1\n2026-12-16T08:00:00Z\n0.6.3\nhttps://zap.hanzo.ai/v1/dev/zap/tgt_1\n2\n"
+        );
+    }
+
+    #[test]
+    fn rfc3339_now_has_the_cloud_shape() {
+        let s = rfc3339_now();
+        assert_eq!(s.len(), 20, "{s}");
+        assert!(s.ends_with('Z') && s.as_bytes()[10] == b'T', "{s}");
+        assert!(s.starts_with("20"), "{s}");
+    }
+
+    #[test]
+    fn link_then_beat_signs_what_the_cloud_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = load_or_create_keypair(&dir.path().join("source-key.ed25519")).unwrap();
+        // The same file loads the same key.
+        let again = load_or_create_keypair(&dir.path().join("source-key.ed25519")).unwrap();
+        assert_eq!(kp.public_key().as_ref(), again.public_key().as_ref());
+
+        let seen = std::sync::Mutex::new(Vec::<(String, Value)>::new());
+        let post =
+            |url: &str, body: &Value, bearer: Option<&str>| -> Result<(u16, Value), String> {
+                assert_eq!(bearer, Some("tok"));
+                seen.lock().unwrap().push((url.to_string(), body.clone()));
+                if url.ends_with("/v1/machines") {
+                    Ok((
+                        201,
+                        json!({"id": "tgt_abc", "interval": 30, "level": "linked"}),
+                    ))
+                } else {
+                    Ok((
+                        200,
+                        json!({"interval": 30, "level": "linked", "revoked": false}),
+                    ))
+                }
+            };
+        let linked = link(
+            "https://api.example",
+            Some("tok"),
+            &kp,
+            "evo",
+            "0.6.3",
+            &post,
+        )
+        .unwrap();
+        assert_eq!(linked.id, "tgt_abc");
+        let zap = default_zap(&linked.id);
+        let (code, _) = beat(
+            "https://api.example",
+            Some("tok"),
+            &kp,
+            &linked.id,
+            "0.6.3",
+            &zap,
+            0,
+            &post,
+        )
+        .unwrap();
+        assert_eq!(code, 200);
+
+        let seen = seen.lock().unwrap();
+        let (url0, b0) = &seen[0];
+        assert_eq!(url0, "https://api.example/v1/machines");
+        assert_eq!(b0["kind"], KIND);
+        assert_eq!(b0["name"], "evo");
+        let (url1, b1) = &seen[1];
+        assert_eq!(url1, "https://api.example/v1/machines/tgt_abc/heartbeat");
+        // The signature verifies over the cloud's message with the linked public key.
+        let msg = signing_message("tgt_abc", b1["at"].as_str().unwrap(), "0.6.3", &zap, 0);
+        let sig = URL_SAFE_NO_PAD.decode(b1["sig"].as_str().unwrap()).unwrap();
+        let pk = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ED25519,
+            kp.public_key().as_ref(),
+        );
+        pk.verify(msg.as_bytes(), &sig)
+            .expect("signature must verify");
+        assert_eq!(b1["providers"], json!([]));
+    }
+}
