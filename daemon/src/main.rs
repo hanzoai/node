@@ -16,6 +16,7 @@ mod admit;
 mod app_services;
 mod auth;
 mod bot;
+mod brand;
 mod capacity;
 mod catalog;
 mod chain;
@@ -88,15 +89,17 @@ fn config() -> serde_json::Value {
 }
 
 fn main() -> ExitCode {
+    let active_brand = brand::current();
+
     // Self-exec chain mode invoked by Steward (preserves clean argv for `lux-node`).
     if std::env::var("HANZOD_MODE").as_deref() == Ok("chain") {
         #[cfg(feature = "embedded-chain")]
         {
-            return hanzo_chain::run();
+            return hanzo_chain::run_brand(active_brand.is_zoo());
         }
         #[cfg(not(feature = "embedded-chain"))]
         {
-            eprintln!("hanzod: built without embedded-chain feature");
+            eprintln!("{}: built without embedded-chain feature", active_brand.daemon_name());
             return ExitCode::from(2);
         }
     }
@@ -105,8 +108,10 @@ fn main() -> ExitCode {
     match arg1.as_deref() {
         Some("--version") | Some("-V") | Some("version") => {
             println!(
-                "hanzod {} (dev={} harness={}/{} chain={} engine={})",
+                "{} {} (brand={} dev={} harness={}/{} chain={} engine={})",
+                active_brand.daemon_name(),
                 env!("CARGO_PKG_VERSION"),
+                active_brand.id(),
                 dev_native::HARNESS_NAME,
                 dev_native::HARNESS_NAME,
                 dev_native::HARNESS_VERSION,
@@ -323,6 +328,11 @@ async fn run() -> std::io::Result<()> {
     }
     let steward = Arc::new(steward_inner);
 
+    let active_brand = brand::current();
+    let chain_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let embedded_chain =
+        chain::EmbeddedMultiChain::spawn_from_env(active_brand, chain_running.clone());
+
     let engine = Arc::new(engine::Engine::new(pins.clone()));
     engine.spawn_idle_reaper();
     engine.spawn_autostart_supervisor();
@@ -437,6 +447,7 @@ async fn run() -> std::io::Result<()> {
         Arc::new(chain::Chain {
             steward: steward.clone(),
             ledger: ledger.clone(),
+            embedded: embedded_chain.clone(),
         }),
     ];
     let table = Arc::new(table::Table::new(subs));
@@ -504,10 +515,12 @@ async fn run() -> std::io::Result<()> {
     let tray_handle =
         tray::maybe_spawn(http.clone(), engine.clone(), events_bus.clone(), tasks_worker.physical());
 
-    tokio::task::spawn_blocking({
-        let s = steward.clone();
-        move || s.resume()
-    });
+    if embedded_chain.is_none() {
+        tokio::task::spawn_blocking({
+            let s = steward.clone();
+            move || s.resume()
+        });
+    }
 
     #[cfg(unix)]
     {
@@ -532,10 +545,14 @@ async fn run() -> std::io::Result<()> {
     sync_core.stop();
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
         ha_sub.stop_embedded().await;
         table.stop_all().await;
         engine.unload().await;
+        if let Some(ec) = embedded_chain {
+            let _ = tokio::task::spawn_blocking(move || ec.shutdown()).await;
+        }
         kai_stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(h) = kai_host {
             let _ = tokio::task::spawn_blocking(move || h.join()).await;

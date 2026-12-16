@@ -106,7 +106,14 @@ fn command(spec: &Spec, args: &[String]) -> Result<(), String> {
     match Command::parse(args)? {
         Command::Help => print!("{}", usage(spec)),
         Command::Version => println!("{} {}", spec.client(), spec.version()),
-        Command::Publish(flags) => println!("{}", publish(spec, &flags)?),
+        Command::Publish(flags) => {
+            let line = if flags.is_multi() {
+                crate::multi::publish(spec, &flags)?
+            } else {
+                publish(spec, &flags)?
+            };
+            println!("{line}");
+        }
         Command::Run(flags) => {
             // Signals before anything long-running, so a Ctrl-C during startup
             // is still a clean stop.
@@ -114,7 +121,11 @@ fn command(spec: &Spec, args: &[String]) -> Result<(), String> {
                 libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
                 libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
             }
-            Node::start(spec, flags)?.run(&RUNNING)?;
+            if flags.is_multi() {
+                crate::multi::run_command(spec, flags, &RUNNING)?;
+            } else {
+                Node::start(spec, flags)?.run(&RUNNING)?;
+            }
         }
     }
     Ok(())
@@ -130,8 +141,15 @@ pub fn usage(spec: &Spec) -> String {
 
   --network <name>     {networks} | lux | hanzo | zoo   (default {default})
   --environment <env>  mainnet | testnet | devnet  (with --network <lux|hanzo|zoo>)
+  --multi              run multiple brands and networks in one process
+                       (defaults to --brands lux,hanzo,zoo --networks mainnet,testnet,devnet)
+  --brands <a,b,...>   multi-chain brands to host (lux, hanzo, zoo)
+  --networks <a,b,...> multi-chain networks to host (mainnet, testnet, devnet)
   --data <dir>         where this validator's keys and journal live  (default ~/.{client})
-  --committee <file>   L1: the validators, one published line each
+  --committee <file>   L1: the validators, one published line each (or '<brand>/<net> <line>'
+                       in --multi mode)
+  --committee-dir <dir>
+                       multi-chain: directory of per-chain committee files
   --pchain <addr>      L2: read the validators from the Lux P-chain at this luxd
   --peers <a,b,...>    every validator's mesh address, in committee order
   --rpc <addr>         JSON-RPC address                (default {RPC})
@@ -194,8 +212,12 @@ pub enum Command {
 pub struct Flags {
     pub network: Option<String>,
     pub environment: Option<String>,
+    pub multi: bool,
+    pub brands: Vec<String>,
+    pub networks: Vec<String>,
     pub data: Option<PathBuf>,
     pub committee: Option<PathBuf>,
+    pub committee_dir: Option<PathBuf>,
     pub pchain: Option<SocketAddr>,
     pub peers: Vec<SocketAddr>,
     pub rpc: Option<SocketAddr>,
@@ -210,6 +232,16 @@ pub struct Flags {
     pub import: Option<PathBuf>,
     pub vote_binding: Option<VoteBinding>,
     pub executed_binding_height: Option<u64>,
+}
+
+impl Flags {
+    /// Whether unified multi-brand / multi-network mode is requested.
+    pub fn is_multi(&self) -> bool {
+        self.multi
+            || !self.brands.is_empty()
+            || !self.networks.is_empty()
+            || self.committee_dir.is_some()
+    }
 }
 
 impl Command {
@@ -240,12 +272,19 @@ impl Command {
                 publish = true;
                 continue;
             }
+            if name == "--multi" {
+                flags.multi = true;
+                continue;
+            }
             let value = || it.clone().next().ok_or_else(|| format!("{arg} needs a value"));
             let v = match name {
                 "--network"
                 | "--environment"
+                | "--brands"
+                | "--networks"
                 | "--data"
                 | "--committee"
+                | "--committee-dir"
                 | "--pchain"
                 | "--peers"
                 | "--rpc"
@@ -266,8 +305,15 @@ impl Command {
             match name {
                 "--network" => flags.network = Some(v),
                 "--environment" => flags.environment = Some(v),
+                "--brands" => {
+                    flags.brands = comma_list(name, &v)?;
+                }
+                "--networks" => {
+                    flags.networks = comma_list(name, &v)?;
+                }
                 "--data" => flags.data = Some(v.into()),
                 "--committee" => flags.committee = Some(v.into()),
+                "--committee-dir" => flags.committee_dir = Some(v.into()),
                 "--pchain" => flags.pchain = Some(address(name, &v)?),
                 "--peers" => {
                     flags.peers = v
@@ -308,6 +354,16 @@ impl Command {
         }
         Ok(if publish { Command::Publish(flags) } else { Command::Run(flags) })
     }
+}
+
+/// A non-empty comma-separated list of names.
+fn comma_list(flag: &str, text: &str) -> Result<Vec<String>, String> {
+    let items: Vec<String> =
+        text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    if items.is_empty() {
+        return Err(format!("{flag} needs at least one value"));
+    }
+    Ok(items)
 }
 
 /// An address, parsed at startup rather than at bind, when the node is half up.
@@ -964,5 +1020,31 @@ mod tests {
         assert!(On::read(&spec::LUX, &bad).is_err());
         let bad_env = flags(&["--network", "zoo", "--environment", "staging"]).expect("parses");
         assert!(On::read(&spec::LUX, &bad_env).is_err());
+    }
+
+    #[test]
+    fn multi_flags_parse_and_trigger_multi_mode() {
+        let f = flags(&["--multi"]).expect("--multi");
+        assert!(f.is_multi());
+        assert!(f.brands.is_empty());
+        assert!(f.networks.is_empty());
+
+        let f = flags(&[
+            "--brands",
+            "lux, hanzo, zoo",
+            "--networks",
+            "mainnet,testnet",
+            "--committee-dir",
+            "/tmp/committees",
+        ])
+        .expect("multi flags");
+        assert!(f.is_multi());
+        assert_eq!(f.brands, vec!["lux", "hanzo", "zoo"]);
+        assert_eq!(f.networks, vec!["mainnet", "testnet"]);
+        assert_eq!(f.committee_dir, Some(PathBuf::from("/tmp/committees")));
+
+        assert!(Command::parse(&argv(&["--multi", "--multi"])).is_err());
+        assert!(Command::parse(&argv(&["--brands", " , "])).is_err());
+        assert!(Command::parse(&argv(&["--networks", ""])).is_err());
     }
 }

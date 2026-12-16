@@ -999,9 +999,15 @@ mod tests {
             (built.chain, built.fee, built.blob, &built.activations, built.post_merge)
         );
         assert_eq!(main.chain.split, Some(1_789_430_400), "the fee split is genesis data");
-        // It splits fees with no destination for the kept half, which luxd
-        // v1.37.9 refuses to start on (fee_split.go:38-58); so does this node.
-        let why = main.verify().expect_err("luxd refuses it");
+        assert!(
+            main.allow_fee_recipients,
+            "mainnet allows fee recipients so feeSplitTimestamp verifies"
+        );
+        main.verify().expect("mainnet genesis verifies");
+        // Without fee recipients, a fee split has no destination for the kept
+        // half, which luxd v1.37.9 refuses to start on (fee_split.go:38-58).
+        let why =
+            built.verify().expect_err("luxd refuses feeSplitTimestamp without fee recipients");
         assert!(why.contains("feeSplitTimestamp"), "{why}");
         let names: Vec<String> = refused(&main)
             .iter()

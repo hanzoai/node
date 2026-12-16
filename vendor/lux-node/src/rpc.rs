@@ -649,6 +649,9 @@ mod tests {
     fn both_spellings_of_a_chain_route_are_one_route() {
         assert_eq!(route("/v1/chain/c"), Route::Chain("C".into()));
         assert_eq!(route("/v1/chain/C/rpc"), Route::Chain("C".into()));
+        assert_eq!(route("/v1/chain/C-mainnet/rpc"), Route::Chain("C-MAINNET".into()));
+        assert_eq!(route("/v1/chain/C-testnet/rpc"), Route::Chain("C-TESTNET".into()));
+        assert_eq!(route("/v1/chain/C-devnet/rpc"), Route::Chain("C-DEVNET".into()));
         assert_eq!(route("/v1/chain/p"), Route::Chain("P".into()));
         assert_eq!(route("/"), Route::Directory);
         assert_eq!(route(""), Route::Directory);

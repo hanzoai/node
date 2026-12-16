@@ -395,6 +395,14 @@ impl NetworkRegistry {
     }
 }
 
+/// Every built-in EVM brand compiled into the unified node binary.
+pub const BRANDS: [&Spec; 3] = [&LUX, &HANZO, &ZOO];
+
+/// Look up a built-in brand by name (e.g. `"lux"`, `"hanzo"`, `"zoo"`).
+pub fn brand(name: &str) -> Option<&'static Spec> {
+    BRANDS.into_iter().find(|s| s.name == name)
+}
+
 impl Spec {
     /// A brand's spec. `version` is the client's own, usually
     /// `env!("CARGO_PKG_VERSION")`. The first network is the default.
@@ -618,6 +626,62 @@ mod tests {
         assert_eq!(LUX.chain(), "c", "Lux keeps its C-chain's name");
         assert_eq!(LUX.agent(), format!("lux-node/v{}", env!("CARGO_PKG_VERSION")));
         assert_eq!(LUX.default_network().map(|n| n.name), Some("localnet"));
+    }
+
+    #[test]
+    fn every_builtin_brand_and_genesis_verifies() {
+        let mut total = 0usize;
+        let mut failures = Vec::new();
+        for spec in BRANDS {
+            if let Err(e) = spec.check() {
+                failures.push(format!("{} spec.check failed: {e}", spec.name()));
+            }
+            for net in spec.networks() {
+                total += 1;
+                match crate::genesis::parse(net.genesis) {
+                    Err(e) => {
+                        failures.push(format!("{}/{} parse failed: {e}", spec.name(), net.name))
+                    }
+                    Ok(g) => {
+                        let v = g.verify();
+                        let refused = crate::genesis::refused(&g);
+                        println!(
+                            "{}/{}: id={} chain={} hash={} accounts={} verify={:?} refused={:?}",
+                            spec.name(),
+                            net.name,
+                            net.id,
+                            net.chain,
+                            g.hash(),
+                            accounts(net.genesis),
+                            v,
+                            refused,
+                        );
+                        if let Err(e) = v {
+                            failures.push(format!(
+                                "{}/{} verify failed: {e}",
+                                spec.name(),
+                                net.name
+                            ));
+                        }
+                        if g.chain_id != net.chain {
+                            failures.push(format!(
+                                "{}/{} chain_id mismatch: {} vs {}",
+                                spec.name(),
+                                net.name,
+                                g.chain_id,
+                                net.chain
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(total, 10, "4 lux + 3 hanzo + 3 zoo = 10 compiled-in genesis documents");
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+        assert_eq!(brand("lux").map(|s| s.chain()), Some("c"));
+        assert_eq!(brand("hanzo").map(|s| s.chain()), Some("hanzo"));
+        assert_eq!(brand("zoo").map(|s| s.chain()), Some("zoo"));
+        assert!(brand("unknown").is_none());
     }
 
     #[test]

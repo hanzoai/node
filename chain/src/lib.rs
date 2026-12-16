@@ -15,6 +15,8 @@
 //! [`NetworkRegistry`].
 
 pub use lux_node::engine::{evm_chain_id, Committee};
+pub use lux_node::multi::{ChainConfig, MultiMetrics, MultiNode, SlotInfo, SlotMetrics};
+pub use lux_node::run::{Command, Flags};
 pub use lux_node::spec::{
     Brand, Environment, Network, NetworkEntry, NetworkRegistry, SigningDomain, Spec, LUX, ZOO,
 };
@@ -49,10 +51,20 @@ pub const HANZO: Spec = Spec::new(
 
 /// Run the validator using process arguments (`std::env::args`).
 ///
-/// Defaults to Hanzo mainnet; supports `--network <lux|hanzo|zoo>` and
-/// `--environment <mainnet|testnet|devnet>` across all 9 canonical environments.
+/// Defaults to Hanzo mainnet; supports `--network <lux|hanzo|zoo>`,
+/// `--environment <mainnet|testnet|devnet>`, and `--multi` across all 9
+/// canonical environments.
 pub fn run() -> std::process::ExitCode {
     lux_node::run(&HANZO)
+}
+
+/// Run the validator using either the Zoo (`zoo == true`) or Hanzo brand spec.
+pub fn run_brand(zoo: bool) -> std::process::ExitCode {
+    if zoo {
+        lux_node::run(&ZOO)
+    } else {
+        lux_node::run(&HANZO)
+    }
 }
 
 #[cfg(test)]

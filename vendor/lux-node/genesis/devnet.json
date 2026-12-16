@@ -60,6 +60,7 @@
   "baseFeePerGas": "0x5d21dba00",
   "coinbase": "0x0000000000000000000000000000000000000000",
   "config": {
+    "allowFeeRecipients": true,
     "arrowGlacierBlock": 0,
     "berlinBlock": 0,
     "blobSchedule": {
