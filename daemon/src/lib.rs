@@ -7,6 +7,7 @@ mod admit;
 mod app_services;
 mod auth;
 mod bot;
+mod brand;
 mod capacity;
 mod catalog;
 mod chain;
@@ -255,7 +256,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     engine.clone(),
                     Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
                     Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
-                    Arc::new(chain::Chain { steward, ledger }),
+                    Arc::new(chain::Chain { steward, ledger, embedded: None }),
                 ];
                 let table = Arc::new(table::Table::new(subs));
                 if let Err(violations) = table.validate_canonical_prefixes() {
@@ -530,7 +531,7 @@ mod route_conformance_tests {
             engine.clone(),
             Arc::new(catalog::Catalog::new(engine, ledger.clone())),
             Arc::new(profiles::Profiles::new(tmp.path().join("profiles"))),
-            Arc::new(chain::Chain { steward, ledger }),
+            Arc::new(chain::Chain { steward, ledger, embedded: None }),
         ];
 
         let table = table::Table::new(subs);

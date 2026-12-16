@@ -181,9 +181,10 @@ impl Host {
     pub fn sweep(&self, peers: &BTreeMap<NodeId, SocketAddr>) {
         let held: BTreeSet<NodeId> = self.mesh.members().into_iter().collect();
         let mut expect: BTreeSet<NodeId> =
-            peers.keys().copied().filter(|n| *n < self.node && !held.contains(n)).collect();
+            peers.keys().copied().filter(|n| *n != self.node && !held.contains(n)).collect();
         self.sweep_accepts(&mut expect);
-        for (who, addr) in peers.iter().filter(|(n, _)| self.node < **n && !held.contains(*n)) {
+        let held: BTreeSet<NodeId> = self.mesh.members().into_iter().collect();
+        for (who, addr) in peers.iter().filter(|(n, _)| **n != self.node && !held.contains(*n)) {
             self.dial_once(*who, *addr);
         }
     }

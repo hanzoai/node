@@ -1,0 +1,1034 @@
+// Copyright (C) 2019-2026, Lux Industries, Inc. All rights reserved.
+// See the file LICENSE for licensing terms.
+
+//! Unified multi-brand, multi-network validator runtime.
+//!
+//! Runs multiple EVM chains (e.g. `lux`, `hanzo`, `zoo` across `mainnet`,
+//! `testnet`, `devnet`) inside ONE `luxd` process with:
+//!
+//! - ONE shared validator keypair (`Keys::open(&data)` — ML-DSA-65 identity +
+//!   BLS12-381 consensus key) so each physical host has one identity;
+//! - per-chain isolated durable state at `<data>/<brand>/<network>/`
+//!   (`blocks`, `certs`, `votes`, `held`, `uncertified`);
+//! - deterministic sorted slot order (`(brand, network)`) mapping each slot
+//!   `i` to mesh port `base_port + i` and peer port `peer_base_port + i`;
+//! - ONE shared bounded HTTP JSON-RPC server (`Rpc`) serving every enabled
+//!   chain under canonical and/or `<chain>-<network>` routes;
+//! - one lightweight consensus driver thread per chain sharing a single
+//!   shutdown flag (`SIGTERM` / `SIGINT`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use alloy_primitives::B256;
+use lux_consensus::cert::NodeId;
+
+use crate::engine::{self, Committee, Engine, Event, Peers};
+use crate::evm::Evm;
+use crate::gate::Gate;
+use crate::held::Held;
+use crate::host::{Config, Host};
+use crate::journal::Journal;
+use crate::keys::Keys;
+use crate::ledger::Ledger;
+use crate::relay::Relay;
+use crate::rpc::{Rpc, Serving};
+use crate::run::{Flags, L2, MESH, PRODUCE, RPC, WINDOWS};
+use crate::spec::{self, Network, Spec};
+use crate::vm::{Id, Vm};
+
+/// Default brands enabled by `--multi` when `--brands` is omitted.
+pub const DEFAULT_BRANDS: [&str; 3] = ["lux", "hanzo", "zoo"];
+
+/// Default networks enabled by `--multi` when `--networks` is omitted.
+pub const DEFAULT_NETWORKS: [&str; 3] = ["mainnet", "testnet", "devnet"];
+
+/// Stack size for threads that perform ML-DSA-65 operations (key derivation /
+/// handshake signing) so debug builds never overflow the default 2 MiB thread
+/// stack.
+const WORKER_STACK: usize = 4 << 20;
+
+/// One `(brand, network)` slot to host inside a [`MultiNode`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainConfig {
+    pub brand: String,
+    pub chain_alias: String,
+    pub network: String,
+    pub network_id: u32,
+    pub chain_id: u64,
+    pub genesis: String,
+}
+
+impl ChainConfig {
+    /// Construct a slot config from a compiled-in brand [`Spec`] and [`Network`].
+    pub fn from_spec(brand: &Spec, network: &Network) -> Self {
+        Self {
+            brand: brand.name().to_string(),
+            chain_alias: brand.chain().to_string(),
+            network: network.name.to_string(),
+            network_id: network.id,
+            chain_id: network.chain,
+            genesis: network.genesis.to_string(),
+        }
+    }
+
+    /// Structured slot key `<brand>/<network>` used in `--publish`, `--committee`,
+    /// data subdirectories, and log prefixes.
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.brand, self.network)
+    }
+
+    /// RPC route aliases for this slot.
+    ///
+    /// - When only one environment is enabled (`!multi_env`), each brand is
+    ///   served under its canonical chain alias (`c`, `hanzo`, `zoo`).
+    /// - When multiple environments are enabled (`multi_env`), `mainnet` is
+    ///   served under BOTH its canonical alias (`c`, `hanzo`, `zoo`) AND its
+    ///   explicit `<alias>-mainnet` alias, while non-mainnet environments are
+    ///   served under `<alias>-<network>` (`c-testnet`, `hanzo-devnet`, ...).
+    pub fn aliases(&self, multi_env: bool) -> Vec<String> {
+        if !multi_env {
+            vec![self.chain_alias.clone()]
+        } else if self.network == "mainnet" {
+            vec![self.chain_alias.clone(), format!("{}-mainnet", self.chain_alias)]
+        } else {
+            vec![format!("{}-{}", self.chain_alias, self.network)]
+        }
+    }
+}
+
+/// Resolve `--brands` and `--networks` into a deterministic sorted list of
+/// [`ChainConfig`] slots.
+pub fn resolve_slots(brands: &[String], networks: &[String]) -> Result<Vec<ChainConfig>, String> {
+    let brand_names: Vec<&str> = if brands.is_empty() {
+        DEFAULT_BRANDS.to_vec()
+    } else {
+        brands.iter().map(String::as_str).collect()
+    };
+    let net_names: Vec<&str> = if networks.is_empty() {
+        DEFAULT_NETWORKS.to_vec()
+    } else {
+        networks.iter().map(String::as_str).collect()
+    };
+
+    let mut seen_brands = BTreeSet::new();
+    let mut specs = Vec::with_capacity(brand_names.len());
+    for name in brand_names {
+        if !seen_brands.insert(name) {
+            return Err(format!("--brands lists {name:?} twice"));
+        }
+        let s = spec::brand(name).ok_or_else(|| {
+            let known = spec::BRANDS.iter().map(|b| b.name()).collect::<Vec<_>>().join(" | ");
+            format!("{name} is not a known brand; try {known}")
+        })?;
+        s.check()?;
+        specs.push(s);
+    }
+
+    let mut seen_nets = BTreeSet::new();
+    for name in &net_names {
+        if !seen_nets.insert(*name) {
+            return Err(format!("--networks lists {name:?} twice"));
+        }
+    }
+
+    let mut slots = Vec::with_capacity(specs.len() * net_names.len());
+    for s in specs {
+        for net_name in &net_names {
+            let net = s.network(net_name).ok_or_else(|| {
+                format!("{net_name} is not a {} network; try {}", s.name(), s.names())
+            })?;
+            slots.push(ChainConfig::from_spec(s, net));
+        }
+    }
+    slots.sort_by(|a, b| a.brand.cmp(&b.brand).then_with(|| a.network.cmp(&b.network)));
+    Ok(slots)
+}
+
+/// Compute the deterministic mesh address for slot `slot` from `base`.
+///
+/// Port `0` stays `0` (ephemeral OS-assigned port per slot). Non-zero ports
+/// advance by `slot`, failing cleanly on overflow.
+pub fn slot_addr(base: SocketAddr, slot: usize) -> Result<SocketAddr, String> {
+    if base.port() == 0 {
+        return Ok(base);
+    }
+    let offset =
+        u16::try_from(slot).map_err(|_| format!("slot index {slot} overflows TCP port range"))?;
+    let port = base
+        .port()
+        .checked_add(offset)
+        .ok_or_else(|| format!("mesh port {base} + {slot} overflows 65535"))?;
+    Ok(SocketAddr::new(base.ip(), port))
+}
+
+/// Reject single-chain-only flags that cannot be applied ambiguously across
+/// multiple chains.
+fn reject_single_chain_flags(flags: &Flags) -> Result<(), String> {
+    if flags.network.is_some() {
+        return Err("--network cannot be combined with --multi; use --networks".into());
+    }
+    if flags.genesis.is_some() {
+        return Err("--genesis cannot be combined with --multi".into());
+    }
+    if flags.upgrade.is_some() {
+        return Err("--upgrade cannot be combined with --multi".into());
+    }
+    if flags.chain.is_some() {
+        return Err("--chain cannot be combined with --multi".into());
+    }
+    if flags.plugin.is_some() || flags.plugin_id.is_some() {
+        return Err("--plugin / --plugin-id cannot be combined with --multi".into());
+    }
+    if flags.import.is_some() {
+        return Err("--import-chain-data cannot be combined with --multi".into());
+    }
+    Ok(())
+}
+
+/// Print one structured `<brand>/<network> <published-line>` entry per enabled
+/// chain using the single shared validator keypair in `--data`.
+pub fn publish(spec: &Spec, flags: &Flags) -> Result<String, String> {
+    reject_single_chain_flags(flags)?;
+    let slots = resolve_slots(&flags.brands, &flags.networks)?;
+    let data = data_dir(spec, flags)?;
+    publish_slots(&data, &slots)
+}
+
+/// Publish `<brand>/<network> <line>` entries for `slots` using the shared
+/// keypair at `data`.
+pub fn publish_slots(data: &Path, slots: &[ChainConfig]) -> Result<String, String> {
+    let keys = Keys::open(data)?;
+    let mut sorted = slots.to_vec();
+    sorted.sort_by(|a, b| a.brand.cmp(&b.brand).then_with(|| a.network.cmp(&b.network)));
+
+    let mut lines = Vec::with_capacity(sorted.len());
+    for slot in &sorted {
+        let genesis =
+            crate::genesis::parse(&slot.genesis).map_err(|e| format!("{}: {e}", slot.key()))?;
+        genesis.verify().map_err(|e| format!("{}: {e}", slot.key()))?;
+        let chain = engine::stand_in(genesis.hash().0);
+        lines.push(format!("{} {}", slot.key(), keys.publish(&chain)));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Parse a multi-chain committee file whose lines are `<brand>/<network> <published-line>`.
+pub fn parse_committee_file(
+    text: &str,
+    slots: &[(String, Id)],
+    source: &str,
+) -> Result<BTreeMap<String, Committee>, String> {
+    let mut grouped: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((slot_key, rest)) = line.split_once(char::is_whitespace) else {
+            return Err(format!(
+                "{source}:{}: expected '<brand>/<network> <published-line>'",
+                lineno + 1
+            ));
+        };
+        let rest = rest.trim();
+        if !slot_key.contains('/') || rest.is_empty() {
+            return Err(format!(
+                "{source}:{}: expected '<brand>/<network> <published-line>'",
+                lineno + 1
+            ));
+        }
+        grouped.entry(slot_key.to_string()).or_default().push(rest);
+    }
+
+    let mut out = BTreeMap::new();
+    for (key, chain_id) in slots {
+        let entries = grouped
+            .get(key)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("{source}: no committee entries for {key}"))?;
+        let joined = entries.join("\n");
+        let c =
+            Committee::read(&joined, *chain_id).map_err(|e| format!("{source} ({key}): {e}"))?;
+        out.insert(key.clone(), c);
+    }
+    Ok(out)
+}
+
+/// Read per-slot committees from `--committee-dir <dir>`, checking
+/// `<dir>/<brand>/<network>.txt` or `<dir>/<brand>-<network>.txt`.
+fn read_committee_dir(
+    dir: &Path,
+    slots: &[(String, Id)],
+) -> Result<BTreeMap<String, Committee>, String> {
+    let mut out = BTreeMap::new();
+    for (key, chain_id) in slots {
+        let (brand, network) =
+            key.split_once('/').ok_or_else(|| format!("malformed slot key {key:?}"))?;
+        let nested = dir.join(brand).join(format!("{network}.txt"));
+        let flat = dir.join(format!("{brand}-{network}.txt"));
+        let path = if nested.exists() {
+            nested
+        } else if flat.exists() {
+            flat
+        } else {
+            return Err(format!(
+                "{}: missing committee file for {key} (checked {} and {})",
+                dir.display(),
+                nested.display(),
+                flat.display()
+            ));
+        };
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let c = Committee::read(&text, *chain_id)
+            .map_err(|e| format!("{} ({key}): {e}", path.display()))?;
+        out.insert(key.clone(), c);
+    }
+    Ok(out)
+}
+
+/// Read committees from `--committee <file>` or `--committee-dir <dir>`.
+fn load_committees(
+    flags: &Flags,
+    slots: &[(String, Id)],
+) -> Result<(BTreeMap<String, Committee>, String), String> {
+    match (&flags.committee, &flags.committee_dir, flags.pchain) {
+        (_, _, Some(at)) => Err(format!("--pchain {at}: {L2}")),
+        (Some(_), Some(_), None) => {
+            Err("--committee and --committee-dir are two sources; give one".into())
+        }
+        (Some(path), None, None) => {
+            let at = path.display().to_string();
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("cannot read {at}: {e}"))?;
+            let map = parse_committee_file(&text, slots, &at)?;
+            Ok((map, at))
+        }
+        (None, Some(dir), None) => {
+            let at = dir.display().to_string();
+            let map = read_committee_dir(dir, slots)?;
+            Ok((map, at))
+        }
+        (None, None, None) => {
+            Err("no validators: pass --committee <file> (with '<brand>/<network> <line>' entries) \
+             or --committee-dir <dir>"
+                .into())
+        }
+    }
+}
+
+fn data_dir(spec: &Spec, flags: &Flags) -> Result<PathBuf, String> {
+    match &flags.data {
+        Some(dir) => Ok(dir.clone()),
+        None => std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(format!(".{}", spec.client())))
+            .ok_or_else(|| "HOME is not set, so --data has no default; pass it".into()),
+    }
+}
+
+/// Metadata reported for each chain slot running inside a [`MultiNode`].
+#[derive(Clone, Debug)]
+pub struct SlotInfo {
+    pub key: String,
+    pub brand: String,
+    pub network: String,
+    pub network_id: u32,
+    pub chain_id: u64,
+    pub genesis_hash: B256,
+    pub mesh: SocketAddr,
+    pub aliases: Vec<String>,
+    pub quorum: usize,
+    pub committee_len: usize,
+    pub peers_connected: usize,
+}
+
+/// Live lock-free metrics for one chain slot running inside a [`MultiNode`].
+#[derive(Debug)]
+pub struct SlotMetrics {
+    pub key: String,
+    pub brand: String,
+    pub network: String,
+    pub network_id: u32,
+    pub chain_id: u64,
+    pub mesh: SocketAddr,
+    pub aliases: Vec<String>,
+    pub quorum: usize,
+    pub committee_len: usize,
+    peers_connected: AtomicUsize,
+    height: AtomicU64,
+}
+
+impl SlotMetrics {
+    pub fn peers_connected(&self) -> usize {
+        self.peers_connected.load(Ordering::Relaxed)
+    }
+
+    pub fn height(&self) -> u64 {
+        self.height.load(Ordering::Relaxed)
+    }
+}
+
+/// Live lock-free snapshot handle for an active [`MultiNode`].
+#[derive(Debug)]
+pub struct MultiMetrics {
+    pub node_id: NodeId,
+    pub rpc: SocketAddr,
+    pub slots: Vec<Arc<SlotMetrics>>,
+}
+
+impl MultiMetrics {
+    pub fn total_peers_connected(&self) -> usize {
+        self.slots.iter().map(|s| s.peers_connected()).sum()
+    }
+
+    pub fn total_peers_expected(&self) -> usize {
+        self.slots.iter().map(|s| s.committee_len.saturating_sub(1)).sum()
+    }
+}
+
+/// Runtime state for a single chain hosted inside [`MultiNode`].
+struct Slot {
+    config: ChainConfig,
+    key: String,
+    aliases: Vec<String>,
+    genesis_hash: B256,
+    chain: Arc<dyn Vm>,
+    engine: Engine,
+    host: Host,
+    votes: Journal,
+    peers: Peers,
+    committee_members: Vec<NodeId>,
+    window: Duration,
+    metrics: Arc<SlotMetrics>,
+}
+
+/// A unified multi-brand, multi-network validator running `K` chains on one
+/// shared identity and one shared HTTP JSON-RPC server.
+pub struct MultiNode {
+    node_id: NodeId,
+    slots: Vec<Slot>,
+    serving: Serving,
+    metrics: Arc<MultiMetrics>,
+}
+
+impl MultiNode {
+    /// Start a unified multi-chain node from CLI flags, bind all `K` mesh
+    /// listeners and the single shared RPC server, and connect to peers in
+    /// parallel across all chains.
+    pub fn start(spec: &Spec, flags: Flags) -> Result<MultiNode, String> {
+        spec.check()?;
+        reject_single_chain_flags(&flags)?;
+        let slots = resolve_slots(&flags.brands, &flags.networks)?;
+        let data = data_dir(spec, &flags)?;
+        let rpc_at = flags.rpc.unwrap_or_else(|| RPC.parse().expect("literal address"));
+        let mesh_base = flags.mesh.unwrap_or_else(|| MESH.parse().expect("literal address"));
+        let window = flags.produce.unwrap_or(Duration::from_millis(PRODUCE)) * WINDOWS;
+
+        let mut prepared = Vec::with_capacity(slots.len());
+        let mut slot_ids = Vec::with_capacity(slots.len());
+        for (i, cfg) in slots.iter().enumerate() {
+            let bind = slot_addr(mesh_base, i)?;
+            if rpc_at.port() != 0 && bind == rpc_at {
+                return Err(format!(
+                    "--rpc ({rpc_at}) collides with mesh slot {i} ({} at {bind})",
+                    cfg.key()
+                ));
+            }
+            let genesis =
+                crate::genesis::parse(&cfg.genesis).map_err(|e| format!("{}: {e}", cfg.key()))?;
+            genesis.verify().map_err(|e| format!("{}: {e}", cfg.key()))?;
+            let chain_id = engine::stand_in(genesis.hash().0);
+            slot_ids.push((cfg.key(), chain_id));
+            prepared.push((cfg.clone(), genesis, chain_id, bind));
+        }
+
+        let (committees, source) = load_committees(&flags, &slot_ids)?;
+        let mut node = Self::bind_prepared(
+            spec.agent(),
+            &data,
+            rpc_at,
+            window,
+            flags.archive.as_deref(),
+            prepared,
+            committees,
+            &source,
+            &flags.peers,
+        )?;
+
+        node.connect_all(Duration::from_secs(10));
+        node.print_banner(spec, &data, &source, window);
+        Ok(node)
+    }
+
+    /// Bind a custom set of [`ChainConfig`] slots with ephemeral or explicit
+    /// mesh addresses without immediately dialing peers. Useful for in-process
+    /// multi-node clusters that bind `:0` ports first and exchange addresses
+    /// before calling [`MultiNode::connect_per_slot`].
+    pub fn bind_custom(
+        agent: impl Into<String>,
+        data: &Path,
+        slots: Vec<ChainConfig>,
+        committees: BTreeMap<String, Committee>,
+        rpc_at: SocketAddr,
+        mesh_base: SocketAddr,
+        produce: Duration,
+    ) -> Result<MultiNode, String> {
+        let mut sorted = slots;
+        sorted.sort_by(|a, b| a.brand.cmp(&b.brand).then_with(|| a.network.cmp(&b.network)));
+        let window = produce * WINDOWS;
+
+        let mut prepared = Vec::with_capacity(sorted.len());
+        for (i, cfg) in sorted.into_iter().enumerate() {
+            let bind = slot_addr(mesh_base, i)?;
+            let genesis =
+                crate::genesis::parse(&cfg.genesis).map_err(|e| format!("{}: {e}", cfg.key()))?;
+            genesis.verify().map_err(|e| format!("{}: {e}", cfg.key()))?;
+            let chain_id = engine::stand_in(genesis.hash().0);
+            prepared.push((cfg, genesis, chain_id, bind));
+        }
+
+        Self::bind_prepared(
+            agent.into(),
+            data,
+            rpc_at,
+            window,
+            None,
+            prepared,
+            committees,
+            "committee",
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_prepared(
+        agent: String,
+        data: &Path,
+        rpc_at: SocketAddr,
+        window: Duration,
+        archive: Option<&str>,
+        prepared: Vec<(ChainConfig, lux_evm::genesis::Genesis, Id, SocketAddr)>,
+        committees: BTreeMap<String, Committee>,
+        source: &str,
+        peer_bases: &[SocketAddr],
+    ) -> Result<MultiNode, String> {
+        if prepared.is_empty() {
+            return Err("multi-chain mode requires at least one chain".into());
+        }
+
+        // Open ONE shared validator keypair for this physical host.
+        let keys = Keys::open(data)?;
+        let identity = Arc::new(keys.identity);
+        let me = identity.node();
+
+        let distinct_envs: BTreeSet<&str> =
+            prepared.iter().map(|(c, _, _, _)| c.network.as_str()).collect();
+        let multi_env = distinct_envs.len() > 1;
+
+        // Pick the RPC server's reported network ID: mainnet (1) when present
+        // in multi-env mode, otherwise the single enabled environment's id.
+        let rpc_network_id = if multi_env && distinct_envs.contains("mainnet") {
+            1u64
+        } else {
+            u64::from(prepared[0].0.network_id)
+        };
+
+        let mut slots = Vec::with_capacity(prepared.len());
+        for (slot_idx, (cfg, genesis, chain_id, mesh_bind)) in prepared.into_iter().enumerate() {
+            let key = cfg.key();
+            let genesis_hash = genesis.hash();
+            let committee = committees
+                .get(&key)
+                .ok_or_else(|| format!("{source}: missing committee for {key}"))?;
+            let _seat = committee.seat(&me).ok_or_else(|| {
+                format!(
+                    "this validator ({}) is not in {source} for {key}; add the line --publish prints",
+                    alloy_primitives::hex::encode(me)
+                )
+            })?;
+
+            // Derive slot-specific peer addresses: peer_base_port + slot_idx.
+            let slot_peers = if peer_bases.is_empty() {
+                Peers::new()
+            } else {
+                if peer_bases.len() > committee.len() {
+                    return Err(format!(
+                        "--peers has more addresses ({}) than {key}'s committee ({})",
+                        peer_bases.len(),
+                        committee.len()
+                    ));
+                }
+                let mut map = Peers::new();
+                for (m, base) in committee.members().iter().zip(peer_bases.iter()) {
+                    map.insert(m.node, slot_addr(*base, slot_idx)?);
+                }
+                map
+            };
+
+            // Isolated durable state per (brand, network).
+            let chain_dir = data.join(&cfg.brand).join(&cfg.network);
+            std::fs::create_dir_all(&chain_dir)
+                .map_err(|e| format!("cannot create {}: {e}", chain_dir.display()))?;
+
+            let chain: Arc<dyn Vm> = Arc::new(Evm::open(genesis, &chain_dir)?);
+            let ledger = Arc::new(
+                Ledger::open(chain_dir.join("certs"))
+                    .map_err(|e| format!("{key}: cannot open certificate ledger: {e}"))?,
+            );
+            let tip = chain.get(&chain.last_accepted()).map(|b| b.height()).unwrap_or(0);
+            let gate = Arc::new(
+                Gate::open(chain_dir.join("uncertified"), tip)
+                    .map_err(|e| format!("{key}: cannot read import gate: {e}"))?,
+            );
+            let held = Held::open(chain_dir.join("held"))
+                .map_err(|e| format!("{key}: cannot read held block: {e}"))?;
+            let engine = Engine::new(me, keys.consensus.clone(), committee, 1, chain_id)?
+                .with_ledger(ledger.clone())
+                .with_gate(gate)
+                .with_held(held)
+                .with_window(window);
+
+            let host = Host::bind(Config { identity: identity.clone(), bind: mesh_bind })
+                .map_err(|e| format!("{key}: cannot bind validator mesh at {mesh_bind}: {e}"))?;
+            let votes = Journal::open(chain_dir.join("votes"))
+                .map_err(|e| format!("{key}: cannot open signing journal: {e}"))?;
+            let chain: Arc<dyn Vm> = Relay::attach(chain, ledger, &host);
+
+            let aliases = cfg.aliases(multi_env);
+            let committee_members: Vec<NodeId> =
+                committee.members().iter().map(|m| m.node).collect();
+            let slot_metrics = Arc::new(SlotMetrics {
+                key: key.clone(),
+                brand: cfg.brand.clone(),
+                network: cfg.network.clone(),
+                network_id: cfg.network_id,
+                chain_id: cfg.chain_id,
+                mesh: host.addr(),
+                aliases: aliases.clone(),
+                quorum: engine.quorum(),
+                committee_len: committee_members.len(),
+                peers_connected: AtomicUsize::new(host.peer_count()),
+                height: AtomicU64::new(tip),
+            });
+            slots.push(Slot {
+                config: cfg,
+                key,
+                aliases,
+                genesis_hash,
+                chain,
+                engine,
+                host,
+                votes,
+                peers: slot_peers,
+                committee_members,
+                window,
+                metrics: slot_metrics,
+            });
+        }
+
+        // Register all enabled chains on ONE shared HTTP JSON-RPC server.
+        // Register Lux's canonical `c` first when present so `/` advertises it
+        // as primary.
+        let mut rpc = Rpc::new(rpc_network_id, agent);
+        if let Some(lux_primary) = slots.iter().find(|s| s.aliases.iter().any(|a| a == "c")) {
+            rpc = rpc.with("c", lux_primary.chain.clone());
+        }
+        for slot in &slots {
+            for alias in &slot.aliases {
+                rpc = rpc.with(alias, slot.chain.clone());
+            }
+        }
+        if let Some(url) = archive {
+            rpc = rpc.with_archive(url).map_err(|e| format!("--archive {e}"))?;
+        }
+        let serving =
+            rpc.listen(rpc_at).map_err(|e| format!("cannot serve JSON-RPC at {rpc_at}: {e}"))?;
+        let metrics = Arc::new(MultiMetrics {
+            node_id: me,
+            rpc: serving.addr(),
+            slots: slots.iter().map(|s| s.metrics.clone()).collect(),
+        });
+
+        Ok(MultiNode { node_id: me, slots, serving, metrics })
+    }
+
+    /// Shared lock-free live metrics handle for this running multi-chain node.
+    pub fn metrics(&self) -> Arc<MultiMetrics> {
+        self.metrics.clone()
+    }
+
+    /// This validator's shared ML-DSA-65 node ID.
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    /// Address where the single shared HTTP JSON-RPC server listens.
+    pub fn rpc(&self) -> SocketAddr {
+        self.serving.addr()
+    }
+
+    /// Bound mesh address for each slot, keyed by `<brand>/<network>`.
+    pub fn mesh_addrs(&self) -> BTreeMap<String, SocketAddr> {
+        self.slots.iter().map(|s| (s.key.clone(), s.host.addr())).collect()
+    }
+
+    /// Snapshot metadata for every chain hosted in this node.
+    pub fn slots(&self) -> Vec<SlotInfo> {
+        self.slots
+            .iter()
+            .map(|s| SlotInfo {
+                key: s.key.clone(),
+                brand: s.config.brand.clone(),
+                network: s.config.network.clone(),
+                network_id: s.config.network_id,
+                chain_id: s.config.chain_id,
+                genesis_hash: s.genesis_hash,
+                mesh: s.host.addr(),
+                aliases: s.aliases.clone(),
+                quorum: s.engine.quorum(),
+                committee_len: s.committee_members.len(),
+                peers_connected: s.host.peer_count(),
+            })
+            .collect()
+    }
+
+    /// Supply explicit per-slot peer maps (`slot_key -> (node_id -> mesh_addr)`)
+    /// and connect all chains concurrently within `deadline`.
+    pub fn connect_per_slot(
+        &mut self,
+        peers_by_slot: &BTreeMap<String, Peers>,
+        deadline: Duration,
+    ) {
+        for slot in &mut self.slots {
+            if let Some(peers) = peers_by_slot.get(&slot.key) {
+                slot.peers = peers.clone();
+            }
+        }
+        self.connect_all(deadline);
+    }
+
+    /// Connect all chain meshes concurrently within `deadline`.
+    pub fn connect_all(&mut self, deadline: Duration) {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(self.slots.len());
+            for slot in &mut self.slots {
+                if slot.peers.is_empty() {
+                    continue;
+                }
+                let host = &mut slot.host;
+                let peers = &slot.peers;
+                let name = format!("connect-{}", slot.key);
+                let h = std::thread::Builder::new()
+                    .name(name)
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(scope, move || host.connect(peers, deadline))
+                    .expect("spawn connect thread");
+                handles.push(h);
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        for slot in &self.slots {
+            slot.metrics.peers_connected.store(slot.host.peer_count(), Ordering::Relaxed);
+        }
+    }
+
+    fn print_banner(&self, spec: &Spec, data: &Path, source: &str, window: Duration) {
+        println!("{} {} (multi-chain: {} chains)", spec.client(), spec.version(), self.slots.len());
+        println!("  validator     id {}", alloy_primitives::hex::encode(self.node_id));
+        println!("  identity      ML-DSA-65, shared across all chains");
+        println!("  data          {}", data.display());
+        println!("  committee     {source}");
+        println!("  window        {} ms a proposer", window.as_millis());
+        println!("  rpc           http://{}", self.serving.addr());
+        for slot in &self.slots {
+            let routes: Vec<String> =
+                slot.aliases.iter().map(|a| format!("/v1/chain/{a}/rpc")).collect();
+            println!(
+                "  chain         {:<15} net={} chainId={} mesh={} peers={}/{} quorum={}/{} routes=[{}]",
+                slot.key,
+                slot.config.network_id,
+                slot.config.chain_id,
+                slot.host.addr(),
+                slot.host.peer_count(),
+                slot.committee_members.len().saturating_sub(1),
+                slot.engine.quorum(),
+                slot.committee_members.len(),
+                routes.join(", "),
+            );
+        }
+    }
+
+    /// Drive all chains on lightweight per-chain threads until `running` is
+    /// cleared, then cleanly stop the shared RPC server and close all meshes.
+    pub fn run(self, running: &AtomicBool) -> Result<(), String> {
+        let MultiNode { slots, serving, .. } = self;
+        let active = AtomicUsize::new(slots.len());
+        let first_err: Result<(), String> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let active_ref = &active;
+                let name = format!("chain-{}", slot.key);
+                let handle = std::thread::Builder::new()
+                    .name(name)
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(scope, move || {
+                        let res = drive_slot(slot, running);
+                        active_ref.fetch_sub(1, Ordering::SeqCst);
+                        res
+                    })
+                    .expect("spawn chain driver thread");
+                handles.push(handle);
+            }
+
+            while running.load(Ordering::SeqCst) && active.load(Ordering::SeqCst) > 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            println!("stopping");
+            serving.stop();
+
+            let mut error = None;
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if error.is_none() {
+                            error = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if error.is_none() {
+                            error = Some("a chain driver thread panicked".into());
+                        }
+                    }
+                }
+            }
+            match error {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        });
+        first_err
+    }
+}
+
+/// Consensus driver loop for one chain slot.
+fn drive_slot(mut slot: Slot, running: &AtomicBool) -> Result<(), String> {
+    while running.load(Ordering::SeqCst) {
+        match slot.engine.catch_up(slot.chain.as_ref(), &slot.host, slot.window * 2) {
+            Ok(c) if c.accepted > 0 => {
+                say_slot(&slot.key, &Event::Caught(c), slot.chain.as_ref());
+            }
+            Ok(c) => {
+                say_slot(&slot.key, &Event::Caught(c), slot.chain.as_ref());
+                break;
+            }
+            Err(e) => {
+                eprintln!("[{}] catching up: {e}", slot.key);
+                break;
+            }
+        }
+    }
+
+    let mut met = Instant::now();
+    let mut why: Option<String> = None;
+    let tip = slot.chain.get(&slot.chain.last_accepted()).map(|b| b.height()).unwrap_or(0);
+    slot.metrics.height.store(tip, Ordering::Relaxed);
+    slot.metrics.peers_connected.store(slot.host.peer_count(), Ordering::Relaxed);
+    while running.load(Ordering::SeqCst) {
+        if !slot.peers.is_empty() && met.elapsed() >= slot.window * 2 {
+            slot.host.sweep(&slot.peers);
+            slot.metrics.peers_connected.store(slot.host.peer_count(), Ordering::Relaxed);
+            met = Instant::now();
+        }
+        let step = slot.engine.step(slot.chain.as_ref(), &slot.host, &mut slot.votes);
+        for e in &step.events {
+            if let Event::Decided { height, .. } = e {
+                slot.metrics.height.store(*height, Ordering::Relaxed);
+            }
+            say_slot(&slot.key, e, slot.chain.as_ref());
+        }
+        if slot.votes.broken() {
+            why = Some(format!(
+                "[{}] the signing journal could not undo a failed write; restart to reopen it",
+                slot.key
+            ));
+            break;
+        }
+        if step.quiet && step.events.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    slot.host.mesh().close();
+    match why {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn say_slot(tag: &str, event: &Event, vm: &dyn Vm) {
+    match event {
+        Event::Decided { height, slot, cert, built } => {
+            let root = vm
+                .get(&vm.last_accepted())
+                .map(|b| B256::from(b.state_root()).to_string())
+                .unwrap_or_default();
+            let what = if *built { "produced" } else { "accepted" };
+            let slot = slot.map(|s| format!("  slot {s}")).unwrap_or_default();
+            println!(
+                "[{tag}] {what}  height {height}  state {root}  {} votes{slot}",
+                cert.votes.len()
+            );
+        }
+        Event::Waiting { height, slot, most, need, blocks } => eprintln!(
+            "[{tag}] height {height} slot {slot}: {most} of {need} votes on {blocks} blocks, asking again"
+        ),
+        Event::Caught(c) => {
+            if c.accepted > 0 {
+                println!(
+                    "[{tag}] caught up  {} blocks  peers report height {}",
+                    c.accepted, c.reported
+                );
+            }
+            for (peer, why) in &c.refused {
+                eprintln!(
+                    "[{tag}] catching up: {} not believed: {why}",
+                    alloy_primitives::hex::encode(peer)
+                );
+            }
+        }
+        Event::Refused(why) => eprintln!("[{tag}] {why}"),
+    }
+}
+
+/// Entrypoint from [`run::command`] when multi-chain flags are active.
+pub(crate) fn run_command(spec: &Spec, flags: Flags, running: &AtomicBool) -> Result<(), String> {
+    MultiNode::start(spec, flags)?.run(running)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lux-multi-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    #[test]
+    fn resolve_slots_defaults_and_sorts_deterministically() {
+        let a = resolve_slots(&[], &[]).expect("defaults");
+        assert_eq!(a.len(), 9, "3 brands x 3 networks");
+        let keys: Vec<String> = a.iter().map(ChainConfig::key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "hanzo/devnet",
+                "hanzo/mainnet",
+                "hanzo/testnet",
+                "lux/devnet",
+                "lux/mainnet",
+                "lux/testnet",
+                "zoo/devnet",
+                "zoo/mainnet",
+                "zoo/testnet",
+            ]
+        );
+
+        // Input order must not change deterministic slot ordering.
+        let b = resolve_slots(
+            &["zoo".into(), "lux".into(), "hanzo".into()],
+            &["testnet".into(), "devnet".into(), "mainnet".into()],
+        )
+        .expect("reordered");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn resolve_slots_rejects_unknown_or_duplicate_entries() {
+        assert!(resolve_slots(&["unknown".into()], &["mainnet".into()]).is_err());
+        assert!(resolve_slots(&["lux".into(), "lux".into()], &["mainnet".into()]).is_err());
+        assert!(resolve_slots(&["lux".into()], &["mainnet".into(), "mainnet".into()]).is_err());
+        assert!(resolve_slots(&["hanzo".into()], &["localnet".into()]).is_err());
+    }
+
+    #[test]
+    fn aliases_follow_single_env_and_multi_env_rules() {
+        let single = resolve_slots(&[], &["mainnet".into()]).expect("single env");
+        let aliases: BTreeMap<String, Vec<String>> =
+            single.iter().map(|s| (s.key(), s.aliases(false))).collect();
+        assert_eq!(aliases["lux/mainnet"], vec!["c"]);
+        assert_eq!(aliases["hanzo/mainnet"], vec!["hanzo"]);
+        assert_eq!(aliases["zoo/mainnet"], vec!["zoo"]);
+
+        let multi = resolve_slots(&[], &[]).expect("multi env");
+        let aliases: BTreeMap<String, Vec<String>> =
+            multi.iter().map(|s| (s.key(), s.aliases(true))).collect();
+        assert_eq!(aliases["lux/mainnet"], vec!["c", "c-mainnet"]);
+        assert_eq!(aliases["hanzo/mainnet"], vec!["hanzo", "hanzo-mainnet"]);
+        assert_eq!(aliases["zoo/mainnet"], vec!["zoo", "zoo-mainnet"]);
+        assert_eq!(aliases["lux/testnet"], vec!["c-testnet"]);
+        assert_eq!(aliases["hanzo/testnet"], vec!["hanzo-testnet"]);
+        assert_eq!(aliases["zoo/testnet"], vec!["zoo-testnet"]);
+        assert_eq!(aliases["lux/devnet"], vec!["c-devnet"]);
+        assert_eq!(aliases["hanzo/devnet"], vec!["hanzo-devnet"]);
+        assert_eq!(aliases["zoo/devnet"], vec!["zoo-devnet"]);
+    }
+
+    #[test]
+    fn slot_addr_offsets_ports_and_preserves_ephemeral_zero() {
+        let base: SocketAddr = "127.0.0.1:9651".parse().unwrap();
+        assert_eq!(slot_addr(base, 0).unwrap().port(), 9651);
+        assert_eq!(slot_addr(base, 8).unwrap().port(), 9659);
+
+        let eph: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        assert_eq!(slot_addr(eph, 5).unwrap().port(), 0);
+
+        let high: SocketAddr = "127.0.0.1:65535".parse().unwrap();
+        assert!(slot_addr(high, 1).is_err());
+    }
+
+    #[test]
+    fn publish_and_parse_multi_committee_round_trips_all_nine_chains() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let dir = scratch("publish");
+                let slots = resolve_slots(&[], &[]).expect("9 slots");
+                let published = publish_slots(&dir, &slots).expect("publish");
+                let lines: Vec<&str> = published.lines().collect();
+                assert_eq!(lines.len(), 9, "one structured line per chain");
+
+                let slot_ids: Vec<(String, Id)> = slots
+                    .iter()
+                    .map(|s| {
+                        let g = crate::genesis::parse(&s.genesis).expect("parse");
+                        (s.key(), engine::stand_in(g.hash().0))
+                    })
+                    .collect();
+
+                let committees =
+                    parse_committee_file(&published, &slot_ids, "committee.txt").expect("parse");
+                assert_eq!(committees.len(), 9);
+                let me = Keys::open(&dir).expect("keys").identity.node();
+                for (key, c) in &committees {
+                    assert_eq!(c.len(), 1, "{key}");
+                    assert_eq!(c.seat(&me), Some(0), "{key}");
+                    c.set().unwrap_or_else(|e| panic!("{key} pop failed: {e}"));
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+}

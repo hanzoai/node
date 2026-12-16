@@ -156,8 +156,18 @@ impl Daemon {
 
     pub async fn handle(&self, via: Via, mut req: Request) -> (Reply, Option<Busy>) {
         let raw_path = req.path().to_string();
-        if raw_path == "/healthz" {
-            return (Reply::Whole(Response::json(200, &serde_json::json!({ "ok": true }))), None);
+        if raw_path == "/healthz" || raw_path == "/health" {
+            let b = crate::brand::current();
+            let mut body = serde_json::json!({
+                "ok": true,
+                "brand": b.id(),
+                "service": b.daemon_name(),
+                "version": env!("CARGO_PKG_VERSION"),
+            });
+            if let Some(emb) = crate::chain::active_embedded() {
+                body["chain"] = emb.status_json();
+            }
+            return (Reply::Whole(Response::json(200, &body)), None);
         }
         if raw_path == "/readyz" {
             return (

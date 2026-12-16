@@ -116,17 +116,21 @@ impl Subsystem for Platform {
                 .map(|(prefix, name, running)| json!({ "prefix": prefix, "name": name, "running": running }))
                 .collect();
             let host = local_hostname();
+            let b = crate::brand::current();
+            let chain_status = crate::chain::active_embedded().map(|e| e.status_json());
             Ok(Reply::Whole(Response::json(
                 200,
                 &json!({
                     "ok": true,
                     "api_version": "1",
                     "placement": placement,
-                    "service": "hanzod",
+                    "brand": b.id(),
+                    "service": b.daemon_name(),
                     "version": env!("CARGO_PKG_VERSION"),
                     "node": {
                         "online": true,
-                        "name": "hanzod",
+                        "brand": b.id(),
+                        "name": b.daemon_name(),
                         "version": env!("CARGO_PKG_VERSION"),
                         "hostname": host
                     },
@@ -135,6 +139,7 @@ impl Subsystem for Platform {
                         "port": engine_port,
                         "model": model
                     },
+                    "chain": chain_status,
                     "cloud": {
                         "upstream": upstream
                     },
@@ -236,12 +241,14 @@ impl Subsystem for Hanzod {
     fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
         Box::pin(async move {
             if req.path() == "/v1/node/health" {
+                let b = crate::brand::current();
                 return match req.method.as_str() {
                     "GET" => Ok(Reply::Whole(Response::json(
                         200,
                         &json!({
                             "ok": true,
-                            "name": "hanzod",
+                            "brand": b.id(),
+                            "name": b.daemon_name(),
                             "version": env!("CARGO_PKG_VERSION"),
                             "hostname": local_hostname(),
                             "running": true
@@ -358,10 +365,13 @@ impl Subsystem for Hanzod {
                 .into_iter()
                 .map(|(prefix, name, running)| json!({ "prefix": prefix, "name": name, "running": running }))
                 .collect();
+            let b = crate::brand::current();
+            let chain_validator = crate::chain::active_embedded().map(|e| e.status_json());
             Ok(Reply::Whole(Response::json(
                 200,
                 &json!({
-                    "name": "hanzod",
+                    "brand": b.id(),
+                    "name": b.daemon_name(),
                     "version": env!("CARGO_PKG_VERSION"),
                     "harness": crate::dev_native::HARNESS_NAME,
                     "harness_version": crate::dev_native::HARNESS_VERSION,
@@ -418,6 +428,7 @@ impl Subsystem for Hanzod {
                     "confidential_compute": tee.to_json(),
                     "tasks_worker": self.tasks_worker.summary_json(),
                     "share_policy": self.research.share_policy_summary(),
+                    "chain_validator": chain_validator,
                     "routes": routes
                 }),
             )))

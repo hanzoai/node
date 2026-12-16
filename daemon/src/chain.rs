@@ -1,15 +1,441 @@
-//! `/v1/chain`: opt-in custody of `hanzo-chain`, by the `steward` crate.
-//! Until a PUT there is no listener, no child and no state.
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
 
+//! `/v1/chain`: validator custody — either in-process unified 9-chain
+//! [`EmbeddedMultiChain`] (when compiled with `--features embedded-chain` and
+//! configured via `HANZO_CHAIN_*`) or opt-in `steward` custody.
+
+use crate::brand::Brand;
 use crate::ledger::Ledger;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
+
+/// Default RPC bind address for the embedded unified 9-chain validator.
+pub const DEFAULT_MULTI_RPC: &str = "0.0.0.0:19630";
+
+/// Default base mesh bind address for the embedded unified 9-chain validator
+/// (occupies `base..base+9`, i.e. `19640..19648` for all 9 chains).
+pub const DEFAULT_MULTI_MESH: &str = "0.0.0.0:19640";
+
+/// Stack size for the embedded multi-chain coordinator thread (ML-DSA-65
+/// key/handshake operations exceed default 2 MiB stacks in debug builds).
+#[cfg(feature = "embedded-chain")]
+const CHAIN_THREAD_STACK: usize = 8 << 20;
+
+/// Configuration parsed from `HANZO_CHAIN_*` environment variables for the
+/// in-process unified 9-chain validator runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddedMultiConfig {
+    pub data: PathBuf,
+    pub committee: Option<PathBuf>,
+    pub committee_dir: Option<PathBuf>,
+    pub peers: Vec<SocketAddr>,
+    pub rpc: SocketAddr,
+    pub mesh: SocketAddr,
+    pub brands: Vec<String>,
+    pub networks: Vec<String>,
+    pub produce_ms: Option<u64>,
+    pub archive: Option<String>,
+}
+
+impl EmbeddedMultiConfig {
+    /// Parse embedded multi-chain configuration from the current process env.
+    /// Returns `Ok(None)` when multi-chain validation is not requested.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let map: HashMap<String, String> = std::env::vars().collect();
+        let home = dirs::home_dir();
+        Self::from_map(&map, home)
+    }
+
+    /// Pure parser for unit testing without mutating process environment.
+    pub fn from_map(
+        env: &HashMap<String, String>,
+        home: Option<PathBuf>,
+    ) -> Result<Option<Self>, String> {
+        let get = |k: &str| -> Option<String> {
+            env.get(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
+        if let Some(flag) = get("HANZO_CHAIN_MULTI") {
+            let low = flag.to_ascii_lowercase();
+            if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+                return Ok(None);
+            }
+        }
+
+        let multi_flag = get("HANZO_CHAIN_MULTI")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        let data_env = get("HANZO_CHAIN_DATA");
+        let committee_env = get("HANZO_CHAIN_COMMITTEE");
+        let committee_dir_env = get("HANZO_CHAIN_COMMITTEE_DIR");
+        let peers_env = get("HANZO_CHAIN_PEERS");
+
+        if !multi_flag
+            && data_env.is_none()
+            && committee_env.is_none()
+            && committee_dir_env.is_none()
+            && peers_env.is_none()
+        {
+            return Ok(None);
+        }
+
+        let data = match data_env {
+            Some(d) => PathBuf::from(d),
+            None => home
+                .map(|h| h.join(".luxd-fleet"))
+                .ok_or_else(|| "HANZO_CHAIN_DATA not set and HOME could not be resolved".to_string())?,
+        };
+
+        let committee_dir = committee_dir_env.map(PathBuf::from);
+        let committee = match (committee_env, &committee_dir) {
+            (Some(p), _) => Some(PathBuf::from(p)),
+            (None, None) => Some(data.join("committee.txt")),
+            (None, Some(_)) => None,
+        };
+
+        let peers = match peers_env {
+            Some(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    s.parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid HANZO_CHAIN_PEERS entry {s:?}: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+        };
+
+        let rpc_str = get("HANZO_CHAIN_RPC").unwrap_or_else(|| DEFAULT_MULTI_RPC.to_string());
+        let rpc = rpc_str
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("invalid HANZO_CHAIN_RPC {rpc_str:?}: {e}"))?;
+
+        let mesh_str = get("HANZO_CHAIN_MESH").unwrap_or_else(|| DEFAULT_MULTI_MESH.to_string());
+        let mesh = mesh_str
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("invalid HANZO_CHAIN_MESH {mesh_str:?}: {e}"))?;
+
+        let brands = get("HANZO_CHAIN_BRANDS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let networks = get("HANZO_CHAIN_NETWORKS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let produce_ms = match get("HANZO_CHAIN_PRODUCE_MS") {
+            Some(raw) => Some(
+                raw.parse::<u64>()
+                    .map_err(|e| format!("invalid HANZO_CHAIN_PRODUCE_MS {raw:?}: {e}"))?,
+            ),
+            None => None,
+        };
+
+        let archive = get("HANZO_CHAIN_ARCHIVE");
+
+        Ok(Some(Self {
+            data,
+            committee,
+            committee_dir,
+            peers,
+            rpc,
+            mesh,
+            brands,
+            networks,
+            produce_ms,
+            archive,
+        }))
+    }
+}
+
+#[derive(Debug)]
+enum EmbeddedState {
+    Starting,
+    #[cfg(feature = "embedded-chain")]
+    Running(Arc<hanzo_chain::MultiMetrics>),
+    Stopped,
+    Error(String),
+}
+
+/// Handle to the in-process unified 9-chain validator thread.
+pub struct EmbeddedMultiChain {
+    brand: Brand,
+    config: EmbeddedMultiConfig,
+    running: Arc<AtomicBool>,
+    state: Arc<RwLock<EmbeddedState>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+static ACTIVE_EMBEDDED: OnceLock<RwLock<Option<Arc<EmbeddedMultiChain>>>> = OnceLock::new();
+
+fn active_cell() -> &'static RwLock<Option<Arc<EmbeddedMultiChain>>> {
+    ACTIVE_EMBEDDED.get_or_init(|| RwLock::new(None))
+}
+
+/// Returns the currently active in-process multi-chain validator, if any.
+pub fn active_embedded() -> Option<Arc<EmbeddedMultiChain>> {
+    active_cell().read().ok().and_then(|g| g.clone())
+}
+
+impl EmbeddedMultiChain {
+    /// If `HANZO_CHAIN_*` env vars request embedded multi-chain validation,
+    /// spawns the unified 9-chain `MultiNode` directly in-process on a
+    /// background thread sharing `running`.
+    pub fn spawn_from_env(brand: Brand, running: Arc<AtomicBool>) -> Option<Arc<Self>> {
+        let cfg = match EmbeddedMultiConfig::from_env() {
+            Ok(Some(c)) => c,
+            Ok(None) => return None,
+            Err(e) => {
+                eprintln!("{}: embedded multi-chain config error: {e}", brand.daemon_name());
+                return None;
+            }
+        };
+
+        #[cfg(not(feature = "embedded-chain"))]
+        {
+            eprintln!(
+                "{}: HANZO_CHAIN_* configured (data={}), but binary was built without `--features embedded-chain`",
+                brand.daemon_name(),
+                cfg.data.display()
+            );
+            let _ = running;
+            None
+        }
+
+        #[cfg(feature = "embedded-chain")]
+        {
+            let state = Arc::new(RwLock::new(EmbeddedState::Starting));
+            let bg_state = state.clone();
+            let bg_running = running.clone();
+            let bg_cfg = cfg.clone();
+
+            let spawn_res = std::thread::Builder::new()
+                .name("embedded-9chain".into())
+                .stack_size(CHAIN_THREAD_STACK)
+                .spawn(move || {
+                    let spec = if brand.is_zoo() {
+                        &hanzo_chain::ZOO
+                    } else {
+                        &hanzo_chain::HANZO
+                    };
+                    let mut flags = hanzo_chain::Flags::default();
+                    flags.multi = true;
+                    flags.brands = bg_cfg.brands.clone();
+                    flags.networks = bg_cfg.networks.clone();
+                    flags.data = Some(bg_cfg.data.clone());
+                    flags.committee = bg_cfg.committee.clone();
+                    flags.committee_dir = bg_cfg.committee_dir.clone();
+                    flags.peers = bg_cfg.peers.clone();
+                    flags.rpc = Some(bg_cfg.rpc);
+                    flags.mesh = Some(bg_cfg.mesh);
+                    flags.produce = bg_cfg.produce_ms.map(Duration::from_millis);
+                    flags.archive = bg_cfg.archive.clone();
+
+                    eprintln!(
+                        "{}: starting embedded 9-chain validator (data={} rpc={} mesh={} peers={})",
+                        brand.daemon_name(),
+                        bg_cfg.data.display(),
+                        bg_cfg.rpc,
+                        bg_cfg.mesh,
+                        bg_cfg.peers.len()
+                    );
+
+                    match hanzo_chain::MultiNode::start(spec, flags) {
+                        Ok(node) => {
+                            let metrics = node.metrics();
+                            if let Ok(mut w) = bg_state.write() {
+                                *w = EmbeddedState::Running(metrics);
+                            }
+                            match node.run(&bg_running) {
+                                Ok(()) => {
+                                    if let Ok(mut w) = bg_state.write() {
+                                        *w = EmbeddedState::Stopped;
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "{}: embedded 9-chain validator exited with error: {e}",
+                                        brand.daemon_name()
+                                    );
+                                    if let Ok(mut w) = bg_state.write() {
+                                        *w = EmbeddedState::Error(e);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "{}: embedded 9-chain validator failed to start: {e}",
+                                brand.daemon_name()
+                            );
+                            if let Ok(mut w) = bg_state.write() {
+                                *w = EmbeddedState::Error(e);
+                            }
+                        }
+                    }
+                });
+
+            let handle = match spawn_res {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!(
+                        "{}: failed to spawn embedded 9-chain thread: {e}",
+                        brand.daemon_name()
+                    );
+                    return None;
+                }
+            };
+
+            let emb = Arc::new(Self {
+                brand,
+                config: cfg,
+                running,
+                state,
+                thread: Mutex::new(Some(handle)),
+            });
+            if let Ok(mut g) = active_cell().write() {
+                *g = Some(emb.clone());
+            }
+            Some(emb)
+        }
+    }
+
+    /// Signal clean shutdown and wait for the in-process validator thread to exit.
+    pub fn shutdown(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = active_cell().write() {
+            *g = None;
+        }
+        if let Ok(mut guard) = self.thread.lock() {
+            if let Some(h) = guard.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// Concise one-line status for tray menus and tooltips.
+    pub fn summary_line(&self) -> String {
+        let guard = match self.state.read() {
+            Ok(g) => g,
+            Err(_) => return "Validator: embedded (unavailable)".to_string(),
+        };
+        match &*guard {
+            EmbeddedState::Starting => {
+                format!("Validator: starting (RPC :{})", self.config.rpc.port())
+            }
+            #[cfg(feature = "embedded-chain")]
+            EmbeddedState::Running(m) => {
+                let connected = m.total_peers_connected();
+                let expected = m.total_peers_expected();
+                format!(
+                    "Validator: {} chains · {}/{} mesh links · :{}",
+                    m.slots.len(),
+                    connected,
+                    expected,
+                    m.rpc.port()
+                )
+            }
+            EmbeddedState::Stopped => "Validator: stopped".to_string(),
+            EmbeddedState::Error(e) => format!("Validator error: {e}"),
+        }
+    }
+
+    /// Structured JSON status returned by `/v1/chain` and `/v1/node`.
+    pub fn status_json(&self) -> Value {
+        let guard = self.state.read().ok();
+        match guard.as_deref() {
+            Some(EmbeddedState::Starting) => json!({
+                "mode": "embedded-multi",
+                "status": "starting",
+                "running": false,
+                "brand": self.brand.id(),
+                "rpc": self.config.rpc.to_string(),
+                "mesh": self.config.mesh.to_string(),
+                "data": self.config.data.display().to_string(),
+            }),
+            #[cfg(feature = "embedded-chain")]
+            Some(EmbeddedState::Running(m)) => {
+                let chains: Vec<Value> = m
+                    .slots
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "key": s.key,
+                            "brand": s.brand,
+                            "network": s.network,
+                            "network_id": s.network_id,
+                            "chain_id": s.chain_id,
+                            "mesh": s.mesh.to_string(),
+                            "aliases": s.aliases,
+                            "quorum": s.quorum,
+                            "committee_len": s.committee_len,
+                            "peers_connected": s.peers_connected(),
+                            "height": s.height(),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "mode": "embedded-multi",
+                    "status": "running",
+                    "running": true,
+                    "brand": self.brand.id(),
+                    "node_id": hex::encode(m.node_id),
+                    "rpc": m.rpc.to_string(),
+                    "mesh": self.config.mesh.to_string(),
+                    "chain_count": m.slots.len(),
+                    "peers_connected": m.total_peers_connected(),
+                    "peers_expected": m.total_peers_expected(),
+                    "chains": chains,
+                })
+            }
+            Some(EmbeddedState::Stopped) => json!({
+                "mode": "embedded-multi",
+                "status": "stopped",
+                "running": false,
+                "brand": self.brand.id(),
+            }),
+            Some(EmbeddedState::Error(e)) => json!({
+                "mode": "embedded-multi",
+                "status": "error",
+                "running": false,
+                "brand": self.brand.id(),
+                "error": e,
+            }),
+            None => json!({
+                "mode": "embedded-multi",
+                "status": "unknown",
+                "running": false,
+            }),
+        }
+    }
+}
 
 pub struct Chain {
     pub steward: Arc<steward::Steward>,
     pub ledger: Arc<Ledger>,
+    pub embedded: Option<Arc<EmbeddedMultiChain>>,
 }
 
 impl Subsystem for Chain {
@@ -31,15 +457,81 @@ impl Subsystem for Chain {
             if req.path() != "/v1/chain" {
                 return Ok(Reply::Whole(Response::error(404, "GET, PUT or DELETE /v1/chain")));
             }
+            if req.method == "GET" {
+                if let Some(ref emb) = self.embedded {
+                    return Ok(Reply::Whole(Response::json(200, &emb.status_json())));
+                }
+            }
             if req.method != "GET" {
+                if self.embedded.is_some() {
+                    return Ok(Reply::Whole(Response::error(
+                        409,
+                        "chain is running in embedded multi-chain mode (configured via HANZO_CHAIN_*)",
+                    )));
+                }
                 self.ledger.record(who, &req.method, "chain");
             }
             let s = self.steward.clone();
-            let r = tokio::task::spawn_blocking(move || s.handle(&req.method, &req.body)).await.map_err(io::Error::other)?;
+            let r = tokio::task::spawn_blocking(move || s.handle(&req.method, &req.body))
+                .await
+                .map_err(io::Error::other)?;
             Ok(Reply::Whole(Response::json(r.status, &r.body)))
         })
     }
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async {})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_when_no_chain_env_set() {
+        let env = HashMap::new();
+        assert_eq!(EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/tmp"))).unwrap(), None);
+    }
+
+    #[test]
+    fn explicit_opt_out_overrides_other_vars() {
+        let mut env = HashMap::new();
+        env.insert("HANZO_CHAIN_MULTI".into(), "0".into());
+        env.insert("HANZO_CHAIN_DATA".into(), "/home/z/.luxd-fleet".into());
+        assert_eq!(EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z"))).unwrap(), None);
+    }
+
+    #[test]
+    fn parses_full_multi_chain_env_with_defaults() {
+        let mut env = HashMap::new();
+        env.insert("HANZO_CHAIN_MULTI".into(), "1".into());
+        env.insert(
+            "HANZO_CHAIN_PEERS".into(),
+            "10.0.0.57:19640, 10.0.0.19:19640,10.0.0.235:19640".into(),
+        );
+        let cfg = EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z")))
+            .unwrap()
+            .expect("enabled");
+        assert_eq!(cfg.data, PathBuf::from("/home/z/.luxd-fleet"));
+        assert_eq!(cfg.committee, Some(PathBuf::from("/home/z/.luxd-fleet/committee.txt")));
+        assert_eq!(cfg.rpc, "0.0.0.0:19630".parse::<SocketAddr>().unwrap());
+        assert_eq!(cfg.mesh, "0.0.0.0:19640".parse::<SocketAddr>().unwrap());
+        assert_eq!(cfg.peers.len(), 3);
+        assert!(cfg.brands.is_empty());
+        assert!(cfg.networks.is_empty());
+    }
+
+    #[test]
+    fn enables_when_committee_or_data_or_peers_set_without_explicit_flag() {
+        let mut env = HashMap::new();
+        env.insert("HANZO_CHAIN_COMMITTEE".into(), "/custom/committee.txt".into());
+        env.insert("HANZO_CHAIN_DATA".into(), "/custom/data".into());
+        env.insert("HANZO_CHAIN_RPC".into(), "127.0.0.1:29630".into());
+        env.insert("HANZO_CHAIN_MESH".into(), "127.0.0.1:29640".into());
+        let cfg = EmbeddedMultiConfig::from_map(&env, None).unwrap().expect("enabled");
+        assert_eq!(cfg.data, PathBuf::from("/custom/data"));
+        assert_eq!(cfg.committee, Some(PathBuf::from("/custom/committee.txt")));
+        assert_eq!(cfg.rpc.port(), 29630);
+        assert_eq!(cfg.mesh.port(), 29640);
     }
 }

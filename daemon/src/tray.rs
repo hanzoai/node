@@ -79,7 +79,7 @@ fn open_url(url: &str) {
 
 #[cfg(target_os = "linux")]
 fn daemon_systemd_unit() -> &'static str {
-    crate::service::LINUX_UNIT_NAME
+    crate::brand::current().linux_unit()
 }
 
 #[cfg(target_os = "linux")]
@@ -106,7 +106,7 @@ struct HanzoTray {
 #[cfg(target_os = "linux")]
 impl ksni::Tray for HanzoTray {
     fn id(&self) -> String {
-        "ai.hanzo.hanzod".into()
+        crate::brand::current().service_id().into()
     }
 
     fn category(&self) -> ksni::Category {
@@ -114,7 +114,7 @@ impl ksni::Tray for HanzoTray {
     }
 
     fn title(&self) -> String {
-        format!("Hanzo Node ({})", self.node)
+        format!("{} ({})", crate::brand::current().display_name(), self.node)
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -126,6 +126,7 @@ impl ksni::Tray for HanzoTray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
+        let brand = crate::brand::current();
         let model_summary = if self.snapshot.loaded.is_empty() {
             "No models loaded".to_string()
         } else {
@@ -141,9 +142,12 @@ impl ksni::Tray for HanzoTray {
             (None, Some(u), Some(t)) => format!(" · RAM {u:.0}/{t:.0} GiB"),
             _ => String::new(),
         };
+        let chain_summary = crate::chain::active_embedded()
+            .map(|e| format!(" · {}", e.summary_line()))
+            .unwrap_or_default();
         ksni::ToolTip {
-            title: format!("Hanzo Node — {}", self.node),
-            description: format!("{model_summary}{mem_summary}"),
+            title: format!("{} — {}", brand.display_name(), self.node),
+            description: format!("{model_summary}{mem_summary}{chain_summary}"),
             ..Default::default()
         }
     }
@@ -151,15 +155,27 @@ impl ksni::Tray for HanzoTray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::{StandardItem, SubMenu};
         use ksni::MenuItem;
+        let brand = crate::brand::current();
 
         let mut items: Vec<MenuItem<Self>> = vec![
             StandardItem {
-                label: format!("Hanzo Node ({}) · Running", self.node),
+                label: format!("{} ({}) · Running", brand.display_name(), self.node),
                 enabled: false,
                 ..Default::default()
             }
             .into(),
         ];
+
+        if let Some(emb) = crate::chain::active_embedded() {
+            items.push(
+                StandardItem {
+                    label: emb.summary_line(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
 
         // Live GPU / RAM telemetry line
         let mem_line = match (
@@ -404,16 +420,16 @@ impl ksni::Tray for HanzoTray {
 
         items.push(
             StandardItem {
-                label: "Open Hanzo App".into(),
-                activate: Box::new(|_| open_url("https://hanzo.app")),
+                label: brand.app_label().into(),
+                activate: Box::new(move |_| open_url(brand.app_url())),
                 ..Default::default()
             }
             .into(),
         );
         items.push(
             StandardItem {
-                label: "Open Hanzo Platform".into(),
-                activate: Box::new(|_| open_url("https://platform.hanzo.ai")),
+                label: brand.platform_label().into(),
+                activate: Box::new(move |_| open_url(brand.platform_url())),
                 ..Default::default()
             }
             .into(),
@@ -442,7 +458,7 @@ impl ksni::Tray for HanzoTray {
         );
         items.push(
             StandardItem {
-                label: "Restart Hanzo Daemon (hanzo.service)".into(),
+                label: format!("Restart {} ({})", brand.display_name(), brand.linux_unit()),
                 activate: Box::new(|_| {
                     let unit = daemon_systemd_unit();
                     let _ = std::process::Command::new("systemctl")
@@ -529,8 +545,11 @@ pub fn maybe_spawn(
                 };
                 match tray.spawn().await {
                     Ok(h) => {
+                        let b = crate::brand::current();
                         eprintln!(
-                            "hanzod: system tray registered (ai.hanzo.hanzod, {} loaded models, {} on disk, {} peers — event-driven)",
+                            "{}: system tray registered ({}, {} loaded models, {} on disk, {} peers — event-driven)",
+                            b.daemon_name(),
+                            b.service_id(),
                             initial.loaded.len(),
                             initial.disk_models.len(),
                             initial.peers.len()
