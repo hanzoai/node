@@ -420,14 +420,16 @@ pub async fn proxy_decisions_with_ports(
     )
     .await
     {
-        Ok((status, resp_body)) if status != 404 => {
+        Ok((status, resp_body)) if !matches!(status, 404 | 501) => {
             return Response {
                 status,
                 headers: vec![("Content-Type".into(), "application/json".into())],
                 body: resp_body,
             };
         }
-        Ok((404, _)) => "hanzo-engine returned HTTP 404 for decisions".to_string(),
+        Ok((status @ (404 | 501), _)) => {
+            format!("hanzo-engine returned HTTP {status} for decisions")
+        }
         Ok((status, _)) => format!("hanzo-engine returned HTTP {status}"),
         Err(e) => e,
     };
@@ -564,9 +566,9 @@ async fn decide_on_port(
                 .map_err(|e| (false, format!("invalid kai-2 JSON: {e}")))?;
             Ok(("kai-2".to_string(), parsed))
         }
-        404 => Err((
+        404 | 501 => Err((
             true,
-            format!("HTTP 404: {}", String::from_utf8_lossy(&bytes)),
+            format!("HTTP {status}: {}", String::from_utf8_lossy(&bytes)),
         )),
         _ => Err((
             false,
@@ -2403,6 +2405,38 @@ mod tests {
         assert_eq!(val2["backend"], "legacy-8082");
         assert!(eng404_hits.load(Ordering::SeqCst) >= 2);
         assert_eq!(leg_hits.load(Ordering::SeqCst), 2);
+
+        // 3. Managed hanzo-engine built with --features kai returns 501 when hanzod itself hosts libkai on :8082.
+        let (eng501_port, eng501_hits) = spawn_mock_decisions_server(
+            "501 Not Implemented",
+            r#"{"error":{"code":501,"message":"Kai decisions runtime is not loaded."}}"#,
+        )
+        .await;
+        let r3 = proxy_decisions_with_ports(
+            eng501_port,
+            leg_port,
+            "POST",
+            "/v1/decisions",
+            br#"{"model":"kai-2","state":{},"questions":{}}"#,
+        )
+        .await;
+        assert_eq!(r3.status, 200);
+        let doc3: Value = serde_json::from_slice(&r3.body).unwrap();
+        assert_eq!(doc3["backend"], "legacy-8082");
+        assert_eq!(eng501_hits.load(Ordering::SeqCst), 1);
+
+        let (_, val3) = kai2_decide_one_with_ports(
+            eng501_port,
+            leg_port,
+            json!({"prompt": "hello"}),
+            json!({"ok": {"type": "noul"}}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(val3["backend"], "legacy-8082");
+        assert_eq!(eng501_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(leg_hits.load(Ordering::SeqCst), 4);
     }
     /// A mock `/v1/decisions` that answers 200 and keeps every request body it was sent.
     async fn spawn_recording_decisions_server(
