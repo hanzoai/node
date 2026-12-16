@@ -7,6 +7,8 @@
 
 #[cfg(test)]
 mod bft_tests;
+#[cfg(test)]
+mod chaos_tests;
 pub mod backend;
 pub mod cluster;
 pub mod etcd_proto;

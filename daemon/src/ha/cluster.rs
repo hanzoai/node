@@ -557,6 +557,8 @@ pub struct QuasarBackend {
     transport: Arc<ZapTransport>,
     state: StdRwLock<ClusterState>,
     write_mu: AsyncMutex<()>,
+    /// Revisions this node has proposed and not yet committed locally.
+    inflight: StdMutex<Option<(i64, i64)>>,
     sync_mu: AsyncMutex<()>,
     probe_mu: AsyncMutex<()>,
     peer_rep_sem: HashMap<String, Arc<Semaphore>>,
@@ -637,6 +639,7 @@ impl QuasarBackend {
                 writer_synced_term: 0,
             }),
             write_mu: AsyncMutex::new(()),
+            inflight: StdMutex::new(None),
             sync_mu: AsyncMutex::new(()),
             probe_mu: AsyncMutex::new(()),
             peer_rep_sem,
@@ -747,6 +750,26 @@ impl QuasarBackend {
             .unwrap_or_default();
         let has_quorum = ids.len() >= self.cfg.quorum;
         (has_quorum, writer_id, writer_addr, st.term, ids)
+    }
+
+    /// The next term this node may claim above `seen`. Terms are partitioned
+    /// by member: a node only ever claims a term congruent to its own index
+    /// modulo the member count. Two writers therefore never share a term, so
+    /// two entries for one revision always differ in term and a replica keeps
+    /// exactly one of them (see `MvccStore::conflicts_with_log`).
+    fn next_term(&self, seen: u64) -> u64 {
+        let mut ids: Vec<&str> = self.cfg.peers.iter().map(|p| p.id.as_str()).collect();
+        if !ids.contains(&self.cfg.node_id.as_str()) {
+            ids.push(self.cfg.node_id.as_str());
+        }
+        ids.sort_unstable();
+        let n = ids.len() as u64;
+        let idx = ids
+            .iter()
+            .position(|i| *i == self.cfg.node_id)
+            .unwrap_or(0) as u64;
+        let t = seen + 1;
+        t + (idx + n - t % n) % n
     }
 
     fn is_peer_alive(&self, id: &str) -> bool {
@@ -998,7 +1021,7 @@ impl QuasarBackend {
                 );
                 st.current_writer = new_writer.clone();
                 if new_writer == self.cfg.node_id && alive_ids.len() >= self.cfg.quorum {
-                    st.term = max_term + 1;
+                    st.term = self.next_term(max_term);
                     self.store.set_term(st.term);
                     st.writer_synced_term = 0;
                     Some(st.term)
@@ -1200,7 +1223,7 @@ impl QuasarBackend {
         let new_term = {
             let mut st = self.state.write().unwrap();
             if max_term >= st.term {
-                st.term = max_term + 1;
+                st.term = self.next_term(max_term);
             } else if st.term == 0 {
                 st.term = 1;
             }
@@ -1290,9 +1313,28 @@ impl QuasarBackend {
                 .replicate_and_certify_bft(bft, term, prev_rev, prev_term, records)
                 .await;
         }
-        self.replicate_cft_records(term, prev_rev, prev_term, records.clone())
-            .await?;
-        self.store.commit_records_async(records).await
+        // Claim the revisions before any replica can acknowledge them. Until
+        // this node has committed them locally, an append from another writer
+        // for the same revisions is refused (see `handle_append`): otherwise
+        // this node could acknowledge a rival's entry, and then count its own
+        // entry toward a quorum it no longer holds, so that two writers are
+        // each acknowledged for one revision.
+        let range = records
+            .iter()
+            .filter(|r| r.rec_type == crate::ha::zap::MSG_LOG_ENTRY)
+            .fold(None, |acc: Option<(i64, i64)>, r| match acc {
+                None => Some((r.revision, r.revision)),
+                Some((lo, hi)) => Some((lo.min(r.revision), hi.max(r.revision))),
+            });
+        *self.inflight.lock().unwrap() = range;
+        let res = async {
+            self.replicate_cft_records(term, prev_rev, prev_term, records.clone())
+                .await?;
+            self.store.commit_records_async(records).await
+        }
+        .await;
+        *self.inflight.lock().unwrap() = None;
+        res
     }
 
     async fn replicate_and_certify_bft(
@@ -1663,54 +1705,89 @@ impl QuasarBackend {
         (rr.ok, 0)
     }
 
+    /// Majority read barrier. A read is served only after a quorum (this node
+    /// plus `quorum - 1` peers) has answered, and only once the local store has
+    /// caught up to the highest revision any of them holds. Every acknowledged
+    /// write reached a quorum, so any quorum intersects it: a deposed or
+    /// partitioned writer cannot gather the answers and fails closed, and a
+    /// reader on any node sees every write acknowledged before the read began.
     async fn ensure_linearizable_read(self: &Arc<Self>) -> Result<(), BackendError> {
         if !self.cfg.is_clustered() {
             return Ok(());
         }
+        let needed = self.cfg.quorum.saturating_sub(1);
+        if needed == 0 {
+            return Ok(());
+        }
+        let remotes = self.cfg.remote_peers();
+        if remotes.len() < needed {
+            return Err(BackendError::NoLeader);
+        }
+        let timeout = self.cfg.rpc_timeout.min(Duration::from_secs(2));
         for _ in 0..4 {
-            let (mut has_quorum, mut writer_id, mut writer_addr, _, _) = self.cluster_role();
-            if !has_quorum {
-                self.probe_peers().await;
-                let r = self.cluster_role();
-                has_quorum = r.0;
-                writer_id = r.1;
-                writer_addr = r.2;
-                if !has_quorum {
-                    return Err(BackendError::NoLeader);
+            let (tx, mut rx) = mpsc::channel::<Option<(String, i64, u64)>>(remotes.len());
+            for peer in remotes.iter().cloned() {
+                let this = Arc::clone(self);
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let r = this
+                        .transport
+                        .call(&peer.addr, MSG_READ_INDEX_REQ, Vec::new(), timeout)
+                        .await;
+                    let ans = match r {
+                        Ok(f) if f.msg_type == MSG_READ_INDEX_RESP => {
+                            decode_read_index_resp(&f.payload)
+                                .ok()
+                                .filter(|resp| resp.ok)
+                                .map(|resp| (peer.addr.clone(), resp.revision, resp.term))
+                        }
+                        _ => None,
+                    };
+                    let _ = tx.send(ans).await;
+                });
+            }
+            drop(tx);
+            let mut acks = 0usize;
+            let mut best: Option<(String, i64)> = None;
+            let mut max_term = 0u64;
+            while let Some(ans) = rx.recv().await {
+                if let Some((addr, rev, term)) = ans {
+                    acks += 1;
+                    max_term = max_term.max(term);
+                    if best.as_ref().is_none_or(|(_, r)| rev > *r) {
+                        best = Some((addr, rev));
+                    }
+                    if acks >= needed {
+                        break;
+                    }
                 }
             }
-            if writer_id == self.cfg.node_id {
+            if acks >= needed {
+                if max_term > 0 {
+                    let raised = {
+                        let mut st = self.state.write().unwrap();
+                        if max_term > st.term {
+                            st.term = max_term;
+                            self.store.set_term(max_term);
+                            st.writer_synced_term = 0;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if raised {
+                        let _ = self.persist_bft_term_if_needed(max_term).await;
+                    }
+                }
+                if let Some((addr, rev)) = best {
+                    if rev > self.store.current_revision() {
+                        self.catch_up_from(&addr, rev, false).await?;
+                    }
+                }
                 return Ok(());
             }
-            match self
-                .transport
-                .call(
-                    &writer_addr,
-                    MSG_READ_INDEX_REQ,
-                    Vec::new(),
-                    self.cfg.rpc_timeout,
-                )
-                .await
-            {
-                Ok(frame) if frame.msg_type == MSG_READ_INDEX_RESP => {
-                    let resp = decode_read_index_resp(&frame.payload)
-                        .map_err(|e| BackendError::Internal(format!("decode read_index: {e}")))?;
-                    if !resp.ok {
-                        tokio::time::sleep(self.cfg.heartbeat_interval / 2).await;
-                        self.probe_peers().await;
-                        continue;
-                    }
-                    if resp.revision > self.store.current_revision() {
-                        self.catch_up_from(&writer_addr, resp.revision, false)
-                            .await?;
-                    }
-                    return Ok(());
-                }
-                _ => {
-                    tokio::time::sleep(self.cfg.heartbeat_interval / 2).await;
-                    self.probe_peers().await;
-                }
-            }
+            tokio::time::sleep(self.cfg.heartbeat_interval / 2).await;
+            self.probe_peers().await;
         }
         Err(BackendError::NoLeader)
     }
@@ -2648,6 +2725,29 @@ impl QuasarBackend {
             };
         }
 
+        let rival = match *self.inflight.lock().unwrap() {
+            Some((lo, hi)) => {
+                req.writer_id != self.cfg.node_id
+                    && req.records.iter().any(|r| {
+                        r.rec_type == crate::ha::zap::MSG_LOG_ENTRY && r.revision >= lo && r.revision <= hi
+                    })
+            }
+            None => false,
+        };
+        if rival || self.store.conflicts_with_log(&req.records) {
+            return ZapFrame {
+                msg_type: MSG_APPEND_RESP,
+                flags: 0,
+                req_id: 0,
+                payload: encode_append_resp(&AppendResp {
+                    term: local_term,
+                    revision: local_rev,
+                    err_msg: "append conflicts with a committed entry".into(),
+                    ..Default::default()
+                }),
+            };
+        }
+
         if let Err(e) = self.store.commit_records_async(req.records).await {
             return ZapFrame {
                 msg_type: MSG_APPEND_RESP,
@@ -2725,6 +2825,25 @@ impl QuasarBackend {
         };
 
         let _sync_guard = self.sync_mu.lock().await;
+        // A pushed snapshot may only move this replica forward. One that is
+        // behind, or that forks at the same revision, comes from a writer that
+        // lacks entries this replica holds; installing it would erase them.
+        let (_, held_rev, held_term, _) = self.store.meta();
+        if snap.current_revision < held_rev
+            || (snap.current_revision == held_rev && held_rev > 0 && snap.last_entry_term != held_term)
+        {
+            return ZapFrame {
+                msg_type: MSG_APPEND_RESP,
+                flags: 0,
+                req_id: 0,
+                payload: encode_append_resp(&AppendResp {
+                    term: local_term,
+                    revision: held_rev,
+                    err_msg: "snapshot would erase committed entries".into(),
+                    ..Default::default()
+                }),
+            };
+        }
         if let Err(e) = self.store.install_snapshot_async(snap).await {
             return ZapFrame {
                 msg_type: MSG_APPEND_RESP,
@@ -2780,21 +2899,10 @@ impl QuasarBackend {
         }
     }
 
+    /// Answers a read barrier with this node's term and revision. Any member
+    /// answers; the asker needs a quorum of answers, not a particular writer.
     fn handle_read_index(&self) -> ZapFrame {
-        let (has_quorum, writer_id, _, term, _) = self.cluster_role();
-        if !has_quorum || writer_id != self.cfg.node_id {
-            return ZapFrame {
-                msg_type: MSG_READ_INDEX_RESP,
-                flags: 0,
-                req_id: 0,
-                payload: encode_read_index_resp(&ReadIndexResp {
-                    ok: false,
-                    term,
-                    revision: 0,
-                    writer_id,
-                }),
-            };
-        }
+        let (_, writer_id, _, term, _) = self.cluster_role();
         ZapFrame {
             msg_type: MSG_READ_INDEX_RESP,
             flags: 0,
