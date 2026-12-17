@@ -18,8 +18,6 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Compile the Hanzo validator (`hanzo-chain` / `lux-node`) directly into the single `hanzod` binary.
-embedded-chain = ["dep:hanzo-chain"]
 # Compile `hanzo-engine` (`hanzo-cli` / `hanzo-server-core`) directly into the single `hanzod` binary
 # so inference runs in-process without needing an external `hanzo-engine` binary.
 embedded-engine = ["dep:hanzo-cli"]
@@ -45,9 +43,9 @@ dev-core = { git = "https://github.com/hanzoai/dev", rev = "9ea2907922e202a675b2
 dev-orchestrator = { git = "https://github.com/hanzoai/dev", rev = "9ea2907922e202a675b2b05ae2cb0515f19d84de" }
 # Persistent event-sourced SQLite store for native Dev sessions, snapshots, and action ledger.
 rusqlite = { version = "0.32", features = ["bundled"] }
-# The /v1/chain route, opt-in custody of hanzo-chain (or embedded self-exec when `embedded-chain` is enabled).
+# The /v1/chain route: embedded unified 9-chain validator (`hanzo-chain` / `lux-node`) plus `steward` custody.
 steward = { path = "../chain/steward" }
-hanzo-chain = { path = "../chain", optional = true }
+hanzo-chain = { path = "../chain" }
 # In-process Hanzo inference engine (opt-in via `--features embedded-engine*`).
 hanzo-cli = { git = "https://github.com/hanzoai/engine", rev = "ad41347e4b985716f717edfeb20e4fa5b14473b9", optional = true }
 # ZAP-HTTP frames and the router envelope.

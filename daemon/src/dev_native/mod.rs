@@ -314,7 +314,7 @@ impl DevNative {
             "active_sessions": active,
             "active_turns": self.active_turns(),
             "external_worker": external_worker_running,
-            "embedded_chain": cfg!(feature = "embedded-chain"),
+            "embedded_chain": true,
             "engine_port": self.engine.as_ref().and_then(|e| e.port()),
             "sqlite_path": self.db_path.display().to_string(),
         })

@@ -1218,7 +1218,7 @@ fn build_compute_heartbeat_payload(
             "inference": true,
             "tasks_worker": true,
             "s3_storage": true,
-            "chain_validator": cfg!(feature = "embedded-chain"),
+            "chain_validator": true,
         },
         "hardware": hw,
         "timestamp": now_unix(),

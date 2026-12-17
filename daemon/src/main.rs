@@ -6,7 +6,7 @@
 //! One Rust binary for:
 //! - Local app & native Rust Dev runtime (`/v1/dev`, SQLite + `dev-core` + `dev-orchestrator`)
 //! - Local inference (`/v1/ai`, `/v1/ai/catalog` — Metal offline from shared HF cache)
-//! - Opt-in blockchain validator (`/v1/chain`, embedded via `--features embedded-chain` or steward)
+//! - Embedded blockchain validator (`/v1/chain` + `HANZOD_MODE=chain` self-exec)
 //! - Local cloud host (`/v1/*`) & outbound WebTransport/ZAP relay (`link.rs`)
 //! - Shared machine identity (`/v1/iam` via `hanzo-identity`) & platform/node status (`/v1/platform/health`, `/v1/node/*`)
 //!
@@ -80,7 +80,7 @@ use zaphttp as zap;
 /// names the issuer and keys; `signin_origin` in `hanzod.json` overrides this.
 const SIGNIN_ORIGIN: &str = "https://hanzo.ai";
 
-/// Where `hanzo-chain` releases are published when built without `embedded-chain`.
+/// Fallback release URL passed to `steward` for standalone `hanzo-chain` downloads.
 const CHAIN_RELEASES: &str = "https://github.com/hanzoai/node/releases/download";
 
 fn config() -> serde_json::Value {
@@ -95,33 +95,20 @@ fn main() -> ExitCode {
 
     // Self-exec chain mode invoked by Steward (preserves clean argv for `lux-node`).
     if std::env::var("HANZOD_MODE").as_deref() == Ok("chain") {
-        #[cfg(feature = "embedded-chain")]
-        {
-            return hanzo_chain::run_brand_id(active_brand.id());
-        }
-        #[cfg(not(feature = "embedded-chain"))]
-        {
-            eprintln!("{}: built without embedded-chain feature", active_brand.daemon_name());
-            return ExitCode::from(2);
-        }
+        return hanzo_chain::run_brand_id(active_brand.id());
     }
 
     let arg1 = std::env::args().nth(1);
     match arg1.as_deref() {
         Some("--version") | Some("-V") | Some("version") => {
             println!(
-                "{} {} (brand={} dev={} harness={}/{} chain={} engine={})",
+                "{} {} (brand={} dev={} harness={}/{} chain=embedded engine={})",
                 active_brand.daemon_name(),
                 env!("CARGO_PKG_VERSION"),
                 active_brand.id(),
                 dev_native::HARNESS_NAME,
                 dev_native::HARNESS_NAME,
                 dev_native::HARNESS_VERSION,
-                if cfg!(feature = "embedded-chain") {
-                    "embedded"
-                } else {
-                    "steward"
-                },
                 if cfg!(feature = "embedded-engine") {
                     "embedded"
                 } else {
@@ -131,35 +118,27 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("chain") => {
-            #[cfg(feature = "embedded-chain")]
-            {
-                // Re-exec self with HANZOD_MODE=chain and stripped "chain" subcommand
-                // so `lux_node::run` parses standard validator flags cleanly.
-                let exe = match std::env::current_exe() {
-                    Ok(e) => e,
-                    Err(e) => {
-                        eprintln!("hanzod chain: {e}");
-                        return ExitCode::from(1);
-                    }
-                };
-                let rest: Vec<String> = std::env::args().skip(2).collect();
-                let status = proc::bg_std_cmd(exe)
-                    .env("HANZOD_MODE", "chain")
-                    .args(rest)
-                    .status();
-                return match status {
-                    Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
-                    Err(e) => {
-                        eprintln!("hanzod chain: {e}");
-                        ExitCode::from(1)
-                    }
-                };
-            }
-            #[cfg(not(feature = "embedded-chain"))]
-            {
-                eprintln!("hanzod: chain subcommand requires `--features embedded-chain` (or use PUT /v1/chain)");
-                return ExitCode::from(2);
-            }
+            // Re-exec self with HANZOD_MODE=chain and stripped "chain" subcommand
+            // so `lux_node::run` parses standard validator flags cleanly.
+            let exe = match std::env::current_exe() {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("hanzod chain: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            let status = proc::bg_std_cmd(exe)
+                .env("HANZOD_MODE", "chain")
+                .args(rest)
+                .status();
+            return match status {
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("hanzod chain: {e}");
+                    ExitCode::from(1)
+                }
+            };
         }
         Some("queue") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
@@ -378,14 +357,12 @@ async fn run() -> std::io::Result<()> {
     let upstream: cloud::Upstream = Arc::new(std::sync::Mutex::new(None));
     let home = dirs::home_dir().unwrap_or_default();
     let chain_pins = steward::Pins::parse(pins::COMPILED).map_err(std::io::Error::other)?;
-    #[allow(unused_mut)]
     let mut steward_inner = steward::Steward::new(
         home.join(".hanzod"),
         paths::bin(),
         CHAIN_RELEASES.into(),
         chain_pins,
     );
-    #[cfg(feature = "embedded-chain")]
     if let Ok(exe) = std::env::current_exe() {
         steward_inner = steward_inner.with_embedded_exe(exe);
     }
