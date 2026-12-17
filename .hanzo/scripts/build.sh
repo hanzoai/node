@@ -35,6 +35,7 @@ cargo build --release --locked -p hanzod --bin hanzod -p hanzo-chain --bin hanzo
 ver=$(./target/release/hanzod --version 2>&1)
 echo "hanzod --version: $ver"
 case "$ver" in *hanzod*) ;; *) echo "::error::hanzod --version lacks 'hanzod': $ver"; exit 1 ;; esac
+case "$ver" in *chain=embedded*) ;; *) echo "::error::hanzod --version lacks 'chain=embedded': $ver"; exit 1 ;; esac
 case "$ver" in *--committee*|*"no validators"*) echo "::error::hanzod is the legacy validator: $ver"; exit 1 ;; esac
 
 bash "$here/smoke.sh" ./target/release/hanzo-chain

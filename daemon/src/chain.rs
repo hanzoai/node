@@ -1,9 +1,9 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! `/v1/chain`: validator custody — either in-process unified 9-chain
-//! [`EmbeddedMultiChain`] (when compiled with `--features embedded-chain` and
-//! configured via `HANZO_CHAIN_*`) or opt-in `steward` custody.
+//! `/v1/chain`: validator custody — in-process unified 9-chain
+//! [`EmbeddedMultiChain`] (when configured via `HANZO_CHAIN_*`) or opt-in
+//! `steward` custody.
 
 use crate::brand::Brand;
 use crate::ledger::Ledger;
@@ -27,7 +27,6 @@ pub const DEFAULT_MULTI_MESH: &str = "0.0.0.0:19640";
 
 /// Stack size for the embedded multi-chain coordinator thread (ML-DSA-65
 /// key/handshake operations exceed default 2 MiB stacks in debug builds).
-#[cfg(feature = "embedded-chain")]
 const CHAIN_THREAD_STACK: usize = 8 << 20;
 
 /// Configuration parsed from `HANZO_CHAIN_*` environment variables for the
@@ -173,7 +172,6 @@ impl EmbeddedMultiConfig {
 #[derive(Debug)]
 enum EmbeddedState {
     Starting,
-    #[cfg(feature = "embedded-chain")]
     Running(Arc<hanzo_chain::MultiMetrics>),
     Stopped,
     Error(String),
@@ -213,113 +211,99 @@ impl EmbeddedMultiChain {
             }
         };
 
-        #[cfg(not(feature = "embedded-chain"))]
-        {
-            eprintln!(
-                "{}: HANZO_CHAIN_* configured (data={}), but binary was built without `--features embedded-chain`",
-                brand.daemon_name(),
-                cfg.data.display()
-            );
-            let _ = running;
-            None
-        }
+        let state = Arc::new(RwLock::new(EmbeddedState::Starting));
+        let bg_state = state.clone();
+        let bg_running = running.clone();
+        let bg_cfg = cfg.clone();
 
-        #[cfg(feature = "embedded-chain")]
-        {
-            let state = Arc::new(RwLock::new(EmbeddedState::Starting));
-            let bg_state = state.clone();
-            let bg_running = running.clone();
-            let bg_cfg = cfg.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("embedded-9chain".into())
+            .stack_size(CHAIN_THREAD_STACK)
+            .spawn(move || {
+                let spec = match brand {
+                    Brand::Hanzo => &hanzo_chain::HANZO,
+                    Brand::Zoo => &hanzo_chain::ZOO,
+                    Brand::Lux => &hanzo_chain::LUX,
+                };
+                let mut flags = hanzo_chain::Flags::default();
+                flags.multi = true;
+                flags.brands = bg_cfg.brands.clone();
+                flags.networks = bg_cfg.networks.clone();
+                flags.data = Some(bg_cfg.data.clone());
+                flags.committee = bg_cfg.committee.clone();
+                flags.committee_dir = bg_cfg.committee_dir.clone();
+                flags.peers = bg_cfg.peers.clone();
+                flags.rpc = Some(bg_cfg.rpc);
+                flags.mesh = Some(bg_cfg.mesh);
+                flags.produce = bg_cfg.produce_ms.map(Duration::from_millis);
+                flags.archive = bg_cfg.archive.clone();
 
-            let spawn_res = std::thread::Builder::new()
-                .name("embedded-9chain".into())
-                .stack_size(CHAIN_THREAD_STACK)
-                .spawn(move || {
-                    let spec = match brand {
-                        Brand::Hanzo => &hanzo_chain::HANZO,
-                        Brand::Zoo => &hanzo_chain::ZOO,
-                        Brand::Lux => &hanzo_chain::LUX,
-                    };
-                    let mut flags = hanzo_chain::Flags::default();
-                    flags.multi = true;
-                    flags.brands = bg_cfg.brands.clone();
-                    flags.networks = bg_cfg.networks.clone();
-                    flags.data = Some(bg_cfg.data.clone());
-                    flags.committee = bg_cfg.committee.clone();
-                    flags.committee_dir = bg_cfg.committee_dir.clone();
-                    flags.peers = bg_cfg.peers.clone();
-                    flags.rpc = Some(bg_cfg.rpc);
-                    flags.mesh = Some(bg_cfg.mesh);
-                    flags.produce = bg_cfg.produce_ms.map(Duration::from_millis);
-                    flags.archive = bg_cfg.archive.clone();
+                eprintln!(
+                    "{}: starting embedded 9-chain validator (data={} rpc={} mesh={} peers={})",
+                    brand.daemon_name(),
+                    bg_cfg.data.display(),
+                    bg_cfg.rpc,
+                    bg_cfg.mesh,
+                    bg_cfg.peers.len()
+                );
 
-                    eprintln!(
-                        "{}: starting embedded 9-chain validator (data={} rpc={} mesh={} peers={})",
-                        brand.daemon_name(),
-                        bg_cfg.data.display(),
-                        bg_cfg.rpc,
-                        bg_cfg.mesh,
-                        bg_cfg.peers.len()
-                    );
-
-                    match hanzo_chain::MultiNode::start(spec, flags) {
-                        Ok(node) => {
-                            let metrics = node.metrics();
-                            if let Ok(mut w) = bg_state.write() {
-                                *w = EmbeddedState::Running(metrics);
-                            }
-                            match node.run(&bg_running) {
-                                Ok(()) => {
-                                    if let Ok(mut w) = bg_state.write() {
-                                        *w = EmbeddedState::Stopped;
-                                    }
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "{}: embedded 9-chain validator exited with error: {e}",
-                                        brand.daemon_name()
-                                    );
-                                    if let Ok(mut w) = bg_state.write() {
-                                        *w = EmbeddedState::Error(e);
-                                    }
-                                }
-                            }
+                match hanzo_chain::MultiNode::start(spec, flags) {
+                    Ok(node) => {
+                        let metrics = node.metrics();
+                        if let Ok(mut w) = bg_state.write() {
+                            *w = EmbeddedState::Running(metrics);
                         }
-                        Err(e) => {
-                            eprintln!(
-                                "{}: embedded 9-chain validator failed to start: {e}",
-                                brand.daemon_name()
-                            );
-                            if let Ok(mut w) = bg_state.write() {
-                                *w = EmbeddedState::Error(e);
+                        match node.run(&bg_running) {
+                            Ok(()) => {
+                                if let Ok(mut w) = bg_state.write() {
+                                    *w = EmbeddedState::Stopped;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "{}: embedded 9-chain validator exited with error: {e}",
+                                    brand.daemon_name()
+                                );
+                                if let Ok(mut w) = bg_state.write() {
+                                    *w = EmbeddedState::Error(e);
+                                }
                             }
                         }
                     }
-                });
-
-            let handle = match spawn_res {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!(
-                        "{}: failed to spawn embedded 9-chain thread: {e}",
-                        brand.daemon_name()
-                    );
-                    return None;
+                    Err(e) => {
+                        eprintln!(
+                            "{}: embedded 9-chain validator failed to start: {e}",
+                            brand.daemon_name()
+                        );
+                        if let Ok(mut w) = bg_state.write() {
+                            *w = EmbeddedState::Error(e);
+                        }
+                    }
                 }
-            };
-
-            let emb = Arc::new(Self {
-                brand,
-                config: cfg,
-                running,
-                state,
-                thread: Mutex::new(Some(handle)),
             });
-            if let Ok(mut g) = active_cell().write() {
-                *g = Some(emb.clone());
+
+        let handle = match spawn_res {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!(
+                    "{}: failed to spawn embedded 9-chain thread: {e}",
+                    brand.daemon_name()
+                );
+                return None;
             }
-            Some(emb)
+        };
+
+        let emb = Arc::new(Self {
+            brand,
+            config: cfg,
+            running,
+            state,
+            thread: Mutex::new(Some(handle)),
+        });
+        if let Ok(mut g) = active_cell().write() {
+            *g = Some(emb.clone());
         }
+        Some(emb)
     }
 
     /// Signal clean shutdown and wait for the in-process validator thread to exit.
@@ -345,7 +329,6 @@ impl EmbeddedMultiChain {
             EmbeddedState::Starting => {
                 format!("Validator: starting (RPC :{})", self.config.rpc.port())
             }
-            #[cfg(feature = "embedded-chain")]
             EmbeddedState::Running(m) => {
                 let connected = m.total_peers_connected();
                 let expected = m.total_peers_expected();
@@ -375,7 +358,6 @@ impl EmbeddedMultiChain {
                 "mesh": self.config.mesh.to_string(),
                 "data": self.config.data.display().to_string(),
             }),
-            #[cfg(feature = "embedded-chain")]
             Some(EmbeddedState::Running(m)) => {
                 let chains: Vec<Value> = m
                     .slots

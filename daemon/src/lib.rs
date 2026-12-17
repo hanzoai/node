@@ -144,14 +144,12 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         return;
                     }
                 };
-                #[allow(unused_mut)]
                 let mut steward_inner = steward::Steward::new(
                     data.join("chain"),
                     paths::bin(),
                     CHAIN_RELEASES.into(),
                     chain_pins,
                 );
-                #[cfg(feature = "embedded-chain")]
                 if let Ok(exe) = std::env::current_exe() {
                     steward_inner = steward_inner.with_embedded_exe(exe);
                 }
@@ -395,7 +393,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "universe": "reconciler",
             "operator": "native",
             "cluster": "k3s-orchestrator",
-            "chain": if cfg!(feature = "embedded-chain") { "embedded" } else { "steward" },
+            "chain": "embedded",
             "engine": "managed",
             "cloud": true,
             "apps": "dir+zip+mcp",

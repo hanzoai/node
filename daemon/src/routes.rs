@@ -416,7 +416,7 @@ impl Subsystem for Hanzod {
                         "universe": "reconciler",
                         "operator": "native",
                         "cluster": "k3s-orchestrator",
-                        "chain": if cfg!(feature = "embedded-chain") { "embedded" } else { "steward" },
+                        "chain": "embedded",
                         "ai": "managed",
                         "confidential_compute": tee.tier,
                         "cloud": true,
