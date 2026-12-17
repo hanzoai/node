@@ -12,7 +12,7 @@
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, PeerInfo, QuasarBackend, QuasarConfig};
 use crate::ha::keeper_adapter::{
-    CreateMode, KeeperAdapter, KeeperError, KeeperOp, KeeperOpResult, ManifestPartCommitment,
+    Acl, CreateMode, KeeperAdapter, KeeperError, KeeperOp, KeeperOpResult, ManifestPartCommitment,
     WatchEventType,
 };
 use crate::ha::quasar_bft::{
@@ -1040,6 +1040,7 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
                     path: "/clickhouse/never-created".into(),
                     data: b"nope".to_vec(),
                     mode: CreateMode::Persistent,
+                    acls: vec![Acl::world_anyone_all()],
                 },
                 KeeperOp::CheckVersion {
                     path: "/clickhouse".into(),
@@ -1081,6 +1082,7 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
                     path: "/clickhouse/manifest".into(),
                     data: manifest_bytes.clone(),
                     mode: CreateMode::Persistent,
+                    acls: vec![Acl::world_anyone_all()],
                 },
                 KeeperOp::Set {
                     path: "/clickhouse".into(),

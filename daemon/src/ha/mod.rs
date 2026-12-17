@@ -27,8 +27,10 @@ pub mod zap;
 
 use crate::ha::backend::{BackendKind, BackendStatus, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend};
-use crate::ha::keeper_adapter::KeeperAdapter;
-use crate::ha::keeper_server::{KeeperServer, KeeperServerHandle};
+use crate::ha::keeper_adapter::{parse_digest_users, KeeperAdapter, KeeperAuthConfig};
+use crate::ha::keeper_server::{
+    KeeperServer, KeeperServerConfig, KeeperServerHandle, KeeperTlsConfig,
+};
 use crate::ha::kine::{KineAdapter, KineServerHandle};
 use crate::ha::lease_coordinator::{LeaseCoordinatorConfig, LeaseCoordinatorHandle};
 use crate::ha::state_ledger::StateLedger;
@@ -60,6 +62,15 @@ pub struct HaConfig {
     /// (e.g. `0.0.0.0:9181` or shadow `127.0.0.1:9182`), served directly over
     /// the same shared Quasar `StorageBackend` (zero NuRaft, zero 2nd committee).
     pub keeper_listen: Option<String>,
+    /// Configured `digest` users (`HANZO_KEEPER_DIGEST_USERS`: `user:digest,...`).
+    pub keeper_digest_users: HashMap<String, String>,
+    /// Optional Hanzo IAM OIDC origin URL (`HANZO_KEEPER_IAM_ORIGIN`) for `iam`/`bearer` auth.
+    pub keeper_iam_origin: Option<String>,
+    /// Strict default-deny ACL mode (`HANZO_KEEPER_REQUIRE_AUTH`). Defaults to `true`
+    /// whenever digest users or IAM verification are configured.
+    pub keeper_require_auth: bool,
+    /// Optional or mandatory TLS 1.3 mTLS config for the Keeper TCP listener.
+    pub keeper_tls: KeeperTlsConfig,
     pub data_dir: PathBuf,
     pub quasar_listen: String,
     pub quasar_advertise: String,
@@ -181,6 +192,8 @@ impl HaConfig {
                 "node_id": cfg.node_id,
                 "endpoint": cfg.client_endpoint(),
                 "keeper_listen": cfg.keeper_listen,
+                "keeper_tls_mtls": cfg.keeper_tls.is_enabled(),
+                "keeper_require_auth": cfg.keeper_require_auth,
                 "sync_writes": cfg.client_endpoint().contains("sync=true"),
                 "writer_domains": domains,
             }),
@@ -328,6 +341,76 @@ impl HaConfig {
         )
         .filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"));
 
+        let mut keeper_config_errors: Vec<String> = Vec::new();
+        let keeper_digest_users = match str_opt(
+            &["HANZO_KEEPER_DIGEST_USERS", "HANZO_HA_KEEPER_DIGEST_USERS"],
+            "keeper_digest_users",
+        ) {
+            Some(raw) => match parse_digest_users(&raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    keeper_config_errors.push(e);
+                    HashMap::new()
+                }
+            },
+            None => HashMap::new(),
+        };
+        let keeper_iam_origin = str_opt(
+            &["HANZO_KEEPER_IAM_ORIGIN", "HANZO_HA_KEEPER_IAM_ORIGIN"],
+            "keeper_iam_origin",
+        );
+        let keeper_require_auth = str_opt(
+            &["HANZO_KEEPER_REQUIRE_AUTH", "HANZO_HA_KEEPER_REQUIRE_AUTH"],
+            "keeper_require_auth",
+        )
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or_else(|| {
+            json_cfg
+                .get("keeper_require_auth")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!keeper_digest_users.is_empty() || keeper_iam_origin.is_some())
+        });
+        let keeper_require_tls = str_opt(
+            &["HANZO_KEEPER_REQUIRE_TLS", "HANZO_HA_KEEPER_REQUIRE_TLS"],
+            "keeper_require_tls",
+        )
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or_else(|| {
+            json_cfg
+                .get("keeper_require_tls")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
+        let keeper_tls = KeeperTlsConfig {
+            cert_path: str_opt(
+                &["HANZO_KEEPER_TLS_CERT", "HANZO_HA_KEEPER_TLS_CERT"],
+                "keeper_tls_cert",
+            )
+            .map(PathBuf::from),
+            key_path: str_opt(
+                &["HANZO_KEEPER_TLS_KEY", "HANZO_HA_KEEPER_TLS_KEY"],
+                "keeper_tls_key",
+            )
+            .map(PathBuf::from),
+            ca_path: str_opt(
+                &["HANZO_KEEPER_TLS_CA", "HANZO_HA_KEEPER_TLS_CA"],
+                "keeper_tls_ca",
+            )
+            .map(PathBuf::from),
+            require_tls: keeper_require_tls,
+        };
+        if keeper_listen.is_some() && keeper_tls.is_enabled() {
+            if keeper_tls.cert_path.is_none()
+                || keeper_tls.key_path.is_none()
+                || keeper_tls.ca_path.is_none()
+            {
+                keeper_config_errors.push(
+                    "keeper mTLS requires HANZO_KEEPER_TLS_CERT, HANZO_KEEPER_TLS_KEY, and HANZO_KEEPER_TLS_CA"
+                        .into(),
+                );
+            }
+        }
+
         let data_dir = str_opt(&["HANZO_HA_DATA_DIR"], "data_dir")
             .map(PathBuf::from)
             .unwrap_or_else(|| paths::data().join("ha"));
@@ -410,6 +493,12 @@ impl HaConfig {
         };
 
         let mut config_error = retired_settings_error(root, env.keys().map(String::as_str));
+        for ke in keeper_config_errors {
+            config_error = Some(match config_error {
+                Some(prev) => format!("{prev}; {ke}"),
+                None => ke,
+            });
+        }
         let members: Vec<String> = peers
             .split(',')
             .filter_map(|p| p.split('@').next())
@@ -436,6 +525,10 @@ impl HaConfig {
             listen_addr,
             metrics_addr,
             keeper_listen,
+            keeper_digest_users,
+            keeper_iam_origin,
+            keeper_require_auth,
+            keeper_tls,
             data_dir,
             quasar_listen,
             quasar_advertise,
@@ -525,7 +618,7 @@ pub struct Ha {
     mode: StdMutex<String>,
     last_error: StdMutex<Option<String>>,
     backend_ref: StdMutex<Option<Arc<dyn StorageBackend>>>,
-    keeper_ref: StdMutex<Option<(SocketAddr, Arc<KeeperAdapter>)>>,
+    keeper_ref: StdMutex<Option<(SocketAddr, bool, Arc<KeeperAdapter>)>>,
     coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
     runtime: AsyncMutex<Option<RunningHa>>,
 }
@@ -639,6 +732,16 @@ impl Ha {
         let listen_addr = self.cfg.listen_addr.clone();
         let metrics_addr = self.cfg.metrics_addr.clone();
         let keeper_listen = self.cfg.keeper_listen.clone();
+        let keeper_auth = KeeperAuthConfig {
+            digest_users: self.cfg.keeper_digest_users.clone(),
+            iam_verifier: self
+                .cfg
+                .keeper_iam_origin
+                .clone()
+                .map(|origin| Arc::new(crate::auth::Verifier::new(origin))),
+            require_auth: self.cfg.keeper_require_auth,
+        };
+        let keeper_tls = self.cfg.keeper_tls.clone();
 
         let boot_res: Result<
             (
@@ -664,15 +767,22 @@ impl Ha {
                     }
                 };
                 let keeper_server = if let Some(kaddr) = keeper_listen {
-                    let kadapter = match KeeperAdapter::start(Arc::clone(&backend)).await {
-                        Ok(k) => k,
-                        Err(e) => {
-                            server.stop().await;
-                            backend.stop().await;
-                            return Err(format!("lp0400 keeper adapter: {e}"));
-                        }
+                    let kadapter =
+                        match KeeperAdapter::start_with_auth(Arc::clone(&backend), keeper_auth)
+                            .await
+                        {
+                            Ok(k) => k,
+                            Err(e) => {
+                                server.stop().await;
+                                backend.stop().await;
+                                return Err(format!("lp0400 keeper adapter: {e}"));
+                            }
+                        };
+                    let kcfg = KeeperServerConfig {
+                        tls: keeper_tls,
+                        ..Default::default()
                     };
-                    match KeeperServer::serve(kadapter, &kaddr).await {
+                    match KeeperServer::serve_with_config(kadapter, &kaddr, kcfg).await {
                         Ok(kh) => Some(kh),
                         Err(e) => {
                             server.stop().await;
@@ -713,7 +823,7 @@ impl Ha {
 
         *self.keeper_ref.lock().unwrap() = keeper_server
             .as_ref()
-            .map(|ks| (ks.listen_addr, Arc::clone(ks.adapter())));
+            .map(|ks| (ks.listen_addr, ks.tls_enabled, Arc::clone(ks.adapter())));
         *self.backend_ref.lock().unwrap() = Some(Arc::clone(&backend));
         *rt = Some(RunningHa {
             backend,
@@ -892,12 +1002,14 @@ impl Ha {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map(|(addr, kadapter)| {
+                .map(|(addr, tls_mtls, kadapter)| {
                     json!({
                         "running": true,
                         "listen": addr.to_string(),
                         "protocol": "lp0400-zookeeper-tcp",
                         "consensus": "quasar",
+                        "tls_mtls": *tls_mtls,
+                        "require_auth": kadapter.auth_config().require_auth,
                         "last_zxid": kadapter.last_committed_index(),
                         "active_watches": kadapter.watch_count(),
                     })
@@ -1387,6 +1499,10 @@ mod tests {
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
             keeper_listen: None,
+            keeper_digest_users: HashMap::new(),
+            keeper_iam_origin: None,
+            keeper_require_auth: false,
+            keeper_tls: KeeperTlsConfig::default(),
             data_dir: dir.path().to_path_buf(),
             quasar_listen: String::new(),
             quasar_advertise: String::new(),
@@ -2039,6 +2155,10 @@ mod tests {
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
             keeper_listen: None,
+            keeper_digest_users: HashMap::new(),
+            keeper_iam_origin: None,
+            keeper_require_auth: false,
+            keeper_tls: KeeperTlsConfig::default(),
             data_dir: dir.path().to_path_buf(),
             quasar_listen: format!("127.0.0.1:{quasar_port}"),
             quasar_advertise: format!("127.0.0.1:{quasar_port}"),
@@ -2310,5 +2430,19 @@ mod tests {
         s2.read_to_string(&mut out2).await.unwrap();
         assert_eq!(out2, "rw");
         ha2.stop_embedded().await;
+    }
+
+    #[test]
+    fn keeper_config_fails_closed_on_malformed_digest_or_missing_mtls_files() {
+        let mut bad_digest = HashMap::new();
+        bad_digest.insert("HANZO_KEEPER_DIGEST_USERS".into(), "alice:not-base64!!!".into());
+        let cfg = HaConfig::from_sources(&Value::Null, &bad_digest);
+        assert!(cfg.config_error.is_some());
+
+        let mut missing_tls = HashMap::new();
+        missing_tls.insert("HANZO_HA_KEEPER_LISTEN".into(), "127.0.0.1:9181".into());
+        missing_tls.insert("HANZO_KEEPER_REQUIRE_TLS".into(), "true".into());
+        let cfg2 = HaConfig::from_sources(&Value::Null, &missing_tls);
+        assert!(cfg2.config_error.is_some());
     }
 }
