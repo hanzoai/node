@@ -13,19 +13,23 @@
 
 use crate::ha::backend::BackendError;
 use crate::ha::keeper_adapter::{
-    CreateMode, KeeperAdapter, KeeperError, KeeperOp, KeeperOpResult, KeeperWatchEvent,
-    WatchEventType, WatchKind, ZNodeStat,
+    Acl, CreateMode, KeeperAdapter, KeeperError, KeeperOp, KeeperOpResult, KeeperWatchEvent,
+    WatchEventType, WatchKind, ZNodeStat, SESSION_PASSWORD_LEN,
 };
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{json, Value};
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
 
 // ── ZooKeeper / ClickHouse Keeper Wire Constants ─────────────────────────────
 
@@ -37,8 +41,10 @@ const KEEPER_PROTOCOL_VERSION_CONNECTION_REJECT: i32 = 42;
 
 const CLIENT_HANDSHAKE_LENGTH: i32 = 44;
 const CLIENT_HANDSHAKE_LENGTH_WITH_READONLY: i32 = 45;
+const CLIENT_HANDSHAKE_LENGTH_EMPTY_PASSWD: i32 = 28;
+const CLIENT_HANDSHAKE_LENGTH_EMPTY_PASSWD_WITH_READONLY: i32 = 29;
 const SERVER_HANDSHAKE_LENGTH: i32 = 36;
-const PASSWORD_LENGTH: usize = 16;
+const PASSWORD_LENGTH: usize = SESSION_PASSWORD_LEN;
 
 const WATCH_XID: i64 = -1;
 const PING_XID: i64 = -2;
@@ -85,11 +91,14 @@ const ZMARSHALLINGERROR: i32 = -5;
 const ZUNIMPLEMENTED: i32 = -6;
 const ZBADARGUMENTS: i32 = -8;
 const ZNONODE: i32 = -101;
+const ZNOAUTH: i32 = -102;
 const ZBADVERSION: i32 = -103;
 const ZNOCHILDRENFOREPHEMERALS: i32 = -108;
 const ZNODEEXISTS: i32 = -110;
 const ZNOTEMPTY: i32 = -111;
 const ZSESSIONEXPIRED: i32 = -112;
+const ZINVALIDACL: i32 = -114;
+const ZAUTHFAILED: i32 = -115;
 const ZNOWATCHER: i32 = -121;
 
 // ZooKeeper Watch Event / State constants (matching ClickHouse Coordination::Event / State)
@@ -99,17 +108,20 @@ const EVENT_CHANGED: i32 = 3;
 const EVENT_CHILD: i32 = 4;
 const STATE_CONNECTED: i32 = 3;
 
-// ZooKeeper ACL permission mask
-const ACL_ALL: i32 = 0x1F;
+#[cfg(test)]
+const ACL_ALL: i32 = crate::ha::keeper_adapter::ACL_PERM_ALL;
 
 fn keeper_err_to_zk(err: &KeeperError) -> i32 {
     match err {
         KeeperError::NoNode(_) => ZNONODE,
+        KeeperError::NoAuth(_) => ZNOAUTH,
         KeeperError::NodeExists(_) => ZNODEEXISTS,
         KeeperError::NotEmpty(_) => ZNOTEMPTY,
         KeeperError::BadVersion { .. } => ZBADVERSION,
         KeeperError::NoChildrenForEphemerals(_) => ZNOCHILDRENFOREPHEMERALS,
         KeeperError::SessionExpired(_) => ZSESSIONEXPIRED,
+        KeeperError::InvalidAcl(_) => ZINVALIDACL,
+        KeeperError::AuthFailed(_) => ZAUTHFAILED,
         KeeperError::BadArguments(_) => ZBADARGUMENTS,
         KeeperError::Backend(BackendError::NoLeader) => ZCONNECTIONLOSS,
         KeeperError::Backend(_) => ZSYSTEMERROR,
@@ -206,17 +218,22 @@ impl<'a> WireReader<'a> {
         Ok(out)
     }
 
-    fn skip_acls(&mut self) -> Result<(), i32> {
+    fn read_acls(&mut self) -> Result<Vec<Acl>, i32> {
         let count = self.read_i32()?;
+        if count == -1 {
+            return Ok(Vec::new());
+        }
         if count < 0 || count > 10_000 {
             return Err(ZMARSHALLINGERROR);
         }
+        let mut acls = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let _perms = self.read_i32()?;
-            let _scheme = self.read_bytes()?;
-            let _id = self.read_bytes()?;
+            let perms = self.read_i32()?;
+            let scheme = self.read_string()?;
+            let id = self.read_string()?;
+            acls.push(Acl { perms, scheme, id });
         }
-        Ok(())
+        Ok(acls)
     }
 }
 
@@ -277,11 +294,18 @@ impl WireWriter {
         self.write_i64(stat.pzxid);
     }
 
+    fn write_acls(&mut self, acls: &[Acl]) {
+        self.write_i32(acls.len() as i32);
+        for acl in acls {
+            self.write_i32(acl.perms);
+            self.write_string(&acl.scheme);
+            self.write_string(&acl.id);
+        }
+    }
+
+    #[cfg(test)]
     fn write_default_acl(&mut self) {
-        self.write_i32(1); // 1 ACL entry
-        self.write_i32(ACL_ALL);
-        self.write_string("world");
-        self.write_string("anyone");
+        self.write_acls(&[Acl::new(ACL_ALL, "world", "anyone")]);
     }
 
     fn into_framed(self) -> Vec<u8> {
@@ -329,6 +353,113 @@ fn parse_create_flags(flags: i32) -> Result<CreateMode, i32> {
     }
 }
 
+// ── TLS 1.3 mTLS & Server Config ─────────────────────────────────────────────
+
+/// Mutual TLS 1.3 configuration for peer authentication on the Keeper TCP listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeeperTlsConfig {
+    /// PEM-encoded server certificate chain (`HANZO_KEEPER_TLS_CERT`).
+    pub cert_path: Option<PathBuf>,
+    /// PEM-encoded server private key (`HANZO_KEEPER_TLS_KEY`).
+    pub key_path: Option<PathBuf>,
+    /// PEM-encoded CA certificate(s) used to verify client certificates (`HANZO_KEEPER_TLS_CA`).
+    pub ca_path: Option<PathBuf>,
+    /// Fail closed on startup if TLS 1.3 mTLS cannot be configured (`HANZO_KEEPER_REQUIRE_TLS`).
+    pub require_tls: bool,
+}
+
+impl KeeperTlsConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.require_tls
+            || self.cert_path.is_some()
+            || self.key_path.is_some()
+            || self.ca_path.is_some()
+    }
+
+    /// Validates TLS configuration and constructs a TLS 1.3-only mTLS [`TlsAcceptor`]
+    /// enforcing client certificate verification via `WebPkiClientVerifier`.
+    /// Returns `Ok(None)` only when `require_tls` is false and no TLS paths are configured.
+    pub fn build_acceptor(&self) -> Result<Option<TlsAcceptor>, String> {
+        if !self.is_enabled() {
+            return Ok(None);
+        }
+        let cert_path = self.cert_path.as_ref().ok_or_else(|| {
+            "keeper mTLS requires HANZO_KEEPER_TLS_CERT when TLS is enabled".to_string()
+        })?;
+        let key_path = self.key_path.as_ref().ok_or_else(|| {
+            "keeper mTLS requires HANZO_KEEPER_TLS_KEY when TLS is enabled".to_string()
+        })?;
+        let ca_path = self.ca_path.as_ref().ok_or_else(|| {
+            "keeper mTLS requires HANZO_KEEPER_TLS_CA when TLS is enabled".to_string()
+        })?;
+
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+            .map_err(|e| format!("keeper mTLS read cert {}: {e}", cert_path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("keeper mTLS parse cert {}: {e}", cert_path.display()))?;
+        if certs.is_empty() {
+            return Err(format!(
+                "keeper mTLS cert {} contains no certificates",
+                cert_path.display()
+            ));
+        }
+
+        let key = PrivateKeyDer::from_pem_file(key_path)
+            .map_err(|e| format!("keeper mTLS read key {}: {e}", key_path.display()))?;
+
+        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_path)
+            .map_err(|e| format!("keeper mTLS read CA {}: {e}", ca_path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("keeper mTLS parse CA {}: {e}", ca_path.display()))?;
+        if ca_certs.is_empty() {
+            return Err(format!(
+                "keeper mTLS CA {} contains no certificates",
+                ca_path.display()
+            ));
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        let (added, _) = roots.add_parsable_certificates(ca_certs);
+        if added == 0 {
+            return Err(format!(
+                "keeper mTLS CA {} yielded zero valid root certificates",
+                ca_path.display()
+            ));
+        }
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .map_err(|e| format!("keeper mTLS client verifier: {e}"))?;
+
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("keeper mTLS TLS 1.3 config: {e}"))?
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("keeper mTLS server cert/key mismatch: {e}"))?;
+
+        Ok(Some(TlsAcceptor::from(Arc::new(server_cfg))))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KeeperServerConfig {
+    pub reap_interval: Duration,
+    pub tls: KeeperTlsConfig,
+}
+
+impl Default for KeeperServerConfig {
+    fn default() -> Self {
+        Self {
+            reap_interval: Duration::from_secs(1),
+            tls: KeeperTlsConfig::default(),
+        }
+    }
+}
+
 // ── Server Metrics & Handle ──────────────────────────────────────────────────
 
 pub struct KeeperServerMetrics {
@@ -336,6 +467,7 @@ pub struct KeeperServerMetrics {
     pub total_requests: AtomicU64,
     pub total_watches_sent: AtomicU64,
     pub expired_sessions_reaped: AtomicU64,
+    pub rejected_tls_handshakes: AtomicU64,
 }
 
 impl KeeperServerMetrics {
@@ -345,12 +477,14 @@ impl KeeperServerMetrics {
             total_requests: AtomicU64::new(0),
             total_watches_sent: AtomicU64::new(0),
             expired_sessions_reaped: AtomicU64::new(0),
+            rejected_tls_handshakes: AtomicU64::new(0),
         }
     }
 }
 
 pub struct KeeperServerHandle {
     pub listen_addr: SocketAddr,
+    pub tls_enabled: bool,
     adapter: Arc<KeeperAdapter>,
     metrics: Arc<KeeperServerMetrics>,
     shutting_down: Arc<AtomicBool>,
@@ -372,6 +506,8 @@ impl KeeperServerHandle {
             "listen": self.listen_addr.to_string(),
             "protocol": "lp0400-zookeeper-tcp",
             "consensus": "quasar",
+            "tls_mtls": self.tls_enabled,
+            "require_auth": self.adapter.auth_config().require_auth,
             "has_quorum": bstat.has_quorum,
             "last_zxid": self.adapter.last_committed_index(),
             "active_connections": self.metrics.active_connections.load(Ordering::Relaxed),
@@ -379,6 +515,7 @@ impl KeeperServerHandle {
             "total_requests": self.metrics.total_requests.load(Ordering::Relaxed),
             "total_watches_sent": self.metrics.total_watches_sent.load(Ordering::Relaxed),
             "expired_sessions_reaped": self.metrics.expired_sessions_reaped.load(Ordering::Relaxed),
+            "rejected_tls_handshakes": self.metrics.rejected_tls_handshakes.load(Ordering::Relaxed),
         })
     }
 
@@ -423,18 +560,42 @@ async fn bind_reuseaddr(listen_addr: &str) -> Result<TcpListener, String> {
 impl KeeperServer {
     /// Starts the LP-0400 ZooKeeper/ClickHouse Keeper TCP server on `listen_addr`,
     /// backed by the shared Quasar [`KeeperAdapter`].
+    #[allow(dead_code)]
     pub async fn serve(
         adapter: Arc<KeeperAdapter>,
         listen_addr: &str,
     ) -> Result<KeeperServerHandle, String> {
-        Self::serve_with_reap_interval(adapter, listen_addr, Duration::from_secs(1)).await
+        Self::serve_with_config(adapter, listen_addr, KeeperServerConfig::default()).await
     }
 
+    #[allow(dead_code)]
     pub async fn serve_with_reap_interval(
         adapter: Arc<KeeperAdapter>,
         listen_addr: &str,
         reap_interval: Duration,
     ) -> Result<KeeperServerHandle, String> {
+        Self::serve_with_config(
+            adapter,
+            listen_addr,
+            KeeperServerConfig {
+                reap_interval,
+                tls: KeeperTlsConfig::default(),
+            },
+        )
+        .await
+    }
+
+    /// Starts the Keeper TCP server with explicit [`KeeperServerConfig`] (including
+    /// optional or mandatory TLS 1.3 mTLS peer authentication). Fails closed before
+    /// binding if TLS is required or partially configured without valid cert/key/CA.
+    pub async fn serve_with_config(
+        adapter: Arc<KeeperAdapter>,
+        listen_addr: &str,
+        cfg: KeeperServerConfig,
+    ) -> Result<KeeperServerHandle, String> {
+        let tls_acceptor = cfg.tls.build_acceptor()?;
+        let tls_enabled = tls_acceptor.is_some();
+
         let ln = bind_reuseaddr(listen_addr)
             .await
             .map_err(|e| format!("keeper tcp {e}"))?;
@@ -452,6 +613,7 @@ impl KeeperServer {
         let reaper_metrics = Arc::clone(&metrics);
         let reaper_stop = Arc::clone(&shutting_down);
         let reaper_notify = Arc::clone(&shutdown_notify);
+        let reap_interval = cfg.reap_interval;
         let reaper_task = tokio::spawn(async move {
             loop {
                 if reaper_stop.load(Ordering::Acquire) {
@@ -491,9 +653,30 @@ impl KeeperServer {
                                 let m = Arc::clone(&accept_metrics);
                                 let s = Arc::clone(&accept_stop);
                                 let n = Arc::clone(&accept_notify);
-                                tokio::spawn(async move {
-                                    handle_connection(stream, a, m, s, n).await;
-                                });
+                                if let Some(acceptor) = tls_acceptor.clone() {
+                                    tokio::spawn(async move {
+                                        // Enforce TLS 1.3 + WebPKI client-cert verification before reading
+                                        // a single byte of Keeper wire framing.
+                                        match tokio::time::timeout(
+                                            Duration::from_secs(10),
+                                            acceptor.accept(stream),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(tls_stream)) => {
+                                                handle_connection(tls_stream, a, m, s, n).await;
+                                            }
+                                            _ => {
+                                                m.rejected_tls_handshakes
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    tokio::spawn(async move {
+                                        handle_connection(stream, a, m, s, n).await;
+                                    });
+                                }
                             }
                             Err(_) => {
                                 if accept_stop.load(Ordering::Acquire) {
@@ -509,6 +692,7 @@ impl KeeperServer {
 
         Ok(KeeperServerHandle {
             listen_addr: bound_addr,
+            tls_enabled,
             adapter,
             metrics,
             shutting_down,
@@ -522,26 +706,26 @@ impl KeeperServer {
 
 // ── Per-Connection Protocol Handler ──────────────────────────────────────────
 
-async fn read_i32_be(stream: &mut TcpStream) -> io::Result<i32> {
+async fn read_i32_be<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<i32> {
     let mut b = [0u8; 4];
     stream.read_exact(&mut b).await?;
     Ok(i32::from_be_bytes(b))
 }
 
-async fn read_i64_be(stream: &mut TcpStream) -> io::Result<i64> {
+async fn read_i64_be<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<i64> {
     let mut b = [0u8; 8];
     stream.read_exact(&mut b).await?;
     Ok(i64::from_be_bytes(b))
 }
 
-async fn read_u8(stream: &mut TcpStream) -> io::Result<u8> {
+async fn read_u8<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<u8> {
     let mut b = [0u8; 1];
     stream.read_exact(&mut b).await?;
     Ok(b[0])
 }
 
-async fn handle_four_letter_word(
-    stream: &mut TcpStream,
+async fn handle_four_letter_word<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     cmd_bytes: [u8; 4],
     adapter: &Arc<KeeperAdapter>,
     metrics: &Arc<KeeperServerMetrics>,
@@ -637,20 +821,22 @@ async fn handle_four_letter_word(
     };
     let _ = stream.write_all(reply.as_bytes()).await;
     let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
 }
 
-async fn send_handshake_reply(
-    stream: &mut TcpStream,
+async fn send_handshake_reply<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     protocol_version: i32,
     timeout_ms: i32,
     session_id: i64,
+    password: &[u8; PASSWORD_LENGTH],
 ) -> io::Result<()> {
     let mut w = WireWriter::with_capacity(4 + SERVER_HANDSHAKE_LENGTH as usize);
     w.write_i32(SERVER_HANDSHAKE_LENGTH);
     w.write_i32(protocol_version);
     w.write_i32(timeout_ms);
     w.write_i64(session_id);
-    w.write_bytes(&[0u8; PASSWORD_LENGTH]);
+    w.write_bytes(password);
     stream.write_all(&w.buf).await?;
     stream.flush().await
 }
@@ -674,8 +860,8 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
+async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     adapter: Arc<KeeperAdapter>,
     metrics: Arc<KeeperServerMetrics>,
     shutting_down: Arc<AtomicBool>,
@@ -687,7 +873,14 @@ async fn handle_connection(
     }
     let header = i32::from_be_bytes(header_bytes);
 
-    if header != CLIENT_HANDSHAKE_LENGTH && header != CLIENT_HANDSHAKE_LENGTH_WITH_READONLY {
+    let is_handshake = matches!(
+        header,
+        CLIENT_HANDSHAKE_LENGTH
+            | CLIENT_HANDSHAKE_LENGTH_WITH_READONLY
+            | CLIENT_HANDSHAKE_LENGTH_EMPTY_PASSWD
+            | CLIENT_HANDSHAKE_LENGTH_EMPTY_PASSWD_WITH_READONLY
+    );
+    if !is_handshake {
         handle_four_letter_word(&mut stream, header_bytes, &adapter, &metrics).await;
         return;
     }
@@ -739,14 +932,22 @@ async fn handle_connection(
     let Ok(passwd_len) = read_i32_be(&mut stream).await else {
         return;
     };
-    if passwd_len != PASSWORD_LENGTH as i32 {
+    let passwd_bytes = if passwd_len == -1 || passwd_len == 0 {
+        Vec::new()
+    } else if passwd_len > 0 && (passwd_len as usize) <= 64 {
+        let mut buf = vec![0u8; passwd_len as usize];
+        if stream.read_exact(&mut buf).await.is_err() {
+            return;
+        }
+        buf
+    } else {
         return;
-    }
-    let mut passwd_buf = [0u8; PASSWORD_LENGTH];
-    if stream.read_exact(&mut passwd_buf).await.is_err() {
-        return;
-    }
-    if header == CLIENT_HANDSHAKE_LENGTH_WITH_READONLY && read_u8(&mut stream).await.is_err() {
+    };
+    let has_readonly = matches!(
+        header,
+        CLIENT_HANDSHAKE_LENGTH_WITH_READONLY | CLIENT_HANDSHAKE_LENGTH_EMPTY_PASSWD_WITH_READONLY
+    );
+    if has_readonly && read_u8(&mut stream).await.is_err() {
         return;
     }
 
@@ -768,8 +969,9 @@ async fn handle_connection(
         let _ = send_handshake_reply(
             &mut stream,
             KEEPER_PROTOCOL_VERSION_CONNECTION_REJECT,
-            timeout_ms,
             0,
+            0,
+            &[0u8; PASSWORD_LENGTH],
         )
         .await;
         return;
@@ -778,45 +980,45 @@ async fn handle_connection(
         let _ = send_handshake_reply(
             &mut stream,
             KEEPER_PROTOCOL_VERSION_CONNECTION_REJECT,
-            timeout_ms,
             0,
+            0,
+            &[0u8; PASSWORD_LENGTH],
         )
         .await;
         return;
     }
 
-    // Reuse valid session on reconnect, or allocate a new Quasar-backed session.
-    let session_id = if previous_session_id > 0
-        && adapter
-            .is_session_alive(previous_session_id)
+    // Reconnect (`previous_session_id != 0`) MUST verify the stored session password
+    // in constant time; reject missing/empty/wrong passwords fail-closed without
+    // modifying or closing the legitimate session.
+    let (session_id, session_password) = if previous_session_id != 0 {
+        match adapter
+            .resume_session(previous_session_id, &passwd_bytes, session_ttl)
             .await
-            .unwrap_or(false)
-    {
-        if adapter
-            .heartbeat_session(previous_session_id, session_ttl)
-            .await
-            .is_ok()
         {
-            previous_session_id
-        } else {
-            let _ = send_handshake_reply(
-                &mut stream,
-                KEEPER_PROTOCOL_VERSION_CONNECTION_REJECT,
-                timeout_ms,
-                0,
-            )
-            .await;
-            return;
-        }
-    } else {
-        match adapter.create_session(session_ttl).await {
-            Ok(handle) => handle.session_id,
+            Ok(handle) => (handle.session_id, handle.password),
             Err(_) => {
                 let _ = send_handshake_reply(
                     &mut stream,
                     KEEPER_PROTOCOL_VERSION_CONNECTION_REJECT,
-                    timeout_ms,
                     0,
+                    0,
+                    &[0u8; PASSWORD_LENGTH],
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        match adapter.create_session(session_ttl).await {
+            Ok(handle) => (handle.session_id, handle.password),
+            Err(_) => {
+                let _ = send_handshake_reply(
+                    &mut stream,
+                    KEEPER_PROTOCOL_VERSION_CONNECTION_REJECT,
+                    0,
+                    0,
+                    &[0u8; PASSWORD_LENGTH],
                 )
                 .await;
                 return;
@@ -824,11 +1026,19 @@ async fn handle_connection(
         }
     };
 
-    if send_handshake_reply(&mut stream, protocol_version, timeout_ms, session_id)
-        .await
-        .is_err()
+    if send_handshake_reply(
+        &mut stream,
+        protocol_version,
+        timeout_ms,
+        session_id,
+        &session_password,
+    )
+    .await
+    .is_err()
     {
-        let _ = adapter.close_session(session_id).await;
+        if previous_session_id == 0 {
+            let _ = adapter.close_session(session_id).await;
+        }
         return;
     }
 
@@ -924,7 +1134,7 @@ async fn handle_connection(
                     return;
                 }
 
-                let reply_frame = dispatch_request(
+                let (reply_frame, close_after_reply) = dispatch_request(
                     &adapter,
                     session_id,
                     session_ttl,
@@ -939,6 +1149,7 @@ async fn handle_connection(
 
                 if stream.write_all(&reply_frame).await.is_err()
                     || stream.flush().await.is_err()
+                    || close_after_reply
                 {
                     break;
                 }
@@ -949,9 +1160,10 @@ async fn handle_connection(
     // Unregister local watches on disconnect; leave Quasar session to expire after TTL
     // (or be reaped by background reaper) unless the client explicitly sent OP_CLOSE.
     adapter.unregister_session_watches(session_id);
+    let _ = stream.shutdown().await;
 }
 
-async fn skip_tracing_context(stream: &mut TcpStream) -> io::Result<()> {
+async fn skip_tracing_context<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<()> {
     let has_ctx = read_u8(stream).await?;
     if has_ctx == 0 {
         return Ok(());
@@ -979,18 +1191,21 @@ async fn dispatch_request(
     reader: &mut WireReader<'_>,
     watch_tx: &mpsc::UnboundedSender<KeeperWatchEvent>,
     last_heartbeat_persist: &mut Instant,
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
     let cur_zxid = adapter.last_committed_index();
-    match op_num {
+    let frame = match op_num {
         OP_HEARTBEAT => {
             if last_heartbeat_persist.elapsed() >= Duration::from_millis(250) {
                 if let Err(e) = adapter.heartbeat_session(session_id, session_ttl).await {
-                    return encode_response(
-                        PING_XID,
-                        use_xid_64,
-                        cur_zxid,
-                        keeper_err_to_zk(&e),
-                        &[],
+                    return (
+                        encode_response(
+                            PING_XID,
+                            use_xid_64,
+                            cur_zxid,
+                            keeper_err_to_zk(&e),
+                            &[],
+                        ),
+                        true,
                     );
                 }
                 *last_heartbeat_persist = Instant::now();
@@ -998,17 +1213,49 @@ async fn dispatch_request(
             encode_response(PING_XID, use_xid_64, adapter.last_committed_index(), ZOK, &[])
         }
         OP_AUTH => {
-            let _ = reader.read_i32(); // type
-            let _ = reader.read_bytes(); // scheme
-            let _ = reader.read_bytes(); // data
-            encode_response(AUTH_XID, use_xid_64, cur_zxid, ZOK, &[])
+            let Ok(_auth_type) = reader.read_i32() else {
+                return (
+                    encode_response(AUTH_XID, use_xid_64, cur_zxid, ZAUTHFAILED, &[]),
+                    true,
+                );
+            };
+            let Ok(scheme) = reader.read_string() else {
+                return (
+                    encode_response(AUTH_XID, use_xid_64, cur_zxid, ZAUTHFAILED, &[]),
+                    true,
+                );
+            };
+            let Ok(auth_data) = reader.read_bytes() else {
+                return (
+                    encode_response(AUTH_XID, use_xid_64, cur_zxid, ZAUTHFAILED, &[]),
+                    true,
+                );
+            };
+            match adapter
+                .authenticate_session(session_id, &scheme, &auth_data)
+                .await
+            {
+                Ok(zxid) => return (encode_response(AUTH_XID, use_xid_64, zxid, ZOK, &[]), false),
+                Err(e) => {
+                    return (
+                        encode_response(
+                            AUTH_XID,
+                            use_xid_64,
+                            cur_zxid,
+                            keeper_err_to_zk(&e),
+                            &[],
+                        ),
+                        true,
+                    );
+                }
+            }
         }
         OP_SYNC => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
-            match adapter.read_barrier(None).await {
+            match adapter.sync_for_session(&path, Some(session_id)).await {
                 Ok(zxid) => {
                     let mut w = WireWriter::with_capacity(4 + path.len());
                     w.write_string(&path);
@@ -1018,11 +1265,14 @@ async fn dispatch_request(
             }
         }
         OP_CREATE | OP_CREATE2 | OP_CREATE_CONTAINER => {
-            let (path, data, mode) = match parse_create_body(reader) {
+            let (path, data, acls, mode) = match parse_create_body(reader) {
                 Ok(v) => v,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
-            match adapter.create(&path, data, mode, Some(session_id)).await {
+            match adapter
+                .create_with_acl(&path, data, mode, acls, Some(session_id))
+                .await
+            {
                 Ok((created_path, stat, zxid)) => {
                     let mut w = WireWriter::with_capacity(80 + created_path.len());
                     w.write_string(&created_path);
@@ -1037,13 +1287,16 @@ async fn dispatch_request(
         OP_REMOVE => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let version = match reader.read_i32() {
                 Ok(v) => v,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
-            match adapter.delete(&path, version).await {
+            match adapter
+                .delete_for_session(&path, version, Some(session_id))
+                .await
+            {
                 Ok(zxid) => encode_response(xid, use_xid_64, zxid, ZOK, &[]),
                 Err(e) => encode_response(xid, use_xid_64, cur_zxid, keeper_err_to_zk(&e), &[]),
             }
@@ -1051,14 +1304,17 @@ async fn dispatch_request(
         OP_EXISTS => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let watch = match reader.read_bool() {
                 Ok(w) => w,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let watch_arg = watch.then(|| (session_id, watch_tx.clone()));
-            match adapter.exists_with_watch_tx(&path, watch_arg).await {
+            match adapter
+                .exists_with_watch_tx_for_session(&path, Some(session_id), watch_arg)
+                .await
+            {
                 Ok((Some(stat), zxid)) => {
                     let mut w = WireWriter::with_capacity(68);
                     w.write_stat(&stat);
@@ -1071,14 +1327,17 @@ async fn dispatch_request(
         OP_GET => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let watch = match reader.read_bool() {
                 Ok(w) => w,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let watch_arg = watch.then(|| (session_id, watch_tx.clone()));
-            match adapter.get_with_watch_tx(&path, watch_arg).await {
+            match adapter
+                .get_with_watch_tx_for_session(&path, Some(session_id), watch_arg)
+                .await
+            {
                 Ok((data, stat, zxid)) => {
                     let mut w = WireWriter::with_capacity(72 + data.len());
                     w.write_bytes(&data);
@@ -1091,17 +1350,20 @@ async fn dispatch_request(
         OP_SET => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let data = match reader.read_bytes() {
                 Ok(d) => d,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let version = match reader.read_i32() {
                 Ok(v) => v,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
-            match adapter.set(&path, data, version).await {
+            match adapter
+                .set_for_session(&path, data, version, Some(session_id))
+                .await
+            {
                 Ok((stat, zxid)) => {
                     let mut w = WireWriter::with_capacity(68);
                     w.write_stat(&stat);
@@ -1113,14 +1375,17 @@ async fn dispatch_request(
         OP_SIMPLE_LIST | OP_LIST => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let watch = match reader.read_bool() {
                 Ok(w) => w,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let watch_arg = watch.then(|| (session_id, watch_tx.clone()));
-            match adapter.get_children_with_watch_tx(&path, watch_arg).await {
+            match adapter
+                .get_children_with_watch_tx_for_session(&path, Some(session_id), watch_arg)
+                .await
+            {
                 Ok((children, stat, zxid)) => {
                     let mut w = WireWriter::with_capacity(80 + children.len() * 16);
                     w.write_string_vec(&children);
@@ -1135,11 +1400,11 @@ async fn dispatch_request(
         OP_CHECK => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let version = match reader.read_i32() {
                 Ok(v) => v,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             match adapter
                 .multi_indexed(vec![KeeperOp::CheckVersion { path, version }], Some(session_id))
@@ -1152,41 +1417,37 @@ async fn dispatch_request(
         OP_GET_ACL => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
-            match adapter.exists_with_watch_tx(&path, None).await {
-                Ok((Some(stat), zxid)) => {
-                    let mut w = WireWriter::with_capacity(100);
-                    w.write_default_acl();
+            match adapter.get_acl(&path, Some(session_id)).await {
+                Ok((acls, stat, zxid)) => {
+                    let mut w = WireWriter::with_capacity(128);
+                    w.write_acls(&acls);
                     w.write_stat(&stat);
                     encode_response(xid, use_xid_64, zxid, ZOK, &w.buf)
                 }
-                Ok((None, zxid)) => encode_response(xid, use_xid_64, zxid, ZNONODE, &[]),
                 Err(e) => encode_response(xid, use_xid_64, cur_zxid, keeper_err_to_zk(&e), &[]),
             }
         }
         OP_SET_ACL => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
-            if let Err(code) = reader.skip_acls() {
-                return encode_response(xid, use_xid_64, cur_zxid, code, &[]);
-            }
+            let acls = match reader.read_acls() {
+                Ok(a) => a,
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
+            };
             let version = match reader.read_i32() {
                 Ok(v) => v,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
-            match adapter.exists_with_watch_tx(&path, None).await {
-                Ok((Some(stat), zxid)) => {
-                    if version != -1 && stat.aversion != version {
-                        return encode_response(xid, use_xid_64, zxid, ZBADVERSION, &[]);
-                    }
+            match adapter.set_acl(&path, acls, version, Some(session_id)).await {
+                Ok((stat, zxid)) => {
                     let mut w = WireWriter::with_capacity(68);
                     w.write_stat(&stat);
                     encode_response(xid, use_xid_64, zxid, ZOK, &w.buf)
                 }
-                Ok((None, zxid)) => encode_response(xid, use_xid_64, zxid, ZNONODE, &[]),
                 Err(e) => encode_response(xid, use_xid_64, cur_zxid, keeper_err_to_zk(&e), &[]),
             }
         }
@@ -1199,7 +1460,7 @@ async fn dispatch_request(
         OP_SET_WATCH | OP_SET_WATCH2 => {
             let _rel_zxid = match reader.read_i64() {
                 Ok(v) => v,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let data_w = reader.read_string_vec().unwrap_or_default();
             let exist_w = reader.read_string_vec().unwrap_or_default();
@@ -1208,30 +1469,63 @@ async fn dispatch_request(
                 let _ = reader.read_string_vec();
                 let _ = reader.read_string_vec();
             }
+            if adapter.auth_config().require_auth {
+                match adapter.session_identities(session_id).await {
+                    Ok(ids) if !ids.is_empty() => {}
+                    Ok(_) => {
+                        return (
+                            encode_response(xid, use_xid_64, cur_zxid, ZNOAUTH, &[]),
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        return (
+                            encode_response(xid, use_xid_64, cur_zxid, keeper_err_to_zk(&e), &[]),
+                            false,
+                        );
+                    }
+                }
+            }
             for p in data_w {
-                adapter.register_session_watch(session_id, &p, WatchKind::Data, watch_tx.clone());
+                if adapter.authorize_watch_path(&p, Some(session_id)).await.is_ok() {
+                    adapter.register_session_watch(
+                        session_id,
+                        &p,
+                        WatchKind::Data,
+                        watch_tx.clone(),
+                    );
+                }
             }
             for p in exist_w {
-                adapter.register_session_watch(session_id, &p, WatchKind::Exists, watch_tx.clone());
+                if adapter.authorize_watch_path(&p, Some(session_id)).await.is_ok() {
+                    adapter.register_session_watch(
+                        session_id,
+                        &p,
+                        WatchKind::Exists,
+                        watch_tx.clone(),
+                    );
+                }
             }
             for p in child_w {
-                adapter.register_session_watch(
-                    session_id,
-                    &p,
-                    WatchKind::Children,
-                    watch_tx.clone(),
-                );
+                if adapter.authorize_watch_path(&p, Some(session_id)).await.is_ok() {
+                    adapter.register_session_watch(
+                        session_id,
+                        &p,
+                        WatchKind::Children,
+                        watch_tx.clone(),
+                    );
+                }
             }
             encode_response(xid, use_xid_64, adapter.last_committed_index(), ZOK, &[])
         }
         OP_CHECK_WATCH => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let wtype = match reader.read_i32() {
                 Ok(v) => v,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let kind = match wtype {
                 1 => Some(WatchKind::Children),
@@ -1249,11 +1543,11 @@ async fn dispatch_request(
         OP_REMOVE_WATCH => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let wtype = match reader.read_i32() {
                 Ok(v) => v,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let kind = match wtype {
                 1 => Some(WatchKind::Children),
@@ -1270,9 +1564,15 @@ async fn dispatch_request(
         OP_ADD_WATCH => {
             let path = match reader.read_string() {
                 Ok(p) => p,
-                Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
+                Err(code) => return (encode_response(xid, use_xid_64, cur_zxid, code, &[]), false),
             };
             let _mode = reader.read_i32();
+            if let Err(e) = adapter.authorize_watch_path(&path, Some(session_id)).await {
+                return (
+                    encode_response(xid, use_xid_64, cur_zxid, keeper_err_to_zk(&e), &[]),
+                    false,
+                );
+            }
             adapter.register_session_watch(session_id, &path, WatchKind::Exists, watch_tx.clone());
             adapter.register_session_watch(
                 session_id,
@@ -1285,16 +1585,19 @@ async fn dispatch_request(
             encode_response(xid, use_xid_64, cur_zxid, ZOK, &w.buf)
         }
         _ => encode_response(xid, use_xid_64, cur_zxid, ZUNIMPLEMENTED, &[]),
-    }
+    };
+    (frame, false)
 }
 
-fn parse_create_body(reader: &mut WireReader<'_>) -> Result<(String, Vec<u8>, CreateMode), i32> {
+fn parse_create_body(
+    reader: &mut WireReader<'_>,
+) -> Result<(String, Vec<u8>, Vec<Acl>, CreateMode), i32> {
     let path = reader.read_string()?;
     let data = reader.read_bytes()?;
-    reader.skip_acls()?;
+    let acls = reader.read_acls()?;
     let flags = reader.read_i32()?;
     let mode = parse_create_flags(flags)?;
-    Ok((path, data, mode))
+    Ok((path, data, acls, mode))
 }
 
 async fn dispatch_multi_write(
@@ -1326,11 +1629,16 @@ async fn dispatch_multi_write(
         }
         match sub_op {
             OP_CREATE | OP_CREATE2 | OP_CREATE_CONTAINER => {
-                let (path, data, mode) = match parse_create_body(reader) {
+                let (path, data, acls, mode) = match parse_create_body(reader) {
                     Ok(v) => v,
                     Err(code) => return encode_response(xid, use_xid_64, cur_zxid, code, &[]),
                 };
-                sub_ops.push(KeeperOp::Create { path, data, mode });
+                sub_ops.push(KeeperOp::Create {
+                    path,
+                    data,
+                    mode,
+                    acls,
+                });
                 sub_op_nums.push(sub_op);
             }
             OP_SET => {
@@ -1498,7 +1806,10 @@ async fn dispatch_multi_read(
         };
         let watch_arg = watch.then(|| (session_id, watch_tx.clone()));
         match sub_op {
-            OP_GET => match adapter.get_with_watch_tx(&path, watch_arg).await {
+            OP_GET => match adapter
+                .get_with_watch_tx_for_session(&path, Some(session_id), watch_arg)
+                .await
+            {
                 Ok((data, stat, _)) => {
                     w.write_i32(OP_GET);
                     w.write_bool(false);
@@ -1513,7 +1824,10 @@ async fn dispatch_multi_read(
                     w.write_i32(code);
                 }
             },
-            OP_EXISTS => match adapter.exists_with_watch_tx(&path, watch_arg).await {
+            OP_EXISTS => match adapter
+                .exists_with_watch_tx_for_session(&path, Some(session_id), watch_arg)
+                .await
+            {
                 Ok((Some(stat), _)) => {
                     w.write_i32(OP_EXISTS);
                     w.write_bool(false);
@@ -1532,7 +1846,10 @@ async fn dispatch_multi_read(
                 }
             },
             OP_SIMPLE_LIST | OP_LIST => {
-                match adapter.get_children_with_watch_tx(&path, watch_arg).await {
+                match adapter
+                    .get_children_with_watch_tx_for_session(&path, Some(session_id), watch_arg)
+                    .await
+                {
                     Ok((children, stat, _)) => {
                         w.write_i32(sub_op);
                         w.write_bool(false);
@@ -1564,26 +1881,91 @@ mod tests {
     use super::*;
     use crate::ha::backend::StorageBackend;
     use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend};
+    use crate::ha::keeper_adapter::{
+        compute_digest_sha1, compute_digest_sha256, KeeperAuthConfig, ACL_PERM_ALL, ACL_PERM_READ,
+    };
+    use std::collections::HashMap;
+    use tokio::net::TcpStream;
 
-    /// Minimal ZooKeeper binary TCP test client matching ClickHouse's wire framing.
-    struct TestZkClient {
-        stream: TcpStream,
+    /// Minimal ZooKeeper binary TCP/TLS test client matching ClickHouse's wire framing.
+    struct TestZkClient<S = TcpStream> {
+        stream: S,
         next_xid: i32,
         pub session_id: i64,
+        pub password: [u8; PASSWORD_LENGTH],
+        #[allow(dead_code)]
         pub timeout_ms: i32,
     }
 
-    impl TestZkClient {
+    impl TestZkClient<TcpStream> {
         async fn connect(addr: SocketAddr, timeout_ms: i32) -> io::Result<Self> {
+            let stream = TcpStream::connect(addr).await?;
+            stream.set_nodelay(true)?;
+            Self::handshake_stream(stream, timeout_ms, 0, &[0u8; PASSWORD_LENGTH]).await
+        }
+
+        async fn connect_raw_handshake(
+            addr: SocketAddr,
+            timeout_ms: i32,
+            previous_session_id: i64,
+            password: &[u8],
+        ) -> io::Result<(TcpStream, i32, i32, i64, [u8; PASSWORD_LENGTH])> {
             let mut stream = TcpStream::connect(addr).await?;
             stream.set_nodelay(true)?;
+            let frame_len = if password.is_empty() {
+                CLIENT_HANDSHAKE_LENGTH_EMPTY_PASSWD_WITH_READONLY
+            } else {
+                CLIENT_HANDSHAKE_LENGTH_WITH_READONLY
+            };
+            let mut w = WireWriter::with_capacity(4 + frame_len as usize);
+            w.write_i32(frame_len);
+            w.write_i32(ZOOKEEPER_PROTOCOL_VERSION);
+            w.write_i64(0); // last_zxid_seen
+            w.write_i32(timeout_ms);
+            w.write_i64(previous_session_id);
+            w.write_bytes(password);
+            w.write_bool(true); // read_only
+            stream.write_all(&w.buf).await?;
+            stream.flush().await?;
+
+            let resp_len = read_i32_be(&mut stream).await?;
+            assert_eq!(resp_len, SERVER_HANDSHAKE_LENGTH);
+            let proto = read_i32_be(&mut stream).await?;
+            let neg_timeout = read_i32_be(&mut stream).await?;
+            let session_id = read_i64_be(&mut stream).await?;
+            let pw_len = read_i32_be(&mut stream).await?;
+            assert_eq!(pw_len, PASSWORD_LENGTH as i32);
+            let mut pw = [0u8; PASSWORD_LENGTH];
+            stream.read_exact(&mut pw).await?;
+            Ok((stream, proto, neg_timeout, session_id, pw))
+        }
+
+        async fn reconnect(
+            addr: SocketAddr,
+            timeout_ms: i32,
+            session_id: i64,
+            password: &[u8; PASSWORD_LENGTH],
+        ) -> io::Result<Self> {
+            let stream = TcpStream::connect(addr).await?;
+            stream.set_nodelay(true)?;
+            Self::handshake_stream(stream, timeout_ms, session_id, password).await
+        }
+    }
+
+    impl<S: AsyncRead + AsyncWrite + Unpin> TestZkClient<S> {
+        async fn handshake_stream(
+            mut stream: S,
+            timeout_ms: i32,
+            previous_session_id: i64,
+            password: &[u8; PASSWORD_LENGTH],
+        ) -> io::Result<Self> {
             let mut w = WireWriter::with_capacity(49);
             w.write_i32(CLIENT_HANDSHAKE_LENGTH_WITH_READONLY);
             w.write_i32(ZOOKEEPER_PROTOCOL_VERSION);
             w.write_i64(0); // last_zxid_seen
             w.write_i32(timeout_ms);
-            w.write_i64(0); // previous_session_id
-            w.write_bytes(&[0u8; PASSWORD_LENGTH]);
+            w.write_i64(previous_session_id);
+            w.write_bytes(password);
             w.write_bool(true); // read_only
             stream.write_all(&w.buf).await?;
             stream.flush().await?;
@@ -1603,6 +1985,7 @@ mod tests {
                 stream,
                 next_xid: 1,
                 session_id,
+                password: pw,
                 timeout_ms: neg_timeout,
             })
         }
@@ -1610,6 +1993,8 @@ mod tests {
         async fn send_op(&mut self, op_num: i32, body: &[u8]) -> (i32, i64, i32, Vec<u8>) {
             let xid = if op_num == OP_HEARTBEAT {
                 PING_XID as i32
+            } else if op_num == OP_AUTH {
+                AUTH_XID as i32
             } else {
                 let x = self.next_xid;
                 self.next_xid += 1;
@@ -1648,11 +2033,40 @@ mod tests {
             }
         }
 
+        async fn auth(&mut self, scheme: &str, creds: &[u8]) -> i32 {
+            let mut b = WireWriter::with_capacity(16 + scheme.len() + creds.len());
+            b.write_i32(0); // auth type
+            b.write_string(scheme);
+            b.write_bytes(creds);
+            let (xid, _, err, _) = self.send_op(OP_AUTH, &b.buf).await;
+            assert_eq!(xid, AUTH_XID as i32);
+            err
+        }
+
+        async fn is_closed(&mut self) -> bool {
+            let mut byte = [0u8; 1];
+            match tokio::time::timeout(Duration::from_secs(2), self.stream.read(&mut byte)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => true,
+                _ => false,
+            }
+        }
+
         async fn create(&mut self, path: &str, data: &[u8], flags: i32) -> (i32, String) {
+            self.create_with_acls(path, data, &[Acl::new(ACL_ALL, "world", "anyone")], flags)
+                .await
+        }
+
+        async fn create_with_acls(
+            &mut self,
+            path: &str,
+            data: &[u8],
+            acls: &[Acl],
+            flags: i32,
+        ) -> (i32, String) {
             let mut b = WireWriter::with_capacity(64 + path.len() + data.len());
             b.write_string(path);
             b.write_bytes(data);
-            b.write_default_acl();
+            b.write_acls(acls);
             b.write_i32(flags);
             let (_, _, err, rest) = self.send_op(OP_CREATE, &b.buf).await;
             if err != ZOK {
@@ -1680,6 +2094,21 @@ mod tests {
             (err, data, version)
         }
 
+        async fn exists(&mut self, path: &str, watch: bool) -> i32 {
+            let mut b = WireWriter::with_capacity(8 + path.len());
+            b.write_string(path);
+            b.write_bool(watch);
+            let (_, _, err, _) = self.send_op(OP_EXISTS, &b.buf).await;
+            err
+        }
+
+        async fn sync(&mut self, path: &str) -> i32 {
+            let mut b = WireWriter::with_capacity(8 + path.len());
+            b.write_string(path);
+            let (_, _, err, _) = self.send_op(OP_SYNC, &b.buf).await;
+            err
+        }
+
         async fn set(&mut self, path: &str, data: &[u8], version: i32) -> i32 {
             let mut b = WireWriter::with_capacity(16 + path.len() + data.len());
             b.write_string(path);
@@ -1687,6 +2116,53 @@ mod tests {
             b.write_i32(version);
             let (_, _, err, _) = self.send_op(OP_SET, &b.buf).await;
             err
+        }
+
+        async fn delete(&mut self, path: &str, version: i32) -> i32 {
+            let mut b = WireWriter::with_capacity(12 + path.len());
+            b.write_string(path);
+            b.write_i32(version);
+            let (_, _, err, _) = self.send_op(OP_REMOVE, &b.buf).await;
+            err
+        }
+
+        async fn get_acl(&mut self, path: &str) -> (i32, Vec<Acl>, i32) {
+            let mut b = WireWriter::with_capacity(8 + path.len());
+            b.write_string(path);
+            let (_, _, err, rest) = self.send_op(OP_GET_ACL, &b.buf).await;
+            if err != ZOK {
+                return (err, Vec::new(), -1);
+            }
+            let mut r = WireReader::new(&rest);
+            let acls = r.read_acls().unwrap();
+            let _czxid = r.read_i64().unwrap();
+            let _mzxid = r.read_i64().unwrap();
+            let _ctime = r.read_i64().unwrap();
+            let _mtime = r.read_i64().unwrap();
+            let _ver = r.read_i32().unwrap();
+            let _cver = r.read_i32().unwrap();
+            let aver = r.read_i32().unwrap();
+            (err, acls, aver)
+        }
+
+        async fn set_acl(&mut self, path: &str, acls: &[Acl], version: i32) -> (i32, i32) {
+            let mut b = WireWriter::with_capacity(64 + path.len());
+            b.write_string(path);
+            b.write_acls(acls);
+            b.write_i32(version);
+            let (_, _, err, rest) = self.send_op(OP_SET_ACL, &b.buf).await;
+            if err != ZOK {
+                return (err, -1);
+            }
+            let mut r = WireReader::new(&rest);
+            let _czxid = r.read_i64().unwrap();
+            let _mzxid = r.read_i64().unwrap();
+            let _ctime = r.read_i64().unwrap();
+            let _mtime = r.read_i64().unwrap();
+            let _ver = r.read_i32().unwrap();
+            let _cver = r.read_i32().unwrap();
+            let aver = r.read_i32().unwrap();
+            (err, aver)
         }
 
         async fn list(&mut self, path: &str, watch: bool) -> (i32, Vec<String>) {
@@ -2065,5 +2541,733 @@ mod tests {
         for b in backends.iter().skip(1) {
             b.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_keeper_session_reconnect_rejects_wrong_or_empty_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "quasar://{}?node-id=zk-sess&sync=false",
+            dir.path().display()
+        );
+        let backend: Arc<dyn StorageBackend> = Arc::new(
+            QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap())
+                .await
+                .unwrap(),
+        );
+        let adapter = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+        let server = KeeperServer::serve(Arc::clone(&adapter), "127.0.0.1:0")
+            .await
+            .unwrap();
+
+        // New session gets a non-zero CSPRNG 16-byte password.
+        let mut c1 = TestZkClient::connect(server.listen_addr, 15_000)
+            .await
+            .unwrap();
+        assert!(c1.session_id > 0);
+        assert_ne!(
+            c1.password, [0u8; PASSWORD_LENGTH],
+            "new session password must be cryptographically random, never all-zero"
+        );
+        let sid = c1.session_id;
+        let pw = c1.password;
+
+        // Create an ephemeral node owned by sid, then drop TCP connection without OP_CLOSE.
+        assert_eq!(
+            c1.create("/sess-eph", b"owned", 1).await,
+            (ZOK, "/sess-eph".to_string())
+        );
+        drop(c1);
+
+        // 1. Reconnect with WRONG 16-byte password MUST fail closed (rejected + closed).
+        let mut wrong_pw = pw;
+        wrong_pw[0] ^= 0xFF;
+        let (mut s_wrong, proto, timeout, rej_sid, _) =
+            TestZkClient::connect_raw_handshake(server.listen_addr, 15_000, sid, &wrong_pw)
+                .await
+                .unwrap();
+        assert_eq!(proto, KEEPER_PROTOCOL_VERSION_CONNECTION_REJECT);
+        assert_eq!(timeout, 0);
+        assert_eq!(rej_sid, 0);
+        let mut eof_buf = [0u8; 1];
+        assert_eq!(s_wrong.read(&mut eof_buf).await.unwrap(), 0);
+
+        // 2. Reconnect with ALL-ZERO 16-byte password MUST fail closed.
+        let (mut s_zero, proto, timeout, rej_sid, _) = TestZkClient::connect_raw_handshake(
+            server.listen_addr,
+            15_000,
+            sid,
+            &[0u8; PASSWORD_LENGTH],
+        )
+        .await
+        .unwrap();
+        assert_eq!(proto, KEEPER_PROTOCOL_VERSION_CONNECTION_REJECT);
+        assert_eq!(timeout, 0);
+        assert_eq!(rej_sid, 0);
+        assert_eq!(s_zero.read(&mut eof_buf).await.unwrap(), 0);
+
+        // 3. Reconnect with EMPTY (0-byte) password MUST fail closed.
+        let (mut s_empty, proto, timeout, rej_sid, _) =
+            TestZkClient::connect_raw_handshake(server.listen_addr, 15_000, sid, &[])
+                .await
+                .unwrap();
+        assert_eq!(proto, KEEPER_PROTOCOL_VERSION_CONNECTION_REJECT);
+        assert_eq!(timeout, 0);
+        assert_eq!(rej_sid, 0);
+        assert_eq!(s_empty.read(&mut eof_buf).await.unwrap(), 0);
+
+        // 4. Reconnect with UNKNOWN session_id MUST fail closed.
+        let (_, proto, timeout, rej_sid, _) =
+            TestZkClient::connect_raw_handshake(server.listen_addr, 15_000, 999_999, &pw)
+                .await
+                .unwrap();
+        assert_eq!(proto, KEEPER_PROTOCOL_VERSION_CONNECTION_REJECT);
+        assert_eq!(timeout, 0);
+        assert_eq!(rej_sid, 0);
+
+        // 5. Legitimate reconnect with EXACT matching password succeeds (and was NOT killed by probes!).
+        let mut c1_resumed = TestZkClient::reconnect(server.listen_addr, 15_000, sid, &pw)
+            .await
+            .unwrap();
+        assert_eq!(c1_resumed.session_id, sid);
+        assert_eq!(c1_resumed.password, pw);
+        let (err, data, _) = c1_resumed.get("/sess-eph", false).await;
+        assert_eq!(err, ZOK);
+        assert_eq!(data, b"owned");
+        drop(c1_resumed);
+
+        // 6. Restart server from disk -> durable session ownership survives restart and still enforces password!
+        server.stop().await;
+        backend.stop().await;
+
+        let backend2: Arc<dyn StorageBackend> = Arc::new(
+            QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap())
+                .await
+                .unwrap(),
+        );
+        let adapter2 = KeeperAdapter::start(Arc::clone(&backend2)).await.unwrap();
+        let server2 = KeeperServer::serve(Arc::clone(&adapter2), "127.0.0.1:0")
+            .await
+            .unwrap();
+
+        // Wrong password still rejected after restart.
+        let (_, proto, timeout, rej_sid, _) =
+            TestZkClient::connect_raw_handshake(server2.listen_addr, 15_000, sid, &wrong_pw)
+                .await
+                .unwrap();
+        assert_eq!(proto, KEEPER_PROTOCOL_VERSION_CONNECTION_REJECT);
+        assert_eq!(timeout, 0);
+        assert_eq!(rej_sid, 0);
+
+        // Exact password succeeds after restart!
+        let mut c1_post_restart = TestZkClient::reconnect(server2.listen_addr, 15_000, sid, &pw)
+            .await
+            .unwrap();
+        assert_eq!(c1_post_restart.session_id, sid);
+        let (err, data, _) = c1_post_restart.get("/sess-eph", false).await;
+        assert_eq!(err, ZOK);
+        assert_eq!(data, b"owned");
+
+        c1_post_restart.close().await;
+        server2.stop().await;
+        backend2.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_keeper_auth_rejects_invalid_empty_and_unknown_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "quasar://{}?node-id=zk-auth&sync=false",
+            dir.path().display()
+        );
+        let oidc = crate::daemon::test_oidc::MockOidc::start().await;
+
+        let mut digest_users = HashMap::new();
+        let alice_sha1 = compute_digest_sha1("alice", "alice-pw");
+        let charlie_sha256 = compute_digest_sha256("charlie", "charlie-pw-256");
+        digest_users.insert("alice".to_string(), alice_sha1.clone());
+        digest_users.insert("charlie".to_string(), format!("sha256:{charlie_sha256}"));
+
+        let auth_cfg = KeeperAuthConfig {
+            digest_users,
+            iam_verifier: Some(Arc::new(crate::auth::Verifier::new(oidc.origin.clone()))),
+            require_auth: true,
+        };
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(
+            QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap())
+                .await
+                .unwrap(),
+        );
+        let adapter = KeeperAdapter::start_with_auth(Arc::clone(&backend), auth_cfg)
+            .await
+            .unwrap();
+        let server = KeeperServer::serve(Arc::clone(&adapter), "127.0.0.1:0")
+            .await
+            .unwrap();
+
+        // Negative cases: every invalid/empty/unknown auth MUST return ZAUTHFAILED (-115),
+        // close the connection fail-closed, and NEVER grant any identity on the session.
+        let invalid_cases: &[(&str, &[u8])] = &[
+            ("", b""),
+            ("digest", b""),
+            ("digest", b"no-colon-separator"),
+            ("digest", b":missing-user"),
+            ("digest", b"alice:"),
+            ("digest", b"alice:wrong-password"),
+            ("digest", b"unknown-user:some-password"),
+            ("super", b"admin:root"),
+            ("world", b"anyone"),
+            ("iam", b""),
+            ("iam", b"not.a.valid.jwt"),
+            ("bearer", b"Bearer malformed.token.value"),
+        ];
+
+        for (scheme, creds) in invalid_cases {
+            let mut c = TestZkClient::connect(server.listen_addr, 10_000)
+                .await
+                .unwrap();
+            let sid = c.session_id;
+            let err = c.auth(scheme, creds).await;
+            assert_eq!(
+                err, ZAUTHFAILED,
+                "expected AuthFailed (-115) for scheme={scheme:?}"
+            );
+            assert!(
+                c.is_closed().await,
+                "connection must close fail-closed after AuthFailed for scheme={scheme:?}"
+            );
+            assert!(
+                adapter.session_identities(sid).await.unwrap().is_empty(),
+                "failed AUTH must NOT grant any identity for scheme={scheme:?}"
+            );
+        }
+
+        // Positive case 1: valid SHA-1 digest credentials succeed and bind identity durably.
+        let mut c_alice = TestZkClient::connect(server.listen_addr, 10_000)
+            .await
+            .unwrap();
+        assert_eq!(c_alice.auth("digest", b"alice:alice-pw").await, ZOK);
+        let alice_ids = adapter
+            .session_identities(c_alice.session_id)
+            .await
+            .unwrap();
+        assert!(alice_ids.iter().any(|id| {
+            id.scheme == "digest" && id.id == format!("alice:{alice_sha1}")
+        }));
+        c_alice.close().await;
+
+        // Positive case 2: valid SHA-256 digest credentials succeed and bind identity durably.
+        let mut c_charlie = TestZkClient::connect(server.listen_addr, 10_000)
+            .await
+            .unwrap();
+        assert_eq!(c_charlie.auth("digest", b"charlie:charlie-pw-256").await, ZOK);
+        let charlie_ids = adapter
+            .session_identities(c_charlie.session_id)
+            .await
+            .unwrap();
+        assert!(charlie_ids.iter().any(|id| {
+            id.scheme == "digest" && id.id == format!("charlie:{charlie_sha256}")
+        }));
+        c_charlie.close().await;
+
+        // Positive case 3: valid Hanzo IAM OIDC JWT succeeds via `iam` scheme.
+        let iam_jwt = oidc.sign_claims(serde_json::json!({
+            "owner": "hanzo",
+            "name": "datastore-svc",
+            "sub": "svc-ds-1",
+            "aud": ["hanzo-keeper"],
+            "tokenType": "access-token",
+        }));
+        let mut c_iam = TestZkClient::connect(server.listen_addr, 10_000)
+            .await
+            .unwrap();
+        assert_eq!(c_iam.auth("iam", iam_jwt.as_bytes()).await, ZOK);
+        let iam_ids = adapter.session_identities(c_iam.session_id).await.unwrap();
+        assert!(iam_ids
+            .iter()
+            .any(|id| id.scheme == "iam" && id.id == "hanzo/datastore-svc"));
+        c_iam.close().await;
+
+        server.stop().await;
+        backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_keeper_acl_persists_across_restart_and_enforces_noauth() {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "quasar://{}?node-id=zk-acl&sync=false",
+            dir.path().display()
+        );
+
+        let alice_digest = compute_digest_sha1("alice", "alice-secret");
+        let bob_digest = compute_digest_sha1("bob", "bob-secret");
+        let mut digest_users = HashMap::new();
+        digest_users.insert("alice".to_string(), alice_digest.clone());
+        digest_users.insert("bob".to_string(), bob_digest.clone());
+
+        let alice_acl = vec![Acl::new(
+            ACL_PERM_ALL,
+            "digest",
+            format!("alice:{alice_digest}"),
+        )];
+
+        // ── Phase 1: Boot, validate invalid ACLs rejected, create & SetACL digest-protected znodes ──
+        {
+            let backend: Arc<dyn StorageBackend> = Arc::new(
+                QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap())
+                    .await
+                    .unwrap(),
+            );
+            let adapter = KeeperAdapter::start_with_auth(
+                Arc::clone(&backend),
+                KeeperAuthConfig::with_digest_users(digest_users.clone()),
+            )
+            .await
+            .unwrap();
+            let server = KeeperServer::serve(Arc::clone(&adapter), "127.0.0.1:0")
+                .await
+                .unwrap();
+
+            let mut alice = TestZkClient::connect(server.listen_addr, 15_000)
+                .await
+                .unwrap();
+            assert_eq!(alice.auth("digest", b"alice:alice-secret").await, ZOK);
+
+            // Invalid ACLs on Create MUST fail with ZINVALIDACL (-114).
+            assert_eq!(
+                alice.create_with_acls("/bad-empty", b"x", &[], 0).await.0,
+                ZINVALIDACL
+            );
+            assert_eq!(
+                alice
+                    .create_with_acls("/bad-zero-perm", b"x", &[Acl::new(0, "world", "anyone")], 0)
+                    .await
+                    .0,
+                ZINVALIDACL
+            );
+            assert_eq!(
+                alice
+                    .create_with_acls("/bad-scheme", b"x", &[Acl::new(ACL_PERM_READ, "", "x")], 0)
+                    .await
+                    .0,
+                ZINVALIDACL
+            );
+            assert_eq!(
+                alice
+                    .create_with_acls("/bad-id", b"x", &[Acl::new(ACL_PERM_READ, "digest", "")], 0)
+                    .await
+                    .0,
+                ZINVALIDACL
+            );
+
+            // Create /vault and /vault/item with alice's digest ACL.
+            assert_eq!(
+                alice
+                    .create_with_acls("/vault", b"top-secret", &alice_acl, 0)
+                    .await,
+                (ZOK, "/vault".to_string())
+            );
+            assert_eq!(
+                alice
+                    .create_with_acls("/vault/item", b"payload-0", &alice_acl, 0)
+                    .await,
+                (ZOK, "/vault/item".to_string())
+            );
+
+            // Invalid ACL on SetACL MUST fail with ZINVALIDACL (-114).
+            assert_eq!(alice.set_acl("/vault", &[], 0).await.0, ZINVALIDACL);
+            assert_eq!(
+                alice
+                    .set_acl("/vault", &[Acl::new(0, "digest", format!("alice:{alice_digest}"))], 0)
+                    .await
+                    .0,
+                ZINVALIDACL
+            );
+
+            // Valid SetACL persists and bumps aversion 0 -> 1.
+            let (err, aver) = alice.set_acl("/vault", &alice_acl, 0).await;
+            assert_eq!(err, ZOK);
+            assert_eq!(aver, 1);
+
+            alice.close().await;
+            server.stop().await;
+            backend.stop().await;
+        }
+
+        // ── Phase 2: Reload Quasar store from disk and verify persisted ACL + strict NoAuth ──
+        let backend2: Arc<dyn StorageBackend> = Arc::new(
+            QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap())
+                .await
+                .unwrap(),
+        );
+        let adapter2 = KeeperAdapter::start_with_auth(
+            Arc::clone(&backend2),
+            KeeperAuthConfig::with_digest_users(digest_users),
+        )
+        .await
+        .unwrap();
+        let server2 = KeeperServer::serve(Arc::clone(&adapter2), "127.0.0.1:0")
+            .await
+            .unwrap();
+
+        let make_multi_set_and_create = |child_path: &str, acls: &[Acl]| -> Vec<u8> {
+            let mut m = WireWriter::with_capacity(128);
+            // op 0: Set /vault
+            m.write_i32(OP_SET);
+            m.write_bool(false);
+            m.write_i32(-1);
+            m.write_string("/vault");
+            m.write_bytes(b"multi-mutated");
+            m.write_i32(-1);
+            // op 1: Create child under /vault
+            m.write_i32(OP_CREATE);
+            m.write_bool(false);
+            m.write_i32(-1);
+            m.write_string(child_path);
+            m.write_bytes(b"child");
+            m.write_acls(acls);
+            m.write_i32(0);
+            // footer
+            m.write_i32(OP_ERROR);
+            m.write_bool(true);
+            m.write_i32(-1);
+            m.buf
+        };
+
+        // Helper verifying every operation returns ZNOAUTH (-102) for an unauthorized client.
+        async fn assert_all_ops_noauth(
+            client: &mut TestZkClient,
+            alice_acl: &[Acl],
+            multi_body: &[u8],
+            label: &str,
+        ) {
+            assert_eq!(client.get("/vault", false).await.0, ZNOAUTH, "{label}: GetData");
+            assert_eq!(client.exists("/vault", false).await, ZNOAUTH, "{label}: Exists");
+            assert_eq!(client.list("/vault", false).await.0, ZNOAUTH, "{label}: GetChildren");
+            assert_eq!(client.sync("/vault").await, ZNOAUTH, "{label}: Sync");
+            assert_eq!(
+                client.set("/vault", b"pwned", -1).await,
+                ZNOAUTH,
+                "{label}: SetData"
+            );
+            assert_eq!(
+                client
+                    .create_with_acls("/vault/unauth", b"x", alice_acl, 0)
+                    .await
+                    .0,
+                ZNOAUTH,
+                "{label}: Create"
+            );
+            assert_eq!(
+                client.delete("/vault/item", -1).await,
+                ZNOAUTH,
+                "{label}: Delete"
+            );
+            assert_eq!(
+                client.get_acl("/vault").await.0,
+                ZNOAUTH,
+                "{label}: GetACL"
+            );
+            assert_eq!(
+                client.set_acl("/vault", alice_acl, -1).await.0,
+                ZNOAUTH,
+                "{label}: SetACL"
+            );
+            // Multi must fail atomically with ZNOAUTH on op 0 and commit nothing!
+            let (_, _, outer_err, rest) = client.send_op(OP_MULTI, multi_body).await;
+            assert_eq!(outer_err, ZOK, "{label}: Multi outer wire reply");
+            let mut mr = WireReader::new(&rest);
+            assert_eq!(mr.read_i32().unwrap(), OP_ERROR);
+            assert!(!mr.read_bool().unwrap());
+            assert_eq!(mr.read_i32().unwrap(), ZNOAUTH, "{label}: Multi op 0 NoAuth");
+            assert_eq!(mr.read_i32().unwrap(), ZNOAUTH);
+            assert_eq!(mr.read_i32().unwrap(), OP_ERROR);
+            assert!(!mr.read_bool().unwrap());
+            assert_eq!(
+                mr.read_i32().unwrap(),
+                ZRUNTIMEINCONSISTENCY,
+                "{label}: Multi op 1 tail"
+            );
+        }
+
+        // 1. Unauthenticated client MUST fail with ZNOAUTH (-102) on every operation.
+        let mut unauth = TestZkClient::connect(server2.listen_addr, 15_000)
+            .await
+            .unwrap();
+        let multi_unauth = make_multi_set_and_create("/vault/m-unauth", &alice_acl);
+        assert_all_ops_noauth(&mut unauth, &alice_acl, &multi_unauth, "unauthenticated").await;
+        unauth.close().await;
+
+        // 2. Wrong authenticated user (`bob`) MUST fail with ZNOAUTH (-102) on every operation.
+        let mut bob = TestZkClient::connect(server2.listen_addr, 15_000)
+            .await
+            .unwrap();
+        assert_eq!(bob.auth("digest", b"bob:bob-secret").await, ZOK);
+        let multi_bob = make_multi_set_and_create("/vault/m-bob", &alice_acl);
+        assert_all_ops_noauth(&mut bob, &alice_acl, &multi_bob, "wrong-user bob").await;
+        bob.close().await;
+
+        // 3. Properly AUTH'd `alice` reads exact persisted ACL and succeeds on EVERY operation!
+        let mut alice2 = TestZkClient::connect(server2.listen_addr, 15_000)
+            .await
+            .unwrap();
+        assert_eq!(alice2.auth("digest", b"alice:alice-secret").await, ZOK);
+
+        let (err, persisted_acls, persisted_aver) = alice2.get_acl("/vault").await;
+        assert_eq!(err, ZOK);
+        assert_eq!(
+            persisted_acls, alice_acl,
+            "GetACL after restart must return the exact persisted digest ACL, never world:anyone"
+        );
+        assert_eq!(persisted_aver, 1);
+
+        let (err, data, ver) = alice2.get("/vault", false).await;
+        assert_eq!(err, ZOK);
+        assert_eq!(data, b"top-secret");
+        assert_eq!(ver, 0);
+        assert_eq!(alice2.exists("/vault", false).await, ZOK);
+        assert_eq!(alice2.sync("/vault").await, ZOK);
+        assert_eq!(alice2.list("/vault", false).await, (ZOK, vec!["item".to_string()]));
+        assert_eq!(alice2.set("/vault", b"updated-by-alice", 0).await, ZOK);
+        assert_eq!(
+            alice2
+                .create_with_acls("/vault/child", b"c1", &alice_acl, 0)
+                .await,
+            (ZOK, "/vault/child".to_string())
+        );
+        assert_eq!(alice2.delete("/vault/child", 0).await, ZOK);
+        let (err, new_aver) = alice2.set_acl("/vault", &alice_acl, 1).await;
+        assert_eq!(err, ZOK);
+        assert_eq!(new_aver, 2);
+
+        // Multi succeeds for authenticated `alice`.
+        let multi_alice = make_multi_set_and_create("/vault/m-alice", &alice_acl);
+        let (_, _, outer_err, rest) = alice2.send_op(OP_MULTI, &multi_alice).await;
+        assert_eq!(outer_err, ZOK);
+        let mut mr = WireReader::new(&rest);
+        assert_eq!(mr.read_i32().unwrap(), OP_SET);
+        assert!(!mr.read_bool().unwrap());
+        assert_eq!(mr.read_i32().unwrap(), ZOK);
+        let (err, data, _) = alice2.get("/vault", false).await;
+        assert_eq!(err, ZOK);
+        assert_eq!(data, b"multi-mutated");
+        assert_eq!(alice2.exists("/vault/m-alice", false).await, ZOK);
+
+        alice2.close().await;
+        server2.stop().await;
+        backend2.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_keeper_tcp_mtls_accepts_verified_peer_and_rejects_plaintext_and_untrusted_client() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use rustls_pki_types::ServerName;
+        use tokio_rustls::TlsConnector;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "quasar://{}?node-id=zk-mtls&sync=false",
+            dir.path().display()
+        );
+        let backend: Arc<dyn StorageBackend> = Arc::new(
+            QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap())
+                .await
+                .unwrap(),
+        );
+        let adapter = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+
+        // 0. Fail closed on startup if require_tls is true without cert/key/CA.
+        let fail_cfg = KeeperServerConfig {
+            tls: KeeperTlsConfig {
+                require_tls: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            KeeperServer::serve_with_config(Arc::clone(&adapter), "127.0.0.1:0", fail_cfg)
+                .await
+                .is_err(),
+            "require_tls=true without cert/key/CA must fail closed on startup"
+        );
+
+        // Build real trusted CA, server cert, trusted client cert, and untrusted CA + client cert.
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let srv_params =
+            CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+        let srv_key = KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+        let cli_params = CertificateParams::new(vec!["datastore-client".to_string()]).unwrap();
+        let cli_key = KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_cert, &ca_key).unwrap();
+
+        let mut bad_ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        bad_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let bad_ca_key = KeyPair::generate().unwrap();
+        let bad_ca_cert = bad_ca_params.self_signed(&bad_ca_key).unwrap();
+        let bad_cli_params = CertificateParams::new(vec!["rogue-client".to_string()]).unwrap();
+        let bad_cli_key = KeyPair::generate().unwrap();
+        let bad_cli_cert = bad_cli_params
+            .signed_by(&bad_cli_key, &bad_ca_cert, &bad_ca_key)
+            .unwrap();
+
+        let ca_path = dir.path().join("ca.crt");
+        let srv_cert_path = dir.path().join("server.crt");
+        let srv_key_path = dir.path().join("server.key");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&srv_cert_path, srv_cert.pem()).unwrap();
+        std::fs::write(&srv_key_path, srv_key.serialize_pem()).unwrap();
+
+        let tls_cfg = KeeperTlsConfig {
+            cert_path: Some(srv_cert_path),
+            key_path: Some(srv_key_path),
+            ca_path: Some(ca_path),
+            require_tls: true,
+        };
+        let server = KeeperServer::serve_with_config(
+            Arc::clone(&adapter),
+            "127.0.0.1:0",
+            KeeperServerConfig {
+                reap_interval: Duration::from_secs(1),
+                tls: tls_cfg,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(server.tls_enabled);
+
+        // 1. Plaintext TCP connection MUST be rejected immediately before any Keeper framing.
+        {
+            let mut plain = TcpStream::connect(server.listen_addr).await.unwrap();
+            let _ = plain.write_all(b"ruok").await;
+            let _ = plain.flush().await;
+            let mut resp = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), plain.read_to_end(&mut resp)).await;
+            assert!(
+                !String::from_utf8_lossy(&resp).contains("imok"),
+                "plaintext TCP client must never receive a Keeper response over mTLS listener"
+            );
+        }
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client_roots = rustls::RootCertStore::empty();
+        client_roots.add(ca_cert.der().clone()).unwrap();
+
+        // 2. TLS 1.3 client with NO client certificate MUST be rejected.
+        {
+            let no_auth_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(client_roots.clone())
+                .with_no_client_auth();
+            let connector = TlsConnector::from(Arc::new(no_auth_cfg));
+            let tcp = TcpStream::connect(server.listen_addr).await.unwrap();
+            let res = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await;
+            let rejected = match res {
+                Err(_) => true,
+                Ok(mut tls) => {
+                    let _ = tls.write_all(b"ruok").await;
+                    let _ = tls.flush().await;
+                    let mut buf = Vec::new();
+                    match tls.read_to_end(&mut buf).await {
+                        Err(_) => true,
+                        Ok(_) => buf.is_empty(),
+                    }
+                }
+            };
+            assert!(
+                rejected,
+                "TLS client without client cert must be rejected by mTLS WebPkiClientVerifier"
+            );
+        }
+
+        // 3. TLS 1.3 client with UNTRUSTED-CA client certificate MUST be rejected.
+        {
+            let bad_key = PrivateKeyDer::try_from(bad_cli_key.serialize_der()).unwrap();
+            let untrusted_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(client_roots.clone())
+                .with_client_auth_cert(vec![bad_cli_cert.der().clone()], bad_key)
+                .unwrap();
+            let connector = TlsConnector::from(Arc::new(untrusted_cfg));
+            let tcp = TcpStream::connect(server.listen_addr).await.unwrap();
+            let res = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await;
+            let rejected = match res {
+                Err(_) => true,
+                Ok(mut tls) => {
+                    let _ = tls.write_all(b"ruok").await;
+                    let _ = tls.flush().await;
+                    let mut buf = Vec::new();
+                    match tls.read_to_end(&mut buf).await {
+                        Err(_) => true,
+                        Ok(_) => buf.is_empty(),
+                    }
+                }
+            };
+            assert!(
+                rejected,
+                "TLS client with untrusted-CA cert must be rejected by mTLS WebPkiClientVerifier"
+            );
+        }
+
+        // 4. Verified TLS 1.3 mTLS peer MUST succeed (both 4LW and full ZooKeeper binary CRUD).
+        let trusted_key = PrivateKeyDer::try_from(cli_key.serialize_der()).unwrap();
+        let trusted_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(client_roots)
+            .with_client_auth_cert(vec![cli_cert.der().clone()], trusted_key)
+            .unwrap();
+        let connector = TlsConnector::from(Arc::new(trusted_cfg));
+
+        // 4a. 4LW `ruok` over TLS 1.3 mTLS
+        {
+            let tcp = TcpStream::connect(server.listen_addr).await.unwrap();
+            let mut tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            tls.write_all(b"ruok").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut out = String::new();
+            tls.read_to_string(&mut out).await.unwrap();
+            assert_eq!(out, "imok");
+        }
+
+        // 4b. Full ZooKeeper binary handshake + Create + Get over TLS 1.3 mTLS
+        {
+            let tcp = TcpStream::connect(server.listen_addr).await.unwrap();
+            let tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            let mut zk = TestZkClient::handshake_stream(tls, 10_000, 0, &[0u8; PASSWORD_LENGTH])
+                .await
+                .unwrap();
+            assert_eq!(
+                zk.create("/mtls-ok", b"verified-peer", 0).await,
+                (ZOK, "/mtls-ok".to_string())
+            );
+            let (err, data, ver) = zk.get("/mtls-ok", false).await;
+            assert_eq!(err, ZOK);
+            assert_eq!(data, b"verified-peer");
+            assert_eq!(ver, 0);
+            zk.close().await;
+        }
+
+        server.stop().await;
+        backend.stop().await;
     }
 }

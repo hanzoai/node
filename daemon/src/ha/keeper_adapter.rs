@@ -15,7 +15,12 @@
 use crate::ha::backend::{
     BackendError, BackendStatus, BatchOp, EventBatch, KeyValue, StorageBackend,
 };
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use lux_consensus::sha256;
+use ring::digest::{digest as ring_digest, SHA1_FOR_LEGACY_USE_ONLY, SHA256 as RING_SHA256};
+use ring::rand::{SecureRandom, SystemRandom};
+use subtle::ConstantTimeEq;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -27,6 +32,332 @@ use tokio::task::JoinHandle;
 
 const ZNODE_PREFIX: &str = "/lp0400/znodes";
 const SESSION_PREFIX: &str = "/lp0400/sessions";
+
+pub const SESSION_PASSWORD_LEN: usize = 16;
+
+// ZooKeeper / ClickHouse Keeper ACL permission bitmask.
+pub const ACL_PERM_READ: i32 = 1;
+pub const ACL_PERM_WRITE: i32 = 2;
+pub const ACL_PERM_CREATE: i32 = 4;
+pub const ACL_PERM_DELETE: i32 = 8;
+pub const ACL_PERM_ADMIN: i32 = 16;
+pub const ACL_PERM_ALL: i32 =
+    ACL_PERM_READ | ACL_PERM_WRITE | ACL_PERM_CREATE | ACL_PERM_DELETE | ACL_PERM_ADMIN;
+
+/// Persisted ZooKeeper / Keeper ACL entry stored durably with each znode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acl {
+    pub perms: i32,
+    pub scheme: String,
+    pub id: String,
+}
+
+impl Acl {
+    pub fn new(perms: i32, scheme: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            perms,
+            scheme: scheme.into(),
+            id: id.into(),
+        }
+    }
+
+    pub fn world_anyone_all() -> Self {
+        Self::new(ACL_PERM_ALL, "world", "anyone")
+    }
+}
+
+/// Verified authentication identity bound to a durable Keeper session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AuthIdentity {
+    pub scheme: String,
+    pub id: String,
+}
+
+/// Computes the standard ZooKeeper `DigestAuthenticationProvider` SHA-1 base64 digest
+/// of `"user:password"`.
+#[allow(dead_code)]
+pub fn compute_digest_sha1(user: &str, password: &str) -> String {
+    let raw = format!("{user}:{password}");
+    B64.encode(ring_digest(&SHA1_FOR_LEGACY_USE_ONLY, raw.as_bytes()).as_ref())
+}
+
+/// Computes the SHA-256 base64 digest of `"user:password"`.
+#[allow(dead_code)]
+pub fn compute_digest_sha256(user: &str, password: &str) -> String {
+    let raw = format!("{user}:{password}");
+    B64.encode(ring_digest(&RING_SHA256, raw.as_bytes()).as_ref())
+}
+
+/// Parses `HANZO_KEEPER_DIGEST_USERS` (`user:digest,user2:sha256:digest2`).
+/// Rejects malformed entries fail-closed.
+pub fn parse_digest_users(raw: &str) -> Result<HashMap<String, String>, String> {
+    let mut out = HashMap::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((user, expected)) = entry.split_once(':') else {
+            return Err("invalid HANZO_KEEPER_DIGEST_USERS entry: expected 'user:digest'".into());
+        };
+        let user = user.trim();
+        let expected = expected.trim();
+        if user.is_empty() || expected.is_empty() {
+            return Err("invalid HANZO_KEEPER_DIGEST_USERS entry: empty user or digest".into());
+        }
+        validate_configured_digest(expected)?;
+        out.insert(user.to_string(), expected.to_string());
+    }
+    Ok(out)
+}
+
+fn validate_configured_digest(expected: &str) -> Result<(), String> {
+    if let Some(b64) = expected.strip_prefix("sha256:") {
+        let decoded = B64
+            .decode(b64)
+            .map_err(|_| "invalid sha256 base64 digest in keeper auth config".to_string())?;
+        if decoded.len() != 32 {
+            return Err("sha256 digest must decode to 32 bytes".into());
+        }
+        return Ok(());
+    }
+    if let Some(b64) = expected.strip_prefix("sha1:") {
+        let decoded = B64
+            .decode(b64)
+            .map_err(|_| "invalid sha1 base64 digest in keeper auth config".to_string())?;
+        if decoded.len() != 20 {
+            return Err("sha1 digest must decode to 20 bytes".into());
+        }
+        return Ok(());
+    }
+    let decoded = B64
+        .decode(expected)
+        .map_err(|_| "invalid base64 digest in keeper auth config".to_string())?;
+    if decoded.len() != 20 && decoded.len() != 32 {
+        return Err("keeper digest must decode to 20 bytes (sha1) or 32 bytes (sha256)".into());
+    }
+    Ok(())
+}
+
+/// Authentication and authorization configuration for [`KeeperAdapter`].
+#[derive(Clone, Default)]
+pub struct KeeperAuthConfig {
+    /// Configured `digest` users (`username -> expected base64 sha1/sha256 digest`).
+    pub digest_users: HashMap<String, String>,
+    /// Optional native Hanzo IAM JWT/OIDC verifier (`daemon/src/auth.rs`) for `iam`/`bearer`.
+    pub iam_verifier: Option<Arc<crate::auth::Verifier>>,
+    /// Strict default-deny mode for unauthenticated sessions (`HANZO_KEEPER_REQUIRE_AUTH`).
+    /// Defaults to `true` whenever `digest_users` or `iam_verifier` is configured.
+    pub require_auth: bool,
+}
+
+impl fmt::Debug for KeeperAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeeperAuthConfig")
+            .field("digest_users_count", &self.digest_users.len())
+            .field("iam_enabled", &self.iam_verifier.is_some())
+            .field("require_auth", &self.require_auth)
+            .finish()
+    }
+}
+
+impl KeeperAuthConfig {
+    #[allow(dead_code)]
+    pub fn with_digest_users(digest_users: HashMap<String, String>) -> Self {
+        let require_auth = !digest_users.is_empty();
+        Self {
+            digest_users,
+            iam_verifier: None,
+            require_auth,
+        }
+    }
+
+    pub fn verify_digest(
+        &self,
+        user: &str,
+        password: &str,
+    ) -> Result<Vec<AuthIdentity>, KeeperError> {
+        if user.is_empty() || password.is_empty() {
+            return Err(KeeperError::AuthFailed(
+                "empty digest username or password".into(),
+            ));
+        }
+        let Some(expected) = self.digest_users.get(user) else {
+            return Err(KeeperError::AuthFailed("unknown digest user".into()));
+        };
+        let raw = format!("{user}:{password}");
+        if let Some(b64) = expected.strip_prefix("sha256:") {
+            let expected_bytes = B64
+                .decode(b64)
+                .map_err(|_| KeeperError::AuthFailed("malformed configured sha256 digest".into()))?;
+            if expected_bytes.len() != 32 {
+                return Err(KeeperError::AuthFailed(
+                    "malformed configured sha256 digest length".into(),
+                ));
+            }
+            let actual = ring_digest(&RING_SHA256, raw.as_bytes());
+            if !bool::from(expected_bytes.as_slice().ct_eq(actual.as_ref())) {
+                return Err(KeeperError::AuthFailed("digest credential mismatch".into()));
+            }
+            return Ok(vec![
+                AuthIdentity {
+                    scheme: "digest".to_string(),
+                    id: format!("{user}:{b64}"),
+                },
+                AuthIdentity {
+                    scheme: "digest".to_string(),
+                    id: format!("{user}:{expected}"),
+                },
+            ]);
+        }
+        if let Some(b64) = expected.strip_prefix("sha1:") {
+            let expected_bytes = B64
+                .decode(b64)
+                .map_err(|_| KeeperError::AuthFailed("malformed configured sha1 digest".into()))?;
+            if expected_bytes.len() != 20 {
+                return Err(KeeperError::AuthFailed(
+                    "malformed configured sha1 digest length".into(),
+                ));
+            }
+            let actual = ring_digest(&SHA1_FOR_LEGACY_USE_ONLY, raw.as_bytes());
+            if !bool::from(expected_bytes.as_slice().ct_eq(actual.as_ref())) {
+                return Err(KeeperError::AuthFailed("digest credential mismatch".into()));
+            }
+            return Ok(vec![
+                AuthIdentity {
+                    scheme: "digest".to_string(),
+                    id: format!("{user}:{b64}"),
+                },
+                AuthIdentity {
+                    scheme: "digest".to_string(),
+                    id: format!("{user}:{expected}"),
+                },
+            ]);
+        }
+        let expected_bytes = B64
+            .decode(expected)
+            .map_err(|_| KeeperError::AuthFailed("malformed configured digest".into()))?;
+        match expected_bytes.len() {
+            20 => {
+                let actual = ring_digest(&SHA1_FOR_LEGACY_USE_ONLY, raw.as_bytes());
+                if !bool::from(expected_bytes.as_slice().ct_eq(actual.as_ref())) {
+                    return Err(KeeperError::AuthFailed("digest credential mismatch".into()));
+                }
+            }
+            32 => {
+                let actual = ring_digest(&RING_SHA256, raw.as_bytes());
+                if !bool::from(expected_bytes.as_slice().ct_eq(actual.as_ref())) {
+                    return Err(KeeperError::AuthFailed("digest credential mismatch".into()));
+                }
+            }
+            _ => {
+                return Err(KeeperError::AuthFailed(
+                    "unsupported configured digest length".into(),
+                ));
+            }
+        }
+        Ok(vec![AuthIdentity {
+            scheme: "digest".to_string(),
+            id: format!("{user}:{expected}"),
+        }])
+    }
+}
+
+/// Validates wire/API ACL lists and resolves ZooKeeper `auth` pseudo-scheme entries.
+pub fn validate_and_resolve_acls(
+    acls: &[Acl],
+    session_identities: &[AuthIdentity],
+) -> Result<Vec<Acl>, KeeperError> {
+    if acls.is_empty() {
+        return Err(KeeperError::InvalidAcl("ACL list must not be empty".into()));
+    }
+    let mut resolved = Vec::with_capacity(acls.len());
+    for acl in acls {
+        if acl.perms <= 0 || (acl.perms & !ACL_PERM_ALL) != 0 {
+            return Err(KeeperError::InvalidAcl(format!(
+                "invalid ACL permission mask: {}",
+                acl.perms
+            )));
+        }
+        let scheme = acl.scheme.trim();
+        let id = acl.id.trim();
+        if scheme.is_empty() {
+            return Err(KeeperError::InvalidAcl(
+                "ACL scheme must not be empty".into(),
+            ));
+        }
+        match scheme {
+            "world" => {
+                if id != "anyone" {
+                    return Err(KeeperError::InvalidAcl(format!(
+                        "world ACL scheme requires id 'anyone', got {id:?}"
+                    )));
+                }
+                resolved.push(Acl::new(acl.perms, "world", "anyone"));
+            }
+            "auth" => {
+                if session_identities.is_empty() {
+                    return Err(KeeperError::InvalidAcl(
+                        "auth ACL scheme requires an authenticated session".into(),
+                    ));
+                }
+                for ident in session_identities {
+                    resolved.push(Acl::new(acl.perms, &ident.scheme, &ident.id));
+                }
+            }
+            "digest" => {
+                let Some((u, d)) = id.split_once(':') else {
+                    return Err(KeeperError::InvalidAcl(
+                        "digest ACL id must be 'user:digest'".into(),
+                    ));
+                };
+                if u.is_empty() || d.is_empty() {
+                    return Err(KeeperError::InvalidAcl(
+                        "digest ACL id must have non-empty user and digest".into(),
+                    ));
+                }
+                resolved.push(Acl::new(acl.perms, "digest", id));
+            }
+            "iam" | "bearer" => {
+                if id.is_empty() {
+                    return Err(KeeperError::InvalidAcl(
+                        "iam ACL id must not be empty".into(),
+                    ));
+                }
+                resolved.push(Acl::new(acl.perms, "iam", id));
+            }
+            _ => {
+                return Err(KeeperError::InvalidAcl(format!(
+                    "unsupported ACL scheme: {scheme:?}"
+                )));
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return Err(KeeperError::InvalidAcl(
+            "resolved ACL list must not be empty".into(),
+        ));
+    }
+    Ok(resolved)
+}
+
+fn generate_session_password() -> Result<[u8; SESSION_PASSWORD_LEN], KeeperError> {
+    let rng = SystemRandom::new();
+    let mut buf = [0u8; SESSION_PASSWORD_LEN];
+    for _ in 0..4 {
+        rng.fill(&mut buf).map_err(|_| {
+            KeeperError::Backend(BackendError::Internal(
+                "CSPRNG failure generating session password".into(),
+            ))
+        })?;
+        if buf.iter().any(|&b| b != 0) {
+            return Ok(buf);
+        }
+    }
+    Err(KeeperError::Backend(BackendError::Internal(
+        "CSPRNG produced degenerate zero session password".into(),
+    )))
+}
 
 fn znode_key(path: &str) -> String {
     if path == "/" {
@@ -139,6 +470,8 @@ struct StoredZNode {
     data: Vec<u8>,
     stat: ZNodeStat,
     next_seq: u64,
+    #[serde(default)]
+    acls: Vec<Acl>,
 }
 
 impl StoredZNode {
@@ -156,8 +489,14 @@ impl StoredZNode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredSession {
     session_id: i64,
+    /// SHA-256 hash of the CSPRNG 16-byte session password (never store raw password on disk).
+    #[serde(default)]
+    password_hash: Vec<u8>,
     ttl_ms: u64,
     expires_at_ms: u64,
+    /// Verified identities bound to this session via `OP_AUTH`.
+    #[serde(default)]
+    auth_ids: Vec<AuthIdentity>,
 }
 
 impl StoredSession {
@@ -177,6 +516,7 @@ impl StoredSession {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeeperError {
     NoNode(String),
+    NoAuth(String),
     NodeExists(String),
     NotEmpty(String),
     BadVersion {
@@ -186,6 +526,8 @@ pub enum KeeperError {
     },
     NoChildrenForEphemerals(String),
     SessionExpired(i64),
+    InvalidAcl(String),
+    AuthFailed(String),
     BadArguments(String),
     Backend(BackendError),
 }
@@ -194,6 +536,7 @@ impl fmt::Display for KeeperError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoNode(p) => write!(f, "keeper: no node at {p}"),
+            Self::NoAuth(m) => write!(f, "keeper: not authenticated/authorized: {m}"),
             Self::NodeExists(p) => write!(f, "keeper: node already exists at {p}"),
             Self::NotEmpty(p) => write!(f, "keeper: node not empty at {p}"),
             Self::BadVersion {
@@ -208,6 +551,8 @@ impl fmt::Display for KeeperError {
                 write!(f, "keeper: ephemeral parent {p} cannot have children")
             }
             Self::SessionExpired(id) => write!(f, "keeper: session {id} expired or missing"),
+            Self::InvalidAcl(m) => write!(f, "keeper: invalid ACL: {m}"),
+            Self::AuthFailed(m) => write!(f, "keeper: authentication failed: {m}"),
             Self::BadArguments(m) => write!(f, "keeper: bad arguments: {m}"),
             Self::Backend(e) => write!(f, "keeper backend: {e}"),
         }
@@ -250,6 +595,7 @@ pub enum KeeperOp {
         path: String,
         data: Vec<u8>,
         mode: CreateMode,
+        acls: Vec<Acl>,
     },
     Set {
         path: String,
@@ -277,6 +623,7 @@ pub enum KeeperOpResult {
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
     pub session_id: i64,
+    pub password: [u8; SESSION_PASSWORD_LEN],
     pub ttl: Duration,
     pub created_zxid: i64,
 }
@@ -478,6 +825,7 @@ impl WatchRegistry {
 /// LP-0400 Keeper-compatible protocol adapter backed directly by Quasar's finalized log.
 pub struct KeeperAdapter {
     backend: Arc<dyn StorageBackend>,
+    auth_config: KeeperAuthConfig,
     watches: Arc<Mutex<WatchRegistry>>,
     last_committed_zxid: Arc<AtomicI64>,
     barrier_notify: Arc<Notify>,
@@ -485,8 +833,16 @@ pub struct KeeperAdapter {
 }
 
 impl KeeperAdapter {
-    /// Opens an LP-0400 Keeper adapter over `backend` and starts the finalized watch pump.
+    /// Opens an LP-0400 Keeper adapter over `backend` with default (permissive local) auth config.
     pub async fn start(backend: Arc<dyn StorageBackend>) -> Result<Arc<Self>, KeeperError> {
+        Self::start_with_auth(backend, KeeperAuthConfig::default()).await
+    }
+
+    /// Opens an LP-0400 Keeper adapter over `backend` with explicit authentication & ACL policy.
+    pub async fn start_with_auth(
+        backend: Arc<dyn StorageBackend>,
+        auth_config: KeeperAuthConfig,
+    ) -> Result<Arc<Self>, KeeperError> {
         let cur_rev = backend.current_revision().await?;
         let watches = Arc::new(Mutex::new(WatchRegistry::new()));
         let last_committed_zxid = Arc::new(AtomicI64::new(cur_rev));
@@ -494,6 +850,7 @@ impl KeeperAdapter {
 
         let adapter = Arc::new(Self {
             backend: Arc::clone(&backend),
+            auth_config,
             watches: Arc::clone(&watches),
             last_committed_zxid: Arc::clone(&last_committed_zxid),
             barrier_notify: Arc::clone(&barrier_notify),
@@ -518,6 +875,10 @@ impl KeeperAdapter {
         });
         *adapter.watch_task.lock().unwrap() = Some(task);
         Ok(adapter)
+    }
+
+    pub fn auth_config(&self) -> &KeeperAuthConfig {
+        &self.auth_config
     }
 
     pub fn stop(&self) {
@@ -718,6 +1079,7 @@ impl KeeperAdapter {
                 ..Default::default()
             },
             next_seq: 0,
+            acls: vec![Acl::world_anyone_all()],
         };
         match self
             .backend
@@ -762,19 +1124,23 @@ impl KeeperAdapter {
         Ok(Some((sess, kv)))
     }
 
-    // ── Session Management ───────────────────────────────────────────────────
+    // ── Session Management & Authentication ──────────────────────────────────
 
     pub async fn create_session(&self, ttl: Duration) -> Result<SessionHandle, KeeperError> {
         let ttl_ms = ttl.as_millis().max(1000) as u64;
         let lease_secs = ttl.as_secs().max(1) as i64;
+        let password = generate_session_password()?;
+        let password_hash = sha256(&password).to_vec();
         let rev = self.backend.current_revision().await?;
-        // Deterministic candidate id derived from log revision + local atomic salt; loop on collision.
+        // Deterministic candidate id derived from log revision; loop on collision.
         let mut candidate = rev.saturating_add(1).max(1);
         loop {
             let sess = StoredSession {
                 session_id: candidate,
+                password_hash: password_hash.clone(),
                 ttl_ms,
                 expires_at_ms: now_millis().saturating_add(ttl_ms),
+                auth_ids: Vec::new(),
             };
             match self
                 .backend
@@ -782,12 +1148,12 @@ impl KeeperAdapter {
                 .await
             {
                 Ok(created_rev) => {
-                    self.last_committed_zxid
-                        .fetch_max(created_rev, Ordering::AcqRel);
+                    let zxid = self.read_barrier(Some(created_rev)).await?;
                     return Ok(SessionHandle {
                         session_id: candidate,
+                        password,
                         ttl,
-                        created_zxid: created_rev,
+                        created_zxid: zxid,
                     });
                 }
                 Err(BackendError::KeyExists) => candidate += 1,
@@ -796,35 +1162,255 @@ impl KeeperAdapter {
         }
     }
 
-    pub async fn heartbeat_session(
+    /// Validates an existing session's 16-byte password in constant time before
+    /// allowing reconnect. Fails closed on missing, expired, empty, all-zero, or
+    /// mismatched passwords — never resumes or hijacks an unverified session.
+    pub async fn resume_session(
         &self,
         session_id: i64,
+        password: &[u8],
         ttl: Duration,
-    ) -> Result<(), KeeperError> {
-        let Some((mut sess, kv)) = self.load_session(session_id).await? else {
+    ) -> Result<SessionHandle, KeeperError> {
+        if session_id <= 0
+            || password.len() != SESSION_PASSWORD_LEN
+            || password.iter().all(|&b| b == 0)
+        {
+            return Err(KeeperError::SessionExpired(session_id));
+        }
+        let presented_hash = sha256(password);
+        let ttl_ms = ttl.as_millis().max(1000) as u64;
+        let lease_secs = ttl.as_secs().max(1) as i64;
+
+        for attempt in 0..4u32 {
+            let Some((mut sess, kv)) = self.load_session(session_id).await? else {
+                return Err(KeeperError::SessionExpired(session_id));
+            };
+            if sess.expires_at_ms <= now_millis() || sess.password_hash.len() != 32 {
+                return Err(KeeperError::SessionExpired(session_id));
+            }
+            if !bool::from(sess.password_hash.as_slice().ct_eq(&presented_hash)) {
+                return Err(KeeperError::SessionExpired(session_id));
+            }
+            sess.ttl_ms = ttl_ms;
+            sess.expires_at_ms = now_millis().saturating_add(ttl_ms);
+            let (rev, _, ok) = self
+                .backend
+                .update(
+                    &session_key(session_id),
+                    sess.encode()?,
+                    kv.mod_revision,
+                    lease_secs,
+                )
+                .await?;
+            if ok {
+                self.last_committed_zxid.fetch_max(rev, Ordering::AcqRel);
+                let mut pw_arr = [0u8; SESSION_PASSWORD_LEN];
+                pw_arr.copy_from_slice(password);
+                return Ok(SessionHandle {
+                    session_id,
+                    password: pw_arr,
+                    ttl,
+                    created_zxid: rev,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(2 + attempt as u64 * 2)).await;
+        }
+        Err(KeeperError::SessionExpired(session_id))
+    }
+
+    /// Verifies client credentials (`digest`, `iam`, `bearer`) and durably binds
+    /// the verified identity(ies) onto the session in Quasar. Fails closed with
+    /// `KeeperError::AuthFailed` on empty, malformed, unknown, or invalid credentials.
+    pub async fn authenticate_session(
+        &self,
+        session_id: i64,
+        scheme: &str,
+        credentials: &[u8],
+    ) -> Result<i64, KeeperError> {
+        let scheme = scheme.trim();
+        if scheme.is_empty() || credentials.is_empty() {
+            return Err(KeeperError::AuthFailed(
+                "empty auth scheme or credentials".into(),
+            ));
+        }
+
+        let verified_ids = match scheme {
+            "digest" => {
+                let cred_str = std::str::from_utf8(credentials)
+                    .map_err(|_| KeeperError::AuthFailed("non-UTF8 digest credentials".into()))?;
+                let Some((user, pass)) = cred_str.split_once(':') else {
+                    return Err(KeeperError::AuthFailed(
+                        "digest credentials must be 'user:password'".into(),
+                    ));
+                };
+                self.auth_config.verify_digest(user, pass)?
+            }
+            "iam" | "bearer" => {
+                let Some(verifier) = &self.auth_config.iam_verifier else {
+                    return Err(KeeperError::AuthFailed(
+                        "IAM verifier is not configured".into(),
+                    ));
+                };
+                let raw = std::str::from_utf8(credentials)
+                    .map_err(|_| KeeperError::AuthFailed("non-UTF8 bearer token".into()))?
+                    .trim();
+                let token = raw
+                    .strip_prefix("Bearer ")
+                    .or_else(|| raw.strip_prefix("bearer "))
+                    .unwrap_or(raw)
+                    .trim()
+                    .to_string();
+                if token.is_empty() {
+                    return Err(KeeperError::AuthFailed("empty bearer token".into()));
+                }
+                let verifier = Arc::clone(verifier);
+                let principal = tokio::task::spawn_blocking(move || verifier.verify(&token))
+                    .await
+                    .map_err(|e| {
+                        KeeperError::AuthFailed(format!("IAM verifier task failed: {e}"))
+                    })?
+                    .map_err(|e| KeeperError::AuthFailed(format!("IAM token rejected: {e}")))?;
+
+                let mut ids = vec![AuthIdentity {
+                    scheme: "iam".to_string(),
+                    id: principal.label(),
+                }];
+                if !principal.sub.is_empty() {
+                    ids.push(AuthIdentity {
+                        scheme: "iam".to_string(),
+                        id: principal.sub,
+                    });
+                }
+                ids
+            }
+            _ => {
+                return Err(KeeperError::AuthFailed(format!(
+                    "unsupported auth scheme: {scheme:?}"
+                )));
+            }
+        };
+
+        for attempt in 0..8u32 {
+            let Some((mut sess, kv)) = self.load_session(session_id).await? else {
+                return Err(KeeperError::SessionExpired(session_id));
+            };
+            if sess.expires_at_ms <= now_millis() {
+                return Err(KeeperError::SessionExpired(session_id));
+            }
+            for ident in &verified_ids {
+                if !sess.auth_ids.contains(ident) {
+                    sess.auth_ids.push(ident.clone());
+                }
+            }
+            let lease_secs = (sess.ttl_ms / 1000).max(1) as i64;
+            let (rev, _, ok) = self
+                .backend
+                .update(
+                    &session_key(session_id),
+                    sess.encode()?,
+                    kv.mod_revision,
+                    lease_secs,
+                )
+                .await?;
+            if ok {
+                let zxid = self.read_barrier(Some(rev)).await?;
+                return Ok(zxid);
+            }
+            tokio::time::sleep(Duration::from_millis(2 + attempt as u64 * 2)).await;
+        }
+        Err(KeeperError::Backend(BackendError::Internal(
+            "concurrent modification persisting session auth identity".into(),
+        )))
+    }
+
+    pub async fn session_identities(
+        &self,
+        session_id: i64,
+    ) -> Result<Vec<AuthIdentity>, KeeperError> {
+        let Some((sess, _)) = self.load_session(session_id).await? else {
             return Err(KeeperError::SessionExpired(session_id));
         };
         if sess.expires_at_ms <= now_millis() {
             return Err(KeeperError::SessionExpired(session_id));
         }
+        Ok(sess.auth_ids)
+    }
+
+    async fn load_session_identities(
+        &self,
+        session_id: Option<i64>,
+    ) -> Result<Vec<AuthIdentity>, KeeperError> {
+        match session_id {
+            Some(sid) => self.session_identities(sid).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn check_acl_perm(
+        &self,
+        path: &str,
+        acls: &[Acl],
+        identities: &[AuthIdentity],
+        required_any_of: i32,
+    ) -> Result<(), KeeperError> {
+        if self.auth_config.require_auth && identities.is_empty() {
+            return Err(KeeperError::NoAuth(format!(
+                "authentication required for {path}"
+            )));
+        }
+        for acl in acls {
+            if (acl.perms & required_any_of) == 0 {
+                continue;
+            }
+            if acl.scheme == "world" && acl.id == "anyone" {
+                return Ok(());
+            }
+            for ident in identities {
+                let scheme_match = ident.scheme == acl.scheme
+                    || (ident.scheme == "iam" && acl.scheme == "bearer")
+                    || (ident.scheme == "bearer" && acl.scheme == "iam");
+                if scheme_match && ident.id == acl.id {
+                    return Ok(());
+                }
+            }
+        }
+        Err(KeeperError::NoAuth(format!(
+            "insufficient ACL permissions ({required_any_of:#x}) for {path}"
+        )))
+    }
+
+    pub async fn heartbeat_session(
+        &self,
+        session_id: i64,
+        ttl: Duration,
+    ) -> Result<(), KeeperError> {
         let ttl_ms = ttl.as_millis().max(1000) as u64;
         let lease_secs = ttl.as_secs().max(1) as i64;
-        sess.ttl_ms = ttl_ms;
-        sess.expires_at_ms = now_millis().saturating_add(ttl_ms);
-        let (rev, _, ok) = self
-            .backend
-            .update(
-                &session_key(session_id),
-                sess.encode()?,
-                kv.mod_revision,
-                lease_secs,
-            )
-            .await?;
-        if !ok {
-            return Err(KeeperError::SessionExpired(session_id));
+        for attempt in 0..4u32 {
+            let Some((mut sess, kv)) = self.load_session(session_id).await? else {
+                return Err(KeeperError::SessionExpired(session_id));
+            };
+            if sess.expires_at_ms <= now_millis() {
+                return Err(KeeperError::SessionExpired(session_id));
+            }
+            sess.ttl_ms = ttl_ms;
+            sess.expires_at_ms = now_millis().saturating_add(ttl_ms);
+            let (rev, _, ok) = self
+                .backend
+                .update(
+                    &session_key(session_id),
+                    sess.encode()?,
+                    kv.mod_revision,
+                    lease_secs,
+                )
+                .await?;
+            if ok {
+                self.last_committed_zxid.fetch_max(rev, Ordering::AcqRel);
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(2 + attempt as u64 * 2)).await;
         }
-        self.last_committed_zxid.fetch_max(rev, Ordering::AcqRel);
-        Ok(())
+        Err(KeeperError::SessionExpired(session_id))
     }
 
     /// Closes a session and atomically deletes all ephemeral znodes it owns in a single
@@ -965,12 +1551,25 @@ impl KeeperAdapter {
         mode: CreateMode,
         session_id: Option<i64>,
     ) -> Result<(String, ZNodeStat, i64), KeeperError> {
+        self.create_with_acl(path, data, mode, vec![Acl::world_anyone_all()], session_id)
+            .await
+    }
+
+    pub async fn create_with_acl(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+        mode: CreateMode,
+        acls: Vec<Acl>,
+        session_id: Option<i64>,
+    ) -> Result<(String, ZNodeStat, i64), KeeperError> {
         let (results, zxid) = self
             .multi(
                 vec![KeeperOp::Create {
                     path: path.to_string(),
                     data,
                     mode,
+                    acls,
                 }],
                 session_id,
             )
@@ -987,6 +1586,17 @@ impl KeeperAdapter {
         data: Vec<u8>,
         expected_version: i32,
     ) -> Result<(ZNodeStat, i64), KeeperError> {
+        self.set_for_session(path, data, expected_version, None)
+            .await
+    }
+
+    pub async fn set_for_session(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+        expected_version: i32,
+        session_id: Option<i64>,
+    ) -> Result<(ZNodeStat, i64), KeeperError> {
         let (results, zxid) = self
             .multi(
                 vec![KeeperOp::Set {
@@ -994,7 +1604,7 @@ impl KeeperAdapter {
                     data,
                     version: expected_version,
                 }],
-                None,
+                session_id,
             )
             .await?;
         match results.into_iter().next() {
@@ -1004,16 +1614,140 @@ impl KeeperAdapter {
     }
 
     pub async fn delete(&self, path: &str, expected_version: i32) -> Result<i64, KeeperError> {
+        self.delete_for_session(path, expected_version, None).await
+    }
+
+    pub async fn delete_for_session(
+        &self,
+        path: &str,
+        expected_version: i32,
+        session_id: Option<i64>,
+    ) -> Result<i64, KeeperError> {
         let (_, zxid) = self
             .multi(
                 vec![KeeperOp::Delete {
                     path: path.to_string(),
                     version: expected_version,
                 }],
-                None,
+                session_id,
             )
             .await?;
         Ok(zxid)
+    }
+
+    /// Returns the real persisted ACLs for `path` (requires `READ` or `ADMIN` on `path`).
+    pub async fn get_acl(
+        &self,
+        path: &str,
+        session_id: Option<i64>,
+    ) -> Result<(Vec<Acl>, ZNodeStat, i64), KeeperError> {
+        let norm = validate_znode_path(path)?;
+        let identities = self.load_session_identities(session_id).await?;
+        let zxid = self.read_barrier(None).await?;
+        let Some((node, _)) = self.load_znode(&norm).await? else {
+            if self.auth_config.require_auth && identities.is_empty() {
+                return Err(KeeperError::NoAuth(format!(
+                    "authentication required for {norm}"
+                )));
+            }
+            return Err(KeeperError::NoNode(norm));
+        };
+        self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ | ACL_PERM_ADMIN)?;
+        Ok((node.acls, node.stat, zxid))
+    }
+
+    /// Validates and durably persists `acls` for `path` (requires `ADMIN` on `path`).
+    pub async fn set_acl(
+        &self,
+        path: &str,
+        acls: Vec<Acl>,
+        expected_aversion: i32,
+        session_id: Option<i64>,
+    ) -> Result<(ZNodeStat, i64), KeeperError> {
+        let norm = validate_znode_path(path)?;
+        let identities = self.load_session_identities(session_id).await?;
+        let resolved = validate_and_resolve_acls(&acls, &identities)?;
+
+        const MAX_CAS_RETRIES: u32 = 16;
+        for attempt in 0..MAX_CAS_RETRIES {
+            let Some((mut node, kv)) = self.load_znode(&norm).await? else {
+                if self.auth_config.require_auth && identities.is_empty() {
+                    return Err(KeeperError::NoAuth(format!(
+                        "authentication required for {norm}"
+                    )));
+                }
+                return Err(KeeperError::NoNode(norm));
+            };
+            self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_ADMIN)?;
+            if expected_aversion != -1 && node.stat.aversion != expected_aversion {
+                return Err(KeeperError::BadVersion {
+                    path: norm,
+                    expected: expected_aversion,
+                    actual: node.stat.aversion,
+                });
+            }
+            node.stat.aversion += 1;
+            node.acls = resolved.clone();
+            let (rev, _, ok) = self
+                .backend
+                .update(&znode_key(&norm), node.encode()?, kv.mod_revision, 0)
+                .await?;
+            if ok {
+                let zxid = self.read_barrier(Some(rev)).await?;
+                return Ok((node.stat, zxid));
+            }
+            tokio::time::sleep(Duration::from_millis(1 + ((attempt as u64) % 5))).await;
+        }
+        Err(KeeperError::Backend(BackendError::Internal(
+            "concurrent modification updating ACL".into(),
+        )))
+    }
+
+    /// Linearizable `Sync` barrier enforcing `READ` permission on `path`.
+    pub async fn sync_for_session(
+        &self,
+        path: &str,
+        session_id: Option<i64>,
+    ) -> Result<i64, KeeperError> {
+        let norm = validate_znode_path(path)?;
+        let identities = self.load_session_identities(session_id).await?;
+        let zxid = self.read_barrier(None).await?;
+        if let Some((node, _)) = self.load_znode(&norm).await? {
+            self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
+        } else if let Some((root, _)) = self.load_znode("/").await? {
+            self.check_acl_perm(&norm, &root.acls, &identities, ACL_PERM_READ)?;
+        } else if self.auth_config.require_auth && identities.is_empty() {
+            return Err(KeeperError::NoAuth(format!(
+                "authentication required for {norm}"
+            )));
+        }
+        Ok(zxid)
+    }
+
+    /// Verifies that `session_id` has `READ` permission to watch `path`.
+    pub async fn authorize_watch_path(
+        &self,
+        path: &str,
+        session_id: Option<i64>,
+    ) -> Result<(), KeeperError> {
+        let norm = validate_znode_path(path)?;
+        let identities = self.load_session_identities(session_id).await?;
+        if let Some((node, _)) = self.load_znode(&norm).await? {
+            return self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ);
+        }
+        if self.auth_config.require_auth && identities.is_empty() {
+            return Err(KeeperError::NoAuth(format!(
+                "authentication required for {norm}"
+            )));
+        }
+        if norm != "/" {
+            if let Ok((parent, _)) = parent_and_name(&norm) {
+                if let Some((pnode, _)) = self.load_znode(&parent).await? {
+                    return self.check_acl_perm(&parent, &pnode.acls, &identities, ACL_PERM_READ);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn get(
@@ -1023,40 +1757,59 @@ impl KeeperAdapter {
     ) -> Result<(Vec<u8>, ZNodeStat, i64, Option<oneshot::Receiver<KeeperWatchEvent>>), KeeperError>
     {
         let norm = validate_znode_path(path)?;
+        let identities = self.load_session_identities(None).await?;
         let zxid = self.read_barrier(None).await?;
+        let Some((node, _)) = self.load_znode(&norm).await? else {
+            if self.auth_config.require_auth && identities.is_empty() {
+                return Err(KeeperError::NoAuth(format!(
+                    "authentication required for {norm}"
+                )));
+            }
+            return Err(KeeperError::NoNode(norm));
+        };
+        self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
         let rx = if watch {
             Some(self.watches.lock().unwrap().register(&norm, WatchKind::Data))
         } else {
             None
         };
-        let Some((node, _)) = self.load_znode(&norm).await? else {
-            return Err(KeeperError::NoNode(norm));
-        };
         Ok((node.data, node.stat, zxid, rx))
     }
 
+    #[allow(dead_code)]
     pub async fn get_with_watch_tx(
         &self,
         path: &str,
         watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
     ) -> Result<(Vec<u8>, ZNodeStat, i64), KeeperError> {
+        let sid = watch.as_ref().map(|(s, _)| *s);
+        self.get_with_watch_tx_for_session(path, sid, watch).await
+    }
+
+    pub async fn get_with_watch_tx_for_session(
+        &self,
+        path: &str,
+        session_id: Option<i64>,
+        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
+    ) -> Result<(Vec<u8>, ZNodeStat, i64), KeeperError> {
         let norm = validate_znode_path(path)?;
+        let identities = self.load_session_identities(session_id).await?;
         let zxid = self.read_barrier(None).await?;
-        if let Some((sid, tx)) = &watch {
-            self.watches
-                .lock()
-                .unwrap()
-                .register_session(*sid, &norm, WatchKind::Data, tx.clone());
-        }
         let Some((node, _)) = self.load_znode(&norm).await? else {
-            if let Some((sid, _)) = watch {
-                self.watches
-                    .lock()
-                    .unwrap()
-                    .remove_session_watch(sid, &norm, Some(WatchKind::Data));
+            if self.auth_config.require_auth && identities.is_empty() {
+                return Err(KeeperError::NoAuth(format!(
+                    "authentication required for {norm}"
+                )));
             }
             return Err(KeeperError::NoNode(norm));
         };
+        self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
+        if let Some((sid, tx)) = watch {
+            self.watches
+                .lock()
+                .unwrap()
+                .register_session(sid, &norm, WatchKind::Data, tx);
+        }
         Ok((node.data, node.stat, zxid))
     }
 
@@ -1067,30 +1820,84 @@ impl KeeperAdapter {
     ) -> Result<(Option<ZNodeStat>, i64, Option<oneshot::Receiver<KeeperWatchEvent>>), KeeperError>
     {
         let norm = validate_znode_path(path)?;
+        let identities = self.load_session_identities(None).await?;
         let zxid = self.read_barrier(None).await?;
+        let stat = match self.load_znode(&norm).await? {
+            Some((node, _)) => {
+                self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
+                Some(node.stat)
+            }
+            None => {
+                if self.auth_config.require_auth && identities.is_empty() {
+                    return Err(KeeperError::NoAuth(format!(
+                        "authentication required for {norm}"
+                    )));
+                }
+                if norm != "/" {
+                    if let Ok((parent, _)) = parent_and_name(&norm) {
+                        if let Some((pnode, _)) = self.load_znode(&parent).await? {
+                            self.check_acl_perm(&parent, &pnode.acls, &identities, ACL_PERM_READ)?;
+                        }
+                    }
+                }
+                None
+            }
+        };
         let rx = if watch {
             Some(self.watches.lock().unwrap().register(&norm, WatchKind::Exists))
         } else {
             None
         };
-        let stat = self.load_znode(&norm).await?.map(|(n, _)| n.stat);
         Ok((stat, zxid, rx))
     }
 
+    #[allow(dead_code)]
     pub async fn exists_with_watch_tx(
         &self,
         path: &str,
         watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
     ) -> Result<(Option<ZNodeStat>, i64), KeeperError> {
+        let sid = watch.as_ref().map(|(s, _)| *s);
+        self.exists_with_watch_tx_for_session(path, sid, watch)
+            .await
+    }
+
+    pub async fn exists_with_watch_tx_for_session(
+        &self,
+        path: &str,
+        session_id: Option<i64>,
+        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
+    ) -> Result<(Option<ZNodeStat>, i64), KeeperError> {
         let norm = validate_znode_path(path)?;
+        let identities = self.load_session_identities(session_id).await?;
         let zxid = self.read_barrier(None).await?;
+        let stat = match self.load_znode(&norm).await? {
+            Some((node, _)) => {
+                self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
+                Some(node.stat)
+            }
+            None => {
+                if self.auth_config.require_auth && identities.is_empty() {
+                    return Err(KeeperError::NoAuth(format!(
+                        "authentication required for {norm}"
+                    )));
+                }
+                if norm != "/" {
+                    if let Ok((parent, _)) = parent_and_name(&norm) {
+                        if let Some((pnode, _)) = self.load_znode(&parent).await? {
+                            self.check_acl_perm(&parent, &pnode.acls, &identities, ACL_PERM_READ)?;
+                        }
+                    }
+                }
+                None
+            }
+        };
         if let Some((sid, tx)) = watch {
             self.watches
                 .lock()
                 .unwrap()
                 .register_session(sid, &norm, WatchKind::Exists, tx);
         }
-        let stat = self.load_znode(&norm).await?.map(|(n, _)| n.stat);
         Ok((stat, zxid))
     }
 
@@ -1101,7 +1908,17 @@ impl KeeperAdapter {
     ) -> Result<(Vec<String>, ZNodeStat, i64, Option<oneshot::Receiver<KeeperWatchEvent>>), KeeperError>
     {
         let norm = validate_znode_path(path)?;
+        let identities = self.load_session_identities(None).await?;
         let zxid = self.read_barrier(None).await?;
+        let Some((node, _)) = self.load_znode(&norm).await? else {
+            if self.auth_config.require_auth && identities.is_empty() {
+                return Err(KeeperError::NoAuth(format!(
+                    "authentication required for {norm}"
+                )));
+            }
+            return Err(KeeperError::NoNode(norm));
+        };
+        self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
         let rx = if watch {
             Some(
                 self.watches
@@ -1112,37 +1929,45 @@ impl KeeperAdapter {
         } else {
             None
         };
-        let Some((node, _)) = self.load_znode(&norm).await? else {
-            return Err(KeeperError::NoNode(norm));
-        };
         let children = self.list_direct_children(&norm).await?;
         Ok((children, node.stat, zxid, rx))
     }
 
+    #[allow(dead_code)]
     pub async fn get_children_with_watch_tx(
         &self,
         path: &str,
         watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
     ) -> Result<(Vec<String>, ZNodeStat, i64), KeeperError> {
+        let sid = watch.as_ref().map(|(s, _)| *s);
+        self.get_children_with_watch_tx_for_session(path, sid, watch)
+            .await
+    }
+
+    pub async fn get_children_with_watch_tx_for_session(
+        &self,
+        path: &str,
+        session_id: Option<i64>,
+        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
+    ) -> Result<(Vec<String>, ZNodeStat, i64), KeeperError> {
         let norm = validate_znode_path(path)?;
+        let identities = self.load_session_identities(session_id).await?;
         let zxid = self.read_barrier(None).await?;
-        if let Some((sid, tx)) = &watch {
-            self.watches.lock().unwrap().register_session(
-                *sid,
-                &norm,
-                WatchKind::Children,
-                tx.clone(),
-            );
-        }
         let Some((node, _)) = self.load_znode(&norm).await? else {
-            if let Some((sid, _)) = watch {
-                self.watches
-                    .lock()
-                    .unwrap()
-                    .remove_session_watch(sid, &norm, Some(WatchKind::Children));
+            if self.auth_config.require_auth && identities.is_empty() {
+                return Err(KeeperError::NoAuth(format!(
+                    "authentication required for {norm}"
+                )));
             }
             return Err(KeeperError::NoNode(norm));
         };
+        self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
+        if let Some((sid, tx)) = watch {
+            self.watches
+                .lock()
+                .unwrap()
+                .register_session(sid, &norm, WatchKind::Children, tx);
+        }
         let children = self.list_direct_children(&norm).await?;
         Ok((children, node.stat, zxid))
     }
@@ -1170,8 +1995,8 @@ impl KeeperAdapter {
     }
 
     /// Executes an atomic multi-op Keeper transaction in a single Quasar finalized batch.
-    /// All operations see prior operations within the transaction; if any fails, zero
-    /// mutations are submitted to consensus.
+    /// All operations see prior operations within the transaction; if any fails (including
+    /// ACL authorization checks), zero mutations are submitted to consensus.
     pub async fn multi(
         &self,
         ops: Vec<KeeperOp>,
@@ -1182,45 +2007,37 @@ impl KeeperAdapter {
 
     /// Like [`Self::multi`], but returns `(failed_op_index, error)` when a sub-operation fails,
     /// matching Apache ZooKeeper / ClickHouse Keeper wire semantics for `Multi` error replies.
-    /// Automatically retries optimistic CAS conflicts caused by concurrent writers on shared
-    /// parents (e.g. concurrent sequential creates under `/log/`).
+    /// Enforces ACLs on every sub-operation atomically before committing.
     pub async fn multi_indexed(
         &self,
         ops: Vec<KeeperOp>,
         session_id: Option<i64>,
     ) -> Result<(Vec<KeeperOpResult>, i64), (usize, KeeperError)> {
+        let identities = self
+            .load_session_identities(session_id)
+            .await
+            .map_err(|e| (0, e))?;
+
         if ops.is_empty() {
             let zxid = self.read_barrier(None).await.map_err(|e| (0, e))?;
             return Ok((Vec::new(), zxid));
         }
 
-        // Verify active session if any op creates an ephemeral node.
-        let mut verified_session: Option<i64> = None;
+        // Verify active session id if any op creates an ephemeral node.
+        let mut verified_session: Option<i64> = session_id;
         for (idx, op) in ops.iter().enumerate() {
             if let KeeperOp::Create { mode, .. } = op {
-                if mode.is_ephemeral() {
-                    let sid = session_id.ok_or_else(|| {
-                        (
-                            idx,
-                            KeeperError::BadArguments(
-                                "ephemeral znode requires active session_id".into(),
-                            ),
-                        )
-                    })?;
-                    if verified_session != Some(sid) {
-                        let Some((sess, _)) =
-                            self.load_session(sid).await.map_err(|e| (idx, e))?
-                        else {
-                            return Err((idx, KeeperError::SessionExpired(sid)));
-                        };
-                        if sess.expires_at_ms <= now_millis() {
-                            return Err((idx, KeeperError::SessionExpired(sid)));
-                        }
-                        verified_session = Some(sid);
-                    }
+                if mode.is_ephemeral() && verified_session.is_none() {
+                    return Err((
+                        idx,
+                        KeeperError::BadArguments(
+                            "ephemeral znode requires active session_id".into(),
+                        ),
+                    ));
                 }
             }
         }
+        let _ = &mut verified_session;
 
         #[derive(Clone)]
         struct OverlayNode {
@@ -1301,8 +2118,18 @@ impl KeeperAdapter {
                             .map_err(|e| (idx, e))?
                             .filter(|o| !o.deleted)
                         else {
+                            if self.auth_config.require_auth && identities.is_empty() {
+                                return Err((
+                                    idx,
+                                    KeeperError::NoAuth(format!(
+                                        "authentication required for {norm}"
+                                    )),
+                                ));
+                            }
                             return Err((idx, KeeperError::NoNode(norm)));
                         };
+                        self.check_acl_perm(&norm, &ov.node.acls, &identities, ACL_PERM_READ)
+                            .map_err(|e| (idx, e))?;
                         if *version != -1 && ov.node.stat.version != *version {
                             return Err((
                                 idx,
@@ -1321,7 +2148,12 @@ impl KeeperAdapter {
                         }
                         results.push(KeeperOpResult::Check);
                     }
-                    KeeperOp::Create { path, data, mode } => {
+                    KeeperOp::Create {
+                        path,
+                        data,
+                        mode,
+                        acls,
+                    } => {
                         let (parent, base_name) =
                             parent_and_name_for_create(path, mode.is_sequential())
                                 .map_err(|e| (idx, e))?;
@@ -1330,8 +2162,25 @@ impl KeeperAdapter {
                             .map_err(|e| (idx, e))?
                             .filter(|o| !o.deleted)
                         else {
+                            if self.auth_config.require_auth && identities.is_empty() {
+                                return Err((
+                                    idx,
+                                    KeeperError::NoAuth(format!(
+                                        "authentication required for {parent}"
+                                    )),
+                                ));
+                            }
                             return Err((idx, KeeperError::NoNode(parent)));
                         };
+                        self.check_acl_perm(
+                            &parent,
+                            &parent_ov.node.acls,
+                            &identities,
+                            ACL_PERM_CREATE,
+                        )
+                        .map_err(|e| (idx, e))?;
+                        let resolved_acls = validate_and_resolve_acls(acls, &identities)
+                            .map_err(|e| (idx, e))?;
                         if parent_ov.node.stat.ephemeral_owner != 0 {
                             return Err((idx, KeeperError::NoChildrenForEphemerals(parent)));
                         }
@@ -1384,6 +2233,7 @@ impl KeeperAdapter {
                             data: data.clone(),
                             stat: stat.clone(),
                             next_seq: 0,
+                            acls: resolved_acls,
                         };
                         overlay.insert(
                             actual_path.clone(),
@@ -1410,8 +2260,18 @@ impl KeeperAdapter {
                             .map_err(|e| (idx, e))?
                             .filter(|o| !o.deleted)
                         else {
+                            if self.auth_config.require_auth && identities.is_empty() {
+                                return Err((
+                                    idx,
+                                    KeeperError::NoAuth(format!(
+                                        "authentication required for {norm}"
+                                    )),
+                                ));
+                            }
                             return Err((idx, KeeperError::NoNode(norm)));
                         };
+                        self.check_acl_perm(&norm, &ov.node.acls, &identities, ACL_PERM_WRITE)
+                            .map_err(|e| (idx, e))?;
                         if *version != -1 && ov.node.stat.version != *version {
                             return Err((
                                 idx,
@@ -1434,6 +2294,27 @@ impl KeeperAdapter {
                     KeeperOp::Delete { path, version } => {
                         let (parent, _) = parent_and_name(path).map_err(|e| (idx, e))?;
                         let norm = validate_znode_path(path).map_err(|e| (idx, e))?;
+                        // Enforce DELETE permission on parent BEFORE probing target existence.
+                        let parent_ov_opt = fetch(self, &mut overlay, &parent)
+                            .await
+                            .map_err(|e| (idx, e))?
+                            .filter(|o| !o.deleted);
+                        if let Some(ref parent_ov) = parent_ov_opt {
+                            self.check_acl_perm(
+                                &parent,
+                                &parent_ov.node.acls,
+                                &identities,
+                                ACL_PERM_DELETE,
+                            )
+                            .map_err(|e| (idx, e))?;
+                        } else if self.auth_config.require_auth && identities.is_empty() {
+                            return Err((
+                                idx,
+                                KeeperError::NoAuth(format!(
+                                    "authentication required for {parent}"
+                                )),
+                            ));
+                        }
                         let Some(mut ov) = fetch(self, &mut overlay, &norm)
                             .await
                             .map_err(|e| (idx, e))?
@@ -1457,11 +2338,7 @@ impl KeeperAdapter {
                         {
                             return Err((idx, KeeperError::NotEmpty(norm)));
                         }
-                        if let Some(mut parent_ov) = fetch(self, &mut overlay, &parent)
-                            .await
-                            .map_err(|e| (idx, e))?
-                            .filter(|o| !o.deleted)
-                        {
+                        if let Some(mut parent_ov) = parent_ov_opt {
                             parent_ov.node.stat.cversion += 1;
                             parent_ov.node.stat.num_children =
                                 (parent_ov.node.stat.num_children - 1).max(0);
