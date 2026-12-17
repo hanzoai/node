@@ -82,6 +82,30 @@ pub fn is_application_jwt(token: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The org's application token `HANZO_TOKEN_COMMAND` yields, if it yields one:
+/// the fleet credential a host links and beats with. The command's token is kept
+/// until it nears expiry, so a heartbeat does not run it each time.
+pub fn fleet_token() -> Option<String> {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = last
+        .as_deref()
+        .is_some_and(|t| expiry(t).is_some_and(|exp| exp > now + 30));
+    if !fresh {
+        let cmd = std::env::var("HANZO_TOKEN_COMMAND")
+            .ok()
+            .filter(|c| !c.trim().is_empty())?;
+        let out = run_token_shell(cmd.trim()).filter(|o| o.status.success())?;
+        let tok = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        *last = (!tok.is_empty()).then_some(tok);
+    }
+    last.clone().filter(|t| is_application_jwt(t))
+}
+
 fn run_token_shell(cmd_str: &str) -> Option<std::process::Output> {
     let mut c = if cfg!(windows) {
         let mut cmd = crate::proc::bg_std_cmd("cmd.exe");
