@@ -1,14 +1,15 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! This machine on Hanzo Cloud: `/v1/machines`.
+//! This host on Hanzo Cloud: a device in `/v1/devices`.
 //!
-//! A host is ONE machine on the cloud however many binaries run on it. The
-//! identity is the Ed25519 key at `<config>/hanzo/source-key.ed25519` (PKCS#8),
-//! the same file the `hanzo` CLI links with, so the daemon and the CLI are one
-//! row in the fleet, not two. Linking is idempotent on the key; the cloud answers
-//! the same id for the same key, and refuses a second kind for it, which is why
-//! the daemon links as the kind the CLI uses.
+//! A host is ONE device per owner however many binaries run on it. The identity
+//! is the Ed25519 key at `<config>/hanzo/source-key.ed25519` (PKCS#8), the same
+//! file the `hanzo` CLI links with. Linking is idempotent on the owner and the
+//! key: the cloud answers the same id for the same pair, and refuses a second
+//! kind for it. The owner is the principal the bearer carries: the org's
+//! application identity makes a fleet `node`; a person makes the `desktop` the
+//! CLI links, so the daemon and the CLI are one row, not two.
 //!
 //! A heartbeat is signed with that key over the exact message the cloud rebuilds
 //! (`apps/device/device.go beatMessage`): any drift is a 401, never a stale row.
@@ -21,8 +22,16 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The kind the `hanzo` CLI links this host as. One key is one kind on the cloud.
-pub const KIND: &str = "desktop";
+/// The kind this host links as under `bearer`: `node` for an application's
+/// token (the only kind the cloud admits from one), else `desktop`, the kind
+/// the `hanzo` CLI links the same key as for a person.
+pub fn kind(bearer: Option<&str>) -> &'static str {
+    if bearer.is_some_and(crate::me::is_application_jwt) {
+        "node"
+    } else {
+        "desktop"
+    }
+}
 
 /// Where the host's machine key lives: the CLI's path, so there is one identity.
 pub fn key_path() -> Option<PathBuf> {
@@ -138,7 +147,7 @@ pub fn link(
     post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
 ) -> Result<Linked, (Option<u16>, String)> {
     let body = json!({
-        "kind": KIND,
+        "kind": kind(bearer),
         "name": name,
         "os": canonical_os(),
         "arch": canonical_arch(),
@@ -146,7 +155,7 @@ pub fn link(
         "key": URL_SAFE_NO_PAD.encode(kp.public_key().as_ref()),
     });
     let (code, val) = post(
-        &format!("{}/v1/machines", api.trim_end_matches('/')),
+        &format!("{}/v1/devices", api.trim_end_matches('/')),
         &body,
         bearer,
     )
@@ -155,7 +164,7 @@ pub fn link(
         return Err((
             Some(code),
             format!(
-                "link machine: HTTP {code}: {}",
+                "link device: HTTP {code}: {}",
                 val.get("detail").and_then(Value::as_str).unwrap_or("")
             ),
         ));
@@ -168,7 +177,7 @@ pub fn link(
         .ok_or_else(|| {
             (
                 Some(code),
-                "link machine: the cloud answered no id".to_string(),
+                "link device: the cloud answered no id".to_string(),
             )
         })?
         .to_string();
@@ -252,7 +261,7 @@ pub fn beat(
         "sig": sig,
     });
     post(
-        &format!("{}/v1/machines/{id}/heartbeat", api.trim_end_matches('/')),
+        &format!("{}/v1/devices/{id}/heartbeat", api.trim_end_matches('/')),
         &body,
         bearer,
     )
@@ -270,6 +279,22 @@ mod tests {
             signing_message("tgt_1", "2026-12-16T08:00:00Z", "0.6.3", "https://zap.hanzo.ai/v1/dev/zap/tgt_1", 2),
             "hanzo-source-heartbeat/1\ntgt_1\n2026-12-16T08:00:00Z\n0.6.3\nhttps://zap.hanzo.ai/v1/dev/zap/tgt_1\n2\n"
         );
+    }
+
+    #[test]
+    fn an_application_links_a_node_and_a_person_the_desktop() {
+        let jwt = |claims: Value| {
+            format!(
+                "e30.{}.sig",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+            )
+        };
+        let app = jwt(json!({"type": "application", "sub": "admin/hanzo-grid", "owner": "hanzo"}));
+        let person = jwt(json!({"type": "normal-user", "sub": "3f1c", "owner": "hanzo"}));
+        assert_eq!(kind(Some(&app)), "node");
+        assert_eq!(kind(Some(&person)), "desktop");
+        assert_eq!(kind(Some("hk-not-a-jwt")), "desktop");
+        assert_eq!(kind(None), "desktop");
     }
 
     #[test]
@@ -293,7 +318,7 @@ mod tests {
             |url: &str, body: &Value, bearer: Option<&str>| -> Result<(u16, Value), String> {
                 assert_eq!(bearer, Some("tok"));
                 seen.lock().unwrap().push((url.to_string(), body.clone()));
-                if url.ends_with("/v1/machines") {
+                if url.ends_with("/v1/devices") {
                     Ok((
                         201,
                         json!({"id": "tgt_abc", "interval": 30, "level": "linked"}),
@@ -331,11 +356,11 @@ mod tests {
 
         let seen = seen.lock().unwrap();
         let (url0, b0) = &seen[0];
-        assert_eq!(url0, "https://api.example/v1/machines");
-        assert_eq!(b0["kind"], KIND);
+        assert_eq!(url0, "https://api.example/v1/devices");
+        assert_eq!(b0["kind"], "desktop");
         assert_eq!(b0["name"], "evo");
         let (url1, b1) = &seen[1];
-        assert_eq!(url1, "https://api.example/v1/machines/tgt_abc/heartbeat");
+        assert_eq!(url1, "https://api.example/v1/devices/tgt_abc/heartbeat");
         // The signature verifies over the cloud's message with the linked public key.
         let msg = signing_message("tgt_abc", b1["at"].as_str().unwrap(), "0.6.3", &zap, 0);
         let sig = URL_SAFE_NO_PAD.decode(b1["sig"].as_str().unwrap()).unwrap();

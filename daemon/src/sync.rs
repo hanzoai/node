@@ -12,10 +12,10 @@
 //!    touching any live binary, atomically swap binaries (preserving a `.old`
 //!    rollback backup), and trigger a clean reload/restart when `hanzod` itself
 //!    updates.
-//! 3. Keep this host live on the fleet: a signed heartbeat to
-//!    `{cloud_api}/v1/machines/{id}/heartbeat` under the host's one machine
-//!    identity (`crate::machine`, shared with the `hanzo` CLI), so the console's
-//!    fleet view says what is here now rather than what was last typed on it.
+//! 3. Keep this host live on the cloud: a signed heartbeat to
+//!    `{cloud_api}/v1/devices/{id}/heartbeat` under the host's one device key
+//!    (`crate::machine`, shared with the `hanzo` CLI), so its device row says
+//!    what is here now rather than what was last typed on it.
 
 use crate::ledger::Ledger;
 use crate::me;
@@ -562,8 +562,9 @@ impl SyncCore {
         }))
     }
 
-    /// Keep this host live on the fleet: link it once (idempotent on the host's
-    /// machine key) and send one signed heartbeat to `/v1/machines/{id}/heartbeat`.
+    /// Keep this host live on the cloud: link it once (idempotent on the owner
+    /// and the host's device key) and send one signed heartbeat to
+    /// `/v1/devices/{id}/heartbeat`.
     /// The local hardware inventory still rides in the answer for `GET /v1/sync`.
     pub fn send_compute_heartbeat(&self) -> Result<Value, String> {
         let cfg = self.config();
@@ -608,7 +609,7 @@ impl SyncCore {
         st.compute.last_heartbeat_unix = Some(now);
         match outcome {
             Ok((code, body, id)) => {
-                st.compute.endpoint = format!("{api}/v1/machines/{id}/heartbeat");
+                st.compute.endpoint = format!("{api}/v1/devices/{id}/heartbeat");
                 st.compute.registered = (200..300).contains(&code);
                 st.compute.last_status_code = Some(code);
                 // 404 (row gone) and 410 (revoked): the id is dead, link again next time.
@@ -631,7 +632,7 @@ impl SyncCore {
                 }))
             }
             Err((code, e)) => {
-                st.compute.endpoint = format!("{api}/v1/machines");
+                st.compute.endpoint = format!("{api}/v1/devices");
                 st.compute.registered = false;
                 st.compute.last_status_code = code;
                 st.compute.last_error = Some(e.clone());
@@ -692,7 +693,7 @@ impl SyncCore {
                             if !unsupported_logged {
                                 unsupported_logged = true;
                                 eprintln!(
-                                    "hanzod sync: {}/v1/machines heartbeat returned HTTP {code} (unsupported); backing off to {}s",
+                                    "hanzod sync: {}/v1/devices heartbeat returned HTTP {code} (unsupported); backing off to {}s",
                                     cfg.cloud_api.trim_end_matches('/'),
                                     UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
                                 );
