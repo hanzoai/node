@@ -58,6 +58,9 @@ const MAX_SNAPSHOTS: usize = 4;
 /// VMM binds 127.0.0.1), above every privileged port, clear of hanzod's 3690,
 /// k3s, etcd and the kubelet.
 const HOST_PORTS: RangeInclusive<u16> = 24000..=24255;
+/// The fullest the host's disk may be once every VM disk has grown to its size
+/// and a snapshot is written, in percent. The host's own rule is under 95%.
+const MAX_DISK_USED_PERCENT: u64 = 90;
 /// The most a stop waits for a command in flight before it answers 409.
 const BUSY: Duration = Duration::from_secs(10);
 
@@ -158,6 +161,8 @@ pub struct Host {
     vmm: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
     /// Reserve host memory for one VM, refusing when it would leave too little.
     reserve: Arc<dyn Fn(&str, usize) -> io::Result<JobReservation> + Send + Sync>,
+    /// Capacity of the filesystem under a path.
+    space: Arc<dyn Fn(&Path) -> io::Result<Space> + Send + Sync>,
     /// The VM data directory: the base image, and `tenants/` beside it.
     home: PathBuf,
 }
@@ -171,9 +176,60 @@ impl Host {
                 let total = PhysicalMemory::read_host()?.total_bytes;
                 memory_admission::reserve_job(vm_id, bytes, headroom(total))
             }),
+            space: Arc::new(statvfs),
             home: vm_home_dir(),
         }
     }
+}
+
+/// Size and free space of one filesystem, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    total: u64,
+    avail: u64,
+}
+
+/// Whether `need` more bytes leave the filesystem at or under
+/// [`MAX_DISK_USED_PERCENT`] used.
+fn fits(space: Space, need: u64) -> bool {
+    let used = space.total.saturating_sub(space.avail);
+    space.total > 0 && (used as u128 + need as u128) * 100 <= space.total as u128 * MAX_DISK_USED_PERCENT as u128
+}
+
+#[cfg(unix)]
+fn statvfs(path: &Path) -> io::Result<Space> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let unit = st.f_frsize as u64;
+    Ok(Space { total: st.f_blocks as u64 * unit, avail: st.f_bavail as u64 * unit })
+}
+
+#[cfg(not(unix))]
+fn statvfs(_: &Path) -> io::Result<Space> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "no disk accounting on this host"))
+}
+
+/// Bytes a disk image holds on the host, as opposed to the size it presents.
+fn held(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks() * 512
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
+}
+
+/// How far a sparse disk image may still grow: its size less what it holds.
+fn unfilled(disk: &Path, size: u64) -> u64 {
+    let held_now = std::fs::metadata(disk).map(|m| held(&m)).unwrap_or(0);
+    size.saturating_sub(held_now)
 }
 
 fn refuse(status: u16, why: &str) -> Response {
@@ -228,6 +284,9 @@ impl Caller {
         }
         if p.imp {
             return Err(refuse(403, "an impersonated token cannot drive a VM"));
+        }
+        if p.acted {
+            return Err(refuse(403, "a token minted for an actor cannot drive a VM"));
         }
         if p.scope.split_whitespace().any(|s| s == "ai:inference") {
             return Err(refuse(403, "a delegated inference token cannot drive a VM"));
@@ -400,8 +459,9 @@ fn port_is_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
-/// An exclusive lock on one VM's persistent disk. The VMM inherits it, so it
-/// holds for as long as the VMM does, and a second VMM on the same disk is refused.
+/// An exclusive lock on one VM's persistent disk, held by hanzod alone: no child
+/// of the VMM inherits it. A VMM that outlives hanzod is found through its process
+/// group instead ([`vmm_group_alive`]).
 struct DiskLock {
     #[cfg_attr(not(unix), allow(dead_code))]
     file: std::fs::File,
@@ -424,21 +484,6 @@ impl DiskLock {
         }
         Ok(DiskLock { file })
     }
-
-    /// Let the child process keep this lock open across `exec`.
-    fn inherited_by(&self, cmd: &mut tokio::process::Command) {
-        use std::os::unix::io::AsRawFd;
-        let fd = self.file.as_raw_fd();
-        // Safety: `fcntl` is async-signal-safe.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
 }
 
 #[cfg(not(unix))]
@@ -447,6 +492,59 @@ impl DiskLock {
         Err(io::Error::new(io::ErrorKind::Unsupported, "the persistent-disk lock needs a unix host"))
     }
 }
+
+/// Start time of `pid` in clock ticks since boot, where `/proc` says.
+fn start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.get(stat.rfind(')')? + 2..)?.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Note which VMM holds the disk: its pid, which is also its process group (it
+/// leads one), and when it started.
+fn record_vmm(tenant: &Path, pid: u32) -> io::Result<()> {
+    let ticks = start_ticks(pid).map(|t| format!(" {t}")).unwrap_or_default();
+    std::fs::write(tenant.join("vmm.pid"), format!("{pid}{ticks}"))
+}
+
+/// Whether a VMM recorded by [`record_vmm`], or anything it started, still runs.
+/// The VMM's children share its process group, so the group outlives a killed
+/// VMM that left them behind. A live leader with another start time is a stranger
+/// that reused the pid.
+#[cfg(unix)]
+fn vmm_group_alive(tenant: &Path) -> bool {
+    let Ok(note) = std::fs::read_to_string(tenant.join("vmm.pid")) else {
+        return false;
+    };
+    let mut fields = note.split_whitespace();
+    let Some(pid) = fields.next().and_then(|v| v.parse::<i32>().ok()).filter(|p| *p > 1) else {
+        return false;
+    };
+    let recorded = fields.next().and_then(|v| v.parse::<u64>().ok());
+    if unsafe { libc::kill(-pid, 0) } != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return false;
+    }
+    match (start_ticks(pid as u32), recorded) {
+        (Some(now), Some(then)) => now == then,
+        _ => true,
+    }
+}
+
+#[cfg(not(unix))]
+fn vmm_group_alive(_: &Path) -> bool {
+    false
+}
+
+/// Wait for the process group led by `pid` to empty, for at most `limit`.
+#[cfg(unix)]
+async fn group_gone(pid: u32, limit: Duration) {
+    let end = Instant::now() + limit;
+    while unsafe { libc::kill(-(pid as i32), 0) } == 0 && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn group_gone(_: u32, _: Duration) {}
 
 struct ManagedVm {
     vm_id: String,
@@ -553,12 +651,23 @@ impl ManagedVm {
         })
     }
 
-    /// Close the VMM's stdio and wait for it to exit, killing it after five
-    /// seconds. Its disk lock, host ports and memory are released after it is gone.
+    /// Close the VMM's stdio and wait for it to exit, killing its whole process
+    /// group after five seconds, then wait for the group to empty. Its disk lock,
+    /// host ports and memory are released after it is gone.
     async fn shutdown(mut self) {
+        let pid = self.child.id();
         drop(self.stdin);
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
-        let _ = self.child.kill().await;
+        if tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await.is_err() {
+            // The leader is not yet reaped, so its pid cannot belong to anyone else.
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            }
+            let _ = self.child.kill().await;
+        }
+        if let Some(pid) = pid {
+            group_gone(pid, Duration::from_secs(3)).await;
+        }
     }
 }
 
@@ -626,6 +735,44 @@ impl VmManager {
             d.extend(e);
         }
         self.ledger.record_with(&caller.label, action, vm_id, detail);
+    }
+
+    /// Refuse `need` more bytes of disk when they would leave the host's root
+    /// filesystem, or the one under `tenant`, more than [`MAX_DISK_USED_PERCENT`] used.
+    fn room(&self, tenant: &Path, need: u64) -> Result<(), Response> {
+        let mut at = vec![tenant];
+        if cfg!(unix) {
+            at.push(Path::new("/"));
+        }
+        for path in at {
+            let space = (self.host.space)(path).map_err(|e| refuse(503, &format!("host disk: {e}")))?;
+            if !fits(space, need) {
+                return Err(refuse(507, "the host disk would pass its fill limit"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The most the VM disks on this host may still grow by: this VM's image at
+    /// `size` (its present size when `None`) plus every other VM's image.
+    fn growth(&self, vm_id: &str, size: Option<u64>) -> u64 {
+        let image = |id: &str| self.tenant_home(id).join("disks").join(format!("{id}.ext4"));
+        let mine = image(vm_id);
+        let present = std::fs::metadata(&mine).map(|m| m.len()).unwrap_or(0);
+        let own = unfilled(&mine, size.unwrap_or(0).max(present));
+        let others: u64 = std::fs::read_dir(self.host.home.join("tenants"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|id| id != vm_id)
+            .map(|id| {
+                let img = image(&id);
+                let len = std::fs::metadata(&img).map(|m| m.len()).unwrap_or(0);
+                unfilled(&img, len)
+            })
+            .sum();
+        own.saturating_add(others)
     }
 
     /// Stop every VM that belongs to somebody other than `sub`: the machine has
@@ -702,6 +849,10 @@ impl VmManager {
             io::ErrorKind::WouldBlock => refuse(409, "another process holds this VM's disk"),
             _ => refuse(503, &format!("vm disk lock: {e}")),
         })?;
+        if vmm_group_alive(&tenant) {
+            return Err(refuse(409, "a VMM from an earlier run still holds this VM's disk"));
+        }
+        self.room(&tenant, self.growth(vm_id, Some(plan.disk_mb * 1024 * 1024)))?;
         let ports = self
             .ports
             .lease(vm_id, &plan.guest_ports, port_is_free)
@@ -725,8 +876,6 @@ impl VmManager {
         for (host, guest) in &ports.pairs {
             cmd.arg(format!("--port={host}:{guest}"));
         }
-        #[cfg(unix)]
-        disk.inherited_by(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -739,6 +888,16 @@ impl VmManager {
             let _ = child.kill().await;
             return Err(refuse(500, "hanzo-vm stdio unavailable"));
         };
+        if let Some(pid) = child.id() {
+            if let Err(e) = record_vmm(&tenant, pid) {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+                let _ = child.kill().await;
+                return Err(refuse(500, &format!("vm record: {e}")));
+            }
+        }
         let mut reader = BufReader::new(stdout);
 
         // Wait for guest `ready` notification over stdio JSON-RPC.
@@ -890,6 +1049,10 @@ impl VmManager {
         if snapshots_held(&tenant) >= MAX_SNAPSHOTS {
             return Err(refuse(409, &format!("a VM holds at most {MAX_SNAPSHOTS} snapshots and checkpoints; delete the VM to clear them")));
         }
+        let image = tenant.join("disks").join(format!("{id}.ext4"));
+        let image_held = std::fs::metadata(&image).map(|m| held(&m)).unwrap_or(0);
+        let snapshot = (vm.memory_mb * 1024 * 1024).max(image_held);
+        self.room(&tenant, snapshot.saturating_add(self.growth(&id, None)))?;
         let name = body
             .name
             .as_deref()
@@ -1138,6 +1301,7 @@ mod tests {
             class: String::new(),
             scope: "openid".into(),
             imp: false,
+            acted: false,
             orgs: vec![crate::auth::OrgRef { org: home.into(), role: role.into() }],
         }
     }
@@ -1200,6 +1364,10 @@ mod tests {
         imp.imp = true;
         assert_eq!(status(Caller::of_token(&imp, &owner())), 403);
 
+        let mut acted = the_owner();
+        acted.acted = true;
+        assert_eq!(status(Caller::of_token(&acted, &owner())), 403);
+
         let mut confined = the_owner();
         confined.scope = "openid ai:inference".into();
         assert_eq!(status(Caller::of_token(&confined, &owner())), 403);
@@ -1244,6 +1412,22 @@ mod tests {
     }
 
     #[test]
+    fn the_socket_and_a_token_resolve_to_the_same_home_org_and_payer() {
+        // Signed in through a shared `lux` app, the person's home org is `acme`:
+        // the vault yields `acme`, as the token's `orgs[0]` does.
+        let o = Owner { sub: "user-1".into(), org: "acme".into(), client: "lux-cli".into() };
+        let mut p = person("user-1", "lux", "z", "acme", "member");
+        p.aud = vec!["lux-cli".into()];
+        p.azp = "lux-cli".into();
+        let by_token = Caller::of_token(&p, &o).unwrap();
+        let by_socket = Caller::of_socket("lux/z", &o);
+        assert_eq!((by_token.home.as_str(), by_token.machine_org), ("acme", true));
+        assert_eq!((by_socket.home.clone(), by_socket.machine_org), (by_token.home.clone(), by_token.machine_org));
+        assert_eq!(by_socket.vm_id(VmScope::Org).unwrap(), by_token.vm_id(VmScope::Org).unwrap());
+        assert_ne!(by_socket.vm_id(VmScope::Org).unwrap(), vm_id(VmScope::Org, "lux"));
+    }
+
+    #[test]
     fn only_an_org_admin_claim_makes_an_org_admin() {
         let admin = |role: &str| Caller::of_token(&person("user-1", "hanzo", "z", "hanzo", role), &owner()).unwrap().org_admin;
         assert!(admin("admin") && admin("Owner"));
@@ -1280,6 +1464,38 @@ mod tests {
         let ids: Vec<String> = [VmScope::User, VmScope::Org].iter().map(|s| c.vm_id(*s).unwrap()).collect();
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn a_disk_fits_while_it_stays_at_or_under_ninety_percent() {
+        let gib = 1u64 << 30;
+        let s = Space { total: 100 * gib, avail: 20 * gib };
+        assert!(fits(s, 10 * gib));
+        assert!(!fits(s, 10 * gib + 1));
+        assert!(!fits(Space { total: 100 * gib, avail: 5 * gib }, 0));
+        assert!(!fits(Space { total: 0, avail: 0 }, 0));
+        assert!(fits(Space { total: 100 * gib, avail: 100 * gib }, 90 * gib));
+        assert!(!fits(Space { total: 100 * gib, avail: 100 * gib }, 90 * gib + 1));
+        assert!(!fits(s, u64::MAX), "no overflow into a pass");
+    }
+
+    #[test]
+    fn the_host_reports_the_space_under_a_path() {
+        let d = tempfile::tempdir().unwrap();
+        let s = statvfs(d.path()).unwrap();
+        assert!(s.total > 0 && s.avail <= s.total);
+        assert!(statvfs(&d.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn a_sparse_disk_may_still_grow_by_what_it_does_not_hold() {
+        let d = tempfile::tempdir().unwrap();
+        let img = d.path().join("x.ext4");
+        let f = std::fs::File::create(&img).unwrap();
+        f.set_len(8 << 30).unwrap();
+        let grow = unfilled(&img, 8 << 30);
+        assert!(grow > (8 << 30) - (1 << 20), "{grow}");
+        assert_eq!(unfilled(&d.path().join("none"), 5), 5);
     }
 
     #[test]
@@ -1334,24 +1550,75 @@ mod tests {
     }
 
     #[test]
-    fn the_disk_lock_refuses_a_second_holder_and_follows_the_vmm() {
+    fn the_disk_lock_refuses_a_second_holder_and_no_child_inherits_it() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("disk.lock");
         let first = DiskLock::acquire(&path).unwrap();
         assert_eq!(DiskLock::acquire(&path).err().unwrap().kind(), io::ErrorKind::WouldBlock);
 
-        // A child that inherits the lock keeps it after this process lets go.
+        // A child started while the lock is held does not keep it.
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let mut cmd = proc::bg_tokio_cmd("sleep");
             cmd.arg("30").kill_on_drop(true);
-            first.inherited_by(&mut cmd);
             let mut child = cmd.spawn().unwrap();
             drop(first);
-            assert_eq!(DiskLock::acquire(&path).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+            assert!(DiskLock::acquire(&path).is_ok(), "the child inherited the disk lock");
             child.kill().await.unwrap();
-            assert!(DiskLock::acquire(&path).is_ok());
         });
+    }
+
+    /// A process group left running, and the note a VMM would have left for it.
+    fn leave_group(dir: &Path, leader_exits: bool) -> std::process::Child {
+        let mut cmd = proc::bg_std_cmd("sh");
+        cmd.args(["-c", if leader_exits { "sleep 30 &" } else { "sleep 30 & wait" }]);
+        let mut child = cmd.spawn().unwrap();
+        record_vmm(dir, child.id()).unwrap();
+        if leader_exits {
+            child.wait().unwrap();
+        }
+        // Give the shell time to start its child.
+        std::thread::sleep(Duration::from_millis(200));
+        child
+    }
+
+    fn end_group(mut leader: std::process::Child) {
+        let pid = leader.id() as i32;
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let _ = leader.wait();
+        for _ in 0..250 {
+            if unsafe { libc::kill(-pid, 0) } != 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_vmm_group_left_running_is_found_whether_or_not_its_leader_lives() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!vmm_group_alive(d.path()), "no note, no VMM");
+
+        // The leader is gone and its child runs on.
+        let leader = leave_group(d.path(), true);
+        assert!(vmm_group_alive(d.path()));
+        end_group(leader);
+        assert!(!vmm_group_alive(d.path()));
+
+        // The leader and its child both run.
+        let leader = leave_group(d.path(), false);
+        assert!(vmm_group_alive(d.path()));
+        end_group(leader);
+        assert!(!vmm_group_alive(d.path()));
+
+        // A live process that merely has the recorded pid, started at another time, is a stranger.
+        let leader = leave_group(d.path(), false);
+        std::fs::write(d.path().join("vmm.pid"), format!("{} 1", leader.id())).unwrap();
+        assert!(!vmm_group_alive(d.path()));
+        end_group(leader);
+
+        std::fs::write(d.path().join("vmm.pid"), "garbage").unwrap();
+        assert!(!vmm_group_alive(d.path()));
     }
 
     #[test]
@@ -1391,6 +1658,7 @@ done
             owner: Arc<StdMutex<Owner>>,
             ledger_path: PathBuf,
             memory_ok: Arc<std::sync::atomic::AtomicBool>,
+            space: Arc<StdMutex<Space>>,
         }
 
         fn rig() -> Rig {
@@ -1405,7 +1673,8 @@ done
             let owner = Arc::new(StdMutex::new(super::owner()));
             let memory_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let memory_ledger = dir.path().join("memory.json");
-            let (o, ok) = (owner.clone(), memory_ok.clone());
+            let space = Arc::new(StdMutex::new(Space { total: 1 << 40, avail: 900 << 30 }));
+            let (o, ok, sp) = (owner.clone(), memory_ok.clone(), space.clone());
             let host = Host {
                 owner: Arc::new(move || Some(o.lock().unwrap().clone())),
                 vmm: Arc::new(move || Some(vmm.clone())),
@@ -1415,11 +1684,12 @@ done
                     }
                     memory_admission::reserve_job_at(memory_ledger.clone(), id, bytes, 0, None)
                 }),
+                space: Arc::new(move |_| Ok(*sp.lock().unwrap())),
                 home: home.clone(),
             };
             let ledger_path = dir.path().join("ledger");
             let mgr = VmManager::on(Arc::new(Ledger::open(ledger_path.clone())), host);
-            Rig { _dir: dir, home, mgr, owner, ledger_path, memory_ok }
+            Rig { _dir: dir, home, mgr, owner, ledger_path, memory_ok, space }
         }
 
         fn call(m: &str, path: &str, body: Value) -> Request {
@@ -1566,6 +1836,7 @@ done
                 owner: Arc::new(|| None),
                 vmm: r.mgr.host.vmm.clone(),
                 reserve: r.mgr.host.reserve.clone(),
+                space: r.mgr.host.space.clone(),
                 home: r.home.clone(),
             };
             let mgr = VmManager::on(Arc::new(Ledger::open(r.ledger_path.clone())), host_none);
@@ -1669,6 +1940,109 @@ done
             assert!(lines[1]["exec_ms"].is_number());
             assert!(lines[2]["ran_ms"].is_number());
             assert!(!lines.iter().any(|l| l.to_string().contains("secret-arg")), "arguments are never recorded");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_vmm_left_by_an_earlier_run_refuses_a_second_boot_until_it_ends() {
+            let r = rig();
+            let id = vm_id(VmScope::User, "user-1");
+            let tenant = r.home.join("tenants").join(&id);
+            std::fs::create_dir_all(&tenant).unwrap();
+            let orphan = leave_group(&tenant, true);
+            let (s, body) = send(&r.mgr, &the_owner(), "POST", "/v1/vm/ensure", Value::Null).await;
+            assert_eq!(s, 409, "{body}");
+            assert_eq!(boots(&r.home, &id), 0);
+            end_group(orphan);
+            let (s, body) = send(&r.mgr, &the_owner(), "POST", "/v1/vm/ensure", Value::Null).await;
+            assert_eq!(s, 200, "{body}");
+            // The VMM is recorded as the one holding the disk.
+            let note = std::fs::read_to_string(tenant.join("vmm.pid")).unwrap();
+            assert_eq!(note.split_whitespace().next().unwrap(), body["vm"]["pid"].to_string());
+            send(&r.mgr, &the_owner(), "POST", "/v1/vm/stop", Value::Null).await;
+            assert!(!vmm_group_alive(&tenant));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_boot_that_would_fill_the_host_disk_is_refused() {
+            let r = rig();
+            let p = the_owner();
+            let gib = 1u64 << 30;
+            // 100 GiB filesystem, 12 GiB free: an 8 GiB disk would take it to 96% used.
+            *r.space.lock().unwrap() = Space { total: 100 * gib, avail: 12 * gib };
+            let (s, body) = send(&r.mgr, &p, "POST", "/v1/vm/ensure", json!({ "disk_mb": 8192 })).await;
+            assert_eq!(s, 507, "{body}");
+            assert_eq!(boots(&r.home, &vm_id(VmScope::User, "user-1")), 0);
+            // 1 GiB of disk fits: 88 + 1 is 89% used.
+            let (s, body) = send(&r.mgr, &p, "POST", "/v1/vm/ensure", json!({ "disk_mb": 1024 })).await;
+            assert_eq!(s, 200, "{body}");
+            send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await;
+
+            // An unreadable filesystem is not a passing one.
+            let unreadable = Host {
+                owner: r.mgr.host.owner.clone(),
+                vmm: r.mgr.host.vmm.clone(),
+                reserve: r.mgr.host.reserve.clone(),
+                space: Arc::new(|_| Err(io::Error::other("no statvfs"))),
+                home: r.home.clone(),
+            };
+            let mgr = VmManager::on(Arc::new(Ledger::open(r.ledger_path.clone())), unreadable);
+            assert_eq!(send(&mgr, &p, "POST", "/v1/vm/ensure", Value::Null).await.0, 503);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn growing_a_persisted_disk_and_other_vms_disks_count_against_the_host() {
+            let r = rig();
+            let p = the_owner();
+            let gib = 1u64 << 30;
+            let id = vm_id(VmScope::User, "user-1");
+            let sparse = |vm: &str, size: u64| {
+                let dir = r.home.join("tenants").join(vm).join("disks");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::File::create(dir.join(format!("{vm}.ext4"))).unwrap().set_len(size).unwrap();
+            };
+            // 100 GiB filesystem, 50 GiB used. This VM's disk is an 8 GiB sparse image.
+            *r.space.lock().unwrap() = Space { total: 100 * gib, avail: 50 * gib };
+            sparse(&id, 8 * gib);
+            // The same size again needs the 8 GiB it has not yet filled: 58% used.
+            let (s, body) = send(&r.mgr, &p, "POST", "/v1/vm/ensure", json!({ "disk_mb": 8192 })).await;
+            assert_eq!(s, 200, "{body}");
+            send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await;
+            // Growing it to 32 GiB needs 32 GiB: 82% used, still fine.
+            assert_eq!(send(&r.mgr, &p, "POST", "/v1/vm/ensure", json!({ "disk_mb": 32768 })).await.0, 200);
+            send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await;
+            // The org VM's image may still grow by 30 GiB: this boot now takes it to 90% plus.
+            sparse(&vm_id(VmScope::Org, "hanzo"), 30 * gib);
+            let (s, _) = send(&r.mgr, &p, "POST", "/v1/vm/ensure", json!({ "disk_mb": 32768 })).await;
+            assert_eq!(s, 507);
+            let (s, _) = send(&r.mgr, &p, "POST", "/v1/vm/ensure", json!({ "disk_mb": 8192 })).await;
+            assert_eq!(s, 200, "a smaller disk still fits beside it");
+            send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_snapshot_that_would_fill_the_host_disk_is_refused() {
+            let r = rig();
+            let p = the_owner();
+            let gib = 1u64 << 30;
+            send(&r.mgr, &p, "POST", "/v1/vm/ensure", json!({ "memory_mb": 4096 })).await;
+            // 4 GiB of guest memory would be written: 100 GiB filesystem at 87 GiB used goes to 91%.
+            *r.space.lock().unwrap() = Space { total: 100 * gib, avail: 13 * gib };
+            let (s, body) = send(&r.mgr, &p, "POST", "/v1/vm/snapshot", Value::Null).await;
+            assert_eq!(s, 507, "{body}");
+            *r.space.lock().unwrap() = Space { total: 100 * gib, avail: 20 * gib };
+            let (s, body) = send(&r.mgr, &p, "POST", "/v1/vm/snapshot", Value::Null).await;
+            assert_eq!(s, 200, "{body}");
+            send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_token_minted_for_an_actor_is_refused() {
+            let r = rig();
+            let mut p = the_owner();
+            p.acted = true;
+            let (s, _) = send(&r.mgr, &p, "POST", "/v1/vm/ensure", Value::Null).await;
+            assert_eq!(s, 403);
+            assert!(!r.home.join("tenants").exists());
         }
 
         #[tokio::test(flavor = "multi_thread")]
