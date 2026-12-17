@@ -82,10 +82,19 @@ pub fn is_application_jwt(token: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The org's application token `HANZO_TOKEN_COMMAND` yields, if it yields one:
-/// the fleet credential a host links and beats with. The command's token is kept
-/// until it nears expiry, so a heartbeat does not run it each time.
-pub fn fleet_token() -> Option<String> {
+/// The configured `HANZO_TOKEN_COMMAND`, when it is set and not blank.
+pub fn token_command() -> Option<String> {
+    std::env::var("HANZO_TOKEN_COMMAND")
+        .ok()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+}
+
+/// The token `cmd` prints: the credential a host configured with a token command
+/// links and beats with (the org's application token on a fleet node). It is kept
+/// until it nears expiry, so a heartbeat does not run the command each time.
+/// `None` when the command fails or prints nothing.
+pub fn command_token(cmd: &str) -> Option<String> {
     static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -96,14 +105,11 @@ pub fn fleet_token() -> Option<String> {
         .as_deref()
         .is_some_and(|t| expiry(t).is_some_and(|exp| exp > now + 30));
     if !fresh {
-        let cmd = std::env::var("HANZO_TOKEN_COMMAND")
-            .ok()
-            .filter(|c| !c.trim().is_empty())?;
-        let out = run_token_shell(cmd.trim()).filter(|o| o.status.success())?;
+        let out = run_token_shell(cmd).filter(|o| o.status.success())?;
         let tok = String::from_utf8(out.stdout).ok()?.trim().to_string();
         *last = (!tok.is_empty()).then_some(tok);
     }
-    last.clone().filter(|t| is_application_jwt(t))
+    last.clone()
 }
 
 fn run_token_shell(cmd_str: &str) -> Option<std::process::Output> {

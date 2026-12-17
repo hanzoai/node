@@ -99,12 +99,29 @@ fn resolve_bearer_token() -> Option<String> {
     me::refresh_token()
 }
 
-/// The bearer this host links and beats with: the org's application token when
-/// `HANZO_TOKEN_COMMAND` yields one, else [`resolve_bearer_token`]. Pinned, so a
-/// host that holds a fleet credential is always the fleet's `node` and never
-/// alternates with a person's `desktop` row as one token or the other is fresher.
+/// The bearer this host links and beats with. With `HANZO_TOKEN_COMMAND` set it is
+/// the command's token and nothing else: when the command yields none there is no
+/// bearer, and the beat is skipped rather than sent with another credential. So a
+/// host holding a fleet credential is always the fleet's `node` and never relinks
+/// as a person's `desktop`. Without the command it is [`resolve_bearer_token`].
 fn device_bearer() -> Option<String> {
-    me::fleet_token().or_else(resolve_bearer_token)
+    bearer(
+        me::token_command().as_deref(),
+        me::command_token,
+        resolve_bearer_token,
+    )
+}
+
+/// `run(command)` when a token command is configured, else `fallback()`.
+fn bearer(
+    command: Option<&str>,
+    run: impl FnOnce(&str) -> Option<String>,
+    fallback: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    match command {
+        Some(cmd) => run(cmd),
+        None => fallback(),
+    }
 }
 
 /// Persistent operator configuration for release auto-sync and compute mining.
@@ -588,17 +605,26 @@ impl SyncCore {
         if self.revoked() {
             return Err(revoked_error());
         }
+        self.beat_with(device_bearer())
+    }
+
+    /// One link-and-beat with `token` as the bearer. Without one nothing is sent:
+    /// the beat is skipped and the reason recorded.
+    fn beat_with(&self, token: Option<String>) -> Result<Value, String> {
         let cfg = self.config();
         let card = self.mesh.self_card();
         let mesh_peers = self.mesh.placement_plan().healthy_nodes.saturating_sub(1);
         let hw = detect_hardware();
         let api = cfg.cloud_api.trim_end_matches('/').to_string();
-        let token = device_bearer();
         let version = env!("CARGO_PKG_VERSION");
         let payload = build_compute_heartbeat_payload(&cfg, &card, &hw, mesh_peers);
 
         let post = |u: &str, b: &Value, t: Option<&str>| post_heartbeat(u, b, t);
         let outcome: Result<(u16, Value, String), (Option<u16>, String)> = (|| {
+            let token = token.as_deref().ok_or((
+                None,
+                "no device credential: the token command yielded none, or none is configured; beat skipped".to_string(),
+            ))?;
             let path = crate::machine::key_path()
                 .ok_or((None, "no config directory for the machine key".to_string()))?;
             let kp = crate::machine::load_or_create_keypair(&path).map_err(|e| (None, e))?;
@@ -606,16 +632,16 @@ impl SyncCore {
                 Some(id) => id,
                 None => crate::machine::link(
                     &api,
-                    token.as_deref(),
+                    Some(token),
                     &kp,
                     &crate::machine::host_name(),
                     version,
                     &post,
                 )?,
             };
-            let zap = crate::machine::zap(token.as_deref(), &id);
+            let zap = crate::machine::zap(Some(token), &id);
             let (code, body) =
-                crate::machine::beat(&api, token.as_deref(), &kp, &id, version, &zap, 0, &post)
+                crate::machine::beat(&api, Some(token), &kp, &id, version, &zap, 0, &post)
                     .map_err(|e| (None, e))?;
             Ok((code, body, id))
         })();
@@ -1312,6 +1338,61 @@ mod tests {
         assert!(st.compute.last_heartbeat_unix.is_none());
         assert!(st.compute.last_status_code.is_none());
         assert!(st.compute.machine_id.is_none());
+    }
+
+    #[test]
+    fn a_configured_token_command_is_the_only_bearer() {
+        let person = || Some("person-token".to_string());
+        assert_eq!(
+            bearer(Some("cmd"), |_| Some("app-token".into()), person),
+            Some("app-token".into())
+        );
+        // The command yielding nothing is no bearer, never another credential.
+        assert_eq!(
+            bearer(
+                Some("cmd"),
+                |_| None,
+                || panic!("fell back past the command")
+            ),
+            None
+        );
+        assert_eq!(
+            bearer(None, |_| panic!("ran a command none configured"), person),
+            Some("person-token".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_token_is_what_the_command_prints_or_none() {
+        assert_eq!(me::command_token("exit 1"), None);
+        assert_eq!(me::command_token("true"), None);
+        assert_eq!(me::command_token("printf ' tok \\n'"), Some("tok".into()));
+        assert_eq!(me::command_token("exit 1"), None);
+    }
+
+    #[test]
+    fn no_bearer_sends_nothing_and_keeps_the_id() {
+        let ledger = Arc::new(Ledger::open(
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        ));
+        let fabric = MeshFabric::new(crate::mesh::MeshConfig::from_env_and_disk(), ledger.clone());
+        let core = SyncCore::new(fabric, ledger);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        core.config.lock().unwrap().cloud_api =
+            format!("http://{}", listener.local_addr().unwrap());
+        core.state.lock().unwrap().compute.machine_id = Some("dev_x".into());
+        let err = core.beat_with(None).unwrap_err();
+        assert!(err.contains("beat skipped"), "{err}");
+        assert!(
+            listener.accept().is_err(),
+            "a request was sent without a bearer"
+        );
+        let st = core.state.lock().unwrap();
+        assert!(st.compute.last_status_code.is_none());
+        assert!(!st.compute.registered && !st.compute.revoked);
+        assert_eq!(st.compute.machine_id.as_deref(), Some("dev_x"));
     }
 
     #[test]
