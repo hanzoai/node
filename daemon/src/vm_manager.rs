@@ -1,31 +1,40 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! `/v1/vm`: Hanzo IAM-native per-user / per-org persistent microVM supervisor.
+//! `/v1/vm`: the machine owner's persistent microVMs.
 //!
-//! Each verified Hanzo IAM principal (`owner/name`) maps deterministically to:
-//! - one reusable persistent user VM (`scope = "user"`, default), and
-//! - one reusable persistent org VM (`scope = "org"`).
+//! The VMM (`hanzo-vm`) is a host process (HIP-1146 §R6.1) and a guest belongs to
+//! exactly one owner (§R1): `/v1/vm` serves the person signed in on this machine
+//! and nobody else. A caller is served only when its verified token is an access
+//! token for a person, minted for the owner's own sign-in client, whose `sub` is
+//! the owner's `sub`. Any other principal, including another member of the same
+//! org, is refused: serving a second tenant here would be a second sandbox path
+//! that skips §R2 admission, which is what the `/v1/sandbox` lease is for.
 //!
-//! That single VM is reused across shells, terminal sessions, desktop/VNC ports,
-//! builds, and coding runs via `hanzo-vm run --stdio --persist <vm_id>`, with
-//! sub-millisecond `pause`/`resume`, live `snapshot`/disk `checkpoint`, and
-//! zero-copy `--persist` cold restarts. Authorization is strictly derived from
-//! `hanzod`'s OIDC JWKS-verified `who` principal — never caller-supplied tenant
-//! fields or ad-hoc admin/lease scripts.
+//! The owner has at most one user VM and one org VM, each keyed on a hash of an
+//! IAM identifier that cannot alias: the person's `sub`, and the person's home
+//! org (the first `orgs` entry; the `owner` claim names the org of the app the
+//! token was minted through, not the person's). Each VM runs with its own
+//! `HANZO_VM_HOME` at `<home>/tenants/<vm_id>`, so its disk, checkpoints and
+//! snapshots live nowhere else and no name can reach another VM's files.
 
+use crate::auth::Principal;
 use crate::ledger::Ledger;
+use crate::me::Owner;
+use crate::memory_admission::{self, JobReservation, PhysicalMemory};
 use crate::proc;
-use crate::table::{Fut, Reply, Subsystem};
+use crate::table::{Fut, Reply, Standing, Subsystem};
 use crate::zap::{Request, Response};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -34,9 +43,23 @@ use tokio::sync::Mutex;
 const DEFAULT_CPUS: u32 = 2;
 const DEFAULT_MEMORY_MB: u64 = 1024;
 const DEFAULT_DISK_MB: u64 = 8192;
-const MAX_CPUS: u32 = 16;
-const MAX_MEMORY_MB: u64 = 16384;
-const MAX_DISK_MB: u64 = 131072;
+const MAX_CPUS: u32 = 4;
+const MIN_MEMORY_MB: u64 = 256;
+const MAX_MEMORY_MB: u64 = 8192;
+const MIN_DISK_MB: u64 = 1024;
+const MAX_DISK_MB: u64 = 32768;
+/// Host memory a VMM holds beyond the guest's RAM.
+const VMM_OVERHEAD_MB: u64 = 256;
+/// Guest ports one VM may publish.
+const MAX_PORTS: usize = 8;
+/// Memory snapshots plus disk checkpoints one VM may hold on this host.
+const MAX_SNAPSHOTS: usize = 4;
+/// Host ports a VM's published ports are allocated from: loopback only (the
+/// VMM binds 127.0.0.1), above every privileged port, clear of hanzod's 3690,
+/// k3s, etcd and the kubelet.
+const HOST_PORTS: RangeInclusive<u16> = 24000..=24255;
+/// The most a stop waits for a command in flight before it answers 409.
+const BUSY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmScope {
@@ -61,7 +84,7 @@ impl VmScope {
     }
 }
 
-/// Sanitize an IAM segment to `[a-z0-9-]` so it is safe as a `--persist` disk name.
+/// Sanitize a caller-chosen snapshot name to `[a-z0-9-]`.
 fn sanitize_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(28));
     for ch in s.trim().chars() {
@@ -70,71 +93,25 @@ fn sanitize_segment(s: &str) -> String {
         }
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
-        } else if ch == '-' || ch == '_' || ch == '.' {
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
+        } else if (ch == '-' || ch == '_' || ch == '.') && !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
         }
     }
     out.trim_matches('-').to_string()
 }
 
-/// Orgs that hold many unrelated self-serve users. They are pools, not tenants, so
-/// no org-scoped VM exists for them.
-const POOLED_ORGS: [&str; 2] = ["admin", "hanzo"];
-
-/// Derive the persistent VM identifier from the IAM-verified principal (`owner/name`).
-/// The id is a hash of the exact owner and name, so two principals never share one:
-/// no spelling of one name (case, `-`, `_`, `.`, length) maps onto another.
-pub fn derive_vm_id(who: &str, scope: VmScope) -> Result<(String, String, String), &'static str> {
-    let trimmed = who.trim();
-    if trimmed.is_empty() {
-        return Err("Hanzo IAM identity is required");
-    }
-    let (org, user) = trimmed
-        .split_once('/')
-        .ok_or("Hanzo IAM principal must have owner/name form")?;
-    if org.is_empty() || user.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-        return Err("Hanzo IAM principal contains invalid owner or name");
-    }
+/// The VM identifier for `key` in `scope`: a hash of the exact key, so no two
+/// keys share one. `key` is the person's `sub` (user VM) or home org (org VM).
+pub fn vm_id(scope: VmScope, key: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(scope.as_str().as_bytes());
     digest.update([0]);
-    digest.update(org.as_bytes());
+    digest.update(key.as_bytes());
     let prefix = match scope {
-        VmScope::User => {
-            digest.update([0]);
-            digest.update(user.as_bytes());
-            "u"
-        }
-        VmScope::Org => {
-            if POOLED_ORGS.contains(&org) {
-                return Err("org-scoped VMs are not available to pooled orgs");
-            }
-            "o"
-        }
+        VmScope::User => "u",
+        VmScope::Org => "o",
     };
-    let vm_id = format!("{prefix}-{}", hex::encode(&digest.finalize()[..16]));
-    Ok((vm_id, org.to_string(), user.to_string()))
-}
-
-fn validate_port_spec(spec: &str) -> Result<String, String> {
-    let (h, g) = spec
-        .trim()
-        .split_once(':')
-        .ok_or_else(|| format!("invalid port mapping '{spec}'; expected HOST:GUEST"))?;
-    let host_port: u16 = h
-        .parse()
-        .map_err(|_| format!("invalid host port in '{spec}'"))?;
-    let guest_port: u16 = g
-        .parse()
-        .map_err(|_| format!("invalid guest port in '{spec}'"))?;
-    if host_port < 1024 || guest_port == 0 {
-        return Err(format!(
-            "port mapping '{spec}' rejected: host port must be >= 1024 and guest port >= 1"
-        ));
-    }
-    Ok(format!("{host_port}:{guest_port}"))
+    format!("{prefix}-{}", hex::encode(&digest.finalize()[..16]))
 }
 
 fn now_ms() -> u64 {
@@ -142,6 +119,10 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn ms_since(t0: Instant) -> f64 {
+    (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
 }
 
 fn vm_home_dir() -> PathBuf {
@@ -154,7 +135,132 @@ fn vm_home_dir() -> PathBuf {
         .join("vm")
 }
 
+fn private_dir(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// What must stay free on the host when a VM boots: a quarter of physical memory.
+fn headroom(total_bytes: usize) -> usize {
+    total_bytes / 4
+}
+
+/// What the manager asks of the machine it runs on.
+pub struct Host {
+    /// The person signed in on this machine.
+    owner: Arc<dyn Fn() -> Option<Owner> + Send + Sync>,
+    /// The `hanzo-vm` binary.
+    vmm: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    /// Reserve host memory for one VM, refusing when it would leave too little.
+    reserve: Arc<dyn Fn(&str, usize) -> io::Result<JobReservation> + Send + Sync>,
+    /// The VM data directory: the base image, and `tenants/` beside it.
+    home: PathBuf,
+}
+
+impl Host {
+    pub fn local() -> Host {
+        Host {
+            owner: Arc::new(crate::me::owner),
+            vmm: Arc::new(crate::research::discover_hanzo_vm),
+            reserve: Arc::new(|vm_id, bytes| {
+                let total = PhysicalMemory::read_host()?.total_bytes;
+                memory_admission::reserve_job(vm_id, bytes, headroom(total))
+            }),
+            home: vm_home_dir(),
+        }
+    }
+}
+
+fn refuse(status: u16, why: &str) -> Response {
+    Response::error(status, why)
+}
+
+/// Whether `p` was issued to IAM client `client`: its authorized party when it
+/// names one (a client that minted it for somebody else is not the client), else
+/// its audience.
+fn issued_to(p: &Principal, client: &str) -> bool {
+    if p.azp.is_empty() {
+        p.aud.iter().any(|a| a == client)
+    } else {
+        p.azp == client
+    }
+}
+
+/// Who is calling, once the owner check has passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Caller {
+    /// `owner/name`, the address the ledger names a caller by.
+    label: String,
+    sub: String,
+    /// The person's home org: who pays for what the VM uses.
+    home: String,
+    /// Whether the home org is the org this machine is signed in under.
+    machine_org: bool,
+    /// Whether the person is an admin or owner of the home org.
+    org_admin: bool,
+}
+
+impl Caller {
+    /// The machine's own socket carries no bearer: the caller is the owner.
+    fn of_socket(label: &str, owner: &Owner) -> Caller {
+        Caller {
+            label: label.to_string(),
+            sub: owner.sub.clone(),
+            home: owner.org.clone(),
+            machine_org: true,
+            org_admin: false,
+        }
+    }
+
+    /// A verified token is served only when it is an access token for the person
+    /// who owns this machine, minted for the client they signed in through.
+    fn of_token(p: &Principal, owner: &Owner) -> Result<Caller, Response> {
+        if p.token_type != "access-token" {
+            return Err(refuse(401, "not an access token"));
+        }
+        if !p.class.is_empty() {
+            return Err(refuse(403, "a machine credential cannot drive a VM"));
+        }
+        if p.imp {
+            return Err(refuse(403, "an impersonated token cannot drive a VM"));
+        }
+        if p.scope.split_whitespace().any(|s| s == "ai:inference") {
+            return Err(refuse(403, "a delegated inference token cannot drive a VM"));
+        }
+        if !issued_to(p, &owner.client) {
+            return Err(refuse(403, "the token was not issued to this machine's sign-in client"));
+        }
+        if p.sub.is_empty() || p.sub != owner.sub {
+            return Err(refuse(403, "this machine's VMs serve the person signed in on it"));
+        }
+        let Some(home) = p.home_org() else {
+            return Err(refuse(403, "the token names no home org"));
+        };
+        Ok(Caller {
+            label: p.label(),
+            sub: p.sub.clone(),
+            home: home.org.clone(),
+            machine_org: home.org == owner.org,
+            org_admin: home.role.eq_ignore_ascii_case("admin") || home.role.eq_ignore_ascii_case("owner"),
+        })
+    }
+
+    fn vm_id(&self, scope: VmScope) -> Result<String, Response> {
+        match scope {
+            VmScope::User => Ok(vm_id(scope, &self.sub)),
+            VmScope::Org if self.machine_org => Ok(vm_id(scope, &self.home)),
+            VmScope::Org => Err(refuse(403, "the org VM is for the org this machine is signed in under")),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct EnsureReq {
     scope: Option<String>,
     cpus: Option<u32>,
@@ -162,38 +268,194 @@ struct EnsureReq {
     disk_mb: Option<u64>,
     #[serde(default)]
     allow_net: bool,
+    /// Guest ports to publish; hanzod picks the host port of each.
     #[serde(default)]
-    ports: Vec<String>,
-    from: Option<String>,
+    ports: Vec<u16>,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct ScopeReq {
     scope: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct ExecReq {
     scope: Option<String>,
+    #[serde(default)]
     argv: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct SnapshotReq {
     scope: Option<String>,
     name: Option<String>,
 }
 
+fn parse<T: DeserializeOwned + Default>(body: &[u8]) -> Result<T, Response> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body).map_err(|e| refuse(400, &format!("invalid JSON: {e}")))
+}
+
+fn scope_of(raw: Option<&str>) -> Result<VmScope, Response> {
+    VmScope::parse(raw).map_err(|e| refuse(400, e))
+}
+
+/// A boot request inside the ceilings.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    cpus: u32,
+    memory_mb: u64,
+    disk_mb: u64,
+    allow_net: bool,
+    guest_ports: Vec<u16>,
+}
+
+impl Plan {
+    fn of(req: &EnsureReq) -> Result<Plan, String> {
+        let cpus = req.cpus.unwrap_or(DEFAULT_CPUS);
+        if !(1..=MAX_CPUS).contains(&cpus) {
+            return Err(format!("cpus must be 1 to {MAX_CPUS}"));
+        }
+        let memory_mb = req.memory_mb.unwrap_or(DEFAULT_MEMORY_MB);
+        if !(MIN_MEMORY_MB..=MAX_MEMORY_MB).contains(&memory_mb) {
+            return Err(format!("memory_mb must be {MIN_MEMORY_MB} to {MAX_MEMORY_MB}"));
+        }
+        let disk_mb = req.disk_mb.unwrap_or(DEFAULT_DISK_MB);
+        if !(MIN_DISK_MB..=MAX_DISK_MB).contains(&disk_mb) {
+            return Err(format!("disk_mb must be {MIN_DISK_MB} to {MAX_DISK_MB}"));
+        }
+        if req.ports.len() > MAX_PORTS {
+            return Err(format!("at most {MAX_PORTS} ports"));
+        }
+        let mut guest_ports = req.ports.clone();
+        guest_ports.sort_unstable();
+        guest_ports.dedup();
+        if guest_ports.len() != req.ports.len() || guest_ports.first() == Some(&0) {
+            return Err("ports must be distinct guest ports from 1 to 65535".into());
+        }
+        Ok(Plan { cpus, memory_mb, disk_mb, allow_net: req.allow_net, guest_ports })
+    }
+
+    fn reserved_bytes(&self) -> usize {
+        ((self.memory_mb + VMM_OVERHEAD_MB) * 1024 * 1024) as usize
+    }
+}
+
+/// The host ports handed to VMs. A port belongs to one VM until its lease drops.
+struct Ports {
+    taken: StdMutex<HashMap<u16, String>>,
+}
+
+struct PortLease {
+    registry: Arc<Ports>,
+    /// `(host, guest)`.
+    pairs: Vec<(u16, u16)>,
+}
+
+impl Ports {
+    fn new() -> Arc<Ports> {
+        Arc::new(Ports { taken: StdMutex::new(HashMap::new()) })
+    }
+
+    /// Give each guest port a host port from [`HOST_PORTS`] that no VM holds and
+    /// `is_free` says nothing else has bound.
+    fn lease(
+        self: &Arc<Self>,
+        vm_id: &str,
+        guest: &[u16],
+        is_free: impl Fn(u16) -> bool,
+    ) -> Result<PortLease, String> {
+        let mut taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pairs = Vec::with_capacity(guest.len());
+        for &g in guest {
+            let host = HOST_PORTS.clone().find(|p| !taken.contains_key(p) && is_free(*p));
+            let Some(host) = host else {
+                for (h, _) in &pairs {
+                    taken.remove(h);
+                }
+                return Err("no free host port".into());
+            };
+            taken.insert(host, vm_id.to_string());
+            pairs.push((host, g));
+        }
+        Ok(PortLease { registry: self.clone(), pairs })
+    }
+}
+
+impl Drop for PortLease {
+    fn drop(&mut self) {
+        let mut taken = self.registry.taken.lock().unwrap_or_else(|e| e.into_inner());
+        for (h, _) in &self.pairs {
+            taken.remove(h);
+        }
+    }
+}
+
+fn port_is_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// An exclusive lock on one VM's persistent disk. The VMM inherits it, so it
+/// holds for as long as the VMM does, and a second VMM on the same disk is refused.
+struct DiskLock {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl DiskLock {
+    fn acquire(path: &Path) -> io::Result<DiskLock> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(DiskLock { file })
+    }
+
+    /// Let the child process keep this lock open across `exec`.
+    fn inherited_by(&self, cmd: &mut tokio::process::Command) {
+        use std::os::unix::io::AsRawFd;
+        let fd = self.file.as_raw_fd();
+        // Safety: `fcntl` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl DiskLock {
+    fn acquire(_: &Path) -> io::Result<DiskLock> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "the persistent-disk lock needs a unix host"))
+    }
+}
+
 struct ManagedVm {
     vm_id: String,
-    owner: String,
-    org: String,
     scope: VmScope,
     cpus: u32,
     memory_mb: u64,
     disk_mb: u64,
     allow_net: bool,
-    ports: Vec<String>,
+    ports: PortLease,
     state: String,
     created_at_ms: u64,
     last_used_ms: u64,
@@ -201,6 +463,8 @@ struct ManagedVm {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_rpc_id: u64,
+    _disk: DiskLock,
+    _memory: JobReservation,
 }
 
 impl ManagedVm {
@@ -268,23 +532,29 @@ impl ManagedVm {
     }
 
     fn summary(&self) -> Value {
+        let ports: Vec<Value> = self
+            .ports
+            .pairs
+            .iter()
+            .map(|(host, guest)| json!({ "addr": "127.0.0.1", "host": host, "guest": guest }))
+            .collect();
         json!({
             "vm_id": self.vm_id,
-            "owner": self.owner,
-            "org": self.org,
             "scope": self.scope.as_str(),
             "state": self.state,
             "cpus": self.cpus,
             "memory_mb": self.memory_mb,
             "disk_mb": self.disk_mb,
             "allow_net": self.allow_net,
-            "ports": self.ports,
+            "ports": ports,
             "created_at_ms": self.created_at_ms,
             "last_used_ms": self.last_used_ms,
             "pid": self.child.id(),
         })
     }
 
+    /// Close the VMM's stdio and wait for it to exit, killing it after five
+    /// seconds. Its disk lock, host ports and memory are released after it is gone.
     async fn shutdown(mut self) {
         drop(self.stdin);
         let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
@@ -292,111 +562,171 @@ impl ManagedVm {
     }
 }
 
+/// The one place a VM id's VMM lives. Its lock is held across boot, every command
+/// and stop, so two requests for one VM never run a VMM each.
+struct Slot {
+    sub: String,
+    vm: Mutex<Option<ManagedVm>>,
+    /// The last summary, for a listing while a command holds the lock.
+    last: StdMutex<Value>,
+}
+
+/// The running VM in `g`, dropping one whose VMM has exited.
+fn live(g: &mut Option<ManagedVm>) -> Option<&mut ManagedVm> {
+    if g.as_mut().is_some_and(|v| !v.is_alive()) {
+        *g = None;
+    }
+    g.as_mut()
+}
+
 pub struct VmManager {
     ledger: Arc<Ledger>,
-    vms: Mutex<HashMap<String, Arc<Mutex<ManagedVm>>>>,
+    host: Host,
+    ports: Arc<Ports>,
+    slots: StdMutex<HashMap<String, Arc<Slot>>>,
 }
 
 impl VmManager {
     pub fn new(ledger: Arc<Ledger>) -> Arc<Self> {
+        Self::on(ledger, Host::local())
+    }
+
+    fn on(ledger: Arc<Ledger>, host: Host) -> Arc<Self> {
         Arc::new(Self {
             ledger,
-            vms: Mutex::new(HashMap::new()),
+            host,
+            ports: Ports::new(),
+            slots: StdMutex::new(HashMap::new()),
         })
     }
 
-    async fn ensure_vm(
-        &self,
-        who: &str,
-        req: EnsureReq,
-    ) -> Result<(Arc<Mutex<ManagedVm>>, Value), Response> {
-        let scope = VmScope::parse(req.scope.as_deref())
-            .map_err(|e| Response::error(400, e))?;
-        let (vm_id, org, _user) =
-            derive_vm_id(who, scope).map_err(|e| Response::error(401, e))?;
+    fn slot(&self, vm_id: &str, sub: &str) -> Arc<Slot> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .entry(vm_id.to_string())
+            .or_insert_with(|| {
+                Arc::new(Slot { sub: sub.to_string(), vm: Mutex::new(None), last: StdMutex::new(Value::Null) })
+            })
+            .clone()
+    }
 
-        let existing = { self.vms.lock().await.get(&vm_id).cloned() };
-        if let Some(handle) = existing {
-            let mut guard = handle.lock().await;
-            if guard.is_alive() {
-                let mut resumed = false;
-                if guard.state == "paused" {
-                    let t0 = Instant::now();
-                    guard
-                        .rpc("resume", json!({}), Duration::from_secs(5))
-                        .await
-                        .map_err(|e| Response::error(500, &format!("resume failed: {e}")))?;
-                    guard.state = "running".into();
-                    resumed = true;
-                    let resume_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-                    let mut meta = guard.summary();
-                    meta["reused"] = json!(true);
-                    meta["resumed"] = json!(resumed);
-                    meta["resume_ms"] = json!(resume_ms);
-                    drop(guard);
-                    return Ok((handle, meta));
+    fn find(&self, vm_id: &str) -> Option<Arc<Slot>> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).get(vm_id).cloned()
+    }
+
+    fn tenant_home(&self, vm_id: &str) -> PathBuf {
+        self.host.home.join("tenants").join(vm_id)
+    }
+
+    /// Record usage: `who` is the caller's address, `owner` the person whose usage
+    /// it is and `payer` the home org that pays for it.
+    fn usage(&self, caller: &Caller, action: &str, vm_id: &str, scope: VmScope, extra: Value) {
+        let mut detail = json!({ "owner": caller.sub, "payer": caller.home, "scope": scope.as_str() });
+        if let (Some(d), Value::Object(e)) = (detail.as_object_mut(), extra) {
+            d.extend(e);
+        }
+        self.ledger.record_with(&caller.label, action, vm_id, detail);
+    }
+
+    /// Stop every VM that belongs to somebody other than `sub`: the machine has
+    /// changed hands and a VM belongs to its owner alone.
+    async fn reap_strangers(&self, sub: &str) {
+        let strangers: Vec<Arc<Slot>> = self
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|s| s.sub != sub)
+            .cloned()
+            .collect();
+        for s in strangers {
+            if let Ok(mut g) = tokio::time::timeout(Duration::from_secs(5), s.vm.lock()).await {
+                if let Some(vm) = g.take() {
+                    let id = vm.vm_id.clone();
+                    let ran_ms = now_ms().saturating_sub(vm.created_at_ms);
+                    vm.shutdown().await;
+                    self.ledger.record_with(&s.sub, "vm.reap", &id, json!({ "owner": s.sub, "ran_ms": ran_ms }));
                 }
-                let mut meta = guard.summary();
-                meta["reused"] = json!(true);
-                meta["resumed"] = json!(resumed);
-                drop(guard);
-                return Ok((handle, meta));
             }
-            drop(guard);
-            self.vms.lock().await.remove(&vm_id);
+        }
+    }
+
+    /// Leave a running VM for `vm_id` in `g`, booting it when there is none.
+    /// Every boot, whoever asks (ensure or exec), passes the same admission.
+    async fn up(
+        &self,
+        g: &mut Option<ManagedVm>,
+        caller: &Caller,
+        scope: VmScope,
+        vm_id: &str,
+        req: &EnsureReq,
+    ) -> Result<Value, Response> {
+        let plan = Plan::of(req).map_err(|e| refuse(400, &e))?;
+        if let Some(vm) = live(g) {
+            let mut meta;
+            if vm.state == "paused" {
+                let t0 = Instant::now();
+                vm.rpc("resume", json!({}), Duration::from_secs(5))
+                    .await
+                    .map_err(|e| refuse(500, &format!("resume failed: {e}")))?;
+                vm.state = "running".into();
+                meta = vm.summary();
+                meta["resumed"] = json!(true);
+                meta["resume_ms"] = json!(ms_since(t0));
+            } else {
+                meta = vm.summary();
+                meta["resumed"] = json!(false);
+            }
+            meta["reused"] = json!(true);
+            return Ok(meta);
         }
 
-        let Some(vm_bin) = crate::research::discover_hanzo_vm() else {
-            return Err(Response::error(
-                503,
-                "hanzo-vm binary not found on PATH or ~/.local/bin",
-            ));
+        let kernel = self.host.home.join("Image");
+        let rootfs = self.host.home.join("rootfs.ext4");
+        if !kernel.is_file() || !rootfs.is_file() {
+            return Err(refuse(503, "the hanzo-vm base image is not installed (run `hanzo-vm init`)"));
+        }
+        let Some(vm_bin) = (self.host.vmm)() else {
+            return Err(refuse(503, "hanzo-vm binary not found on PATH or ~/.local/bin"));
         };
         if let Err(e) = proc::owned_by_us_alone(&vm_bin) {
-            return Err(Response::error(403, &e.to_string()));
+            return Err(refuse(403, &e.to_string()));
         }
+        self.reap_strangers(&caller.sub).await;
 
-        let cpus = req.cpus.unwrap_or(DEFAULT_CPUS).clamp(1, MAX_CPUS);
-        let memory_mb = req
-            .memory_mb
-            .unwrap_or(DEFAULT_MEMORY_MB)
-            .clamp(256, MAX_MEMORY_MB);
-        let disk_mb = req
-            .disk_mb
-            .unwrap_or(DEFAULT_DISK_MB)
-            .clamp(1024, MAX_DISK_MB);
-
-        let mut ports = Vec::with_capacity(req.ports.len());
-        for p in &req.ports {
-            ports.push(validate_port_spec(p).map_err(|e| Response::error(400, &e))?);
-        }
+        let tenant = self.tenant_home(vm_id);
+        private_dir(&self.host.home.join("tenants"))
+            .and_then(|_| private_dir(&tenant))
+            .map_err(|e| refuse(500, &format!("vm home: {e}")))?;
+        let disk = DiskLock::acquire(&tenant.join("disk.lock")).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock => refuse(409, "another process holds this VM's disk"),
+            _ => refuse(503, &format!("vm disk lock: {e}")),
+        })?;
+        let ports = self
+            .ports
+            .lease(vm_id, &plan.guest_ports, port_is_free)
+            .map_err(|e| refuse(409, &e))?;
+        let memory = (self.host.reserve)(vm_id, plan.reserved_bytes())
+            .map_err(|e| refuse(503, &format!("host memory: {e}")))?;
 
         let t0 = Instant::now();
         let mut cmd = proc::bg_tokio_cmd(&vm_bin);
-        cmd.args([
-            "run",
-            "--stdio",
-            "--persist",
-            &vm_id,
-            "--cpus",
-            &cpus.to_string(),
-            "--memory",
-            &memory_mb.to_string(),
-            "--disk-size",
-            &disk_mb.to_string(),
-        ]);
-        if let Some(ref from) = req.from {
-            let trimmed = from.trim();
-            if !trimmed.is_empty() {
-                cmd.args(["--from", trimmed]);
-            }
-        }
-        if req.allow_net {
+        cmd.env("HANZO_VM_HOME", &tenant);
+        cmd.args(["run", "--stdio"]);
+        cmd.arg(format!("--persist={vm_id}"));
+        cmd.arg(format!("--cpus={}", plan.cpus));
+        cmd.arg(format!("--memory={}", plan.memory_mb));
+        cmd.arg(format!("--disk-size={}", plan.disk_mb));
+        cmd.arg(format!("--kernel={}", kernel.display()));
+        cmd.arg(format!("--rootfs={}", rootfs.display()));
+        if plan.allow_net {
             cmd.arg("--allow-net");
         }
-        for p in &ports {
-            cmd.args(["-p", p]);
+        for (host, guest) in &ports.pairs {
+            cmd.arg(format!("--port={host}:{guest}"));
         }
+        #[cfg(unix)]
+        disk.inherited_by(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -404,15 +734,11 @@ impl VmManager {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| Response::error(500, &format!("spawn hanzo-vm: {e}")))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| Response::error(500, "hanzo-vm stdin unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| Response::error(500, "hanzo-vm stdout unavailable"))?;
+            .map_err(|e| refuse(500, &format!("spawn hanzo-vm: {e}")))?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill().await;
+            return Err(refuse(500, "hanzo-vm stdio unavailable"));
+        };
         let mut reader = BufReader::new(stdout);
 
         // Wait for guest `ready` notification over stdio JSON-RPC.
@@ -425,7 +751,7 @@ impl VmManager {
                     .await
                     .map_err(|e| format!("read ready: {e}"))?;
                 if n == 0 {
-                    return Err("hanzo-vm exited before ready".into());
+                    return Err("hanzo-vm exited before ready".to_string());
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
                     if v.get("method").and_then(|m| m.as_str()) == Some("ready") {
@@ -440,20 +766,17 @@ impl VmManager {
             .and_then(|r| r)
         {
             let _ = child.kill().await;
-            return Err(Response::error(500, &e));
+            return Err(refuse(500, &e));
         }
 
-        let boot_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
         let now = now_ms();
         let vm = ManagedVm {
-            vm_id: vm_id.clone(),
-            owner: who.to_string(),
-            org,
+            vm_id: vm_id.to_string(),
             scope,
-            cpus,
-            memory_mb,
-            disk_mb,
-            allow_net: req.allow_net,
+            cpus: plan.cpus,
+            memory_mb: plan.memory_mb,
+            disk_mb: plan.disk_mb,
+            allow_net: plan.allow_net,
             ports,
             state: "running".into(),
             created_at_ms: now,
@@ -462,47 +785,286 @@ impl VmManager {
             stdin,
             stdout: reader,
             next_rpc_id: 1,
+            _disk: disk,
+            _memory: memory,
         };
         let mut meta = vm.summary();
         meta["reused"] = json!(false);
         meta["resumed"] = json!(false);
-        meta["boot_ms"] = json!(boot_ms);
-
-        let handle = Arc::new(Mutex::new(vm));
-        self.vms.lock().await.insert(vm_id.clone(), handle.clone());
-        self.ledger.record(who, "vm.ensure", &vm_id);
-        Ok((handle, meta))
+        meta["boot_ms"] = json!(ms_since(t0));
+        *g = Some(vm);
+        self.usage(
+            caller,
+            "vm.ensure",
+            vm_id,
+            scope,
+            json!({ "cpus": plan.cpus, "memory_mb": plan.memory_mb, "disk_mb": plan.disk_mb }),
+        );
+        Ok(meta)
     }
 
-    async fn list_for_caller(&self, who: &str) -> Value {
-        let caller_org = who
-            .split_once('/')
-            .map(|(o, _)| o.to_string())
-            .unwrap_or_default();
-        let handles: Vec<Arc<Mutex<ManagedVm>>> =
-            self.vms.lock().await.values().cloned().collect();
-        let mut items = Vec::new();
-        for h in handles {
-            let mut g = h.lock().await;
-            if !g.is_alive() {
-                g.state = "stopped".into();
+    async fn ensure(&self, caller: &Caller, req: &Request) -> Result<Value, Response> {
+        let body: EnsureReq = parse(&req.body)?;
+        let scope = scope_of(body.scope.as_deref())?;
+        let id = caller.vm_id(scope)?;
+        let slot = self.slot(&id, &caller.sub);
+        let mut g = slot.vm.lock().await;
+        let meta = self.up(&mut g, caller, scope, &id, &body).await?;
+        *slot.last.lock().unwrap_or_else(|e| e.into_inner()) = meta.clone();
+        Ok(json!({ "ok": true, "vm": meta }))
+    }
+
+    async fn exec(&self, caller: &Caller, req: &Request) -> Result<Value, Response> {
+        let body: ExecReq = parse(&req.body)?;
+        if body.argv.is_empty() {
+            return Err(refuse(400, "argv must not be empty"));
+        }
+        let scope = scope_of(body.scope.as_deref())?;
+        let id = caller.vm_id(scope)?;
+        let slot = self.slot(&id, &caller.sub);
+        let mut g = slot.vm.lock().await;
+        let meta = self.up(&mut g, caller, scope, &id, &EnsureReq::default()).await?;
+        let Some(vm) = g.as_mut() else {
+            return Err(refuse(500, "vm is not running"));
+        };
+        let t0 = Instant::now();
+        let res = vm
+            .rpc("exec", json!({ "argv": body.argv }), Duration::from_secs(300))
+            .await
+            .map_err(|e| refuse(500, &e))?;
+        let exec_ms = ms_since(t0);
+        self.usage(
+            caller,
+            "vm.exec",
+            &id,
+            scope,
+            json!({ "exec_ms": exec_ms, "cmd": body.argv[0], "cpus": vm.cpus, "memory_mb": vm.memory_mb }),
+        );
+        Ok(json!({
+            "ok": true,
+            "vm_id": id,
+            "reused": meta["reused"],
+            "resumed": meta["resumed"],
+            "exec_ms": exec_ms,
+            "result": res,
+        }))
+    }
+
+    async fn pause_or_resume(&self, caller: &Caller, req: &Request, pause: bool) -> Result<Value, Response> {
+        let body: ScopeReq = parse(&req.body)?;
+        let scope = scope_of(body.scope.as_deref())?;
+        let id = caller.vm_id(scope)?;
+        let Some(slot) = self.find(&id) else {
+            return Err(refuse(404, "vm is not running"));
+        };
+        let mut g = slot.vm.lock().await;
+        let Some(vm) = live(&mut g) else {
+            return Err(refuse(404, "vm is not running"));
+        };
+        let (method, state, action) = if pause {
+            ("pause", "paused", "vm.pause")
+        } else {
+            ("resume", "running", "vm.resume")
+        };
+        let t0 = Instant::now();
+        vm.rpc(method, json!({}), Duration::from_secs(5)).await.map_err(|e| refuse(500, &e))?;
+        vm.state = state.into();
+        let ms = ms_since(t0);
+        self.usage(caller, action, &id, scope, json!({}));
+        let key = if pause { "pause_ms" } else { "resume_ms" };
+        Ok(json!({ "ok": true, "vm_id": id, "state": state, key: ms }))
+    }
+
+    async fn snapshot(&self, caller: &Caller, req: &Request) -> Result<Value, Response> {
+        let body: SnapshotReq = parse(&req.body)?;
+        let scope = scope_of(body.scope.as_deref())?;
+        let id = caller.vm_id(scope)?;
+        let Some(slot) = self.find(&id) else {
+            return Err(refuse(404, "vm is not running"));
+        };
+        let mut g = slot.vm.lock().await;
+        let Some(vm) = live(&mut g) else {
+            return Err(refuse(404, "vm is not running"));
+        };
+        let tenant = self.tenant_home(&id);
+        if snapshots_held(&tenant) >= MAX_SNAPSHOTS {
+            return Err(refuse(409, &format!("a VM holds at most {MAX_SNAPSHOTS} snapshots and checkpoints; delete the VM to clear them")));
+        }
+        let name = body
+            .name
+            .as_deref()
+            .map(sanitize_segment)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| now_ms().to_string());
+        let snap_dir = tenant.join("snapshots").join(&name);
+        private_dir(&tenant.join("snapshots")).map_err(|e| refuse(500, &format!("snapshots dir: {e}")))?;
+        let t0 = Instant::now();
+        // Live memory+device snapshot where the backend has one; disk checkpoint otherwise.
+        let kind = match vm
+            .rpc("snapshot", json!({ "dir": snap_dir.display().to_string() }), Duration::from_secs(30))
+            .await
+        {
+            Ok(_) => {
+                let _ = vm.rpc("resume", json!({}), Duration::from_secs(5)).await;
+                vm.state = "running".into();
+                "memory+device"
             }
-            let visible = !who.is_empty()
-                && (g.owner == who || (g.scope == VmScope::Org && g.org == caller_org));
-            if visible {
-                items.push(g.summary());
+            Err(_) => {
+                vm.rpc("checkpoint", json!({ "name": name }), Duration::from_secs(60))
+                    .await
+                    .map_err(|e| refuse(500, &e))?;
+                "disk-checkpoint"
+            }
+        };
+        let ms = ms_since(t0);
+        self.usage(caller, "vm.snapshot", &id, scope, json!({ "name": name, "kind": kind }));
+        Ok(json!({ "ok": true, "vm_id": id, "snapshot": name, "kind": kind, "snapshot_ms": ms }))
+    }
+
+    async fn stop(&self, caller: &Caller, req: &Request) -> Result<Value, Response> {
+        let body: ScopeReq = parse(&req.body)?;
+        let scope = scope_of(body.scope.as_deref())?;
+        let id = caller.vm_id(scope)?;
+        if let Some(slot) = self.find(&id) {
+            let mut g = tokio::time::timeout(BUSY, slot.vm.lock())
+                .await
+                .map_err(|_| refuse(409, "a command is still running in the VM; stop it again when it ends"))?;
+            if let Some(vm) = g.take() {
+                let ran_ms = now_ms().saturating_sub(vm.created_at_ms);
+                vm.shutdown().await;
+                self.usage(caller, "vm.stop", &id, scope, json!({ "ran_ms": ran_ms }));
             }
         }
-        let vm_bin = crate::research::discover_hanzo_vm();
-        let kvm_available = std::path::Path::new("/dev/kvm").exists();
+        Ok(json!({ "ok": true, "vm_id": id, "state": "stopped", "disk_preserved": true }))
+    }
+
+    /// Remove a VM and everything it holds: its disk, memory snapshots and
+    /// checkpoints. The user VM is its person's to delete; the org VM, an admin's.
+    async fn delete(&self, caller: &Caller, req: &Request) -> Result<Value, Response> {
+        let body: ScopeReq = parse(&req.body)?;
+        let scope = scope_of(body.scope.as_deref())?;
+        let id = caller.vm_id(scope)?;
+        if scope == VmScope::Org && !caller.org_admin {
+            return Err(refuse(403, "only an org admin may delete the org VM"));
+        }
+        let slot = self.slot(&id, &caller.sub);
+        let mut g = tokio::time::timeout(BUSY, slot.vm.lock())
+            .await
+            .map_err(|_| refuse(409, "a command is still running in the VM; delete it again when it ends"))?;
+        if let Some(vm) = g.take() {
+            vm.shutdown().await;
+        }
+        let tenant = self.tenant_home(&id);
+        let existed = tenant.exists();
+        if existed {
+            let held = DiskLock::acquire(&tenant.join("disk.lock")).map_err(|e| match e.kind() {
+                io::ErrorKind::WouldBlock => refuse(409, "another process holds this VM's disk"),
+                _ => refuse(500, &format!("vm disk lock: {e}")),
+            })?;
+            std::fs::remove_dir_all(&tenant).map_err(|e| refuse(500, &format!("delete vm: {e}")))?;
+            drop(held);
+        }
+        *slot.last.lock().unwrap_or_else(|e| e.into_inner()) = Value::Null;
+        self.usage(caller, "vm.delete", &id, scope, json!({ "existed": existed }));
+        Ok(json!({ "ok": true, "vm_id": id, "deleted": existed }))
+    }
+
+    async fn list(&self, caller: &Caller) -> Value {
+        let mut items = Vec::new();
+        for scope in [VmScope::User, VmScope::Org] {
+            let Ok(id) = caller.vm_id(scope) else { continue };
+            let Some(slot) = self.find(&id) else { continue };
+            let held = slot.vm.try_lock();
+            match held {
+                Ok(mut g) => {
+                    if let Some(vm) = live(&mut g) {
+                        items.push(vm.summary());
+                    }
+                }
+                Err(_) => {
+                    let mut last = slot.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if !last.is_null() {
+                        last["state"] = json!("busy");
+                        items.push(last);
+                    }
+                }
+            };
+        }
         json!({
             "ok": true,
-            "hanzo_vm_installed": vm_bin.is_some(),
-            "kvm_available": kvm_available,
-            "principal": who,
+            "hanzo_vm_installed": (self.host.vmm)().is_some(),
+            "principal": caller.label,
             "vms": items,
         })
     }
+
+    /// Who may call: the person signed in on this machine, nobody else.
+    async fn admit(&self, who: &str, standing: &Standing<'_>) -> Result<Caller, Response> {
+        if matches!(standing, Standing::Open) {
+            return Err(refuse(401, "a bearer is required for VM operations"));
+        }
+        let owner = self.host.owner.clone();
+        let owner = tokio::task::spawn_blocking(move || owner()).await.ok().flatten();
+        let Some(owner) = owner else {
+            return Err(refuse(403, "nobody is signed in on this machine; /v1/vm serves the person who is"));
+        };
+        match standing {
+            Standing::Token(p) => Caller::of_token(p, &owner),
+            Standing::Socket => Ok(Caller::of_socket(who, &owner)),
+            Standing::Open => unreachable!("an open request is refused above"),
+        }
+    }
+
+    async fn serve(&self, who: &str, standing: Standing<'_>, req: Request) -> Response {
+        let path = req.path().to_string();
+        let method = req.method.to_ascii_uppercase();
+
+        if method == "GET" && path == "/v1/vm/health" {
+            return Response::json(
+                200,
+                &json!({
+                    "ok": true,
+                    "hanzo_vm_installed": (self.host.vmm)().is_some(),
+                    "kvm_available": Path::new("/dev/kvm").exists(),
+                }),
+            );
+        }
+
+        let caller = match self.admit(who, &standing).await {
+            Ok(c) => c,
+            Err(r) => {
+                self.ledger.record_with(who, "vm.denied", &path, json!({ "status": r.status }));
+                return r;
+            }
+        };
+
+        let out = match (method.as_str(), path.as_str()) {
+            ("GET", "/v1/vm") => Ok(self.list(&caller).await),
+            ("POST", "/v1/vm/ensure") => self.ensure(&caller, &req).await,
+            ("POST", "/v1/vm/exec") => self.exec(&caller, &req).await,
+            ("POST", "/v1/vm/pause") => self.pause_or_resume(&caller, &req, true).await,
+            ("POST", "/v1/vm/resume") => self.pause_or_resume(&caller, &req, false).await,
+            ("POST", "/v1/vm/snapshot") => self.snapshot(&caller, &req).await,
+            ("POST", "/v1/vm/stop") => self.stop(&caller, &req).await,
+            ("DELETE", "/v1/vm") => self.delete(&caller, &req).await,
+            _ => Err(refuse(
+                404,
+                "no such /v1/vm route (use GET /v1/vm, POST /v1/vm/{ensure,exec,pause,resume,snapshot,stop}, DELETE /v1/vm)",
+            )),
+        };
+        match out {
+            Ok(v) => Response::json(200, &v),
+            Err(r) => r,
+        }
+    }
+}
+
+/// Memory snapshots and disk checkpoints a VM's home holds.
+fn snapshots_held(tenant: &Path) -> usize {
+    ["snapshots", "checkpoints"]
+        .iter()
+        .map(|d| std::fs::read_dir(tenant.join(d)).map(|r| r.count()).unwrap_or(0))
+        .sum()
 }
 
 impl Subsystem for VmManager {
@@ -524,317 +1086,36 @@ impl Subsystem for VmManager {
 
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async {
-            let drained: Vec<Arc<Mutex<ManagedVm>>> = {
-                let mut map = self.vms.lock().await;
-                map.drain().map(|(_, v)| v).collect()
-            };
-            for handle in drained {
-                if let Ok(m) = Arc::try_unwrap(handle) {
-                    m.into_inner().shutdown().await;
+            let all: Vec<Arc<Slot>> = self
+                .slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            for slot in all {
+                if let Ok(mut g) = tokio::time::timeout(Duration::from_secs(5), slot.vm.lock()).await {
+                    if let Some(vm) = g.take() {
+                        vm.shutdown().await;
+                    }
                 }
             }
         })
     }
 
-    fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
-        Box::pin(async move {
-            let path = req.path().to_string();
-            let method = req.method.to_ascii_uppercase();
+    /// A label alone does not say who stands behind a request; `/v1/vm` decides
+    /// on the token's claims and answers only through `frame_for`.
+    fn frame<'a>(&'a self, _who: &'a str, _req: Request) -> Fut<'a, io::Result<Reply>> {
+        Box::pin(async { Ok(Reply::Whole(refuse(401, "a verified principal is required for VM operations"))) })
+    }
 
-            if method == "GET" && (path == "/v1/vm" || path == "/v1/vm/health") {
-                return Ok(Reply::Whole(Response::json(
-                    200,
-                    &self.list_for_caller(who).await,
-                )));
-            }
-
-            if who.trim().is_empty() {
-                return Ok(Reply::Whole(Response::error(
-                    401,
-                    "Hanzo IAM identity is required for VM operations",
-                )));
-            }
-
-            match (method.as_str(), path.as_str()) {
-                ("POST", "/v1/vm/ensure") => {
-                    let body: EnsureReq = if req.body.is_empty() {
-                        EnsureReq::default()
-                    } else {
-                        match serde_json::from_slice(&req.body) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                return Ok(Reply::Whole(Response::error(
-                                    400,
-                                    &format!("invalid JSON: {e}"),
-                                )))
-                            }
-                        }
-                    };
-                    match self.ensure_vm(who, body).await {
-                        Ok((_, meta)) => Ok(Reply::Whole(Response::json(
-                            200,
-                            &json!({ "ok": true, "vm": meta }),
-                        ))),
-                        Err(r) => Ok(Reply::Whole(r)),
-                    }
-                }
-
-                ("POST", "/v1/vm/exec") => {
-                    let body: ExecReq = match serde_json::from_slice(&req.body) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            return Ok(Reply::Whole(Response::error(
-                                400,
-                                &format!("invalid JSON (expected argv): {e}"),
-                            )))
-                        }
-                    };
-                    if body.argv.is_empty() {
-                        return Ok(Reply::Whole(Response::error(400, "argv must not be empty")));
-                    }
-                    let (handle, meta) = match self
-                        .ensure_vm(
-                            who,
-                            EnsureReq {
-                                scope: body.scope,
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                    {
-                        Ok(v) => v,
-                        Err(r) => return Ok(Reply::Whole(r)),
-                    };
-                    let t0 = Instant::now();
-                    let mut g = handle.lock().await;
-                    match g
-                        .rpc("exec", json!({ "argv": body.argv }), Duration::from_secs(300))
-                        .await
-                    {
-                        Ok(res) => {
-                            let exec_ms =
-                                (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-                            Ok(Reply::Whole(Response::json(
-                                200,
-                                &json!({
-                                    "ok": true,
-                                    "vm_id": g.vm_id,
-                                    "reused": meta["reused"],
-                                    "resumed": meta["resumed"],
-                                    "exec_ms": exec_ms,
-                                    "result": res,
-                                }),
-                            )))
-                        }
-                        Err(e) => Ok(Reply::Whole(Response::error(500, &e))),
-                    }
-                }
-
-                ("POST", "/v1/vm/pause") => {
-                    let body: ScopeReq = if req.body.is_empty() {
-                        ScopeReq::default()
-                    } else {
-                        serde_json::from_slice(&req.body).unwrap_or_default()
-                    };
-                    let scope = match VmScope::parse(body.scope.as_deref()) {
-                        Ok(s) => s,
-                        Err(e) => return Ok(Reply::Whole(Response::error(400, e))),
-                    };
-                    let (vm_id, _, _) = match derive_vm_id(who, scope) {
-                        Ok(v) => v,
-                        Err(e) => return Ok(Reply::Whole(Response::error(401, e))),
-                    };
-                    let Some(handle) = self.vms.lock().await.get(&vm_id).cloned() else {
-                        return Ok(Reply::Whole(Response::error(404, "vm is not running")));
-                    };
-                    let t0 = Instant::now();
-                    let mut g = handle.lock().await;
-                    match g.rpc("pause", json!({}), Duration::from_secs(5)).await {
-                        Ok(_) => {
-                            g.state = "paused".into();
-                            let ms =
-                                (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-                            self.ledger.record(who, "vm.pause", &vm_id);
-                            Ok(Reply::Whole(Response::json(
-                                200,
-                                &json!({ "ok": true, "vm_id": vm_id, "state": "paused", "pause_ms": ms }),
-                            )))
-                        }
-                        Err(e) => Ok(Reply::Whole(Response::error(500, &e))),
-                    }
-                }
-
-                ("POST", "/v1/vm/resume") => {
-                    let body: ScopeReq = if req.body.is_empty() {
-                        ScopeReq::default()
-                    } else {
-                        serde_json::from_slice(&req.body).unwrap_or_default()
-                    };
-                    let scope = match VmScope::parse(body.scope.as_deref()) {
-                        Ok(s) => s,
-                        Err(e) => return Ok(Reply::Whole(Response::error(400, e))),
-                    };
-                    let (vm_id, _, _) = match derive_vm_id(who, scope) {
-                        Ok(v) => v,
-                        Err(e) => return Ok(Reply::Whole(Response::error(401, e))),
-                    };
-                    let Some(handle) = self.vms.lock().await.get(&vm_id).cloned() else {
-                        return Ok(Reply::Whole(Response::error(404, "vm is not running")));
-                    };
-                    let t0 = Instant::now();
-                    let mut g = handle.lock().await;
-                    match g.rpc("resume", json!({}), Duration::from_secs(5)).await {
-                        Ok(_) => {
-                            g.state = "running".into();
-                            let ms =
-                                (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-                            self.ledger.record(who, "vm.resume", &vm_id);
-                            Ok(Reply::Whole(Response::json(
-                                200,
-                                &json!({ "ok": true, "vm_id": vm_id, "state": "running", "resume_ms": ms }),
-                            )))
-                        }
-                        Err(e) => Ok(Reply::Whole(Response::error(500, &e))),
-                    }
-                }
-
-                ("POST", "/v1/vm/snapshot") => {
-                    let body: SnapshotReq = if req.body.is_empty() {
-                        SnapshotReq::default()
-                    } else {
-                        serde_json::from_slice(&req.body).unwrap_or_default()
-                    };
-                    let scope = match VmScope::parse(body.scope.as_deref()) {
-                        Ok(s) => s,
-                        Err(e) => return Ok(Reply::Whole(Response::error(400, e))),
-                    };
-                    let (vm_id, _, _) = match derive_vm_id(who, scope) {
-                        Ok(v) => v,
-                        Err(e) => return Ok(Reply::Whole(Response::error(401, e))),
-                    };
-                    let Some(handle) = self.vms.lock().await.get(&vm_id).cloned() else {
-                        return Ok(Reply::Whole(Response::error(404, "vm is not running")));
-                    };
-                    let snap_name = body
-                        .name
-                        .as_deref()
-                        .map(sanitize_segment)
-                        .filter(|s| !s.is_empty())
-                        .map(|n| format!("{vm_id}-{n}"))
-                        .unwrap_or_else(|| format!("{vm_id}-{}", now_ms()));
-                    let snap_dir = vm_home_dir().join("snapshots").join(&snap_name);
-                    let t0 = Instant::now();
-                    let mut g = handle.lock().await;
-                    // Try live memory+device snapshot on x86_64; fall back to disk checkpoint on arm64.
-                    let (kind, rpc_res) = match g
-                        .rpc(
-                            "snapshot",
-                            json!({ "dir": snap_dir.display().to_string() }),
-                            Duration::from_secs(30),
-                        )
-                        .await
-                    {
-                        Ok(_) => {
-                            let _ = g.rpc("resume", json!({}), Duration::from_secs(5)).await;
-                            g.state = "running".into();
-                            ("memory+device", Ok(()))
-                        }
-                        Err(_) => match g
-                            .rpc(
-                                "checkpoint",
-                                json!({ "name": snap_name }),
-                                Duration::from_secs(60),
-                            )
-                            .await
-                        {
-                            Ok(_) => ("disk-checkpoint", Ok(())),
-                            Err(e) => ("disk-checkpoint", Err(e)),
-                        },
-                    };
-                    match rpc_res {
-                        Ok(()) => {
-                            let ms =
-                                (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-                            self.ledger.record(who, "vm.snapshot", &snap_name);
-                            Ok(Reply::Whole(Response::json(
-                                200,
-                                &json!({
-                                    "ok": true,
-                                    "vm_id": vm_id,
-                                    "snapshot": snap_name,
-                                    "kind": kind,
-                                    "snapshot_ms": ms,
-                                }),
-                            )))
-                        }
-                        Err(e) => Ok(Reply::Whole(Response::error(500, &e))),
-                    }
-                }
-
-                ("POST", "/v1/vm/stop") => {
-                    let body: ScopeReq = if req.body.is_empty() {
-                        ScopeReq::default()
-                    } else {
-                        serde_json::from_slice(&req.body).unwrap_or_default()
-                    };
-                    let scope = match VmScope::parse(body.scope.as_deref()) {
-                        Ok(s) => s,
-                        Err(e) => return Ok(Reply::Whole(Response::error(400, e))),
-                    };
-                    let (vm_id, _, _) = match derive_vm_id(who, scope) {
-                        Ok(v) => v,
-                        Err(e) => return Ok(Reply::Whole(Response::error(401, e))),
-                    };
-                    let removed = self.vms.lock().await.remove(&vm_id);
-                    if let Some(handle) = removed {
-                        if let Ok(m) = Arc::try_unwrap(handle) {
-                            m.into_inner().shutdown().await;
-                        } else {
-                            // Another request still holds the mutex; kill cleanly once unlocked.
-                            // (Arc will drop when that request finishes.)
-                        }
-                        self.ledger.record(who, "vm.stop", &vm_id);
-                    }
-                    Ok(Reply::Whole(Response::json(
-                        200,
-                        &json!({ "ok": true, "vm_id": vm_id, "state": "stopped", "disk_preserved": true }),
-                    )))
-                }
-
-                ("DELETE", "/v1/vm") => {
-                    let body: ScopeReq = if req.body.is_empty() {
-                        ScopeReq::default()
-                    } else {
-                        serde_json::from_slice(&req.body).unwrap_or_default()
-                    };
-                    let scope = match VmScope::parse(body.scope.as_deref()) {
-                        Ok(s) => s,
-                        Err(e) => return Ok(Reply::Whole(Response::error(400, e))),
-                    };
-                    let (vm_id, _, _) = match derive_vm_id(who, scope) {
-                        Ok(v) => v,
-                        Err(e) => return Ok(Reply::Whole(Response::error(401, e))),
-                    };
-                    if let Some(handle) = self.vms.lock().await.remove(&vm_id) {
-                        if let Ok(m) = Arc::try_unwrap(handle) {
-                            m.into_inner().shutdown().await;
-                        }
-                    }
-                    let disk_path = vm_home_dir().join("disks").join(format!("{vm_id}.ext4"));
-                    let _ = std::fs::remove_file(&disk_path);
-                    self.ledger.record(who, "vm.delete", &vm_id);
-                    Ok(Reply::Whole(Response::json(
-                        200,
-                        &json!({ "ok": true, "vm_id": vm_id, "deleted": true }),
-                    )))
-                }
-
-                _ => Ok(Reply::Whole(Response::error(
-                    404,
-                    "no such /v1/vm route (use GET /v1/vm, POST /v1/vm/{ensure,exec,pause,resume,snapshot,stop}, DELETE /v1/vm)",
-                ))),
-            }
-        })
+    fn frame_for<'a>(
+        &'a self,
+        who: &'a str,
+        standing: Standing<'a>,
+        req: Request,
+    ) -> Fut<'a, io::Result<Reply>> {
+        Box::pin(async move { Ok(Reply::Whole(self.serve(who, standing, req).await)) })
     }
 }
 
@@ -842,57 +1123,567 @@ impl Subsystem for VmManager {
 mod tests {
     use super::*;
 
-    #[test]
-    fn vm_id_derives_strictly_from_verified_iam_principal() {
-        let (uid, org, user) = derive_vm_id("acme/alice", VmScope::User).unwrap();
-        assert!(uid.starts_with("u-") && uid.len() == 34);
-        assert_eq!((org.as_str(), user.as_str()), ("acme", "alice"));
-        assert_eq!(uid, derive_vm_id("acme/alice", VmScope::User).unwrap().0);
+    fn owner() -> Owner {
+        Owner { sub: "user-1".into(), org: "hanzo".into(), client: "hanzo-cli".into() }
+    }
 
-        let (oid, org2, _) = derive_vm_id("acme/alice", VmScope::Org).unwrap();
-        assert!(oid.starts_with("o-"));
-        assert_eq!(org2, "acme");
-        assert_eq!(oid, derive_vm_id("acme/bob", VmScope::Org).unwrap().0);
+    fn person(sub: &str, owner_claim: &str, name: &str, home: &str, role: &str) -> Principal {
+        Principal {
+            owner: owner_claim.into(),
+            name: name.into(),
+            sub: sub.into(),
+            aud: vec!["hanzo-cli".into()],
+            azp: "hanzo-cli".into(),
+            token_type: "access-token".into(),
+            class: String::new(),
+            scope: "openid".into(),
+            imp: false,
+            orgs: vec![crate::auth::OrgRef { org: home.into(), role: role.into() }],
+        }
+    }
 
-        assert!(derive_vm_id("", VmScope::User).is_err());
-        assert!(derive_vm_id("no-slash", VmScope::User).is_err());
-        assert!(derive_vm_id("/alice", VmScope::User).is_err());
-        assert!(derive_vm_id("acme/", VmScope::User).is_err());
-        assert!(derive_vm_id("acme/al\nice", VmScope::User).is_err());
+    fn the_owner() -> Principal {
+        person("user-1", "hanzo", "z", "hanzo", "member")
+    }
+
+    fn status(r: Result<Caller, Response>) -> u16 {
+        r.unwrap_err().status
     }
 
     #[test]
-    fn distinct_principals_never_share_a_vm() {
-        let id = |w: &str, s| derive_vm_id(w, s).unwrap().0;
-        // The hyphen is not a separator.
-        assert_ne!(id("acme-x/bob", VmScope::User), id("acme/x-bob", VmScope::User));
-        // Case, `-`, `_` and `.` are different names.
-        let spellings = ["acme-x", "acme_x", "acme.x", "Acme-X", "ACME-X", "acme--x"];
-        for (i, a) in spellings.iter().enumerate() {
-            for b in &spellings[i + 1..] {
-                assert_ne!(id(&format!("{a}/u"), VmScope::User), id(&format!("{b}/u"), VmScope::User));
-                assert_ne!(id(&format!("{a}/u"), VmScope::Org), id(&format!("{b}/u"), VmScope::Org));
+    fn user_vms_key_on_the_subject_and_never_on_the_label() {
+        // Two people who share the label `lux/alice` through a shared app.
+        let a = person("sub-a", "lux", "alice", "acme", "member");
+        let b = person("sub-b", "lux", "alice", "zoo", "member");
+        assert_eq!(a.label(), b.label());
+        let (ca, cb) = (
+            Caller::of_token(&a, &Owner { sub: "sub-a".into(), org: "acme".into(), client: "hanzo-cli".into() }).unwrap(),
+            Caller::of_token(&b, &Owner { sub: "sub-b".into(), org: "zoo".into(), client: "hanzo-cli".into() }).unwrap(),
+        );
+        assert_ne!(ca.vm_id(VmScope::User).unwrap(), cb.vm_id(VmScope::User).unwrap());
+        // The same person under another label is the same VM.
+        assert_eq!(vm_id(VmScope::User, "sub-a"), ca.vm_id(VmScope::User).unwrap());
+        // A user VM is never an org VM, and an org VM keys on the org alone.
+        assert_ne!(vm_id(VmScope::User, "acme"), vm_id(VmScope::Org, "acme"));
+        assert_ne!(vm_id(VmScope::Org, "acme"), vm_id(VmScope::Org, "acme-x"));
+        assert_ne!(vm_id(VmScope::Org, "acme-x"), vm_id(VmScope::Org, "ACME-X"));
+        let id = vm_id(VmScope::User, "sub-a");
+        assert!(id.starts_with("u-") && id.len() == 34 && id[2..].chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn only_the_person_who_owns_the_machine_is_served() {
+        assert!(Caller::of_token(&the_owner(), &owner()).is_ok());
+        // Another person, even in the owner's own org.
+        assert_eq!(status(Caller::of_token(&person("user-2", "hanzo", "z", "hanzo", "admin"), &owner())), 403);
+        // The owner's label under another subject (a namesake from another org).
+        assert_eq!(status(Caller::of_token(&person("user-9", "hanzo", "z", "acme", "owner"), &owner())), 403);
+        // No subject at all.
+        assert_eq!(status(Caller::of_token(&person("", "hanzo", "z", "hanzo", "member"), &Owner { sub: "".into(), ..owner() })), 403);
+    }
+
+    #[test]
+    fn a_token_must_be_a_person_access_token_for_the_owners_client() {
+        let mut p = the_owner();
+        p.token_type = "id-token".into();
+        assert_eq!(status(Caller::of_token(&p, &owner())), 401);
+        p.token_type = String::new();
+        assert_eq!(status(Caller::of_token(&p, &owner())), 401);
+
+        for class in ["application", "service-account"] {
+            let mut m = the_owner();
+            m.class = class.into();
+            assert_eq!(status(Caller::of_token(&m, &owner())), 403, "{class}");
+        }
+
+        let mut imp = the_owner();
+        imp.imp = true;
+        assert_eq!(status(Caller::of_token(&imp, &owner())), 403);
+
+        let mut confined = the_owner();
+        confined.scope = "openid ai:inference".into();
+        assert_eq!(status(Caller::of_token(&confined, &owner())), 403);
+
+        let mut other_client = the_owner();
+        other_client.aud = vec!["some-third-party-app".into()];
+        other_client.azp = String::new();
+        assert_eq!(status(Caller::of_token(&other_client, &owner())), 403);
+        // A third party's token minted with the owner's client as its resource.
+        let mut minted_by_another = the_owner();
+        minted_by_another.azp = "some-third-party-app".into();
+        assert_eq!(status(Caller::of_token(&minted_by_another, &owner())), 403);
+        let mut no_aud = the_owner();
+        no_aud.aud = vec![];
+        no_aud.azp = String::new();
+        assert_eq!(status(Caller::of_token(&no_aud, &owner())), 403);
+        // Without an authorized party the audience decides.
+        let mut by_aud = the_owner();
+        by_aud.azp = String::new();
+        assert!(Caller::of_token(&by_aud, &owner()).is_ok());
+
+        let mut homeless = the_owner();
+        homeless.orgs = vec![];
+        assert_eq!(status(Caller::of_token(&homeless, &owner())), 403);
+    }
+
+    #[test]
+    fn the_org_vm_is_the_home_org_of_the_machine_and_not_the_apps_org() {
+        // The `owner` claim is the app's org: it does not make the org VM.
+        let via_shared_app = person("user-1", "lux", "z", "acme", "member");
+        let c = Caller::of_token(&via_shared_app, &owner()).unwrap();
+        assert_eq!(c.home, "acme");
+        assert_eq!(c.vm_id(VmScope::Org).unwrap_err().status, 403);
+        assert!(c.vm_id(VmScope::User).is_ok());
+
+        // Home org equal to the machine's org: an org VM, with no pooled-org list.
+        let c = Caller::of_token(&the_owner(), &owner()).unwrap();
+        assert_eq!(c.vm_id(VmScope::Org).unwrap(), vm_id(VmScope::Org, "hanzo"));
+        let admin_org = Owner { org: "admin".into(), ..owner() };
+        let c = Caller::of_token(&person("user-1", "admin", "z", "admin", "owner"), &admin_org).unwrap();
+        assert!(c.vm_id(VmScope::Org).is_ok());
+    }
+
+    #[test]
+    fn only_an_org_admin_claim_makes_an_org_admin() {
+        let admin = |role: &str| Caller::of_token(&person("user-1", "hanzo", "z", "hanzo", role), &owner()).unwrap().org_admin;
+        assert!(admin("admin") && admin("Owner"));
+        assert!(!admin("member") && !admin(""));
+        // The bare socket carries no token, so no admin claim.
+        assert!(!Caller::of_socket("hanzo/z", &owner()).org_admin);
+    }
+
+    #[test]
+    fn a_boot_request_stays_inside_the_ceilings() {
+        let plan = Plan::of(&EnsureReq::default()).unwrap();
+        assert_eq!((plan.cpus, plan.memory_mb, plan.disk_mb), (2, 1024, 8192));
+        let ask = |f: &dyn Fn(&mut EnsureReq)| {
+            let mut r = EnsureReq::default();
+            f(&mut r);
+            Plan::of(&r)
+        };
+        assert!(ask(&|r| r.cpus = Some(4)).is_ok());
+        assert!(ask(&|r| r.cpus = Some(5)).is_err());
+        assert!(ask(&|r| r.cpus = Some(0)).is_err());
+        assert!(ask(&|r| r.memory_mb = Some(8192)).is_ok());
+        assert!(ask(&|r| r.memory_mb = Some(16384)).is_err());
+        assert!(ask(&|r| r.disk_mb = Some(32768)).is_ok());
+        assert!(ask(&|r| r.disk_mb = Some(131072)).is_err());
+        assert!(ask(&|r| r.ports = vec![1, 2, 3, 4, 5, 6, 7, 8, 9]).is_err());
+        assert!(ask(&|r| r.ports = vec![80, 80]).is_err());
+        assert!(ask(&|r| r.ports = vec![0]).is_err());
+        assert!(ask(&|r| r.ports = vec![80, 8080]).is_ok());
+    }
+
+    #[test]
+    fn one_caller_can_name_two_vms_and_no_more() {
+        let c = Caller::of_token(&the_owner(), &owner()).unwrap();
+        let ids: Vec<String> = [VmScope::User, VmScope::Org].iter().map(|s| c.vm_id(*s).unwrap()).collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn a_quarter_of_host_memory_stays_free() {
+        assert_eq!(headroom(64 << 30), 16 << 30);
+        assert_eq!(headroom(0), 0);
+    }
+
+    #[test]
+    fn host_ports_are_loopback_service_free_and_never_privileged() {
+        assert!(*HOST_PORTS.start() >= 1024);
+        for known in [22u16, 80, 443, 2379, 2380, 3690, 6443, 8080, 10250, 10255, 36930] {
+            assert!(!HOST_PORTS.contains(&known), "{known} is a service port");
+        }
+        assert!(HOST_PORTS.count() >= 2 * MAX_PORTS);
+    }
+
+    #[test]
+    fn host_ports_are_allocated_not_chosen_and_never_shared() {
+        let reg = Ports::new();
+        let a = reg.lease("u-a", &[8080, 3000], |_| true).unwrap();
+        let b = reg.lease("o-b", &[8080], |_| true).unwrap();
+        let hosts: Vec<u16> = a.pairs.iter().chain(&b.pairs).map(|p| p.0).collect();
+        let mut uniq = hosts.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 3);
+        assert!(hosts.iter().all(|h| HOST_PORTS.contains(h)));
+        // The guest port is the caller's; the host port never is.
+        assert_eq!(a.pairs.iter().map(|p| p.1).collect::<Vec<_>>(), [8080, 3000]);
+
+        // A port something else holds is skipped.
+        let first = *HOST_PORTS.start();
+        let c = reg.lease("u-c", &[1], |p| p != first + 3).unwrap();
+        assert!(!c.pairs.iter().any(|p| p.0 == first + 3));
+
+        // A lease that cannot be filled takes nothing, and a dropped lease frees its ports.
+        let before = reg.taken.lock().unwrap().len();
+        assert!(reg.lease("u-d", &[1, 2], |_| false).is_err());
+        assert_eq!(reg.taken.lock().unwrap().len(), before);
+        drop(a);
+        assert_eq!(reg.taken.lock().unwrap().len(), before - 2);
+    }
+
+    #[test]
+    fn a_port_already_bound_on_loopback_is_not_free() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(!port_is_free(port));
+        drop(held);
+        assert!(port_is_free(port));
+    }
+
+    #[test]
+    fn the_disk_lock_refuses_a_second_holder_and_follows_the_vmm() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("disk.lock");
+        let first = DiskLock::acquire(&path).unwrap();
+        assert_eq!(DiskLock::acquire(&path).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+
+        // A child that inherits the lock keeps it after this process lets go.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut cmd = proc::bg_tokio_cmd("sleep");
+            cmd.arg("30").kill_on_drop(true);
+            first.inherited_by(&mut cmd);
+            let mut child = cmd.spawn().unwrap();
+            drop(first);
+            assert_eq!(DiskLock::acquire(&path).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+            child.kill().await.unwrap();
+            assert!(DiskLock::acquire(&path).is_ok());
+        });
+    }
+
+    #[test]
+    fn a_requested_checkpoint_name_cannot_leave_the_vm() {
+        assert_eq!(sanitize_segment("../../u-victim-main"), "u-victim-main");
+        assert_eq!(sanitize_segment("a/b"), "ab");
+    }
+
+    #[test]
+    fn from_is_not_a_field() {
+        let r: Result<EnsureReq, _> = serde_json::from_str(r#"{"from":"u-0123-main"}"#);
+        assert!(r.is_err());
+        let r: Result<EnsureReq, _> = serde_json::from_str(r#"{"ports":["8080:80"]}"#);
+        assert!(r.is_err(), "a caller names a guest port, never a host port");
+    }
+
+    // The tests below run the manager against a stand-in VMM: a script that speaks
+    // the stdio protocol and boots nothing.
+    mod running {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        const FAKE_VMM: &str = r#"#!/bin/sh
+printf '%s\n' "$$" >> "$HANZO_VM_HOME/boots"
+printf '%s\n' "$@" > "$HANZO_VM_HOME/argv"
+printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+done
+"#;
+
+        struct Rig {
+            _dir: tempfile::TempDir,
+            home: PathBuf,
+            mgr: Arc<VmManager>,
+            owner: Arc<StdMutex<Owner>>,
+            ledger_path: PathBuf,
+            memory_ok: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        fn rig() -> Rig {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("vm");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("Image"), b"k").unwrap();
+            std::fs::write(home.join("rootfs.ext4"), b"r").unwrap();
+            let vmm = dir.path().join("hanzo-vm");
+            std::fs::write(&vmm, FAKE_VMM).unwrap();
+            std::fs::set_permissions(&vmm, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let owner = Arc::new(StdMutex::new(super::owner()));
+            let memory_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let memory_ledger = dir.path().join("memory.json");
+            let (o, ok) = (owner.clone(), memory_ok.clone());
+            let host = Host {
+                owner: Arc::new(move || Some(o.lock().unwrap().clone())),
+                vmm: Arc::new(move || Some(vmm.clone())),
+                reserve: Arc::new(move |id, bytes| {
+                    if !ok.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(io::Error::new(io::ErrorKind::OutOfMemory, "headroom"));
+                    }
+                    memory_admission::reserve_job_at(memory_ledger.clone(), id, bytes, 0, None)
+                }),
+                home: home.clone(),
+            };
+            let ledger_path = dir.path().join("ledger");
+            let mgr = VmManager::on(Arc::new(Ledger::open(ledger_path.clone())), host);
+            Rig { _dir: dir, home, mgr, owner, ledger_path, memory_ok }
+        }
+
+        fn call(m: &str, path: &str, body: Value) -> Request {
+            Request {
+                method: m.into(),
+                target: path.into(),
+                headers: vec![],
+                body: if body.is_null() { vec![] } else { serde_json::to_vec(&body).unwrap() },
             }
         }
-        // Names longer than any display limit stay distinct.
-        let long = "x".repeat(40);
-        assert_ne!(id(&format!("{long}a/u"), VmScope::Org), id(&format!("{long}b/u"), VmScope::Org));
-        // A user VM is never an org VM.
-        assert_ne!(id("acme/alice", VmScope::User), id("acme/alice", VmScope::Org));
-    }
 
-    #[test]
-    fn pooled_orgs_have_no_org_vm() {
-        assert!(derive_vm_id("hanzo/alice", VmScope::Org).is_err());
-        assert!(derive_vm_id("admin/alice", VmScope::Org).is_err());
-        assert!(derive_vm_id("hanzo/alice", VmScope::User).is_ok());
-    }
+        async fn send(mgr: &VmManager, p: &Principal, m: &str, path: &str, body: Value) -> (u16, Value) {
+            let who = p.label();
+            let Reply::Whole(r) = mgr.frame_for(&who, Standing::Token(p), call(m, path, body)).await.unwrap() else {
+                panic!("whole reply")
+            };
+            (r.status, serde_json::from_slice(&r.body).unwrap_or(Value::Null))
+        }
 
-    #[test]
-    fn port_validation_blocks_privileged_and_malformed_ports() {
-        assert_eq!(validate_port_spec("18080:8080").unwrap(), "18080:8080");
-        assert!(validate_port_spec("80:80").is_err());
-        assert!(validate_port_spec("8080:0").is_err());
-        assert!(validate_port_spec("notaport").is_err());
+        fn pid_alive(pid: i64) -> bool {
+            unsafe { libc::kill(pid as i32, 0) == 0 }
+        }
+
+        fn boots(home: &Path, vm_id: &str) -> usize {
+            std::fs::read_to_string(home.join("tenants").join(vm_id).join("boots"))
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn concurrent_ensures_boot_one_vmm_with_its_own_home_and_no_from() {
+            let r = rig();
+            let p = the_owner();
+            let id = vm_id(VmScope::User, "user-1");
+            let ask = || send(&r.mgr, &p, "POST", "/v1/vm/ensure", json!({ "ports": [8080] }));
+            let (a, b, c) = tokio::join!(ask(), ask(), ask());
+            for (status, _) in [&a, &b, &c] {
+                assert_eq!(*status, 200);
+            }
+            assert_eq!(boots(&r.home, &id), 1, "three ensures, one VMM");
+            let pids: Vec<i64> = [&a, &b, &c].iter().map(|x| x.1["vm"]["pid"].as_i64().unwrap()).collect();
+            assert!(pids.iter().all(|p| *p == pids[0]));
+            assert_eq!([&a, &b, &c].iter().filter(|x| x.1["vm"]["reused"] == false).count(), 1);
+
+            let argv = std::fs::read_to_string(r.home.join("tenants").join(&id).join("argv")).unwrap();
+            assert!(argv.contains(&format!("--persist={id}")));
+            assert!(!argv.contains("--from"));
+            let host = a.1["vm"]["ports"][0]["host"].as_u64().unwrap() as u16;
+            assert!(HOST_PORTS.contains(&host));
+            assert!(argv.contains(&format!("--port={host}:8080")));
+            assert!(argv.contains(&format!("--kernel={}", r.home.join("Image").display())));
+            assert_eq!(a.1["vm"]["ports"][0]["addr"], "127.0.0.1");
+
+            send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn from_is_refused_before_anything_boots() {
+            let r = rig();
+            let (s, body) = send(&r.mgr, &the_owner(), "POST", "/v1/vm/ensure", json!({ "from": "u-victim-main" })).await;
+            assert_eq!(s, 400, "{body}");
+            assert!(!r.home.join("tenants").exists());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn stop_returns_only_when_the_vmm_has_exited() {
+            let r = rig();
+            let p = the_owner();
+            let (_, up) = send(&r.mgr, &p, "POST", "/v1/vm/ensure", Value::Null).await;
+            let pid = up["vm"]["pid"].as_i64().unwrap();
+            assert!(pid_alive(pid));
+            let (s, _) = send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await;
+            assert_eq!(s, 200);
+            assert!(!pid_alive(pid), "stop answered while the VMM still ran");
+            // Stopping again is a no-op, and the next ensure boots a fresh VMM on the same disk.
+            assert_eq!(send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await.0, 200);
+            let (s, again) = send(&r.mgr, &p, "POST", "/v1/vm/ensure", Value::Null).await;
+            assert_eq!(s, 200);
+            assert_eq!(again["vm"]["reused"], false);
+            send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_second_process_on_the_same_disk_is_refused() {
+            let r = rig();
+            let id = vm_id(VmScope::User, "user-1");
+            let tenant = r.home.join("tenants").join(&id);
+            std::fs::create_dir_all(&tenant).unwrap();
+            let _held = DiskLock::acquire(&tenant.join("disk.lock")).unwrap();
+            let (s, _) = send(&r.mgr, &the_owner(), "POST", "/v1/vm/ensure", Value::Null).await;
+            assert_eq!(s, 409);
+            assert_eq!(boots(&r.home, &id), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn exec_boots_inside_the_same_admission_as_ensure() {
+            let r = rig();
+            let p = the_owner();
+            r.memory_ok.store(false, std::sync::atomic::Ordering::SeqCst);
+            let (s, body) = send(&r.mgr, &p, "POST", "/v1/vm/exec", json!({ "argv": ["true"] })).await;
+            assert_eq!(s, 503, "{body}");
+            assert!(body["error"].as_str().unwrap().contains("host memory"));
+            assert_eq!(boots(&r.home, &vm_id(VmScope::User, "user-1")), 0);
+
+            r.memory_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+            let (s, body) = send(&r.mgr, &p, "POST", "/v1/vm/exec", json!({ "argv": ["true"] })).await;
+            assert_eq!(s, 200, "{body}");
+            let (s, _) = send(&r.mgr, &p, "POST", "/v1/vm/ensure", json!({ "cpus": 16 })).await;
+            assert_eq!(s, 400, "the ceiling holds whether or not the VM is up");
+            send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn nobody_but_the_owner_reaches_a_vm_and_the_refusal_is_recorded() {
+            let r = rig();
+            for who in [
+                person("user-2", "hanzo", "z", "hanzo", "admin"),
+                person("user-9", "lux", "z", "hanzo", "owner"),
+            ] {
+                let (s, _) = send(&r.mgr, &who, "POST", "/v1/vm/ensure", Value::Null).await;
+                assert_eq!(s, 403);
+                let (s, _) = send(&r.mgr, &who, "GET", "/v1/vm", Value::Null).await;
+                assert_eq!(s, 403);
+            }
+            let mut machine = the_owner();
+            machine.class = "application".into();
+            assert_eq!(send(&r.mgr, &machine, "POST", "/v1/vm/exec", json!({ "argv": ["id"] })).await.0, 403);
+            assert!(!r.home.join("tenants").exists());
+            let log = std::fs::read_to_string(&r.ledger_path).unwrap();
+            assert!(log.lines().filter(|l| l.contains("vm.denied")).count() >= 5);
+
+            // Without a bearer on loopback HTTP: refused, never the owner.
+            let Reply::Whole(open) = r.mgr.frame_for("hanzo/z", Standing::Open, call("POST", "/v1/vm/ensure", Value::Null)).await.unwrap() else { panic!() };
+            assert_eq!(open.status, 401);
+            // The label-only door answers nothing.
+            let Reply::Whole(bare) = r.mgr.frame("hanzo/z", call("GET", "/v1/vm", Value::Null)).await.unwrap() else { panic!() };
+            assert_eq!(bare.status, 401);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn nobody_signed_in_serves_nobody() {
+            let r = rig();
+            let host_none = Host {
+                owner: Arc::new(|| None),
+                vmm: r.mgr.host.vmm.clone(),
+                reserve: r.mgr.host.reserve.clone(),
+                home: r.home.clone(),
+            };
+            let mgr = VmManager::on(Arc::new(Ledger::open(r.ledger_path.clone())), host_none);
+            let (s, _) = send(&mgr, &the_owner(), "POST", "/v1/vm/ensure", Value::Null).await;
+            assert_eq!(s, 403);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_vm_whose_owner_has_changed_is_stopped_before_the_next_boots() {
+            let r = rig();
+            let (_, up) = send(&r.mgr, &the_owner(), "POST", "/v1/vm/ensure", Value::Null).await;
+            let pid = up["vm"]["pid"].as_i64().unwrap();
+            assert!(pid_alive(pid));
+
+            *r.owner.lock().unwrap() = Owner { sub: "user-2".into(), org: "acme".into(), client: "hanzo-cli".into() };
+            let next = person("user-2", "acme", "bob", "acme", "member");
+            let (s, _) = send(&r.mgr, &next, "POST", "/v1/vm/ensure", Value::Null).await;
+            assert_eq!(s, 200);
+            assert!(!pid_alive(pid), "the previous owner's VMM outlived the hand-over");
+            let (_, list) = send(&r.mgr, &next, "GET", "/v1/vm", Value::Null).await;
+            assert_eq!(list["vms"].as_array().unwrap().len(), 1);
+            send(&r.mgr, &next, "POST", "/v1/vm/stop", Value::Null).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn delete_removes_the_disk_snapshots_and_checkpoints_and_the_org_vm_needs_an_admin() {
+            let r = rig();
+            let member = the_owner();
+            let admin = person("user-1", "hanzo", "z", "hanzo", "admin");
+            let user_id = vm_id(VmScope::User, "user-1");
+            let org_id = vm_id(VmScope::Org, "hanzo");
+
+            for scope in ["user", "org"] {
+                let (s, body) = send(&r.mgr, &member, "POST", "/v1/vm/ensure", json!({ "scope": scope })).await;
+                assert_eq!(s, 200, "{body}");
+            }
+            for id in [&user_id, &org_id] {
+                let t = r.home.join("tenants").join(id);
+                std::fs::create_dir_all(t.join("snapshots/s1")).unwrap();
+                std::fs::create_dir_all(t.join("checkpoints")).unwrap();
+                std::fs::write(t.join("checkpoints/c1.ext4"), b"x").unwrap();
+                std::fs::create_dir_all(t.join("disks")).unwrap();
+                std::fs::write(t.join("disks").join(format!("{id}.ext4")), b"d").unwrap();
+            }
+
+            // A member may delete their own user VM, not the org's.
+            let (s, _) = send(&r.mgr, &member, "DELETE", "/v1/vm", json!({ "scope": "org" })).await;
+            assert_eq!(s, 403);
+            assert!(r.home.join("tenants").join(&org_id).join("snapshots/s1").exists());
+            let (s, body) = send(&r.mgr, &member, "DELETE", "/v1/vm", json!({ "scope": "user" })).await;
+            assert_eq!((s, &body["deleted"]), (200, &json!(true)));
+            assert!(!r.home.join("tenants").join(&user_id).exists());
+            // The other VM's files are untouched by that delete.
+            assert!(r.home.join("tenants").join(&org_id).join("disks").exists());
+
+            let (s, _) = send(&r.mgr, &admin, "DELETE", "/v1/vm", json!({ "scope": "org" })).await;
+            assert_eq!(s, 200);
+            assert!(!r.home.join("tenants").join(&org_id).exists());
+            // Deleting what is not there says so.
+            let (_, body) = send(&r.mgr, &member, "DELETE", "/v1/vm", Value::Null).await;
+            assert_eq!(body["deleted"], false);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn snapshots_land_under_the_vm_and_are_counted() {
+            let r = rig();
+            let p = the_owner();
+            let id = vm_id(VmScope::User, "user-1");
+            send(&r.mgr, &p, "POST", "/v1/vm/ensure", Value::Null).await;
+            let (s, body) = send(&r.mgr, &p, "POST", "/v1/vm/snapshot", json!({ "name": "../../u-victim-main" })).await;
+            assert_eq!(s, 200, "{body}");
+            assert_eq!(body["snapshot"], "u-victim-main");
+            let tenant = r.home.join("tenants").join(&id);
+            for i in 0..MAX_SNAPSHOTS {
+                std::fs::create_dir_all(tenant.join("snapshots").join(format!("held-{i}"))).unwrap();
+            }
+            let (s, _) = send(&r.mgr, &p, "POST", "/v1/vm/snapshot", Value::Null).await;
+            assert_eq!(s, 409);
+            send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn usage_names_the_owner_and_the_payer_and_exec_is_recorded() {
+            let r = rig();
+            let p = person("user-1", "lux", "z", "hanzo", "member");
+            send(&r.mgr, &p, "POST", "/v1/vm/exec", json!({ "argv": ["make", "-j4", "secret-arg"] })).await;
+            send(&r.mgr, &p, "POST", "/v1/vm/stop", Value::Null).await;
+            let lines: Vec<Value> = std::fs::read_to_string(&r.ledger_path)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let actions: Vec<&str> = lines.iter().map(|l| l["action"].as_str().unwrap()).collect();
+            assert_eq!(actions, ["vm.ensure", "vm.exec", "vm.stop"]);
+            for l in &lines {
+                assert_eq!(l["owner"], "user-1");
+                assert_eq!(l["payer"], "hanzo");
+                assert_eq!(l["who"], "lux/z");
+            }
+            assert_eq!(lines[1]["cmd"], "make");
+            assert!(lines[1]["exec_ms"].is_number());
+            assert!(lines[2]["ran_ms"].is_number());
+            assert!(!lines.iter().any(|l| l.to_string().contains("secret-arg")), "arguments are never recorded");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_malformed_body_never_falls_back_to_the_user_vm() {
+            let r = rig();
+            let who = the_owner().label();
+            let p = the_owner();
+            let req = Request {
+                method: "POST".into(),
+                target: "/v1/vm/stop".into(),
+                headers: vec![],
+                body: br#"{"scope":"org""#.to_vec(),
+            };
+            let Reply::Whole(resp) = r.mgr.frame_for(&who, Standing::Token(&p), req).await.unwrap() else { panic!() };
+            assert_eq!(resp.status, 400);
+        }
     }
 }
