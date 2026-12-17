@@ -911,13 +911,16 @@ impl Elector {
                 }
             }
             Outcome::Withheld => {
-                if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key).await {
+                if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key, None).await {
                     self.hook_failed("demote", &e);
                 }
             }
             Outcome::Follower => match hook.position().await {
                 Ok(p) if p.role == "primary" || p.fenced_epoch < lease.epoch => {
-                    if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key).await {
+                    let follow_addr = lease.effective_addr(self.domain.default_port);
+                    let follow = (!follow_addr.is_empty() && lease.node != self.node_id)
+                        .then_some(follow_addr.as_str());
+                    if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key, follow).await {
                         self.hook_failed("demote", &e);
                     }
                 }
@@ -976,7 +979,7 @@ impl Elector {
             Ok(()) => None,
         };
         if let Some(detail) = failure {
-            if let Err(e) = hook.demote(name, epoch, &self.node_id, key).await {
+            if let Err(e) = hook.demote(name, epoch, &self.node_id, key, None).await {
                 self.hook_failed("demote", &e);
             }
             return self.decide(Outcome::Withheld, won.lease, detail);

@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const HOOK_TIMEOUT: Duration = Duration::from_secs(5);
+const HOOK_TRANSITION_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hook {
@@ -76,6 +77,8 @@ struct Call<'a> {
     holder: &'a str,
     key: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    follow: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ttl_ms: Option<u64>,
 }
 
@@ -102,13 +105,14 @@ impl Hook {
         method: &'static str,
         path: &'static str,
         body: Option<String>,
+        timeout: Duration,
     ) -> Result<String, HookError> {
         let url = format!("{}{}", self.base, path);
         let token_file = self.token_file.clone();
         tokio::task::spawn_blocking(move || {
             let token = std::fs::read_to_string(&token_file)
                 .map_err(|e| HookError::Failed(format!("hook token: {e}")))?;
-            let agent = ureq::AgentBuilder::new().timeout(HOOK_TIMEOUT).build();
+            let agent = ureq::AgentBuilder::new().timeout(timeout).build();
             let req = agent
                 .request(method, &url)
                 .set("Authorization", &format!("Bearer {}", token.trim()))
@@ -129,7 +133,7 @@ impl Hook {
     }
 
     pub async fn position(&self) -> Result<Position, HookError> {
-        let s = self.request("GET", "/position", None).await?;
+        let s = self.request("GET", "/position", None, HOOK_TIMEOUT).await?;
         serde_json::from_str(&s).map_err(|e| HookError::Failed(format!("hook /position: {e}")))
     }
 
@@ -140,19 +144,28 @@ impl Hook {
         epoch: u64,
         holder: &str,
         key: &str,
+        follow: Option<&str>,
         ttl_ms: Option<u64>,
+        timeout: Duration,
     ) -> Result<(), HookError> {
-        let body = serde_json::to_string(&Call { domain, epoch, holder, key, ttl_ms })
+        let body = serde_json::to_string(&Call { domain, epoch, holder, key, follow, ttl_ms })
             .map_err(|e| HookError::Failed(e.to_string()))?;
-        self.request("POST", path, Some(body)).await.map(|_| ())
+        self.request("POST", path, Some(body), timeout).await.map(|_| ())
     }
 
     pub async fn promote(&self, domain: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
-        self.call("/promote", domain, epoch, holder, key, None).await
+        self.call("/promote", domain, epoch, holder, key, None, None, HOOK_TRANSITION_TIMEOUT).await
     }
 
-    pub async fn demote(&self, domain: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
-        self.call("/demote", domain, epoch, holder, key, None).await
+    pub async fn demote(
+        &self,
+        domain: &str,
+        epoch: u64,
+        holder: &str,
+        key: &str,
+        follow: Option<&str>,
+    ) -> Result<(), HookError> {
+        self.call("/demote", domain, epoch, holder, key, follow, None, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn keepalive(
@@ -163,7 +176,17 @@ impl Hook {
         key: &str,
         ttl: Duration,
     ) -> Result<(), HookError> {
-        self.call("/keepalive", domain, epoch, holder, key, Some(ttl.as_millis() as u64)).await
+        self.call(
+            "/keepalive",
+            domain,
+            epoch,
+            holder,
+            key,
+            None,
+            Some(ttl.as_millis() as u64),
+            HOOK_TIMEOUT,
+        )
+        .await
     }
 }
 
@@ -296,5 +319,69 @@ mod tests {
     fn a_node_whose_engine_is_not_ready_never_promotes() {
         let recs = vec![rec("b", 10, false), rec("c", 9, true)];
         assert!(eligible("b", "a", &members(), &recs).is_err());
+    }
+
+    #[tokio::test]
+    async fn demote_forwards_follow_when_provided_and_omits_when_none() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&bodies);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let (head_end, clen) = loop {
+                        let n = s.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                            let clen = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            break (i + 4, clen);
+                        }
+                    };
+                    while buf.len() < head_end + clen {
+                        let n = s.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf[head_end..head_end + clen]) {
+                        recorded.lock().unwrap().push(v);
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tok");
+        std::fs::write(&tok, "t\n").unwrap();
+        let hook = Hook { base: format!("http://{addr}"), token_file: tok };
+
+        hook.demote("pg", 7, "evo", "/hanzo/ha/pg/writer", Some("10.0.0.57:5432")).await.unwrap();
+        hook.demote("pg", 8, "dgx", "/hanzo/ha/pg/writer", None).await.unwrap();
+
+        let got = bodies.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["follow"].as_str(), Some("10.0.0.57:5432"));
+        assert!(got[1].get("follow").is_none(), "pure fence must omit follow");
     }
 }
