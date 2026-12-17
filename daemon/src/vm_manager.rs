@@ -19,6 +19,7 @@ use crate::proc;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io;
@@ -78,26 +79,43 @@ fn sanitize_segment(s: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// Derive a deterministic, tenant-isolated persistent VM identifier strictly from
-/// the Hanzo IAM-verified principal (`owner/name`).
+/// Orgs that hold many unrelated self-serve users. They are pools, not tenants, so
+/// no org-scoped VM exists for them.
+const POOLED_ORGS: [&str; 2] = ["admin", "hanzo"];
+
+/// Derive the persistent VM identifier from the IAM-verified principal (`owner/name`).
+/// The id is a hash of the exact owner and name, so two principals never share one:
+/// no spelling of one name (case, `-`, `_`, `.`, length) maps onto another.
 pub fn derive_vm_id(who: &str, scope: VmScope) -> Result<(String, String, String), &'static str> {
     let trimmed = who.trim();
     if trimmed.is_empty() {
         return Err("Hanzo IAM identity is required");
     }
-    let (raw_org, raw_user) = trimmed
+    let (org, user) = trimmed
         .split_once('/')
         .ok_or("Hanzo IAM principal must have owner/name form")?;
-    let org = sanitize_segment(raw_org);
-    let user = sanitize_segment(raw_user);
-    if org.is_empty() || user.is_empty() {
+    if org.is_empty() || user.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return Err("Hanzo IAM principal contains invalid owner or name");
     }
-    let vm_id = match scope {
-        VmScope::User => format!("u-{org}-{user}"),
-        VmScope::Org => format!("o-{org}"),
+    let mut digest = Sha256::new();
+    digest.update(scope.as_str().as_bytes());
+    digest.update([0]);
+    digest.update(org.as_bytes());
+    let prefix = match scope {
+        VmScope::User => {
+            digest.update([0]);
+            digest.update(user.as_bytes());
+            "u"
+        }
+        VmScope::Org => {
+            if POOLED_ORGS.contains(&org) {
+                return Err("org-scoped VMs are not available to pooled orgs");
+            }
+            "o"
+        }
     };
-    Ok((vm_id, org, user))
+    let vm_id = format!("{prefix}-{}", hex::encode(&digest.finalize()[..16]));
+    Ok((vm_id, org.to_string(), user.to_string()))
 }
 
 fn validate_port_spec(spec: &str) -> Result<String, String> {
@@ -459,7 +477,7 @@ impl VmManager {
     async fn list_for_caller(&self, who: &str) -> Value {
         let caller_org = who
             .split_once('/')
-            .map(|(o, _)| sanitize_segment(o))
+            .map(|(o, _)| o.to_string())
             .unwrap_or_default();
         let handles: Vec<Arc<Mutex<ManagedVm>>> =
             self.vms.lock().await.values().cloned().collect();
@@ -702,6 +720,7 @@ impl Subsystem for VmManager {
                         .as_deref()
                         .map(sanitize_segment)
                         .filter(|s| !s.is_empty())
+                        .map(|n| format!("{vm_id}-{n}"))
                         .unwrap_or_else(|| format!("{vm_id}-{}", now_ms()));
                     let snap_dir = vm_home_dir().join("snapshots").join(&snap_name);
                     let t0 = Instant::now();
@@ -825,21 +844,48 @@ mod tests {
 
     #[test]
     fn vm_id_derives_strictly_from_verified_iam_principal() {
-        let (uid, org, user) = derive_vm_id("hanzo/z", VmScope::User).unwrap();
-        assert_eq!(uid, "u-hanzo-z");
-        assert_eq!(org, "hanzo");
-        assert_eq!(user, "z");
+        let (uid, org, user) = derive_vm_id("acme/alice", VmScope::User).unwrap();
+        assert!(uid.starts_with("u-") && uid.len() == 34);
+        assert_eq!((org.as_str(), user.as_str()), ("acme", "alice"));
+        assert_eq!(uid, derive_vm_id("acme/alice", VmScope::User).unwrap().0);
 
-        let (oid, org2, _) = derive_vm_id("hanzo/z", VmScope::Org).unwrap();
-        assert_eq!(oid, "o-hanzo");
-        assert_eq!(org2, "hanzo");
+        let (oid, org2, _) = derive_vm_id("acme/alice", VmScope::Org).unwrap();
+        assert!(oid.starts_with("o-"));
+        assert_eq!(org2, "acme");
+        assert_eq!(oid, derive_vm_id("acme/bob", VmScope::Org).unwrap().0);
 
-        // Rejects empty / malformed / traversal principals.
         assert!(derive_vm_id("", VmScope::User).is_err());
         assert!(derive_vm_id("no-slash", VmScope::User).is_err());
-        assert!(derive_vm_id("../etc/passwd", VmScope::User).is_err());
-        let (clean, _, _) = derive_vm_id("Acme_Corp/Alice.Smith", VmScope::User).unwrap();
-        assert_eq!(clean, "u-acme-corp-alice-smith");
+        assert!(derive_vm_id("/alice", VmScope::User).is_err());
+        assert!(derive_vm_id("acme/", VmScope::User).is_err());
+        assert!(derive_vm_id("acme/al\nice", VmScope::User).is_err());
+    }
+
+    #[test]
+    fn distinct_principals_never_share_a_vm() {
+        let id = |w: &str, s| derive_vm_id(w, s).unwrap().0;
+        // The hyphen is not a separator.
+        assert_ne!(id("acme-x/bob", VmScope::User), id("acme/x-bob", VmScope::User));
+        // Case, `-`, `_` and `.` are different names.
+        let spellings = ["acme-x", "acme_x", "acme.x", "Acme-X", "ACME-X", "acme--x"];
+        for (i, a) in spellings.iter().enumerate() {
+            for b in &spellings[i + 1..] {
+                assert_ne!(id(&format!("{a}/u"), VmScope::User), id(&format!("{b}/u"), VmScope::User));
+                assert_ne!(id(&format!("{a}/u"), VmScope::Org), id(&format!("{b}/u"), VmScope::Org));
+            }
+        }
+        // Names longer than any display limit stay distinct.
+        let long = "x".repeat(40);
+        assert_ne!(id(&format!("{long}a/u"), VmScope::Org), id(&format!("{long}b/u"), VmScope::Org));
+        // A user VM is never an org VM.
+        assert_ne!(id("acme/alice", VmScope::User), id("acme/alice", VmScope::Org));
+    }
+
+    #[test]
+    fn pooled_orgs_have_no_org_vm() {
+        assert!(derive_vm_id("hanzo/alice", VmScope::Org).is_err());
+        assert!(derive_vm_id("admin/alice", VmScope::Org).is_err());
+        assert!(derive_vm_id("hanzo/alice", VmScope::User).is_ok());
     }
 
     #[test]
