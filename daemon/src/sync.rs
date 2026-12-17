@@ -15,8 +15,11 @@
 //! 3. Keep this host live on the cloud: a signed heartbeat to
 //!    `{cloud_api}/v1/devices/{id}/heartbeat` under the host's one device key
 //!    (`crate::machine`, shared with the `hanzo` CLI), so its device row says
-//!    what is here now rather than what was last typed on it.
+//!    what is here now rather than what was last typed on it: its engine as a
+//!    `local_ai` provider with the models it serves. The id is kept in
+//!    `hanzod.json` and named on the mesh card as `device_id`.
 
+use crate::engine::Engine;
 use crate::ledger::Ledger;
 use crate::me;
 use crate::mesh::MeshFabric;
@@ -312,7 +315,9 @@ pub struct ComponentSyncState {
 pub struct ComputeHeartbeatState {
     pub registered: bool,
     pub endpoint: String,
-    /// The cloud's id for this host once linked; cleared when a beat says the row is gone.
+    /// The cloud's id for this host once linked this run; cleared when a beat says
+    /// the row is gone. Each run links once (idempotent on the key), so a replaced
+    /// key is never beaten under the id an old one linked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
     pub last_heartbeat_unix: Option<u64>,
@@ -344,12 +349,13 @@ pub struct SyncCore {
     config: Mutex<SyncConfig>,
     state: Mutex<SyncRuntimeState>,
     mesh: Arc<MeshFabric>,
+    engine: Arc<Engine>,
     ledger: Arc<Ledger>,
     stopped: AtomicBool,
 }
 
 impl SyncCore {
-    pub fn new(mesh: Arc<MeshFabric>, ledger: Arc<Ledger>) -> Arc<Self> {
+    pub fn new(mesh: Arc<MeshFabric>, ledger: Arc<Ledger>, engine: Arc<Engine>) -> Arc<Self> {
         let config = SyncConfig::load();
         let target = pins::target();
         let mut state = SyncRuntimeState {
@@ -357,6 +363,9 @@ impl SyncCore {
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             ..Default::default()
         };
+        // The card names the record from the start; the first beat links and
+        // corrects it.
+        mesh.set_device_id(crate::machine::saved_id().as_deref().unwrap_or(""));
         state.components.insert(
             "hanzod".into(),
             ComponentSyncState {
@@ -377,6 +386,7 @@ impl SyncCore {
             config: Mutex::new(config),
             state: Mutex::new(state),
             mesh,
+            engine,
             ledger,
             stopped: AtomicBool::new(false),
         })
@@ -598,19 +608,24 @@ impl SyncCore {
 
     /// Keep this host live on the cloud: link it once (idempotent on the owner
     /// and the host's device key) and send one signed heartbeat to
-    /// `/v1/devices/{id}/heartbeat`. After a 410 it does neither: the key was
-    /// revoked, and only a new key links again.
+    /// `/v1/devices/{id}/heartbeat` reporting the engine as a `local_ai` provider
+    /// with the models `GET /v1/ai/models` lists. After a 410 it does neither: the
+    /// key was revoked, and only a new key links again.
     /// The local hardware inventory still rides in the answer for `GET /v1/sync`.
-    pub fn send_compute_heartbeat(&self) -> Result<Value, String> {
+    pub async fn heartbeat(self: &Arc<Self>) -> Result<Value, String> {
         if self.revoked() {
             return Err(revoked_error());
         }
-        self.beat_with(device_bearer())
+        let providers = vec![crate::machine::local_ai(&self.engine.models().await)];
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || core.beat_with(device_bearer(), &providers))
+            .await
+            .map_err(|e| format!("heartbeat task: {e}"))?
     }
 
     /// One link-and-beat with `token` as the bearer. Without one nothing is sent:
     /// the beat is skipped and the reason recorded.
-    fn beat_with(&self, token: Option<String>) -> Result<Value, String> {
+    fn beat_with(&self, token: Option<String>, providers: &[Value]) -> Result<Value, String> {
         let cfg = self.config();
         let card = self.mesh.self_card();
         let mesh_peers = self.mesh.placement_plan().healthy_nodes.saturating_sub(1);
@@ -640,9 +655,18 @@ impl SyncCore {
                 )?,
             };
             let zap = crate::machine::zap(Some(token), &id);
-            let (code, body) =
-                crate::machine::beat(&api, Some(token), &kp, &id, version, &zap, 0, &post)
-                    .map_err(|e| (None, e))?;
+            let (code, body) = crate::machine::beat(
+                &api,
+                Some(token),
+                &kp,
+                &id,
+                version,
+                &zap,
+                providers,
+                0,
+                &post,
+            )
+            .map_err(|e| (None, e))?;
             Ok((code, body, id))
         })();
 
@@ -658,11 +682,14 @@ impl SyncCore {
                 st.compute.last_status_code = Some(code);
                 // 404: the row is gone, link again next time. 410: the key was
                 // revoked, which is final.
-                st.compute.machine_id = if matches!(code, 404 | 410) {
-                    None
-                } else {
-                    Some(id)
-                };
+                let kept = (!matches!(code, 404 | 410)).then_some(id);
+                if kept != crate::machine::saved_id() {
+                    if let Err(e) = crate::machine::save_id(kept.as_deref()) {
+                        eprintln!("hanzod sync: keeping the device id in hanzod.json: {e}");
+                    }
+                }
+                self.mesh.set_device_id(kept.as_deref().unwrap_or(""));
+                st.compute.machine_id = kept;
                 st.compute.revoked = code == 410;
                 st.compute.last_error = if st.compute.registered {
                     None
@@ -726,16 +753,12 @@ impl SyncCore {
                 let base_secs = cfg.heartbeat_interval_secs.max(10);
                 let mut sleep_secs = base_secs;
                 if cfg.compute_mining {
-                    let c = core_hb.clone();
-                    let status = tokio::task::spawn_blocking(move || {
-                        c.send_compute_heartbeat()
-                            .ok()
-                            .and_then(|v| v.get("status").and_then(Value::as_u64))
-                            .map(|n| n as u16)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    let status = core_hb
+                        .heartbeat()
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("status").and_then(Value::as_u64))
+                        .map(|n| n as u16);
 
                     if core_hb.revoked() {
                         eprintln!("hanzod sync: {}", revoked_error());
@@ -837,16 +860,10 @@ impl Subsystem for SyncSub {
                         Err(e) => Ok(Reply::Whole(Response::error(502, &e))),
                     }
                 }
-                ("POST", "/v1/sync/compute/heartbeat") => {
-                    let core = self.core.clone();
-                    let res = tokio::task::spawn_blocking(move || core.send_compute_heartbeat())
-                        .await
-                        .map_err(io::Error::other)?;
-                    match res {
-                        Ok(out) => Ok(Reply::Whole(Response::json(200, &out))),
-                        Err(e) => Ok(Reply::Whole(Response::error(502, &e))),
-                    }
-                }
+                ("POST", "/v1/sync/compute/heartbeat") => match self.core.heartbeat().await {
+                    Ok(out) => Ok(Reply::Whole(Response::json(200, &out))),
+                    Err(e) => Ok(Reply::Whole(Response::error(502, &e))),
+                },
                 _ => Ok(Reply::Whole(Response::error(
                     404,
                     "unknown /v1/sync endpoint",
@@ -1323,15 +1340,19 @@ mod tests {
         assert!(received.contains("\"mining_enabled\":true"));
     }
 
-    #[test]
-    fn a_revoked_host_neither_links_nor_beats() {
-        let ledger = Arc::new(Ledger::open(
-            tempfile::tempdir().unwrap().path().to_path_buf(),
-        ));
+    fn test_core() -> Arc<SyncCore> {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let pins = Arc::new(crate::pins::Pins::load(&dir.path().join("pins.json")));
         let fabric = MeshFabric::new(crate::mesh::MeshConfig::from_env_and_disk(), ledger.clone());
-        let core = SyncCore::new(fabric, ledger);
+        SyncCore::new(fabric, ledger, Arc::new(Engine::new(pins)))
+    }
+
+    #[tokio::test]
+    async fn a_revoked_host_neither_links_nor_beats() {
+        let core = test_core();
         core.state.lock().unwrap().compute.revoked = true;
-        let err = core.send_compute_heartbeat().unwrap_err();
+        let err = core.heartbeat().await.unwrap_err();
         assert!(err.contains("revoked"), "{err}");
         // Nothing was attempted: no beat time, no status, no id.
         let st = core.state.lock().unwrap();
@@ -1373,17 +1394,13 @@ mod tests {
 
     #[test]
     fn no_bearer_sends_nothing_and_keeps_the_id() {
-        let ledger = Arc::new(Ledger::open(
-            tempfile::tempdir().unwrap().path().to_path_buf(),
-        ));
-        let fabric = MeshFabric::new(crate::mesh::MeshConfig::from_env_and_disk(), ledger.clone());
-        let core = SyncCore::new(fabric, ledger);
+        let core = test_core();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         core.config.lock().unwrap().cloud_api =
             format!("http://{}", listener.local_addr().unwrap());
         core.state.lock().unwrap().compute.machine_id = Some("dev_x".into());
-        let err = core.beat_with(None).unwrap_err();
+        let err = core.beat_with(None, &[]).unwrap_err();
         assert!(err.contains("beat skipped"), "{err}");
         assert!(
             listener.accept().is_err(),

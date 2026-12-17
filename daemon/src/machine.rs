@@ -11,9 +11,13 @@
 //! application identity makes a fleet `node`; a person makes the `desktop` the
 //! CLI links, so the daemon and the CLI are one row, not two.
 //!
+//! The id the cloud answers is kept in `hanzod.json` as `device.id` (the CLI keeps
+//! its own in `config.toml` `[device] id`) and named on this host's mesh card.
+//!
 //! A heartbeat is a JSON document sent as a string and signed with that key over
 //! its SHA-256 (`apps/device/device.go beatMessage`), so every field it reports is
-//! covered: any drift is a 401, never a stale row. A 410 is final: the key was
+//! covered: any drift is a 401, never a stale row. It reports this host's engine as
+//! a `local_ai` provider with the models it lists. A 410 is final: the key was
 //! revoked and cannot link again.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -23,6 +27,11 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// What the cloud takes of one provider's models (`SourceProvider`: `maxModels`,
+/// `maxModelName` in bytes).
+const MAX_MODELS: usize = 128;
+const MAX_MODEL_ID: usize = 128;
 
 /// The kind this host links as under `bearer`: `node` for an application's
 /// token (the only kind the cloud admits from one), else `desktop`, the kind
@@ -40,6 +49,57 @@ pub fn key_path() -> Option<PathBuf> {
     dirs::config_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
         .map(|d| d.join("hanzo").join("source-key.ed25519"))
+}
+
+/// The `/v1/devices` id this host last linked as (`hanzod.json` `device.id`).
+pub fn saved_id() -> Option<String> {
+    crate::engine::config()
+        .pointer("/device/id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Keep `id` as this host's device id, or forget it (`None`).
+pub fn save_id(id: Option<&str>) -> std::io::Result<()> {
+    crate::engine::persist_field("device", "id", id.map_or(Value::Null, |s| json!(s)))
+}
+
+/// This host's engine as a `local_ai` provider, from what `GET /v1/ai/models`
+/// lists: drafters left out (they serve no request of their own), each id once,
+/// and only what the cloud takes, so one odd id never costs the whole beat.
+pub fn local_ai(models: &[Value]) -> Value {
+    let mut ids: Vec<&str> = Vec::new();
+    for m in models {
+        if ids.len() == MAX_MODELS {
+            break;
+        }
+        if m.get("is_drafter").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let id = m.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        if id.is_empty()
+            || id.len() > MAX_MODEL_ID
+            || id.chars().any(char::is_control)
+            || ids.contains(&id)
+        {
+            continue;
+        }
+        ids.push(id);
+    }
+    let mut p = json!({
+        "provider": "hanzod",
+        "instance": "hanzod-engine",
+        "kind": "local_ai",
+        "state": "ready",
+        "shared": false,
+    });
+    if !ids.is_empty() {
+        p["plan"] = json!(format!("{} models", ids.len()));
+        p["models"] = json!(ids);
+    }
+    p
 }
 
 /// Load the PKCS#8 Ed25519 keypair at `path`, generating and writing one (0600)
@@ -224,10 +284,10 @@ pub fn zap(bearer: Option<&str>, id: &str) -> String {
     }
 }
 
-/// One signed heartbeat, with no providers: the daemon advertises capacity
-/// through its own surfaces. Answers the HTTP status and body; a 404 means the row
-/// is gone and the caller links again, a 410 that the key was revoked and the
-/// caller stops.
+/// One signed heartbeat reporting `providers`. Answers the HTTP status and body; a
+/// 404 means the row is gone and the caller links again, a 410 that the key was
+/// revoked and the caller stops.
+#[allow(clippy::too_many_arguments)]
 pub fn beat(
     api: &str,
     bearer: Option<&str>,
@@ -235,6 +295,7 @@ pub fn beat(
     id: &str,
     version: &str,
     zap: &str,
+    providers: &[Value],
     busy: i32,
     post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
 ) -> Result<(u16, Value), String> {
@@ -242,7 +303,7 @@ pub fn beat(
         "at": rfc3339_now(),
         "version": version,
         "zap": zap,
-        "providers": [],
+        "providers": providers,
         "busy": busy,
     })
     .to_string();
@@ -338,6 +399,11 @@ mod tests {
         .unwrap();
         assert_eq!(linked, "tgt_abc");
         let zap = zap(Some("tok"), &linked);
+        let served = [
+            json!({"id": "zen-nano", "loaded": true}),
+            json!({"id": "zen-pro-draft", "is_drafter": true}),
+        ];
+        let providers = [local_ai(&served)];
         let (code, _) = beat(
             "https://api.example",
             Some("tok"),
@@ -345,6 +411,7 @@ mod tests {
             &linked,
             "0.6.3",
             &zap,
+            &providers,
             0,
             &post,
         )
@@ -375,7 +442,58 @@ mod tests {
         let mut keys: Vec<_> = d.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["at", "busy", "providers", "version", "zap"]);
-        assert_eq!(d["providers"], json!([]));
+        // The engine is the one provider: `local_ai`, its served models, no drafter.
+        assert_eq!(
+            d["providers"],
+            json!([{
+                "provider": "hanzod",
+                "instance": "hanzod-engine",
+                "kind": "local_ai",
+                "state": "ready",
+                "plan": "1 models",
+                "shared": false,
+                "models": ["zen-nano"],
+            }])
+        );
         assert_eq!(d["zap"], zap.as_str());
+    }
+
+    #[test]
+    fn local_ai_reports_what_the_cloud_takes() {
+        let long = "m".repeat(MAX_MODEL_ID + 1);
+        let mut served = vec![
+            json!({"id": "zen-nano", "loaded": true}),
+            json!({"id": "zen-pro", "loaded": false}),
+            json!({"id": "zen-pro-draft", "is_drafter": true}),
+            json!({"id": " zen-nano "}),
+            json!({"id": " "}),
+            json!({"id": "bad\u{7}id"}),
+            json!({"id": long}),
+            json!({"id": "m".repeat(MAX_MODEL_ID)}),
+            json!({"object": "model"}),
+        ];
+        let p = local_ai(&served);
+        assert_eq!(p["kind"], "local_ai");
+        assert_eq!(
+            p["models"],
+            json!(["zen-nano", "zen-pro", "m".repeat(MAX_MODEL_ID)]),
+            "trimmed, once each; no drafter, blank, control or over-long id"
+        );
+        assert_eq!(p["plan"], "3 models");
+
+        // At most 128 ids.
+        served = (0..MAX_MODELS + 10)
+            .map(|i| json!({"id": format!("model-{i}")}))
+            .collect();
+        let p = local_ai(&served);
+        let ids = p["models"].as_array().unwrap();
+        assert_eq!(ids.len(), MAX_MODELS);
+        assert_eq!(ids[0], "model-0");
+        assert_eq!(p["plan"], format!("{MAX_MODELS} models"));
+
+        // An engine with nothing served is still reported, naming no models.
+        let p = local_ai(&[]);
+        assert_eq!(p["state"], "ready");
+        assert!(p.get("models").is_none() && p.get("plan").is_none(), "{p}");
     }
 }

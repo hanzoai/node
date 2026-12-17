@@ -1657,6 +1657,13 @@ impl Engine {
 
     /// Build OpenAI-compatible `/v1/models` & `/v1/engine/models` response (always HTTP 200).
     async fn handle_models(&self) -> Response {
+        let data = self.models().await;
+        Response::json(200, &json!({ "object": "list", "data": data }))
+    }
+
+    /// The models `GET /v1/ai/models` lists: on disk, served by the engine, and served by
+    /// any running local runtime, one entry per id.
+    pub async fn models(&self) -> Vec<Value> {
         let mut models = local_models::discover();
         let active = self.active_model_id();
         let native_port = self.port();
@@ -1803,7 +1810,7 @@ impl Engine {
             }
         }
 
-        Response::json(200, &json!({ "object": "list", "data": data }))
+        data
     }
 
     /// Build rich oMLX-grade `/v1/engine/status` & `/v1/engine/stats` response (always HTTP 200).

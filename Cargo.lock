@@ -5342,7 +5342,7 @@ dependencies = [
 
 [[package]]
 name = "hanzod"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "base64 0.22.1",
  "blst",
