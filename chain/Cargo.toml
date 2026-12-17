@@ -21,3 +21,13 @@ path = "src/main.rs"
 # catch-up and JSON-RPC, at a tag. Two validators on one network resolve the same
 # tag or they do not agree about what a block means.
 lux-node = { git = "https://github.com/luxfi/hanzod-node.git", tag = "v0.2.2" }
+lux-consensus = "1.23.1"
+blst = "0.3"
+alloy-primitives = "1.6"
+
+[dev-dependencies]
+hex = "0.4"
+serde_json = "1"
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "getrandom"] }
+ml-kem = { version = "0.3", features = ["getrandom", "hazmat"] }
+sha3 = "0.10"

@@ -21,6 +21,8 @@ pub use lux_node::spec::{
     Brand, Environment, Network, NetworkEntry, NetworkRegistry, SigningDomain, Spec, LUX, ZOO,
 };
 
+pub mod pop;
+
 /// Hanzo's three networks. Mainnet is first so Hanzo mainnet (`id = 1`,
 /// `chain = 36963`) is the default when no `--network`/`--environment` is given.
 pub const HANZO: Spec = Spec::new(
