@@ -171,3 +171,32 @@ pins job processes to the first N allowed CPUs (Linux). The managed engine is st
 while the policy has `gpu: false`; memory admission (engine budget and job reservations) takes
 `memory_gib` as its ceiling. Running jobs finish when a window closes. The tray's Capacity menu
 toggles the base `gpu`.
+
+## This host on the device registry (`/v1/devices`)
+
+`daemon/src/machine.rs` + `sync.rs`. hanzod links at `POST /v1/devices` with the CLI's Ed25519 key
+(`<config>/hanzo/source-key.ed25519`), so the daemon and the CLI are one device row. The answered id
+is kept in `hanzod.json` as `device.id` beside `device.key`, the hex SHA-256 of the public key that
+linked it. An id is used, and named on the mesh card as `device_id`, only while the key on disk has
+that fingerprint; a replaced key links again first. A 404 or 410 from the link or the beat clears
+both fields and the card; a 410 also stops the beats until restart. A kept id whose beat answers 404
+(row deleted while down, another owner or org signed in) links and beats again in the same
+heartbeat; only a 404/405/501 from the link route itself backs off for the hour.
+
+Every writer of `hanzod.json` (engine, mesh peers, tasks worker, device link) goes through
+`engine::persist_at`: one in-process lock, a unique temporary created with the file's mode (`0600`
+when new) before any byte is written, then a rename. A file that exists but does not parse is never
+replaced.
+
+The card's `device_id` is display only. The card's auth tag covers node_id, mesh_addr, seq and
+timestamp, not this field, so a peer can claim any id: never join, authorize or route on it. The
+registry's own records (signed heartbeats) are the trust path.
+
+The signed heartbeat (`/v1/devices/{id}/heartbeat`) reports the engine as one `local_ai` provider
+(`hanzod` / `hanzod-engine`) with the ids `GET /v1/ai/models` lists, loaded first, drafters
+excluded, at most 128 ids of 1–128 bytes, as the cloud's `SourceProvider` accepts. The provider is
+`ready` when a model is loaded, a runtime is serving, or the engine is up or set to autostart;
+otherwise `limited`. If the model list takes longer than 3 s the provider is `limited` with none.
+A `ready` provider on a desktop that advertises a zap makes the host a dispatch target: its owner
+can send work to it, and so can teammates when the device's share scope is team or org. A fleet
+`node` (app token) advertises no zap and is never dispatched to.

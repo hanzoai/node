@@ -15,9 +15,14 @@
 //! 3. Keep this host live on the cloud: a signed heartbeat to
 //!    `{cloud_api}/v1/devices/{id}/heartbeat` under the host's one device key
 //!    (`crate::machine`, shared with the `hanzo` CLI), so its device row says
-//!    what is here now rather than what was last typed on it.
+//!    what is here now rather than what was last typed on it: its engine as a
+//!    `local_ai` provider with the models it serves. The id is kept in
+//!    `hanzod.json` beside the fingerprint of the key that linked it, and named
+//!    on the mesh card as `device_id` while that key is the one on disk.
 
+use crate::engine::Engine;
 use crate::ledger::Ledger;
+use crate::machine::Linked;
 use crate::me;
 use crate::mesh::MeshFabric;
 use crate::paths;
@@ -29,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +46,9 @@ const DEFAULT_SYNC_INTERVAL_SECS: u64 = 300;
 const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 30;
 const MIN_SYNC_INTERVAL_SECS: u64 = 15;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap per binary
+/// How long a heartbeat waits for the engine's model list before reporting the
+/// engine `limited` with none.
+const MODELS_WITHIN: Duration = Duration::from_secs(3);
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -312,9 +321,19 @@ pub struct ComponentSyncState {
 pub struct ComputeHeartbeatState {
     pub registered: bool,
     pub endpoint: String,
-    /// The cloud's id for this host once linked; cleared when a beat says the row is gone.
+    /// The cloud's id for this host, from `hanzod.json` when the key on disk linked
+    /// it, else from this run's link; cleared when the link or a beat answers 404
+    /// (the row is gone) or 410 (the key was revoked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
+    /// The fingerprint of the key `machine_id` was linked with. A beat under any
+    /// other key links again first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_key: Option<String>,
+    /// The status `POST /v1/devices` last refused the link with, if the last
+    /// heartbeat got no further than the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_refused: Option<u16>,
     pub last_heartbeat_unix: Option<u64>,
     pub last_status_code: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,16 +359,47 @@ pub struct SyncRuntimeState {
     pub compute: ComputeHeartbeatState,
 }
 
+impl ComputeHeartbeatState {
+    fn linked(&self) -> Option<Linked> {
+        Some(Linked {
+            id: self.machine_id.clone()?,
+            key: self.machine_key.clone()?,
+        })
+    }
+}
+
 pub struct SyncCore {
     config: Mutex<SyncConfig>,
     state: Mutex<SyncRuntimeState>,
     mesh: Arc<MeshFabric>,
+    engine: Arc<Engine>,
     ledger: Arc<Ledger>,
+    /// The settings document the link is kept in (`hanzod.json`).
+    settings: PathBuf,
+    /// The device key this host links and signs with.
+    key: Option<PathBuf>,
     stopped: AtomicBool,
 }
 
 impl SyncCore {
-    pub fn new(mesh: Arc<MeshFabric>, ledger: Arc<Ledger>) -> Arc<Self> {
+    pub fn new(mesh: Arc<MeshFabric>, ledger: Arc<Ledger>, engine: Arc<Engine>) -> Arc<Self> {
+        Self::at(
+            mesh,
+            ledger,
+            engine,
+            crate::engine::config_path(),
+            crate::machine::key_path(),
+        )
+    }
+
+    /// [`SyncCore::new`] keeping the link in `settings` and signing with the key at `key`.
+    fn at(
+        mesh: Arc<MeshFabric>,
+        ledger: Arc<Ledger>,
+        engine: Arc<Engine>,
+        settings: PathBuf,
+        key: Option<PathBuf>,
+    ) -> Arc<Self> {
         let config = SyncConfig::load();
         let target = pins::target();
         let mut state = SyncRuntimeState {
@@ -357,6 +407,14 @@ impl SyncCore {
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             ..Default::default()
         };
+        // A kept link is named from the start, but only while the key on disk is
+        // the one that made it.
+        let kept = key
+            .as_deref()
+            .and_then(|k| crate::machine::advertised(&settings, k));
+        mesh.set_device_id(kept.as_ref().map_or("", |l| l.id.as_str()));
+        state.compute.machine_id = kept.as_ref().map(|l| l.id.clone());
+        state.compute.machine_key = kept.map(|l| l.key);
         state.components.insert(
             "hanzod".into(),
             ComponentSyncState {
@@ -377,7 +435,10 @@ impl SyncCore {
             config: Mutex::new(config),
             state: Mutex::new(state),
             mesh,
+            engine,
             ledger,
+            settings,
+            key,
             stopped: AtomicBool::new(false),
         })
     }
@@ -393,6 +454,11 @@ impl SyncCore {
     /// Whether the cloud revoked this host's device key (a 410).
     pub fn revoked(&self) -> bool {
         self.state.lock().unwrap().compute.revoked
+    }
+
+    /// The status the last heartbeat's link was refused with, if it was.
+    fn link_refused(&self) -> Option<u16> {
+        self.state.lock().unwrap().compute.link_refused
     }
 
     pub fn config(&self) -> SyncConfig {
@@ -596,21 +662,27 @@ impl SyncCore {
         }))
     }
 
-    /// Keep this host live on the cloud: link it once (idempotent on the owner
-    /// and the host's device key) and send one signed heartbeat to
-    /// `/v1/devices/{id}/heartbeat`. After a 410 it does neither: the key was
-    /// revoked, and only a new key links again.
+    /// Keep this host live on the cloud: link it unless an id is held for the key
+    /// on disk (linking is idempotent on the owner and the key) and send one signed heartbeat to
+    /// `/v1/devices/{id}/heartbeat` reporting the engine as a `local_ai` provider
+    /// with the models `GET /v1/ai/models` lists. After a 410 it does neither: the
+    /// key was revoked, and only a new key links again.
     /// The local hardware inventory still rides in the answer for `GET /v1/sync`.
-    pub fn send_compute_heartbeat(&self) -> Result<Value, String> {
+    pub async fn heartbeat(self: &Arc<Self>) -> Result<Value, String> {
         if self.revoked() {
             return Err(revoked_error());
         }
-        self.beat_with(device_bearer())
+        let provider =
+            engine_provider(self.engine.models(), self.engine.live(), MODELS_WITHIN).await;
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || core.beat_with(device_bearer(), &[provider]))
+            .await
+            .map_err(|e| format!("heartbeat task: {e}"))?
     }
 
     /// One link-and-beat with `token` as the bearer. Without one nothing is sent:
     /// the beat is skipped and the reason recorded.
-    fn beat_with(&self, token: Option<String>) -> Result<Value, String> {
+    fn beat_with(&self, token: Option<String>, providers: &[Value]) -> Result<Value, String> {
         let cfg = self.config();
         let card = self.mesh.self_card();
         let mesh_peers = self.mesh.placement_plan().healthy_nodes.saturating_sub(1);
@@ -620,71 +692,135 @@ impl SyncCore {
         let payload = build_compute_heartbeat_payload(&cfg, &card, &hw, mesh_peers);
 
         let post = |u: &str, b: &Value, t: Option<&str>| post_heartbeat(u, b, t);
-        let outcome: Result<(u16, Value, String), (Option<u16>, String)> = (|| {
+        let prev = self.state.lock().unwrap().compute.linked();
+        let gone = std::cell::Cell::new(false);
+        let outcome: Result<(u16, Value, Linked), (Option<u16>, String)> = (|| {
             let token = token.as_deref().ok_or((
                 None,
                 "no device credential: the token command yielded none, or none is configured; beat skipped".to_string(),
             ))?;
-            let path = crate::machine::key_path()
+            let path = self
+                .key
+                .as_deref()
                 .ok_or((None, "no config directory for the machine key".to_string()))?;
-            let kp = crate::machine::load_or_create_keypair(&path).map_err(|e| (None, e))?;
-            let id = match self.state.lock().unwrap().compute.machine_id.clone() {
-                Some(id) => id,
-                None => crate::machine::link(
+            let kp = crate::machine::load_or_create_keypair(path).map_err(|e| (None, e))?;
+            let key = crate::machine::fingerprint(&kp);
+            let beat = |id: &str| {
+                crate::machine::beat(
                     &api,
                     Some(token),
                     &kp,
-                    &crate::machine::host_name(),
+                    id,
                     version,
+                    &crate::machine::zap(Some(token), id),
+                    providers,
+                    0,
                     &post,
-                )?,
+                )
+                .map_err(|e| (None, e))
             };
-            let zap = crate::machine::zap(Some(token), &id);
-            let (code, body) =
-                crate::machine::beat(&api, Some(token), &kp, &id, version, &zap, 0, &post)
-                    .map_err(|e| (None, e))?;
-            Ok((code, body, id))
+            // An id is good only with the key that linked it: a replaced key links again.
+            if let Some(held) = prev.as_ref().filter(|l| l.key == key) {
+                let (code, body) = beat(&held.id)?;
+                if code != 404 {
+                    return Ok((code, body, held.clone()));
+                }
+                // The row is gone: deleted, or the bearer now names another owner or
+                // org. Link and beat again now, not a cycle later.
+                gone.set(true);
+            }
+            let id = crate::machine::link(
+                &api,
+                Some(token),
+                &kp,
+                &crate::machine::host_name(),
+                version,
+                &post,
+            )?;
+            let (code, body) = beat(&id)?;
+            Ok((code, body, Linked { id, key }))
         })();
 
+        // A link made under another key than the one on disk, or whose row a beat
+        // found gone, is not this host's, whatever was answered after. 404 (the row
+        // is gone) or 410 (the key was revoked), from the link or the beat, forgets
+        // the link; no answer leaves it.
+        let on_disk = self.key.as_deref().and_then(crate::machine::fingerprint_at);
+        let prev =
+            prev.filter(|l| !gone.get() && on_disk.as_deref() == Some(l.key.as_str()));
+        let next = crate::machine::settle(
+            prev,
+            match &outcome {
+                Ok((code, _, link)) => Ok((*code, link.clone())),
+                Err((code, _)) => Err(*code),
+            },
+        );
         let now = now_unix();
-        let mut st = self.state.lock().unwrap();
-        st.compute.hardware = Some(hw);
-        st.compute.mesh_peers = mesh_peers;
-        st.compute.last_heartbeat_unix = Some(now);
+        let result = {
+            let mut st = self.state.lock().unwrap();
+            st.compute.hardware = Some(hw);
+            st.compute.mesh_peers = mesh_peers;
+            st.compute.last_heartbeat_unix = Some(now);
+            st.compute.machine_id = next.as_ref().map(|l| l.id.clone());
+            st.compute.machine_key = next.as_ref().map(|l| l.key.clone());
+            Self::record(&mut st.compute, &api, payload, outcome)
+        };
+        self.keep(next.as_ref());
+        result
+    }
+
+    /// Name `link` on the mesh card and keep it in the settings document when what
+    /// is kept there differs.
+    fn keep(&self, link: Option<&Linked>) {
+        self.mesh.set_device_id(link.map_or("", |l| l.id.as_str()));
+        if crate::machine::saved(&self.settings).as_ref() != link {
+            if let Err(e) = crate::machine::save(&self.settings, link) {
+                eprintln!(
+                    "hanzod sync: keeping the device link in {}: {e}",
+                    self.settings.display()
+                );
+            }
+        }
+    }
+
+    /// Record one link-and-beat's outcome on the heartbeat state.
+    fn record(
+        st: &mut ComputeHeartbeatState,
+        api: &str,
+        payload: Value,
+        outcome: Result<(u16, Value, Linked), (Option<u16>, String)>,
+    ) -> Result<Value, String> {
         match outcome {
-            Ok((code, body, id)) => {
-                st.compute.endpoint = format!("{api}/v1/devices/{id}/heartbeat");
-                st.compute.registered = (200..300).contains(&code);
-                st.compute.last_status_code = Some(code);
-                // 404: the row is gone, link again next time. 410: the key was
-                // revoked, which is final.
-                st.compute.machine_id = if matches!(code, 404 | 410) {
+            Ok((code, body, link)) => {
+                let id = link.id;
+                st.endpoint = format!("{api}/v1/devices/{id}/heartbeat");
+                st.registered = (200..300).contains(&code);
+                st.last_status_code = Some(code);
+                st.revoked = code == 410;
+                st.link_refused = None;
+                st.last_error = if st.registered {
                     None
-                } else {
-                    Some(id)
-                };
-                st.compute.revoked = code == 410;
-                st.compute.last_error = if st.compute.registered {
-                    None
-                } else if st.compute.revoked {
+                } else if st.revoked {
                     Some(revoked_error())
                 } else {
                     Some(format!("HTTP {code}"))
                 };
                 Ok(json!({
-                    "registered": st.compute.registered,
+                    "registered": st.registered,
                     "status": code,
-                    "machine_id": st.compute.machine_id,
+                    "machine_id": st.machine_id,
                     "response": body,
                     "payload": payload,
                 }))
             }
             Err((code, e)) => {
-                st.compute.endpoint = format!("{api}/v1/devices");
-                st.compute.registered = false;
-                st.compute.last_status_code = code;
-                st.compute.revoked = code == Some(410);
-                st.compute.last_error = Some(e.clone());
+                st.endpoint = format!("{api}/v1/devices");
+                st.registered = false;
+                st.last_status_code = code;
+                st.revoked = code == Some(410);
+                // Only the link answers an error with a status; a beat's answer is Ok.
+                st.link_refused = code;
+                st.last_error = Some(e.clone());
                 Err(e)
             }
         }
@@ -726,36 +862,28 @@ impl SyncCore {
                 let base_secs = cfg.heartbeat_interval_secs.max(10);
                 let mut sleep_secs = base_secs;
                 if cfg.compute_mining {
-                    let c = core_hb.clone();
-                    let status = tokio::task::spawn_blocking(move || {
-                        c.send_compute_heartbeat()
-                            .ok()
-                            .and_then(|v| v.get("status").and_then(Value::as_u64))
-                            .map(|n| n as u16)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-
+                    let beaten = core_hb.heartbeat().await.is_ok();
                     if core_hb.revoked() {
                         eprintln!("hanzod sync: {}", revoked_error());
                         break;
                     }
-                    if let Some(code) = status {
-                        if is_unsupported_heartbeat_status(code) {
-                            if !unsupported_logged {
-                                unsupported_logged = true;
-                                eprintln!(
-                                    "hanzod sync: {}/v1/devices heartbeat returned HTTP {code} (unsupported); backing off to {}s",
-                                    cfg.cloud_api.trim_end_matches('/'),
-                                    UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
-                                );
-                            }
-                        } else if (200..300).contains(&code) {
-                            unsupported_logged = false;
+                    // Only a cloud whose link route is missing backs off; a beat's
+                    // 404 was linked and beaten again inside the heartbeat.
+                    let refused = core_hb.link_refused();
+                    if refused.is_some_and(is_unsupported_heartbeat_status) {
+                        if !unsupported_logged {
+                            unsupported_logged = true;
+                            eprintln!(
+                                "hanzod sync: {}/v1/devices link returned HTTP {} (unsupported); backing off to {}s",
+                                cfg.cloud_api.trim_end_matches('/'),
+                                refused.unwrap_or_default(),
+                                UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
+                            );
                         }
-                        sleep_secs = next_heartbeat_sleep_secs(base_secs, Some(code));
+                    } else if beaten {
+                        unsupported_logged = false;
                     }
+                    sleep_secs = next_heartbeat_sleep_secs(base_secs, refused);
                 }
                 let mut remaining = sleep_secs;
                 while remaining > 0 && !core_hb.is_stopped() {
@@ -837,16 +965,10 @@ impl Subsystem for SyncSub {
                         Err(e) => Ok(Reply::Whole(Response::error(502, &e))),
                     }
                 }
-                ("POST", "/v1/sync/compute/heartbeat") => {
-                    let core = self.core.clone();
-                    let res = tokio::task::spawn_blocking(move || core.send_compute_heartbeat())
-                        .await
-                        .map_err(io::Error::other)?;
-                    match res {
-                        Ok(out) => Ok(Reply::Whole(Response::json(200, &out))),
-                        Err(e) => Ok(Reply::Whole(Response::error(502, &e))),
-                    }
-                }
+                ("POST", "/v1/sync/compute/heartbeat") => match self.core.heartbeat().await {
+                    Ok(out) => Ok(Reply::Whole(Response::json(200, &out))),
+                    Err(e) => Ok(Reply::Whole(Response::error(502, &e))),
+                },
                 _ => Ok(Reply::Whole(Response::error(
                     404,
                     "unknown /v1/sync endpoint",
@@ -1063,6 +1185,20 @@ fn is_hanzo_host(url: &str) -> bool {
         || host == "localhost"
 }
 
+/// The engine as a `local_ai` provider from `models`, if the list comes within
+/// `bound`. Past it the engine is reported `limited` with no models, so a wedged
+/// engine or runtime never stops the beat.
+async fn engine_provider(
+    models: impl Future<Output = Vec<Value>>,
+    live: bool,
+    bound: Duration,
+) -> Value {
+    match tokio::time::timeout(bound, models).await {
+        Ok(models) => crate::machine::local_ai(&models, live),
+        Err(_) => crate::machine::local_ai(&[], false),
+    }
+}
+
 fn build_compute_heartbeat_payload(
     cfg: &SyncConfig,
     card: &crate::mesh::NodeCard,
@@ -1103,9 +1239,11 @@ fn is_unsupported_heartbeat_status(status: u16) -> bool {
     matches!(status, 404 | 405 | 501)
 }
 
-fn next_heartbeat_sleep_secs(base_interval_secs: u64, status: Option<u16>) -> u64 {
+/// The wait before the next heartbeat: the base interval, or the 1 h backoff when
+/// the link route answered `link_refused` as missing (404, 405, 501).
+fn next_heartbeat_sleep_secs(base_interval_secs: u64, link_refused: Option<u16>) -> u64 {
     let base = base_interval_secs.max(10);
-    if status.is_some_and(is_unsupported_heartbeat_status) {
+    if link_refused.is_some_and(is_unsupported_heartbeat_status) {
         base.max(UNSUPPORTED_HEARTBEAT_BACKOFF_SECS)
     } else {
         base
@@ -1165,6 +1303,82 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+
+    /// One HTTP request off `stream`: the head and the body its length names.
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut content_len: Option<usize> = None;
+        let mut header_end: Option<usize> = None;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdrs.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len.unwrap_or(0) {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    /// A cloud answering one request per entry of `replies` (status, JSON body), in
+    /// order; status 0 hangs up unanswered. Joining it gives the request lines it was
+    /// sent; a request that does
+    /// not come within 5 s ends it, so the caller's count assertion fails rather
+    /// than the test hanging.
+    fn cloud(replies: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut sent = Vec::new();
+            for (code, body) in replies {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(_) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(_) => return sent,
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                let raw = read_request(&mut stream);
+                sent.push(raw.lines().next().unwrap_or_default().to_string());
+                if code == 0 {
+                    continue; // hang up without an answer
+                }
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            sent
+        });
+        (api, handle)
+    }
 
     fn sha256_bytes(bytes: &[u8]) -> String {
         let mut h = Sha256::new();
@@ -1254,39 +1468,7 @@ mod tests {
 
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let mut content_len: Option<usize> = None;
-            let mut header_end: Option<usize> = None;
-            loop {
-                match stream.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        buf.extend_from_slice(&chunk[..n]);
-                        if header_end.is_none() {
-                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                header_end = Some(pos + 4);
-                                let hdrs = String::from_utf8_lossy(&buf[..pos]);
-                                for line in hdrs.lines() {
-                                    if let Some((k, v)) = line.split_once(':') {
-                                        if k.eq_ignore_ascii_case("content-length") {
-                                            content_len = v.trim().parse::<usize>().ok();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(he) = header_end {
-                            if buf.len() >= he + content_len.unwrap_or(0) {
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let raw = String::from_utf8_lossy(&buf).to_string();
+            let raw = read_request(&mut stream);
             let resp_body = "{\"accepted\":true,\"ok\":1}";
             let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp_body.len(), resp_body);
             let _ = stream.write_all(resp.as_bytes());
@@ -1323,15 +1505,153 @@ mod tests {
         assert!(received.contains("\"mining_enabled\":true"));
     }
 
-    #[test]
-    fn a_revoked_host_neither_links_nor_beats() {
-        let ledger = Arc::new(Ledger::open(
-            tempfile::tempdir().unwrap().path().to_path_buf(),
-        ));
+    /// A core keeping its link in `dir/hanzod.json` and signing with the key at `key`.
+    fn core_at(dir: &Path, key: &Path) -> Arc<SyncCore> {
+        let ledger = Arc::new(Ledger::open(dir.join("ledger")));
+        let pins = Arc::new(crate::pins::Pins::load(&dir.join("pins.json")));
         let fabric = MeshFabric::new(crate::mesh::MeshConfig::from_env_and_disk(), ledger.clone());
-        let core = SyncCore::new(fabric, ledger);
+        SyncCore::at(
+            fabric,
+            ledger,
+            Arc::new(Engine::new(pins)),
+            dir.join("hanzod.json"),
+            Some(key.to_path_buf()),
+        )
+    }
+
+    fn test_core() -> (Arc<SyncCore>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        (core_at(dir.path(), &dir.path().join("source-key.ed25519")), dir)
+    }
+
+    /// The link as the heartbeat state, `hanzod.json` and the mesh card hold it.
+    fn held(core: &SyncCore) -> (Option<Linked>, Option<Linked>, String) {
+        (
+            core.state.lock().unwrap().compute.linked(),
+            crate::machine::saved(&core.settings),
+            core.mesh.self_card().device_id,
+        )
+    }
+
+    #[test]
+    fn the_link_is_kept_with_its_key_and_forgotten_when_the_cloud_says_gone() {
+        let (core, dir) = test_core();
+        let key = dir.path().join("source-key.ed25519");
+        let tok = || Some("tok".to_string());
+        let beat = |core: &SyncCore, replies: Vec<(u16, &'static str)>| {
+            let (api, sent) = cloud(replies);
+            core.config.lock().unwrap().cloud_api = api;
+            let out = core.beat_with(tok(), &[]);
+            (out, sent.join().unwrap())
+        };
+        let linked = |id: &str| {
+            let l = Linked {
+                id: id.into(),
+                key: crate::machine::fingerprint_at(&key).unwrap(),
+            };
+            (Some(l.clone()), Some(l), id.to_string())
+        };
+        let none = (None, None, String::new());
+        let waits = |core: &SyncCore| next_heartbeat_sleep_secs(30, core.link_refused());
+
+        // Linked and beaten: the id is held in state, on disk and on the card.
+        let (out, sent) = beat(&core, vec![(201, r#"{"id":"dev_a"}"#), (200, "{}")]);
+        assert!(out.unwrap()["registered"].as_bool().unwrap());
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/devices "), "{sent:?}");
+        assert!(sent[1].starts_with("POST /v1/devices/dev_a/heartbeat "), "{sent:?}");
+        assert_eq!(held(&core), linked("dev_a"));
+
+        // The held id is beaten without linking.
+        let (out, sent) = beat(&core, vec![(200, "{}")]);
+        assert_eq!(out.unwrap()["status"], 200);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/devices/dev_a/heartbeat "), "{sent:?}");
+
+        // A restart names it from the start while the key is the one that linked it,
+        // and never under another key.
+        let other = dir.path().join("other.ed25519");
+        crate::machine::load_or_create_keypair(&other).unwrap();
+        let rekeyed = core_at(dir.path(), &other);
+        assert_eq!(rekeyed.mesh.self_card().device_id, "");
+        assert_eq!(rekeyed.state.lock().unwrap().compute.linked(), None);
+        let core = core_at(dir.path(), &key);
+        assert_eq!(held(&core), linked("dev_a"));
+
+        // The restarted host beats its kept id first. That row is gone (deleted while
+        // it was down, or another owner signed in): the same heartbeat links and beats
+        // under the new id, and the next one comes at the usual interval.
+        let (out, sent) = beat(
+            &core,
+            vec![(404, "{}"), (201, r#"{"id":"dev_c"}"#), (200, "{}")],
+        );
+        assert!(out.unwrap()["registered"].as_bool().unwrap());
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/devices/dev_a/heartbeat "), "{sent:?}");
+        assert!(sent[1].starts_with("POST /v1/devices "), "{sent:?}");
+        assert!(sent[2].starts_with("POST /v1/devices/dev_c/heartbeat "), "{sent:?}");
+        assert_eq!(held(&core), linked("dev_c"));
+        assert_eq!(waits(&core), 30);
+
+        // A gone row whose link gets no answer is forgotten all the same, and is not
+        // a reason to back off.
+        let (out, sent) = beat(&core, vec![(404, "{}"), (0, "")]);
+        assert!(out.is_err());
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(held(&core), none);
+        assert_eq!(waits(&core), 30);
+
+        // Only a link route the cloud does not have backs off for the hour.
+        let (out, sent) = beat(&core, vec![(404, "{}")]);
+        assert!(out.unwrap_err().contains("HTTP 404"));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/devices "), "{sent:?}");
+        assert_eq!(held(&core), none);
+        assert_eq!(waits(&core), UNSUPPORTED_HEARTBEAT_BACKOFF_SECS);
+
+        // A replaced key links again before it beats, and its record is kept.
+        let (_, sent) = beat(&core, vec![(201, r#"{"id":"dev_a"}"#), (200, "{}")]);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(held(&core), linked("dev_a"));
+        assert_eq!(waits(&core), 30);
+        std::fs::remove_file(&key).unwrap();
+        let (_, sent) = beat(&core, vec![(201, r#"{"id":"dev_b"}"#), (200, "{}")]);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/devices "), "{sent:?}");
+        assert!(sent[1].starts_with("POST /v1/devices/dev_b/heartbeat "), "{sent:?}");
+        assert_eq!(held(&core), linked("dev_b"));
+
+        // A link answering 410 forgets the link everywhere and stops the host.
+        std::fs::remove_file(&key).unwrap();
+        let (out, sent) = beat(&core, vec![(410, "{}")]);
+        assert!(out.unwrap_err().contains("HTTP 410"));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(held(&core), none);
+        assert!(core.revoked());
+    }
+
+    #[tokio::test]
+    async fn a_wedged_engine_is_reported_limited_with_no_models() {
+        let p = engine_provider(
+            std::future::pending::<Vec<Value>>(),
+            true,
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(p["state"], "limited");
+        assert!(p.get("models").is_none(), "{p}");
+        // Within the bound the list is reported as it is.
+        let served = vec![json!({"id": "zen5", "loaded": true})];
+        let p = engine_provider(async { served }, false, Duration::from_secs(1)).await;
+        assert_eq!(p["state"], "ready");
+        assert_eq!(p["models"], json!(["zen5"]));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_host_neither_links_nor_beats() {
+        let (core, _dir) = test_core();
         core.state.lock().unwrap().compute.revoked = true;
-        let err = core.send_compute_heartbeat().unwrap_err();
+        let err = core.heartbeat().await.unwrap_err();
         assert!(err.contains("revoked"), "{err}");
         // Nothing was attempted: no beat time, no status, no id.
         let st = core.state.lock().unwrap();
@@ -1373,17 +1693,20 @@ mod tests {
 
     #[test]
     fn no_bearer_sends_nothing_and_keeps_the_id() {
-        let ledger = Arc::new(Ledger::open(
-            tempfile::tempdir().unwrap().path().to_path_buf(),
-        ));
-        let fabric = MeshFabric::new(crate::mesh::MeshConfig::from_env_and_disk(), ledger.clone());
-        let core = SyncCore::new(fabric, ledger);
+        let (core, _dir) = test_core();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         core.config.lock().unwrap().cloud_api =
             format!("http://{}", listener.local_addr().unwrap());
-        core.state.lock().unwrap().compute.machine_id = Some("dev_x".into());
-        let err = core.beat_with(None).unwrap_err();
+        let key = crate::machine::fingerprint(
+            &crate::machine::load_or_create_keypair(core.key.as_deref().unwrap()).unwrap(),
+        );
+        {
+            let mut st = core.state.lock().unwrap();
+            st.compute.machine_id = Some("dev_x".into());
+            st.compute.machine_key = Some(key.clone());
+        }
+        let err = core.beat_with(None, &[]).unwrap_err();
         assert!(err.contains("beat skipped"), "{err}");
         assert!(
             listener.accept().is_err(),
@@ -1393,6 +1716,13 @@ mod tests {
         assert!(st.compute.last_status_code.is_none());
         assert!(!st.compute.registered && !st.compute.revoked);
         assert_eq!(st.compute.machine_id.as_deref(), Some("dev_x"));
+        assert_eq!(st.compute.machine_key.as_deref(), Some(key.as_str()));
+        drop(st);
+        // A link held under a key that is no longer on disk is forgotten, answer or not.
+        std::fs::remove_file(core.key.as_deref().unwrap()).unwrap();
+        core.beat_with(None, &[]).unwrap_err();
+        assert_eq!(core.state.lock().unwrap().compute.linked(), None);
+        assert_eq!(core.mesh.self_card().device_id, "");
     }
 
     #[test]

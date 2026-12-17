@@ -666,7 +666,7 @@ mod tests {
             idle,
         );
         let mesh = MeshFabric::new(MeshConfig::from_env_and_disk(), ledger.clone());
-        let sync = SyncCore::new(mesh.clone(), ledger.clone());
+        let sync = SyncCore::new(mesh.clone(), ledger.clone(), engine.clone());
         let table_cell: Arc<OnceLock<Arc<Table>>> = Arc::new(OnceLock::new());
         let node = Arc::new(Hanzod {
             table: table_cell.clone(),

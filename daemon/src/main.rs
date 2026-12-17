@@ -442,7 +442,7 @@ async fn run() -> std::io::Result<()> {
     );
     let mesh_fabric = mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
     let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
-    let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone());
+    let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone(), engine.clone());
     let apps_sub = Arc::new(app_services::AppServices::new());
 
     let subs: Vec<Arc<dyn table::Subsystem>> = vec![

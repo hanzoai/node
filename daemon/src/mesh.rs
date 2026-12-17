@@ -443,6 +443,12 @@ pub struct S3NodeAdvertise {
 pub struct NodeCard {
     pub node_id: String,
     pub hostname: String,
+    /// This host's `/v1/devices` record id, once linked; absent from a peer that
+    /// predates it or has not linked. Display only: the card's auth tag covers
+    /// node_id, mesh_addr, seq and timestamp, not this field, so it is never a
+    /// join or trust key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_id: String,
     pub datacenter: String,
     pub rack: String,
     pub mesh_addr: String,
@@ -497,6 +503,7 @@ impl PeerEntry {
         json!({
             "node_id": self.card.node_id,
             "hostname": self.card.hostname,
+            "device_id": self.card.device_id,
             "datacenter": self.card.datacenter,
             "rack": self.card.rack,
             "mesh_addr": self.card.mesh_addr,
@@ -644,6 +651,7 @@ pub struct MeshFabric {
     seq: AtomicU64,
     local_s3: Mutex<Option<S3NodeAdvertise>>,
     ci_labels: Mutex<Vec<String>>,
+    device_id: Mutex<String>,
     peers: Mutex<HashMap<String, PeerEntry>>,
     seeds: Mutex<BTreeSet<String>>,
     storage_pressure: Mutex<StoragePressureState>,
@@ -696,6 +704,7 @@ impl MeshFabric {
             seq: AtomicU64::new(1),
             local_s3: Mutex::new(None),
             ci_labels: Mutex::new(default_labels),
+            device_id: Mutex::new(String::new()),
             peers: Mutex::new(HashMap::new()),
             seeds: Mutex::new(seeds),
             storage_pressure: Mutex::new(StoragePressureState::default()),
@@ -704,6 +713,11 @@ impl MeshFabric {
             on_change: Mutex::new(None),
             stopped: AtomicBool::new(false),
         })
+    }
+
+    /// Names the `/v1/devices` record this host is on its card; empty when unlinked.
+    pub fn set_device_id(&self, id: &str) {
+        *self.device_id.lock().unwrap() = id.to_string();
     }
 
     /// Registers an event-bus notifier woken whenever a peer card changes.
@@ -790,6 +804,7 @@ impl MeshFabric {
         NodeCard {
             node_id: self.node_id.clone(),
             hostname: self.hostname.clone(),
+            device_id: self.device_id.lock().unwrap().clone(),
             datacenter: cfg.datacenter.clone(),
             rack: self.rack.clone(),
             mesh_addr,
@@ -981,20 +996,8 @@ impl MeshFabric {
         let all: Vec<String> = seeds.iter().cloned().collect();
         drop(seeds);
         if persist {
-            let path = paths::data().join("hanzod.json");
-            let mut root: Value = std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_else(|| json!({}));
-            if let Some(obj) = root.as_object_mut() {
-                let mesh_obj = obj.entry("mesh").or_insert_with(|| json!({}));
-                if let Some(m) = mesh_obj.as_object_mut() {
-                    m.insert("peers".into(), json!(all));
-                }
-            }
-            if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
-                let _ = std::fs::create_dir_all(paths::data());
-                let _ = std::fs::write(path, bytes);
+            if let Err(e) = crate::engine::persist_field("mesh", "peers", json!(all)) {
+                eprintln!("hanzod mesh: keeping seed peers in hanzod.json: {e}");
             }
         }
         self.wake.notify_waiters();
@@ -1364,6 +1367,40 @@ mod tests {
         // 92% -> exits Warning cleanly
         let d = pol.evaluate(total * 80 / 1000, total, c.tier, None, now + 180.0);
         assert_eq!(d.tier, StoragePressureTier::Elevate);
+    }
+
+    #[test]
+    fn the_card_names_the_device_record_and_peers_list_it() {
+        let isis = test_fabric("isis", Some("shared-pq-key".into()), 1024);
+        let dbc = test_fabric("dbc", Some("shared-pq-key".into()), 1024);
+
+        // Unlinked, the card names no record.
+        let unlinked = serde_json::to_value(isis.self_card()).unwrap();
+        assert!(unlinked.get("device_id").is_none(), "{unlinked}");
+
+        isis.set_device_id("dev_isis");
+        let card = isis.self_card();
+        assert_eq!(card.device_id, "dev_isis");
+        assert_eq!(isis.status_json()["self"]["device_id"], "dev_isis");
+
+        // Over the wire to a peer, which lists it on its own row.
+        let wire: NodeCard = serde_json::from_str(&serde_json::to_string(&card).unwrap()).unwrap();
+        assert!(dbc.ingest_card(wire, Some(1.0)));
+        let peers = dbc.status_json()["peers"].clone();
+        assert_eq!(peers[0]["hostname"], card.hostname.as_str());
+        assert_eq!(peers[0]["device_id"], "dev_isis");
+
+        // A card from a peer that predates the field still reads, naming none.
+        let mut old = serde_json::to_value(dbc.self_card()).unwrap();
+        old.as_object_mut().unwrap().remove("device_id");
+        let old: NodeCard = serde_json::from_value(old).unwrap();
+        assert!(isis.ingest_card(old, Some(1.0)));
+        assert_eq!(isis.status_json()["peers"][0]["device_id"], "");
+
+        // Unlinking clears it.
+        isis.set_device_id("");
+        let unlinked = serde_json::to_value(isis.self_card()).unwrap();
+        assert!(unlinked.get("device_id").is_none(), "{unlinked}");
     }
 
     #[tokio::test]

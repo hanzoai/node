@@ -11,9 +11,16 @@
 //! application identity makes a fleet `node`; a person makes the `desktop` the
 //! CLI links, so the daemon and the CLI are one row, not two.
 //!
+//! The id the cloud answers is kept in `hanzod.json` as `device.id`, beside
+//! `device.key`, the fingerprint of the key that linked it (the CLI keeps its own id
+//! in `config.toml` `[device] id`). An id is good only with that key: a replaced key
+//! links again, and a kept id is named on this host's mesh card only while the key
+//! on disk is the one that linked it.
+//!
 //! A heartbeat is a JSON document sent as a string and signed with that key over
 //! its SHA-256 (`apps/device/device.go beatMessage`), so every field it reports is
-//! covered: any drift is a 401, never a stale row. A 410 is final: the key was
+//! covered: any drift is a 401, never a stale row. It reports this host's engine as
+//! a `local_ai` provider with the models it lists. A 410 is final: the key was
 //! revoked and cannot link again.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -21,8 +28,13 @@ use base64::Engine;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// What the cloud takes of one provider's models (`SourceProvider`: `maxModels`,
+/// `maxModelName` in bytes).
+const MAX_MODELS: usize = 128;
+const MAX_MODEL_ID: usize = 128;
 
 /// The kind this host links as under `bearer`: `node` for an application's
 /// token (the only kind the cloud admits from one), else `desktop`, the kind
@@ -40,6 +52,120 @@ pub fn key_path() -> Option<PathBuf> {
     dirs::config_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
         .map(|d| d.join("hanzo").join("source-key.ed25519"))
+}
+
+/// This host in the registry: the record id and the fingerprint of the key that
+/// linked it. The id is good only with that key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Linked {
+    pub id: String,
+    pub key: String,
+}
+
+/// A key's fingerprint: the lowercase hex SHA-256 of its public half.
+pub fn fingerprint(kp: &Ed25519KeyPair) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(kp.public_key().as_ref()))
+}
+
+/// The fingerprint of the key at `path`, without making one.
+pub fn fingerprint_at(path: &Path) -> Option<String> {
+    let pkcs8 = std::fs::read(path).ok()?;
+    Ed25519KeyPair::from_pkcs8(&pkcs8)
+        .ok()
+        .map(|kp| fingerprint(&kp))
+}
+
+/// The link kept in the settings document at `cfg` (`device.id`, `device.key`).
+pub fn saved(cfg: &Path) -> Option<Linked> {
+    let doc = crate::engine::config_at(cfg);
+    let field = |name: &str| {
+        doc.get("device")?
+            .get(name)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    Some(Linked {
+        id: field("id")?,
+        key: field("key")?,
+    })
+}
+
+/// Keep `link` in the settings document at `cfg`, or forget it (`None`).
+pub fn save(cfg: &Path, link: Option<&Linked>) -> std::io::Result<()> {
+    let (id, key) = link.map_or((Value::Null, Value::Null), |l| (json!(l.id), json!(l.key)));
+    crate::engine::persist_at(cfg, "device", &[("id", id), ("key", key)])
+}
+
+/// The kept link, only while the key at `key` is the one that linked it.
+pub fn advertised(cfg: &Path, key: &Path) -> Option<Linked> {
+    let link = saved(cfg)?;
+    (fingerprint_at(key)? == link.key).then_some(link)
+}
+
+/// The link one link-and-beat leaves. `answer` is the beat's status and the link it
+/// went under, or, when it got no further than the link, the status the link was
+/// refused with (`None` when nothing answered). A 404 (the row is gone) or a 410
+/// (the key was revoked), from the link or the beat, forgets the link; any other
+/// answered beat keeps the link it went under; no answer leaves `prev` as it was.
+pub fn settle(prev: Option<Linked>, answer: Result<(u16, Linked), Option<u16>>) -> Option<Linked> {
+    let gone = |code: u16| matches!(code, 404 | 410);
+    match answer {
+        Ok((code, link)) => (!gone(code)).then_some(link),
+        Err(Some(code)) if gone(code) => None,
+        Err(_) => prev,
+    }
+}
+
+/// This host's engine as a `local_ai` provider, from what `GET /v1/ai/models`
+/// lists: drafters left out (they serve no request of their own), loaded models
+/// first, each id once, and only what the cloud takes, so one odd id never costs
+/// the whole beat. It is `ready` only when something serves: a loaded model, a
+/// running runtime, or `live` (the engine running or set to autostart); else
+/// `limited`. A `ready` provider is what makes the host a dispatch target.
+pub fn local_ai(models: &[Value], live: bool) -> Value {
+    let loaded = |m: &&Value| m.get("loaded").and_then(Value::as_bool) == Some(true);
+    let runtime = |m: &Value| {
+        m.get("source")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("runtime:"))
+    };
+    let ready = live || models.iter().any(|m| loaded(&m) || runtime(m));
+    let mut ids: Vec<&str> = Vec::new();
+    for m in models
+        .iter()
+        .filter(loaded)
+        .chain(models.iter().filter(|m| !loaded(m)))
+    {
+        if ids.len() == MAX_MODELS {
+            break;
+        }
+        if m.get("is_drafter").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let id = m.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        if id.is_empty()
+            || id.len() > MAX_MODEL_ID
+            || id.chars().any(char::is_control)
+            || ids.contains(&id)
+        {
+            continue;
+        }
+        ids.push(id);
+    }
+    let mut p = json!({
+        "provider": "hanzod",
+        "instance": "hanzod-engine",
+        "kind": "local_ai",
+        "state": if ready { "ready" } else { "limited" },
+        "shared": false,
+    });
+    if !ids.is_empty() {
+        p["models"] = json!(ids);
+    }
+    p
 }
 
 /// Load the PKCS#8 Ed25519 keypair at `path`, generating and writing one (0600)
@@ -224,10 +350,10 @@ pub fn zap(bearer: Option<&str>, id: &str) -> String {
     }
 }
 
-/// One signed heartbeat, with no providers: the daemon advertises capacity
-/// through its own surfaces. Answers the HTTP status and body; a 404 means the row
-/// is gone and the caller links again, a 410 that the key was revoked and the
-/// caller stops.
+/// One signed heartbeat reporting `providers`. Answers the HTTP status and body; a
+/// 404 means the row is gone and the caller links again, a 410 that the key was
+/// revoked and the caller stops.
+#[allow(clippy::too_many_arguments)]
 pub fn beat(
     api: &str,
     bearer: Option<&str>,
@@ -235,6 +361,7 @@ pub fn beat(
     id: &str,
     version: &str,
     zap: &str,
+    providers: &[Value],
     busy: i32,
     post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
 ) -> Result<(u16, Value), String> {
@@ -242,7 +369,7 @@ pub fn beat(
         "at": rfc3339_now(),
         "version": version,
         "zap": zap,
-        "providers": [],
+        "providers": providers,
         "busy": busy,
     })
     .to_string();
@@ -338,6 +465,11 @@ mod tests {
         .unwrap();
         assert_eq!(linked, "tgt_abc");
         let zap = zap(Some("tok"), &linked);
+        let served = [
+            json!({"id": "zen-nano", "loaded": true}),
+            json!({"id": "zen-pro-draft", "is_drafter": true}),
+        ];
+        let providers = [local_ai(&served, false)];
         let (code, _) = beat(
             "https://api.example",
             Some("tok"),
@@ -345,6 +477,7 @@ mod tests {
             &linked,
             "0.6.3",
             &zap,
+            &providers,
             0,
             &post,
         )
@@ -375,7 +508,200 @@ mod tests {
         let mut keys: Vec<_> = d.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["at", "busy", "providers", "version", "zap"]);
-        assert_eq!(d["providers"], json!([]));
+        // The engine is the one provider: `local_ai`, its served models, no drafter,
+        // ready because a model is loaded.
+        assert_eq!(
+            d["providers"],
+            json!([{
+                "provider": "hanzod",
+                "instance": "hanzod-engine",
+                "kind": "local_ai",
+                "state": "ready",
+                "shared": false,
+                "models": ["zen-nano"],
+            }])
+        );
         assert_eq!(d["zap"], zap.as_str());
+    }
+
+    #[test]
+    fn local_ai_reports_what_the_cloud_takes() {
+        let long = "m".repeat(MAX_MODEL_ID + 1);
+        let mut served = vec![
+            json!({"id": "zen-pro", "loaded": false}),
+            json!({"id": "zen-nano", "loaded": true}),
+            json!({"id": "zen-pro-draft", "is_drafter": true}),
+            json!({"id": " zen-nano "}),
+            json!({"id": " "}),
+            json!({"id": "bad\u{7}id"}),
+            json!({"id": long}),
+            json!({"id": "m".repeat(MAX_MODEL_ID)}),
+            json!({"object": "model"}),
+        ];
+        let p = local_ai(&served, false);
+        assert_eq!(p["kind"], "local_ai");
+        assert_eq!(
+            p["models"],
+            json!(["zen-nano", "zen-pro", "m".repeat(MAX_MODEL_ID)]),
+            "loaded first, trimmed, once each; no drafter, blank, control or over-long id"
+        );
+        assert!(p.get("plan").is_none(), "{p}");
+
+        // At most 128 ids, and the cap never drops a loaded one.
+        served = (0..MAX_MODELS + 10)
+            .map(|i| json!({"id": format!("model-{i}")}))
+            .collect();
+        served.push(json!({"id": "serving", "loaded": true}));
+        let p = local_ai(&served, false);
+        let ids = p["models"].as_array().unwrap();
+        assert_eq!(ids.len(), MAX_MODELS);
+        assert_eq!(ids[0], "serving");
+        assert_eq!(ids[1], "model-0");
+    }
+
+    #[test]
+    fn local_ai_is_ready_only_when_something_serves() {
+        let on_disk = [json!({"id": "zen-pro", "loaded": false, "source": "local"})];
+        let state = |models: &[Value], live: bool| local_ai(models, live)["state"].clone();
+        // Weights on disk with nothing running: not a dispatch target.
+        assert_eq!(state(&on_disk, false), "limited");
+        assert_eq!(state(&[], false), "limited");
+        // The engine running or set to autostart.
+        assert_eq!(state(&on_disk, true), "ready");
+        // A loaded model, or a model a running runtime serves.
+        assert_eq!(state(&[json!({"id": "a", "loaded": true})], false), "ready");
+        assert_eq!(
+            state(&[json!({"id": "a", "loaded": false, "source": "runtime:ollama"})], false),
+            "ready"
+        );
+        // Limited still names what it has.
+        assert_eq!(local_ai(&on_disk, false)["models"], json!(["zen-pro"]));
+    }
+
+    #[test]
+    fn settle_forgets_a_gone_link_and_keeps_an_answered_one() {
+        let link = |id: &str| Linked {
+            id: id.into(),
+            key: "k1".into(),
+        };
+        let prev = || Some(link("dev_a"));
+        // A beat that was answered keeps the link it went under.
+        assert_eq!(settle(prev(), Ok((200, link("dev_b")))), Some(link("dev_b")));
+        assert_eq!(settle(None, Ok((401, link("dev_b")))), Some(link("dev_b")));
+        // 404 or 410, from the beat or the link, forgets it.
+        for code in [404, 410] {
+            assert_eq!(settle(prev(), Ok((code, link("dev_a")))), None);
+            assert_eq!(settle(prev(), Err(Some(code))), None);
+        }
+        // A refused link that is not 404 or 410, or no answer at all, changes nothing.
+        assert_eq!(settle(prev(), Err(Some(500))), prev());
+        assert_eq!(settle(prev(), Err(None)), prev());
+        assert_eq!(settle(None, Err(None)), None);
+    }
+
+    #[test]
+    fn a_link_is_kept_beside_its_key_and_named_only_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("hanzod.json");
+        let key = dir.path().join("source-key.ed25519");
+        std::fs::write(&cfg, r#"{"engine": {"model": "zen7"}, "mesh": {"secret": "s"}}"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // No key on disk: nothing is named, and none is made.
+        assert_eq!(fingerprint_at(&key), None);
+        assert!(!key.exists());
+
+        let kp = load_or_create_keypair(&key).unwrap();
+        let linked = Linked {
+            id: "dev_a".into(),
+            key: fingerprint(&kp),
+        };
+        save(&cfg, Some(&linked)).unwrap();
+        assert_eq!(saved(&cfg), Some(linked.clone()));
+        assert_eq!(advertised(&cfg, &key), Some(linked.clone()));
+        // Every other setting, and the file's mode, survive the write.
+        let doc = crate::engine::config_at(&cfg);
+        assert_eq!(doc["engine"]["model"], "zen7");
+        assert_eq!(doc["mesh"]["secret"], "s");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // A replaced key: the kept id is no longer named.
+        std::fs::remove_file(&key).unwrap();
+        load_or_create_keypair(&key).unwrap();
+        assert_eq!(saved(&cfg), Some(linked));
+        assert_eq!(advertised(&cfg, &key), None);
+
+        // Forgetting clears both fields.
+        save(&cfg, None).unwrap();
+        assert_eq!(saved(&cfg), None);
+        assert_eq!(crate::engine::config_at(&cfg)["engine"]["model"], "zen7");
+    }
+
+    #[test]
+    fn a_settings_file_that_does_not_parse_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("hanzod.json");
+        let link = Linked {
+            id: "dev_a".into(),
+            key: "k".into(),
+        };
+        for bad in [r#"{"engine": {"model": "zen7"},"#, "[]"] {
+            std::fs::write(&cfg, bad).unwrap();
+            let err = save(&cfg, Some(&link)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{bad}");
+            assert_eq!(std::fs::read_to_string(&cfg).unwrap(), bad);
+        }
+        // Absent or empty is a new document.
+        std::fs::write(&cfg, "\n").unwrap();
+        save(&cfg, Some(&link)).unwrap();
+        assert_eq!(saved(&cfg), Some(link.clone()));
+        std::fs::remove_file(&cfg).unwrap();
+        save(&cfg, Some(&link)).unwrap();
+        assert_eq!(saved(&cfg), Some(link));
+    }
+
+    #[test]
+    fn writers_of_one_settings_file_keep_every_field_and_leave_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("hanzod.json");
+        // Many writers at once, each its own section (as the mesh, the worker, the
+        // engine and the link are): none drops another's field.
+        std::thread::scope(|s| {
+            for w in 0..8 {
+                let cfg = &cfg;
+                s.spawn(move || {
+                    for n in 0..25 {
+                        let section = format!("w{w}");
+                        crate::engine::persist_at(cfg, &section, &[("n", json!(n))]).unwrap();
+                    }
+                });
+            }
+        });
+        let doc = crate::engine::config_at(&cfg);
+        for w in 0..8 {
+            assert_eq!(doc[format!("w{w}")]["n"], 24, "{doc}");
+        }
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != "hanzod.json")
+            .collect();
+        assert!(left.is_empty(), "temporaries left: {left:?}");
+        // A new document is its owner's alone from the first byte.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }
