@@ -24,24 +24,27 @@ pub fn tokens() -> Option<(Identity, TokenSet)> {
     Some((id, t))
 }
 
+/// The claims of a JWT, unverified: labels for this machine's own credential,
+/// never an authorization decision (the cloud verifies every token it is sent).
+fn payload(token: &str) -> Option<serde_json::Value> {
+    use base64::Engine;
+    let p = token.split('.').nth(1)?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(p.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice(&b).ok()
+}
+
 /// `exp` of a JWT, unverified: a label for "is it spent", never a decision.
 pub fn expiry(access_token: &str) -> Option<i64> {
-    use base64::Engine;
-    let p = access_token.split('.').nth(1)?;
-    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok()?;
-    serde_json::from_slice::<serde_json::Value>(&b).ok()?.get("exp")?.as_i64()
+    payload(access_token)?.get("exp")?.as_i64()
 }
 
 /// Extract `(owner, name)` claims from a JWT payload (used only to identify this
 /// machine's configured `HANZO_TOKEN_COMMAND` credential; HTTP callers are still
 /// cryptographically verified by `auth::Verifier`).
 pub fn jwt_identity(access_token: &str) -> Option<Identity> {
-    use base64::Engine;
-    let p = access_token.split('.').nth(1)?;
-    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(p.trim_end_matches('='))
-        .ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
+    let v = payload(access_token)?;
     let owner = v.get("owner")?.as_str()?.trim();
     let name = v.get("name")?.as_str()?.trim();
     if owner.is_empty() || name.is_empty() {
@@ -62,20 +65,51 @@ pub fn effective_identity() -> Option<Identity> {
 /// Check whether a JWT is a fleet worker `client_credentials` token (`*/hanzo-grid`),
 /// which is scoped to `/v1/workflow` + `/v1/mcp` and rejected by `/v1/responses` (`401 audience`).
 pub fn is_worker_only_jwt(token: &str) -> bool {
-    use base64::Engine;
-    let Some(p) = token.split('.').nth(1) else {
-        return false;
-    };
-    let Ok(b) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('='))
-    else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) else {
+    let Some(v) = payload(token) else {
         return false;
     };
     let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("");
     let sub = v.get("sub").and_then(|s| s.as_str()).unwrap_or("");
     name == "hanzo-grid" || sub.ends_with("/hanzo-grid")
+}
+
+/// Whether a JWT is an application's `client_credentials` token: IAM stamps
+/// `type: application` on it, the claim the cloud reads to mark the caller an
+/// application rather than a person.
+pub fn is_application_jwt(token: &str) -> bool {
+    payload(token)
+        .and_then(|v| v.get("type")?.as_str().map(|t| t == "application"))
+        .unwrap_or(false)
+}
+
+/// The configured `HANZO_TOKEN_COMMAND`, when it is set and not blank.
+pub fn token_command() -> Option<String> {
+    std::env::var("HANZO_TOKEN_COMMAND")
+        .ok()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+}
+
+/// The token `cmd` prints: the credential a host configured with a token command
+/// links and beats with (the org's application token on a fleet node). It is kept
+/// until it nears expiry, so a heartbeat does not run the command each time.
+/// `None` when the command fails or prints nothing.
+pub fn command_token(cmd: &str) -> Option<String> {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = last
+        .as_deref()
+        .is_some_and(|t| expiry(t).is_some_and(|exp| exp > now + 30));
+    if !fresh {
+        let out = run_token_shell(cmd).filter(|o| o.status.success())?;
+        let tok = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        *last = (!tok.is_empty()).then_some(tok);
+    }
+    last.clone()
 }
 
 fn run_token_shell(cmd_str: &str) -> Option<std::process::Output> {
