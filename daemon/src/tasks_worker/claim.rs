@@ -592,55 +592,65 @@ impl TasksWorker {
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
         let auth = format!("Bearer {token}");
-        match outcome {
-            Ok(result_val) => {
-                self.metrics.jobs_completed.fetch_add(1, Ordering::Relaxed);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = http_json_post(
-                        &api,
-                        &auth,
-                        &format!(
-                            "{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/complete"
-                        ),
-                        &json!({ "result": result_val, "identity": wid }),
+        let (path, payload, bridge_reason, succeeded) = match outcome {
+            Ok(result_val) => (
+                format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/complete"),
+                json!({ "result": result_val, "identity": wid }),
+                "completed via linked hanzod activity".to_string(),
+                true,
+            ),
+            Err(cause) => (
+                format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/fail"),
+                json!({ "cause": cause, "identity": wid }),
+                format!("activity failed: {cause}"),
+                false,
+            ),
+        };
+        let api_term = api.clone();
+        let auth_term = auth.clone();
+        let delivered = tokio::task::spawn_blocking(move || {
+            post_terminal_with_retry(
+                &api,
+                &auth,
+                &path,
+                &payload,
+                TERMINAL_DELIVERY_ATTEMPTS,
+                TERMINAL_DELIVERY_BASE_BACKOFF,
+            )
+        })
+        .await
+        .map_err(|e| format!("terminal delivery task failed: {e}"))?;
+        if let Err(e) = delivered {
+            eprintln!(
+                "hanzod tasks_worker: terminal result delivery failed (leaving lease recoverable): {e}"
+            );
+            return Err(e);
+        }
+        if succeeded {
+            self.metrics.jobs_completed.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.metrics.jobs_failed.fetch_add(1, Ordering::Relaxed);
+        }
+        if let (Some(bwf), Some(brun)) = (bridge_wf, bridge_run) {
+            let term_path = format!(
+                "{ENGINE_API}/namespaces/{JOBS_NS}/workflows/{bwf}/terminate?runId={brun}"
+            );
+            let term_body = json!({ "reason": bridge_reason, "identity": wid });
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = post_terminal_with_retry(
+                    &api_term,
+                    &auth_term,
+                    &term_path,
+                    &term_body,
+                    TERMINAL_DELIVERY_ATTEMPTS,
+                    TERMINAL_DELIVERY_BASE_BACKOFF,
+                ) {
+                    eprintln!(
+                        "hanzod tasks_worker: failed to terminate bridged workflow {bwf}/{brun}: {e}"
                     );
-                    if let (Some(bwf), Some(brun)) = (bridge_wf, bridge_run) {
-                        let _ = http_json_post(
-                            &api,
-                            &auth,
-                            &format!(
-                                "{ENGINE_API}/namespaces/{JOBS_NS}/workflows/{bwf}/terminate?runId={brun}"
-                            ),
-                            &json!({ "reason": "completed via linked hanzod activity", "identity": wid }),
-                        );
-                    }
-                })
-                .await;
-            }
-            Err(cause) => {
-                self.metrics.jobs_failed.fetch_add(1, Ordering::Relaxed);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = http_json_post(
-                        &api,
-                        &auth,
-                        &format!(
-                            "{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/fail"
-                        ),
-                        &json!({ "cause": cause, "identity": wid }),
-                    );
-                    if let (Some(bwf), Some(brun)) = (bridge_wf, bridge_run) {
-                        let _ = http_json_post(
-                            &api,
-                            &auth,
-                            &format!(
-                                "{ENGINE_API}/namespaces/{JOBS_NS}/workflows/{bwf}/terminate?runId={brun}"
-                            ),
-                            &json!({ "reason": format!("activity failed: {cause}"), "identity": wid }),
-                        );
-                    }
-                })
-                .await;
-            }
+                }
+            })
+            .await;
         }
         Ok(true)
     }
@@ -993,4 +1003,299 @@ pub(crate) fn safe_id(v: &str) -> bool {
         && v.len() <= 128
         && !v.contains("..")
         && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+const TERMINAL_DELIVERY_ATTEMPTS: usize = 4;
+const TERMINAL_DELIVERY_BASE_BACKOFF: Duration = Duration::from_millis(250);
+
+fn is_idempotent_terminal_ack(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("activity terminal") || lower.contains("already completed") || lower.contains("already terminal")
+}
+
+fn is_retryable_delivery_error(err: &str) -> bool {
+    if let Some(rest) = err.strip_prefix("HTTP ") {
+        if let Some(code_str) = rest.split_whitespace().next() {
+            if let Ok(code) = code_str.parse::<u16>() {
+                return code == 408 || code == 429 || code >= 500;
+            }
+        }
+    }
+    true
+}
+
+fn post_terminal_with_retry(
+    api: &str,
+    auth: &str,
+    path: &str,
+    body: &Value,
+    max_attempts: usize,
+    base_backoff: Duration,
+) -> Result<(), String> {
+    let attempts = max_attempts.max(1);
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        match http_json_post(api, auth, path, body) {
+            Ok(_) => return Ok(()),
+            Err(e) if is_idempotent_terminal_ack(&e) => return Ok(()),
+            Err(e) => {
+                let retryable = is_retryable_delivery_error(&e);
+                last_err = e;
+                if !retryable || attempt + 1 >= attempts {
+                    break;
+                }
+                let shift = (attempt as u32).min(4);
+                std::thread::sleep(base_backoff.saturating_mul(1u32 << shift));
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn deliver_terminal_outcome(
+    api: &str,
+    auth: &str,
+    wf_id: &str,
+    run_id: &str,
+    wid: &str,
+    outcome: Result<Value, String>,
+    bridge_wf: Option<&str>,
+    bridge_run: Option<&str>,
+    metrics: &super::WorkerMetrics,
+    max_attempts: usize,
+    base_backoff: Duration,
+) -> Result<(), String> {
+    let (path, payload, bridge_reason, succeeded) = match outcome {
+        Ok(result_val) => (
+            format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/complete"),
+            json!({ "result": result_val, "identity": wid }),
+            "completed via linked hanzod activity".to_string(),
+            true,
+        ),
+        Err(cause) => (
+            format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/fail"),
+            json!({ "cause": cause, "identity": wid }),
+            format!("activity failed: {cause}"),
+            false,
+        ),
+    };
+
+    // Persist the terminal activity result BEFORE counting completion or
+    // terminating any bridged workflow. If persistence fails, leave metrics
+    // unchanged and the bridged workflow intact so the work remains recoverable.
+    post_terminal_with_retry(api, auth, &path, &payload, max_attempts, base_backoff)?;
+
+    if succeeded {
+        metrics.jobs_completed.fetch_add(1, Ordering::Relaxed);
+    } else {
+        metrics.jobs_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    if let (Some(bwf), Some(brun)) = (bridge_wf, bridge_run) {
+        let term_path =
+            format!("{ENGINE_API}/namespaces/{JOBS_NS}/workflows/{bwf}/terminate?runId={brun}");
+        let term_body = json!({ "reason": bridge_reason, "identity": wid });
+        if let Err(e) =
+            post_terminal_with_retry(api, auth, &term_path, &term_body, max_attempts, base_backoff)
+        {
+            eprintln!("hanzod tasks_worker: failed to terminate bridged workflow {bwf}/{brun}: {e}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    fn spawn_scripted_server(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen.clone();
+        let handle = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                            for line in hdrs.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if req_buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf);
+                if let Some(first_line) = req.lines().next() {
+                    seen_bg.lock().unwrap().push(first_line.to_string());
+                }
+                let reason = match status {
+                    200 => "OK",
+                    409 => "Conflict",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        (format!("http://{addr}"), seen, handle)
+    }
+
+    #[test]
+    fn terminal_delivery_retries_transient_error_then_counts_and_terminates_bridge() {
+        let (api, seen, handle) = spawn_scripted_server(vec![
+            (503, r#"{"error":"transient"}"#),
+            (200, r#"{"ok":true}"#),
+            (200, r#"{"terminated":true}"#),
+        ]);
+        let metrics = super::super::WorkerMetrics::default();
+        let res = deliver_terminal_outcome(
+            &api,
+            "Bearer tok",
+            "wf-1",
+            "run-1",
+            "worker-1",
+            Ok(json!({"answer": 42})),
+            Some("bridge-wf"),
+            Some("bridge-run"),
+            &metrics,
+            3,
+            Duration::from_millis(5),
+        );
+        handle.join().unwrap();
+        assert!(res.is_ok(), "expected retry to succeed: {res:?}");
+        assert_eq!(metrics.jobs_completed.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.jobs_failed.load(Ordering::Relaxed), 0);
+        let paths = seen.lock().unwrap();
+        assert_eq!(paths.len(), 3);
+        assert!(paths[0].contains("/activities/wf-1/run-1/complete"));
+        assert!(paths[1].contains("/activities/wf-1/run-1/complete"));
+        assert!(paths[2].contains("/workflows/bridge-wf/terminate?runId=bridge-run"));
+    }
+
+    #[test]
+    fn terminal_delivery_failure_does_not_count_or_terminate_bridge() {
+        let (api, seen, handle) = spawn_scripted_server(vec![
+            (503, r#"{"error":"down"}"#),
+            (503, r#"{"error":"down"}"#),
+        ]);
+        let metrics = super::super::WorkerMetrics::default();
+        let res = deliver_terminal_outcome(
+            &api,
+            "Bearer tok",
+            "wf-2",
+            "run-2",
+            "worker-1",
+            Ok(json!({"ok": true})),
+            Some("bridge-wf"),
+            Some("bridge-run"),
+            &metrics,
+            2,
+            Duration::from_millis(5),
+        );
+        handle.join().unwrap();
+        assert!(res.is_err(), "persistent 503 must return Err");
+        assert_eq!(
+            metrics.jobs_completed.load(Ordering::Relaxed),
+            0,
+            "must not count completion when persistence failed"
+        );
+        let paths = seen.lock().unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(
+            paths.iter().all(|p| !p.contains("/terminate")),
+            "must not terminate bridged workflow when completion write failed: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_delivery_treats_already_terminal_as_idempotent_ack() {
+        let (api, seen, handle) = spawn_scripted_server(vec![
+            (409, r#"{"error":"activity terminal"}"#),
+            (200, r#"{"terminated":true}"#),
+        ]);
+        let metrics = super::super::WorkerMetrics::default();
+        let res = deliver_terminal_outcome(
+            &api,
+            "Bearer tok",
+            "wf-3",
+            "run-3",
+            "worker-1",
+            Ok(json!({"ok": true})),
+            Some("bridge-wf"),
+            Some("bridge-run"),
+            &metrics,
+            3,
+            Duration::from_millis(5),
+        );
+        handle.join().unwrap();
+        assert!(res.is_ok(), "idempotent already-terminal must succeed: {res:?}");
+        assert_eq!(metrics.jobs_completed.load(Ordering::Relaxed), 1);
+        let paths = seen.lock().unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[1].contains("/workflows/bridge-wf/terminate?runId=bridge-run"));
+    }
+
+    #[test]
+    fn terminal_fail_delivery_does_not_count_or_terminate_on_error() {
+        let (api, seen, handle) = spawn_scripted_server(vec![
+            (503, r#"{"error":"unavailable"}"#),
+            (503, r#"{"error":"unavailable"}"#),
+        ]);
+        let metrics = super::super::WorkerMetrics::default();
+        let res = deliver_terminal_outcome(
+            &api,
+            "Bearer tok",
+            "wf-4",
+            "run-4",
+            "worker-1",
+            Err("boom".to_string()),
+            Some("bridge-wf"),
+            Some("bridge-run"),
+            &metrics,
+            2,
+            Duration::from_millis(5),
+        );
+        handle.join().unwrap();
+        assert!(res.is_err());
+        assert_eq!(metrics.jobs_failed.load(Ordering::Relaxed), 0);
+        let paths = seen.lock().unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|p| p.contains("/fail") && !p.contains("/terminate")));
+    }
 }
