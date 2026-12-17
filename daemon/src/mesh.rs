@@ -444,7 +444,9 @@ pub struct NodeCard {
     pub node_id: String,
     pub hostname: String,
     /// This host's `/v1/devices` record id, once linked; absent from a peer that
-    /// predates it or has not linked.
+    /// predates it or has not linked. Display only: the card's auth tag covers
+    /// node_id, mesh_addr, seq and timestamp, not this field, so it is never a
+    /// join or trust key.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub device_id: String,
     pub datacenter: String,

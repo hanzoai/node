@@ -43,7 +43,7 @@ use crate::zap::{Request, Response};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -386,6 +386,16 @@ impl Engine {
     /// True if an operator explicitly unloaded the engine for maintenance/upgrade.
     pub fn is_maintenance_paused(&self) -> bool {
         self.maintenance_paused.load(Ordering::Acquire)
+    }
+
+    /// Whether this engine serves now or is set to start: `hanzo-engine` running, or
+    /// `engine.autostart` on and not paused for maintenance.
+    pub fn live(&self) -> bool {
+        let autostart = config()
+            .pointer("/engine/autostart")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.port().is_some() || self.autostart_should_run(autostart)
     }
 
     /// True when the resident autostart supervisor is allowed to (re)start `hanzo-engine`.
@@ -1664,7 +1674,10 @@ impl Engine {
     /// The models `GET /v1/ai/models` lists: on disk, served by the engine, and served by
     /// any running local runtime, one entry per id.
     pub async fn models(&self) -> Vec<Value> {
-        let mut models = local_models::discover();
+        // The disk scan blocks; keep it off the runtime's workers.
+        let mut models = tokio::task::spawn_blocking(local_models::discover)
+            .await
+            .unwrap_or_default();
         let active = self.active_model_id();
         let native_port = self.port();
 
@@ -2909,8 +2922,18 @@ pub fn is_streamed_inference(method: &str, path: &str) -> bool {
     )
 }
 
+/// `hanzod.json`, hanzod's own settings document.
+pub(crate) fn config_path() -> PathBuf {
+    paths::data().join("hanzod.json")
+}
+
 pub(crate) fn config() -> Value {
-    std::fs::read(paths::data().join("hanzod.json"))
+    config_at(&config_path())
+}
+
+/// The settings document at `path`; empty when it is absent or does not parse.
+pub(crate) fn config_at(path: &Path) -> Value {
+    std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
@@ -2924,24 +2947,48 @@ fn http_addr() -> String {
         .unwrap_or_else(|| paths::HTTP_ADDR.into())
 }
 
-/// Sets `<section>.<key>` in `hanzod.json`, written whole and renamed into place.
+/// Sets `<section>.<key>` in `hanzod.json`.
 pub(crate) fn persist_field(section: &str, key: &str, val: Value) -> io::Result<()> {
-    let path = paths::data().join("hanzod.json");
-    let mut cfg = config();
-    if !cfg.is_object() {
-        cfg = json!({});
-    }
-    if !cfg.get(section).is_some_and(|v| v.is_object()) {
+    persist_at(&config_path(), section, &[(key, val)])
+}
+
+/// Sets `<section>.<key>` for each of `fields` in the settings document at `path`,
+/// written whole and renamed into place with the file's mode kept. A document that
+/// exists and is not a JSON object is refused, never replaced, so one bad edit does
+/// not cost every other setting; an empty one counts as `{}`.
+pub(crate) fn persist_at(path: &Path, section: &str, fields: &[(&str, Value)]) -> io::Result<()> {
+    let mut cfg = match std::fs::read(path) {
+        Ok(b) if b.iter().all(u8::is_ascii_whitespace) => json!({}),
+        Ok(b) => match serde_json::from_slice::<Value>(&b) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} is not a JSON object; left as it is", path.display()),
+                ))
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e),
+    };
+    if !cfg.get(section).is_some_and(Value::is_object) {
         cfg[section] = json!({});
     }
-    cfg[section][key] = val;
+    for (key, val) in fields {
+        cfg[section][*key] = val.clone();
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = path.with_extension("json.tmp");
-    std::fs::create_dir_all(paths::data())?;
     std::fs::write(
         &tmp,
         serde_json::to_vec_pretty(&cfg).map_err(io::Error::other)?,
     )?;
-    std::fs::rename(&tmp, &path)
+    if let Ok(meta) = std::fs::metadata(path) {
+        std::fs::set_permissions(&tmp, meta.permissions())?;
+    }
+    std::fs::rename(&tmp, path)
 }
 
 pub fn extract_model_from_body(body: &[u8]) -> Option<String> {
