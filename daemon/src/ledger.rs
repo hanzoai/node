@@ -21,13 +21,31 @@ impl Ledger {
 
     /// Record `action` by `who` on `what`. Returns the ledger id.
     pub fn record(&self, who: &str, action: &str, what: &str) -> u64 {
+        self.record_with(who, action, what, json!({}))
+    }
+
+    /// Record `action` by `who` on `what` with the fields of `detail` beside it
+    /// (who owns the usage, who pays, how much). A field of `detail` never
+    /// replaces `id`, `at`, `who`, `action` or `what`.
+    pub fn record_with(&self, who: &str, action: &str, what: &str, detail: serde_json::Value) -> u64 {
         let mut next = self.next.lock().unwrap();
         let id = *next;
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let line = json!({ "id": id, "at": at, "who": who, "action": action, "what": what }).to_string();
+        let mut entry = serde_json::Map::new();
+        if let serde_json::Value::Object(fields) = detail {
+            entry.extend(fields);
+        }
+        entry.extend([
+            ("id".to_string(), json!(id)),
+            ("at".to_string(), json!(at)),
+            ("who".to_string(), json!(who)),
+            ("action".to_string(), json!(action)),
+            ("what".to_string(), json!(what)),
+        ]);
+        let line = serde_json::Value::Object(entry).to_string();
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -58,5 +76,18 @@ mod tests {
         assert_eq!(l.record("hanzo/z", "spawn", "cloud"), 1);
         assert_eq!(l.record("hanzo/z", "spawn", "dev"), 2);
         assert_eq!(Ledger::open(p).record("hanzo/z", "stop", "dev"), 3);
+    }
+
+    #[test]
+    fn detail_rides_beside_the_entry_and_never_replaces_it() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ledger");
+        let l = Ledger::open(p.clone());
+        l.record_with("hanzo/z", "vm.exec", "u-1", json!({ "owner": "sub-1", "payer": "hanzo", "who": "forged", "id": 99 }));
+        let line: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&p).unwrap().lines().next().unwrap()).unwrap();
+        assert_eq!(line["owner"], "sub-1");
+        assert_eq!(line["payer"], "hanzo");
+        assert_eq!(line["who"], "hanzo/z");
+        assert_eq!(line["id"], 1);
     }
 }

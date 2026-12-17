@@ -470,7 +470,7 @@ pub fn reserve_job(job_id: &str, bytes: usize, headroom_bytes: usize) -> io::Res
     )
 }
 
-fn reserve_job_at(
+pub(crate) fn reserve_job_at(
     ledger_path: PathBuf,
     job_id: &str,
     bytes: usize,

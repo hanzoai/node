@@ -40,6 +40,9 @@ struct Claims {
     #[serde(default)]
     sub: String,
     aud: Option<Aud>,
+    /// The client the token was issued to.
+    #[serde(default)]
+    azp: String,
     #[serde(default, rename = "tokenType")]
     token_type: String,
     #[serde(default, rename = "type")]
@@ -61,6 +64,8 @@ pub struct Principal {
     pub name: String,
     pub sub: String,
     pub aud: Vec<String>,
+    /// The IAM client the token was issued to; empty when it names none.
+    pub azp: String,
     /// `access-token` or `id-token`.
     pub token_type: String,
     /// The identity class: empty for a person, `application` for a machine.
@@ -172,6 +177,7 @@ fn principal(c: Claims) -> Result<Principal, String> {
         name,
         sub: c.sub,
         aud,
+        azp: c.azp,
         token_type: c.token_type,
         class: c.class,
         scope: c.scope,
@@ -213,13 +219,14 @@ mod tests {
     #[test]
     fn a_token_states_who_the_person_is_and_what_it_is() {
         let p = principal(claims(
-            r#"{"owner":"lux","name":"alice","sub":"u-1","aud":["hanzo-cli"],"tokenType":"access-token",
+            r#"{"owner":"lux","name":"alice","sub":"u-1","aud":["hanzo-cli"],"azp":"hanzo-cli","tokenType":"access-token",
                 "scope":"openid","orgs":[{"org":"acme","role":"admin"},{"org":"zoo"}]}"#,
         ))
         .unwrap();
         assert_eq!(p.label(), "lux/alice");
         assert_eq!(p.sub, "u-1");
         assert_eq!(p.aud, ["hanzo-cli"]);
+        assert_eq!(p.azp, "hanzo-cli");
         assert_eq!(p.token_type, "access-token");
         assert_eq!(p.class, "");
         assert!(!p.imp);
