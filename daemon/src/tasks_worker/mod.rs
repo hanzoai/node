@@ -952,35 +952,22 @@ impl TasksWorker {
     }
 }
 
+/// Keeps the worker's settings in `hanzod.json` `tasks_worker`, beside any other
+/// key there; `org` is null when none is set, which reads as unset.
 fn persist_worker_config(cfg: &WorkerConfig) -> std::io::Result<()> {
-    let path = paths::data().join("hanzod.json");
-    let mut doc: Value = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_else(|| json!({}));
-    if !doc.is_object() {
-        doc = json!({});
-    }
-    let mut tw_obj = json!({
-        "enabled": cfg.enabled,
-        "cloud_api": cfg.cloud_api,
-        "worker_id": cfg.worker_id,
-        "when_idle_only": cfg.when_idle_only,
-        "targeted_only": cfg.targeted_only,
-        "max_gpu_util_pct": cfg.max_gpu_util_pct,
-    });
-    if let Some(ref org) = cfg.org {
-        tw_obj["org"] = json!(org);
-    }
-    doc["tasks_worker"] = tw_obj;
-    std::fs::create_dir_all(paths::data())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?,
-    )?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::engine::persist_at(
+        &crate::engine::config_path(),
+        "tasks_worker",
+        &[
+            ("enabled", json!(cfg.enabled)),
+            ("cloud_api", json!(cfg.cloud_api)),
+            ("worker_id", json!(cfg.worker_id)),
+            ("when_idle_only", json!(cfg.when_idle_only)),
+            ("targeted_only", json!(cfg.targeted_only)),
+            ("max_gpu_util_pct", json!(cfg.max_gpu_util_pct)),
+            ("org", json!(cfg.org)),
+        ],
+    )
 }
 
 pub(super) fn floors(cfg: &WorkerConfig) -> crate::admit::Floors {

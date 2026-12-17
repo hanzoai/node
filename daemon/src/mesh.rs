@@ -996,20 +996,8 @@ impl MeshFabric {
         let all: Vec<String> = seeds.iter().cloned().collect();
         drop(seeds);
         if persist {
-            let path = paths::data().join("hanzod.json");
-            let mut root: Value = std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_else(|| json!({}));
-            if let Some(obj) = root.as_object_mut() {
-                let mesh_obj = obj.entry("mesh").or_insert_with(|| json!({}));
-                if let Some(m) = mesh_obj.as_object_mut() {
-                    m.insert("peers".into(), json!(all));
-                }
-            }
-            if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
-                let _ = std::fs::create_dir_all(paths::data());
-                let _ = std::fs::write(path, bytes);
+            if let Err(e) = crate::engine::persist_field("mesh", "peers", json!(all)) {
+                eprintln!("hanzod mesh: keeping seed peers in hanzod.json: {e}");
             }
         }
         self.wake.notify_waiters();

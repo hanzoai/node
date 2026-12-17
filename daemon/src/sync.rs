@@ -330,6 +330,10 @@ pub struct ComputeHeartbeatState {
     /// other key links again first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_key: Option<String>,
+    /// The status `POST /v1/devices` last refused the link with, if the last
+    /// heartbeat got no further than the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_refused: Option<u16>,
     pub last_heartbeat_unix: Option<u64>,
     pub last_status_code: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -450,6 +454,11 @@ impl SyncCore {
     /// Whether the cloud revoked this host's device key (a 410).
     pub fn revoked(&self) -> bool {
         self.state.lock().unwrap().compute.revoked
+    }
+
+    /// The status the last heartbeat's link was refused with, if it was.
+    fn link_refused(&self) -> Option<u16> {
+        self.state.lock().unwrap().compute.link_refused
     }
 
     pub fn config(&self) -> SyncConfig {
@@ -684,6 +693,7 @@ impl SyncCore {
 
         let post = |u: &str, b: &Value, t: Option<&str>| post_heartbeat(u, b, t);
         let prev = self.state.lock().unwrap().compute.linked();
+        let gone = std::cell::Cell::new(false);
         let outcome: Result<(u16, Value, Linked), (Option<u16>, String)> = (|| {
             let token = token.as_deref().ok_or((
                 None,
@@ -695,39 +705,49 @@ impl SyncCore {
                 .ok_or((None, "no config directory for the machine key".to_string()))?;
             let kp = crate::machine::load_or_create_keypair(path).map_err(|e| (None, e))?;
             let key = crate::machine::fingerprint(&kp);
-            // An id is good only with the key that linked it: a replaced key links again.
-            let id = match prev.as_ref().filter(|l| l.key == key) {
-                Some(l) => l.id.clone(),
-                None => crate::machine::link(
+            let beat = |id: &str| {
+                crate::machine::beat(
                     &api,
                     Some(token),
                     &kp,
-                    &crate::machine::host_name(),
+                    id,
                     version,
+                    &crate::machine::zap(Some(token), id),
+                    providers,
+                    0,
                     &post,
-                )?,
+                )
+                .map_err(|e| (None, e))
             };
-            let zap = crate::machine::zap(Some(token), &id);
-            let (code, body) = crate::machine::beat(
+            // An id is good only with the key that linked it: a replaced key links again.
+            if let Some(held) = prev.as_ref().filter(|l| l.key == key) {
+                let (code, body) = beat(&held.id)?;
+                if code != 404 {
+                    return Ok((code, body, held.clone()));
+                }
+                // The row is gone: deleted, or the bearer now names another owner or
+                // org. Link and beat again now, not a cycle later.
+                gone.set(true);
+            }
+            let id = crate::machine::link(
                 &api,
                 Some(token),
                 &kp,
-                &id,
+                &crate::machine::host_name(),
                 version,
-                &zap,
-                providers,
-                0,
                 &post,
-            )
-            .map_err(|e| (None, e))?;
+            )?;
+            let (code, body) = beat(&id)?;
             Ok((code, body, Linked { id, key }))
         })();
 
-        // A link made under another key than the one on disk is not this host's,
-        // whatever was answered. 404 (the row is gone) or 410 (the key was
-        // revoked), from the link or the beat, forgets the link; no answer leaves it.
+        // A link made under another key than the one on disk, or whose row a beat
+        // found gone, is not this host's, whatever was answered after. 404 (the row
+        // is gone) or 410 (the key was revoked), from the link or the beat, forgets
+        // the link; no answer leaves it.
         let on_disk = self.key.as_deref().and_then(crate::machine::fingerprint_at);
-        let prev = prev.filter(|l| on_disk.as_deref() == Some(l.key.as_str()));
+        let prev =
+            prev.filter(|l| !gone.get() && on_disk.as_deref() == Some(l.key.as_str()));
         let next = crate::machine::settle(
             prev,
             match &outcome {
@@ -777,6 +797,7 @@ impl SyncCore {
                 st.registered = (200..300).contains(&code);
                 st.last_status_code = Some(code);
                 st.revoked = code == 410;
+                st.link_refused = None;
                 st.last_error = if st.registered {
                     None
                 } else if st.revoked {
@@ -797,6 +818,8 @@ impl SyncCore {
                 st.registered = false;
                 st.last_status_code = code;
                 st.revoked = code == Some(410);
+                // Only the link answers an error with a status; a beat's answer is Ok.
+                st.link_refused = code;
                 st.last_error = Some(e.clone());
                 Err(e)
             }
@@ -839,32 +862,28 @@ impl SyncCore {
                 let base_secs = cfg.heartbeat_interval_secs.max(10);
                 let mut sleep_secs = base_secs;
                 if cfg.compute_mining {
-                    let status = core_hb
-                        .heartbeat()
-                        .await
-                        .ok()
-                        .and_then(|v| v.get("status").and_then(Value::as_u64))
-                        .map(|n| n as u16);
-
+                    let beaten = core_hb.heartbeat().await.is_ok();
                     if core_hb.revoked() {
                         eprintln!("hanzod sync: {}", revoked_error());
                         break;
                     }
-                    if let Some(code) = status {
-                        if is_unsupported_heartbeat_status(code) {
-                            if !unsupported_logged {
-                                unsupported_logged = true;
-                                eprintln!(
-                                    "hanzod sync: {}/v1/devices heartbeat returned HTTP {code} (unsupported); backing off to {}s",
-                                    cfg.cloud_api.trim_end_matches('/'),
-                                    UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
-                                );
-                            }
-                        } else if (200..300).contains(&code) {
-                            unsupported_logged = false;
+                    // Only a cloud whose link route is missing backs off; a beat's
+                    // 404 was linked and beaten again inside the heartbeat.
+                    let refused = core_hb.link_refused();
+                    if refused.is_some_and(is_unsupported_heartbeat_status) {
+                        if !unsupported_logged {
+                            unsupported_logged = true;
+                            eprintln!(
+                                "hanzod sync: {}/v1/devices link returned HTTP {} (unsupported); backing off to {}s",
+                                cfg.cloud_api.trim_end_matches('/'),
+                                refused.unwrap_or_default(),
+                                UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
+                            );
                         }
-                        sleep_secs = next_heartbeat_sleep_secs(base_secs, Some(code));
+                    } else if beaten {
+                        unsupported_logged = false;
                     }
+                    sleep_secs = next_heartbeat_sleep_secs(base_secs, refused);
                 }
                 let mut remaining = sleep_secs;
                 while remaining > 0 && !core_hb.is_stopped() {
@@ -1220,9 +1239,11 @@ fn is_unsupported_heartbeat_status(status: u16) -> bool {
     matches!(status, 404 | 405 | 501)
 }
 
-fn next_heartbeat_sleep_secs(base_interval_secs: u64, status: Option<u16>) -> u64 {
+/// The wait before the next heartbeat: the base interval, or the 1 h backoff when
+/// the link route answered `link_refused` as missing (404, 405, 501).
+fn next_heartbeat_sleep_secs(base_interval_secs: u64, link_refused: Option<u16>) -> u64 {
     let base = base_interval_secs.max(10);
-    if status.is_some_and(is_unsupported_heartbeat_status) {
+    if link_refused.is_some_and(is_unsupported_heartbeat_status) {
         base.max(UNSUPPORTED_HEARTBEAT_BACKOFF_SECS)
     } else {
         base
@@ -1321,24 +1342,40 @@ mod tests {
     }
 
     /// A cloud answering one request per entry of `replies` (status, JSON body), in
-    /// order. Joining it gives the request lines it was sent.
+    /// order; status 0 hangs up unanswered. Joining it gives the request lines it was
+    /// sent; a request that does
+    /// not come within 5 s ends it, so the caller's count assertion fails rather
+    /// than the test hanging.
     fn cloud(replies: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
-            replies
-                .into_iter()
-                .map(|(code, body)| {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    let raw = read_request(&mut stream);
-                    let resp = format!(
-                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    raw.lines().next().unwrap_or_default().to_string()
-                })
-                .collect()
+            let mut sent = Vec::new();
+            for (code, body) in replies {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(_) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(_) => return sent,
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                let raw = read_request(&mut stream);
+                sent.push(raw.lines().next().unwrap_or_default().to_string());
+                if code == 0 {
+                    continue; // hang up without an answer
+                }
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            sent
         });
         (api, handle)
     }
@@ -1501,7 +1538,7 @@ mod tests {
         let (core, dir) = test_core();
         let key = dir.path().join("source-key.ed25519");
         let tok = || Some("tok".to_string());
-        let beat = |replies: Vec<(u16, &'static str)>| {
+        let beat = |core: &SyncCore, replies: Vec<(u16, &'static str)>| {
             let (api, sent) = cloud(replies);
             core.config.lock().unwrap().cloud_api = api;
             let out = core.beat_with(tok(), &[]);
@@ -1515,48 +1552,80 @@ mod tests {
             (Some(l.clone()), Some(l), id.to_string())
         };
         let none = (None, None, String::new());
+        let waits = |core: &SyncCore| next_heartbeat_sleep_secs(30, core.link_refused());
 
         // Linked and beaten: the id is held in state, on disk and on the card.
-        let (out, sent) = beat(vec![(201, r#"{"id":"dev_a"}"#), (200, "{}")]);
+        let (out, sent) = beat(&core, vec![(201, r#"{"id":"dev_a"}"#), (200, "{}")]);
         assert!(out.unwrap()["registered"].as_bool().unwrap());
+        assert_eq!(sent.len(), 2, "{sent:?}");
         assert!(sent[0].starts_with("POST /v1/devices "), "{sent:?}");
         assert!(sent[1].starts_with("POST /v1/devices/dev_a/heartbeat "), "{sent:?}");
         assert_eq!(held(&core), linked("dev_a"));
 
+        // The held id is beaten without linking.
+        let (out, sent) = beat(&core, vec![(200, "{}")]);
+        assert_eq!(out.unwrap()["status"], 200);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/devices/dev_a/heartbeat "), "{sent:?}");
+
         // A restart names it from the start while the key is the one that linked it,
         // and never under another key.
-        let restarted = core_at(dir.path(), &key);
-        assert_eq!(held(&restarted), linked("dev_a"));
         let other = dir.path().join("other.ed25519");
         crate::machine::load_or_create_keypair(&other).unwrap();
         let rekeyed = core_at(dir.path(), &other);
         assert_eq!(rekeyed.mesh.self_card().device_id, "");
         assert_eq!(rekeyed.state.lock().unwrap().compute.linked(), None);
-
-        // The held id is beaten without linking; a 404 beat forgets it everywhere.
-        let (out, sent) = beat(vec![(404, "{}")]);
-        assert_eq!(out.unwrap()["status"], 404);
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].starts_with("POST /v1/devices/dev_a/heartbeat "), "{sent:?}");
-        assert_eq!(held(&core), none);
-
-        // The next beat links again.
-        let (_, sent) = beat(vec![(201, r#"{"id":"dev_a"}"#), (200, "{}")]);
-        assert_eq!(sent.len(), 2);
+        let core = core_at(dir.path(), &key);
         assert_eq!(held(&core), linked("dev_a"));
 
+        // The restarted host beats its kept id first. That row is gone (deleted while
+        // it was down, or another owner signed in): the same heartbeat links and beats
+        // under the new id, and the next one comes at the usual interval.
+        let (out, sent) = beat(
+            &core,
+            vec![(404, "{}"), (201, r#"{"id":"dev_c"}"#), (200, "{}")],
+        );
+        assert!(out.unwrap()["registered"].as_bool().unwrap());
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/devices/dev_a/heartbeat "), "{sent:?}");
+        assert!(sent[1].starts_with("POST /v1/devices "), "{sent:?}");
+        assert!(sent[2].starts_with("POST /v1/devices/dev_c/heartbeat "), "{sent:?}");
+        assert_eq!(held(&core), linked("dev_c"));
+        assert_eq!(waits(&core), 30);
+
+        // A gone row whose link gets no answer is forgotten all the same, and is not
+        // a reason to back off.
+        let (out, sent) = beat(&core, vec![(404, "{}"), (0, "")]);
+        assert!(out.is_err());
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(held(&core), none);
+        assert_eq!(waits(&core), 30);
+
+        // Only a link route the cloud does not have backs off for the hour.
+        let (out, sent) = beat(&core, vec![(404, "{}")]);
+        assert!(out.unwrap_err().contains("HTTP 404"));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/devices "), "{sent:?}");
+        assert_eq!(held(&core), none);
+        assert_eq!(waits(&core), UNSUPPORTED_HEARTBEAT_BACKOFF_SECS);
+
         // A replaced key links again before it beats, and its record is kept.
+        let (_, sent) = beat(&core, vec![(201, r#"{"id":"dev_a"}"#), (200, "{}")]);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(held(&core), linked("dev_a"));
+        assert_eq!(waits(&core), 30);
         std::fs::remove_file(&key).unwrap();
-        let (_, sent) = beat(vec![(201, r#"{"id":"dev_b"}"#), (200, "{}")]);
+        let (_, sent) = beat(&core, vec![(201, r#"{"id":"dev_b"}"#), (200, "{}")]);
+        assert_eq!(sent.len(), 2, "{sent:?}");
         assert!(sent[0].starts_with("POST /v1/devices "), "{sent:?}");
         assert!(sent[1].starts_with("POST /v1/devices/dev_b/heartbeat "), "{sent:?}");
         assert_eq!(held(&core), linked("dev_b"));
 
         // A link answering 410 forgets the link everywhere and stops the host.
         std::fs::remove_file(&key).unwrap();
-        let (out, sent) = beat(vec![(410, "{}")]);
+        let (out, sent) = beat(&core, vec![(410, "{}")]);
         assert!(out.unwrap_err().contains("HTTP 410"));
-        assert_eq!(sent.len(), 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(held(&core), none);
         assert!(core.revoked());
     }

@@ -2952,11 +2952,20 @@ pub(crate) fn persist_field(section: &str, key: &str, val: Value) -> io::Result<
     persist_at(&config_path(), section, &[(key, val)])
 }
 
-/// Sets `<section>.<key>` for each of `fields` in the settings document at `path`,
-/// written whole and renamed into place with the file's mode kept. A document that
-/// exists and is not a JSON object is refused, never replaced, so one bad edit does
-/// not cost every other setting; an empty one counts as `{}`.
+/// Serializes this process's read-modify-write of settings documents, so two
+/// writers never drop each other's field.
+static PERSIST: StdMutex<()> = StdMutex::new(());
+/// Numbers each temporary file, so no two writes share one.
+static PERSIST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Sets `<section>.<key>` for each of `fields` in the settings document at `path`:
+/// written whole to a temporary file created with the document's mode (`0600` for
+/// a new one), then renamed into place, so a reader sees the old document or the
+/// new one, never a part. A document that exists and is not a JSON object is
+/// refused, never replaced, so one bad edit does not cost every other setting; an
+/// empty one counts as `{}`.
 pub(crate) fn persist_at(path: &Path, section: &str, fields: &[(&str, Value)]) -> io::Result<()> {
+    let _held = PERSIST.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = match std::fs::read(path) {
         Ok(b) if b.iter().all(u8::is_ascii_whitespace) => json!({}),
         Ok(b) => match serde_json::from_slice::<Value>(&b) {
@@ -2980,15 +2989,44 @@ pub(crate) fn persist_at(path: &Path, section: &str, fields: &[(&str, Value)]) -
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec_pretty(&cfg).map_err(io::Error::other)?,
-    )?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        std::fs::set_permissions(&tmp, meta.permissions())?;
+    let bytes = serde_json::to_vec_pretty(&cfg).map_err(io::Error::other)?;
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        PERSIST_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = write_with_mode(&tmp, &bytes, std::fs::metadata(path).ok())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
+    written
+}
+
+/// Writes `bytes` to a file at `path` that holds the permissions of `like` (`0600`
+/// when there is none) from its creation, before any byte is in it.
+fn write_with_mode(path: &Path, bytes: &[u8], like: Option<std::fs::Metadata>) -> io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = like.map_or(0o600, |m| m.permissions().mode() & 0o7777);
+        opts.mode(mode);
+        mode
+    };
+    #[cfg(not(unix))]
+    let _ = like;
+    let mut f = opts.open(path)?;
+    // The umask may have narrowed the mode at creation; set it exactly, still empty.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 pub fn extract_model_from_body(body: &[u8]) -> Option<String> {

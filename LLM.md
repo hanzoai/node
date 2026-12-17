@@ -179,8 +179,14 @@ toggles the base `gpu`.
 is kept in `hanzod.json` as `device.id` beside `device.key`, the hex SHA-256 of the public key that
 linked it. An id is used, and named on the mesh card as `device_id`, only while the key on disk has
 that fingerprint; a replaced key links again first. A 404 or 410 from the link or the beat clears
-both fields and the card; a 410 also stops the beats until restart. `hanzod.json` is never replaced
-when it exists but does not parse.
+both fields and the card; a 410 also stops the beats until restart. A kept id whose beat answers 404
+(row deleted while down, another owner or org signed in) links and beats again in the same
+heartbeat; only a 404/405/501 from the link route itself backs off for the hour.
+
+Every writer of `hanzod.json` (engine, mesh peers, tasks worker, device link) goes through
+`engine::persist_at`: one in-process lock, a unique temporary created with the file's mode (`0600`
+when new) before any byte is written, then a rename. A file that exists but does not parse is never
+replaced.
 
 The card's `device_id` is display only. The card's auth tag covers node_id, mesh_addr, seq and
 timestamp, not this field, so a peer can claim any id: never join, authorize or route on it. The

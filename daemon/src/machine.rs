@@ -668,4 +668,40 @@ mod tests {
         save(&cfg, Some(&link)).unwrap();
         assert_eq!(saved(&cfg), Some(link));
     }
+
+    #[test]
+    fn writers_of_one_settings_file_keep_every_field_and_leave_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("hanzod.json");
+        // Many writers at once, each its own section (as the mesh, the worker, the
+        // engine and the link are): none drops another's field.
+        std::thread::scope(|s| {
+            for w in 0..8 {
+                let cfg = &cfg;
+                s.spawn(move || {
+                    for n in 0..25 {
+                        let section = format!("w{w}");
+                        crate::engine::persist_at(cfg, &section, &[("n", json!(n))]).unwrap();
+                    }
+                });
+            }
+        });
+        let doc = crate::engine::config_at(&cfg);
+        for w in 0..8 {
+            assert_eq!(doc[format!("w{w}")]["n"], 24, "{doc}");
+        }
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != "hanzod.json")
+            .collect();
+        assert!(left.is_empty(), "temporaries left: {left:?}");
+        // A new document is its owner's alone from the first byte.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
 }
