@@ -70,6 +70,8 @@ jobs:
           git config --file "$cfg" --add url.https://github.com/.insteadOf ssh://git@github.com/
           git config --file "$cfg" --add url.https://github.com/.insteadOf git@github.com:
           cargo test --release --locked -p hanzod --bin hanzod research::tests
+          cargo test --release --locked -p hanzod --bin hanzod vm_manager::tests
+          cargo test --release --locked -p hanzod --bin hanzod auth::tests
           cargo test --release --locked -p hanzod --lib ha::
 
       - name: Select build matrix

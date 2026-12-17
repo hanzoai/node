@@ -878,7 +878,19 @@ async fn run_process_bounded(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(ProcessRunError::Spawn)?;
+    let mut child = {
+        let mut attempts = 0u8;
+        loop {
+            match cmd.spawn() {
+                Ok(c) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(10 * attempts as u64)).await;
+                }
+                Err(e) => return Err(ProcessRunError::Spawn(e)),
+            }
+        }
+    };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 

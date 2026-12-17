@@ -486,6 +486,19 @@ impl DiskLock {
     }
 }
 
+#[cfg(unix)]
+impl Drop for DiskLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // Explicitly unlock the open file description before closing so a
+        // concurrent fork()-before-execve() in another thread cannot hold the
+        // flock across the drop boundary and trigger spurious 409s.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 #[cfg(not(unix))]
 impl DiskLock {
     fn acquire(_: &Path) -> io::Result<DiskLock> {
@@ -1554,6 +1567,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("disk.lock");
         let first = DiskLock::acquire(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let flags = unsafe { libc::fcntl(first.file.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0 && (flags & libc::FD_CLOEXEC) != 0, "disk.lock fd must carry FD_CLOEXEC");
+        }
         assert_eq!(DiskLock::acquire(&path).err().unwrap().kind(), io::ErrorKind::WouldBlock);
 
         // A child started while the lock is held does not keep it.

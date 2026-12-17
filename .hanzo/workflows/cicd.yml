@@ -42,6 +42,8 @@ jobs:
           . .hanzo/scripts/cargo-env.sh
           # Compilation alone proves neither the research security boundary nor the HA proxy invariants.
           cargo test --release --locked -p hanzod --bin hanzod research::tests
+          cargo test --release --locked -p hanzod --bin hanzod vm_manager::tests
+          cargo test --release --locked -p hanzod --bin hanzod auth::tests
           cargo test --release --locked -p hanzod --lib ha::
 
   build:
