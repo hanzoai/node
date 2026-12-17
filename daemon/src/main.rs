@@ -66,6 +66,7 @@ mod tasks_worker;
 mod team;
 mod tee;
 mod tray;
+mod vm_manager;
 mod worker;
 
 use std::process::ExitCode;
@@ -460,6 +461,7 @@ async fn run() -> std::io::Result<()> {
             prefix: "/v1/k3s",
             name: "k3s",
         }),
+        vm_manager::VmManager::new(ledger.clone()),
         engine.clone(),
         Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
         Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),

@@ -55,6 +55,7 @@ mod table;
 mod tasks_worker;
 mod team;
 mod tee;
+mod vm_manager;
 mod worker;
 
 use std::ffi::{CStr, CString};
@@ -528,6 +529,7 @@ mod route_conformance_tests {
                 prefix: "/v1/k3s",
                 name: "k3s",
             }),
+            vm_manager::VmManager::new(ledger.clone()),
             engine.clone(),
             Arc::new(catalog::Catalog::new(engine, ledger.clone())),
             Arc::new(profiles::Profiles::new(tmp.path().join("profiles"))),

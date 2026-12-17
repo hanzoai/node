@@ -268,6 +268,7 @@ impl Daemon {
                     | "/v1/sync"
                     | "/v1/sync/status"
                     | "/v1/sync/health"
+                    | "/v1/vm/health"
             );
         let who = if local_apps {
             me::effective_identity().map(|id| me::label(&id)).unwrap_or_default()
