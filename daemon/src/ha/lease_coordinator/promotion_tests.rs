@@ -23,6 +23,7 @@ pub(crate) struct Eng {
     pub(crate) fail_promote: bool,
     pub(crate) promotes: Vec<u64>,
     pub(crate) demotes: Vec<u64>,
+    pub(crate) demote_follows: Vec<Option<String>>,
     pub(crate) keepalives: Vec<u64>,
     /// Dead-man: when set, the engine stops being writable at this instant
     /// unless a keepalive or promote moves it.
@@ -105,6 +106,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                         e.primary = false;
                         e.fenced_epoch = e.fenced_epoch.max(epoch);
                         e.demotes.push(epoch);
+                        e.demote_follows.push(body["follow"].as_str().map(String::from));
                         (200, "{}".into())
                     } else if line.starts_with("POST /keepalive") {
                         if epoch < e.fenced_epoch || epoch > e.promoted_epoch {
@@ -255,10 +257,15 @@ async fn failover_promotes_the_best_placed_member_exactly_once() {
     let e = t.b.eng.lock().unwrap().clone();
     assert!(e.primary && e.fenced_epoch == 6 && e.promotes == vec![6]);
     assert!(!t.c.eng.lock().unwrap().primary, "exactly one writable engine");
-    // c now follows the new lease and stays fenced.
+    // c now follows the new lease and stays fenced, receiving b's address as follow.
     let d = t.c.elector.reconcile(&t.store, late + s(1)).await;
     assert_eq!(d.outcome, Outcome::Follower);
     assert!(t.c.eng.lock().unwrap().promotes.is_empty());
+    assert_eq!(
+        t.c.eng.lock().unwrap().demote_follows.last().cloned(),
+        Some(Some("192.0.2.2:5432".to_string())),
+        "follower demote must repoint to newly promoted primary"
+    );
 }
 
 #[tokio::test]
@@ -310,6 +317,11 @@ async fn an_old_primary_is_demoted_when_it_meets_a_newer_lease() {
     let e = t.a.eng.lock().unwrap().clone();
     assert!(!e.primary, "the stale primary was fenced");
     assert_eq!(e.fenced_epoch, 6);
+    assert_eq!(
+        e.demote_follows.last().cloned(),
+        Some(Some("192.0.2.2:5432".to_string())),
+        "stale primary demote must carry winning primary follow addr"
+    );
     // And it cannot be promoted back at its old epoch.
     let hook = t.a.elector.hook().unwrap();
     assert_eq!(hook.promote("pg", 5, "a", CANONICAL_PG_WRITER_KEY).await, Err(crate::ha::promoter::HookError::Stale));
@@ -328,6 +340,11 @@ async fn a_promote_refused_for_a_stale_epoch_rolls_back() {
     let e = t.b.eng.lock().unwrap().clone();
     assert!(!e.primary && e.promotes.is_empty());
     assert!(e.demotes.contains(&6), "rolled back");
+    assert_eq!(
+        e.demote_follows.last().cloned(),
+        Some(None),
+        "pure rollback fence must not pass follow"
+    );
 }
 
 #[tokio::test]

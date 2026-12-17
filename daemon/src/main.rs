@@ -329,6 +329,14 @@ async fn queue_worker() -> std::io::Result<()> {
 
 async fn ha_serve_only() -> std::io::Result<()> {
     let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
+    let ha_hooks = ha::hooks::spawn_from_env(&|k| std::env::var(k).ok())
+        .await
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("hanzod ha hooks: {e}"),
+            )
+        })?;
     let ha_sub = ha::Ha::new(ledger);
     let _ = ha_sub.ensure_running().await?;
     let _sup = ha_sub.spawn_supervisor();
@@ -346,6 +354,9 @@ async fn ha_serve_only() -> std::io::Result<()> {
         let _ = tokio::signal::ctrl_c().await;
     }
     ha_sub.stop_embedded().await;
+    for h in ha_hooks {
+        h.shutdown().await;
+    }
     Ok(())
 }
 
@@ -499,6 +510,14 @@ async fn run() -> std::io::Result<()> {
         ));
     }
     let _ = table_cell.set(table.clone());
+    let ha_hooks = ha::hooks::spawn_from_env(&|k| std::env::var(k).ok())
+        .await
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("hanzod ha hooks: {e}"),
+            )
+        })?;
     let _ha_handle = ha_sub.spawn_supervisor();
     let _worker_handle = tasks_worker.spawn();
     let target_runner = gen_runner::maybe_spawn_target_runner();
@@ -594,6 +613,9 @@ async fn run() -> std::io::Result<()> {
     chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
         ha_sub.stop_embedded().await;
+        for h in ha_hooks {
+            h.shutdown().await;
+        }
         table.stop_all().await;
         engine.unload().await;
         if let Some(ec) = embedded_chain {

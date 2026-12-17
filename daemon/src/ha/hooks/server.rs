@@ -3,7 +3,7 @@
 
 //! Loopback HTTP surface for one hook: bearer-authenticated, JSON, bounded.
 
-use super::pg::PgSessions;
+use super::pg::{PgRewindConfig, PgSessions};
 use super::{Api, Call, Fence, Hook, HookError, KvBackend, PgBackend};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 const MAX_BODY: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
@@ -29,7 +30,9 @@ impl HookConfig {
     /// (`http://127.0.0.1:9732`); a hook is declared only when it is set.
     pub fn from_env(domain: &'static str, get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
         let dom = domain.to_uppercase();
-        let Some(url) = get(&format!("HANZO_HA_{dom}_HOOK_URL")) else { return Ok(None) };
+        let Some(url) = get(&format!("HANZO_HA_{dom}_HOOK_URL")).filter(|v| !v.trim().is_empty()) else {
+            return Ok(None);
+        };
         let hostport = url.trim().trim_start_matches("http://").trim_end_matches('/');
         let bind: SocketAddr = hostport.parse().map_err(|e| format!("HANZO_HA_{dom}_HOOK_URL: {e}"))?;
         if !bind.ip().is_loopback() {
@@ -57,12 +60,54 @@ impl HookConfig {
             }
             "pg" => {
                 let file = get("HANZO_HA_PG_CONNINFO_FILE").ok_or("HANZO_HA_PG_CONNINFO_FILE is required")?;
-                let sync = get("HANZO_HA_PG_SYNC_NAMES").unwrap_or_else(|| "ANY 1 (*)".into());
+                let sync = get("HANZO_HA_PG_SYNC_NAMES")
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "ANY 1 (*)".into());
+                let rewind = PgRewindConfig::from_env(get)?;
                 let sql = PgSessions { conninfo_file: PathBuf::from(file), timeout: Duration::from_secs(10) };
-                Ok(Arc::new(Hook::new(&self.node, fence, PgBackend::new(sql, sync, get("HANZO_HA_PG_FOLLOW_CONNINFO")))))
+                Ok(Arc::new(Hook::new(
+                    &self.node,
+                    fence,
+                    PgBackend::new(sql, sync, get("HANZO_HA_PG_FOLLOW_CONNINFO")).with_rewind(rewind),
+                )))
             }
             d => Err(format!("no hook for domain {d} (HANZO_HA_{dom}_HOOK_URL)")),
         }
+    }
+}
+
+/// Handle to a running loopback HA hook server + its dead-man watchdog.
+/// Dropping or calling [`Self::shutdown`] cleanly terminates both tasks.
+pub struct HookHandle {
+    domain: &'static str,
+    addr: SocketAddr,
+    stop: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+impl HookHandle {
+    #[allow(dead_code)]
+    pub fn domain(&self) -> &'static str {
+        self.domain
+    }
+
+    #[allow(dead_code)]
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub async fn shutdown(mut self) {
+        let _ = self.stop.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+    }
+}
+
+impl Drop for HookHandle {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
     }
 }
 
@@ -75,39 +120,83 @@ pub async fn serve(cfg: HookConfig, api: Arc<dyn Api>) -> std::io::Result<()> {
 
 /// Declare and start every hook the environment names (`HANZO_HA_{KV,PG}_HOOK_URL`).
 /// A hook that cannot be built or initialised is an error, not a silent skip.
-pub async fn spawn_from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<tokio::task::JoinHandle<std::io::Result<()>>>, String> {
+pub async fn spawn_from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<HookHandle>, String> {
     let mut out = Vec::new();
     for dom in ["pg", "kv"] {
         let Some(cfg) = HookConfig::from_env(dom, get)? else { continue };
         let api = cfg.build(get)?;
         api.init().await.map_err(|e| format!("{dom} hook init: {}", e.message()))?;
         let l = TcpListener::bind(cfg.bind).await.map_err(|e| format!("{dom} hook bind {}: {e}", cfg.bind))?;
-        out.push(tokio::spawn(serve_on(l, cfg, api)));
+        let addr = l.local_addr().map_err(|e| format!("{dom} hook addr: {e}"))?;
+        let (stop, rx) = watch::channel(false);
+        eprintln!("hanzod ha hook: serving {dom} on {addr}");
+        let task = tokio::spawn(serve_until(l, cfg, api, rx));
+        out.push(HookHandle { domain: dom, addr, stop, task: Some(task) });
     }
     Ok(out)
 }
 
 pub(crate) async fn serve_on(l: TcpListener, cfg: HookConfig, api: Arc<dyn Api>) -> std::io::Result<()> {
+    let (_tx, rx) = watch::channel(false);
+    serve_until(l, cfg, api, rx).await
+}
+
+pub(crate) async fn serve_until(
+    l: TcpListener,
+    cfg: HookConfig,
+    api: Arc<dyn Api>,
+    mut stop: watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let cfg = Arc::new(cfg);
     // The dead-man switch: an engine whose keepalives stopped fences itself.
     let wd = api.clone();
-    tokio::spawn(async move {
+    let mut wd_stop = stop.clone();
+    let wd_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
-            tick.tick().await;
-            let _ = wd.watchdog().await;
+            if *wd_stop.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = wd_stop.changed() => {
+                    if *wd_stop.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    let _ = wd.watchdog().await;
+                }
+            }
         }
     });
-    loop {
-        let (s, peer) = l.accept().await?;
-        if !peer.ip().is_loopback() {
-            continue;
+    let res = loop {
+        if *stop.borrow() {
+            break Ok(());
         }
-        let (api, cfg) = (api.clone(), cfg.clone());
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(IO_TIMEOUT, handle(s, &cfg, api.as_ref())).await;
-        });
-    }
+        tokio::select! {
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    break Ok(());
+                }
+            }
+            accepted = l.accept() => {
+                let (s, peer) = match accepted {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
+                let (api, cfg) = (api.clone(), cfg.clone());
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(IO_TIMEOUT, handle(s, &cfg, api.as_ref())).await;
+                });
+            }
+        }
+    };
+    wd_task.abort();
+    let _ = wd_task.await;
+    res
 }
 
 async fn handle(s: TcpStream, cfg: &HookConfig, api: &dyn Api) -> std::io::Result<()> {
@@ -262,5 +351,51 @@ mod tests {
             ("HANZO_HA_KV_FENCE_FILE", "/var/f"),
         ]);
         assert_eq!(HookConfig::from_env("kv", &ok).unwrap().unwrap().bind.port(), 9732);
+    }
+
+    #[tokio::test]
+    async fn spawn_from_env_is_noop_when_disabled_and_shuts_down_cleanly_when_enabled() {
+        // Disabled: no hook env vars -> no-op.
+        let empty = |_: &str| None;
+        assert!(spawn_from_env(&empty).await.unwrap().is_empty());
+
+        // Blank URL is also treated as disabled.
+        let blank = |k: &str| (k == "HANZO_HA_PG_HOOK_URL").then(|| "   ".to_string());
+        assert!(spawn_from_env(&blank).await.unwrap().is_empty());
+
+        // Enabled: starts KV hook on an ephemeral loopback port, serves requests, then shuts down cleanly.
+        let d = tempfile::tempdir().unwrap();
+        let tok = d.path().join("tok");
+        let fence = d.path().join("fence");
+        std::fs::write(&tok, "hook-tok\n").unwrap();
+        let (kv_addr, st) = kvt::fake(true, 42).await;
+        let url = "http://127.0.0.1:0".to_string();
+        let tok_s = tok.to_string_lossy().into_owned();
+        let fence_s = fence.to_string_lossy().into_owned();
+        let get = move |k: &str| match k {
+            "HANZO_HA_KV_HOOK_URL" => Some(url.clone()),
+            "HANZO_HA_KV_HOOK_TOKEN_FILE" => Some(tok_s.clone()),
+            "HANZO_HA_NODE_ID" => Some("evo".into()),
+            "HANZO_HA_KV_FENCE_FILE" => Some(fence_s.clone()),
+            "HANZO_HA_KV_ADDR" => Some(kv_addr.clone()),
+            _ => None,
+        };
+
+        let mut handles = spawn_from_env(&get).await.unwrap();
+        assert_eq!(handles.len(), 1);
+        let h = handles.remove(0);
+        assert_eq!(h.domain(), "kv");
+        let addr = h.addr();
+        assert!(addr.ip().is_loopback() && addr.port() > 0);
+        // Init fenced the primary KV on startup.
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
+
+        let (code, pos) = http(addr, "GET", "/position", Some("hook-tok"), "").await;
+        assert_eq!(code, 200);
+        assert_eq!(pos["position"].as_u64(), Some(42));
+
+        // Clean shutdown closes the listener.
+        h.shutdown().await;
+        assert!(TcpStream::connect(addr).await.is_err());
     }
 }
