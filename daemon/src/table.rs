@@ -4,6 +4,7 @@
 //! and stops once it has been idle for its own interval. Nothing runs until a
 //! frame needs it; an idle daemon holds a table and a listener, no timers.
 
+use crate::auth::Principal;
 use crate::zap::{Request, Response};
 use std::future::Future;
 use std::io;
@@ -28,6 +29,16 @@ pub enum Reply {
     Frames(mpsc::Receiver<Vec<u8>>),
 }
 
+/// What stands behind a request.
+pub enum Standing<'a> {
+    /// A bearer the issuer's keys verified.
+    Token(&'a Principal),
+    /// The machine's own socket: mode 0600, served only to this uid, no bearer.
+    Socket,
+    /// An unauthenticated loopback probe.
+    Open,
+}
+
 pub trait Subsystem: Send + Sync {
     fn name(&self) -> &'static str;
     /// The route prefix it owns, e.g. `/v1/dev`. Matches whole path segments.
@@ -45,6 +56,16 @@ pub trait Subsystem: Send + Sync {
     /// Answer one request. `who` is the verified caller (`owner/name`) or, on the
     /// socket, the machine's own active identity.
     fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>>;
+    /// Answer one request knowing what stands behind it. A subsystem that decides
+    /// on more than the `owner/name` label overrides this; the rest take `frame`.
+    fn frame_for<'a>(
+        &'a self,
+        who: &'a str,
+        _standing: Standing<'a>,
+        req: Request,
+    ) -> Fut<'a, io::Result<Reply>> {
+        self.frame(who, req)
+    }
     /// Take over a whole stream (a Dev session). `first` is the envelope already read.
     fn stream<'a>(&'a self, _first: Vec<u8>, _conn: Conn) -> Fut<'a, io::Result<()>> {
         Box::pin(async { Err(io::Error::new(io::ErrorKind::Unsupported, "no streams here")) })

@@ -14,6 +14,7 @@ pub mod cluster;
 pub mod etcd_proto;
 pub mod hooks;
 pub mod keeper_adapter;
+pub mod keeper_server;
 pub mod kine;
 pub mod lease_coordinator;
 pub mod promoter;
@@ -26,6 +27,8 @@ pub mod zap;
 
 use crate::ha::backend::{BackendKind, BackendStatus, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend};
+use crate::ha::keeper_adapter::KeeperAdapter;
+use crate::ha::keeper_server::{KeeperServer, KeeperServerHandle};
 use crate::ha::kine::{KineAdapter, KineServerHandle};
 use crate::ha::lease_coordinator::{LeaseCoordinatorConfig, LeaseCoordinatorHandle};
 use crate::ha::state_ledger::StateLedger;
@@ -53,6 +56,10 @@ pub struct HaConfig {
     pub node_id: String,
     pub listen_addr: String,
     pub metrics_addr: String,
+    /// Optional LP-0400 ZooKeeper / ClickHouse Keeper TCP listener address
+    /// (e.g. `0.0.0.0:9181` or shadow `127.0.0.1:9182`), served directly over
+    /// the same shared Quasar `StorageBackend` (zero NuRaft, zero 2nd committee).
+    pub keeper_listen: Option<String>,
     pub data_dir: PathBuf,
     pub quasar_listen: String,
     pub quasar_advertise: String,
@@ -173,6 +180,7 @@ impl HaConfig {
                 "config_error": cfg.config_error,
                 "node_id": cfg.node_id,
                 "endpoint": cfg.client_endpoint(),
+                "keeper_listen": cfg.keeper_listen,
                 "sync_writes": cfg.client_endpoint().contains("sync=true"),
                 "writer_domains": domains,
             }),
@@ -314,6 +322,12 @@ impl HaConfig {
         )
         .unwrap_or_else(|| "127.0.0.1:2381".to_string());
 
+        let keeper_listen = str_opt(
+            &["HANZO_HA_KEEPER_LISTEN", "HANZO_KEEPER_LISTEN"],
+            "keeper_listen",
+        )
+        .filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"));
+
         let data_dir = str_opt(&["HANZO_HA_DATA_DIR"], "data_dir")
             .map(PathBuf::from)
             .unwrap_or_else(|| paths::data().join("ha"));
@@ -421,6 +435,7 @@ impl HaConfig {
             node_id,
             listen_addr,
             metrics_addr,
+            keeper_listen,
             data_dir,
             quasar_listen,
             quasar_advertise,
@@ -494,6 +509,7 @@ impl Drop for DedicatedHaRuntime {
 struct RunningHa {
     backend: Arc<dyn StorageBackend>,
     server: KineServerHandle,
+    keeper_server: Option<KeeperServerHandle>,
     lease_coord: Option<Arc<LeaseCoordinatorHandle>>,
     #[allow(dead_code)]
     ha_handle: tokio::runtime::Handle,
@@ -509,6 +525,7 @@ pub struct Ha {
     mode: StdMutex<String>,
     last_error: StdMutex<Option<String>>,
     backend_ref: StdMutex<Option<Arc<dyn StorageBackend>>>,
+    keeper_ref: StdMutex<Option<(SocketAddr, Arc<KeeperAdapter>)>>,
     coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
     runtime: AsyncMutex<Option<RunningHa>>,
 }
@@ -539,6 +556,7 @@ impl Ha {
             mode: StdMutex::new(initial_mode.to_string()),
             last_error: StdMutex::new(config_error),
             backend_ref: StdMutex::new(None),
+            keeper_ref: StdMutex::new(None),
             coord_ref: StdMutex::new(None),
             runtime: AsyncMutex::new(None),
         })
@@ -620,8 +638,16 @@ impl Ha {
         let ha_handle = ha_rt.handle().clone();
         let listen_addr = self.cfg.listen_addr.clone();
         let metrics_addr = self.cfg.metrics_addr.clone();
+        let keeper_listen = self.cfg.keeper_listen.clone();
 
-        let boot_res: Result<(Arc<dyn StorageBackend>, KineServerHandle), String> = ha_handle
+        let boot_res: Result<
+            (
+                Arc<dyn StorageBackend>,
+                KineServerHandle,
+                Option<KeeperServerHandle>,
+            ),
+            String,
+        > = ha_handle
             .spawn(async move {
                 let quasar = QuasarBackend::open(qcfg).await.map_err(|e| e.to_string())?;
                 let backend: Arc<dyn StorageBackend> = Arc::new(quasar);
@@ -637,14 +663,34 @@ impl Ha {
                         return Err(e);
                     }
                 };
-                Ok((backend, server))
+                let keeper_server = if let Some(kaddr) = keeper_listen {
+                    let kadapter = match KeeperAdapter::start(Arc::clone(&backend)).await {
+                        Ok(k) => k,
+                        Err(e) => {
+                            server.stop().await;
+                            backend.stop().await;
+                            return Err(format!("lp0400 keeper adapter: {e}"));
+                        }
+                    };
+                    match KeeperServer::serve(kadapter, &kaddr).await {
+                        Ok(kh) => Some(kh),
+                        Err(e) => {
+                            server.stop().await;
+                            backend.stop().await;
+                            return Err(format!("lp0400 keeper server: {e}"));
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((backend, server, keeper_server))
             })
             .await
             .map_err(|e| format!("ha boot join: {e}"))
             .and_then(|r| r);
 
-        let (backend, server) = match boot_res {
-            Ok(pair) => pair,
+        let (backend, server, keeper_server) = match boot_res {
+            Ok(triple) => triple,
             Err(msg) => {
                 let _ = tokio::task::spawn_blocking(move || {
                     ha_rt.shutdown_timeout(Duration::from_secs(1));
@@ -665,10 +711,14 @@ impl Ha {
         });
         *self.coord_ref.lock().unwrap() = lease_coord.clone();
 
+        *self.keeper_ref.lock().unwrap() = keeper_server
+            .as_ref()
+            .map(|ks| (ks.listen_addr, Arc::clone(ks.adapter())));
         *self.backend_ref.lock().unwrap() = Some(Arc::clone(&backend));
         *rt = Some(RunningHa {
             backend,
             server,
+            keeper_server,
             lease_coord,
             ha_handle,
             dedicated_rt: DedicatedHaRuntime(Some(ha_rt)),
@@ -753,6 +803,7 @@ impl Ha {
         self.shutdown_notify.notify_waiters();
         self.running_flag.store(false, Ordering::SeqCst);
         *self.backend_ref.lock().unwrap() = None;
+        *self.keeper_ref.lock().unwrap() = None;
         *self.coord_ref.lock().unwrap() = None;
         let running = match tokio::time::timeout(Duration::from_secs(2), self.runtime.lock()).await {
             Ok(mut guard) => guard.take(),
@@ -763,9 +814,13 @@ impl Ha {
                 lc.stop();
             }
             if let Some(ha_rt) = r.dedicated_rt.take() {
+                let keeper_server = r.keeper_server.take();
                 let server = r.server;
                 let backend = r.backend;
                 let stop_fut = ha_rt.handle().spawn(async move {
+                    if let Some(ks) = keeper_server {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), ks.stop()).await;
+                    }
                     let _ = tokio::time::timeout(Duration::from_secs(2), server.stop()).await;
                     let _ = tokio::time::timeout(Duration::from_secs(2), backend.stop()).await;
                 });
@@ -775,6 +830,9 @@ impl Ha {
                 })
                 .await;
             } else {
+                if let Some(ks) = r.keeper_server.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ks.stop()).await;
+                }
                 let _ = tokio::time::timeout(Duration::from_secs(2), r.server.stop()).await;
                 let _ = tokio::time::timeout(Duration::from_secs(2), r.backend.stop()).await;
             }
@@ -828,6 +886,23 @@ impl Ha {
             "db_size": bstat.db_size,
             "listen": self.cfg.listen_addr,
             "metrics": self.cfg.metrics_addr,
+            "keeper_listen": self.cfg.keeper_listen,
+            "keeper": self
+                .keeper_ref
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(addr, kadapter)| {
+                    json!({
+                        "running": true,
+                        "listen": addr.to_string(),
+                        "protocol": "lp0400-zookeeper-tcp",
+                        "consensus": "quasar",
+                        "last_zxid": kadapter.last_committed_index(),
+                        "active_watches": kadapter.watch_count(),
+                    })
+                })
+                .unwrap_or(Value::Null),
             "quasar_listen": self.cfg.quasar_listen,
             "peers": self.cfg.peers,
             "quorum": self.cfg.quorum,
@@ -1311,6 +1386,7 @@ mod tests {
             node_id: "route-node".into(),
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
+            keeper_listen: None,
             data_dir: dir.path().to_path_buf(),
             quasar_listen: String::new(),
             quasar_advertise: String::new(),
@@ -1962,6 +2038,7 @@ mod tests {
             node_id: "rebind-node".into(),
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
+            keeper_listen: None,
             data_dir: dir.path().to_path_buf(),
             quasar_listen: format!("127.0.0.1:{quasar_port}"),
             quasar_advertise: format!("127.0.0.1:{quasar_port}"),
@@ -2158,5 +2235,80 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn ha_subsystem_wires_keeper_server_on_shared_quasar_backend() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listeners: Vec<TcpListener> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let grpc_addr = listeners[0].local_addr().unwrap().to_string();
+        let metrics_addr = listeners[1].local_addr().unwrap().to_string();
+        let keeper_addr = listeners[2].local_addr().unwrap().to_string();
+        drop(listeners);
+
+        let mut env = HashMap::new();
+        env.insert("HANZO_HA_NODE_ID".into(), "shared-node".into());
+        env.insert("HANZO_HA_LISTEN_ADDRESS".into(), grpc_addr.clone());
+        env.insert("HANZO_HA_METRICS_BIND_ADDRESS".into(), metrics_addr);
+        env.insert("HANZO_HA_KEEPER_LISTEN".into(), keeper_addr.clone());
+        env.insert("HANZO_HA_DATA_DIR".into(), dir.path().display().to_string());
+        env.insert("HANZO_HA_SYNC".into(), "false".into());
+
+        let cfg = HaConfig::from_sources(&Value::Null, &env);
+        assert_eq!(cfg.keeper_listen.as_deref(), Some(keeper_addr.as_str()));
+
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
+        let ha = Ha::with_config(Arc::clone(&ledger), cfg.clone());
+        assert!(ha.ensure_running().await.unwrap());
+
+        let st = ha.status();
+        assert_eq!(st["running"], true);
+        assert_eq!(st["keeper"]["running"], true);
+        assert_eq!(st["keeper"]["consensus"], "quasar");
+        assert_eq!(st["keeper"]["listen"], keeper_addr);
+
+        // Verify LP-0400 Keeper TCP port responds to four-letter `ruok`
+        let mut s = tokio::net::TcpStream::connect(&keeper_addr).await.unwrap();
+        s.write_all(b"ruok").await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert_eq!(out, "imok");
+
+        // Verify etcd kine gRPC on :2379 equivalent and LP-0400 Keeper share the same backend
+        let ch = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut maint = tonic::client::Grpc::new(ch);
+        maint.ready().await.unwrap();
+        let codec = tonic::codec::ProstCodec::<StatusRequest, StatusResponse>::default();
+        let resp = maint
+            .unary(
+                tonic::Request::new(StatusRequest {}),
+                tonic::codegen::http::uri::PathAndQuery::from_static(
+                    "/etcdserverpb.Maintenance/Status",
+                ),
+                codec,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.header.unwrap().revision >= 1);
+
+        // Graceful stop + immediate rebind on exact same ports
+        ha.stop_embedded().await;
+        let ha2 = Ha::with_config(ledger, cfg);
+        assert!(ha2.ensure_running().await.unwrap());
+        let mut s2 = tokio::net::TcpStream::connect(&keeper_addr).await.unwrap();
+        s2.write_all(b"isro").await.unwrap();
+        let mut out2 = String::new();
+        s2.read_to_string(&mut out2).await.unwrap();
+        assert_eq!(out2, "rw");
+        ha2.stop_embedded().await;
     }
 }

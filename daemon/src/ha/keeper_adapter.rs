@@ -12,7 +12,9 @@
 //! is ordered and finalized through Quasar (4-voter BLS `QuorumCert` when BFT
 //! mode is active) and watches fire strictly from finalized log revisions.
 
-use crate::ha::backend::{BackendError, BatchOp, EventBatch, KeyValue, StorageBackend};
+use crate::ha::backend::{
+    BackendError, BackendStatus, BatchOp, EventBatch, KeyValue, StorageBackend,
+};
 use lux_consensus::sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -20,7 +22,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
 const ZNODE_PREFIX: &str = "/lp0400/znodes";
@@ -84,6 +86,19 @@ fn parent_and_name(path: &str) -> Result<(String, String), KeeperError> {
     Ok((parent, name))
 }
 
+fn parent_and_name_for_create(path: &str, sequential: bool) -> Result<(String, String), KeeperError> {
+    if sequential {
+        if path == "/" {
+            return Ok(("/".to_string(), String::new()));
+        }
+        if let Some(stripped) = path.strip_suffix('/') {
+            let parent = validate_znode_path(stripped)?;
+            return Ok((parent, String::new()));
+        }
+    }
+    parent_and_name(path)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CreateMode {
     Persistent,
@@ -106,6 +121,10 @@ impl CreateMode {
 pub struct ZNodeStat {
     pub czxid: i64,
     pub mzxid: i64,
+    #[serde(default)]
+    pub ctime: i64,
+    #[serde(default)]
+    pub mtime: i64,
     pub pzxid: i64,
     pub version: i32,
     pub cversion: i32,
@@ -286,9 +305,17 @@ impl ManifestPartCommitment {
     }
 }
 
+enum WatchSink {
+    Oneshot(oneshot::Sender<KeeperWatchEvent>),
+    Session {
+        session_id: i64,
+        tx: mpsc::UnboundedSender<KeeperWatchEvent>,
+    },
+}
+
 struct WatchEntry {
     kind: WatchKind,
-    tx: oneshot::Sender<KeeperWatchEvent>,
+    sink: WatchSink,
 }
 
 struct WatchRegistry {
@@ -307,8 +334,90 @@ impl WatchRegistry {
         self.by_path
             .entry(path.to_string())
             .or_default()
-            .push(WatchEntry { kind, tx });
+            .push(WatchEntry {
+                kind,
+                sink: WatchSink::Oneshot(tx),
+            });
         rx
+    }
+
+    fn register_session(
+        &mut self,
+        session_id: i64,
+        path: &str,
+        kind: WatchKind,
+        tx: mpsc::UnboundedSender<KeeperWatchEvent>,
+    ) {
+        let entries = self.by_path.entry(path.to_string()).or_default();
+        // Deduplicate per (session_id, path, kind) like ZooKeeper/ClickHouse Keeper.
+        for e in entries.iter_mut() {
+            if e.kind == kind {
+                if let WatchSink::Session {
+                    session_id: sid,
+                    tx: existing_tx,
+                } = &mut e.sink
+                {
+                    if *sid == session_id {
+                        *existing_tx = tx;
+                        return;
+                    }
+                }
+            }
+        }
+        entries.push(WatchEntry {
+            kind,
+            sink: WatchSink::Session { session_id, tx },
+        });
+    }
+
+    fn has_session_watch(&self, session_id: i64, path: &str, kind: Option<WatchKind>) -> bool {
+        let Some(entries) = self.by_path.get(path) else {
+            return false;
+        };
+        entries.iter().any(|e| {
+            let kind_ok = kind.is_none_or(|k| e.kind == k);
+            kind_ok
+                && matches!(
+                    &e.sink,
+                    WatchSink::Session { session_id: sid, tx } if *sid == session_id && !tx.is_closed()
+                )
+        })
+    }
+
+    fn remove_session_watch(
+        &mut self,
+        session_id: i64,
+        path: &str,
+        kind: Option<WatchKind>,
+    ) -> bool {
+        let Some(entries) = self.by_path.get_mut(path) else {
+            return false;
+        };
+        let before = entries.len();
+        entries.retain(|e| {
+            let kind_matches = kind.is_none_or(|k| e.kind == k);
+            let sid_matches =
+                matches!(&e.sink, WatchSink::Session { session_id: sid, .. } if *sid == session_id);
+            !(kind_matches && sid_matches)
+        });
+        let removed = entries.len() != before;
+        if entries.is_empty() {
+            self.by_path.remove(path);
+        }
+        removed
+    }
+
+    fn unregister_session(&mut self, session_id: i64) {
+        self.by_path.retain(|_, entries| {
+            entries.retain(|e| {
+                !matches!(&e.sink, WatchSink::Session { session_id: sid, .. } if *sid == session_id)
+            });
+            !entries.is_empty()
+        });
+    }
+
+    fn total_watches(&self) -> usize {
+        self.by_path.values().map(Vec::len).sum()
     }
 
     fn fire(&mut self, path: &str, event_type: WatchEventType, zxid: i64) {
@@ -334,13 +443,28 @@ impl WatchRegistry {
                 ),
             };
             if matches {
-                let _ = entry.tx.send(KeeperWatchEvent {
+                let ev = KeeperWatchEvent {
                     event_type,
                     path: path.to_string(),
                     zxid,
-                });
+                };
+                match entry.sink {
+                    WatchSink::Oneshot(tx) => {
+                        let _ = tx.send(ev);
+                    }
+                    WatchSink::Session { tx, .. } => {
+                        let _ = tx.send(ev);
+                    }
+                }
             } else {
-                remaining.push(entry);
+                // Drop stale closed sinks proactively.
+                let alive = match &entry.sink {
+                    WatchSink::Oneshot(tx) => !tx.is_closed(),
+                    WatchSink::Session { tx, .. } => !tx.is_closed(),
+                };
+                if alive {
+                    remaining.push(entry);
+                }
             }
         }
         if !remaining.is_empty() {
@@ -404,6 +528,89 @@ impl KeeperAdapter {
 
     pub fn last_committed_index(&self) -> i64 {
         self.last_committed_zxid.load(Ordering::Acquire)
+    }
+
+    pub fn backend_status(&self) -> BackendStatus {
+        self.backend.status()
+    }
+
+    pub fn watch_count(&self) -> usize {
+        self.watches.lock().unwrap().total_watches()
+    }
+
+    pub fn register_session_watch(
+        &self,
+        session_id: i64,
+        path: &str,
+        kind: WatchKind,
+        tx: mpsc::UnboundedSender<KeeperWatchEvent>,
+    ) {
+        if let Ok(norm) = validate_znode_path(path) {
+            self.watches
+                .lock()
+                .unwrap()
+                .register_session(session_id, &norm, kind, tx);
+        }
+    }
+
+    pub fn has_session_watch(&self, session_id: i64, path: &str, kind: Option<WatchKind>) -> bool {
+        validate_znode_path(path).is_ok_and(|norm| {
+            self.watches
+                .lock()
+                .unwrap()
+                .has_session_watch(session_id, &norm, kind)
+        })
+    }
+
+    pub fn remove_session_watch(
+        &self,
+        session_id: i64,
+        path: &str,
+        kind: Option<WatchKind>,
+    ) -> bool {
+        validate_znode_path(path).is_ok_and(|norm| {
+            self.watches
+                .lock()
+                .unwrap()
+                .remove_session_watch(session_id, &norm, kind)
+        })
+    }
+
+    pub fn unregister_session_watches(&self, session_id: i64) {
+        self.watches.lock().unwrap().unregister_session(session_id);
+    }
+
+    pub async fn is_session_alive(&self, session_id: i64) -> Result<bool, KeeperError> {
+        Ok(match self.load_session(session_id).await? {
+            Some((sess, _)) => sess.expires_at_ms > now_millis(),
+            None => false,
+        })
+    }
+
+    pub async fn znode_stats_summary(&self) -> Result<(usize, usize), KeeperError> {
+        let (_, znode_kvs) = self
+            .backend
+            .list(
+                &format!("{ZNODE_PREFIX}/"),
+                &format!("{ZNODE_PREFIX}0"),
+                0,
+                0,
+                false,
+            )
+            .await?;
+        let mut total = 0usize;
+        let mut ephemerals = 0usize;
+        for kv in znode_kvs {
+            if kv.key.starts_with(ZNODE_PREFIX) {
+                total += 1;
+                if let Ok(zn) = StoredZNode::decode(&kv.value) {
+                    if zn.stat.ephemeral_owner != 0 {
+                        ephemerals += 1;
+                    }
+                }
+            }
+        }
+        Ok((total, ephemerals))
     }
 
     /// LP-0400 §3 / §Security 9 read-after-write barrier: waits until Quasar
@@ -470,7 +677,22 @@ impl KeeperAdapter {
                     }
                 }
             } else {
-                reg.fire(zpath, WatchEventType::NodeDataChanged, zxid);
+                // Only fire NodeDataChanged when the znode's data version actually changed;
+                // parent metadata updates (cversion/num_children from child create/delete)
+                // must NOT spuriously trigger Data watches.
+                let data_changed = match &ev.prev_kv {
+                    Some(prev) => match (
+                        StoredZNode::decode(&prev.value),
+                        StoredZNode::decode(&ev.kv.value),
+                    ) {
+                        (Ok(old_n), Ok(new_n)) => old_n.stat.version != new_n.stat.version,
+                        _ => true,
+                    },
+                    None => true,
+                };
+                if data_changed {
+                    reg.fire(zpath, WatchEventType::NodeDataChanged, zxid);
+                }
             }
         }
         for parent in child_notified_parents {
@@ -518,7 +740,16 @@ impl KeeperAdapter {
         };
         let mut node = StoredZNode::decode(&kv.value)?;
         node.stat.czxid = kv.create_revision;
-        node.stat.mzxid = kv.mod_revision;
+        node.stat.mzxid = if node.stat.version == 0 {
+            kv.create_revision
+        } else {
+            kv.mod_revision
+        };
+        node.stat.pzxid = if node.stat.cversion == 0 {
+            kv.create_revision
+        } else {
+            kv.mod_revision
+        };
         Ok(Some((node, kv)))
     }
 
@@ -651,68 +882,78 @@ impl KeeperAdapter {
     }
 
     async fn destroy_session_and_ephemerals(&self, session_id: i64) -> Result<i64, KeeperError> {
-        let mut ops = Vec::new();
-        if let Some((_, sess_kv)) = self.load_session(session_id).await? {
-            ops.push(BatchOp::Delete {
-                key: sess_kv.key,
-                expected_rev: Some(sess_kv.mod_revision),
-            });
-        }
-        let (_, znode_kvs) = self
-            .backend
-            .list(&format!("{ZNODE_PREFIX}/"), &format!("{ZNODE_PREFIX}0"), 0, 0, false)
-            .await?;
-
-        let mut parent_decrements: BTreeMap<String, i32> = BTreeMap::new();
-        let mut ephem_deletes = Vec::new();
-        for kv in znode_kvs {
-            let Some(zpath) = kv.key.strip_prefix(ZNODE_PREFIX) else {
-                continue;
-            };
-            if zpath == "/" {
-                continue;
-            }
-            if let Ok(zn) = StoredZNode::decode(&kv.value) {
-                if zn.stat.ephemeral_owner == session_id {
-                    let zpath_owned = zpath.to_string();
-                    if let Ok((parent, _)) = parent_and_name(&zpath_owned) {
-                        *parent_decrements.entry(parent).or_insert(0) += 1;
-                    }
-                    ephem_deletes.push((zpath_owned, kv.key, kv.mod_revision));
-                }
-            }
-        }
-
-        for (parent, dec) in parent_decrements {
-            if let Some((mut pnode, pkv)) = self.load_znode(&parent).await? {
-                pnode.stat.num_children = (pnode.stat.num_children - dec).max(0);
-                pnode.stat.cversion += dec;
-                ops.push(BatchOp::PutOrUpdate {
-                    key: pkv.key,
-                    value: pnode.encode()?,
-                    expected_rev: Some(pkv.mod_revision),
-                    lease: 0,
+        const MAX_CAS_RETRIES: u32 = 8;
+        for attempt in 0..MAX_CAS_RETRIES {
+            let mut ops = Vec::new();
+            if let Some((_, sess_kv)) = self.load_session(session_id).await? {
+                ops.push(BatchOp::Delete {
+                    key: sess_kv.key,
+                    expected_rev: Some(sess_kv.mod_revision),
                 });
             }
-        }
-        for (_, key, mod_rev) in ephem_deletes {
-            ops.push(BatchOp::Delete {
-                key,
-                expected_rev: Some(mod_rev),
-            });
-        }
+            let (_, znode_kvs) = self
+                .backend
+                .list(
+                    &format!("{ZNODE_PREFIX}/"),
+                    &format!("{ZNODE_PREFIX}0"),
+                    0,
+                    0,
+                    false,
+                )
+                .await?;
 
-        if ops.is_empty() {
-            return Ok(self.backend.current_revision().await?);
+            let mut parent_decrements: BTreeMap<String, i32> = BTreeMap::new();
+            let mut ephem_deletes = Vec::new();
+            for kv in znode_kvs {
+                let Some(zpath) = kv.key.strip_prefix(ZNODE_PREFIX) else {
+                    continue;
+                };
+                if zpath == "/" {
+                    continue;
+                }
+                if let Ok(zn) = StoredZNode::decode(&kv.value) {
+                    if zn.stat.ephemeral_owner == session_id {
+                        let zpath_owned = zpath.to_string();
+                        if let Ok((parent, _)) = parent_and_name(&zpath_owned) {
+                            *parent_decrements.entry(parent).or_insert(0) += 1;
+                        }
+                        ephem_deletes.push((zpath_owned, kv.key, kv.mod_revision));
+                    }
+                }
+            }
+
+            for (parent, dec) in parent_decrements {
+                if let Some((mut pnode, pkv)) = self.load_znode(&parent).await? {
+                    pnode.stat.num_children = (pnode.stat.num_children - dec).max(0);
+                    pnode.stat.cversion += dec;
+                    ops.push(BatchOp::PutOrUpdate {
+                        key: pkv.key,
+                        value: pnode.encode()?,
+                        expected_rev: Some(pkv.mod_revision),
+                        lease: 0,
+                    });
+                }
+            }
+            for (_, key, mod_rev) in ephem_deletes {
+                ops.push(BatchOp::Delete {
+                    key,
+                    expected_rev: Some(mod_rev),
+                });
+            }
+
+            if ops.is_empty() {
+                return Ok(self.backend.current_revision().await?);
+            }
+            let (rev, ok) = self.backend.commit_batch(ops).await?;
+            if ok {
+                self.last_committed_zxid.fetch_max(rev, Ordering::AcqRel);
+                return Ok(rev);
+            }
+            tokio::time::sleep(Duration::from_millis(2 + (attempt as u64 * 3))).await;
         }
-        let (rev, ok) = self.backend.commit_batch(ops).await?;
-        if !ok {
-            return Err(KeeperError::Backend(BackendError::Internal(
-                "concurrent modification during session cleanup".into(),
-            )));
-        }
-        self.last_committed_zxid.fetch_max(rev, Ordering::AcqRel);
-        Ok(rev)
+        Err(KeeperError::Backend(BackendError::Internal(
+            "concurrent modification during session cleanup".into(),
+        )))
     }
 
     // ── ZNode Operations ─────────────────────────────────────────────────────
@@ -794,6 +1035,31 @@ impl KeeperAdapter {
         Ok((node.data, node.stat, zxid, rx))
     }
 
+    pub async fn get_with_watch_tx(
+        &self,
+        path: &str,
+        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
+    ) -> Result<(Vec<u8>, ZNodeStat, i64), KeeperError> {
+        let norm = validate_znode_path(path)?;
+        let zxid = self.read_barrier(None).await?;
+        if let Some((sid, tx)) = &watch {
+            self.watches
+                .lock()
+                .unwrap()
+                .register_session(*sid, &norm, WatchKind::Data, tx.clone());
+        }
+        let Some((node, _)) = self.load_znode(&norm).await? else {
+            if let Some((sid, _)) = watch {
+                self.watches
+                    .lock()
+                    .unwrap()
+                    .remove_session_watch(sid, &norm, Some(WatchKind::Data));
+            }
+            return Err(KeeperError::NoNode(norm));
+        };
+        Ok((node.data, node.stat, zxid))
+    }
+
     pub async fn exists(
         &self,
         path: &str,
@@ -809,6 +1075,23 @@ impl KeeperAdapter {
         };
         let stat = self.load_znode(&norm).await?.map(|(n, _)| n.stat);
         Ok((stat, zxid, rx))
+    }
+
+    pub async fn exists_with_watch_tx(
+        &self,
+        path: &str,
+        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
+    ) -> Result<(Option<ZNodeStat>, i64), KeeperError> {
+        let norm = validate_znode_path(path)?;
+        let zxid = self.read_barrier(None).await?;
+        if let Some((sid, tx)) = watch {
+            self.watches
+                .lock()
+                .unwrap()
+                .register_session(sid, &norm, WatchKind::Exists, tx);
+        }
+        let stat = self.load_znode(&norm).await?.map(|(n, _)| n.stat);
+        Ok((stat, zxid))
     }
 
     pub async fn get_children(
@@ -832,6 +1115,39 @@ impl KeeperAdapter {
         let Some((node, _)) = self.load_znode(&norm).await? else {
             return Err(KeeperError::NoNode(norm));
         };
+        let children = self.list_direct_children(&norm).await?;
+        Ok((children, node.stat, zxid, rx))
+    }
+
+    pub async fn get_children_with_watch_tx(
+        &self,
+        path: &str,
+        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
+    ) -> Result<(Vec<String>, ZNodeStat, i64), KeeperError> {
+        let norm = validate_znode_path(path)?;
+        let zxid = self.read_barrier(None).await?;
+        if let Some((sid, tx)) = &watch {
+            self.watches.lock().unwrap().register_session(
+                *sid,
+                &norm,
+                WatchKind::Children,
+                tx.clone(),
+            );
+        }
+        let Some((node, _)) = self.load_znode(&norm).await? else {
+            if let Some((sid, _)) = watch {
+                self.watches
+                    .lock()
+                    .unwrap()
+                    .remove_session_watch(sid, &norm, Some(WatchKind::Children));
+            }
+            return Err(KeeperError::NoNode(norm));
+        };
+        let children = self.list_direct_children(&norm).await?;
+        Ok((children, node.stat, zxid))
+    }
+
+    async fn list_direct_children(&self, norm: &str) -> Result<Vec<String>, KeeperError> {
         let prefix = if norm == "/" {
             format!("{ZNODE_PREFIX}/")
         } else {
@@ -850,7 +1166,7 @@ impl KeeperAdapter {
             }
         }
         children.sort();
-        Ok((children, node.stat, zxid, rx))
+        Ok(children)
     }
 
     /// Executes an atomic multi-op Keeper transaction in a single Quasar finalized batch.
@@ -861,25 +1177,44 @@ impl KeeperAdapter {
         ops: Vec<KeeperOp>,
         session_id: Option<i64>,
     ) -> Result<(Vec<KeeperOpResult>, i64), KeeperError> {
+        self.multi_indexed(ops, session_id).await.map_err(|(_, e)| e)
+    }
+
+    /// Like [`Self::multi`], but returns `(failed_op_index, error)` when a sub-operation fails,
+    /// matching Apache ZooKeeper / ClickHouse Keeper wire semantics for `Multi` error replies.
+    /// Automatically retries optimistic CAS conflicts caused by concurrent writers on shared
+    /// parents (e.g. concurrent sequential creates under `/log/`).
+    pub async fn multi_indexed(
+        &self,
+        ops: Vec<KeeperOp>,
+        session_id: Option<i64>,
+    ) -> Result<(Vec<KeeperOpResult>, i64), (usize, KeeperError)> {
         if ops.is_empty() {
-            let zxid = self.read_barrier(None).await?;
+            let zxid = self.read_barrier(None).await.map_err(|e| (0, e))?;
             return Ok((Vec::new(), zxid));
         }
 
         // Verify active session if any op creates an ephemeral node.
         let mut verified_session: Option<i64> = None;
-        for op in &ops {
+        for (idx, op) in ops.iter().enumerate() {
             if let KeeperOp::Create { mode, .. } = op {
                 if mode.is_ephemeral() {
                     let sid = session_id.ok_or_else(|| {
-                        KeeperError::BadArguments("ephemeral znode requires active session_id".into())
+                        (
+                            idx,
+                            KeeperError::BadArguments(
+                                "ephemeral znode requires active session_id".into(),
+                            ),
+                        )
                     })?;
                     if verified_session != Some(sid) {
-                        let Some((sess, _)) = self.load_session(sid).await? else {
-                            return Err(KeeperError::SessionExpired(sid));
+                        let Some((sess, _)) =
+                            self.load_session(sid).await.map_err(|e| (idx, e))?
+                        else {
+                            return Err((idx, KeeperError::SessionExpired(sid)));
                         };
                         if sess.expires_at_ms <= now_millis() {
-                            return Err(KeeperError::SessionExpired(sid));
+                            return Err((idx, KeeperError::SessionExpired(sid)));
                         }
                         verified_session = Some(sid);
                     }
@@ -895,10 +1230,6 @@ impl KeeperAdapter {
             dirty: bool,
         }
 
-        let mut overlay: BTreeMap<String, Option<OverlayNode>> = BTreeMap::new();
-        let mut batch_checks = Vec::<BatchOp>::new();
-
-        // Pre-load helper for overlay.
         async fn fetch<'a>(
             adapter: &KeeperAdapter,
             overlay: &'a mut BTreeMap<String, Option<OverlayNode>>,
@@ -917,7 +1248,6 @@ impl KeeperAdapter {
             Ok(loaded)
         }
 
-        // Check if path has any live child in backend + overlay.
         async fn has_children(
             adapter: &KeeperAdapter,
             overlay: &BTreeMap<String, Option<OverlayNode>>,
@@ -944,7 +1274,10 @@ impl KeeperAdapter {
             let (_, kvs) = adapter.backend.list(&kv_prefix, &kv_end, 0, 0, true).await?;
             for kv in kvs {
                 let zpath = kv.key.strip_prefix(ZNODE_PREFIX).unwrap_or("");
-                if overlay.get(zpath).is_some_and(|o| o.as_ref().is_none_or(|x| x.deleted)) {
+                if overlay
+                    .get(zpath)
+                    .is_some_and(|o| o.as_ref().is_none_or(|x| x.deleted))
+                {
                     continue;
                 }
                 return Ok(true);
@@ -952,198 +1285,257 @@ impl KeeperAdapter {
             Ok(false)
         }
 
-        let mut results = Vec::with_capacity(ops.len());
+        const MAX_CAS_RETRIES: u32 = 16;
+        for attempt in 0..MAX_CAS_RETRIES {
+            let mut overlay: BTreeMap<String, Option<OverlayNode>> = BTreeMap::new();
+            let mut batch_checks = Vec::<BatchOp>::new();
+            let mut results = Vec::with_capacity(ops.len());
+            let ts_ms = now_millis() as i64;
 
-        for op in ops {
-            match op {
-                KeeperOp::CheckVersion { path, version } => {
-                    let norm = validate_znode_path(&path)?;
-                    let Some(ov) = fetch(self, &mut overlay, &norm).await?.filter(|o| !o.deleted)
-                    else {
-                        return Err(KeeperError::NoNode(norm));
-                    };
-                    if version != -1 && ov.node.stat.version != version {
-                        return Err(KeeperError::BadVersion {
-                            path: norm,
-                            expected: version,
-                            actual: ov.node.stat.version,
-                        });
-                    }
-                    if let Some(mr) = ov.orig_mod_rev {
-                        batch_checks.push(BatchOp::CheckRev {
-                            key: znode_key(&norm),
-                            expected_rev: mr,
-                        });
-                    }
-                    results.push(KeeperOpResult::Check);
-                }
-                KeeperOp::Create { path, data, mode } => {
-                    let (parent, base_name) = parent_and_name(&path)?;
-                    let Some(mut parent_ov) =
-                        fetch(self, &mut overlay, &parent).await?.filter(|o| !o.deleted)
-                    else {
-                        return Err(KeeperError::NoNode(parent));
-                    };
-                    if parent_ov.node.stat.ephemeral_owner != 0 {
-                        return Err(KeeperError::NoChildrenForEphemerals(parent));
-                    }
-
-                    let actual_path = if mode.is_sequential() {
-                        let seq = parent_ov.node.next_seq;
-                        parent_ov.node.next_seq += 1;
-                        if parent == "/" {
-                            format!("/{base_name}{seq:010}")
-                        } else {
-                            format!("{parent}/{base_name}{seq:010}")
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    KeeperOp::CheckVersion { path, version } => {
+                        let norm = validate_znode_path(path).map_err(|e| (idx, e))?;
+                        let Some(ov) = fetch(self, &mut overlay, &norm)
+                            .await
+                            .map_err(|e| (idx, e))?
+                            .filter(|o| !o.deleted)
+                        else {
+                            return Err((idx, KeeperError::NoNode(norm)));
+                        };
+                        if *version != -1 && ov.node.stat.version != *version {
+                            return Err((
+                                idx,
+                                KeeperError::BadVersion {
+                                    path: norm,
+                                    expected: *version,
+                                    actual: ov.node.stat.version,
+                                },
+                            ));
                         }
-                    } else {
-                        validate_znode_path(&path)?
-                    };
-
-                    if fetch(self, &mut overlay, &actual_path)
-                        .await?
-                        .is_some_and(|o| !o.deleted)
-                    {
-                        return Err(KeeperError::NodeExists(actual_path));
+                        if let Some(mr) = ov.orig_mod_rev {
+                            batch_checks.push(BatchOp::CheckRev {
+                                key: znode_key(&norm),
+                                expected_rev: mr,
+                            });
+                        }
+                        results.push(KeeperOpResult::Check);
                     }
+                    KeeperOp::Create { path, data, mode } => {
+                        let (parent, base_name) =
+                            parent_and_name_for_create(path, mode.is_sequential())
+                                .map_err(|e| (idx, e))?;
+                        let Some(mut parent_ov) = fetch(self, &mut overlay, &parent)
+                            .await
+                            .map_err(|e| (idx, e))?
+                            .filter(|o| !o.deleted)
+                        else {
+                            return Err((idx, KeeperError::NoNode(parent)));
+                        };
+                        if parent_ov.node.stat.ephemeral_owner != 0 {
+                            return Err((idx, KeeperError::NoChildrenForEphemerals(parent)));
+                        }
 
-                    parent_ov.node.stat.cversion += 1;
-                    parent_ov.node.stat.num_children += 1;
-                    parent_ov.dirty = true;
-                    overlay.insert(parent.clone(), Some(parent_ov));
-
-                    let stat = ZNodeStat {
-                        czxid: 0,
-                        mzxid: 0,
-                        pzxid: 0,
-                        version: 0,
-                        cversion: 0,
-                        aversion: 0,
-                        ephemeral_owner: if mode.is_ephemeral() {
-                            verified_session.unwrap()
+                        let actual_path = if mode.is_sequential() {
+                            let seq = parent_ov.node.next_seq;
+                            parent_ov.node.next_seq += 1;
+                            if parent == "/" {
+                                format!("/{base_name}{seq:010}")
+                            } else {
+                                format!("{parent}/{base_name}{seq:010}")
+                            }
                         } else {
-                            0
-                        },
-                        data_length: data.len() as i32,
-                        num_children: 0,
-                    };
-                    let new_node = StoredZNode {
-                        data,
-                        stat: stat.clone(),
-                        next_seq: 0,
-                    };
-                    overlay.insert(
-                        actual_path.clone(),
-                        Some(OverlayNode {
-                            node: new_node,
-                            orig_mod_rev: None,
-                            deleted: false,
-                            dirty: true,
-                        }),
-                    );
-                    results.push(KeeperOpResult::Create {
-                        path: actual_path,
-                        stat,
-                    });
-                }
-                KeeperOp::Set {
-                    path,
-                    data,
-                    version,
-                } => {
-                    let norm = validate_znode_path(&path)?;
-                    let Some(mut ov) =
-                        fetch(self, &mut overlay, &norm).await?.filter(|o| !o.deleted)
-                    else {
-                        return Err(KeeperError::NoNode(norm));
-                    };
-                    if version != -1 && ov.node.stat.version != version {
-                        return Err(KeeperError::BadVersion {
-                            path: norm,
-                            expected: version,
-                            actual: ov.node.stat.version,
-                        });
-                    }
-                    ov.node.stat.version += 1;
-                    ov.node.stat.data_length = data.len() as i32;
-                    ov.node.data = data;
-                    ov.dirty = true;
-                    let stat = ov.node.stat.clone();
-                    overlay.insert(norm, Some(ov));
-                    results.push(KeeperOpResult::Set { stat });
-                }
-                KeeperOp::Delete { path, version } => {
-                    let (parent, _) = parent_and_name(&path)?;
-                    let norm = validate_znode_path(&path)?;
-                    let Some(mut ov) =
-                        fetch(self, &mut overlay, &norm).await?.filter(|o| !o.deleted)
-                    else {
-                        return Err(KeeperError::NoNode(norm));
-                    };
-                    if version != -1 && ov.node.stat.version != version {
-                        return Err(KeeperError::BadVersion {
-                            path: norm,
-                            expected: version,
-                            actual: ov.node.stat.version,
-                        });
-                    }
-                    if has_children(self, &overlay, &norm).await? {
-                        return Err(KeeperError::NotEmpty(norm));
-                    }
-                    if let Some(mut parent_ov) =
-                        fetch(self, &mut overlay, &parent).await?.filter(|o| !o.deleted)
-                    {
+                            validate_znode_path(path).map_err(|e| (idx, e))?
+                        };
+
+                        let prev_entry = fetch(self, &mut overlay, &actual_path)
+                            .await
+                            .map_err(|e| (idx, e))?;
+                        if prev_entry.as_ref().is_some_and(|o| !o.deleted) {
+                            return Err((idx, KeeperError::NodeExists(actual_path)));
+                        }
+                        // Preserve orig_mod_rev if this path was deleted earlier in the same multi tx!
+                        let preserved_orig_mod_rev =
+                            prev_entry.and_then(|o| o.orig_mod_rev);
+
                         parent_ov.node.stat.cversion += 1;
-                        parent_ov.node.stat.num_children =
-                            (parent_ov.node.stat.num_children - 1).max(0);
+                        parent_ov.node.stat.num_children += 1;
                         parent_ov.dirty = true;
-                        overlay.insert(parent, Some(parent_ov));
+                        overlay.insert(parent.clone(), Some(parent_ov));
+
+                        let stat = ZNodeStat {
+                            czxid: 0,
+                            mzxid: 0,
+                            ctime: ts_ms,
+                            mtime: ts_ms,
+                            pzxid: 0,
+                            version: 0,
+                            cversion: 0,
+                            aversion: 0,
+                            ephemeral_owner: if mode.is_ephemeral() {
+                                verified_session.unwrap()
+                            } else {
+                                0
+                            },
+                            data_length: data.len() as i32,
+                            num_children: 0,
+                        };
+                        let new_node = StoredZNode {
+                            data: data.clone(),
+                            stat: stat.clone(),
+                            next_seq: 0,
+                        };
+                        overlay.insert(
+                            actual_path.clone(),
+                            Some(OverlayNode {
+                                node: new_node,
+                                orig_mod_rev: preserved_orig_mod_rev,
+                                deleted: false,
+                                dirty: true,
+                            }),
+                        );
+                        results.push(KeeperOpResult::Create {
+                            path: actual_path,
+                            stat,
+                        });
                     }
-                    ov.deleted = true;
-                    ov.dirty = true;
-                    overlay.insert(norm, Some(ov));
-                    results.push(KeeperOpResult::Delete);
+                    KeeperOp::Set {
+                        path,
+                        data,
+                        version,
+                    } => {
+                        let norm = validate_znode_path(path).map_err(|e| (idx, e))?;
+                        let Some(mut ov) = fetch(self, &mut overlay, &norm)
+                            .await
+                            .map_err(|e| (idx, e))?
+                            .filter(|o| !o.deleted)
+                        else {
+                            return Err((idx, KeeperError::NoNode(norm)));
+                        };
+                        if *version != -1 && ov.node.stat.version != *version {
+                            return Err((
+                                idx,
+                                KeeperError::BadVersion {
+                                    path: norm,
+                                    expected: *version,
+                                    actual: ov.node.stat.version,
+                                },
+                            ));
+                        }
+                        ov.node.stat.version += 1;
+                        ov.node.stat.mtime = ts_ms;
+                        ov.node.stat.data_length = data.len() as i32;
+                        ov.node.data = data.clone();
+                        ov.dirty = true;
+                        let stat = ov.node.stat.clone();
+                        overlay.insert(norm, Some(ov));
+                        results.push(KeeperOpResult::Set { stat });
+                    }
+                    KeeperOp::Delete { path, version } => {
+                        let (parent, _) = parent_and_name(path).map_err(|e| (idx, e))?;
+                        let norm = validate_znode_path(path).map_err(|e| (idx, e))?;
+                        let Some(mut ov) = fetch(self, &mut overlay, &norm)
+                            .await
+                            .map_err(|e| (idx, e))?
+                            .filter(|o| !o.deleted)
+                        else {
+                            return Err((idx, KeeperError::NoNode(norm)));
+                        };
+                        if *version != -1 && ov.node.stat.version != *version {
+                            return Err((
+                                idx,
+                                KeeperError::BadVersion {
+                                    path: norm,
+                                    expected: *version,
+                                    actual: ov.node.stat.version,
+                                },
+                            ));
+                        }
+                        if has_children(self, &overlay, &norm)
+                            .await
+                            .map_err(|e| (idx, e))?
+                        {
+                            return Err((idx, KeeperError::NotEmpty(norm)));
+                        }
+                        if let Some(mut parent_ov) = fetch(self, &mut overlay, &parent)
+                            .await
+                            .map_err(|e| (idx, e))?
+                            .filter(|o| !o.deleted)
+                        {
+                            parent_ov.node.stat.cversion += 1;
+                            parent_ov.node.stat.num_children =
+                                (parent_ov.node.stat.num_children - 1).max(0);
+                            parent_ov.dirty = true;
+                            overlay.insert(parent, Some(parent_ov));
+                        }
+                        ov.deleted = true;
+                        ov.dirty = true;
+                        overlay.insert(norm, Some(ov));
+                        results.push(KeeperOpResult::Delete);
+                    }
                 }
             }
-        }
 
-        let mut batch_ops = batch_checks;
-        for (path, ov_opt) in &overlay {
-            let Some(ov) = ov_opt else { continue };
-            if !ov.dirty {
-                continue;
-            }
-            let key = znode_key(path);
-            if ov.deleted {
-                if let Some(mr) = ov.orig_mod_rev {
-                    batch_ops.push(BatchOp::Delete {
+            let mut batch_ops = batch_checks;
+            for (path, ov_opt) in &overlay {
+                let Some(ov) = ov_opt else { continue };
+                if !ov.dirty {
+                    continue;
+                }
+                let key = znode_key(path);
+                if ov.deleted {
+                    if let Some(mr) = ov.orig_mod_rev {
+                        batch_ops.push(BatchOp::Delete {
+                            key,
+                            expected_rev: Some(mr),
+                        });
+                    }
+                } else if let Some(mr) = ov.orig_mod_rev {
+                    batch_ops.push(BatchOp::PutOrUpdate {
                         key,
+                        value: ov.node.encode().map_err(|e| (0, e))?,
                         expected_rev: Some(mr),
+                        lease: 0,
+                    });
+                } else {
+                    batch_ops.push(BatchOp::Create {
+                        key,
+                        value: ov.node.encode().map_err(|e| (0, e))?,
+                        lease: 0,
                     });
                 }
-            } else if let Some(mr) = ov.orig_mod_rev {
-                batch_ops.push(BatchOp::PutOrUpdate {
-                    key,
-                    value: ov.node.encode()?,
-                    expected_rev: Some(mr),
-                    lease: 0,
-                });
-            } else {
-                batch_ops.push(BatchOp::Create {
-                    key,
-                    value: ov.node.encode()?,
-                    lease: 0,
-                });
             }
+
+            let (rev, ok) = self
+                .backend
+                .commit_batch(batch_ops)
+                .await
+                .map_err(|e| (0, KeeperError::Backend(e)))?;
+            if ok {
+                let zxid = self.read_barrier(Some(rev)).await.map_err(|e| (0, e))?;
+                for res in &mut results {
+                    match res {
+                        KeeperOpResult::Create { stat, .. } => {
+                            stat.czxid = rev;
+                            stat.mzxid = rev;
+                            stat.pzxid = rev;
+                        }
+                        KeeperOpResult::Set { stat } => {
+                            stat.mzxid = rev;
+                        }
+                        KeeperOpResult::Delete | KeeperOpResult::Check => {}
+                    }
+                }
+                return Ok((results, zxid));
+            }
+            tokio::time::sleep(Duration::from_millis(1 + ((attempt as u64) % 5))).await;
         }
 
-        let (rev, ok) = self.backend.commit_batch(batch_ops).await?;
-        if !ok {
-            return Err(KeeperError::Backend(BackendError::Internal(
+        Err((
+            0,
+            KeeperError::Backend(BackendError::Internal(
                 "keeper transaction aborted due to concurrent modification".into(),
-            )));
-        }
-        let zxid = self.read_barrier(Some(rev)).await?;
-        Ok((results, zxid))
+            )),
+        ))
     }
 }

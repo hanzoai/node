@@ -16,10 +16,82 @@ use std::time::{Duration, Instant};
 
 const TTL: Duration = Duration::from_secs(600);
 
+/// `aud` is one string or a list (RFC 7519 §4.1.3).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Aud {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// One membership the token carries: an org and the role held in it. The first
+/// entry is the person's home org (IAM `store.MemberOrgRefs`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OrgRef {
+    pub org: String,
+    #[serde(default)]
+    pub role: String,
+}
+
 #[derive(Deserialize)]
 struct Claims {
     owner: Option<String>,
     name: Option<String>,
+    #[serde(default)]
+    sub: String,
+    aud: Option<Aud>,
+    /// The client the token was issued to.
+    #[serde(default)]
+    azp: String,
+    #[serde(default, rename = "tokenType")]
+    token_type: String,
+    #[serde(default, rename = "type")]
+    class: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    imp: bool,
+    /// RFC 8693 actor: set when somebody acted for the subject.
+    act: Option<serde_json::Value>,
+    #[serde(default)]
+    orgs: Vec<OrgRef>,
+}
+
+/// A caller whose token the issuer's keys verified. `owner` is the org of the app
+/// the token was minted through, not the person's home org, so `owner/name` is a
+/// label and two people can share one; `sub` is the person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    pub owner: String,
+    pub name: String,
+    pub sub: String,
+    pub aud: Vec<String>,
+    /// The IAM client the token was issued to; empty when it names none.
+    pub azp: String,
+    /// `access-token` or `id-token`.
+    pub token_type: String,
+    /// The identity class: empty for a person, `application` for a machine.
+    pub class: String,
+    pub scope: String,
+    /// An operator impersonating the subject.
+    pub imp: bool,
+    /// The token was minted for an actor (an org key, an operator) acting for the
+    /// subject; the subject is the person, the bearer is not.
+    pub acted: bool,
+    /// Memberships, home org first.
+    pub orgs: Vec<OrgRef>,
+}
+
+impl Principal {
+    /// The `owner/name` address every other route names a caller by.
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+
+    /// The person's home org: the first membership the token carries.
+    pub fn home_org(&self) -> Option<&OrgRef> {
+        self.orgs.first().filter(|o| !o.org.is_empty())
+    }
 }
 
 struct Cached {
@@ -70,9 +142,9 @@ impl Verifier {
         Ok((issuer, keys))
     }
 
-    /// Verify `bearer` and return its principal, `owner/name`. Blocking: call it
-    /// from `spawn_blocking`.
-    pub fn verify(&self, bearer: &str) -> Result<String, String> {
+    /// Verify `bearer` and return its principal. Blocking: call it from
+    /// `spawn_blocking`.
+    pub fn verify(&self, bearer: &str) -> Result<Principal, String> {
         let origin = self.origin.clone();
         let header = decode_header(bearer).map_err(|_| "malformed token")?;
         let (issuer, keys) = self.keys(&origin)?;
@@ -91,15 +163,33 @@ impl Verifier {
         v.leeway = 30;
         v.set_required_spec_claims(&["exp", "iss"]);
         let claims = decode::<Claims>(bearer, &key, &v).map_err(|e| format!("token refused: {e}"))?.claims;
-        principal(claims.owner.as_deref(), claims.name.as_deref())
+        principal(claims)
     }
 }
 
-fn principal(owner: Option<&str>, name: Option<&str>) -> Result<String, String> {
-    match (owner, name) {
-        (Some(o), Some(n)) if !o.is_empty() && !n.is_empty() => Ok(format!("{o}/{n}")),
-        _ => Err("token names no principal".into()),
-    }
+fn principal(c: Claims) -> Result<Principal, String> {
+    let (owner, name) = match (c.owner, c.name) {
+        (Some(o), Some(n)) if !o.is_empty() && !n.is_empty() => (o, n),
+        _ => return Err("token names no principal".into()),
+    };
+    let aud = match c.aud {
+        Some(Aud::One(a)) => vec![a],
+        Some(Aud::Many(a)) => a,
+        None => Vec::new(),
+    };
+    Ok(Principal {
+        owner,
+        name,
+        sub: c.sub,
+        aud,
+        azp: c.azp,
+        token_type: c.token_type,
+        class: c.class,
+        scope: c.scope,
+        imp: c.imp,
+        acted: c.act.is_some_and(|a| !a.is_null()),
+        orgs: c.orgs,
+    })
 }
 
 #[cfg(test)]
@@ -120,10 +210,78 @@ mod tests {
         assert!(v.verify(h).unwrap_err().contains("not https"));
     }
 
+    fn claims(json: &str) -> Claims {
+        serde_json::from_str(json).unwrap()
+    }
+
     #[test]
     fn a_token_must_name_its_principal() {
-        assert_eq!(principal(Some("hanzo"), Some("z")).unwrap(), "hanzo/z");
-        assert!(principal(Some("hanzo"), None).is_err());
-        assert!(principal(Some(""), Some("z")).is_err());
+        let p = principal(claims(r#"{"owner":"hanzo","name":"z"}"#)).unwrap();
+        assert_eq!(p.label(), "hanzo/z");
+        assert!(principal(claims(r#"{"owner":"hanzo"}"#)).is_err());
+        assert!(principal(claims(r#"{"owner":"","name":"z"}"#)).is_err());
+    }
+
+    #[test]
+    fn a_token_states_who_the_person_is_and_what_it_is() {
+        let p = principal(claims(
+            r#"{"owner":"lux","name":"alice","sub":"u-1","aud":["hanzo-cli"],"azp":"hanzo-cli","tokenType":"access-token",
+                "scope":"openid","orgs":[{"org":"acme","role":"admin"},{"org":"zoo"}]}"#,
+        ))
+        .unwrap();
+        assert_eq!(p.label(), "lux/alice");
+        assert_eq!(p.sub, "u-1");
+        assert_eq!(p.aud, ["hanzo-cli"]);
+        assert_eq!(p.azp, "hanzo-cli");
+        assert_eq!(p.token_type, "access-token");
+        assert_eq!(p.class, "");
+        assert!(!p.imp && !p.acted);
+        assert_eq!(p.home_org().unwrap().org, "acme");
+        assert_eq!(p.home_org().unwrap().role, "admin");
+        assert_eq!(p.orgs[1].role, "");
+    }
+
+    #[test]
+    fn a_machine_token_carries_its_class_and_a_single_audience() {
+        let p = principal(claims(
+            r#"{"owner":"acme","name":"ci","sub":"m-1","aud":"acme-ci","tokenType":"access-token","type":"application","imp":true}"#,
+        ))
+        .unwrap();
+        assert_eq!(p.class, "application");
+        assert_eq!(p.aud, ["acme-ci"]);
+        assert!(p.imp);
+        assert!(p.home_org().is_none());
+    }
+
+    #[test]
+    fn a_token_minted_for_an_actor_says_so() {
+        let acted = |extra: &str| {
+            principal(claims(&format!(r#"{{"owner":"acme","name":"z","sub":"u-1"{extra}}}"#))).unwrap().acted
+        };
+        assert!(acted(r#","act":{"sub":"key-1","owner":"acme"}"#));
+        assert!(!acted(""));
+        assert!(!acted(r#","act":null"#));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_signed_token_verifies_to_the_claims_it_carries() {
+        let oidc = crate::daemon::test_oidc::MockOidc::start().await;
+        let person = oidc.sign_claims(serde_json::json!({
+            "owner": "lux", "name": "alice", "sub": "user-1", "aud": ["hanzo-cli"],
+            "tokenType": "access-token", "orgs": [{"org": "acme", "role": "owner"}],
+        }));
+        let machine = oidc.sign_claims(serde_json::json!({
+            "owner": "acme", "name": "ci", "sub": "app-1", "aud": ["acme-ci"],
+            "tokenType": "access-token", "type": "application",
+        }));
+        let v = Verifier::new(oidc.origin.clone());
+        let (p, m) = tokio::task::spawn_blocking(move || (v.verify(&person), v.verify(&machine)))
+            .await
+            .unwrap();
+        let (p, m) = (p.unwrap(), m.unwrap());
+        assert_eq!((p.label().as_str(), p.sub.as_str(), p.aud.as_slice()), ("lux/alice", "user-1", ["hanzo-cli".to_string()].as_slice()));
+        assert_eq!(p.home_org().unwrap().org, "acme");
+        assert_eq!(p.class, "");
+        assert_eq!(m.class, "application");
     }
 }

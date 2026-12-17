@@ -20,9 +20,9 @@
 //! * The access token (`/v1/iam/token`) and cloud upstream (`/v1/node/upstream`)
 //!   routes are socket-only.
 
-use crate::auth::Verifier;
+use crate::auth::{Principal, Verifier};
 use crate::me;
-use crate::table::{Busy, Reply, Table};
+use crate::table::{Busy, Reply, Standing, Table};
 use crate::zap::{Request, Response};
 use std::io;
 use std::sync::Arc;
@@ -140,13 +140,13 @@ fn render_metrics(table: &Table) -> Response {
 
 impl Daemon {
     /// Verify `bearer` and check that it is the machine's own person. Returns the
-    /// principal, `owner/name`.
-    pub async fn who(&self, bearer: &str) -> Result<String, (u16, String)> {
+    /// verified principal.
+    pub async fn who(&self, bearer: &str) -> Result<Principal, (u16, String)> {
         let v = self.verifier.clone();
         let bearer = bearer.to_string();
         let r = tokio::task::spawn_blocking(move || {
             let principal = v.verify(&bearer)?;
-            me::admits(&principal, me::effective_identity().as_ref(), me::holds)?;
+            me::admits(&principal.label(), me::effective_identity().as_ref(), me::holds)?;
             Ok(principal)
         })
         .await
@@ -270,6 +270,7 @@ impl Daemon {
                     | "/v1/sync/health"
                     | "/v1/vm/health"
             );
+        let mut token: Option<Principal> = None;
         let who = if local_apps {
             me::effective_identity().map(|id| me::label(&id)).unwrap_or_default()
         } else {
@@ -280,7 +281,11 @@ impl Daemon {
                         .unwrap_or_else(|| "local/key".into())
                 }
                 Some(b) => match self.who(b).await {
-                    Ok(p) => p,
+                    Ok(p) => {
+                        let label = p.label();
+                        token = Some(p);
+                        label
+                    }
                     Err((s, e)) => return refuse(s, &e),
                 },
                 None if via == Via::Http && !local_inference && !local_computer && !local_probe => {
@@ -321,7 +326,12 @@ impl Daemon {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return refuse(403, &e.to_string()),
             Err(e) => return refuse(502, &e.to_string()),
         };
-        match sub.frame(&who, req).await {
+        let standing = match &token {
+            Some(p) => Standing::Token(p),
+            None if via == Via::Socket => Standing::Socket,
+            None => Standing::Open,
+        };
+        match sub.frame_for(&who, standing, req).await {
             Ok(mut r) => {
                 if mutating_state {
                     self.events.notify();
@@ -343,7 +353,6 @@ impl Daemon {
 pub(crate) mod test_oidc {
     use base64::Engine as _;
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
-    use serde::Serialize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -351,14 +360,6 @@ pub(crate) mod test_oidc {
     const RFC8037_D_B64: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
     const RFC8037_X_B64: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
     const KID: &str = "test-ed25519-k1";
-
-    #[derive(Serialize)]
-    struct TestClaims<'a> {
-        iss: &'a str,
-        exp: usize,
-        owner: &'a str,
-        name: &'a str,
-    }
 
     pub struct MockOidc {
         pub origin: String,
@@ -424,6 +425,11 @@ pub(crate) mod test_oidc {
         }
 
         pub fn sign(&self, owner: &str, name: &str) -> String {
+            self.sign_claims(serde_json::json!({ "owner": owner, "name": name }))
+        }
+
+        /// Sign `claims` with `iss` and a one-hour `exp` added.
+        pub fn sign_claims(&self, mut claims: serde_json::Value) -> String {
             let d = base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .decode(RFC8037_D_B64)
                 .unwrap();
@@ -447,17 +453,9 @@ pub(crate) mod test_oidc {
                 .unwrap()
                 .as_secs()
                 + 3600) as usize;
-            jsonwebtoken::encode(
-                &header,
-                &TestClaims {
-                    iss: &self.origin,
-                    exp,
-                    owner,
-                    name,
-                },
-                &key,
-            )
-            .unwrap()
+            claims["iss"] = self.origin.clone().into();
+            claims["exp"] = exp.into();
+            jsonwebtoken::encode(&header, &claims, &key).unwrap()
         }
     }
 }
