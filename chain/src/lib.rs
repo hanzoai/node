@@ -67,6 +67,16 @@ pub fn run_brand(zoo: bool) -> std::process::ExitCode {
     }
 }
 
+/// Run the validator using the spec for a canonical brand id (`"hanzo"`,
+/// `"zoo"`, or `"lux"`). Unknown values default to Hanzo.
+pub fn run_brand_id(brand: &str) -> std::process::ExitCode {
+    match brand.trim().to_ascii_lowercase().as_str() {
+        "zoo" | "zood" => lux_node::run(&ZOO),
+        "lux" | "luxd" => lux_node::run(&LUX),
+        _ => lux_node::run(&HANZO),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;

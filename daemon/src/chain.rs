@@ -235,10 +235,10 @@ impl EmbeddedMultiChain {
                 .name("embedded-9chain".into())
                 .stack_size(CHAIN_THREAD_STACK)
                 .spawn(move || {
-                    let spec = if brand.is_zoo() {
-                        &hanzo_chain::ZOO
-                    } else {
-                        &hanzo_chain::HANZO
+                    let spec = match brand {
+                        Brand::Hanzo => &hanzo_chain::HANZO,
+                        Brand::Zoo => &hanzo_chain::ZOO,
+                        Brand::Lux => &hanzo_chain::LUX,
                     };
                     let mut flags = hanzo_chain::Flags::default();
                     flags.multi = true;

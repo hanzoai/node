@@ -97,7 +97,7 @@ fn main() -> ExitCode {
     if std::env::var("HANZOD_MODE").as_deref() == Ok("chain") {
         #[cfg(feature = "embedded-chain")]
         {
-            return hanzo_chain::run_brand(active_brand.is_zoo());
+            return hanzo_chain::run_brand_id(active_brand.id());
         }
         #[cfg(not(feature = "embedded-chain"))]
         {
