@@ -226,6 +226,27 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             };
         }
+        Some("ha-serve") => {
+            // Standalone HA-only runner: Quasar consensus + etcd/kine + LP-0400 Keeper TCP.
+            // No engine supervisors, mesh, tray, or chain; ideal for dedicated voters and shadow runs.
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("hanzod ha-serve: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            return match rt.block_on(ha_serve_only()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("hanzod ha-serve: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
         Some("install") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             return ExitCode::from(service::run_install(&rest) as u8);
@@ -324,6 +345,28 @@ async fn queue_worker() -> std::io::Result<()> {
         let _ = tokio::signal::ctrl_c().await;
     }
     worker.shutdown();
+    Ok(())
+}
+
+async fn ha_serve_only() -> std::io::Result<()> {
+    let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
+    let ha_sub = ha::Ha::new(ledger);
+    let _ = ha_sub.ensure_running().await?;
+    let _sup = ha_sub.spawn_supervisor();
+    #[cfg(unix)]
+    {
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    ha_sub.stop_embedded().await;
     Ok(())
 }
 

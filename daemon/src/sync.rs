@@ -12,10 +12,10 @@
 //!    touching any live binary, atomically swap binaries (preserving a `.old`
 //!    rollback backup), and trigger a clean reload/restart when `hanzod` itself
 //!    updates.
-//! 3. Keep this host live on the fleet: a signed heartbeat to
-//!    `{cloud_api}/v1/machines/{id}/heartbeat` under the host's one machine
-//!    identity (`crate::machine`, shared with the `hanzo` CLI), so the console's
-//!    fleet view says what is here now rather than what was last typed on it.
+//! 3. Keep this host live on the cloud: a signed heartbeat to
+//!    `{cloud_api}/v1/devices/{id}/heartbeat` under the host's one device key
+//!    (`crate::machine`, shared with the `hanzo` CLI), so its device row says
+//!    what is here now rather than what was last typed on it.
 
 use crate::ledger::Ledger;
 use crate::me;
@@ -97,6 +97,31 @@ fn resolve_bearer_token() -> Option<String> {
         }
     }
     me::refresh_token()
+}
+
+/// The bearer this host links and beats with. With `HANZO_TOKEN_COMMAND` set it is
+/// the command's token and nothing else: when the command yields none there is no
+/// bearer, and the beat is skipped rather than sent with another credential. So a
+/// host holding a fleet credential is always the fleet's `node` and never relinks
+/// as a person's `desktop`. Without the command it is [`resolve_bearer_token`].
+fn device_bearer() -> Option<String> {
+    bearer(
+        me::token_command().as_deref(),
+        me::command_token,
+        resolve_bearer_token,
+    )
+}
+
+/// `run(command)` when a token command is configured, else `fallback()`.
+fn bearer(
+    command: Option<&str>,
+    run: impl FnOnce(&str) -> Option<String>,
+    fallback: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    match command {
+        Some(cmd) => run(cmd),
+        None => fallback(),
+    }
 }
 
 /// Persistent operator configuration for release auto-sync and compute mining.
@@ -296,6 +321,10 @@ pub struct ComputeHeartbeatState {
     pub last_error: Option<String>,
     pub hardware: Option<HardwareInventory>,
     pub mesh_peers: usize,
+    /// The cloud answered 410: this host's key was revoked and cannot link again.
+    /// Final: the daemon stops linking and beating until a new key replaces it.
+    #[serde(default)]
+    pub revoked: bool,
 }
 
 /// Runtime state exposed at `GET /v1/sync`.
@@ -359,6 +388,11 @@ impl SyncCore {
 
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Whether the cloud revoked this host's device key (a 410).
+    pub fn revoked(&self) -> bool {
+        self.state.lock().unwrap().compute.revoked
     }
 
     pub fn config(&self) -> SyncConfig {
@@ -562,41 +596,52 @@ impl SyncCore {
         }))
     }
 
-    /// Keep this host live on the fleet: link it once (idempotent on the host's
-    /// machine key) and send one signed heartbeat to `/v1/machines/{id}/heartbeat`.
+    /// Keep this host live on the cloud: link it once (idempotent on the owner
+    /// and the host's device key) and send one signed heartbeat to
+    /// `/v1/devices/{id}/heartbeat`. After a 410 it does neither: the key was
+    /// revoked, and only a new key links again.
     /// The local hardware inventory still rides in the answer for `GET /v1/sync`.
     pub fn send_compute_heartbeat(&self) -> Result<Value, String> {
+        if self.revoked() {
+            return Err(revoked_error());
+        }
+        self.beat_with(device_bearer())
+    }
+
+    /// One link-and-beat with `token` as the bearer. Without one nothing is sent:
+    /// the beat is skipped and the reason recorded.
+    fn beat_with(&self, token: Option<String>) -> Result<Value, String> {
         let cfg = self.config();
         let card = self.mesh.self_card();
         let mesh_peers = self.mesh.placement_plan().healthy_nodes.saturating_sub(1);
         let hw = detect_hardware();
         let api = cfg.cloud_api.trim_end_matches('/').to_string();
-        let token = resolve_bearer_token();
         let version = env!("CARGO_PKG_VERSION");
         let payload = build_compute_heartbeat_payload(&cfg, &card, &hw, mesh_peers);
 
         let post = |u: &str, b: &Value, t: Option<&str>| post_heartbeat(u, b, t);
         let outcome: Result<(u16, Value, String), (Option<u16>, String)> = (|| {
+            let token = token.as_deref().ok_or((
+                None,
+                "no device credential: the token command yielded none, or none is configured; beat skipped".to_string(),
+            ))?;
             let path = crate::machine::key_path()
                 .ok_or((None, "no config directory for the machine key".to_string()))?;
             let kp = crate::machine::load_or_create_keypair(&path).map_err(|e| (None, e))?;
             let id = match self.state.lock().unwrap().compute.machine_id.clone() {
                 Some(id) => id,
-                None => {
-                    crate::machine::link(
-                        &api,
-                        token.as_deref(),
-                        &kp,
-                        &crate::machine::host_name(),
-                        version,
-                        &post,
-                    )?
-                    .id
-                }
+                None => crate::machine::link(
+                    &api,
+                    Some(token),
+                    &kp,
+                    &crate::machine::host_name(),
+                    version,
+                    &post,
+                )?,
             };
-            let zap = crate::machine::default_zap(&id);
+            let zap = crate::machine::zap(Some(token), &id);
             let (code, body) =
-                crate::machine::beat(&api, token.as_deref(), &kp, &id, version, &zap, 0, &post)
+                crate::machine::beat(&api, Some(token), &kp, &id, version, &zap, 0, &post)
                     .map_err(|e| (None, e))?;
             Ok((code, body, id))
         })();
@@ -608,17 +653,21 @@ impl SyncCore {
         st.compute.last_heartbeat_unix = Some(now);
         match outcome {
             Ok((code, body, id)) => {
-                st.compute.endpoint = format!("{api}/v1/machines/{id}/heartbeat");
+                st.compute.endpoint = format!("{api}/v1/devices/{id}/heartbeat");
                 st.compute.registered = (200..300).contains(&code);
                 st.compute.last_status_code = Some(code);
-                // 404 (row gone) and 410 (revoked): the id is dead, link again next time.
+                // 404: the row is gone, link again next time. 410: the key was
+                // revoked, which is final.
                 st.compute.machine_id = if matches!(code, 404 | 410) {
                     None
                 } else {
                     Some(id)
                 };
+                st.compute.revoked = code == 410;
                 st.compute.last_error = if st.compute.registered {
                     None
+                } else if st.compute.revoked {
+                    Some(revoked_error())
                 } else {
                     Some(format!("HTTP {code}"))
                 };
@@ -631,9 +680,10 @@ impl SyncCore {
                 }))
             }
             Err((code, e)) => {
-                st.compute.endpoint = format!("{api}/v1/machines");
+                st.compute.endpoint = format!("{api}/v1/devices");
                 st.compute.registered = false;
                 st.compute.last_status_code = code;
+                st.compute.revoked = code == Some(410);
                 st.compute.last_error = Some(e.clone());
                 Err(e)
             }
@@ -687,12 +737,16 @@ impl SyncCore {
                     .ok()
                     .flatten();
 
+                    if core_hb.revoked() {
+                        eprintln!("hanzod sync: {}", revoked_error());
+                        break;
+                    }
                     if let Some(code) = status {
                         if is_unsupported_heartbeat_status(code) {
                             if !unsupported_logged {
                                 unsupported_logged = true;
                                 eprintln!(
-                                    "hanzod sync: {}/v1/machines heartbeat returned HTTP {code} (unsupported); backing off to {}s",
+                                    "hanzod sync: {}/v1/devices heartbeat returned HTTP {code} (unsupported); backing off to {}s",
                                     cfg.cloud_api.trim_end_matches('/'),
                                     UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
                                 );
@@ -1037,6 +1091,14 @@ fn build_compute_heartbeat_payload(
 
 const UNSUPPORTED_HEARTBEAT_BACKOFF_SECS: u64 = 3600;
 
+/// What a revoked host says, and the one way back: a new key.
+fn revoked_error() -> String {
+    let key = crate::machine::key_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "the machine key".to_string());
+    format!("the cloud revoked this host's device key; it stops linking and beating until {key} is replaced")
+}
+
 fn is_unsupported_heartbeat_status(status: u16) -> bool {
     matches!(status, 404 | 405 | 501)
 }
@@ -1259,6 +1321,78 @@ mod tests {
         assert!(received.contains("Authorization: Bearer test-token"));
         assert!(received.contains("\"network\":\"mainnet\""));
         assert!(received.contains("\"mining_enabled\":true"));
+    }
+
+    #[test]
+    fn a_revoked_host_neither_links_nor_beats() {
+        let ledger = Arc::new(Ledger::open(
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        ));
+        let fabric = MeshFabric::new(crate::mesh::MeshConfig::from_env_and_disk(), ledger.clone());
+        let core = SyncCore::new(fabric, ledger);
+        core.state.lock().unwrap().compute.revoked = true;
+        let err = core.send_compute_heartbeat().unwrap_err();
+        assert!(err.contains("revoked"), "{err}");
+        // Nothing was attempted: no beat time, no status, no id.
+        let st = core.state.lock().unwrap();
+        assert!(st.compute.last_heartbeat_unix.is_none());
+        assert!(st.compute.last_status_code.is_none());
+        assert!(st.compute.machine_id.is_none());
+    }
+
+    #[test]
+    fn a_configured_token_command_is_the_only_bearer() {
+        let person = || Some("person-token".to_string());
+        assert_eq!(
+            bearer(Some("cmd"), |_| Some("app-token".into()), person),
+            Some("app-token".into())
+        );
+        // The command yielding nothing is no bearer, never another credential.
+        assert_eq!(
+            bearer(
+                Some("cmd"),
+                |_| None,
+                || panic!("fell back past the command")
+            ),
+            None
+        );
+        assert_eq!(
+            bearer(None, |_| panic!("ran a command none configured"), person),
+            Some("person-token".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_token_is_what_the_command_prints_or_none() {
+        assert_eq!(me::command_token("exit 1"), None);
+        assert_eq!(me::command_token("true"), None);
+        assert_eq!(me::command_token("printf ' tok \\n'"), Some("tok".into()));
+        assert_eq!(me::command_token("exit 1"), None);
+    }
+
+    #[test]
+    fn no_bearer_sends_nothing_and_keeps_the_id() {
+        let ledger = Arc::new(Ledger::open(
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        ));
+        let fabric = MeshFabric::new(crate::mesh::MeshConfig::from_env_and_disk(), ledger.clone());
+        let core = SyncCore::new(fabric, ledger);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        core.config.lock().unwrap().cloud_api =
+            format!("http://{}", listener.local_addr().unwrap());
+        core.state.lock().unwrap().compute.machine_id = Some("dev_x".into());
+        let err = core.beat_with(None).unwrap_err();
+        assert!(err.contains("beat skipped"), "{err}");
+        assert!(
+            listener.accept().is_err(),
+            "a request was sent without a bearer"
+        );
+        let st = core.state.lock().unwrap();
+        assert!(st.compute.last_status_code.is_none());
+        assert!(!st.compute.registered && !st.compute.revoked);
+        assert_eq!(st.compute.machine_id.as_deref(), Some("dev_x"));
     }
 
     #[test]

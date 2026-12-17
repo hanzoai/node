@@ -1,17 +1,20 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! This machine on Hanzo Cloud: `/v1/machines`.
+//! This host on Hanzo Cloud: a device in `/v1/devices`.
 //!
-//! A host is ONE machine on the cloud however many binaries run on it. The
-//! identity is the Ed25519 key at `<config>/hanzo/source-key.ed25519` (PKCS#8),
-//! the same file the `hanzo` CLI links with, so the daemon and the CLI are one
-//! row in the fleet, not two. Linking is idempotent on the key; the cloud answers
-//! the same id for the same key, and refuses a second kind for it, which is why
-//! the daemon links as the kind the CLI uses.
+//! A host is ONE device per owner however many binaries run on it. The identity
+//! is the Ed25519 key at `<config>/hanzo/source-key.ed25519` (PKCS#8), the same
+//! file the `hanzo` CLI links with. Linking is idempotent on the owner and the
+//! key: the cloud answers the same id for the same pair, and refuses a second
+//! kind for it. The owner is the principal the bearer carries: the org's
+//! application identity makes a fleet `node`; a person makes the `desktop` the
+//! CLI links, so the daemon and the CLI are one row, not two.
 //!
-//! A heartbeat is signed with that key over the exact message the cloud rebuilds
-//! (`apps/device/device.go beatMessage`): any drift is a 401, never a stale row.
+//! A heartbeat is a JSON document sent as a string and signed with that key over
+//! its SHA-256 (`apps/device/device.go beatMessage`), so every field it reports is
+//! covered: any drift is a 401, never a stale row. A 410 is final: the key was
+//! revoked and cannot link again.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -21,8 +24,16 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The kind the `hanzo` CLI links this host as. One key is one kind on the cloud.
-pub const KIND: &str = "desktop";
+/// The kind this host links as under `bearer`: `node` for an application's
+/// token (the only kind the cloud admits from one), else `desktop`, the kind
+/// the `hanzo` CLI links the same key as for a person.
+pub fn kind(bearer: Option<&str>) -> &'static str {
+    if bearer.is_some_and(crate::me::is_application_jwt) {
+        "node"
+    } else {
+        "desktop"
+    }
+}
 
 /// Where the host's machine key lives: the CLI's path, so there is one identity.
 pub fn key_path() -> Option<PathBuf> {
@@ -120,14 +131,6 @@ pub fn host_name() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// This host as the cloud now knows it.
-#[derive(Debug, Clone)]
-pub struct Linked {
-    pub id: String,
-    pub interval_secs: u64,
-    pub level: String,
-}
-
 /// Link this host (idempotent on the key) and learn its id.
 pub fn link(
     api: &str,
@@ -136,9 +139,9 @@ pub fn link(
     name: &str,
     version: &str,
     post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
-) -> Result<Linked, (Option<u16>, String)> {
+) -> Result<String, (Option<u16>, String)> {
     let body = json!({
-        "kind": KIND,
+        "kind": kind(bearer),
         "name": name,
         "os": canonical_os(),
         "arch": canonical_arch(),
@@ -146,7 +149,7 @@ pub fn link(
         "key": URL_SAFE_NO_PAD.encode(kp.public_key().as_ref()),
     });
     let (code, val) = post(
-        &format!("{}/v1/machines", api.trim_end_matches('/')),
+        &format!("{}/v1/devices", api.trim_end_matches('/')),
         &body,
         bearer,
     )
@@ -155,42 +158,33 @@ pub fn link(
         return Err((
             Some(code),
             format!(
-                "link machine: HTTP {code}: {}",
+                "link device: HTTP {code}: {}",
                 val.get("detail").and_then(Value::as_str).unwrap_or("")
             ),
         ));
     }
-    let data = val.get("data").unwrap_or(&val);
-    let id = data
+    val.get("data")
+        .unwrap_or(&val)
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .ok_or_else(|| {
             (
                 Some(code),
-                "link machine: the cloud answered no id".to_string(),
+                "link device: the cloud answered no id".to_string(),
             )
-        })?
-        .to_string();
-    Ok(Linked {
-        id,
-        interval_secs: data
-            .get("interval")
-            .and_then(Value::as_u64)
-            .unwrap_or(30)
-            .max(5),
-        level: data
-            .get("level")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-    })
+        })
 }
 
-/// The bytes the cloud signs over for a heartbeat (`beatMessage`), with no
-/// providers: the daemon advertises capacity through its own surfaces.
-pub fn signing_message(id: &str, at: &str, version: &str, zap: &str, busy: i32) -> String {
-    format!("hanzo-source-heartbeat/1\n{id}\n{at}\n{version}\n{zap}\n{busy}\n")
+/// The bytes the cloud verifies a heartbeat against (`beatMessage`): the id and
+/// the lowercase hex SHA-256 of the exact beat document sent.
+pub fn signing_message(id: &str, doc: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "hanzo-source-heartbeat/2\n{id}\n{}\n",
+        hex::encode(Sha256::digest(doc.as_bytes()))
+    )
 }
 
 /// Now, as the cloud wants it: RFC 3339 UTC to the second.
@@ -220,13 +214,20 @@ pub fn rfc3339_now() -> String {
     )
 }
 
-/// The dev-link address a machine answers on when it names none.
-pub fn default_zap(id: &str) -> String {
-    format!("https://zap.hanzo.ai/v1/dev/zap/{id}")
+/// The ZAP address this host advertises under `bearer`: none for a fleet `node`,
+/// which the cloud never routes a session to, else the dev-link address.
+pub fn zap(bearer: Option<&str>, id: &str) -> String {
+    if kind(bearer) == "node" {
+        String::new()
+    } else {
+        format!("https://zap.hanzo.ai/v1/dev/zap/{id}")
+    }
 }
 
-/// One signed heartbeat. Answers the HTTP status and body; a 404 or 410 means the
-/// row is gone or revoked and the caller links again.
+/// One signed heartbeat, with no providers: the daemon advertises capacity
+/// through its own surfaces. Answers the HTTP status and body; a 404 means the row
+/// is gone and the caller links again, a 410 that the key was revoked and the
+/// caller stops.
 pub fn beat(
     api: &str,
     bearer: Option<&str>,
@@ -237,22 +238,18 @@ pub fn beat(
     busy: i32,
     post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
 ) -> Result<(u16, Value), String> {
-    let at = rfc3339_now();
-    let sig = URL_SAFE_NO_PAD.encode(
-        kp.sign(signing_message(id, &at, version, zap, busy).as_bytes())
-            .as_ref(),
-    );
-    let body = json!({
-        "id": id,
-        "at": at,
+    let doc = json!({
+        "at": rfc3339_now(),
         "version": version,
         "zap": zap,
         "providers": [],
         "busy": busy,
-        "sig": sig,
-    });
+    })
+    .to_string();
+    let sig = URL_SAFE_NO_PAD.encode(kp.sign(signing_message(id, &doc).as_bytes()).as_ref());
+    let body = json!({ "beat": doc, "sig": sig });
     post(
-        &format!("{}/v1/machines/{id}/heartbeat", api.trim_end_matches('/')),
+        &format!("{}/v1/devices/{id}/heartbeat", api.trim_end_matches('/')),
         &body,
         bearer,
     )
@@ -264,11 +261,36 @@ mod tests {
 
     #[test]
     fn signing_message_is_byte_exact_with_the_cloud() {
-        // apps/device/device.go beatMessage: header, then id, at, version, zap, busy, each
-        // newline-terminated, then one line per provider (none here).
+        // apps/device/dispatch_test.go TestHeartbeatMessageIsByteExact: the same id
+        // and document give the same bytes.
         assert_eq!(
-            signing_message("tgt_1", "2026-12-16T08:00:00Z", "0.6.3", "https://zap.hanzo.ai/v1/dev/zap/tgt_1", 2),
-            "hanzo-source-heartbeat/1\ntgt_1\n2026-12-16T08:00:00Z\n0.6.3\nhttps://zap.hanzo.ai/v1/dev/zap/tgt_1\n2\n"
+            signing_message(
+                "dev_0123456789abcdef0123456789abcdef",
+                r#"{"at":"2026-11-20T10:00:00Z","version":"1.8.4","zap":"","providers":[],"busy":0}"#
+            ),
+            "hanzo-source-heartbeat/2\ndev_0123456789abcdef0123456789abcdef\n4981f45477ae97110fc33cc7ef4e46190ce3030f2c3c136beafd9c8b4b508ab2\n"
+        );
+    }
+
+    #[test]
+    fn an_application_links_a_node_and_a_person_the_desktop() {
+        let jwt = |claims: Value| {
+            format!(
+                "e30.{}.sig",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+            )
+        };
+        let app = jwt(json!({"type": "application", "sub": "admin/hanzo-grid", "owner": "hanzo"}));
+        let person = jwt(json!({"type": "normal-user", "sub": "3f1c", "owner": "hanzo"}));
+        assert_eq!(kind(Some(&app)), "node");
+        assert_eq!(kind(Some(&person)), "desktop");
+        assert_eq!(kind(Some("hk-not-a-jwt")), "desktop");
+        assert_eq!(kind(None), "desktop");
+        // A fleet node advertises no zap; a desktop its dev-link address.
+        assert_eq!(zap(Some(&app), "tgt_1"), "");
+        assert_eq!(
+            zap(Some(&person), "tgt_1"),
+            "https://zap.hanzo.ai/v1/dev/zap/tgt_1"
         );
     }
 
@@ -293,7 +315,7 @@ mod tests {
             |url: &str, body: &Value, bearer: Option<&str>| -> Result<(u16, Value), String> {
                 assert_eq!(bearer, Some("tok"));
                 seen.lock().unwrap().push((url.to_string(), body.clone()));
-                if url.ends_with("/v1/machines") {
+                if url.ends_with("/v1/devices") {
                     Ok((
                         201,
                         json!({"id": "tgt_abc", "interval": 30, "level": "linked"}),
@@ -314,13 +336,13 @@ mod tests {
             &post,
         )
         .unwrap();
-        assert_eq!(linked.id, "tgt_abc");
-        let zap = default_zap(&linked.id);
+        assert_eq!(linked, "tgt_abc");
+        let zap = zap(Some("tok"), &linked);
         let (code, _) = beat(
             "https://api.example",
             Some("tok"),
             &kp,
-            &linked.id,
+            &linked,
             "0.6.3",
             &zap,
             0,
@@ -331,13 +353,16 @@ mod tests {
 
         let seen = seen.lock().unwrap();
         let (url0, b0) = &seen[0];
-        assert_eq!(url0, "https://api.example/v1/machines");
-        assert_eq!(b0["kind"], KIND);
+        assert_eq!(url0, "https://api.example/v1/devices");
+        assert_eq!(b0["kind"], "desktop");
         assert_eq!(b0["name"], "evo");
         let (url1, b1) = &seen[1];
-        assert_eq!(url1, "https://api.example/v1/machines/tgt_abc/heartbeat");
+        assert_eq!(url1, "https://api.example/v1/devices/tgt_abc/heartbeat");
+        // The body is the document and its signature, nothing else.
+        assert_eq!(b1.as_object().unwrap().len(), 2, "{b1}");
+        let doc = b1["beat"].as_str().unwrap();
         // The signature verifies over the cloud's message with the linked public key.
-        let msg = signing_message("tgt_abc", b1["at"].as_str().unwrap(), "0.6.3", &zap, 0);
+        let msg = signing_message("tgt_abc", doc);
         let sig = URL_SAFE_NO_PAD.decode(b1["sig"].as_str().unwrap()).unwrap();
         let pk = ring::signature::UnparsedPublicKey::new(
             &ring::signature::ED25519,
@@ -345,6 +370,12 @@ mod tests {
         );
         pk.verify(msg.as_bytes(), &sig)
             .expect("signature must verify");
-        assert_eq!(b1["providers"], json!([]));
+        // The document names exactly the fields the cloud's beatDoc decodes.
+        let d: Value = serde_json::from_str(doc).unwrap();
+        let mut keys: Vec<_> = d.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["at", "busy", "providers", "version", "zap"]);
+        assert_eq!(d["providers"], json!([]));
+        assert_eq!(d["zap"], zap.as_str());
     }
 }

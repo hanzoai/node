@@ -498,7 +498,6 @@ impl Drop for DiskLock {
         }
     }
 }
-
 #[cfg(not(unix))]
 impl DiskLock {
     fn acquire(_: &Path) -> io::Result<DiskLock> {
