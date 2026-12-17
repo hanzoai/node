@@ -54,9 +54,11 @@ pub fn jwt_identity(access_token: &str) -> Option<Identity> {
 }
 
 /// The person this machine belongs to, as the vault knows them: the stable
-/// subject, the org they are signed in under, and the IAM client they signed in
-/// through. Read from the vault's own token, a label for matching a verified
-/// caller against, never a decision about an unverified one.
+/// subject, their home org, and the IAM client they signed in through. Read from
+/// the vault's own token, a label for matching a verified caller against, never a
+/// decision about an unverified one. The home org is the first `orgs` entry, the
+/// same org a verified token names; the `owner` claim is the org of the app they
+/// signed in through and is not it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
     pub sub: String,
@@ -66,18 +68,28 @@ pub struct Owner {
 
 /// The signed-in person's [`Owner`], or `None` when nobody signed in here with
 /// `hanzo auth login` (a machine credential from `HANZO_TOKEN_COMMAND` is not a
-/// person and owns nothing).
+/// person and owns nothing) or their token names no home org.
 pub fn owner() -> Option<Owner> {
-    let (id, t) = tokens()?;
-    owner_of(&id, &t.access_token)
+    let (_, t) = tokens()?;
+    owner_of(&t.access_token)
 }
 
-fn owner_of(id: &Identity, access_token: &str) -> Option<Owner> {
+fn owner_of(access_token: &str) -> Option<Owner> {
     Some(Owner {
         sub: hanzo_identity::identity::subject(access_token)?,
-        org: id.owner.clone(),
+        org: home_org(access_token)?,
         client: hanzo_identity::identity::party(access_token)?,
     })
+}
+
+/// `org` of the first `{org, role}` entry in a token's `orgs` claim.
+fn home_org(access_token: &str) -> Option<String> {
+    use base64::Engine;
+    let p = access_token.split('.').nth(1)?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
+    let org = v.get("orgs")?.as_array()?.first()?.get("org")?.as_str()?.trim();
+    (!org.is_empty()).then(|| org.to_string())
 }
 
 /// Effective machine identity: interactive `hanzo auth` vault identity first,
@@ -362,17 +374,26 @@ mod owner_tests {
     }
 
     #[test]
-    fn the_owner_is_the_vault_persons_subject_org_and_client() {
-        let id = Identity { owner: "hanzo".into(), name: "z".into() };
-        let o = owner_of(&id, &jwt(r#"{"owner":"hanzo","name":"z","sub":"u-1","aud":["hanzo-cli"]}"#)).unwrap();
-        assert_eq!((o.sub.as_str(), o.org.as_str(), o.client.as_str()), ("u-1", "hanzo", "hanzo-cli"));
+    fn the_owner_is_the_vault_persons_subject_home_org_and_client() {
+        // Signed in through a shared `lux` app: `owner` is the app's org, `orgs[0]` the person's.
+        let t = jwt(r#"{"owner":"lux","name":"z","sub":"u-1","aud":["lux-cli"],"azp":"lux-cli","orgs":[{"org":"acme","role":"member"},{"org":"zoo"}]}"#);
+        let o = owner_of(&t).unwrap();
+        assert_eq!((o.sub.as_str(), o.org.as_str(), o.client.as_str()), ("u-1", "acme", "lux-cli"));
     }
 
     #[test]
     fn a_token_without_a_subject_or_client_owns_nothing() {
-        let id = Identity { owner: "hanzo".into(), name: "z".into() };
-        assert!(owner_of(&id, &jwt(r#"{"owner":"hanzo","name":"z","aud":["hanzo-cli"]}"#)).is_none());
-        assert!(owner_of(&id, &jwt(r#"{"owner":"hanzo","name":"z","sub":"u-1"}"#)).is_none());
-        assert!(owner_of(&id, "not-a-jwt").is_none());
+        let orgs = r#""orgs":[{"org":"hanzo"}]"#;
+        assert!(owner_of(&jwt(&format!(r#"{{"owner":"hanzo","aud":["hanzo-cli"],{orgs}}}"#))).is_none());
+        assert!(owner_of(&jwt(&format!(r#"{{"owner":"hanzo","sub":"u-1",{orgs}}}"#))).is_none());
+        assert!(owner_of("not-a-jwt").is_none());
+    }
+
+    #[test]
+    fn a_token_naming_no_home_org_owns_nothing() {
+        for orgs in ["", r#","orgs":[]"#, r#","orgs":[{"role":"admin"}]"#, r#","orgs":[{"org":" "}]"#] {
+            let t = jwt(&format!(r#"{{"owner":"hanzo","sub":"u-1","aud":["hanzo-cli"]{orgs}}}"#));
+            assert!(owner_of(&t).is_none(), "{orgs}");
+        }
     }
 }

@@ -51,6 +51,8 @@ struct Claims {
     scope: String,
     #[serde(default)]
     imp: bool,
+    /// RFC 8693 actor: set when somebody acted for the subject.
+    act: Option<serde_json::Value>,
     #[serde(default)]
     orgs: Vec<OrgRef>,
 }
@@ -73,6 +75,9 @@ pub struct Principal {
     pub scope: String,
     /// An operator impersonating the subject.
     pub imp: bool,
+    /// The token was minted for an actor (an org key, an operator) acting for the
+    /// subject; the subject is the person, the bearer is not.
+    pub acted: bool,
     /// Memberships, home org first.
     pub orgs: Vec<OrgRef>,
 }
@@ -182,6 +187,7 @@ fn principal(c: Claims) -> Result<Principal, String> {
         class: c.class,
         scope: c.scope,
         imp: c.imp,
+        acted: c.act.is_some_and(|a| !a.is_null()),
         orgs: c.orgs,
     })
 }
@@ -229,7 +235,7 @@ mod tests {
         assert_eq!(p.azp, "hanzo-cli");
         assert_eq!(p.token_type, "access-token");
         assert_eq!(p.class, "");
-        assert!(!p.imp);
+        assert!(!p.imp && !p.acted);
         assert_eq!(p.home_org().unwrap().org, "acme");
         assert_eq!(p.home_org().unwrap().role, "admin");
         assert_eq!(p.orgs[1].role, "");
@@ -245,6 +251,16 @@ mod tests {
         assert_eq!(p.aud, ["acme-ci"]);
         assert!(p.imp);
         assert!(p.home_org().is_none());
+    }
+
+    #[test]
+    fn a_token_minted_for_an_actor_says_so() {
+        let acted = |extra: &str| {
+            principal(claims(&format!(r#"{{"owner":"acme","name":"z","sub":"u-1"{extra}}}"#))).unwrap().acted
+        };
+        assert!(acted(r#","act":{"sub":"key-1","owner":"acme"}"#));
+        assert!(!acted(""));
+        assert!(!acted(r#","act":null"#));
     }
 
     #[tokio::test(flavor = "multi_thread")]
