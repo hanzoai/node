@@ -40,8 +40,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 
-use alloy_consensus::{Transaction as _, TxEnvelope};
 use alloy_primitives::{Address, B256, U256};
+use lux_evm::LuxTx;
 
 use crate::vm::Error;
 
@@ -66,7 +66,7 @@ pub const REFUSAL: u64 = 600;
 /// build attempt is a cost a peer could make us pay repeatedly.
 #[derive(Clone, Debug)]
 pub(super) struct Pending {
-    pub tx: TxEnvelope,
+    pub tx: LuxTx,
     pub sender: Address,
 }
 
@@ -358,8 +358,6 @@ impl Pool {
 mod tests {
     use super::*;
     use crate::evm::tests_support::raw_paying;
-    use alloy_consensus::transaction::SignerRecoverable as _;
-    use alloy_eips::eip2718::Decodable2718 as _;
 
     const BASE: u128 = 25_000_000_000;
     const CAP: u128 = 100_000_000_000;
@@ -367,7 +365,7 @@ mod tests {
 
     fn paying(from: u8, nonce: u64, cap: u128, tip: u128) -> Pending {
         let raw = raw_paying(from, nonce, 1, cap, tip);
-        let tx = TxEnvelope::decode_2718(&mut &raw[..]).expect("a transaction");
+        let tx = LuxTx::decode_2718(&mut &raw[..]).expect("a transaction");
         let sender = tx.recover_signer().expect("a sender");
         Pending { tx, sender }
     }

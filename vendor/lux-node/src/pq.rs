@@ -177,15 +177,22 @@ impl Kem {
     pub const MLKEM1024: Kem = Kem(0x02);
     /// Classical X25519, carried only as a marker to refuse.
     pub const X25519_UNSAFE: Kem = Kem(0x90);
+    /// Classical-hybrid X-Wing (X25519 + ML-KEM-768), excluded from strict-PQ
+    /// because it incorporates classical X25519. Carried only as a marker to refuse.
+    pub const XWING_HYBRID: Kem = Kem(0x91);
+    /// Alias for [`Kem::XWING_HYBRID`].
+    pub const XWING_EXCLUDED: Kem = Kem::XWING_HYBRID;
 
-    /// Whether this scheme is post-quantum.
+    /// Whether this scheme is pure post-quantum (FIPS 203 ML-KEM only; excludes
+    /// X25519 and classical-hybrid schemes such as X-Wing).
     pub fn is_post_quantum(self) -> bool {
         self == Kem::MLKEM768 || self == Kem::MLKEM1024
     }
 
-    /// Whether a strict-profile peer refuses this scheme outright.
+    /// Whether a strict-profile peer refuses this scheme outright as classical
+    /// or classical-hybrid.
     pub fn is_forbidden_in_pq_mode(self) -> bool {
-        self == Kem::X25519_UNSAFE
+        self == Kem::X25519_UNSAFE || self == Kem::XWING_HYBRID
     }
 
     /// The encapsulation-key width, for a scheme this build implements.
@@ -214,40 +221,45 @@ impl core::fmt::Debug for Kem {
             Kem::MLKEM768 => f.write_str("ml-kem-768"),
             Kem::MLKEM1024 => f.write_str("ml-kem-1024"),
             Kem::X25519_UNSAFE => f.write_str("x25519-unsafe"),
+            Kem::XWING_HYBRID => f.write_str("xwing-hybrid-unsafe"),
             Kem(b) => write!(f, "kem(0x{b:02x})"),
         }
     }
 }
 
-/// The policy a link is held to, and the two values it commits to on the wire.
+/// The policy a link is held to, and the values it commits to on the wire.
 ///
-/// One value per connection. The remote must advertise the same profile, the
-/// same chain and the same scheme, or the handshake stops.
+/// Strict PQ (ML-DSA-65 + ML-KEM-768/1024; zero X25519, zero X-Wing, zero
+/// permissive profile) is the unconditional default. The remote must advertise
+/// the same strict profile, the same chain, and the same pure-PQ scheme, or
+/// the handshake fails closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub profile: Profile,
     pub chain: [u8; CHAIN_ID_LEN],
     pub kem: Kem,
-    pub forbid_classical_kem: bool,
     /// RFC 5705 TLS 1.3 channel exporter bound into every V2 signature
     /// (`msg ‖ u32BE(channel.len()) ‖ channel`).
     pub channel: Vec<u8>,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self::strict_pq()
+    }
+}
+
 impl Config {
-    /// What the running network puts on the wire.
+    /// Unconditional strict-PQ default (ML-DSA-65 + ML-KEM-768).
     ///
-    /// The chain commitment is zero because that is the value a Go node sends:
-    /// `mesh.go` builds its `HandshakeConfig` with a profile, a scheme and the
-    /// refusal switch, and leaves `ChainID` at its zero value. A node that
-    /// invented a chain commitment here would be refused by every peer on the
-    /// network for disagreeing about which chain it is on.
+    /// The chain commitment is zero because that is the value a Go node sends
+    /// on legacy unpinned links (`mesh.go`). Prefer [`Config::for_chain`] for
+    /// cross-chain domain separation.
     pub fn strict_pq() -> Self {
         Self {
             profile: Profile::STRICT_PQ,
             chain: [0u8; CHAIN_ID_LEN],
             kem: Kem::MLKEM768,
-            forbid_classical_kem: true,
             channel: Vec::new(),
         }
     }
@@ -259,7 +271,6 @@ impl Config {
             profile: Profile::STRICT_PQ,
             chain,
             kem: Kem::MLKEM768,
-            forbid_classical_kem: true,
             channel: Vec::new(),
         }
     }
@@ -276,8 +287,8 @@ impl Config {
         channel_bound(msg, &self.channel)
     }
 
-    /// Refuse a local configuration that could not produce a valid handshake,
-    /// before a peer is contacted with it.
+    /// Refuse any non-strict or classical/hybrid local configuration before a
+    /// peer is contacted with it.
     fn check(&self) -> Result<(), Error> {
         if self.kem.is_forbidden_in_pq_mode() {
             return Err(Error::ClassicalKem(self.kem));
@@ -285,8 +296,8 @@ impl Config {
         if !self.kem.is_post_quantum() {
             return Err(Error::KemScheme { want: self.kem, got: self.kem });
         }
-        if self.profile == Profile::NONE {
-            return Err(Error::ProfileMismatch { want: self.profile, got: self.profile });
+        if !self.profile.is_strict() {
+            return Err(Error::ProfileMismatch { want: Profile::STRICT_PQ, got: self.profile });
         }
         Ok(())
     }
@@ -449,6 +460,9 @@ impl Init {
     pub fn decode(bytes: &[u8], kem: Kem) -> Result<Self, Error> {
         let mut r = Cursor::new(bytes);
         let (version, profile, chain, scheme, node) = r.header()?;
+        if scheme.is_forbidden_in_pq_mode() {
+            return Err(Error::ClassicalKem(scheme));
+        }
         if scheme != kem {
             return Err(Error::KemScheme { want: kem, got: scheme });
         }
@@ -512,6 +526,9 @@ impl Resp {
     pub fn decode(bytes: &[u8], kem: Kem) -> Result<Self, Error> {
         let mut r = Cursor::new(bytes);
         let (version, profile, chain, scheme, node) = r.header()?;
+        if scheme.is_forbidden_in_pq_mode() {
+            return Err(Error::ClassicalKem(scheme));
+        }
         if scheme != kem {
             return Err(Error::KemScheme { want: kem, got: scheme });
         }
@@ -879,7 +896,7 @@ fn check_init_version(opts: &GreetOptions, init: &Init) -> Result<(), Error> {
     if init.chain != cfg.chain {
         return Err(Error::ChainMismatch);
     }
-    if cfg.forbid_classical_kem && init.kem.is_forbidden_in_pq_mode() {
+    if init.kem.is_forbidden_in_pq_mode() {
         return Err(Error::ClassicalKem(init.kem));
     }
     if init.kem != cfg.kem {
@@ -910,7 +927,7 @@ fn check_resp_version(cfg: &Config, init: &Init, resp: &Resp) -> Result<(), Erro
     if resp.chain != cfg.chain {
         return Err(Error::ChainMismatch);
     }
-    if cfg.forbid_classical_kem && resp.kem.is_forbidden_in_pq_mode() {
+    if resp.kem.is_forbidden_in_pq_mode() {
         return Err(Error::ClassicalKem(resp.kem));
     }
     if resp.kem != init.kem {
@@ -963,7 +980,7 @@ fn check_init(cfg: &Config, init: &Init) -> Result<(), Error> {
     if init.chain != cfg.chain {
         return Err(Error::ChainMismatch);
     }
-    if cfg.forbid_classical_kem && init.kem.is_forbidden_in_pq_mode() {
+    if init.kem.is_forbidden_in_pq_mode() {
         return Err(Error::ClassicalKem(init.kem));
     }
     if init.kem != cfg.kem {
@@ -997,7 +1014,7 @@ fn check_resp(cfg: &Config, init: &Init, resp: &Resp) -> Result<(), Error> {
     if resp.chain != cfg.chain {
         return Err(Error::ChainMismatch);
     }
-    if cfg.forbid_classical_kem && resp.kem.is_forbidden_in_pq_mode() {
+    if resp.kem.is_forbidden_in_pq_mode() {
         return Err(Error::ClassicalKem(resp.kem));
     }
     if resp.kem != init.kem {
@@ -1462,10 +1479,15 @@ mod tests {
 
     #[test]
     fn a_peer_on_another_profile_or_chain_is_refused() {
-        let mut other_profile = Config::strict_pq();
-        other_profile.profile = Profile::PERMISSIVE;
-        other_profile.forbid_classical_kem = false;
-        let (_, accepter, _, _) = run_with(other_profile, Config::strict_pq());
+        // Permissive profile is unconditionally refused locally and on the wire.
+        let mut permissive = Config::strict_pq();
+        permissive.profile = Profile::PERMISSIVE;
+        assert!(matches!(permissive.check(), Err(Error::ProfileMismatch { .. })));
+
+        // Strict-PQ vs FIPS profile mismatch is refused.
+        let mut fips = Config::strict_pq();
+        fips.profile = Profile::FIPS;
+        let (_, accepter, _, _) = run_with(fips, Config::strict_pq());
         assert!(matches!(accepter, Err(Error::ProfileMismatch { .. })), "{accepter:?}");
 
         let mut other_chain = Config::strict_pq();
@@ -1525,28 +1547,59 @@ mod tests {
 
     #[test]
     fn classical_key_exchange_is_refused_on_both_sides_of_the_link() {
-        let mut classical = Config::strict_pq();
-        classical.kem = Kem::X25519_UNSAFE;
-        assert!(matches!(classical.check(), Err(Error::ClassicalKem(_))));
+        for forbidden in [Kem::X25519_UNSAFE, Kem::XWING_HYBRID] {
+            let mut classical = Config::strict_pq();
+            classical.kem = forbidden;
+            assert!(matches!(classical.check(), Err(Error::ClassicalKem(k)) if k == forbidden));
+            assert!(!forbidden.is_post_quantum());
+            assert!(forbidden.is_forbidden_in_pq_mode());
+        }
+
+        let mut permissive = Config::strict_pq();
+        permissive.profile = Profile::PERMISSIVE;
+        assert!(matches!(permissive.check(), Err(Error::ProfileMismatch { .. })));
 
         let mut none = Config::strict_pq();
         none.profile = Profile::NONE;
         assert!(matches!(none.check(), Err(Error::ProfileMismatch { .. })));
 
-        // And a peer that puts the marker on the wire, against a strict
-        // config, is refused for the marker rather than for the width.
+        assert_eq!(Config::default(), Config::strict_pq());
+
+        // And a peer that puts a classical or X-Wing marker on the wire,
+        // against a strict config, is refused with ClassicalKem on both unit
+        // checks and live TCP sockets before any lattice arithmetic runs.
         let cfg = Config::strict_pq();
-        let init = Init {
-            version: PROTOCOL_VERSION,
-            profile: cfg.profile,
-            chain: cfg.chain,
-            kem: Kem::X25519_UNSAFE,
-            node: [1u8; NODE_ID_LEN],
-            identity_key: vec![0u8; IDENTITY_KEY_LEN],
-            kem_key: vec![0u8; 32],
-            signature: vec![0u8; IDENTITY_SIGNATURE_LEN],
-        };
-        assert!(matches!(check_init(&cfg, &init), Err(Error::ClassicalKem(_))));
+        for forbidden in [Kem::X25519_UNSAFE, Kem::XWING_HYBRID] {
+            let init = Init {
+                version: PROTOCOL_VERSION,
+                profile: cfg.profile,
+                chain: cfg.chain,
+                kem: forbidden,
+                node: [1u8; NODE_ID_LEN],
+                identity_key: vec![0u8; IDENTITY_KEY_LEN],
+                kem_key: vec![0u8; 32],
+                signature: vec![0u8; IDENTITY_SIGNATURE_LEN],
+            };
+            assert!(matches!(check_init(&cfg, &init), Err(Error::ClassicalKem(k)) if k == forbidden));
+            assert!(matches!(
+                Init::decode(&init.canonical(), cfg.kem),
+                Err(Error::ClassicalKem(k)) if k == forbidden
+            ));
+
+            let honest = Identity::generate().expect("identity");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let raw = init.canonical();
+            std::thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).expect("dial");
+                let _ = write_frame(&mut s, &raw);
+                let _ = std::io::copy(&mut s, &mut std::io::sink());
+            });
+            let (mut s, _) = listener.accept().expect("accept");
+            let refused = greet(&mut s, &cfg, &honest, Role::Responder, None)
+                .expect_err("classical/X-Wing KEM must be hard-rejected over TCP");
+            assert!(matches!(refused, Error::ClassicalKem(k) if k == forbidden), "{refused}");
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::ledger::Ledger;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -43,6 +43,9 @@ pub struct EmbeddedMultiConfig {
     pub networks: Vec<String>,
     pub produce_ms: Option<u64>,
     pub archive: Option<String>,
+    pub pq_finality_height: Option<u64>,
+    pub pq_finality_heights: BTreeMap<String, u64>,
+    pub strict_sealed: bool,
 }
 
 impl EmbeddedMultiConfig {
@@ -154,6 +157,32 @@ impl EmbeddedMultiConfig {
 
         let archive = get("HANZO_CHAIN_ARCHIVE");
 
+        let mut pq_finality_height = None;
+        let mut pq_finality_heights = BTreeMap::new();
+        if let Some(raw) = get("HANZO_CHAIN_PQ_FINALITY_HEIGHT") {
+            if raw.contains('=') {
+                for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let (k, h_str) = entry.split_once('=').ok_or_else(|| {
+                        format!(
+                            "invalid HANZO_CHAIN_PQ_FINALITY_HEIGHT entry {entry:?}: expected '<brand>/<network>=<height>'"
+                        )
+                    })?;
+                    let h = h_str.trim().parse::<u64>().map_err(|e| {
+                        format!("invalid HANZO_CHAIN_PQ_FINALITY_HEIGHT height {h_str:?}: {e}")
+                    })?;
+                    pq_finality_heights.insert(k.trim().to_ascii_lowercase(), h);
+                }
+            } else {
+                pq_finality_height = Some(raw.parse::<u64>().map_err(|e| {
+                    format!("invalid HANZO_CHAIN_PQ_FINALITY_HEIGHT {raw:?}: {e}")
+                })?);
+            }
+        }
+
+        let strict_sealed = get("HANZO_CHAIN_STRICT_SEALED")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+
         Ok(Some(Self {
             data,
             committee,
@@ -165,6 +194,9 @@ impl EmbeddedMultiConfig {
             networks,
             produce_ms,
             archive,
+            pq_finality_height,
+            pq_finality_heights,
+            strict_sealed,
         }))
     }
 }
@@ -237,14 +269,20 @@ impl EmbeddedMultiChain {
                 flags.mesh = Some(bg_cfg.mesh);
                 flags.produce = bg_cfg.produce_ms.map(Duration::from_millis);
                 flags.archive = bg_cfg.archive.clone();
+                flags.pq_finality_height = bg_cfg.pq_finality_height;
+                flags.pq_finality_heights = bg_cfg.pq_finality_heights.clone();
+                flags.strict_sealed = bg_cfg.strict_sealed;
 
                 eprintln!(
-                    "{}: starting embedded 9-chain validator (data={} rpc={} mesh={} peers={})",
+                    "{}: starting embedded 9-chain validator (data={} rpc={} mesh={} peers={} strict_sealed={} pq_finality={:?}/{:?})",
                     brand.daemon_name(),
                     bg_cfg.data.display(),
                     bg_cfg.rpc,
                     bg_cfg.mesh,
-                    bg_cfg.peers.len()
+                    bg_cfg.peers.len(),
+                    bg_cfg.strict_sealed,
+                    bg_cfg.pq_finality_height,
+                    bg_cfg.pq_finality_heights.len()
                 );
 
                 match hanzo_chain::MultiNode::start(spec, flags) {
@@ -515,5 +553,34 @@ mod tests {
         assert_eq!(cfg.committee, Some(PathBuf::from("/custom/committee.txt")));
         assert_eq!(cfg.rpc.port(), 29630);
         assert_eq!(cfg.mesh.port(), 29640);
+        assert!(!cfg.strict_sealed);
+        assert_eq!(cfg.pq_finality_height, None);
+        assert!(cfg.pq_finality_heights.is_empty());
+    }
+
+    #[test]
+    fn parses_pq_finality_height_global_and_per_chain_and_strict_sealed() {
+        let mut env = HashMap::new();
+        env.insert("HANZO_CHAIN_MULTI".into(), "1".into());
+        env.insert("HANZO_CHAIN_PQ_FINALITY_HEIGHT".into(), "42".into());
+        env.insert("HANZO_CHAIN_STRICT_SEALED".into(), "1".into());
+        let cfg = EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z")))
+            .unwrap()
+            .expect("enabled");
+        assert_eq!(cfg.pq_finality_height, Some(42));
+        assert!(cfg.pq_finality_heights.is_empty());
+        assert!(cfg.strict_sealed);
+
+        env.insert(
+            "HANZO_CHAIN_PQ_FINALITY_HEIGHT".into(),
+            "lux/mainnet=1083850, zoo/mainnet=1850, hanzo/devnet=1120".into(),
+        );
+        let cfg2 = EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z")))
+            .unwrap()
+            .expect("enabled");
+        assert_eq!(cfg2.pq_finality_height, None);
+        assert_eq!(cfg2.pq_finality_heights.get("lux/mainnet"), Some(&1083850));
+        assert_eq!(cfg2.pq_finality_heights.get("zoo/mainnet"), Some(&1850));
+        assert_eq!(cfg2.pq_finality_heights.get("hanzo/devnet"), Some(&1120));
     }
 }

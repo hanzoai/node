@@ -26,6 +26,7 @@
 //! here is killed mid-write, because a validator that dies between recording a
 //! vote and sending it has to be able to come back and send it.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -114,6 +115,14 @@ fn command(spec: &Spec, args: &[String]) -> Result<(), String> {
             };
             println!("{line}");
         }
+        Command::PublishUpgrade(flags) => {
+            let line = if flags.is_multi() {
+                crate::multi::publish_upgrade(spec, &flags)?
+            } else {
+                publish_upgrade(spec, &flags)?
+            };
+            println!("{line}");
+        }
         Command::Run(flags) => {
             // Signals before anything long-running, so a Ctrl-C during startup
             // is still a clean stop.
@@ -155,8 +164,11 @@ pub fn usage(spec: &Spec) -> String {
   --rpc <addr>         JSON-RPC address                (default {RPC})
   --mesh <addr>        validator mesh address, also --stake  (default {MESH})
   --genesis <file>     this network's genesis from a file, checked against it
-  --upgrade <file>     this network's upgrade.json; an entry this node does not
-                       run refuses the start
+  --upgrade <file>     upgrade.json (single chain, or per-chain map keyed by
+                       '<brand>/<network>' in --multi mode); an entry this node
+                       does not run refuses the start
+  --upgrade-dir <dir>  directory of per-chain upgrade JSON files
+                       (<dir>/<brand>/<network>.json or <dir>/<brand>-<network>.json)
   --chain <hex32>      the chain's 32-byte id, as the P-chain issued it
   --plugin <addr>      run the chain in its own process, at this address —
                        a host:port, or the path of a unix socket
@@ -168,9 +180,13 @@ pub fn usage(spec: &Spec) -> String {
                        vote execution_state_root binding mode (default executed)
   --executed-binding-height <H>
                        upgrade height at which binding transitions transport->executed
+  --pq-finality-height <H|k=H,...>
+                       upgrade height at which Quasar finality transitions historical BLS v3 -> ML-DSA-65 v4
+  --strict-sealed      enforce LP-10602 v2 strict-PQ ChaCha20-Poly1305 AEAD framing on every peer link
   --import-chain-data <file>
                        import an RLP export at startup, before consensus
   --publish            print this validator's committee line, and exit
+  --publish-upgrade    print this validator's 5-column BLS+ML-DSA-65 upgrade committee line, and exit
   --version            print the version, and exit
   --help               print this text, and exit
 
@@ -204,6 +220,7 @@ pub enum Command {
     Help,
     Version,
     Publish(Flags),
+    PublishUpgrade(Flags),
     Run(Flags),
 }
 
@@ -224,6 +241,7 @@ pub struct Flags {
     pub mesh: Option<SocketAddr>,
     pub genesis: Option<PathBuf>,
     pub upgrade: Option<PathBuf>,
+    pub upgrade_dir: Option<PathBuf>,
     pub chain: Option<Id>,
     pub plugin: Option<String>,
     pub plugin_id: Option<[u8; 20]>,
@@ -232,6 +250,9 @@ pub struct Flags {
     pub import: Option<PathBuf>,
     pub vote_binding: Option<VoteBinding>,
     pub executed_binding_height: Option<u64>,
+    pub pq_finality_height: Option<u64>,
+    pub pq_finality_heights: BTreeMap<String, u64>,
+    pub strict_sealed: bool,
 }
 
 impl Flags {
@@ -259,6 +280,7 @@ impl Command {
         }
         let mut flags = Flags::default();
         let mut publish = false;
+        let mut publish_upgrade = false;
         let mut seen: Vec<&str> = Vec::new();
         let mut it = args.iter();
         while let Some(arg) = it.next() {
@@ -272,8 +294,16 @@ impl Command {
                 publish = true;
                 continue;
             }
+            if name == "--publish-upgrade" {
+                publish_upgrade = true;
+                continue;
+            }
             if name == "--multi" {
                 flags.multi = true;
+                continue;
+            }
+            if name == "--strict-sealed" {
+                flags.strict_sealed = true;
                 continue;
             }
             let value = || it.clone().next().ok_or_else(|| format!("{arg} needs a value"));
@@ -291,6 +321,7 @@ impl Command {
                 | "--mesh"
                 | "--genesis"
                 | "--upgrade"
+                | "--upgrade-dir"
                 | "--chain"
                 | "--plugin"
                 | "--plugin-id"
@@ -298,6 +329,7 @@ impl Command {
                 | "--archive"
                 | "--vote-binding"
                 | "--executed-binding-height"
+                | "--pq-finality-height"
                 | "--import-chain-data" => value()?.clone(),
                 other => return Err(format!("{other} is not a flag; --help lists them")),
             };
@@ -327,6 +359,7 @@ impl Command {
                 "--mesh" => flags.mesh = Some(address(arg, &v)?),
                 "--genesis" => flags.genesis = Some(v.into()),
                 "--upgrade" => flags.upgrade = Some(v.into()),
+                "--upgrade-dir" => flags.upgrade_dir = Some(v.into()),
                 "--chain" => flags.chain = Some(hex(name, &v)?),
                 "--plugin" => flags.plugin = Some(v),
                 "--plugin-id" => flags.plugin_id = Some(hex(name, &v)?),
@@ -349,10 +382,37 @@ impl Command {
                         .map_err(|_| format!("{name}: {v} is not a non-negative integer"))?;
                     flags.executed_binding_height = Some(h);
                 }
+                "--pq-finality-height" => {
+                    if v.contains('=') {
+                        for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            let (k, raw_h) = entry.split_once('=').ok_or_else(|| {
+                                format!("{name}: expected '<brand>/<network>=<height>', got {entry:?}")
+                            })?;
+                            let h: u64 = raw_h.trim().parse().map_err(|_| {
+                                format!("{name}: {raw_h:?} is not a non-negative integer")
+                            })?;
+                            flags.pq_finality_heights.insert(k.trim().to_ascii_lowercase(), h);
+                        }
+                    } else {
+                        let h: u64 = v
+                            .parse()
+                            .map_err(|_| format!("{name}: {v} is not a non-negative integer"))?;
+                        flags.pq_finality_height = Some(h);
+                    }
+                }
                 _ => flags.import = Some(v.into()),
             }
         }
-        Ok(if publish { Command::Publish(flags) } else { Command::Run(flags) })
+        if publish && publish_upgrade {
+            return Err("--publish and --publish-upgrade are mutually exclusive".into());
+        }
+        Ok(if publish_upgrade {
+            Command::PublishUpgrade(flags)
+        } else if publish {
+            Command::Publish(flags)
+        } else {
+            Command::Run(flags)
+        })
     }
 }
 
@@ -464,11 +524,50 @@ impl On {
         };
         net.check(&raw).map_err(|e| format!("{source}: {e}"))?;
         let mut genesis = crate::genesis::parse(&raw).map_err(|e| format!("{source}: {e}"))?;
-        if let Some(path) = &flags.upgrade {
-            let at = path.display().to_string();
-            let doc =
-                std::fs::read_to_string(path).map_err(|e| format!("cannot read {at}: {e}"))?;
-            crate::genesis::upgrade(&mut genesis, &doc).map_err(|e| format!("{at}: {e}"))?;
+        match (&flags.upgrade, &flags.upgrade_dir) {
+            (Some(_), Some(_)) => {
+                return Err("--upgrade and --upgrade-dir are two sources; give one".into());
+            }
+            (Some(path), None) => {
+                let at = path.display().to_string();
+                let doc =
+                    std::fs::read_to_string(path).map_err(|e| format!("cannot read {at}: {e}"))?;
+                crate::genesis::upgrade(&mut genesis, &doc).map_err(|e| format!("{at}: {e}"))?;
+            }
+            (None, Some(dir)) => {
+                if !dir.is_dir() {
+                    return Err(format!("--upgrade-dir {}: not a directory", dir.display()));
+                }
+                let nested = dir.join(brand).join(format!("{}.json", net.name));
+                let flat = dir.join(format!("{}-{}.json", brand, net.name));
+                if let Some(path) = [nested, flat].into_iter().find(|p| p.is_file()) {
+                    let at = path.display().to_string();
+                    let doc = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("cannot read {at}: {e}"))?;
+                    crate::genesis::upgrade(&mut genesis, &doc)
+                        .map_err(|e| format!("{at}: {e}"))?;
+                } else {
+                    crate::genesis::apply_default_pq_upgrade(&mut genesis)
+                        .map_err(|e| format!("{source} default PQ upgrade: {e}"))?;
+                }
+            }
+            (None, None) => {
+                if let Some(sibling) = flags
+                    .genesis
+                    .as_ref()
+                    .map(|p| p.with_file_name("upgrade.json"))
+                    .filter(|p| p.is_file())
+                {
+                    let at = sibling.display().to_string();
+                    let doc = std::fs::read_to_string(&sibling)
+                        .map_err(|e| format!("cannot read {at}: {e}"))?;
+                    crate::genesis::upgrade(&mut genesis, &doc)
+                        .map_err(|e| format!("{at}: {e}"))?;
+                } else {
+                    crate::genesis::apply_default_pq_upgrade(&mut genesis)
+                        .map_err(|e| format!("{source} default PQ upgrade: {e}"))?;
+                }
+            }
         }
         // What luxd refuses to start on, this node refuses too.
         genesis.verify().map_err(|e| format!("{source}: {e}"))?;
@@ -503,6 +602,13 @@ pub fn publish(spec: &Spec, flags: &Flags) -> Result<String, String> {
     let keys = Keys::open(data(spec, flags)?)?;
     let on = On::read(spec, flags)?;
     Ok(keys.publish(&on.chain))
+}
+
+/// The 5-column BLS+ML-DSA-65 upgrade committee line this validator publishes.
+pub fn publish_upgrade(spec: &Spec, flags: &Flags) -> Result<String, String> {
+    let keys = Keys::open(data(spec, flags)?)?;
+    let on = On::read(spec, flags)?;
+    Ok(keys.publish_upgrade(&on.chain))
 }
 
 /// The validators, from the one source the flags name.
@@ -621,7 +727,20 @@ impl Node {
             (None, Some(h)) => VoteBindingPolicy::upgrade_gated(h),
             (None, None) => VoteBindingPolicy::executed(),
         };
-        let engine = Engine::new(me, keys.consensus.clone(), &committee, 1, on.chain)?
+        let mut engine = if !committee.has_bls_keys() && committee.has_pq_keys() {
+            Engine::new_pq(me, keys.pq_consensus.clone(), &committee, 1, on.chain)?
+        } else {
+            let eng = Engine::new(me, keys.consensus.clone(), &committee, 1, on.chain)?;
+            if let Some(h) = flags.pq_finality_height {
+                eng.with_pq_activation(
+                    keys.pq_consensus.clone(),
+                    lux_consensus::pq::PqActivationPolicy::upgrade_at(h),
+                )?
+            } else {
+                eng
+            }
+        };
+        engine = engine
             .with_vote_binding(vote_binding)
             .with_ledger(ledger.clone())
             .with_gate(gate.clone())
@@ -638,8 +757,12 @@ impl Node {
             None => None,
         };
 
-        let host = Host::bind(Config { identity: Arc::new(keys.identity), bind: mesh_at })
-            .map_err(|e| format!("cannot bind the validator mesh at {mesh_at}: {e}"))?;
+        let host = if flags.strict_sealed {
+            Host::bind_strict_pq(Config { identity: Arc::new(keys.identity), bind: mesh_at }, on.chain)
+        } else {
+            Host::bind(Config { identity: Arc::new(keys.identity), bind: mesh_at })
+        }
+        .map_err(|e| format!("cannot bind the validator mesh at {mesh_at}: {e}"))?;
         // One signature per height, on the device before the key is used: the
         // file v0.2.x wrote, read the same way.
         let votes = Journal::open(data.join("votes"))
@@ -682,7 +805,7 @@ impl Node {
         }
         println!("  validator     {seat} of {n}, id {}", alloy_primitives::hex::encode(me));
         println!("  identity      ML-DSA-65, proved on every link");
-        println!("  committee     {source}, weight {}", engine.set().carried());
+        println!("  committee     {source}, weight {}", engine.carried());
         println!("  quorum        {} of {n}", engine.quorum());
         println!("  window        {} ms a proposer", window.as_millis());
         println!("  mesh          {}", host.addr());

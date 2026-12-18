@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use blst::min_pk::SecretKey;
 use lux_consensus::cert::{NodeId, VoteVerifier, DST};
+use lux_consensus::pq::{read_pq_vote_message, PqSignedVote, PqSigningKey, PqTally};
 use lux_consensus::vote::{read_message, SignedVote, VoteTransport};
 use lux_consensus::Tally;
 
@@ -104,16 +105,45 @@ impl Host {
         Self::bind_inner(cfg, Some(WireV2Policy { chain, aead_seal, allow_legacy_v1 }))
     }
 
+    /// Bind the listener in strict-PQ mode: non-zero `chain` domain binding,
+    /// LP-10602 v2 ONLY (zero legacy v1 / classical / X-Wing fallback), and
+    /// mandatory ChaCha20-Poly1305 AEAD frame sealing on a sealed-only mesh.
+    pub fn bind_strict_pq(cfg: Config, chain: [u8; pq::CHAIN_ID_LEN]) -> io::Result<Host> {
+        if chain == [0u8; pq::CHAIN_ID_LEN] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "strict-PQ host requires a non-zero 32-byte chain_id",
+            ));
+        }
+        Self::bind_inner(
+            cfg,
+            Some(WireV2Policy { chain, aead_seal: true, allow_legacy_v1: false }),
+        )
+    }
+
+    /// Whether this host enforces strict-PQ transport (LP-10602 v2 only,
+    /// non-zero chain binding, mandatory AEAD frame sealing, no legacy v1).
+    pub fn is_strict_pq(&self) -> bool {
+        self.wire_v2.as_ref().is_some_and(|p| {
+            p.aead_seal && !p.allow_legacy_v1 && p.chain != [0u8; pq::CHAIN_ID_LEN]
+        }) && self.mesh.is_strict_aead()
+    }
+
     fn bind_inner(cfg: Config, wire_v2: Option<WireV2Policy>) -> io::Result<Host> {
         let listener = TcpListener::bind(cfg.bind)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
+        let mesh = if wire_v2.as_ref().is_some_and(|p| p.aead_seal) {
+            Mesh::new_sealed()
+        } else {
+            Mesh::new()
+        };
         Ok(Host {
             node: cfg.identity.node(),
             identity: cfg.identity,
             listener,
             addr,
-            mesh: Mesh::new(),
+            mesh,
             wire_v2,
         })
     }
@@ -184,7 +214,7 @@ impl Host {
             peers.keys().copied().filter(|n| *n != self.node && !held.contains(n)).collect();
         self.sweep_accepts(&mut expect);
         let held: BTreeSet<NodeId> = self.mesh.members().into_iter().collect();
-        for (who, addr) in peers.iter().filter(|(n, _)| **n != self.node && !held.contains(*n)) {
+        for (who, addr) in peers.iter().filter(|(n, _)| self.node < **n && !held.contains(*n)) {
             self.dial_once(*who, *addr);
         }
     }
@@ -236,6 +266,45 @@ impl Host {
             Some(s) => self.mesh.add_sealed(who, stream, s).is_ok(),
             None => self.mesh.add(who, stream).is_ok(),
         }
+    }
+
+    /// Record a canonical pure-PQ ML-DSA-65 Quasar vote statement in `journal`
+    /// (fsync'd BEFORE signing), sign it with this validator's independent
+    /// ML-DSA-65 consensus key `sk`, and disseminate it over the mesh.
+    pub fn vote_pq(
+        &self,
+        tally: &PqTally,
+        sk: &PqSigningKey,
+        journal: &mut Journal,
+    ) -> Result<PqSignedVote, Refused> {
+        let message = tally.message().to_vec();
+        journal.admit(&message)?;
+        let signature = sk.sign_vote_message(&message).map_err(|_| Refused::NotAStatement)?;
+        let v = PqSignedVote {
+            position: tally.position().clone(),
+            accept: true,
+            node: self.node,
+            signature,
+        };
+        self.mesh.broadcast_pq(&v);
+        Ok(v)
+    }
+
+    /// Re-sign and re-send a standing pure-PQ ML-DSA-65 vote statement already
+    /// durable in `journal`. Refuses any classical BLS v2 statement.
+    pub fn resend_pq(
+        &self,
+        standing: &[u8],
+        sk: &PqSigningKey,
+        journal: &mut Journal,
+    ) -> Result<PqSignedVote, Refused> {
+        let (position, accept) =
+            read_pq_vote_message(standing).map_err(|_| Refused::NotAStatement)?;
+        journal.admit(standing)?;
+        let signature = sk.sign_vote_message(standing).map_err(|_| Refused::NotAStatement)?;
+        let v = PqSignedVote { position, accept, node: self.node, signature };
+        self.mesh.broadcast_pq(&v);
+        Ok(v)
     }
 
     /// Record this statement, sign it, and disseminate it.

@@ -65,6 +65,12 @@ pub const KNOWN_FLAGS_MASK: u32 = FLAG_AEAD_SEALED | FLAG_SIGNED_PROPOSAL | FLAG
 const KEY_DERIVE_FUNC: &[u8] = b"WireV2Key";
 const KEY_CUSTOM_I2R: &[u8] = b"LUX_WIRE_V2_I2R";
 const KEY_CUSTOM_R2I: &[u8] = b"LUX_WIRE_V2_R2I";
+const KEY_REKEY_FUNC: &[u8] = b"WireV2Rekey";
+const KEY_REKEY_CUSTOM: &[u8] = b"LUX_WIRE_V2_REKEY";
+
+/// Default number of AEAD-sealed frames per directional key epoch before
+/// deterministic cSHAKE256 rekeying resets the per-epoch sequence counter.
+pub const REKEY_INTERVAL: u64 = 1u64 << 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -77,6 +83,7 @@ pub enum Error {
     UnknownFlags(u32),
     InvalidMaxFrame(u32),
     ZeroNodeId,
+    ZeroChainId,
     ChainMismatch,
     ReflectedPeer,
     AeadRequired,
@@ -90,6 +97,7 @@ pub enum Error {
     NonceExhausted,
     CiphertextInvalid,
     DecryptFailed,
+    SessionClosed,
     Handshake(String),
 }
 
@@ -511,16 +519,72 @@ pub fn derive_direction_keys(
     (i2r, r2i)
 }
 
+/// Derive the next directional AEAD key for `epoch` via SP 800-185 cSHAKE256.
+pub fn derive_rekey(
+    current_key: &[u8; 32],
+    chain_id: &[u8; CHAIN_ID_LEN],
+    next_epoch: u64,
+) -> [u8; 32] {
+    let mut input = [0u8; 32 + CHAIN_ID_LEN + 8];
+    input[..32].copy_from_slice(current_key);
+    input[32..32 + CHAIN_ID_LEN].copy_from_slice(chain_id);
+    input[32 + CHAIN_ID_LEN..].copy_from_slice(&next_epoch.to_be_bytes());
+    let mut next = [0u8; 32];
+    pq::cshake256_xof(KEY_REKEY_FUNC, KEY_REKEY_CUSTOM, &input, &mut next);
+    scrub(&mut input);
+    next
+}
+
+fn scrub(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized byte.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Outbound half of a directional ChaCha20-Poly1305 sealer.
 pub struct SendSealer {
     cipher: ChaCha20Poly1305,
+    key: [u8; 32],
     chain_id: [u8; CHAIN_ID_LEN],
     seq: u64,
+    epoch: u64,
+    rekey_after: u64,
+}
+
+impl Drop for SendSealer {
+    fn drop(&mut self) {
+        scrub(&mut self.key);
+    }
 }
 
 impl SendSealer {
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Override the directional rekey cadence (frames per key epoch).
+    pub fn with_rekey_after(mut self, frames: u64) -> Self {
+        self.rekey_after = frames.max(1);
+        self
+    }
+
+    /// Deterministically ratchet the directional key to the next epoch and
+    /// reset `seq` to 0.
+    pub fn rekey(&mut self) -> Result<(), Error> {
+        let next_epoch = self.epoch.checked_add(1).ok_or(Error::NonceExhausted)?;
+        let next_key = derive_rekey(&self.key, &self.chain_id, next_epoch);
+        scrub(&mut self.key);
+        self.key = next_key;
+        self.cipher = ChaCha20Poly1305::new((&self.key).into());
+        self.epoch = next_epoch;
+        self.seq = 0;
+        Ok(())
     }
 
     pub fn seal(&mut self, msg_type: u8, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
@@ -529,6 +593,9 @@ impl SendSealer {
         }
         if self.seq == u64::MAX {
             return Err(Error::NonceExhausted);
+        }
+        if self.seq >= self.rekey_after {
+            self.rekey()?;
         }
         let nonce = Sealer::make_nonce(self.seq);
         let mut aad = [0u8; 1 + CHAIN_ID_LEN];
@@ -556,13 +623,45 @@ impl SendSealer {
 /// Inbound half of a directional ChaCha20-Poly1305 sealer.
 pub struct RecvSealer {
     cipher: ChaCha20Poly1305,
+    key: [u8; 32],
     chain_id: [u8; CHAIN_ID_LEN],
     seq: u64,
+    epoch: u64,
+    rekey_after: u64,
+}
+
+impl Drop for RecvSealer {
+    fn drop(&mut self) {
+        scrub(&mut self.key);
+    }
 }
 
 impl RecvSealer {
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Override the directional rekey cadence (frames per key epoch).
+    pub fn with_rekey_after(mut self, frames: u64) -> Self {
+        self.rekey_after = frames.max(1);
+        self
+    }
+
+    /// Deterministically ratchet the directional key to the next epoch and
+    /// reset `seq` to 0.
+    pub fn rekey(&mut self) -> Result<(), Error> {
+        let next_epoch = self.epoch.checked_add(1).ok_or(Error::NonceExhausted)?;
+        let next_key = derive_rekey(&self.key, &self.chain_id, next_epoch);
+        scrub(&mut self.key);
+        self.key = next_key;
+        self.cipher = ChaCha20Poly1305::new((&self.key).into());
+        self.epoch = next_epoch;
+        self.seq = 0;
+        Ok(())
     }
 
     pub fn open(&mut self, msg_type: u8, ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
@@ -577,6 +676,9 @@ impl RecvSealer {
         }
         if self.seq == u64::MAX {
             return Err(Error::NonceExhausted);
+        }
+        if self.seq >= self.rekey_after {
+            self.rekey()?;
         }
         let nonce = Sealer::make_nonce(self.seq);
         let mut aad = [0u8; 1 + CHAIN_ID_LEN];
@@ -606,9 +708,21 @@ impl RecvSealer {
 pub struct Sealer {
     send_cipher: ChaCha20Poly1305,
     recv_cipher: ChaCha20Poly1305,
+    send_key: [u8; 32],
+    recv_key: [u8; 32],
     chain_id: [u8; CHAIN_ID_LEN],
     send_seq: u64,
     recv_seq: u64,
+    send_epoch: u64,
+    recv_epoch: u64,
+    rekey_after: u64,
+}
+
+impl Drop for Sealer {
+    fn drop(&mut self) {
+        scrub(&mut self.send_key);
+        scrub(&mut self.recv_key);
+    }
 }
 
 impl Sealer {
@@ -618,18 +732,42 @@ impl Sealer {
         Self {
             send_cipher: ChaCha20Poly1305::new((&send_key).into()),
             recv_cipher: ChaCha20Poly1305::new((&recv_key).into()),
+            send_key,
+            recv_key,
             chain_id,
             send_seq: 0,
             recv_seq: 0,
+            send_epoch: 0,
+            recv_epoch: 0,
+            rekey_after: REKEY_INTERVAL,
         }
+    }
+
+    /// Override the directional rekey cadence (frames per key epoch).
+    pub fn with_rekey_after(mut self, frames: u64) -> Self {
+        self.rekey_after = frames.max(1);
+        self
     }
 
     /// Split into independent send and receive halves for full-duplex mesh threads.
     pub fn split(self) -> (SendSealer, RecvSealer) {
-        (
-            SendSealer { cipher: self.send_cipher, chain_id: self.chain_id, seq: self.send_seq },
-            RecvSealer { cipher: self.recv_cipher, chain_id: self.chain_id, seq: self.recv_seq },
-        )
+        let send = SendSealer {
+            cipher: self.send_cipher.clone(),
+            key: self.send_key,
+            chain_id: self.chain_id,
+            seq: self.send_seq,
+            epoch: self.send_epoch,
+            rekey_after: self.rekey_after,
+        };
+        let recv = RecvSealer {
+            cipher: self.recv_cipher.clone(),
+            key: self.recv_key,
+            chain_id: self.chain_id,
+            seq: self.recv_seq,
+            epoch: self.recv_epoch,
+            rekey_after: self.rekey_after,
+        };
+        (send, recv)
     }
 
     pub fn send_seq(&self) -> u64 {
@@ -638,6 +776,36 @@ impl Sealer {
 
     pub fn recv_seq(&self) -> u64 {
         self.recv_seq
+    }
+
+    pub fn send_epoch(&self) -> u64 {
+        self.send_epoch
+    }
+
+    pub fn recv_epoch(&self) -> u64 {
+        self.recv_epoch
+    }
+
+    fn rekey_send(&mut self) -> Result<(), Error> {
+        let next_epoch = self.send_epoch.checked_add(1).ok_or(Error::NonceExhausted)?;
+        let next_key = derive_rekey(&self.send_key, &self.chain_id, next_epoch);
+        scrub(&mut self.send_key);
+        self.send_key = next_key;
+        self.send_cipher = ChaCha20Poly1305::new((&self.send_key).into());
+        self.send_epoch = next_epoch;
+        self.send_seq = 0;
+        Ok(())
+    }
+
+    fn rekey_recv(&mut self) -> Result<(), Error> {
+        let next_epoch = self.recv_epoch.checked_add(1).ok_or(Error::NonceExhausted)?;
+        let next_key = derive_rekey(&self.recv_key, &self.chain_id, next_epoch);
+        scrub(&mut self.recv_key);
+        self.recv_key = next_key;
+        self.recv_cipher = ChaCha20Poly1305::new((&self.recv_key).into());
+        self.recv_epoch = next_epoch;
+        self.recv_seq = 0;
+        Ok(())
     }
 
     fn make_nonce(seq: u64) -> Nonce {
@@ -659,6 +827,9 @@ impl Sealer {
         }
         if self.send_seq == u64::MAX {
             return Err(Error::NonceExhausted);
+        }
+        if self.send_seq >= self.rekey_after {
+            self.rekey_send()?;
         }
         let nonce = Self::make_nonce(self.send_seq);
         let aad = self.make_aad(msg_type);
@@ -682,6 +853,9 @@ impl Sealer {
         }
         if self.recv_seq == u64::MAX {
             return Err(Error::NonceExhausted);
+        }
+        if self.recv_seq >= self.rekey_after {
+            self.rekey_recv()?;
         }
         let nonce = Self::make_nonce(self.recv_seq);
         let aad = self.make_aad(msg_type);
@@ -722,9 +896,30 @@ pub struct Session<L> {
     pub aead_key: [u8; 32],
     pub negotiated: Negotiated,
     pub sealer: Option<Sealer>,
+    closed: bool,
 }
 
 impl<L: Read + Write> Session<L> {
+    /// Open a strict-PQ wire_v2 session: enforces non-zero `chain_id`,
+    /// LP-10602 v2 ONLY (zero legacy v1 / classical / X-Wing fallback), and
+    /// mandatory ChaCha20-Poly1305 AEAD frame sealing.
+    pub fn open_strict_pq(
+        stream: L,
+        chain_id: [u8; CHAIN_ID_LEN],
+        channel: Vec<u8>,
+        me: &Identity,
+        role: Role,
+        expect: Option<NodeId>,
+        max_frame: u32,
+    ) -> Result<Self, Error> {
+        if chain_id == [0u8; CHAIN_ID_LEN] {
+            return Err(Error::ZeroChainId);
+        }
+        let opts = GreetOptions::strict_pq_v2(chain_id, channel);
+        let flags = FLAG_AEAD_SEALED | FLAG_SIGNED_PROPOSAL | FLAG_LP0117_VOTE;
+        Self::open(stream, &opts, me, role, expect, flags, max_frame, true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         mut stream: L,
@@ -775,28 +970,48 @@ impl<L: Read + Write> Session<L> {
             aead_key: pq_sess.secret,
             negotiated,
             sealer,
+            closed: false,
         })
     }
 
+    /// Whether this session has failed closed (e.g. after an AEAD authentication failure).
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     pub fn write_message(&mut self, msg_type: u8, payload: &[u8]) -> Result<(), Error> {
+        if self.closed {
+            return Err(Error::SessionClosed);
+        }
         if payload.len() > self.negotiated.max_frame as usize {
             return Err(Error::FrameTooLarge {
                 got: payload.len(),
                 max: self.negotiated.max_frame as usize,
             });
         }
-        if let Some(sealer) = self.sealer.as_mut() {
+        let res = if let Some(sealer) = self.sealer.as_mut() {
             sealer.write_sealed_frame(&mut self.stream, msg_type, payload)
         } else {
             write_frame(&mut self.stream, msg_type, payload)
+        };
+        if res.is_err() {
+            self.closed = true;
         }
+        res
     }
 
     pub fn read_message(&mut self) -> Result<(u8, Vec<u8>), Error> {
-        if let Some(sealer) = self.sealer.as_mut() {
+        if self.closed {
+            return Err(Error::SessionClosed);
+        }
+        let res = if let Some(sealer) = self.sealer.as_mut() {
             sealer.read_sealed_frame(&mut self.stream, self.negotiated.max_frame)
         } else {
             read_frame(&mut self.stream, self.negotiated.max_frame)
+        };
+        if res.is_err() {
+            self.closed = true;
         }
+        res
     }
 }

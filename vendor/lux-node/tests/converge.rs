@@ -1804,7 +1804,8 @@ fn red5_heavy(gas_limit: u64) -> (Vec<u8>, [u8; 32]) {
         recid.is_y_odd(),
     )));
     let built =
-        lux_evm::block::execute(&mut world, &parent, &env, vec![(tx, account(9))]).expect("runs");
+        lux_evm::block::execute(&mut world, &parent, &env, vec![(tx.into(), account(9))])
+            .expect("runs");
     let raw = alloy_rlp::encode(&alloy_consensus::Block {
         header: built.header.clone(),
         body: alloy_consensus::BlockBody {

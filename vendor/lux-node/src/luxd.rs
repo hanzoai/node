@@ -379,18 +379,10 @@ pub struct Join {
     pub client: Client,
 }
 
-/// A luxd peer, once TLS is up.
+/// A luxd peer, once strict-PQ TLS 1.3 + `PQHandshake V2` is up.
 /// One quorum message as it arrived: which chain, which kind, which block, and
 /// the bytes under it.
 pub type Heard = (Vec<u8>, u8, [u8; 32], Vec<u8>);
-
-/// Canonical security profile for `network_id`.
-///
-/// Mainnet (1), testnet (2), devnet (3 — since `genesis v1.16.27` `8dcc494`),
-/// and localnet (1337) all enforce `Profile::STRICT_PQ`.
-pub fn profile_of(_network_id: u32) -> crate::pq::Profile {
-    crate::pq::Profile::STRICT_PQ
-}
 
 pub struct Peer {
     conn: rustls::ClientConnection,
@@ -484,7 +476,7 @@ impl Peer {
         bls: &SecretKey,
         me: &Join,
     ) -> Result<Self, Error> {
-        let mut peer = Self::connect_with_profile(at, staking, profile_of(me.network))?;
+        let mut peer = Self::connect(at, staking)?;
         peer.send_handshake(staking, bls, me)?;
         // Both sides send a handshake unprompted, so theirs may already be in
         // the buffer. Drive until they acknowledge or hang up.
@@ -492,20 +484,11 @@ impl Peer {
         Ok(peer)
     }
 
-    /// TCP, TLS 1.3 (`X25519MLKEM768`), and — on strict-PQ links — `PQHandshake V2`
-    /// bound to the RFC 5705 TLS exporter (`"EXPERIMENTAL lux pq handshake v2"`).
+    /// Unconditional strict-PQ transport: TCP, TLS 1.3 (`X25519MLKEM768`), and
+    /// `PQHandshake V2` (ML-DSA-65 + ML-KEM-768) bound to the RFC 5705 TLS
+    /// exporter (`"EXPERIMENTAL lux pq handshake v2"`). No permissive or
+    /// classical fallback path exists.
     pub fn connect(at: SocketAddr, staking: &Staking) -> Result<Self, Error> {
-        Self::connect_with_profile(at, staking, crate::pq::Profile::STRICT_PQ)
-    }
-
-    /// Connect under an explicit security profile (`STRICT_PQ` / `FIPS` run
-    /// `PQHandshake V2` over TLS 1.3 and adopt `session.peer` as link `NodeId`;
-    /// `PERMISSIVE` runs bare TLS 1.3).
-    pub fn connect_with_profile(
-        at: SocketAddr,
-        staking: &Staking,
-        profile: crate::pq::Profile,
-    ) -> Result<Self, Error> {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         // Pin the single hybrid group luxd mandates (`CurvePreferences: [X25519MLKEM768]`)
         // so TLS 1.3 never falls back to classical X25519 even if a peer offers it.
@@ -545,27 +528,22 @@ impl Peer {
             conn.complete_io(&mut sock)?;
         }
 
-        let (node_id, peer_node_id) = if profile.is_strict() {
-            let mut ch = [0u8; crate::pq::TLS_EXPORTER_LEN];
-            conn.export_keying_material(&mut ch, crate::pq::TLS_EXPORTER_LABEL, None)
-                .map_err(|e| Error::Tls(format!("export TLS channel binding: {e}")))?;
-            let mut pq_cfg = crate::pq::Config::strict_pq().with_channel(ch.to_vec());
-            pq_cfg.profile = profile;
-            let session = {
-                let mut stream = rustls::Stream::new(&mut conn, &mut sock);
-                crate::pq::greet(
-                    &mut stream,
-                    &pq_cfg,
-                    staking.pq_identity(),
-                    crate::pq::Role::Initiator,
-                    None,
-                )
-                .map_err(|e| Error::Identity(format!("PQ handshake v2: {e}")))?
-            };
-            (staking.pq_identity().node(), Some(session.peer))
-        } else {
-            (staking.node_id(), None)
+        let mut ch = [0u8; crate::pq::TLS_EXPORTER_LEN];
+        conn.export_keying_material(&mut ch, crate::pq::TLS_EXPORTER_LABEL, None)
+            .map_err(|e| Error::Tls(format!("export TLS channel binding: {e}")))?;
+        let pq_cfg = crate::pq::Config::strict_pq().with_channel(ch.to_vec());
+        let session = {
+            let mut stream = rustls::Stream::new(&mut conn, &mut sock);
+            crate::pq::greet(
+                &mut stream,
+                &pq_cfg,
+                staking.pq_identity(),
+                crate::pq::Role::Initiator,
+                None,
+            )
+            .map_err(|e| Error::Identity(format!("PQ handshake v2: {e}")))?
         };
+        let (node_id, peer_node_id) = (staking.pq_identity().node(), Some(session.peer));
 
         Ok(Self {
             conn,
@@ -1347,11 +1325,11 @@ mod tests {
     }
 
     #[test]
-    fn profile_of_enforces_strict_pq_including_devnet_3() {
-        assert_eq!(profile_of(1), crate::pq::Profile::STRICT_PQ);
-        assert_eq!(profile_of(2), crate::pq::Profile::STRICT_PQ);
-        assert_eq!(profile_of(3), crate::pq::Profile::STRICT_PQ);
-        assert_eq!(profile_of(1337), crate::pq::Profile::STRICT_PQ);
+    fn strict_pq_is_the_unconditional_default() {
+        let cfg = crate::pq::Config::default();
+        assert_eq!(cfg.profile, crate::pq::Profile::STRICT_PQ);
+        assert_eq!(cfg.kem, crate::pq::Kem::MLKEM768);
+        assert!(cfg.profile.is_strict());
     }
 
     #[derive(Debug)]

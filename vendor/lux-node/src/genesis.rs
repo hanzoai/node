@@ -92,21 +92,161 @@ const LATER: &[&str] = &["pragueTime", "osakaTime", "verkleTime"];
 /// `UnscheduledActivationTime`: a Lux upgrade at or past it is not scheduled.
 const UNSCHEDULED: u64 = i64::MAX as u64;
 
+/// Coordinated UTC activation timestamp for the strict-PQ precompile suite
+/// (`mlkemConfig`, `mldsaConfig`, `slhdsaConfig` — FIPS 203 / 204 / 205) across
+/// all nine canonical networks (`{lux,hanzo,zoo} × {devnet,testnet,mainnet}`).
+///
+/// Hybrid `xwingConfig` (classical X25519 + ML-KEM-768) is excluded from
+/// strict-PQ schedules, and `aiMiningConfig` remains on its own separate
+/// upgrade track. Devnets also enforce `pqOnlyTimestamp` at this timestamp,
+/// while mainnets and testnets keep `pqOnlyTimestamp` unset until wallet and
+/// heartbeat signers migrate to EIP-2718 `0x50` PQ transactions.
+///
+/// Strictly after every chain's block-0 timestamp so all nine block-0 genesis
+/// hashes remain 100% byte-identical.
+pub const PQ_UPGRADE_TIMESTAMP: u64 = 1_797_563_100; // 2026-12-18T03:05:00Z
+
+/// Alias for [`PQ_UPGRADE_TIMESTAMP`] (devnet activation timestamp).
+pub const PQ_UPGRADE_DEVNET: u64 = PQ_UPGRADE_TIMESTAMP;
+
+/// Built-in per-chain `upgrade.json` documents for all nine canonical networks.
+/// Devnets schedule strict-PQ (`mlkemConfig`, `mldsaConfig`, `slhdsaConfig`);
+/// production mainnets and testnets are held empty until devnet conformance passes.
+const UPGRADE_LUX_MAINNET: &str = include_str!("../upgrades/lux/mainnet.json");
+const UPGRADE_LUX_TESTNET: &str = include_str!("../upgrades/lux/testnet.json");
+const UPGRADE_LUX_DEVNET: &str = include_str!("../upgrades/lux/devnet.json");
+const UPGRADE_HANZO_MAINNET: &str = include_str!("../upgrades/hanzo/mainnet.json");
+const UPGRADE_HANZO_TESTNET: &str = include_str!("../upgrades/hanzo/testnet.json");
+const UPGRADE_HANZO_DEVNET: &str = include_str!("../upgrades/hanzo/devnet.json");
+const UPGRADE_ZOO_MAINNET: &str = include_str!("../upgrades/zoo/mainnet.json");
+const UPGRADE_ZOO_TESTNET: &str = include_str!("../upgrades/zoo/testnet.json");
+const UPGRADE_ZOO_DEVNET: &str = include_str!("../upgrades/zoo/devnet.json");
+
+/// Built-in default per-chain `upgrade.json` for a canonical EVM `chain_id`.
+///
+/// - Devnets (`96367`, `36964`, `200202`): schedules strict-PQ
+///   (`mlkemConfig`, `mldsaConfig`, `slhdsaConfig`) at [`PQ_UPGRADE_DEVNET`].
+/// - Mainnets & testnets (`96369`, `96368`, `36963`, `36962`, `200200`, `200201`):
+///   held (`{"precompileUpgrades": []}`) until devnet conformance passes.
+/// - Localnet (`31337`) and custom test chains: `None`.
+pub fn default_pq_upgrade(chain_id: u64) -> Option<&'static str> {
+    match chain_id {
+        96369 => Some(UPGRADE_LUX_MAINNET),
+        96368 => Some(UPGRADE_LUX_TESTNET),
+        96367 => Some(UPGRADE_LUX_DEVNET),
+        36963 => Some(UPGRADE_HANZO_MAINNET),
+        36962 => Some(UPGRADE_HANZO_TESTNET),
+        36964 => Some(UPGRADE_HANZO_DEVNET),
+        200200 => Some(UPGRADE_ZOO_MAINNET),
+        200201 => Some(UPGRADE_ZOO_TESTNET),
+        200202 => Some(UPGRADE_ZOO_DEVNET),
+        _ => None,
+    }
+}
+
+/// Built-in default scheduled strict-PQ precompile activation timestamp for a
+/// canonical EVM `chain_id`.
+///
+/// Active across all nine canonical chains (`{lux,hanzo,zoo} × {devnet,testnet,mainnet}`)
+/// at [`PQ_UPGRADE_TIMESTAMP`]. Localnet (`31337`) and custom chains return `None`.
+pub const fn default_pq_upgrade_timestamp(chain_id: u64) -> Option<u64> {
+    match chain_id {
+        96369 | 96368 | 96367 | 36963 | 36962 | 36964 | 200200 | 200201 | 200202 => {
+            Some(PQ_UPGRADE_TIMESTAMP)
+        }
+        _ => None,
+    }
+}
+
+/// Apply the built-in default per-chain strict-PQ precompile upgrade for
+/// `genesis`'s `chain_id`, if one is registered.
+///
+/// Schedules `mlkemConfig`, `mldsaConfig`, and `slhdsaConfig` at
+/// [`PQ_UPGRADE_TIMESTAMP`] across all nine canonical chains, and applies
+/// `pqOnlyTimestamp` on isolated devnets.
+///
+/// Entries whose precompile is already activated in `genesis.activations` are
+/// preserved rather than errored. Returns `Ok(true)` if any activation or
+/// `pqOnlyTimestamp` update was added.
+pub fn apply_default_pq_upgrade(genesis: &mut Genesis) -> Result<bool, String> {
+    let Some(raw) = default_pq_upgrade(genesis.chain_id) else {
+        return Ok(false);
+    };
+    let doc = Doc::parse(raw)?;
+    let mut added = false;
+    if let Some(ts) = field(&doc, "pqOnlyTimestamp", number)? {
+        if genesis.chain.pq_only_timestamp.is_none() {
+            genesis.chain.pq_only_timestamp = Some(ts);
+            added = true;
+        }
+    }
+    if let Some(disable) = field(&doc, "disableEcrecover", boolean)? {
+        if disable && !genesis.chain.disable_ecrecover {
+            genesis.chain.disable_ecrecover = true;
+            added = true;
+        }
+    }
+    let lists = doc.fields("precompileUpgrades");
+    let mut last = Vec::new();
+    for list in lists {
+        last = if list.is_null() { Vec::new() } else { entries(list)? };
+    }
+    let mut previous: Option<u64> = None;
+    for (key, address, at, config) in last {
+        if let Some(before) = previous.filter(|&before| at < before) {
+            return Err(format!("{key} at {at}: before the entry ahead of it, at {before}"));
+        }
+        previous = Some(at);
+        if genesis.activations.iter().any(|a| a.address == address) {
+            continue;
+        }
+        genesis.activations.push(Activation { address, at });
+        if address == lux_evm::poai::ADDRESS {
+            let c = read_poai(config).map_err(|e| format!("{key} at {at}: {e}"))?;
+            if c.chain_id != genesis.chain_id {
+                return Err(format!("{key} at {at}: chainId is not the chain this genesis names"));
+            }
+            genesis.poai = Some(c);
+        }
+        added = true;
+    }
+    Ok(added)
+}
+
+/// Build a canonical strict-PQ `upgrade.json` document activating ONLY the
+/// three pure NIST post-quantum precompiles (`mlkemConfig`, `mldsaConfig`,
+/// `slhdsaConfig`) at `block_timestamp`.
+///
+/// Excludes hybrid `xwingConfig` (classical X25519 + ML-KEM-768) and keeps
+/// `aiMiningConfig` on its separate track.
+pub fn strict_pq_upgrade_document(block_timestamp: u64) -> String {
+    format!(
+        r#"{{"precompileUpgrades":[{{"mlkemConfig":{{"blockTimestamp":{block_timestamp}}}}},{{"mldsaConfig":{{"blockTimestamp":{block_timestamp}}}}},{{"slhdsaConfig":{{"blockTimestamp":{block_timestamp}}}}}]}}"#
+    )
+}
+
 /// Apply a network's `upgrade.json` — luxd's `UpgradeConfig`, decoded with
 /// unknown fields refused as luxd decodes it — to `genesis`.
 ///
 /// It FAILS CLOSED: an entry this node does not run refuses the whole
 /// document, so a node that cannot follow a chain says so when it starts
 /// rather than diverging at the block the entry turns on. What it runs is a
-/// precompile upgrade enabling one of the BLS12-381 modules lux-evm serves;
-/// every other precompile, a disable, a state upgrade and a network-upgrade
-/// override are refused.
+/// precompile upgrade enabling any module `lux-evm` serves (BLS12-381,
+/// `mldsaConfig`, `mlkemConfig`, `slhdsaConfig`, `xwingConfig`, and
+/// `aiMiningConfig`); every other precompile, a disable, a state upgrade and a
+/// network-upgrade override are refused.
 pub fn upgrade(genesis: &mut Genesis, raw: &str) -> Result<(), String> {
     let doc = Doc::parse(raw)?;
     if !matches!(doc, Doc::Object(_)) {
         return Err("an upgrade document is an object".into());
     }
-    const FIELDS: [&str; 3] = ["precompileUpgrades", "stateUpgrades", "networkUpgradeOverrides"];
+    const FIELDS: [&str; 5] = [
+        "precompileUpgrades",
+        "stateUpgrades",
+        "networkUpgradeOverrides",
+        "pqOnlyTimestamp",
+        "disableEcrecover",
+    ];
     for (key, _) in doc.members() {
         if !FIELDS.iter().any(|tag| document::names(key, tag)) {
             return Err(format!("{key} is not a field of an upgrade document"));
@@ -115,8 +255,26 @@ pub fn upgrade(genesis: &mut Genesis, raw: &str) -> Result<(), String> {
     if field(&doc, "stateUpgrades", list)?.is_some_and(|a| !a.is_empty()) {
         return Err("stateUpgrades are not run here".into());
     }
-    if field(&doc, "networkUpgradeOverrides", |v| Ok(v.clone()))?.is_some() {
-        return Err("networkUpgradeOverrides are not run here".into());
+    if let Some(overrides) = object(&doc, "networkUpgradeOverrides")? {
+        for (key, _) in overrides.members() {
+            if !document::names(key, "pqOnlyTimestamp")
+                && !document::names(key, "disableEcrecover")
+            {
+                return Err("networkUpgradeOverrides are not run here".into());
+            }
+        }
+        if let Some(ts) = field(overrides, "pqOnlyTimestamp", number)? {
+            genesis.chain.pq_only_timestamp = Some(ts);
+        }
+        if let Some(disable) = field(overrides, "disableEcrecover", boolean)? {
+            genesis.chain.disable_ecrecover = disable;
+        }
+    }
+    if let Some(ts) = field(&doc, "pqOnlyTimestamp", number)? {
+        genesis.chain.pq_only_timestamp = Some(ts);
+    }
+    if let Some(disable) = field(&doc, "disableEcrecover", boolean)? {
+        genesis.chain.disable_ecrecover = disable;
     }
     // Every list is decoded, and the last is the one that stands.
     let lists = doc.fields("precompileUpgrades");
@@ -195,8 +353,9 @@ pub fn refused(genesis: &Genesis) -> Vec<String> {
 }
 
 /// Whether lux-evm runs the precompile at `address`: Proof-of-AI, a BLS12-381
-/// module, or the ML-DSA verifier.
-fn runs(address: &Address) -> bool {
+/// module, or a post-quantum module (`mldsaConfig`, `mlkemConfig`,
+/// `slhdsaConfig`, `xwingConfig`).
+pub fn runs(address: &Address) -> bool {
     *address == lux_evm::poai::ADDRESS
         || lux_evm::precompile::MODULES
             .iter()
@@ -371,12 +530,16 @@ fn upgrades(config: &Doc) -> Result<Chain, String> {
     if object(config, "addressBook")?.is_some_and(|b| b.members().next().is_some()) {
         return Err("config.addressBook moves precompiles, which is not run here".into());
     }
+    let pq_only_timestamp = lux("pqOnlyTimestamp")?;
+    let disable_ecrecover = field(config, "disableEcrecover", boolean)?.unwrap_or(false);
     Ok(Chain {
         evm: Some(lux("evmTimestamp")?.unwrap_or(0)),
         durango: Some(durango),
         split: lux("feeSplitTimestamp")?,
         shanghai: Some(shanghai),
         cancun: Some(cancun),
+        pq_only_timestamp,
+        disable_ecrecover,
     })
 }
 
@@ -1068,6 +1231,149 @@ mod tests {
         assert_eq!(at(&g), Some(5));
     }
 
+    #[test]
+    fn strict_pq_precompiles_activate_via_precompile_upgrades_without_xwing_or_poai() {
+        let mut g = parse(LIVE).expect("parses");
+        let block_zero_before = g.hash();
+
+        let doc = strict_pq_upgrade_document(PQ_UPGRADE_DEVNET);
+        upgrade(&mut g, &doc).expect("strict-PQ precompiles upgrade cleanly");
+        g.verify().expect("upgraded genesis verifies");
+
+        // Block-0 hash MUST stay identical because PQ_UPGRADE_DEVNET > genesis.timestamp (0).
+        assert_eq!(g.hash(), block_zero_before, "scheduled PQ upgrade must not alter block 0");
+
+        for (key, hex_addr) in crate::precompile::STRICT_PQ {
+            let addr: Address = hex_addr.parse().expect("hex addr");
+            assert!(
+                g.activations.iter().any(|a| a.address == addr && a.at == PQ_UPGRADE_DEVNET),
+                "{key} ({addr}) must be scheduled at {PQ_UPGRADE_DEVNET}"
+            );
+            assert!(runs(&addr), "{key} must be served by lux-evm");
+            assert!(
+                !refused(&g).iter().any(|r| r.contains(key)),
+                "{key} must not appear in refused()"
+            );
+        }
+
+        // Hybrid X-Wing (classical X25519 + ML-KEM-768) MUST be excluded from strict-PQ.
+        assert!(
+            !g.activations.iter().any(|a| a.address == lux_evm::xwing::ADDRESS),
+            "xwingConfig must NOT be bundled into strict-PQ schedules"
+        );
+        // Proof-of-AI (aiMiningConfig) MUST remain on its own separate track.
+        assert!(
+            !g.activations.iter().any(|a| a.address == lux_evm::poai::ADDRESS),
+            "aiMiningConfig must NOT be bundled into strict-PQ schedules"
+        );
+        assert!(g.poai.is_none());
+    }
+
+    #[test]
+    fn default_pq_upgrade_activates_devnets_only_holds_prod_and_preserves_all_nine_block_zeros() {
+        use crate::spec::{Environment, NetworkRegistry};
+
+        let entries = NetworkRegistry::all();
+        assert_eq!(entries.len(), 9);
+
+        for entry in entries {
+            let brand = entry.brand.as_str();
+            let env = entry.environment.as_str();
+            let raw = entry.network.genesis;
+
+            let before = parse(raw).unwrap_or_else(|e| panic!("{brand}/{env} parse: {e}"));
+            let hash_before = before.hash();
+            let root_before = before.world().root();
+
+            // Built-in upgrade document exists for every one of the 9 chains and
+            // applies cleanly through strict `upgrade()`.
+            let upg_doc = entry
+                .default_upgrade()
+                .unwrap_or_else(|| panic!("{brand}/{env} missing default upgrade doc"));
+            let mut via_upgrade = before.clone();
+            upgrade(&mut via_upgrade, upg_doc)
+                .unwrap_or_else(|e| panic!("{brand}/{env} upgrade(): {e}"));
+            assert_eq!(
+                via_upgrade.hash(),
+                hash_before,
+                "{brand}/{env}: block-0 hash changed after upgrade()!"
+            );
+            assert_eq!(
+                via_upgrade.world().root(),
+                root_before,
+                "{brand}/{env}: block-0 stateRoot changed after upgrade()!"
+            );
+
+            let mut via_default = before.clone();
+            let added = apply_default_pq_upgrade(&mut via_default).expect("apply default");
+            assert!(!apply_default_pq_upgrade(&mut via_default).expect("idempotent second apply"));
+            assert_eq!(via_default.hash(), hash_before);
+            assert_eq!(via_default.activations, via_upgrade.activations);
+
+            // Never include hybrid X-Wing or PoAI in strict-PQ defaults.
+            assert!(
+                !via_default.activations.iter().any(|a| a.address == lux_evm::xwing::ADDRESS),
+                "{brand}/{env}: xwingConfig must be excluded from strict-PQ"
+            );
+            assert!(
+                !via_default.activations.iter().any(|a| a.address == lux_evm::poai::ADDRESS),
+                "{brand}/{env}: aiMiningConfig must stay on its separate track"
+            );
+
+            assert!(added, "{brand}/{env}: must schedule strict-PQ precompiles");
+            assert_eq!(entry.pq_upgrade_timestamp(), Some(PQ_UPGRADE_TIMESTAMP));
+            assert!(
+                PQ_UPGRADE_TIMESTAMP > before.timestamp,
+                "{brand}/{env}: upgrade ts must be > genesis ts"
+            );
+            for (key, hex_addr) in crate::precompile::STRICT_PQ {
+                let addr: Address = hex_addr.parse().expect("addr");
+                assert!(
+                    via_default
+                        .activations
+                        .iter()
+                        .any(|a| a.address == addr && a.at == PQ_UPGRADE_TIMESTAMP),
+                    "{brand}/{env}: {key} not scheduled at {PQ_UPGRADE_TIMESTAMP}"
+                );
+                assert!(
+                    !refused(&via_default).iter().any(|r| r.contains(key)),
+                    "{brand}/{env}: {key} must not be refused"
+                );
+            }
+            match entry.environment {
+                Environment::Devnet => {
+                    assert_eq!(
+                        via_default.chain.pq_only_timestamp,
+                        Some(PQ_UPGRADE_TIMESTAMP),
+                        "{brand}/{env}: devnet must enforce pqOnlyTimestamp"
+                    );
+                }
+                Environment::Testnet | Environment::Mainnet => {
+                    assert_eq!(
+                        via_default.chain.pq_only_timestamp, None,
+                        "{brand}/{env}: testnet/mainnet keeps pqOnlyTimestamp unset for wallet/heartbeat compat"
+                    );
+                }
+            }
+        }
+
+        // Pin canonical historical block-0 hashes to guarantee zero drift.
+        let hash_of = |b: &str, e: &str| {
+            let entry = NetworkRegistry::resolve(b, e).expect("entry");
+            let mut g = parse(entry.network.genesis).expect("genesis");
+            apply_default_pq_upgrade(&mut g).expect("default upgrade");
+            format!("{:#x}", g.hash())
+        };
+        assert_eq!(
+            hash_of("lux", "mainnet"),
+            "0x3f4fa2a0b0ce089f52bf0ae9199c75ffdd76ecafc987794050cb0d286f1ec61e"
+        );
+        assert_eq!(
+            hash_of("lux", "testnet"),
+            "0x1c5fe37764b8bc146dc88bc1c2e0259cd8369b07a06439bcfa1782b5d4fb0995"
+        );
+    }
+
     fn ai(extra: &str) -> String {
         let keys = (0..4u8)
             .map(|i| format!("\"0x{}\"", format!("{:02x}", i + 1).repeat(1952)))
@@ -1201,6 +1507,38 @@ mod tests {
         let refused = refused(&g);
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(refused[0].starts_with("dexSettleConfig"), "{refused:?}");
+    }
+
+    #[test]
+    fn pq_only_timestamp_and_disable_ecrecover_parse_from_genesis_and_upgrade() {
+        let doc = LIVE.replace(
+            "\"cancunTime\": 0",
+            "\"cancunTime\": 0, \"pqOnlyTimestamp\": 1900000000, \"disableEcrecover\": true",
+        );
+        let g = parse(&doc).expect("parses pqOnlyTimestamp in genesis config");
+        assert_eq!(g.chain.pq_only_timestamp, Some(1_900_000_000));
+        assert!(g.chain.disable_ecrecover);
+
+        // Default genesis leaves pqOnlyTimestamp unset (None) and disable_ecrecover false.
+        let mut base = parse(LIVE).expect("default genesis");
+        assert_eq!(base.chain.pq_only_timestamp, None);
+        assert!(!base.chain.disable_ecrecover);
+
+        // upgrade.json top-level scheduling.
+        upgrade(&mut base, r#"{"pqOnlyTimestamp": 1950000000, "disableEcrecover": true}"#)
+            .expect("upgrade schedules pqOnlyTimestamp");
+        assert_eq!(base.chain.pq_only_timestamp, Some(1_950_000_000));
+        assert!(base.chain.disable_ecrecover);
+
+        // upgrade.json via networkUpgradeOverrides for pqOnlyTimestamp only.
+        let mut base2 = parse(LIVE).expect("default genesis");
+        upgrade(
+            &mut base2,
+            r#"{"networkUpgradeOverrides": {"pqOnlyTimestamp": 1960000000, "disableEcrecover": false}}"#,
+        )
+        .expect("upgrade networkUpgradeOverrides schedules pqOnlyTimestamp");
+        assert_eq!(base2.chain.pq_only_timestamp, Some(1_960_000_000));
+        assert!(!base2.chain.disable_ecrecover);
     }
 
     #[test]

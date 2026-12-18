@@ -87,6 +87,15 @@ impl std::fmt::Display for Malformed {
 
 impl std::error::Error for Malformed {}
 
+/// Whether a decoded certificate is a pure Post-Quantum ML-DSA-65 certificate
+/// (`version == 4`, 3,309-byte ML-DSA-65 signatures) rather than a historical
+/// BLS12-381 certificate (`version == 3`, 96-byte signatures).
+pub fn is_pq_cert(cert: &QuorumCert) -> bool {
+    cert.version == lux_consensus::pq::QUORUM_CERT_VERSION_PQ
+        && !cert.votes.is_empty()
+        && cert.votes.iter().all(|v| v.signature.len() == lux_consensus::pq::PQ_SIGNATURE_LEN)
+}
+
 /// A certificate as `QuorumCert.MarshalBinary` writes it.
 pub fn encode(cert: &QuorumCert) -> Vec<u8> {
     let p = &cert.position;

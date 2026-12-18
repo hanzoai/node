@@ -455,16 +455,16 @@ enum Route {
 
 /// Resolve a path.
 ///
-/// `/v1/chain/c` and `/v1/chain/C/rpc` are the same route: the running node
-/// serves the first and the Go source spells it the second way, and a parser
-/// that does not care which word is in the middle is one route rather than two.
+/// `/v1/chain/c`, `/v1/chain/C/rpc`, and `/ext/bc/C/rpc` are the same route:
+/// the running node serves `/v1/chain/<name>` and Lux/Avalanche RPC clients
+/// call `/ext/bc/<name>/rpc` (including `/ext/bc/Q/rpc` for Q-Chain).
 fn route(path: &str) -> Route {
     let path = path.split('?').next().unwrap_or(path);
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     // A chain is named in letters, digits, `-` and `_`. Anything else — `..`,
     // an encoded slash — is refused here, because a name this node does not
     // serve is forwarded to the archive in a path of its own.
-    if let ["v1", "bc" | "chain", alias, ..] = parts.as_slice() {
+    if let ["v1", "bc" | "chain", alias, ..] | ["ext", "bc", alias, ..] = parts.as_slice() {
         let named = alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         if !named || alias.len() > ALIAS_MAX {
             return Route::Unknown;
@@ -474,12 +474,17 @@ fn route(path: &str) -> Route {
         [] => Route::Directory,
         ["v1", "health"] | ["health"] | ["healthz"] => Route::Health,
         // A chain is keyed by its ALIAS, not by the spelling someone typed:
-        // /v1/chain/c and /v1/chain/C name one chain, so the alias is folded
-        // to upper case here and every caller downstream compares one form.
-        ["v1", "bc" | "chain", alias, "health"] => Route::ChainHealth(alias.to_ascii_uppercase()),
+        // /v1/chain/c, /v1/chain/C, and /ext/bc/C/rpc name one chain, so the
+        // alias is folded to upper case here and every caller downstream
+        // compares one form.
+        ["v1", "bc" | "chain", alias, "health"] | ["ext", "bc", alias, "health"] => {
+            Route::ChainHealth(alias.to_ascii_uppercase())
+        }
         ["v1", "info"] => Route::Node,
-        ["v1", "bc" | "chain", alias] => Route::Chain(alias.to_ascii_uppercase()),
-        ["v1", "bc" | "chain", alias, "rpc"] => Route::Chain(alias.to_ascii_uppercase()),
+        ["v1", "bc" | "chain", alias]
+        | ["v1", "bc" | "chain", alias, "rpc"]
+        | ["ext", "bc", alias]
+        | ["ext", "bc", alias, "rpc"] => Route::Chain(alias.to_ascii_uppercase()),
         _ => Route::Unknown,
     }
 }
@@ -649,6 +654,11 @@ mod tests {
     fn both_spellings_of_a_chain_route_are_one_route() {
         assert_eq!(route("/v1/chain/c"), Route::Chain("C".into()));
         assert_eq!(route("/v1/chain/C/rpc"), Route::Chain("C".into()));
+        assert_eq!(route("/ext/bc/Q/rpc"), Route::Chain("Q".into()));
+        assert_eq!(route("/ext/bc/q"), Route::Chain("Q".into()));
+        assert_eq!(route("/v1/chain/q/rpc"), Route::Chain("Q".into()));
+        assert_eq!(route("/ext/bc/Q/health"), Route::ChainHealth("Q".into()));
+        assert_eq!(route("/ext/bc/../rpc"), Route::Unknown);
         assert_eq!(route("/v1/chain/C-mainnet/rpc"), Route::Chain("C-MAINNET".into()));
         assert_eq!(route("/v1/chain/C-testnet/rpc"), Route::Chain("C-TESTNET".into()));
         assert_eq!(route("/v1/chain/C-devnet/rpc"), Route::Chain("C-DEVNET".into()));

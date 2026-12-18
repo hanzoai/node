@@ -73,8 +73,16 @@ use std::time::{Duration, Instant};
 
 use alloy_primitives::{keccak256, B256};
 use lux_consensus::cert::NodeId;
+use lux_consensus::pq::{PqSignedVote, PQ_VOTE_PAYLOAD_LEN};
 use lux_consensus::vote::{SignedVote, VoteTransport, VOTE, VOTE_PAYLOAD_LEN};
 use lux_consensus::zap;
+
+/// Pure Post-Quantum ML-DSA-65 Quasar consensus vote frame (`56`, inside the
+/// unclaimed warp band beside `57 = ASK`, `58 = TRANSACTION`, `59 = BLOCK`).
+pub const PQ_VOTE: u8 = 56;
+
+/// Exact byte length of a pure-PQ ML-DSA-65 vote frame payload (`3575` bytes).
+pub const PQ_VOTE_MAX: u32 = PQ_VOTE_PAYLOAD_LEN as u32;
 
 /// Ask a peer for the blocks it accepted, from a height.
 ///
@@ -316,8 +324,10 @@ struct Peer {
     awaiting: AtomicU64,
     /// The proposals this peer pushed that the node has not taken.
     proposals: Mutex<VecDeque<Proposal>>,
-    /// The votes this peer carried that the node has not taken.
+    /// Historical BLS12-381 votes carried by this peer (v3 pre-upgrade only).
     votes: Mutex<VecDeque<SignedVote>>,
+    /// Pure Post-Quantum ML-DSA-65 votes carried by this peer (v4 PQ finality).
+    pq_votes: Mutex<VecDeque<PqSignedVote>>,
     /// The frames on their way to this peer, and the writer they wake.
     outbound: Mutex<Outbound>,
     ready: Condvar,
@@ -376,14 +386,18 @@ impl Bucket {
 impl Peer {
     /// The eviction rule: this peer is finished. Idempotent — the first caller
     /// closes the socket, which is what returns the reader's blocked read, and
-    /// wakes the writer, which then finds the peer gone.
-    fn fail(&self) {
+    /// wakes the writer, which then finds the peer gone. Returns `true` iff
+    /// this call transitioned the peer from live to dead.
+    fn fail(&self) -> bool {
         if self.live.swap(false, Ordering::SeqCst) {
             let _ = self.ctl.shutdown(Shutdown::Both);
             // Under the queue's lock, so the writer is either before its look
             // at `live` or already waiting: the wake is never lost.
             let _queue = self.outbound.lock().expect("a peer's outbound");
             self.ready.notify_all();
+            true
+        } else {
+            false
         }
     }
 
@@ -411,6 +425,7 @@ impl Peer {
         !self.is_live()
             && self.proposals.lock().expect("a peer's queue").is_empty()
             && self.votes.lock().expect("a peer's queue").is_empty()
+            && self.pq_votes.lock().expect("a peer's pq queue").is_empty()
     }
 }
 
@@ -472,8 +487,9 @@ impl Core {
         });
         if sent.is_err() {
             // The socket will not take it. That peer is gone.
-            p.fail();
-            self.evicted.fetch_add(1, Ordering::SeqCst);
+            if p.fail() {
+                self.evicted.fetch_add(1, Ordering::SeqCst);
+            }
             return false;
         }
         true
@@ -596,9 +612,15 @@ impl Outlet {
 /// can fork it.
 pub struct Mesh {
     core: Arc<Core>,
-    /// This node's own votes, on their way to its own tally.
+    /// When true, [`Mesh::add`] refuses unsealed plaintext peers so every link
+    /// MUST carry a negotiated `wire_v2` AEAD sealer.
+    strict_aead: bool,
+    /// This node's own historical v3 votes.
     inbox: Receiver<SignedVote>,
     post: Sender<SignedVote>,
+    /// This node's own pure-PQ ML-DSA-65 v4 votes.
+    pq_inbox: Receiver<PqSignedVote>,
+    pq_post: Sender<PqSignedVote>,
     /// Answers to this node's questions, by who gave them. Behind a lock so
     /// that asking is one question at a time.
     answers: Mutex<Receiver<(NodeId, Vec<u8>)>>,
@@ -607,7 +629,17 @@ pub struct Mesh {
 
 impl Mesh {
     pub fn new() -> Self {
+        Self::with_strict_aead(false)
+    }
+
+    /// Create a strict-PQ mesh that refuses any unsealed plaintext peer.
+    pub fn new_sealed() -> Self {
+        Self::with_strict_aead(true)
+    }
+
+    fn with_strict_aead(strict_aead: bool) -> Self {
         let (post, inbox) = mpsc::channel();
+        let (pq_post, pq_inbox) = mpsc::channel();
         let (reply, answers) = mpsc::channel();
         Mesh {
             core: Arc::new(Core {
@@ -618,11 +650,19 @@ impl Mesh {
                 seen: Mutex::new(Seen { order: VecDeque::new(), set: HashSet::new() }),
                 asks: Mutex::new(HashMap::new()),
             }),
+            strict_aead,
             inbox,
             post,
+            pq_inbox,
+            pq_post,
             answers: Mutex::new(answers),
             reply,
         }
+    }
+
+    /// Whether this mesh refuses unsealed plaintext peer links.
+    pub fn is_strict_aead(&self) -> bool {
+        self.strict_aead
     }
 
     /// Serve `service` to every peer: their questions are answered from it, and
@@ -700,7 +740,14 @@ impl Mesh {
     }
 
     /// Take one connected peer, and start reading it (plaintext ZAP framing).
+    /// Refused when this mesh enforces strict-PQ AEAD sealing ([`Mesh::new_sealed`]).
     pub fn add(&self, node: NodeId, stream: TcpStream) -> io::Result<()> {
+        if self.strict_aead {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "strict-PQ mesh refuses unsealed plaintext peer",
+            ));
+        }
         self.add_with_sealer(node, stream, None)
     }
 
@@ -740,6 +787,7 @@ impl Mesh {
             awaiting: AtomicU64::new(NONE),
             proposals: Mutex::new(VecDeque::new()),
             votes: Mutex::new(VecDeque::new()),
+            pq_votes: Mutex::new(VecDeque::new()),
             outbound: Mutex::new(Outbound::default()),
             ready: Condvar::new(),
             reader: Mutex::new(None),
@@ -808,6 +856,25 @@ impl Mesh {
             votes.extend(p.votes.lock().expect("a peer's queue").drain(..).map(|v| (p.node, v)));
         }
         votes
+    }
+
+    /// Every pure Post-Quantum ML-DSA-65 vote that has arrived and not yet been
+    /// taken, with the link it came in on. Never blocks.
+    pub fn drain_pq(&self) -> Vec<(NodeId, PqSignedVote)> {
+        let mut votes: Vec<(NodeId, PqSignedVote)> =
+            self.pq_inbox.try_iter().map(|v| (v.node, v)).collect();
+        for p in self.core.peers.lock().expect("peers").iter() {
+            votes.extend(
+                p.pq_votes.lock().expect("a peer's pq queue").drain(..).map(|v| (p.node, v)),
+            );
+        }
+        votes
+    }
+
+    /// Disseminate this node's own pure-PQ ML-DSA-65 Quasar vote.
+    pub fn broadcast_pq(&self, vote: &PqSignedVote) {
+        let _ = self.pq_post.send(vote.clone());
+        self.core.send(PQ_VOTE, vote.encode());
     }
 
     /// Every proposal that has arrived and not yet been taken.
@@ -927,6 +994,15 @@ fn spawn_reader(
                 }
             }
             Ok((raw, payload)) => match zap::strip_flags(raw) {
+                PQ_VOTE => {
+                    if payload.len() != PQ_VOTE_MAX as usize {
+                        continue;
+                    }
+                    match PqSignedVote::decode(&payload) {
+                        Err(_) => continue,
+                        Ok(v) => keep(&peer.pq_votes, v, VOTES_MAX),
+                    }
+                }
                 VOTE => {
                     // A vote has a fixed size. Anything else claiming to be one
                     // is refused before the decoder is asked, so a peer cannot
@@ -962,10 +1038,13 @@ fn spawn_reader(
                 // so the peer keeps its seat.
                 _ => continue,
             },
-            // The stream ended or the framing was violated. Either way this
-            // peer is finished; the quorum rule decides what that costs.
+            // The stream ended, AEAD authentication failed, or framing was
+            // violated. Fail closed and evict this peer immediately; the quorum
+            // rule decides what that costs.
             Err(_) => {
-                peer.fail();
+                if peer.fail() {
+                    core.evicted.fetch_add(1, Ordering::SeqCst);
+                }
                 return;
             }
         }

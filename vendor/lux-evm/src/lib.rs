@@ -46,9 +46,11 @@ pub mod header;
 pub mod mldsa;
 pub mod mlkem;
 pub mod poai;
+pub mod pq_tx;
 pub mod precompile;
 pub mod root;
 pub mod rules;
+pub mod slhdsa;
 pub mod state;
 pub mod trie;
 pub mod xwing;
@@ -56,6 +58,10 @@ pub mod xwing;
 pub use block::{Built, Env, Invalid};
 pub use genesis::{Alloc, Genesis};
 pub use handler::Handler;
+pub use pq_tx::{
+    derive_pq_address, LuxReceipt, LuxTx, PqSigScheme, PqTxError, SignedPqTx, TxPq,
+    CLASSICAL_DISABLED_ERR, PQ_TX_CONTEXT, PQ_TX_TYPE,
+};
 pub use precompile::{Module, Op, Precompiles, Profile};
 pub use rules::{Chain, Rules};
 pub use state::{Account, World};

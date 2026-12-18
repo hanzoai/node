@@ -456,11 +456,28 @@ fn this_node_answers_the_go_node_over_a_socket() {
             profile: v.profile,
             chain: v.chain,
             kem: v.kem,
-            forbid_classical_kem: v.profile.is_strict(),
             channel: v.channel.clone(),
         };
         let responder = Identity::from_seed(&v.resp_seed.into());
         let initiator = Identity::from_seed(&v.init_seed.into());
+
+        // Non-strict profiles (e.g. PERMISSIVE) are unconditionally refused:
+        // Strict PQ is the unconditional default with no permissive profile mode.
+        if !v.profile.is_strict() {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let served = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().expect("accept");
+                pq::greet(&mut s, &cfg, &responder, Role::Responder, None)
+            });
+            let _wire = TcpStream::connect(addr).expect("dial");
+            let refused = served.join().expect("responder");
+            assert!(
+                matches!(refused, Err(pq::Error::ProfileMismatch { .. })),
+                "{at}: non-strict profile must be refused: {refused:?}"
+            );
+            continue;
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -522,7 +539,6 @@ fn this_node_refuses_a_go_init_that_was_tampered_with_in_flight() {
         profile: v.profile,
         chain: v.chain,
         kem: v.kem,
-        forbid_classical_kem: true,
         channel: v.channel.clone(),
     };
 
