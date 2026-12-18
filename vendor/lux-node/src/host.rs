@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use blst::min_pk::SecretKey;
 use lux_consensus::cert::{NodeId, VoteVerifier, DST};
+use lux_consensus::pq::{read_pq_vote_message, PqSignedVote, PqSigningKey, PqTally};
 use lux_consensus::vote::{read_message, SignedVote, VoteTransport};
 use lux_consensus::Tally;
 
@@ -236,6 +237,45 @@ impl Host {
             Some(s) => self.mesh.add_sealed(who, stream, s).is_ok(),
             None => self.mesh.add(who, stream).is_ok(),
         }
+    }
+
+    /// Record a canonical pure-PQ ML-DSA-65 Quasar vote statement in `journal`
+    /// (fsync'd BEFORE signing), sign it with this validator's independent
+    /// ML-DSA-65 consensus key `sk`, and disseminate it over the mesh.
+    pub fn vote_pq(
+        &self,
+        tally: &PqTally,
+        sk: &PqSigningKey,
+        journal: &mut Journal,
+    ) -> Result<PqSignedVote, Refused> {
+        let message = tally.message().to_vec();
+        journal.admit(&message)?;
+        let signature = sk.sign_vote_message(&message).map_err(|_| Refused::NotAStatement)?;
+        let v = PqSignedVote {
+            position: tally.position().clone(),
+            accept: true,
+            node: self.node,
+            signature,
+        };
+        self.mesh.broadcast_pq(&v);
+        Ok(v)
+    }
+
+    /// Re-sign and re-send a standing pure-PQ ML-DSA-65 vote statement already
+    /// durable in `journal`. Refuses any classical BLS v2 statement.
+    pub fn resend_pq(
+        &self,
+        standing: &[u8],
+        sk: &PqSigningKey,
+        journal: &mut Journal,
+    ) -> Result<PqSignedVote, Refused> {
+        let (position, accept) =
+            read_pq_vote_message(standing).map_err(|_| Refused::NotAStatement)?;
+        journal.admit(standing)?;
+        let signature = sk.sign_vote_message(standing).map_err(|_| Refused::NotAStatement)?;
+        let v = PqSignedVote { position, accept, node: self.node, signature };
+        self.mesh.broadcast_pq(&v);
+        Ok(v)
     }
 
     /// Record this statement, sign it, and disseminate it.

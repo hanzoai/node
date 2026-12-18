@@ -177,15 +177,19 @@ impl Kem {
     pub const MLKEM1024: Kem = Kem(0x02);
     /// Classical X25519, carried only as a marker to refuse.
     pub const X25519_UNSAFE: Kem = Kem(0x90);
+    /// Hybrid X-Wing (X25519 + ML-KEM-768) — EXPLICITLY EXCLUDED from strict PQ
+    /// mode because it incorporates classical X25519.
+    pub const XWING_EXCLUDED: Kem = Kem(0x91);
 
-    /// Whether this scheme is post-quantum.
+    /// Whether this scheme is strictly post-quantum (zero classical curve component).
     pub fn is_post_quantum(self) -> bool {
         self == Kem::MLKEM768 || self == Kem::MLKEM1024
     }
 
     /// Whether a strict-profile peer refuses this scheme outright.
+    /// Both bare X25519 and X-Wing (which incorporates X25519) are forbidden.
     pub fn is_forbidden_in_pq_mode(self) -> bool {
-        self == Kem::X25519_UNSAFE
+        self == Kem::X25519_UNSAFE || self == Kem::XWING_EXCLUDED
     }
 
     /// The encapsulation-key width, for a scheme this build implements.
@@ -214,6 +218,7 @@ impl core::fmt::Debug for Kem {
             Kem::MLKEM768 => f.write_str("ml-kem-768"),
             Kem::MLKEM1024 => f.write_str("ml-kem-1024"),
             Kem::X25519_UNSAFE => f.write_str("x25519-unsafe"),
+            Kem::XWING_EXCLUDED => f.write_str("x-wing-excluded"),
             Kem(b) => write!(f, "kem(0x{b:02x})"),
         }
     }

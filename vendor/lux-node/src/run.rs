@@ -168,6 +168,8 @@ pub fn usage(spec: &Spec) -> String {
                        vote execution_state_root binding mode (default executed)
   --executed-binding-height <H>
                        upgrade height at which binding transitions transport->executed
+  --pq-finality-height <H>
+                       upgrade height at which Quasar finality transitions historical BLS v3 -> ML-DSA-65 v4
   --import-chain-data <file>
                        import an RLP export at startup, before consensus
   --publish            print this validator's committee line, and exit
@@ -232,6 +234,7 @@ pub struct Flags {
     pub import: Option<PathBuf>,
     pub vote_binding: Option<VoteBinding>,
     pub executed_binding_height: Option<u64>,
+    pub pq_finality_height: Option<u64>,
 }
 
 impl Flags {
@@ -298,6 +301,7 @@ impl Command {
                 | "--archive"
                 | "--vote-binding"
                 | "--executed-binding-height"
+                | "--pq-finality-height"
                 | "--import-chain-data" => value()?.clone(),
                 other => return Err(format!("{other} is not a flag; --help lists them")),
             };
@@ -348,6 +352,12 @@ impl Command {
                         .parse()
                         .map_err(|_| format!("{name}: {v} is not a non-negative integer"))?;
                     flags.executed_binding_height = Some(h);
+                }
+                "--pq-finality-height" => {
+                    let h: u64 = v
+                        .parse()
+                        .map_err(|_| format!("{name}: {v} is not a non-negative integer"))?;
+                    flags.pq_finality_height = Some(h);
                 }
                 _ => flags.import = Some(v.into()),
             }
@@ -621,7 +631,20 @@ impl Node {
             (None, Some(h)) => VoteBindingPolicy::upgrade_gated(h),
             (None, None) => VoteBindingPolicy::executed(),
         };
-        let engine = Engine::new(me, keys.consensus.clone(), &committee, 1, on.chain)?
+        let mut engine = if !committee.has_bls_keys() && committee.has_pq_keys() {
+            Engine::new_pq(me, keys.pq_consensus.clone(), &committee, 1, on.chain)?
+        } else {
+            let eng = Engine::new(me, keys.consensus.clone(), &committee, 1, on.chain)?;
+            if let Some(h) = flags.pq_finality_height {
+                eng.with_pq_activation(
+                    keys.pq_consensus.clone(),
+                    lux_consensus::pq::PqActivationPolicy::upgrade_at(h),
+                )?
+            } else {
+                eng
+            }
+        };
+        engine = engine
             .with_vote_binding(vote_binding)
             .with_ledger(ledger.clone())
             .with_gate(gate.clone())
@@ -682,7 +705,7 @@ impl Node {
         }
         println!("  validator     {seat} of {n}, id {}", alloy_primitives::hex::encode(me));
         println!("  identity      ML-DSA-65, proved on every link");
-        println!("  committee     {source}, weight {}", engine.set().carried());
+        println!("  committee     {source}, weight {}", engine.carried());
         println!("  quorum        {} of {n}", engine.quorum());
         println!("  window        {} ms a proposer", window.as_millis());
         println!("  mesh          {}", host.addr());
