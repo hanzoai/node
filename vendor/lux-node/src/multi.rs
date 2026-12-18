@@ -175,8 +175,8 @@ fn reject_single_chain_flags(flags: &Flags) -> Result<(), String> {
     if flags.genesis.is_some() {
         return Err("--genesis cannot be combined with --multi".into());
     }
-    if flags.upgrade.is_some() {
-        return Err("--upgrade cannot be combined with --multi".into());
+    if flags.upgrade.is_some() && flags.upgrade_dir.is_some() {
+        return Err("--upgrade and --upgrade-dir are two sources; give one".into());
     }
     if flags.chain.is_some() {
         return Err("--chain cannot be combined with --multi".into());
@@ -190,27 +190,152 @@ fn reject_single_chain_flags(flags: &Flags) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse a multi-chain upgrade file passed via `--upgrade <file>`.
+///
+/// Accepts either:
+/// - a per-chain JSON map keyed by `<brand>/<network>` (e.g.
+///   `{"hanzo/devnet": {"precompileUpgrades": [...]}, "lux/devnet": {...}}`), or
+/// - a standard single `UpgradeConfig` object (`{"precompileUpgrades": [...]}`)
+///   applied uniformly to every enabled slot.
+pub fn parse_upgrade_map(
+    text: &str,
+    slots: &[ChainConfig],
+    source: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let doc: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("{source}: invalid JSON: {e}"))?;
+    let Some(obj) = doc.as_object() else {
+        return Err(format!("{source}: upgrade document must be a JSON object"));
+    };
+
+    const SINGLE_KEYS: [&str; 3] =
+        ["precompileUpgrades", "stateUpgrades", "networkUpgradeOverrides"];
+    let is_single = obj.is_empty()
+        || obj.keys().any(|k| SINGLE_KEYS.iter().any(|s| k.eq_ignore_ascii_case(s)));
+
+    let mut out = BTreeMap::new();
+    if is_single {
+        for slot in slots {
+            out.insert(slot.key(), text.to_string());
+        }
+        return Ok(out);
+    }
+
+    let enabled: BTreeSet<String> = slots.iter().map(ChainConfig::key).collect();
+    for (key, val) in obj {
+        let Some((brand, env)) = key.split_once('/') else {
+            return Err(format!(
+                "{source}: key {key:?} is neither a single upgrade field nor '<brand>/<network>'"
+            ));
+        };
+        if brand.is_empty() || env.is_empty() || env.contains('/') {
+            return Err(format!("{source}: malformed chain key {key:?}; expected '<brand>/<network>'"));
+        }
+        if !val.is_object() {
+            return Err(format!("{source}: upgrade entry for {key} must be a JSON object"));
+        }
+        if enabled.contains(key) {
+            let serialized = serde_json::to_string(val)
+                .map_err(|e| format!("{source} ({key}): serialize error: {e}"))?;
+            out.insert(key.clone(), serialized);
+        }
+    }
+    Ok(out)
+}
+
+/// Read per-chain upgrade JSON files from `--upgrade-dir <dir>`, checking
+/// `<dir>/<brand>/<network>.json` then `<dir>/<brand>-<network>.json`.
+///
+/// Slots without a matching file in `dir` are omitted from the returned map so
+/// they fall back to the built-in default schedule.
+pub fn read_upgrade_dir(
+    dir: &Path,
+    slots: &[ChainConfig],
+) -> Result<BTreeMap<String, String>, String> {
+    if !dir.is_dir() {
+        return Err(format!("--upgrade-dir {}: not a directory", dir.display()));
+    }
+    let mut out = BTreeMap::new();
+    for slot in slots {
+        let nested = dir.join(&slot.brand).join(format!("{}.json", slot.network));
+        let flat = dir.join(format!("{}-{}.json", slot.brand, slot.network));
+        if let Some(path) = [nested, flat].into_iter().find(|p| p.is_file()) {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            out.insert(slot.key(), text);
+        }
+    }
+    Ok(out)
+}
+
+/// Load per-chain upgrade overrides from `--upgrade <file>` or
+/// `--upgrade-dir <dir>`. Returns an empty map when neither flag is set.
+pub fn load_upgrades(
+    flags: &Flags,
+    slots: &[ChainConfig],
+) -> Result<BTreeMap<String, String>, String> {
+    match (&flags.upgrade, &flags.upgrade_dir) {
+        (Some(_), Some(_)) => Err("--upgrade and --upgrade-dir are two sources; give one".into()),
+        (Some(path), None) => {
+            let at = path.display().to_string();
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("cannot read {at}: {e}"))?;
+            parse_upgrade_map(&text, slots, &at)
+        }
+        (None, Some(dir)) => read_upgrade_dir(dir, slots),
+        (None, None) => Ok(BTreeMap::new()),
+    }
+}
+
+/// Parse `cfg.genesis`, apply either an explicit per-chain `upgrade_override`
+/// or the built-in default per-chain PQ upgrade schedule, and verify the
+/// resulting genesis.
+pub fn prepare_slot_genesis(
+    cfg: &ChainConfig,
+    upgrade_override: Option<&str>,
+) -> Result<lux_evm::genesis::Genesis, String> {
+    let key = cfg.key();
+    let mut genesis = crate::genesis::parse(&cfg.genesis).map_err(|e| format!("{key}: {e}"))?;
+    if let Some(doc) = upgrade_override {
+        crate::genesis::upgrade(&mut genesis, doc).map_err(|e| format!("{key} upgrade: {e}"))?;
+    } else {
+        crate::genesis::apply_default_pq_upgrade(&mut genesis)
+            .map_err(|e| format!("{key} default PQ upgrade: {e}"))?;
+    }
+    genesis.verify().map_err(|e| format!("{key}: {e}"))?;
+    Ok(genesis)
+}
+
 /// Print one structured `<brand>/<network> <published-line>` entry per enabled
 /// chain using the single shared validator keypair in `--data`.
 pub fn publish(spec: &Spec, flags: &Flags) -> Result<String, String> {
     reject_single_chain_flags(flags)?;
     let slots = resolve_slots(&flags.brands, &flags.networks)?;
+    let upgrades = load_upgrades(flags, &slots)?;
     let data = data_dir(spec, flags)?;
-    publish_slots(&data, &slots)
+    publish_slots_with_upgrades(&data, &slots, &upgrades)
 }
 
 /// Publish `<brand>/<network> <line>` entries for `slots` using the shared
 /// keypair at `data`.
 pub fn publish_slots(data: &Path, slots: &[ChainConfig]) -> Result<String, String> {
+    publish_slots_with_upgrades(data, slots, &BTreeMap::new())
+}
+
+/// Publish `<brand>/<network> <line>` entries for `slots` with optional
+/// per-chain upgrade overrides.
+pub fn publish_slots_with_upgrades(
+    data: &Path,
+    slots: &[ChainConfig],
+    upgrades: &BTreeMap<String, String>,
+) -> Result<String, String> {
     let keys = Keys::open(data)?;
     let mut sorted = slots.to_vec();
     sorted.sort_by(|a, b| a.brand.cmp(&b.brand).then_with(|| a.network.cmp(&b.network)));
 
     let mut lines = Vec::with_capacity(sorted.len());
     for slot in &sorted {
-        let genesis =
-            crate::genesis::parse(&slot.genesis).map_err(|e| format!("{}: {e}", slot.key()))?;
-        genesis.verify().map_err(|e| format!("{}: {e}", slot.key()))?;
+        let genesis = prepare_slot_genesis(slot, upgrades.get(&slot.key()).map(String::as_str))?;
         let chain = engine::stand_in(genesis.hash().0);
         lines.push(format!("{} {}", slot.key(), keys.publish(&chain)));
     }
@@ -425,6 +550,7 @@ impl MultiNode {
         spec.check()?;
         reject_single_chain_flags(&flags)?;
         let slots = resolve_slots(&flags.brands, &flags.networks)?;
+        let upgrades = load_upgrades(&flags, &slots)?;
         let data = data_dir(spec, &flags)?;
         let rpc_at = flags.rpc.unwrap_or_else(|| RPC.parse().expect("literal address"));
         let mesh_base = flags.mesh.unwrap_or_else(|| MESH.parse().expect("literal address"));
@@ -441,8 +567,7 @@ impl MultiNode {
                 ));
             }
             let genesis =
-                crate::genesis::parse(&cfg.genesis).map_err(|e| format!("{}: {e}", cfg.key()))?;
-            genesis.verify().map_err(|e| format!("{}: {e}", cfg.key()))?;
+                prepare_slot_genesis(cfg, upgrades.get(&cfg.key()).map(String::as_str))?;
             let chain_id = engine::stand_in(genesis.hash().0);
             slot_ids.push((cfg.key(), chain_id));
             prepared.push((cfg.clone(), genesis, chain_id, bind));
@@ -486,9 +611,7 @@ impl MultiNode {
         let mut prepared = Vec::with_capacity(sorted.len());
         for (i, cfg) in sorted.into_iter().enumerate() {
             let bind = slot_addr(mesh_base, i)?;
-            let genesis =
-                crate::genesis::parse(&cfg.genesis).map_err(|e| format!("{}: {e}", cfg.key()))?;
-            genesis.verify().map_err(|e| format!("{}: {e}", cfg.key()))?;
+            let genesis = prepare_slot_genesis(&cfg, None)?;
             let chain_id = engine::stand_in(genesis.hash().0);
             prepared.push((cfg, genesis, chain_id, bind));
         }
@@ -1030,5 +1153,123 @@ mod tests {
             .expect("spawn")
             .join()
             .expect("join");
+    }
+
+    #[test]
+    fn multi_supports_per_chain_upgrade_dir_and_upgrade_map_across_all_nine_chains() {
+        let dir = scratch("upgrades");
+        let slots = resolve_slots(&[], &[]).expect("9 slots");
+
+        // 1. Default multi schedule: devnets schedule strict-PQ ONLY (ML-KEM, ML-DSA, SLH-DSA);
+        //    mainnets and testnets are HELD; block-0 hashes stay 100% identical across all 9.
+        for slot in &slots {
+            let raw_hash = crate::genesis::parse(&slot.genesis).expect("parse").hash();
+            let prepared = prepare_slot_genesis(slot, None).expect("default prepare");
+            assert_eq!(
+                prepared.hash(),
+                raw_hash,
+                "{}: default PQ schedule must not alter block 0",
+                slot.key()
+            );
+            assert!(
+                !prepared.activations.iter().any(|a| a.address == lux_evm::xwing::ADDRESS),
+                "{}: xwingConfig must be excluded from strict-PQ",
+                slot.key()
+            );
+            assert!(
+                !prepared.activations.iter().any(|a| a.address == lux_evm::poai::ADDRESS),
+                "{}: aiMiningConfig stays on its separate track",
+                slot.key()
+            );
+            if slot.network == "devnet" {
+                for (_, hex) in crate::precompile::STRICT_PQ {
+                    let addr: alloy_primitives::Address = hex.parse().unwrap();
+                    assert!(
+                        prepared
+                            .activations
+                            .iter()
+                            .any(|a| a.address == addr && a.at == crate::genesis::PQ_UPGRADE_DEVNET),
+                        "{}: strict-PQ precompile {hex} not scheduled on devnet",
+                        slot.key()
+                    );
+                }
+            } else {
+                for (_, hex) in crate::precompile::STRICT_PQ {
+                    let addr: alloy_primitives::Address = hex.parse().unwrap();
+                    assert!(
+                        !prepared.activations.iter().any(|a| a.address == addr),
+                        "{}: prod {} must hold strict-PQ precompile {hex}",
+                        slot.key(),
+                        slot.network
+                    );
+                }
+            }
+        }
+
+        // 2. `--upgrade-dir`: per-chain files in nested (`<brand>/<network>.json`) and flat
+        //    (`<brand>-<network>.json`) layouts apply distinct timestamps per chain.
+        let upg_dir = dir.join("upgrades");
+        std::fs::create_dir_all(upg_dir.join("hanzo")).expect("mkdir");
+        let custom_hanzo_ts = 1_800_000_001u64;
+        let custom_lux_ts = 1_800_000_002u64;
+        std::fs::write(
+            upg_dir.join("hanzo/devnet.json"),
+            crate::genesis::strict_pq_upgrade_document(custom_hanzo_ts),
+        )
+        .expect("write nested");
+        std::fs::write(
+            upg_dir.join("lux-devnet.json"),
+            crate::genesis::strict_pq_upgrade_document(custom_lux_ts),
+        )
+        .expect("write flat");
+
+        let mut flags = Flags { multi: true, upgrade_dir: Some(upg_dir.clone()), ..Default::default() };
+        reject_single_chain_flags(&flags).expect("--upgrade-dir allowed with --multi");
+        let dir_map = load_upgrades(&flags, &slots).expect("load_upgrades dir");
+        assert_eq!(dir_map.len(), 2);
+
+        let hanzo_dev = slots.iter().find(|s| s.key() == "hanzo/devnet").unwrap();
+        let g_hanzo = prepare_slot_genesis(hanzo_dev, dir_map.get("hanzo/devnet").map(String::as_str))
+            .expect("hanzo/devnet");
+        assert!(g_hanzo
+            .activations
+            .iter()
+            .any(|a| a.address == lux_evm::slhdsa::ADDRESS && a.at == custom_hanzo_ts));
+
+        let lux_dev = slots.iter().find(|s| s.key() == "lux/devnet").unwrap();
+        let g_lux = prepare_slot_genesis(lux_dev, dir_map.get("lux/devnet").map(String::as_str))
+            .expect("lux/devnet");
+        assert!(g_lux
+            .activations
+            .iter()
+            .any(|a| a.address == lux_evm::slhdsa::ADDRESS && a.at == custom_lux_ts));
+
+        // 3. `--upgrade <map.json>`: per-chain JSON map keyed by `<brand>/<network>` works with `--multi`.
+        let map_file = dir.join("per-chain-upgrades.json");
+        let map_json = format!(
+            r#"{{"zoo/devnet":{},"hanzo/mainnet":{{"precompileUpgrades":[]}}}}"#,
+            crate::genesis::strict_pq_upgrade_document(1_800_000_003)
+        );
+        std::fs::write(&map_file, map_json).expect("write map");
+
+        flags.upgrade_dir = None;
+        flags.upgrade = Some(map_file.clone());
+        reject_single_chain_flags(&flags).expect("--upgrade allowed with --multi");
+        let file_map = load_upgrades(&flags, &slots).expect("load_upgrades map");
+        assert!(file_map.contains_key("zoo/devnet"));
+        assert!(file_map.contains_key("hanzo/mainnet"));
+        let zoo_dev = slots.iter().find(|s| s.key() == "zoo/devnet").unwrap();
+        let g_zoo = prepare_slot_genesis(zoo_dev, file_map.get("zoo/devnet").map(String::as_str))
+            .expect("zoo/devnet");
+        assert!(g_zoo
+            .activations
+            .iter()
+            .any(|a| a.address == lux_evm::slhdsa::ADDRESS && a.at == 1_800_000_003));
+
+        // 4. Combining BOTH `--upgrade` and `--upgrade-dir` fails closed.
+        flags.upgrade_dir = Some(upg_dir);
+        assert!(reject_single_chain_flags(&flags).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

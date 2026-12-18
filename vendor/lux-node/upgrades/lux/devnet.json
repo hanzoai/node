@@ -1,0 +1,19 @@
+{
+  "precompileUpgrades": [
+    {
+      "mlkemConfig": {
+        "blockTimestamp": 1798761600
+      }
+    },
+    {
+      "mldsaConfig": {
+        "blockTimestamp": 1798761600
+      }
+    },
+    {
+      "slhdsaConfig": {
+        "blockTimestamp": 1798761600
+      }
+    }
+  ]
+}

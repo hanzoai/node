@@ -155,8 +155,11 @@ pub fn usage(spec: &Spec) -> String {
   --rpc <addr>         JSON-RPC address                (default {RPC})
   --mesh <addr>        validator mesh address, also --stake  (default {MESH})
   --genesis <file>     this network's genesis from a file, checked against it
-  --upgrade <file>     this network's upgrade.json; an entry this node does not
-                       run refuses the start
+  --upgrade <file>     upgrade.json (single chain, or per-chain map keyed by
+                       '<brand>/<network>' in --multi mode); an entry this node
+                       does not run refuses the start
+  --upgrade-dir <dir>  directory of per-chain upgrade JSON files
+                       (<dir>/<brand>/<network>.json or <dir>/<brand>-<network>.json)
   --chain <hex32>      the chain's 32-byte id, as the P-chain issued it
   --plugin <addr>      run the chain in its own process, at this address —
                        a host:port, or the path of a unix socket
@@ -224,6 +227,7 @@ pub struct Flags {
     pub mesh: Option<SocketAddr>,
     pub genesis: Option<PathBuf>,
     pub upgrade: Option<PathBuf>,
+    pub upgrade_dir: Option<PathBuf>,
     pub chain: Option<Id>,
     pub plugin: Option<String>,
     pub plugin_id: Option<[u8; 20]>,
@@ -291,6 +295,7 @@ impl Command {
                 | "--mesh"
                 | "--genesis"
                 | "--upgrade"
+                | "--upgrade-dir"
                 | "--chain"
                 | "--plugin"
                 | "--plugin-id"
@@ -327,6 +332,7 @@ impl Command {
                 "--mesh" => flags.mesh = Some(address(arg, &v)?),
                 "--genesis" => flags.genesis = Some(v.into()),
                 "--upgrade" => flags.upgrade = Some(v.into()),
+                "--upgrade-dir" => flags.upgrade_dir = Some(v.into()),
                 "--chain" => flags.chain = Some(hex(name, &v)?),
                 "--plugin" => flags.plugin = Some(v),
                 "--plugin-id" => flags.plugin_id = Some(hex(name, &v)?),
@@ -464,11 +470,50 @@ impl On {
         };
         net.check(&raw).map_err(|e| format!("{source}: {e}"))?;
         let mut genesis = crate::genesis::parse(&raw).map_err(|e| format!("{source}: {e}"))?;
-        if let Some(path) = &flags.upgrade {
-            let at = path.display().to_string();
-            let doc =
-                std::fs::read_to_string(path).map_err(|e| format!("cannot read {at}: {e}"))?;
-            crate::genesis::upgrade(&mut genesis, &doc).map_err(|e| format!("{at}: {e}"))?;
+        match (&flags.upgrade, &flags.upgrade_dir) {
+            (Some(_), Some(_)) => {
+                return Err("--upgrade and --upgrade-dir are two sources; give one".into());
+            }
+            (Some(path), None) => {
+                let at = path.display().to_string();
+                let doc =
+                    std::fs::read_to_string(path).map_err(|e| format!("cannot read {at}: {e}"))?;
+                crate::genesis::upgrade(&mut genesis, &doc).map_err(|e| format!("{at}: {e}"))?;
+            }
+            (None, Some(dir)) => {
+                if !dir.is_dir() {
+                    return Err(format!("--upgrade-dir {}: not a directory", dir.display()));
+                }
+                let nested = dir.join(brand).join(format!("{}.json", net.name));
+                let flat = dir.join(format!("{}-{}.json", brand, net.name));
+                if let Some(path) = [nested, flat].into_iter().find(|p| p.is_file()) {
+                    let at = path.display().to_string();
+                    let doc = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("cannot read {at}: {e}"))?;
+                    crate::genesis::upgrade(&mut genesis, &doc)
+                        .map_err(|e| format!("{at}: {e}"))?;
+                } else {
+                    crate::genesis::apply_default_pq_upgrade(&mut genesis)
+                        .map_err(|e| format!("{source} default PQ upgrade: {e}"))?;
+                }
+            }
+            (None, None) => {
+                if let Some(sibling) = flags
+                    .genesis
+                    .as_ref()
+                    .map(|p| p.with_file_name("upgrade.json"))
+                    .filter(|p| p.is_file())
+                {
+                    let at = sibling.display().to_string();
+                    let doc = std::fs::read_to_string(&sibling)
+                        .map_err(|e| format!("cannot read {at}: {e}"))?;
+                    crate::genesis::upgrade(&mut genesis, &doc)
+                        .map_err(|e| format!("{at}: {e}"))?;
+                } else {
+                    crate::genesis::apply_default_pq_upgrade(&mut genesis)
+                        .map_err(|e| format!("{source} default PQ upgrade: {e}"))?;
+                }
+            }
         }
         // What luxd refuses to start on, this node refuses too.
         genesis.verify().map_err(|e| format!("{source}: {e}"))?;

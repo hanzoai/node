@@ -70,6 +70,7 @@ use revm::primitives::{address, hardfork::SpecId, Address, Bytes, U256};
 use crate::mldsa;
 use crate::mlkem;
 use crate::poai;
+use crate::slhdsa;
 use crate::state::{Account, World};
 use crate::xwing;
 
@@ -323,10 +324,16 @@ pub const MODULES: &[Module] = &[
     },
 ];
 
-/// Post-quantum lattice and hybrid KEM modules (`mldsaConfig`, `mlkemConfig`,
-/// `xwingConfig`). Served like [`MODULES`] where the chain has activated them,
-/// and nowhere else — a chain without the key has no code at the address.
-pub const LATTICE: &[Module] = &[mldsa::MODULE, mlkem::MODULE, xwing::MODULE];
+/// Post-quantum lattice, hash-based signature, and hybrid KEM modules
+/// (`mldsaConfig`, `mlkemConfig`, `xwingConfig`, `slhdsaConfig`). Served like
+/// [`MODULES`] where the chain has activated them, and nowhere else — a chain
+/// without the key has no code at the address.
+pub const LATTICE: &[Module] = &[
+    mldsa::MODULE,
+    mlkem::MODULE,
+    xwing::MODULE,
+    slhdsa::MODULE,
+];
 
 /// The address `n` sits at: twenty bytes, big-endian, left-padded with zeros.
 const fn at(n: u16) -> Address {

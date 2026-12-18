@@ -254,6 +254,22 @@ impl NetworkEntry {
         Ok(crate::genesis::parse(self.network.genesis)?.hash())
     }
 
+    /// Compiled-in default per-chain `upgrade.json` document for this
+    /// environment. Devnets schedule strict-PQ (`mlkemConfig`, `mldsaConfig`,
+    /// `slhdsaConfig`) without altering block 0; production mainnets and
+    /// testnets are held empty (`precompileUpgrades: []`) until devnet
+    /// conformance passes.
+    pub fn default_upgrade(&self) -> Option<&'static str> {
+        crate::genesis::default_pq_upgrade(self.network.chain)
+    }
+
+    /// Coordinated UTC `blockTimestamp` at which this environment activates
+    /// the strict-PQ precompile suite (`Some` on devnet, `None` on held
+    /// mainnet/testnet).
+    pub fn pq_upgrade_timestamp(&self) -> Option<u64> {
+        crate::genesis::default_pq_upgrade_timestamp(self.network.chain)
+    }
+
     /// LP-10603 committee PoP preimage (`blockchain_id ‖ node ‖ key`) scoped to
     /// this environment.
     pub fn committee_claim(&self, node: &lux_consensus::cert::NodeId, key: &[u8]) -> Vec<u8> {
