@@ -104,7 +104,7 @@ const UNSCHEDULED: u64 = i64::MAX as u64;
 ///
 /// Strictly after every chain's block-0 timestamp so all nine block-0 genesis
 /// hashes remain 100% byte-identical.
-pub const PQ_UPGRADE_TIMESTAMP: u64 = 1_797_563_100; // 2026-12-18T03:05:00Z
+pub const PQ_UPGRADE_TIMESTAMP: u64 = 1_797_567_600; // 2026-12-18T04:20:00Z
 
 /// Alias for [`PQ_UPGRADE_TIMESTAMP`] (devnet activation timestamp).
 pub const PQ_UPGRADE_DEVNET: u64 = PQ_UPGRADE_TIMESTAMP;
