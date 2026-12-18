@@ -12,6 +12,8 @@ use crate::dev_native::{CreateSessionReq, RunTurnReq};
 use crate::research::ExecuteResearchReq;
 #[path = "attempt.rs"]
 mod attempt;
+#[path = "slices.rs"]
+mod slices;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -456,7 +458,11 @@ impl TasksWorker {
             return Ok(false);
         }
 
-        let allow_busy = act
+        // Never trust a scheduled research job to override the host idle gate.
+        let roster = std::env::var_os("HANZO_RESEARCH_P4_ROSTER").filter(|_| {
+            is_queue_job && act.task_queue.ends_with(".p4") && act.r#type.name == "hanzod.run"
+        });
+        let allow_busy = roster.is_none() && act
             .input
             .get("allow_when_busy")
             .and_then(Value::as_bool)
@@ -522,6 +528,28 @@ impl TasksWorker {
             None
         };
 
+        let mut slice_limit = None;
+        if let Some(roster) = roster {
+            let idle = self.sample_gpu_util(cfg.probe_gpu_util).await
+                .is_some_and(|pct| (0.0..=5.0).contains(&pct));
+            let decision = if !cfg.when_idle_only || !idle || self.gpu_withheld()
+                || cfg.min_free_memory_gb == 0 || cfg.p1_reserve_gb == 0
+                || !act.input["memory_gb"].as_u64().is_some_and(|n| n > 0)
+            {
+                Err(("research_capacity", 60))
+            } else {
+                slices::admit(&act.input, roster.to_str().unwrap_or(""))
+            };
+            match decision {
+                Ok(seconds) => slice_limit = Some(Duration::from_secs(seconds)),
+                Err((why, delay)) => {
+                    drop(_reservation);
+                    drop(_gpu_lock);
+                    self.release_or_let_expire(&cfg.cloud_api, token, &cfg.worker_id, &wf_id, &run_id, why, delay).await;
+                    return Ok(false);
+                }
+            }
+        }
         let hb_stop = Arc::new(AtomicBool::new(false));
         let canceled = Arc::new(Notify::new());
         let hb_handle = {
@@ -574,6 +602,7 @@ impl TasksWorker {
         let outcome = tokio::select! {
             r = self.execute_claimed(&act.r#type.name, &wf_id, &run_id, act.attempt.max(1), &act.input, &cfg, token, is_queue_job) => r,
             _ = canceled.notified() => Err("canceled".to_string()),
+            _ = tokio::time::sleep(slice_limit.unwrap_or_default()), if slice_limit.is_some() => Err("research window ended".to_string()),
         };
         hb_stop.store(true, Ordering::Relaxed);
         hb_handle.abort();

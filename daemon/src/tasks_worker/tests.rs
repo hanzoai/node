@@ -531,6 +531,9 @@ async fn job_that_cannot_fit_waits_unfailed() {
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     worker.queue_only();
+    // Check the production floor, then isolate this mock from host RAM pressure.
+    assert_eq!(worker.cfg.lock().unwrap().min_free_memory_gb, 24);
+    worker.cfg.lock().unwrap().min_free_memory_gb = 0;
     srv.queued.lock().unwrap().push((
         "queue:dgx.p3".into(),
         json!({
@@ -551,6 +554,9 @@ async fn device_cap_releases_oversized_job() {
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     worker.queue_only();
+    // Check the production floor, then isolate this mock from host RAM pressure.
+    assert_eq!(worker.cfg.lock().unwrap().min_free_memory_gb, 24);
+    worker.cfg.lock().unwrap().min_free_memory_gb = 0;
     worker.cfg.lock().unwrap().max_job_memory_gb = Some(8);
     srv.queued.lock().unwrap().push((
         "queue:dgx.p3".into(),
@@ -613,6 +619,9 @@ async fn queue_worker_runs_hanzod_run_only_and_requires_memory() {
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     worker.queue_only();
+    // Check the production floor, then isolate this mock from host RAM pressure.
+    assert_eq!(worker.cfg.lock().unwrap().min_free_memory_gb, 24);
+    worker.cfg.lock().unwrap().min_free_memory_gb = 0;
     let job = |id: &str, ty: &str, input: Value| {
         json!({
             "execution": { "workflowId": id, "runId": format!("r-{id}") },
@@ -662,6 +671,9 @@ async fn queue_job_waits_while_the_gpu_lock_is_held_and_holds_it_while_running()
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     worker.queue_only();
+    // Check the production floor, then isolate this mock from host RAM pressure.
+    assert_eq!(worker.cfg.lock().unwrap().min_free_memory_gb, 24);
+    worker.cfg.lock().unwrap().min_free_memory_gb = 0;
     let lock = dir.path().join("gpu.lock");
     let holder = std::fs::OpenOptions::new().create(true).write(true).open(&lock).unwrap();
     assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
