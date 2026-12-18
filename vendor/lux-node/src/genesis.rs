@@ -224,7 +224,13 @@ pub fn upgrade(genesis: &mut Genesis, raw: &str) -> Result<(), String> {
     if !matches!(doc, Doc::Object(_)) {
         return Err("an upgrade document is an object".into());
     }
-    const FIELDS: [&str; 3] = ["precompileUpgrades", "stateUpgrades", "networkUpgradeOverrides"];
+    const FIELDS: [&str; 5] = [
+        "precompileUpgrades",
+        "stateUpgrades",
+        "networkUpgradeOverrides",
+        "pqOnlyTimestamp",
+        "disableEcrecover",
+    ];
     for (key, _) in doc.members() {
         if !FIELDS.iter().any(|tag| document::names(key, tag)) {
             return Err(format!("{key} is not a field of an upgrade document"));
@@ -233,8 +239,26 @@ pub fn upgrade(genesis: &mut Genesis, raw: &str) -> Result<(), String> {
     if field(&doc, "stateUpgrades", list)?.is_some_and(|a| !a.is_empty()) {
         return Err("stateUpgrades are not run here".into());
     }
-    if field(&doc, "networkUpgradeOverrides", |v| Ok(v.clone()))?.is_some() {
-        return Err("networkUpgradeOverrides are not run here".into());
+    if let Some(overrides) = object(&doc, "networkUpgradeOverrides")? {
+        for (key, _) in overrides.members() {
+            if !document::names(key, "pqOnlyTimestamp")
+                && !document::names(key, "disableEcrecover")
+            {
+                return Err("networkUpgradeOverrides are not run here".into());
+            }
+        }
+        if let Some(ts) = field(overrides, "pqOnlyTimestamp", number)? {
+            genesis.chain.pq_only_timestamp = Some(ts);
+        }
+        if let Some(disable) = field(overrides, "disableEcrecover", boolean)? {
+            genesis.chain.disable_ecrecover = disable;
+        }
+    }
+    if let Some(ts) = field(&doc, "pqOnlyTimestamp", number)? {
+        genesis.chain.pq_only_timestamp = Some(ts);
+    }
+    if let Some(disable) = field(&doc, "disableEcrecover", boolean)? {
+        genesis.chain.disable_ecrecover = disable;
     }
     // Every list is decoded, and the last is the one that stands.
     let lists = doc.fields("precompileUpgrades");
@@ -490,12 +514,16 @@ fn upgrades(config: &Doc) -> Result<Chain, String> {
     if object(config, "addressBook")?.is_some_and(|b| b.members().next().is_some()) {
         return Err("config.addressBook moves precompiles, which is not run here".into());
     }
+    let pq_only_timestamp = lux("pqOnlyTimestamp")?;
+    let disable_ecrecover = field(config, "disableEcrecover", boolean)?.unwrap_or(false);
     Ok(Chain {
         evm: Some(lux("evmTimestamp")?.unwrap_or(0)),
         durango: Some(durango),
         split: lux("feeSplitTimestamp")?,
         shanghai: Some(shanghai),
         cancun: Some(cancun),
+        pq_only_timestamp,
+        disable_ecrecover,
     })
 }
 
@@ -1463,6 +1491,38 @@ mod tests {
         let refused = refused(&g);
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(refused[0].starts_with("dexSettleConfig"), "{refused:?}");
+    }
+
+    #[test]
+    fn pq_only_timestamp_and_disable_ecrecover_parse_from_genesis_and_upgrade() {
+        let doc = LIVE.replace(
+            "\"cancunTime\": 0",
+            "\"cancunTime\": 0, \"pqOnlyTimestamp\": 1900000000, \"disableEcrecover\": true",
+        );
+        let g = parse(&doc).expect("parses pqOnlyTimestamp in genesis config");
+        assert_eq!(g.chain.pq_only_timestamp, Some(1_900_000_000));
+        assert!(g.chain.disable_ecrecover);
+
+        // Default genesis leaves pqOnlyTimestamp unset (None) and disable_ecrecover false.
+        let mut base = parse(LIVE).expect("default genesis");
+        assert_eq!(base.chain.pq_only_timestamp, None);
+        assert!(!base.chain.disable_ecrecover);
+
+        // upgrade.json top-level scheduling.
+        upgrade(&mut base, r#"{"pqOnlyTimestamp": 1950000000, "disableEcrecover": true}"#)
+            .expect("upgrade schedules pqOnlyTimestamp");
+        assert_eq!(base.chain.pq_only_timestamp, Some(1_950_000_000));
+        assert!(base.chain.disable_ecrecover);
+
+        // upgrade.json via networkUpgradeOverrides for pqOnlyTimestamp only.
+        let mut base2 = parse(LIVE).expect("default genesis");
+        upgrade(
+            &mut base2,
+            r#"{"networkUpgradeOverrides": {"pqOnlyTimestamp": 1960000000, "disableEcrecover": false}}"#,
+        )
+        .expect("upgrade networkUpgradeOverrides schedules pqOnlyTimestamp");
+        assert_eq!(base2.chain.pq_only_timestamp, Some(1_960_000_000));
+        assert!(!base2.chain.disable_ecrecover);
     }
 
     #[test]

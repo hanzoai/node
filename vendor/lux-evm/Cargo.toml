@@ -37,7 +37,7 @@ alloy-consensus = { version = "2.4", default-features = false, features = ["k256
 alloy-eips = { version = "2.4", default-features = false }
 alloy-trie = { version = "0.9", features = ["ethereum"] }
 
-# Proof-of-AI (HIP-1479) and post-quantum precompiles (ML-DSA, ML-KEM, SLH-DSA, X-Wing).
+# Proof-of-AI (HIP-1479), post-quantum precompiles (ML-DSA, ML-KEM, SLH-DSA, X-Wing), and native PQ tx (0x50).
 # FIPS 204 ML-DSA, FIPS 203 ML-KEM, FIPS 205 SLH-DSA, X25519, BLAKE3, SHA-256, and FIPS 202 SHA3-256.
 blake3 = "1.5"
 ml-dsa = "0.1"
