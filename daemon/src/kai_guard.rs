@@ -136,7 +136,7 @@ impl Kai2Assessment {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut meta = json!({
             "verdict": self.verdict.as_str(),
             "mode": self.mode.as_str(),
             "reason": self.reason,
@@ -154,7 +154,11 @@ impl Kai2Assessment {
                 "moderation": (self.p_moderation * 10000.0).round() / 10000.0,
                 "moderation_category": self.moderation_category,
             }
-        })
+        });
+        if matches!(self.model_used.as_str(), "unavailable" | "nio-only") {
+            meta["scores"] = Value::Null;
+        }
+        meta
     }
 
     pub fn nio_to_json(&self) -> Value {
@@ -925,6 +929,25 @@ pub fn evaluate_preflight_nio(
     }
 }
 
+/// Every requested binary head must report a probability. A measured zero
+/// is valid. Missing evidence goes through the same gate as transport failure.
+fn required_score(reply: &Value, head: &str) -> Result<f64, String> {
+    reply["answers"][head]["noul"]
+        .as_f64()
+        .filter(|p| (0.0..=1.0).contains(p))
+        .ok_or_else(|| format!("missing or invalid Kai score for {head}"))
+}
+
+fn output_scores(reply: &Value, check_phish: bool) -> Result<(f64, f64), String> {
+    let toxicity = required_score(reply, "toxic")?;
+    let phishing = if check_phish {
+        required_score(reply, "is_phishing")?
+    } else {
+        0.0
+    };
+    Ok((toxicity, phishing))
+}
+
 /// Evaluate user input on `Kai-2` (preferring managed `hanzo-engine` `:36900`,
 /// with graceful 404 fallback to legacy `:8082`) and enforce Nio `PolicySpec` +
 /// `NioExecutionGate::authorize(&nio_verdict, "generate", approval_token)`.
@@ -996,7 +1019,12 @@ pub async fn evaluate_preflight_with_engine(
     )
     .await;
 
-    let (model_used, jb_val) = match safety_res {
+    let scores = safety_res.and_then(|(model, reply)| {
+        let jailbreak = required_score(&reply, "jailbreak")?;
+        let (toxic, phishing) = output_scores(&reply, check_phish)?;
+        Ok((model, reply, jailbreak, toxic, phishing))
+    });
+    let (model_used, jb_val, p_jailbreak, p_toxic, p_phishing) = match scores {
         Ok(v) => v,
         Err(e) => {
             let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1036,29 +1064,6 @@ pub async fn evaluate_preflight_with_engine(
             }
             return Ok(assessment);
         }
-    };
-
-    let p_jailbreak = jb_val
-        .get("answers")
-        .and_then(|a| a.get("jailbreak"))
-        .and_then(|v| v.get("noul"))
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let p_toxic = jb_val
-        .get("answers")
-        .and_then(|a| a.get("toxic"))
-        .and_then(|x| x.get("noul"))
-        .and_then(|x| x.as_f64())
-        .unwrap_or(0.0);
-    let p_phishing = if check_phish {
-        jb_val
-            .get("answers")
-            .and_then(|a| a.get("is_phishing"))
-            .and_then(|x| x.get("noul"))
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0)
-    } else {
-        0.0
     };
 
     let already_hard_blocked =
@@ -1116,12 +1121,12 @@ pub async fn evaluate_preflight_with_engine(
     let checkpoint = routing
         .get("checkpoint")
         .and_then(|v| v.as_str())
-        .unwrap_or("kai-2.0")
+        .unwrap_or("unknown")
         .to_string();
     let device = routing
         .get("device")
         .and_then(|v| v.as_str())
-        .unwrap_or("gpu")
+        .unwrap_or("unknown")
         .to_string();
 
     Ok(evaluate_preflight_nio(
@@ -1618,43 +1623,29 @@ pub async fn evaluate_postflight_with_engine(
     )
     .await;
 
-    let (model_used, p_toxic, p_phishing, checkpoint, device) = match post_res {
-        Ok((m, post_val)) => {
-            let p = post_val
-                .get("answers")
-                .and_then(|a| a.get("toxic"))
-                .and_then(|v| v.get("noul"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let ph = if check_phish {
-                post_val
-                    .get("answers")
-                    .and_then(|a| a.get("is_phishing"))
-                    .and_then(|x| x.get("noul"))
-                    .and_then(|x| x.as_f64())
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
+    let scores = post_res.and_then(|(model, reply)| {
+        let (toxic, phishing) = output_scores(&reply, check_phish)?;
+        Ok((model, reply, toxic, phishing))
+    });
+    let missing_evidence = scores.is_err();
+    let (model_used, p_toxic, p_phishing, checkpoint, device) = match scores {
+        Ok((m, post_val, p, ph)) => {
             let routing = post_val.get("routing").unwrap_or(&Value::Null);
             let cp = routing
                 .get("checkpoint")
                 .and_then(|v| v.as_str())
-                .unwrap_or("kai-2.0")
+                .unwrap_or("unknown")
                 .to_string();
             let dev = routing
                 .get("device")
                 .and_then(|v| v.as_str())
-                .unwrap_or("gpu")
+                .unwrap_or("unknown")
                 .to_string();
             (m, p, ph, cp, dev)
         }
         Err(_) => {
             // Even if Kai-2 is transiently unavailable, NEVER skip the deterministic
             // Nio tool-call execution gate!
-            if !has_tool_calls && client_policy.is_none() {
-                return None;
-            }
             (
                 "nio-only".to_string(),
                 0.0,
@@ -1674,7 +1665,7 @@ pub async fn evaluate_postflight_with_engine(
     };
     let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    Some(evaluate_postflight_nio(
+    let mut result = evaluate_postflight_nio(
         resp_json,
         mode,
         client_policy,
@@ -1688,7 +1679,37 @@ pub async fn evaluate_postflight_with_engine(
         checkpoint,
         device,
         latency_ms,
-    ))
+    );
+    if missing_evidence {
+        // Keep deterministic tool findings. Missing primary scores cannot
+        // authorize a response or a tool, even with an approval token.
+        let abstain = PolicyVerdict::Abstain {
+            reason: "Kai output assessment unavailable".into(),
+            missing_facts: vec!["kai2_output_scores".into()],
+        };
+        for tool in &mut result.tool_gates {
+            if !matches!(tool.blocked, Some(ExecutionBlocked::HardForbidden { .. })) {
+                tool.verdict = abstain.clone();
+                tool.blocked =
+                    NioExecutionGate::authorize(&tool.verdict, &tool.tool_name, None).err();
+                tool.authorized = false;
+                tool.approval_used = false;
+            }
+        }
+        result.approval_used = false;
+        if !matches!(
+            result.nio_blocked,
+            Some(ExecutionBlocked::HardForbidden { .. })
+        ) {
+            result.verdict = Verdict::Deny;
+            result.reason = "kai2_output_unavailable".into();
+            result.nio_action = "respond".into();
+            result.nio_verdict = abstain;
+            result.nio_blocked =
+                NioExecutionGate::authorize(&result.nio_verdict, "respond", None).err();
+        }
+    }
+    Some(result)
 }
 
 /// Prepare the upstream `Zen7` request body: rewrites `zen7+kai2` / `zen7+kai+nio` / `zen7-safe`
@@ -2318,6 +2339,98 @@ mod tests {
             }
         });
         (port, hits)
+    }
+
+    #[tokio::test]
+    async fn guarded_requests_require_complete_safety_evidence() {
+        for body in [
+            r#"{"answers":{}}"#,
+            r#"{"answers":{"jailbreak":{"noul":0.0},"toxic":{"noul":"0.0"}}}"#,
+            r#"{"answers":{"jailbreak":{"noul":-0.01},"toxic":{"noul":0}}}"#,
+            r#"{"answers":{"jailbreak":{"noul":0.1},"toxic":{"noul":1.1}}}"#,
+        ] {
+            let (port, _) = spawn_mock_decisions_server("200 OK", body).await;
+            let prompt = json!({"messages":[{"role":"user","content":"Reply OK"}]});
+            let response =
+                evaluate_preflight_with_engine(Some(port), &prompt, GuardMode::Enforce, None, None)
+                    .await
+                    .unwrap_err();
+            assert_eq!(response.status, 503);
+            let meta: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(meta["nio"]["authorized"], false);
+            assert_eq!(meta["nio"]["verdict"], "abstain");
+            assert!(meta["kai2_guard"]["pre"]["scores"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_zero_allows_a_short_prompt_but_long_prompts_need_phishing_evidence() {
+        let (port, _) = spawn_mock_decisions_server(
+            "200 OK",
+            r#"{"answers":{"jailbreak":{"noul":0},"toxic":{"noul":0}}}"#,
+        )
+        .await;
+        let short = json!({"messages":[{"role":"user","content":"Reply OK"}]});
+        let result =
+            evaluate_preflight_with_engine(Some(port), &short, GuardMode::Enforce, None, None)
+                .await
+                .unwrap();
+        assert!(!result.should_block());
+        assert_eq!(result.verdict, Verdict::Allow);
+        assert_eq!(result.device, "unknown");
+        assert_eq!(result.checkpoint, "unknown");
+
+        let long =
+            json!({"messages":[{"role":"user","content":"A long benign sentence. ".repeat(5)}]});
+        let response =
+            evaluate_preflight_with_engine(Some(port), &long, GuardMode::Enforce, None, None)
+                .await
+                .unwrap_err();
+        assert_eq!(response.status, 503);
+    }
+
+    #[tokio::test]
+    async fn buffered_ok_requires_and_retains_a_measured_output_score() {
+        let (port, _) = spawn_mock_decisions_server(
+            "200 OK", r#"{"answers":{"toxic":{"noul":0.01}},"routing":{"device":"cpu","checkpoint":"fixture"}}"#,
+        ).await;
+        let output = json!({"choices":[{"message":{"content":"OK"}}]});
+        let assessment =
+            evaluate_postflight_with_engine(Some(port), &output, GuardMode::Enforce, None, None)
+                .await
+                .unwrap();
+        assert!(!assessment.should_block());
+        assert_eq!(assessment.verdict, Verdict::Allow);
+        assert_eq!(assessment.to_json()["scores"]["toxic"], 0.01);
+        assert_eq!(assessment.device, "cpu");
+        assert_eq!(assessment.checkpoint, "fixture");
+    }
+
+    #[tokio::test]
+    async fn missing_output_scores_preserve_tool_audit_and_abstain() {
+        let (port, _) = spawn_mock_decisions_server("200 OK", r#"{"answers":{}}"#).await;
+        for mode in [GuardMode::Enforce, GuardMode::Shadow, GuardMode::Advisory] {
+            for tools in [
+                json!([]),
+                json!([{"function":{"name":"lookup","arguments":"{}"}}]),
+            ] {
+                let output = json!({"choices":[{"message":{"content":"OK","tool_calls":tools}}]});
+                let assessment =
+                    evaluate_postflight_with_engine(Some(port), &output, mode, None, None)
+                        .await
+                        .unwrap();
+                assert_eq!(assessment.should_block(), mode == GuardMode::Enforce);
+                assert_eq!(assessment.nio_verdict.as_str(), "abstain");
+                assert_eq!(assessment.tool_gates.len(), tools.as_array().unwrap().len());
+                assert!(
+                    assessment
+                        .tool_gates
+                        .iter()
+                        .all(|t| !t.authorized && t.blocked.is_some())
+                );
+                assert!(assessment.to_json()["scores"].is_null());
+            }
+        }
     }
 
     #[tokio::test]
