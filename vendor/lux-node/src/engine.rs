@@ -1815,6 +1815,35 @@ impl Committee {
         Ok(Self { members, chain })
     }
 
+    /// Construct a validated committee with explicit per-validator stake weights
+    /// (for epoch validator-set rotation and weighted quorum verification).
+    pub fn from_members(members: Vec<Member>, chain: Id) -> Result<Self, String> {
+        if members.is_empty() {
+            return Err("a committee with no validators is not a committee".into());
+        }
+        for (i, m) in members.iter().enumerate() {
+            if m.weight == 0 {
+                return Err(format!(
+                    "{} has zero stake weight",
+                    alloy_primitives::hex::encode(m.node)
+                ));
+            }
+            if crate::pq::name(&m.identity) != m.node {
+                return Err(format!(
+                    "{} does not match ML-DSA-65 identity key digest",
+                    alloy_primitives::hex::encode(m.node)
+                ));
+            }
+            if members[..i].iter().any(|e| e.node == m.node) {
+                return Err(format!("{} is listed twice", alloy_primitives::hex::encode(m.node)));
+            }
+        }
+        let committee = Self { members, chain };
+        // Verify every member's chain-scoped proof of possession up front.
+        let _ = committee.set()?;
+        Ok(committee)
+    }
+
     /// What this validator publishes so others can put it in their committee.
     pub fn line(identity: &[u8], key: &[u8], proof: &[u8]) -> String {
         format!(
