@@ -1031,6 +1031,8 @@ pub struct ArtifactDigest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalResearchRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scientist: Option<String>,
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hypothesis_id: Option<String>,
@@ -1063,6 +1065,8 @@ pub struct LocalResearchRun {
 
 #[derive(Debug, Deserialize)]
 pub struct ExecuteResearchReq {
+    #[serde(skip)]
+    pub scientist: Option<String>,
     pub id: Option<String>,
     pub hypothesis_id: Option<String>,
     pub candidate_id: Option<String>,
@@ -2126,6 +2130,7 @@ impl Research {
 
         let started_ts = now_secs();
         let mut record = LocalResearchRun {
+            scientist: req.scientist.clone(),
             id: run_id.clone(),
             hypothesis_id: req.hypothesis_id.clone(),
             candidate_id: req.candidate_id.clone(),
@@ -2692,6 +2697,9 @@ fn sync_to_cloud(
         "measures": run.measures,
         "notes": notes,
     });
+    if let Some(by) = &run.scientist {
+        run_entry["by"] = json!(by);
+    }
     // The cloud Run names these `candidate` and `study`; under those keys a run joins its
     // study's improvement review and the candidate's promotion gate. The hypothesis has no
     // field on a Run and travels in `notes`.
@@ -2862,6 +2870,7 @@ mod tests {
             .execute(
                 "alice",
                 ExecuteResearchReq {
+                    scientist: None,
                     id: Some("exp-do-001".into()),
                     hypothesis_id: Some("sha256:hyp123".into()),
                     candidate_id: Some("sha256:cand456".into()),
@@ -2912,6 +2921,7 @@ mod tests {
                 id: Some("exp-do-001".into()),
                 hypothesis_id: None,
                 candidate_id: None,
+                scientist: None,
                 study_id: None,
                 benchmark: "duplicate".into(),
                 split: "test".into(),
@@ -2937,6 +2947,7 @@ mod tests {
             .execute(
                 "alice",
                 ExecuteResearchReq {
+                    scientist: None,
                     id: Some("exp-timeout".into()),
                     hypothesis_id: None,
                     candidate_id: None,
@@ -4374,6 +4385,7 @@ echo "bench ok"
                     id: Some("exp-fail".into()),
                     hypothesis_id: None,
                     candidate_id: None,
+                    scientist: None,
                     study_id: None,
                     benchmark: "mini-bench".into(),
                     split: "test".into(),

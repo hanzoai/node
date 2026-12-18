@@ -10,6 +10,8 @@ use super::{
 use crate::capacity::Capacity;
 use crate::dev_native::{CreateSessionReq, RunTurnReq};
 use crate::research::ExecuteResearchReq;
+#[path = "attempt.rs"]
+mod attempt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -570,7 +572,7 @@ impl TasksWorker {
         // Dropping the run kills the job's whole process group (SIGTERM, then
         // SIGKILL after a grace period so a checkpointing job can save).
         let outcome = tokio::select! {
-            r = self.execute_claimed(&act.r#type.name, &wf_id, &act.input, &cfg, token, is_queue_job) => r,
+            r = self.execute_claimed(&act.r#type.name, &wf_id, &run_id, act.attempt.max(1), &act.input, &cfg, token, is_queue_job) => r,
             _ = canceled.notified() => Err("canceled".to_string()),
         };
         hb_stop.store(true, Ordering::Relaxed);
@@ -659,6 +661,8 @@ impl TasksWorker {
         &self,
         act_type: &str,
         wf_id: &str,
+        execution_id: &str,
+        attempt: u32,
         input: &Value,
         cfg: &WorkerConfig,
         token: &str,
@@ -839,7 +843,8 @@ impl TasksWorker {
                         .unwrap_or(true)
                 };
                 let req = ExecuteResearchReq {
-                    id: Some(format!("task_{wf_id}")),
+                    id: Some(attempt::receipt_id(wf_id, execution_id, attempt)),
+                    scientist: Some(attempt::attribution(input, wf_id, execution_id, attempt, &cfg.worker_id)),
                     hypothesis_id,
                     candidate_id,
                     study_id,
@@ -849,7 +854,8 @@ impl TasksWorker {
                         .and_then(Value::as_str)
                         .unwrap_or("test")
                         .to_string(),
-                    system: cfg.worker_id.clone(),
+                    system: input.get("system").and_then(Value::as_str).map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 128).unwrap_or(&cfg.worker_id).to_string(),
                     workspace: input
                         .get("workspace")
                         .and_then(Value::as_str)

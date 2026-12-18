@@ -722,7 +722,7 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
     srv.queued.lock().unwrap().push((
         "queue:dgx.p3".into(),
         json!({
-            "execution": { "workflowId": "q-default", "runId": "r-def" },
+            "execution": { "workflowId": "q-default", "runId": "q-default" },
             "type": { "name": "hanzod.run" },
             "taskQueue": "queue:dgx.p3",
             "input": { "memory_gb": 0, "command": cmd }
@@ -742,7 +742,7 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
     srv.queued.lock().unwrap().push((
         "queue:dgx.p1".into(),
         json!({
-            "execution": { "workflowId": "q-synced", "runId": "r-sync" },
+            "execution": { "workflowId": "q-synced", "runId": "q-synced" },
             "type": { "name": "hanzod.run" },
             "taskQueue": "queue:dgx.p1",
             "input": {
@@ -750,6 +750,8 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
                 "command": cmd,
                 "candidate_id": "cand-101",
                 "study_id": "study-7",
+                "scientist": {"model":"fable-5.2","harness":"claude-code","trial":"trial-7"},
+                "system": "zen7",
                 "benchmark": "zen7-eval",
                 "hypothesis_id": "hyp-3",
                 "sync_cloud": true,
@@ -776,7 +778,7 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
     srv.queued.lock().unwrap().push((
         "queue:dgx.p2".into(),
         json!({
-            "execution": { "workflowId": "q-cand-only", "runId": "r-cand" },
+            "execution": { "workflowId": "q-cand-only", "runId": "q-cand-only" },
             "type": { "name": "hanzod.run" },
             "taskQueue": "queue:dgx.p2",
             "input": {
@@ -822,9 +824,13 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
     let first = &uploaded[0]["runs"][0];
     assert_eq!(first["id"], "task_q-synced");
     assert_eq!(first["benchmark"], "zen7-eval");
-    assert_eq!(first["candidate_id"], "cand-101");
-    assert_eq!(first["study_id"], "study-7");
-    assert_eq!(first["hypothesis_id"], "hyp-3");
+    assert_eq!(first["candidate"], "cand-101");
+    assert_eq!(first["study"], "study-7");
+    assert!(first["notes"].as_str().unwrap().contains("hypothesis_id=hyp-3"));
+    assert_eq!(first["system"], "zen7");
+    let who: Value = serde_json::from_str(first["by"].as_str().unwrap()).unwrap();
+    assert_eq!(who["model"], "fable-5.2");
+    assert_eq!(who["attempt"], 1);
     assert!(first["notes"]
         .as_str()
         .unwrap()
@@ -832,7 +838,25 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
 
     let second = &uploaded[1]["runs"][0];
     assert_eq!(second["id"], "task_q-cand-only");
-    assert_eq!(second["candidate_id"], "cand-202");
+    assert_eq!(second["candidate"], "cand-202");
+
+    // A retry keeps the checkpoint key but reserves another immutable row.
+    wait_lock_free(&worker).await;
+    srv.queued.lock().unwrap().push(("queue:dgx.p1".into(), json!({
+        "execution":{"workflowId":"q-synced","runId":"q-synced"},
+        "attempt":2,"type":{"name":"hanzod.run"},"taskQueue":"queue:dgx.p1",
+        "input":{"memory_gb":0,"command":cmd,"sync_cloud":true,
+                 "scientist":{"model":"fable-5.2","harness":"claude-code","trial":"trial-7"},
+                 "benchmark":"zen7-eval","system":"zen7","study_id":"study-7"}
+    })));
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    let uploads = srv.research_runs.lock().unwrap();
+    assert_eq!(uploads.len(), 3);
+    let retry = &uploads[2]["runs"][0];
+    assert_ne!(retry["id"], first["id"]);
+    let who2: Value = serde_json::from_str(retry["by"].as_str().unwrap()).unwrap();
+    assert_eq!(who2["attempt"], 2);
+    assert_eq!(who2["workflow_id"], who["workflow_id"]);
 }
 
 #[test]
