@@ -40,6 +40,33 @@ pub fn expiry(access_token: &str) -> Option<i64> {
     payload(access_token)?.get("exp")?.as_i64()
 }
 
+/// Compare two locally sourced worker credentials before rotating an existing
+/// lease. These unverified labels may only veto a replacement. Cloud remains
+/// responsible for signature verification and authorization on every request.
+pub(crate) fn same_worker_scope(before: &str, after: &str) -> bool {
+    fn scope(token: &str) -> Option<serde_json::Value> {
+        let mut claims = payload(token)?;
+        for key in ["iss", "sub"] {
+            if claims.get(key)?.as_str()?.trim().is_empty() {
+                return None;
+            }
+        }
+        // A person's tenant is the first org, not the application's owner.
+        // An application credential instead binds its owner and client name.
+        if is_application_jwt(token) {
+            jwt_identity(token)?;
+        } else {
+            home_org(token)?;
+        }
+        let map = claims.as_object_mut()?;
+        for key in ["exp", "iat", "nbf", "jti"] {
+            map.remove(key);
+        }
+        Some(claims)
+    }
+    matches!((scope(before), scope(after)), (Some(a), Some(b)) if a == b)
+}
+
 /// Extract `(owner, name)` claims from a JWT payload (used only to identify this
 /// machine's configured `HANZO_TOKEN_COMMAND` credential; HTTP callers are still
 /// cryptographically verified by `auth::Verifier`).
