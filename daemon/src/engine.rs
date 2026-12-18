@@ -57,23 +57,58 @@ const MAX_LOG_LINES: usize = 1000;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 pub const DEFAULT_ENGINE_PORT: u16 = 36900;
 
-/// Probe whether a standalone `hanzo-engine` is already healthy on the canonical loopback port.
-async fn probe_standalone_engine() -> Option<u16> {
+/// Keep observability bounded even when an independent server accepts TCP
+/// connections but stops responding. Never send credentials on these probes.
+async fn probe_get(port: u16, target: &str, timeout_ms: u64) -> Option<Response> {
     let req = Request {
         method: "GET".into(),
-        target: "/health".into(),
+        target: target.into(),
         headers: vec![],
         body: vec![],
     };
-    let ok = tokio::time::timeout(
-        Duration::from_millis(150),
-        fetch(([127, 0, 0, 1], DEFAULT_ENGINE_PORT).into(), &req),
+    tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        fetch(([127, 0, 0, 1], port).into(), &req),
     )
     .await
+    .ok()?
     .ok()
-    .and_then(Result::ok)
-    .is_some_and(|r| r.status == 200);
-    ok.then_some(DEFAULT_ENGINE_PORT)
+}
+
+async fn probe_json(port: u16, target: &str) -> Option<Value> {
+    let r = probe_get(port, target, 500)
+        .await
+        .filter(|r| r.status == 200)?;
+    serde_json::from_slice(&r.body).ok()
+}
+
+async fn probe_standalone_engine() -> Option<u16> {
+    probe_get(DEFAULT_ENGINE_PORT, "/health", 150)
+        .await
+        .filter(|r| r.status == 200)
+        .map(|_| DEFAULT_ENGINE_PORT)
+}
+
+/// Engine lists its resident models in the OpenAI data array. Ignore aliases,
+/// entries explicitly marked unloaded and duplicate IDs.
+fn served_model_ids(models: &Value) -> Vec<String> {
+    let mut seen = HashSet::new();
+    models["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m.get("loaded").is_none_or(|loaded| loaded == true))
+        .filter_map(|m| m.get("id")?.as_str().map(str::trim))
+        .filter(|id| !id.is_empty() && *id != "default" && seen.insert(id.to_ascii_lowercase()))
+        .map(str::to_owned)
+        .collect()
+}
+
+struct NativeSnapshot {
+    port: Option<u16>,
+    standalone: bool,
+    active: Option<String>,
+    loaded: Vec<String>,
 }
 
 /// Ring buffer of recent timestamped engine & lifecycle log lines.
@@ -529,6 +564,35 @@ impl Engine {
         }
         drop(embedded);
         self.active_model_id().into_iter().collect()
+    }
+
+    /// Observe an independently launched Engine without adopting its port,
+    /// changing the active model or extending the managed child's idle timer.
+    async fn native_snapshot(&self, standalone_port: u16) -> NativeSnapshot {
+        if self.port().is_none()
+            && probe_get(standalone_port, "/health", 150)
+                .await
+                .is_some_and(|r| r.status == 200)
+        {
+            if let Some(models) = probe_json(standalone_port, "/v1/models").await {
+                let loaded = served_model_ids(&models);
+                if !loaded.is_empty() && self.port().is_none() {
+                    // A multi-model list alone does not identify the default.
+                    return NativeSnapshot {
+                        port: Some(standalone_port),
+                        standalone: true,
+                        active: (loaded.len() == 1).then(|| loaded[0].clone()),
+                        loaded,
+                    };
+                }
+            }
+        }
+        NativeSnapshot {
+            port: self.port(),
+            standalone: false,
+            active: self.active_model_id(),
+            loaded: self.loaded_model_ids(),
+        }
     }
 
     /// Touch activity timestamp so the idle reaper delays unload.
@@ -1702,52 +1766,40 @@ impl Engine {
             None => probe_standalone_engine().await,
         };
         if let Some(port) = effective_native_port {
-            if let Ok(r) = fetch(
-                ([127, 0, 0, 1], port).into(),
-                &Request {
-                    method: "GET".into(),
-                    target: "/v1/models".into(),
-                    headers: vec![],
-                    body: vec![],
-                },
-            )
-            .await
-            {
-                if r.status == 200 {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
-                        for id in runtimes::parse_model_ids(&v) {
-                            if id == "default" {
-                                continue;
-                            }
-                            if seen.contains(&id) {
-                                // The engine serves a model that is also on disk: mark that entry loaded.
-                                for item in &mut data {
-                                    if item.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
-                                        item["loaded"] = json!(true);
-                                        item["runtime"] = json!("hanzo-engine");
-                                    }
-                                }
-                                continue;
-                            }
-                            {
-                                seen.insert(id.clone());
-                                data.push(json!({
-                                    "id": id,
-                                    "object": "model",
-                                    "created": 0,
-                                    "owned_by": "hanzo",
-                                    "title": local_models::derive_title(&id),
-                                    "format": "gguf",
-                                    "model_type": "llm",
-                                    "size_bytes": 0,
-                                    "source": "runtime:hanzo-engine",
-                                    "runtime": "hanzo-engine",
-                                    "is_drafter": local_models::is_drafter_model(&id, None),
-                                    "loaded": true,
-                                }));
+            if let Some(v) = probe_json(port, "/v1/models").await {
+                let ids = if native_port.is_some() {
+                    runtimes::parse_model_ids(&v)
+                } else {
+                    served_model_ids(&v)
+                };
+                for id in ids {
+                    if id == "default" {
+                        continue;
+                    }
+                    if !seen.insert(id.clone()) {
+                        // The engine serves a model that is also on disk: mark that entry loaded.
+                        for item in &mut data {
+                            if item.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
+                                item["loaded"] = json!(true);
+                                item["runtime"] = json!("hanzo-engine");
                             }
                         }
+                        continue;
                     }
+                    data.push(json!({
+                        "id": id,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": "hanzo",
+                        "title": local_models::derive_title(&id),
+                        "format": "gguf",
+                        "model_type": "llm",
+                        "size_bytes": 0,
+                        "source": "runtime:hanzo-engine",
+                        "runtime": "hanzo-engine",
+                        "is_drafter": local_models::is_drafter_model(&id, None),
+                        "loaded": true,
+                    }));
                 }
             }
         }
@@ -1828,11 +1880,15 @@ impl Engine {
 
     /// Build rich oMLX-grade `/v1/engine/status` & `/v1/engine/stats` response (always HTTP 200).
     async fn handle_status(&self) -> Response {
+        self.handle_status_at(DEFAULT_ENGINE_PORT).await
+    }
+
+    async fn handle_status_at(&self, standalone_port: u16) -> Response {
         let http_addr = http_addr();
         let base_url = format!("http://{http_addr}");
-        let native_port = self.port();
-        let native_running = native_port.is_some();
-        let active_model = self.active_model_id();
+        let native = self.native_snapshot(standalone_port).await;
+        let native_running = native.port.is_some();
+        let active_model = native.active;
         let daemon_uptime = round1(self.daemon_started.elapsed().as_secs_f64());
         let engine_uptime = self
             .engine_started
@@ -1841,8 +1897,17 @@ impl Engine {
             .map(|t| round1(t.elapsed().as_secs_f64()))
             .unwrap_or(0.0);
 
-        let bin_path = proc::find("hanzo-engine");
-        let engine_version = self.engine_version();
+        // A local binary on PATH need not be the one serving the standalone process.
+        let bin_path = if native.standalone {
+            None
+        } else {
+            proc::find("hanzo-engine")
+        };
+        let engine_version = if native.standalone {
+            None
+        } else {
+            self.engine_version()
+        };
         let local_list = local_models::discover();
         let ext_runtimes = runtimes::probe_external().await;
 
@@ -1863,52 +1928,24 @@ impl Engine {
             "kv_cache_usage_ratio": 0.0,
         });
         let mut prefix_cache = Value::Null;
-        if let Some(port) = native_port {
-            if let Ok(r) = fetch(
-                ([127, 0, 0, 1], port).into(),
-                &Request {
-                    method: "GET".into(),
-                    target: "/v1/stats".into(),
-                    headers: vec![],
-                    body: vec![],
-                },
-            )
-            .await
-            {
-                if r.status == 200 {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
-                        if let Some(pc) = v.get("prefix_cache") {
-                            prefix_cache = pc.clone();
-                        }
-                        live_stats = v;
-                    }
+        if let Some(port) = native.port {
+            if let Some(v) = probe_json(port, "/v1/stats").await {
+                if let Some(pc) = v.get("prefix_cache") {
+                    prefix_cache = pc.clone();
                 }
+                live_stats = v;
             }
             if prefix_cache.is_null() {
-                if let Ok(r) = fetch(
-                    ([127, 0, 0, 1], port).into(),
-                    &Request {
-                        method: "GET".into(),
-                        target: "/cache".into(),
-                        headers: vec![],
-                        body: vec![],
-                    },
-                )
-                .await
-                {
-                    if r.status == 200 {
-                        if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
-                            prefix_cache = v;
-                        }
-                    }
+                if let Some(v) = probe_json(port, "/cache").await {
+                    prefix_cache = v;
                 }
             }
         }
 
-        // Build active_models array across native (embedded or managed) + running external runtimes (deduped by id).
+        // Build active_models array across native (embedded, managed or standalone) + running external runtimes (deduped by id).
         let mut active_models = Vec::new();
         let mut seen_active = HashSet::new();
-        let native_loaded = self.loaded_model_ids();
+        let native_loaded = native.loaded;
         for mid in &native_loaded {
             if !seen_active.insert(mid.to_ascii_lowercase()) {
                 continue;
@@ -1918,7 +1955,7 @@ impl Engine {
                 "id": mid,
                 "runtime": "hanzo-engine",
                 "embedded": self.is_running_embedded(),
-                "format": meta.map(|m| m.format).unwrap_or("gguf"),
+                "format": meta.map(|m| m.format).unwrap_or(if native.standalone { "unknown" } else { "gguf" }),
                 "model_type": meta.map(|m| m.model_type).unwrap_or("llm"),
                 "size_bytes": meta.map(|m| m.size_bytes).unwrap_or(0),
                 "loaded": true,
@@ -1957,15 +1994,19 @@ impl Engine {
         };
 
         let hanzo_port = runtimes::parse_loopback_port(&base_url).unwrap_or(3690);
-        let engine_installed = Self::is_embedded_build() || bin_path.is_some();
-        let engine_mode = if self.is_running_embedded() || Self::is_embedded_build() {
+        let engine_installed = native.standalone || Self::is_embedded_build() || bin_path.is_some();
+        let engine_mode = if native.standalone {
+            "standalone"
+        } else if self.is_running_embedded() || Self::is_embedded_build() {
             "embedded"
         } else {
             "managed"
         };
         let mut all_runtimes = vec![runtimes::RuntimeStatus {
             id: "hanzo-engine".into(),
-            name: if Self::is_embedded_build() {
+            name: if native.standalone {
+                "Hanzo Engine (Standalone)".into()
+            } else if Self::is_embedded_build() {
                 "Hanzo Engine (Embedded In-Process)".into()
             } else {
                 "Hanzo Engine (Metal/Rust)".into()
@@ -2223,13 +2264,14 @@ impl Engine {
         let bin_path = proc::find("hanzo-engine");
         let base_url = format!("http://{}", http_addr());
         let hanzo_port = runtimes::parse_loopback_port(&base_url).unwrap_or(3690);
-        let native_loaded: Vec<String> = self.active_model_id().into_iter().collect();
+        let native = self.native_snapshot(DEFAULT_ENGINE_PORT).await;
+        let native_loaded = native.loaded;
         let mut all = vec![runtimes::RuntimeStatus {
             id: "hanzo-engine".into(),
             name: "Hanzo Engine (Metal/Rust)".into(),
             default: default_rt == "hanzo-engine",
-            installed: bin_path.is_some(),
-            running: self.port().is_some(),
+            installed: native.standalone || Self::is_embedded_build() || bin_path.is_some(),
+            running: native.port.is_some(),
             port: hanzo_port,
             url: format!("{base_url}/v1/engine"),
             openai_url: format!("{base_url}/v1"),
@@ -2357,7 +2399,21 @@ impl Engine {
     }
 
     async fn handle_health(&self) -> Response {
-        if let Some(port) = self.port() {
+        let native = self.native_snapshot(DEFAULT_ENGINE_PORT).await;
+        if native.standalone {
+            return Response::json(
+                200,
+                &json!({
+                    "status": "ok",
+                    "engine_running": true,
+                    "mode": "standalone",
+                    "active_model": native.active,
+                    "loaded_models": native.loaded,
+                    "maintenance_paused": self.is_maintenance_paused(),
+                }),
+            );
+        }
+        if let Some(port) = native.port {
             if let Ok(r) = fetch(
                 ([127, 0, 0, 1], port).into(),
                 &Request {
@@ -3306,6 +3362,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn standalone_model_list_filters_placeholders_and_unloaded_entries() {
+        let models = json!({"data": [
+            {"id":"default"}, {"id":" "}, {"id":"catalog-only","loaded":false},
+            {"id":"zen7"}, {"id":"ZEN7"}, {"id":"kai","loaded":true}
+        ]});
+        assert_eq!(served_model_ids(&models), ["zen7", "kai"]);
+        assert!(served_model_ids(&json!({"status":"ok"})).is_empty());
+    }
+
+    #[tokio::test]
+    async fn standalone_status_observes_the_served_model_without_taking_ownership() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for (path, body) in [
+                ("/health", json!({"status":"ok"})),
+                (
+                    "/v1/models",
+                    json!({"data":[{"id":"default"}, {"id":"zen7-mlx"}]}),
+                ),
+                ("/v1/stats", json!({"total_requests":9,"prefix_cache":{}})),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim(), format!("GET {path} HTTP/1.1"));
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap() == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let engine = Engine::new(Arc::new(Pins::of("{}", "{}")));
+        let response = engine.handle_status_at(port).await;
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let status: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(status["engine_running"], true);
+        assert_eq!(status["versions"]["hanzo_engine_mode"], "standalone");
+        assert_eq!(status["active_model"], "zen7-mlx");
+        assert_eq!(status["runtimes"][0]["loaded_models"], json!(["zen7-mlx"]));
+        assert_eq!(status["total_requests"], 9);
+        assert!(engine.port().is_none());
+        assert!(engine.active_model_id().is_none());
+        assert!(!engine.native_snapshot(port).await.standalone);
+    }
+
+    #[test]
     fn a_chunked_reply_is_gathered() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         let r = parse_http(raw).unwrap();
@@ -3352,7 +3463,7 @@ mod tests {
         let pins = Arc::new(Pins::of("{}", "{}"));
         let eng = Engine::new(pins);
 
-        let status = eng.handle_status().await;
+        let status = eng.handle_status_at(0).await;
         assert_eq!(status.status, 200);
         let sv: Value = serde_json::from_slice(&status.body).unwrap();
         assert_eq!(sv["engine_running"], false);
@@ -4544,7 +4655,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
                 "kai-2".to_string(),
             ]
         );
-        let resp = eng.handle_status().await;
+        let resp = eng.handle_status_at(0).await;
         assert_eq!(resp.status, 200);
         let sv: Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(

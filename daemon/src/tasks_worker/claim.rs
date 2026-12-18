@@ -42,9 +42,82 @@ struct TypeRef {
     name: String,
 }
 
+/// Only credentials obtained from the active worker can rotate in flight.
+/// A token supplied directly to poll_and_execute_once is always pinned.
+#[derive(Clone)]
+struct ClaimAuth {
+    token: String,
+    renewable: bool,
+}
+
+impl ClaimAuth {
+    async fn current(&self, worker: &Arc<TasksWorker>, cfg: &WorkerConfig) -> String {
+        self.resolve(super::now_secs() as i64, async {
+            {
+                let current = worker.cfg.lock().unwrap();
+                if cfg.cloud_api != current.cloud_api || cfg.org != current.org {
+                    return None;
+                }
+            }
+            let worker = Arc::clone(worker);
+            tokio::task::spawn_blocking(move || {
+                if worker.has_fixed_token() {
+                    return None;
+                }
+                worker.active_token()
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+        .await
+    }
+
+    async fn resolve(
+        &self,
+        now: i64,
+        refresh: impl std::future::Future<Output = Option<String>> + Send,
+    ) -> String {
+        let threshold = now.saturating_add(30);
+        if !self.renewable || crate::me::expiry(&self.token).is_none_or(|exp| exp > threshold) {
+            return self.token.clone();
+        }
+        refresh
+            .await
+            .filter(|next| {
+                crate::me::expiry(next).is_some_and(|exp| exp > threshold)
+                    && crate::me::same_worker_scope(&self.token, next)
+            })
+            .unwrap_or_else(|| self.token.clone())
+    }
+}
+
 impl TasksWorker {
+    fn has_fixed_token(&self) -> bool {
+        self.token_override.lock().unwrap().is_some()
+            || std::env::var("HANZOD_TASKS_TOKEN").is_ok_and(|v| !v.trim().is_empty())
+    }
+
+    pub(super) async fn poll_active_once(self: &Arc<Self>, wait: u64) -> Result<bool, String> {
+        let worker = Arc::clone(self);
+        let Some(token) = tokio::task::spawn_blocking(move || worker.active_token())
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+        if self.has_fixed_token() {
+            return self.poll_and_execute_once(&token, wait).await;
+        }
+        self.poll_with_auth(ClaimAuth { token, renewable: true }, wait).await
+    }
+
     pub async fn register_and_heartbeat(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
+        self.register_at(token, &cfg).await
+    }
+
+    async fn register_at(self: &Arc<Self>, token: &str, cfg: &WorkerConfig) -> Result<(), String> {
         let (busy_reason, gpu_util) = self.busy_status().await;
         let is_busy = busy_reason.is_some();
         {
@@ -128,6 +201,16 @@ impl TasksWorker {
 
     pub async fn heartbeat_only(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
+        self.heartbeat_at(token, &cfg).await
+    }
+
+    // Keep the bearer, fleet identity and endpoint together, even if the worker
+    // is reconfigured during a lease or between a failed beat and registration.
+    pub(super) async fn heartbeat_at(
+        self: &Arc<Self>,
+        token: &str,
+        cfg: &WorkerConfig,
+    ) -> Result<(), String> {
         let (busy_reason, gpu_util) = self.busy_status().await;
         let is_busy = busy_reason.is_some();
         {
@@ -175,15 +258,14 @@ impl TasksWorker {
                 st.last_heartbeat = Some(ts);
                 Ok(())
             }
-            Err(e) => self.register_and_heartbeat(token).await.or(Err(e)),
+            Err(e) => self.register_at(token, cfg).await.or(Err(e)),
         }
     }
 
     /// Pre-v1.54 schedule workflow bridge: converts `RUNNING` schedule workflows in
     /// `gpu-jobs` into idempotent pull-claimed standalone activities and closes the
     /// parent workflow once the activity finishes. Zero-op on v1.54+ `ActivityType` schedules.
-    async fn bridge_running_schedule_workflows(&self, token: &str) {
-        let cfg = self.cfg.lock().unwrap().clone();
+    async fn bridge_running_schedule_workflows(&self, token: &str, cfg: &WorkerConfig) {
         let queues = self.claim_queues();
         let api = cfg.cloud_api.clone();
         let tok = token.to_string();
@@ -372,6 +454,16 @@ impl TasksWorker {
         token: &str,
         long_poll_wait_secs: u64,
     ) -> Result<bool, String> {
+        let auth = ClaimAuth { token: token.to_owned(), renewable: false };
+        self.poll_with_auth(auth, long_poll_wait_secs).await
+    }
+
+    async fn poll_with_auth(
+        self: &Arc<Self>,
+        lease: ClaimAuth,
+        long_poll_wait_secs: u64,
+    ) -> Result<bool, String> {
+        let token = lease.token.as_str();
         self.metrics.polls.fetch_add(1, Ordering::Relaxed);
         let cfg = self.cfg.lock().unwrap().clone();
         if !cfg.enabled {
@@ -390,7 +482,7 @@ impl TasksWorker {
             return Ok(false);
         }
 
-        self.bridge_running_schedule_workflows(token).await;
+        self.bridge_running_schedule_workflows(token, &cfg).await;
 
         let queues = self.claim_queues();
         let mut claimed: Option<ClaimedActivity> = None;
@@ -526,7 +618,8 @@ impl TasksWorker {
             let canceled = Arc::clone(&canceled);
             let me = Arc::clone(self);
             let stop = Arc::clone(&hb_stop);
-            let tok = token.to_string();
+            let lease = lease.clone();
+            let original = cfg.clone();
             let api = cfg.cloud_api.clone();
             let wid = cfg.worker_id.clone();
             let wf = wf_id.clone();
@@ -540,6 +633,7 @@ impl TasksWorker {
                         break;
                     }
                     let api_c = api.clone();
+                    let tok = lease.current(&me, &original).await;
                     let auth = format!("Bearer {tok}");
                     let wid_c = wid.clone();
                     let wf_c = wf.clone();
@@ -562,7 +656,7 @@ impl TasksWorker {
                             canceled.notify_one();
                         }
                     }
-                    let _ = me.heartbeat_only(&tok).await;
+                    let _ = me.heartbeat_at(&tok, &original).await;
                 }
             })
         };
@@ -570,7 +664,7 @@ impl TasksWorker {
         // Dropping the run kills the job's whole process group (SIGTERM, then
         // SIGKILL after a grace period so a checkpointing job can save).
         let outcome = tokio::select! {
-            r = self.execute_claimed(&act.r#type.name, &wf_id, &act.input, &cfg, token, is_queue_job) => r,
+            r = self.execute_claimed(&act.r#type.name, &wf_id, &act.input, &cfg, &lease, is_queue_job) => r,
             _ = canceled.notified() => Err("canceled".to_string()),
         };
         hb_stop.store(true, Ordering::Relaxed);
@@ -591,7 +685,7 @@ impl TasksWorker {
 
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
-        let auth = format!("Bearer {token}");
+        let auth = format!("Bearer {}", lease.current(self, &cfg).await);
         let (path, payload, bridge_reason, succeeded) = match outcome {
             Ok(result_val) => (
                 format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/complete"),
@@ -656,14 +750,15 @@ impl TasksWorker {
     }
 
     async fn execute_claimed(
-        &self,
+        self: &Arc<Self>,
         act_type: &str,
         wf_id: &str,
         input: &Value,
         cfg: &WorkerConfig,
-        token: &str,
+        lease: &ClaimAuth,
         is_queue_job: bool,
     ) -> Result<Value, String> {
+        let token = lease.token.as_str();
         if is_queue_job {
             // A queue job runs a command and nothing else: no model-driven coding
             // turns, bot or team tasks, and no submitter-chosen workspace.
@@ -877,7 +972,9 @@ impl TasksWorker {
                 };
                 let run = self
                     .research
-                    .execute_task("tasks-worker", req, Some(token.to_string()))
+                    .execute_with_bearer("tasks-worker", req, async {
+                        Some(lease.current(self, cfg).await)
+                    })
                     .await
                     .map_err(|e| e.to_string())?;
                 if run.status == "complete" {
@@ -910,8 +1007,15 @@ pub(super) fn capacity_mismatch(
         .and_then(Value::as_str)
         .map(str::trim)
         .is_some_and(|b| !b.is_empty() && !b.eq_ignore_ascii_case("CPU"));
-    if needs_gpu && physical.gpus > 0 && cap.gpus == 0 {
-        return Some(("capacity:gpu_offline".to_string(), 60));
+    if needs_gpu {
+        // A stale backend label cannot turn a CPU-only host into GPU capacity.
+        // Reoffer promptly to a different worker when no device exists.
+        if physical.gpus == 0 {
+            return Some(("capacity:no_gpu".to_string(), 5));
+        }
+        if cap.gpus == 0 {
+            return Some(("capacity:gpu_offline".to_string(), 60));
+        }
     }
     if let Some(n) = job.get("cpus").and_then(Value::as_u64) {
         if n > cap.cpus as u64 {
@@ -1112,6 +1216,76 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Mutex;
+
+    fn worker_jwt(payload: &Value) -> String {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
+        format!("header.{bytes}.sig")
+    }
+
+    #[tokio::test]
+    async fn rotation_only_consults_the_provider_when_due_and_renewable() {
+        for (token, renewable) in [
+            (worker_jwt(&json!({"exp": 110})), false),
+            (worker_jwt(&json!({"exp": 131})), true),
+            ("opaque".to_owned(), true),
+        ] {
+            let auth = ClaimAuth { token, renewable };
+            let got = auth.resolve(100, async { panic!("unexpected refresh") }).await;
+            assert_eq!(got, auth.token);
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_pins_person_tenant_client_and_grants_across_a_long_claim() {
+        let mut claims = json!({
+            "iss": "iam", "sub": "person", "aud": ["cli"], "azp": "cli",
+            "orgs": [{"org":"team","role":"member"}], "scope": "work", "exp": 120
+        });
+        let auth = ClaimAuth { token: worker_jwt(&claims), renewable: true };
+        claims["exp"] = json!(400);
+        claims["iat"] = json!(110);
+        claims["jti"] = json!("rotated");
+        let next = worker_jwt(&claims);
+        assert_eq!(auth.resolve(130, async { Some(next.clone()) }).await, next);
+        assert_eq!(auth.resolve(130, async { None }).await, auth.token);
+        for (key, value) in [
+            ("iss", json!("other")),
+            ("sub", json!("other")),
+            ("orgs", json!([{"org":"other","role":"member"}])),
+            ("orgs", json!([{"org":"team","role":"admin"}])),
+            ("scope", json!("admin")),
+            ("aud", json!(["other"])),
+            ("azp", json!("other")),
+            ("exp", json!(150)),
+        ] {
+            let mut changed = claims.clone();
+            changed[key] = value;
+            let got = auth.resolve(130, async { Some(worker_jwt(&changed)) }).await;
+            assert_eq!(got, auth.token, "must reject change in {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn application_rotation_requires_the_original_credential_owner() {
+        let mut claims = json!({
+            "iss": "iam", "sub": "team/grid", "type": "application",
+            "owner": "team", "name": "grid", "exp": 10
+        });
+        let auth = ClaimAuth { token: worker_jwt(&claims), renewable: true };
+        claims["exp"] = json!(400);
+        let next = worker_jwt(&claims);
+        assert_eq!(auth.resolve(10, async { Some(next.clone()) }).await, next);
+        claims["owner"] = json!("another-team");
+        let got = auth.resolve(10, async { Some(worker_jwt(&claims)) }).await;
+        assert_eq!(got, auth.token);
+        for key in ["sub", "owner", "iss", "name"] {
+            let mut missing = claims.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            let token = worker_jwt(&missing);
+            assert!(!crate::me::same_worker_scope(&token, &token));
+        }
+    }
 
     fn spawn_scripted_server(
         responses: Vec<(u16, &'static str)>,

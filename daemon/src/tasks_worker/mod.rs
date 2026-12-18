@@ -179,6 +179,33 @@ pub(crate) fn sanitize_org_slug(raw: &str) -> Option<String> {
     Some(sanitize_hostname(trimmed))
 }
 
+/// Prefer a configured worker name while keeping the hostname as an alias
+/// for pending jobs. Synthetic registration IDs are not new queue names.
+fn ordered_queue_bases(
+    host: &str,
+    worker: &str,
+    org: Option<&str>,
+    queue_only: bool,
+    targeted_only: bool,
+) -> Vec<String> {
+    let named = !queue_only
+        && !worker.is_empty()
+        && worker != "any"
+        && worker != host
+        && worker.strip_suffix("-hanzod") != Some(host);
+    let mut bases = Vec::with_capacity(5);
+    for id in named.then_some(worker).into_iter().chain([host]) {
+        if let Some(org) = org {
+            bases.push(format!("queue:{org}.{id}"));
+        }
+        bases.push(format!("queue:{id}"));
+    }
+    if queue_only || !targeted_only {
+        bases.push("queue:any".to_string());
+    }
+    bases
+}
+
 fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
     let file_cfg: Value = std::fs::read(paths::data().join("hanzod.json"))
         .ok()
@@ -472,14 +499,13 @@ impl TasksWorker {
 
         // 1. Ordered P1-P4 queues: P1 release qualification, P2 alignment
         // evaluation, P3 training, P4 research.
-        let mut queue_bases = Vec::with_capacity(3);
-        if let Some(ref org_slug) = org {
-            queue_bases.push(format!("queue:{org_slug}.{}", self.hw.hostname));
-        }
-        queue_bases.push(format!("queue:{}", self.hw.hostname));
-        if cfg.queue_only || !cfg.targeted_only {
-            queue_bases.push("queue:any".to_string());
-        }
+        let queue_bases = ordered_queue_bases(
+            &self.hw.hostname,
+            &cfg.worker_id,
+            org.as_deref(),
+            cfg.queue_only,
+            cfg.targeted_only,
+        );
 
         let mut q = Vec::new();
         for tier in ["p1", "p2", "p3", "p4"] {
@@ -932,7 +958,7 @@ impl TasksWorker {
                 while !me.stopped.load(Ordering::Relaxed) {
                     let sse_up = me.state.lock().unwrap().sse_connected;
                     let wait_secs = if sse_up { 0 } else { 2 };
-                    match me.poll_and_execute_once(&tok, wait_secs).await {
+                    match me.poll_active_once(wait_secs).await {
                         Ok(true) => continue,
                         _ => break,
                     }
@@ -976,4 +1002,36 @@ pub(super) fn floors(cfg: &WorkerConfig) -> crate::admit::Floors {
         min_free_disk_gb: cfg.min_free_disk_gb,
         p1_reserve_gb: cfg.p1_reserve_gb,
     }
+}
+
+#[test]
+fn named_worker_prefers_its_queues_and_keeps_host_aliases() {
+    assert_eq!(
+        ordered_queue_bases("dbc", "isis", Some("hanzo"), false, false),
+        [
+            "queue:hanzo.isis",
+            "queue:isis",
+            "queue:hanzo.dbc",
+            "queue:dbc",
+            "queue:any"
+        ]
+    );
+    assert_eq!(
+        ordered_queue_bases("dbc", "isis-train", None, false, true),
+        ["queue:isis-train", "queue:dbc"]
+    );
+}
+
+#[test]
+fn synthetic_worker_ids_do_not_change_queue_subscriptions() {
+    for worker in ["dgx", "dgx-hanzod", "any"] {
+        assert_eq!(
+            ordered_queue_bases("dgx", worker, None, false, true),
+            ["queue:dgx"]
+        );
+    }
+    assert_eq!(
+        ordered_queue_bases("dgx", "dgx-queue", None, true, false),
+        ["queue:dgx", "queue:any"]
+    );
 }

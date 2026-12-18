@@ -22,6 +22,10 @@ struct MockTasksServer {
 
 impl MockTasksServer {
     fn start() -> Self {
+        Self::with_expired_registration(false)
+    }
+
+    fn with_expired_registration(expire_first_heartbeat: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
@@ -97,8 +101,11 @@ impl MockTasksServer {
                 } else if path.contains("/namespaces/fleet/activities/")
                     && path.ends_with("/heartbeat")
                 {
-                    fh_c.fetch_add(1, Ordering::SeqCst);
-                    (200, r#"{"status":"ACTIVITY_TASK_STATE_STARTED"}"#.to_string())
+                    if fh_c.fetch_add(1, Ordering::SeqCst) == 0 && expire_first_heartbeat {
+                        (404, r#"{"error":"registration expired"}"#.to_string())
+                    } else {
+                        (200, r#"{"status":"ACTIVITY_TASK_STATE_STARTED"}"#.to_string())
+                    }
                 } else if method == "POST" && path.ends_with("/namespaces/fleet/activities") {
                     fr_c.fetch_add(1, Ordering::SeqCst);
                     (200, r#"{"status":"ACTIVITY_TASK_STATE_SCHEDULED"}"#.to_string())
@@ -137,10 +144,10 @@ impl MockTasksServer {
                     (200, r#"{"ok":true}"#.to_string())
                 };
 
-                let status_text = if status == 204 {
-                    "204 No Content"
-                } else {
-                    "200 OK"
+                let status_text = match status {
+                    204 => "204 No Content",
+                    404 => "404 Not Found",
+                    _ => "200 OK",
                 };
                 let reply = format!(
                     "HTTP/1.1 {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -281,6 +288,25 @@ async fn fleet_registration_and_heartbeat_link_worker() {
     );
     assert_eq!(srv.fleet_regs.load(Ordering::SeqCst), 1);
     assert_eq!(srv.fleet_hbs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn lease_fleet_heartbeat_and_reregistration_stay_on_original_endpoint() {
+    let original = MockTasksServer::with_expired_registration(true);
+    let replacement = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &original.addr);
+    let cfg = worker.cfg.lock().unwrap().clone();
+    worker.cfg.lock().unwrap().cloud_api = replacement.addr.clone();
+
+    worker.heartbeat_at("lease-token", &cfg).await.unwrap();
+    assert_eq!(original.fleet_hbs.load(Ordering::SeqCst), 2);
+    assert_eq!(original.fleet_regs.load(Ordering::SeqCst), 1);
+    assert_eq!(replacement.fleet_hbs.load(Ordering::SeqCst), 0);
+    assert_eq!(replacement.fleet_regs.load(Ordering::SeqCst), 0);
+
+    worker.heartbeat_only("new-token").await.unwrap();
+    assert_eq!(replacement.fleet_hbs.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -855,9 +881,18 @@ fn capacity_admits_cpu_work_and_holds_gpu_work_while_the_gpu_is_offline() {
         claim::capacity_mismatch(&job(json!({ "required_backend": "cpu", "cpus": 8 })), physical, offline),
         None
     );
-    // A machine with no GPU is not "offline": the backend check answers for it.
+    // CPU-only machines decline accelerator jobs even with stale backend labels.
     let cpu_box = Capacity { gpus: 0, ..physical };
-    assert_eq!(claim::capacity_mismatch(&gpu_job, cpu_box, cpu_box), None);
+    for backend in ["CUDA", "NVFP4", "METAL", "ROCM", "VULKAN", " cuda "] {
+        let request = job(json!({ "required_backend": backend }));
+        assert_eq!(
+            claim::capacity_mismatch(&request, cpu_box, cpu_box),
+            Some(("capacity:no_gpu".to_string(), 5))
+        );
+    }
+    for request in [json!({"command":"make"}), json!({"required_backend":" CPU "})] {
+        assert_eq!(claim::capacity_mismatch(&job(request), cpu_box, cpu_box), None);
+    }
 
     // Declared CPUs and memory are held against what is allowed now.
     assert_eq!(

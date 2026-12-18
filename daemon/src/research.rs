@@ -1952,7 +1952,8 @@ impl Research {
         req: ExecuteResearchReq,
         bearer: Option<String>,
     ) -> io::Result<LocalResearchRun> {
-        self.execute(who, req, bearer).await
+        self.execute_with_bearer(who, req, async move { bearer.or_else(me::fresh_token) })
+            .await
     }
 
     fn with_db<T>(&self, f: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
@@ -2069,6 +2070,17 @@ impl Research {
         who: &str,
         req: ExecuteResearchReq,
         bearer_override: Option<String>,
+    ) -> io::Result<LocalResearchRun> {
+        self.execute_task(who, req, bearer_override).await
+    }
+
+    /// Resolve the credential once, just before cloud sync, after the command
+    /// finishes. Local-only runs never poll the future or consult credentials.
+    pub(crate) async fn execute_with_bearer(
+        &self,
+        who: &str,
+        req: ExecuteResearchReq,
+        bearer: impl std::future::Future<Output = Option<String>> + Send,
     ) -> io::Result<LocalResearchRun> {
         let benchmark = req.benchmark.trim().to_string();
         let command = req.command.trim().to_string();
@@ -2234,8 +2246,7 @@ impl Research {
         }
 
         if req.sync_cloud {
-            let bearer = bearer_override.or_else(me::fresh_token);
-            if let Some(tok) = bearer {
+            if let Some(tok) = bearer.await {
                 let api = self.cloud_api.clone();
                 let proj = req.project.clone();
                 let run_clone = record.clone();
