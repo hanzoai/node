@@ -420,11 +420,6 @@ impl Engine {
         *self.port.lock().unwrap()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_port_for_test(&self, port: Option<u16>) {
-        *self.port.lock().unwrap() = port;
-    }
-
     /// True when this `hanzod` binary was compiled with `--features embedded-engine*`.
     pub fn is_embedded_build() -> bool {
         cfg!(feature = "embedded-engine")
@@ -839,17 +834,6 @@ impl Engine {
                 "HANZO_INFRA_RESERVE_MIB",
                 "HANZO_MAX_CONCURRENT_LARGE_MODELS",
                 "IGPU_MEMORY_FRACTION",
-                // Kai runs inside the engine, next to Zen7; these configure it there.
-                "HANZO_KAI_LIB",
-                "HANZO_KAI_MODELS",
-                "HANZO_KAI_MODELS_DIR",
-                "HANZO_KAI_DEVICE",
-                "HANZO_KAI_QUEUE",
-                "HANZO_KAI_DEADLINE_MS",
-                "HANZO_KAI_REACH",
-                "KAI_CAPABILITIES",
-                "HANZO_ZEN7_URL",
-                "HANZO_ZEN7_MODEL",
             ]
             .iter()
             .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
@@ -1538,8 +1522,7 @@ impl Engine {
                     | "zen7-coder"
                     | "zen7-cyber"
                     | "zen/zen7"
-            ) || crate::kai_guard::is_zen7_kai2_model(&req_low)
-            {
+            ) {
                 return true;
             }
         }
@@ -1748,8 +1731,8 @@ impl Engine {
                                     "created": 0,
                                     "owned_by": "hanzo",
                                     "title": local_models::derive_title(&id),
-                                    "format": if is_kai_decision_model(&id) { "safetensors" } else { "gguf" },
-                                    "model_type": if is_kai_decision_model(&id) { "decision" } else { "llm" },
+                                    "format": "gguf",
+                                    "model_type": "llm",
                                     "size_bytes": 0,
                                     "source": "runtime:hanzo-engine",
                                     "runtime": "hanzo-engine",
@@ -1811,8 +1794,6 @@ impl Engine {
             }
         }
 
-        // The guarded aliases (zen7+kai2, zen7+kai+nio, zen7-safe) route to the one zen7
-        // engine and are resolved per request; they are not weights, so they are not listed.
         data
     }
 
@@ -2535,25 +2516,6 @@ impl Engine {
             _ => {}
         }
 
-        // Decision routes (`/v1/decisions`, `/v1/ai/decisions`, `/v1/engine/decisions`):
-        // go to the managed `hanzo-engine`, which hosts Kai in-process (decision model names
-        // are not rewritten to the active LLM). The org headers Kai reads go with them.
-        if is_decisions_path(&path)
-            || sub.is_some_and(|s| s == "/decisions" || s.starts_with("/decisions/"))
-        {
-            let target = upstream(&req.target);
-            let resp = crate::kai_guard::proxy_decisions_with_engine(
-                self.port(),
-                &req.method,
-                &target,
-                &req.headers,
-                &req.body,
-            )
-            .await;
-            self.record_usage_from_response(&resp);
-            return Ok(Reply::Whole(resp));
-        }
-
         // Inference / passthrough routes.
         let model_hint = extract_model_from_body(&req.body);
         let (port, rt) = match self.resolve_inference_target(model_hint.as_deref()).await {
@@ -2729,15 +2691,6 @@ pub fn top_level_aliases(engine: &Arc<Engine>) -> Vec<Arc<dyn Subsystem>> {
 /// Rewrite canonical `/v1/ai/<rest>` (and Wave-1 transitional alias `/v1/engine/<rest>`)
 /// to the upstream engine's `/v1/<rest>` (or `/health` for `/health`);
 /// top-level `/v1/<rest>` stays `/v1/<rest>`.
-/// Kai decision models (`kai`, `kai-1`, `kai-2`, `zkai-2`, ...) that `hanzo-engine` serves
-/// in-process next to Zen7 and lists in its own `/v1/models`.
-fn is_kai_decision_model(id: &str) -> bool {
-    let id = id.to_ascii_lowercase();
-    ["kai", "zkai"]
-        .iter()
-        .any(|p| id == *p || id.strip_prefix(p).is_some_and(|r| r.starts_with('-')))
-}
-
 pub fn upstream(target: &str) -> String {
     let rest = target
         .strip_prefix("/v1/ai")
@@ -2759,12 +2712,7 @@ pub fn proxied(path: &str) -> bool {
     is_ai || is_legacy_engine
 }
 
-/// Whether `path` is a top-level decisions route (`/v1/decisions` or `/v1/decisions/*`).
-pub fn is_decisions_path(path: &str) -> bool {
-    path == "/v1/decisions" || path.starts_with("/v1/decisions/")
-}
-
-/// Whether `path` is a top-level OpenAI/Anthropic/Decisions inference path routed to local [`Engine`].
+/// Whether `path` is a top-level OpenAI/Anthropic inference path routed to local [`Engine`].
 pub fn is_top_level_inference_path(path: &str) -> bool {
     path == "/v1/models"
         || path == "/v1/chat/completions"
@@ -2773,7 +2721,6 @@ pub fn is_top_level_inference_path(path: &str) -> bool {
         || path == "/v1/responses"
         || path == "/v1/messages"
         || path.starts_with("/v1/messages/")
-        || is_decisions_path(path)
 }
 
 /// Verify the spawned engine child is truly generation-ready (not `/health` or `/models` alone):
@@ -3303,16 +3250,6 @@ fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn kai_decision_models_are_listed_as_decisions() {
-        for id in ["kai", "kai-1", "kai-2", "zkai-2", "KAI-2"] {
-            assert!(super::is_kai_decision_model(id), "{id}");
-        }
-        for id in ["kaiju-7b", "zen7", "zkai", "kai2"] {
-            assert_eq!(super::is_kai_decision_model(id), id == "zkai", "{id}");
-        }
-    }
-
     use super::*;
 
     #[test]
@@ -4545,13 +4482,13 @@ http.server.HTTPServer((host, port), H).serve_forever()
 
         // Status endpoint exposes embedded capability and multi-model in-process list.
         *eng.embedded_models.lock().unwrap() =
-            vec!["zen7".into(), "zen7-coder".into(), "kai-2".into()];
+            vec!["zen7".into(), "zen7-coder".into(), "zen7-mini".into()];
         assert_eq!(
             eng.loaded_model_ids(),
             vec![
                 "zen7".to_string(),
                 "zen7-coder".to_string(),
-                "kai-2".to_string(),
+                "zen7-mini".to_string(),
             ]
         );
         let resp = eng.handle_status().await;
@@ -4583,6 +4520,6 @@ http.server.HTTPServer((host, port), H).serve_forever()
             .collect();
         assert!(active_ids.contains(&"zen7"));
         assert!(active_ids.contains(&"zen7-coder"));
-        assert!(active_ids.contains(&"kai-2"));
+        assert!(active_ids.contains(&"zen7-mini"));
     }
 }
