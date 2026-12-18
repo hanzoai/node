@@ -43,6 +43,8 @@ pub struct EmbeddedMultiConfig {
     pub networks: Vec<String>,
     pub produce_ms: Option<u64>,
     pub archive: Option<String>,
+    pub upgrade: Option<PathBuf>,
+    pub upgrade_dir: Option<PathBuf>,
     pub pq_finality_height: Option<u64>,
     pub pq_finality_heights: BTreeMap<String, u64>,
     pub strict_sealed: bool,
@@ -156,6 +158,8 @@ impl EmbeddedMultiConfig {
         };
 
         let archive = get("HANZO_CHAIN_ARCHIVE");
+        let upgrade = get("HANZO_CHAIN_UPGRADE").map(PathBuf::from);
+        let upgrade_dir = get("HANZO_CHAIN_UPGRADE_DIR").map(PathBuf::from);
 
         let mut pq_finality_height = None;
         let mut pq_finality_heights = BTreeMap::new();
@@ -194,6 +198,8 @@ impl EmbeddedMultiConfig {
             networks,
             produce_ms,
             archive,
+            upgrade,
+            upgrade_dir,
             pq_finality_height,
             pq_finality_heights,
             strict_sealed,
@@ -269,6 +275,8 @@ impl EmbeddedMultiChain {
                 flags.mesh = Some(bg_cfg.mesh);
                 flags.produce = bg_cfg.produce_ms.map(Duration::from_millis);
                 flags.archive = bg_cfg.archive.clone();
+                flags.upgrade = bg_cfg.upgrade.clone();
+                flags.upgrade_dir = bg_cfg.upgrade_dir.clone();
                 flags.pq_finality_height = bg_cfg.pq_finality_height;
                 flags.pq_finality_heights = bg_cfg.pq_finality_heights.clone();
                 flags.strict_sealed = bg_cfg.strict_sealed;
