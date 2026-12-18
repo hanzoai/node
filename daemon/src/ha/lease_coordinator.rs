@@ -1011,7 +1011,36 @@ impl Elector {
             let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
             let sent = clock();
             let left = expires.duration_since(sent).unwrap_or_default();
-            let verdict = self.verified(left.saturating_sub(COMMIT_MARGIN)).await;
+            let mut verdict = self.verified(left.saturating_sub(COMMIT_MARGIN)).await;
+            let published = lease.effective_addr(self.domain.default_port);
+            // If this node's hook just restarted and fenced an active primary at this
+            // exact unexpired lease epoch, verify the engine is still primary (not in
+            // recovery) and reopen via keepalive before withholding renewal.
+            if verdict == Verdict::NotPrimary
+                && published == self.domain.addr
+                && clock() + COMMIT_MARGIN < expires
+            {
+                if let Some(hook) = self.hook() {
+                    if let Ok(pos) = hook.position().await {
+                        if pos.role == "primary" && pos.fenced_epoch == lease.epoch {
+                            if hook
+                                .keepalive(
+                                    self.domain.name,
+                                    lease.epoch,
+                                    &self.node_id,
+                                    self.domain.key,
+                                    self.lease_ttl,
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                let left2 = expires.duration_since(clock()).unwrap_or_default();
+                                verdict = self.verified(left2.saturating_sub(COMMIT_MARGIN)).await;
+                            }
+                        }
+                    }
+                }
+            }
             let now = clock();
             if verdict != Verdict::Primary {
                 let detail = format!("local writer is {verdict:?}; letting the lease expire");
@@ -1027,7 +1056,6 @@ impl Elector {
                 .await;
                 return self.decide(Outcome::Withheld, Some(lease), detail);
             }
-            let published = lease.effective_addr(self.domain.default_port);
             if published != self.domain.addr {
                 let detail = format!(
                     "lease names {published}, this node serves {}; a new address needs a new epoch",

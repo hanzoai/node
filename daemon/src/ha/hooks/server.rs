@@ -3,10 +3,11 @@
 
 //! Loopback HTTP surface for one hook: bearer-authenticated, JSON, bounded.
 
-use super::pg::{PgRewindConfig, PgSessions};
+use super::pg::{parse_replication_slots, PgRewindConfig, PgSessions};
 use super::{Api, Call, Fence, Hook, HookError, KvBackend, PgBackend};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -65,11 +66,14 @@ impl HookConfig {
                     .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| "ANY 1 (*)".into());
                 let rewind = PgRewindConfig::from_env(get)?;
+                let slots = parse_replication_slots(get("HANZO_HA_PG_REPLICATION_SLOTS"))?;
                 let sql = PgSessions { conninfo_file: PathBuf::from(file), timeout: Duration::from_secs(10) };
                 Ok(Arc::new(Hook::new(
                     &self.node,
                     fence,
-                    PgBackend::new(sql, sync, get("HANZO_HA_PG_FOLLOW_CONNINFO")).with_rewind(rewind),
+                    PgBackend::new(sql, sync, get("HANZO_HA_PG_FOLLOW_CONNINFO"))
+                        .with_rewind(rewind)
+                        .with_replication_slots(slots),
                 )))
             }
             d => Err(format!("no hook for domain {d} (HANZO_HA_{dom}_HOOK_URL)")),
@@ -119,18 +123,28 @@ pub async fn serve(cfg: HookConfig, api: Arc<dyn Api>) -> std::io::Result<()> {
 }
 
 /// Declare and start every hook the environment names (`HANZO_HA_{KV,PG}_HOOK_URL`).
-/// A hook that cannot be built or initialised is an error, not a silent skip.
+/// A hook whose config is invalid or cannot bind fails startup. When the local engine is
+/// not yet reachable at boot (e.g. a containerized database that starts after `hanzod`
+/// serves Quasar-kine for k3s), the hook binds and completes `init()` in the background
+/// once the engine comes up so boot never deadlocks.
 pub async fn spawn_from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<HookHandle>, String> {
     let mut out = Vec::new();
     for dom in ["pg", "kv"] {
         let Some(cfg) = HookConfig::from_env(dom, get)? else { continue };
         let api = cfg.build(get)?;
-        api.init().await.map_err(|e| format!("{dom} hook init: {}", e.message()))?;
         let l = TcpListener::bind(cfg.bind).await.map_err(|e| format!("{dom} hook bind {}: {e}", cfg.bind))?;
         let addr = l.local_addr().map_err(|e| format!("{dom} hook addr: {e}"))?;
+        let initialized = match api.init().await {
+            Ok(()) => true,
+            Err(HookError::Engine(m)) => {
+                eprintln!("hanzod ha hook: {dom} deferred init (waiting for local engine): {m}");
+                false
+            }
+            Err(e) => return Err(format!("{dom} hook init: {}", e.message())),
+        };
         let (stop, rx) = watch::channel(false);
         eprintln!("hanzod ha hook: serving {dom} on {addr}");
-        let task = tokio::spawn(serve_until(l, cfg, api, rx));
+        let task = tokio::spawn(serve_until_with_init(l, cfg, api, rx, Arc::new(AtomicBool::new(initialized))));
         out.push(HookHandle { domain: dom, addr, stop, task: Some(task) });
     }
     Ok(out)
@@ -145,11 +159,24 @@ pub(crate) async fn serve_until(
     l: TcpListener,
     cfg: HookConfig,
     api: Arc<dyn Api>,
+    stop: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    serve_until_with_init(l, cfg, api, stop, Arc::new(AtomicBool::new(true))).await
+}
+
+async fn serve_until_with_init(
+    l: TcpListener,
+    cfg: HookConfig,
+    api: Arc<dyn Api>,
     mut stop: watch::Receiver<bool>,
+    initialized: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let cfg = Arc::new(cfg);
     // The dead-man switch: an engine whose keepalives stopped fences itself.
+    // Also completes deferred init once a k3s-hosted engine comes online after boot.
     let wd = api.clone();
+    let wd_init = initialized.clone();
+    let wd_dom = cfg.domain;
     let mut wd_stop = stop.clone();
     let wd_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -164,7 +191,14 @@ pub(crate) async fn serve_until(
                     }
                 }
                 _ = tick.tick() => {
-                    let _ = wd.watchdog().await;
+                    if !wd_init.load(Ordering::Acquire) {
+                        if wd.init().await.is_ok() {
+                            wd_init.store(true, Ordering::Release);
+                            eprintln!("hanzod ha hook: {wd_dom} initialized after engine became reachable");
+                        }
+                    } else {
+                        let _ = wd.watchdog().await;
+                    }
                 }
             }
         }
@@ -187,9 +221,9 @@ pub(crate) async fn serve_until(
                 if !peer.ip().is_loopback() {
                     continue;
                 }
-                let (api, cfg) = (api.clone(), cfg.clone());
+                let (api, cfg, init_flag) = (api.clone(), cfg.clone(), initialized.clone());
                 tokio::spawn(async move {
-                    let _ = tokio::time::timeout(IO_TIMEOUT, handle(s, &cfg, api.as_ref())).await;
+                    let _ = tokio::time::timeout(IO_TIMEOUT, handle(s, &cfg, api.as_ref(), &init_flag)).await;
                 });
             }
         }
@@ -199,7 +233,7 @@ pub(crate) async fn serve_until(
     res
 }
 
-async fn handle(s: TcpStream, cfg: &HookConfig, api: &dyn Api) -> std::io::Result<()> {
+async fn handle(s: TcpStream, cfg: &HookConfig, api: &dyn Api, initialized: &AtomicBool) -> std::io::Result<()> {
     let (r, mut w) = s.into_split();
     let mut r = BufReader::new(r);
     let mut line = String::new();
@@ -227,7 +261,7 @@ async fn handle(s: TcpStream, cfg: &HookConfig, api: &dyn Api) -> std::io::Resul
     } else {
         let mut body = vec![0u8; len];
         r.read_exact(&mut body).await?;
-        route(&method, &path, &body, cfg, api).await
+        route(&method, &path, &body, cfg, api, initialized).await
     };
     let text = match status {
         200 => "OK",
@@ -259,13 +293,28 @@ async fn authorized(token_file: &PathBuf, header: &str) -> bool {
     !b.is_empty() && a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-async fn route(method: &str, path: &str, body: &[u8], cfg: &HookConfig, api: &dyn Api) -> (u16, Vec<u8>) {
+async fn route(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    cfg: &HookConfig,
+    api: &dyn Api,
+    initialized: &AtomicBool,
+) -> (u16, Vec<u8>) {
     let reply = |r: Result<super::Position, HookError>| match r {
         Ok(p) => (200, serde_json::to_vec(&p).unwrap()),
         Err(e) => (e.status(), err(e.message())),
     };
     match (method, path) {
-        ("GET", "/position") => reply(api.position().await),
+        ("GET", "/position") => {
+            if !initialized.load(Ordering::Acquire) {
+                match api.init().await {
+                    Ok(()) => initialized.store(true, Ordering::Release),
+                    Err(e) => return (e.status(), err(e.message())),
+                }
+            }
+            reply(api.position().await)
+        }
         ("POST", "/demote") | ("POST", "/promote") | ("POST", "/keepalive") => {
             let call: Call = match serde_json::from_slice(body) {
                 Ok(c) => c,
@@ -274,11 +323,23 @@ async fn route(method: &str, path: &str, body: &[u8], cfg: &HookConfig, api: &dy
             if !call.domain.is_empty() && call.domain != cfg.domain {
                 return (400, err("domain does not match this hook"));
             }
-            match path {
-                "/demote" => reply(api.demote(&call).await),
-                "/keepalive" => reply(api.keepalive(&call).await),
-                _ => reply(api.promote(&call).await),
+            let res = match path {
+                "/demote" => api.demote(&call).await,
+                "/keepalive" => {
+                    if !initialized.load(Ordering::Acquire) {
+                        match api.init().await {
+                            Ok(()) => initialized.store(true, Ordering::Release),
+                            Err(e) => return (e.status(), err(e.message())),
+                        }
+                    }
+                    api.keepalive(&call).await
+                }
+                _ => api.promote(&call).await,
+            };
+            if res.is_ok() {
+                initialized.store(true, Ordering::Release);
             }
+            reply(res)
         }
         _ => (404, err("not found")),
     }
@@ -397,5 +458,37 @@ mod tests {
         // Clean shutdown closes the listener.
         h.shutdown().await;
         assert!(TcpStream::connect(addr).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn spawn_from_env_defers_init_when_engine_not_up_yet() {
+        let d = tempfile::tempdir().unwrap();
+        let tok = d.path().join("tok");
+        let fence = d.path().join("fence");
+        std::fs::write(&tok, "hook-tok\n").unwrap();
+        // Reserve and immediately drop a loopback port so nothing listens there yet.
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let url = "http://127.0.0.1:0".to_string();
+        let tok_s = tok.to_string_lossy().into_owned();
+        let fence_s = fence.to_string_lossy().into_owned();
+        let dead_addr = format!("127.0.0.1:{closed_port}");
+        let get = move |k: &str| match k {
+            "HANZO_HA_KV_HOOK_URL" => Some(url.clone()),
+            "HANZO_HA_KV_HOOK_TOKEN_FILE" => Some(tok_s.clone()),
+            "HANZO_HA_NODE_ID" => Some("evo".into()),
+            "HANZO_HA_KV_FENCE_FILE" => Some(fence_s.clone()),
+            "HANZO_HA_KV_ADDR" => Some(dead_addr.clone()),
+            _ => None,
+        };
+        let mut handles = spawn_from_env(&get).await.unwrap();
+        assert_eq!(handles.len(), 1);
+        let h = handles.remove(0);
+        // Hook is listening and fails closed (502) while the engine is unreachable.
+        let (code, _) = http(h.addr(), "GET", "/position", Some("hook-tok"), "").await;
+        assert_eq!(code, 502);
+        h.shutdown().await;
     }
 }

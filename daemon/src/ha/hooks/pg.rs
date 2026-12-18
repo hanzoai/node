@@ -91,7 +91,29 @@ pub struct PgBackend<S: Sql> {
     pub follow_conninfo: Option<String>,
     /// Optional `pg_rewind` configuration for demoted primaries rejoining a new writer.
     pub rewind: Option<PgRewindConfig>,
+    /// Physical replication slots ensured on promotion (`HANZO_HA_PG_REPLICATION_SLOTS`).
+    pub replication_slots: Vec<String>,
     pub settle: Duration,
+}
+
+pub fn parse_replication_slots(raw: Option<String>) -> Result<Vec<String>, String> {
+    let Some(raw) = raw else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if !s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+            return Err(format!(
+                "HANZO_HA_PG_REPLICATION_SLOTS contains invalid slot name {s:?} (allowed: [a-z0-9_])"
+            ));
+        }
+        if !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
 }
 
 impl<S: Sql> PgBackend<S> {
@@ -101,12 +123,18 @@ impl<S: Sql> PgBackend<S> {
             sync_names: sync_names.into(),
             follow_conninfo,
             rewind: None,
+            replication_slots: Vec::new(),
             settle: Duration::from_secs(10),
         }
     }
 
     pub fn with_rewind(mut self, rewind: Option<PgRewindConfig>) -> Self {
         self.rewind = rewind;
+        self
+    }
+
+    pub fn with_replication_slots(mut self, slots: Vec<String>) -> Self {
+        self.replication_slots = slots;
         self
     }
 
@@ -346,7 +374,16 @@ impl<S: Sql> Backend for PgBackend<S> {
             self.settled("default_transaction_read_only", |v| v == "off").await?;
             let want = self.sync_names.clone();
             self.settled("synchronous_standby_names", move |v| v == want).await?;
-            self.settled("transaction_read_only", |v| v == "off").await
+            self.settled("transaction_read_only", |v| v == "off").await?;
+            for slot in &self.replication_slots {
+                let q = quote_lit(slot);
+                let sql = format!(
+                    "SELECT pg_create_physical_replication_slot({q}) \
+                     WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = {q})"
+                );
+                self.sql.exec(&sql).await?;
+            }
+            Ok(())
         })
     }
 
@@ -722,5 +759,35 @@ pub(crate) mod tests {
         assert_eq!(err.status(), 502);
         assert!(err.message().contains("pg_rewind failed"));
         assert!(!started_marker.exists(), "must remain stopped/fenced after pg_rewind failure");
+    }
+
+    #[tokio::test]
+    async fn replication_slots_are_validated_and_created_on_promote() {
+        assert_eq!(
+            parse_replication_slots(Some("sql_0, sql_1, sql_2, sql_0".into())).unwrap(),
+            vec!["sql_0", "sql_1", "sql_2"]
+        );
+        assert!(parse_replication_slots(Some("bad-slot".into())).is_err());
+        assert!(parse_replication_slots(Some("sql_0;DROP".into())).is_err());
+
+        let f = fake(true, 100);
+        let b = PgBackend::new(f.clone(), "ANY 1 (sql_0, sql_1, sql_2)", None)
+            .with_replication_slots(vec!["sql_0".into(), "sql_1".into(), "sql_2".into()]);
+        let c = Call {
+            domain: "pg".into(),
+            epoch: 2,
+            holder: "evo".into(),
+            key: "/hanzo/ha/pg/writer".into(),
+            follow: None,
+            ttl_ms: Some(30_000),
+        };
+        b.make_writable(&c).await.unwrap();
+        let log = f.0.lock().unwrap().log.clone();
+        for slot in ["sql_0", "sql_1", "sql_2"] {
+            assert!(
+                log.iter().any(|q| q.contains(&format!("pg_create_physical_replication_slot('{slot}')"))),
+                "missing slot creation for {slot}: {log:?}"
+            );
+        }
     }
 }
