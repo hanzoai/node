@@ -386,14 +386,18 @@ impl Bucket {
 impl Peer {
     /// The eviction rule: this peer is finished. Idempotent — the first caller
     /// closes the socket, which is what returns the reader's blocked read, and
-    /// wakes the writer, which then finds the peer gone.
-    fn fail(&self) {
+    /// wakes the writer, which then finds the peer gone. Returns `true` iff
+    /// this call transitioned the peer from live to dead.
+    fn fail(&self) -> bool {
         if self.live.swap(false, Ordering::SeqCst) {
             let _ = self.ctl.shutdown(Shutdown::Both);
             // Under the queue's lock, so the writer is either before its look
             // at `live` or already waiting: the wake is never lost.
             let _queue = self.outbound.lock().expect("a peer's outbound");
             self.ready.notify_all();
+            true
+        } else {
+            false
         }
     }
 
@@ -483,8 +487,9 @@ impl Core {
         });
         if sent.is_err() {
             // The socket will not take it. That peer is gone.
-            p.fail();
-            self.evicted.fetch_add(1, Ordering::SeqCst);
+            if p.fail() {
+                self.evicted.fetch_add(1, Ordering::SeqCst);
+            }
             return false;
         }
         true
@@ -607,6 +612,9 @@ impl Outlet {
 /// can fork it.
 pub struct Mesh {
     core: Arc<Core>,
+    /// When true, [`Mesh::add`] refuses unsealed plaintext peers so every link
+    /// MUST carry a negotiated `wire_v2` AEAD sealer.
+    strict_aead: bool,
     /// This node's own historical v3 votes.
     inbox: Receiver<SignedVote>,
     post: Sender<SignedVote>,
@@ -621,6 +629,15 @@ pub struct Mesh {
 
 impl Mesh {
     pub fn new() -> Self {
+        Self::with_strict_aead(false)
+    }
+
+    /// Create a strict-PQ mesh that refuses any unsealed plaintext peer.
+    pub fn new_sealed() -> Self {
+        Self::with_strict_aead(true)
+    }
+
+    fn with_strict_aead(strict_aead: bool) -> Self {
         let (post, inbox) = mpsc::channel();
         let (pq_post, pq_inbox) = mpsc::channel();
         let (reply, answers) = mpsc::channel();
@@ -633,6 +650,7 @@ impl Mesh {
                 seen: Mutex::new(Seen { order: VecDeque::new(), set: HashSet::new() }),
                 asks: Mutex::new(HashMap::new()),
             }),
+            strict_aead,
             inbox,
             post,
             pq_inbox,
@@ -640,6 +658,11 @@ impl Mesh {
             answers: Mutex::new(answers),
             reply,
         }
+    }
+
+    /// Whether this mesh refuses unsealed plaintext peer links.
+    pub fn is_strict_aead(&self) -> bool {
+        self.strict_aead
     }
 
     /// Serve `service` to every peer: their questions are answered from it, and
@@ -717,7 +740,14 @@ impl Mesh {
     }
 
     /// Take one connected peer, and start reading it (plaintext ZAP framing).
+    /// Refused when this mesh enforces strict-PQ AEAD sealing ([`Mesh::new_sealed`]).
     pub fn add(&self, node: NodeId, stream: TcpStream) -> io::Result<()> {
+        if self.strict_aead {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "strict-PQ mesh refuses unsealed plaintext peer",
+            ));
+        }
         self.add_with_sealer(node, stream, None)
     }
 
@@ -1008,10 +1038,13 @@ fn spawn_reader(
                 // so the peer keeps its seat.
                 _ => continue,
             },
-            // The stream ended or the framing was violated. Either way this
-            // peer is finished; the quorum rule decides what that costs.
+            // The stream ended, AEAD authentication failed, or framing was
+            // violated. Fail closed and evict this peer immediately; the quorum
+            // rule decides what that costs.
             Err(_) => {
-                peer.fail();
+                if peer.fail() {
+                    core.evicted.fetch_add(1, Ordering::SeqCst);
+                }
                 return;
             }
         }

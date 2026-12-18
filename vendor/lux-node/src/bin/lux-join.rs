@@ -529,8 +529,7 @@ fn serve(
         }
     };
 
-    let mut peer = Peer::connect_with_profile(at, staking, lux_node::luxd::profile_of(network))
-        .map_err(|e| e.to_string())?;
+    let mut peer = Peer::connect(at, staking).map_err(|e| e.to_string())?;
     peer.votes_with(lux_node::luxd::Ballot {
         node: peer.node_id,
         key: bls.clone(),
