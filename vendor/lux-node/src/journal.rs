@@ -32,11 +32,25 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-use lux_consensus::finality::VOTE_MESSAGE_LEN;
+use lux_consensus::finality::{VOTE_MESSAGE_LEN, VOTE_TAG};
+use lux_consensus::pq::{pq_slot_read, PQ_VOTE_MESSAGE_LEN, PQ_VOTE_TAG};
 use lux_consensus::vote::Slot;
 
-/// One entry: the exact bytes signed, and nothing else.
+/// One historical v2 entry width.
 pub const ENTRY: usize = VOTE_MESSAGE_LEN;
+
+/// One pure-PQ ML-DSA-65 v3 entry width (`LUX/chain/vote/v3-mldsa65\0`...).
+pub const PQ_ENTRY: usize = PQ_VOTE_MESSAGE_LEN;
+
+fn parse_slot(message: &[u8]) -> Option<Slot> {
+    if message.len() == PQ_VOTE_MESSAGE_LEN && message.starts_with(PQ_VOTE_TAG) {
+        pq_slot_read(message).ok()
+    } else if message.len() == VOTE_MESSAGE_LEN && message.starts_with(VOTE_TAG) {
+        Slot::read(message).ok()
+    } else {
+        None
+    }
+}
 
 /// Why a statement was not admitted. Every variant means the caller must not
 /// sign; there is no variant that means "probably fine".
@@ -117,21 +131,38 @@ impl Journal {
         let mut raw = Vec::new();
         file.read_to_end(&mut raw)?;
 
-        let whole = raw.len() - raw.len() % ENTRY;
-        if whole != raw.len() {
-            file.set_len(whole as u64)?;
-        }
-
         let mut said: BTreeMap<Slot, Box<[u8]>> = BTreeMap::new();
-        let (entries, _) = raw[..whole].as_chunks::<ENTRY>();
-        for entry in entries {
-            let slot = Slot::read(entry).map_err(|_| {
+        let mut at = 0usize;
+        while at < raw.len() {
+            let rem = &raw[at..];
+            let entry_len = if rem.starts_with(PQ_VOTE_TAG) {
+                if rem.len() < PQ_VOTE_MESSAGE_LEN {
+                    break;
+                }
+                PQ_VOTE_MESSAGE_LEN
+            } else if rem.starts_with(VOTE_TAG) {
+                if rem.len() < VOTE_MESSAGE_LEN {
+                    break;
+                }
+                VOTE_MESSAGE_LEN
+            } else if rem.len() < PQ_VOTE_TAG.len()
+                && (PQ_VOTE_TAG.starts_with(rem) || VOTE_TAG.starts_with(rem))
+            {
+                break;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "journal holds a statement this network disowns",
+                ));
+            };
+            let entry = &rem[..entry_len];
+            let slot = parse_slot(entry).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "journal holds a statement this network disowns",
                 )
             })?;
-            if let Some(standing) = said.insert(slot, entry[..].into()) {
+            if let Some(standing) = said.insert(slot, entry.into()) {
                 if standing.as_ref() != entry {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -139,6 +170,10 @@ impl Journal {
                     ));
                 }
             }
+            at += entry_len;
+        }
+        if at != raw.len() {
+            file.set_len(at as u64)?;
         }
 
         file.seek(SeekFrom::End(0))?;
@@ -172,7 +207,7 @@ impl Journal {
     /// crashed after recording and before sending has to be able to send it,
     /// and a retry that fails is a validator that cannot vote.
     pub fn admit(&mut self, message: &[u8]) -> Result<(), Refused> {
-        let slot = Slot::read(message).map_err(|_| Refused::NotAStatement)?;
+        let slot = parse_slot(message).ok_or(Refused::NotAStatement)?;
         if let Some(standing) = self.said.get(&slot) {
             return if standing.as_ref() == message {
                 Ok(())

@@ -588,11 +588,15 @@ impl MultiNode {
             );
             let held = Held::open(chain_dir.join("held"))
                 .map_err(|e| format!("{key}: cannot read held block: {e}"))?;
-            let engine = Engine::new(me, keys.consensus.clone(), committee, 1, chain_id)?
-                .with_ledger(ledger.clone())
-                .with_gate(gate)
-                .with_held(held)
-                .with_window(window);
+            let engine = if !committee.has_bls_keys() && committee.has_pq_keys() {
+                Engine::new_pq(me, keys.pq_consensus.clone(), committee, 1, chain_id)?
+            } else {
+                Engine::new(me, keys.consensus.clone(), committee, 1, chain_id)?
+            }
+            .with_ledger(ledger.clone())
+            .with_gate(gate)
+            .with_held(held)
+            .with_window(window);
 
             let host = Host::bind(Config { identity: identity.clone(), bind: mesh_bind })
                 .map_err(|e| format!("{key}: cannot bind validator mesh at {mesh_bind}: {e}"))?;

@@ -91,6 +91,10 @@ use lux_consensus::finality::{
     canonical_vote_message, half_stake_floor, signer_floor, two_thirds_stake_floor, Finality,
     Position, EMPTY, QC_FINALITY, QUORUM_CERT_VERSION,
 };
+use lux_consensus::pq::{
+    canonical_pq_vote_message, PqActivationPolicy, PqQuorumCert, PqSignedVote, PqSigningKey,
+    PqTally, PqValidatorSet, PQ_PUBLIC_KEY_LEN, PQ_SIGNATURE_LEN, PQ_VOTE_TAG,
+};
 use lux_consensus::vote::{SignedVote, VoteTransport as _};
 use lux_consensus::Tally;
 use sha2::{Digest, Sha256};
@@ -230,6 +234,7 @@ pub struct Step {
 enum Arrival {
     Proposal(Proposal),
     Vote(Box<SignedVote>),
+    PqVote(Box<PqSignedVote>),
 }
 
 /// A block live at the height: executed, and what it was proposed as.
@@ -271,10 +276,14 @@ struct Instance {
     /// height when the refusal is the block's own; when the chain could not be
     /// asked, until a wait that doubles from a settle window to [`RETRY_MAX`].
     refused: BTreeMap<[u8; 32], (Option<Instant>, Duration)>,
-    /// Each validator's signature at this height: the first stands.
+    /// Each validator's historical v3 BLS signature at this height: the first stands.
     votes: BTreeMap<NodeId, SignedVote>,
-    /// This validator's own, once it has signed here.
+    /// This validator's own historical v3 vote, once it has signed here.
     bound: Option<SignedVote>,
+    /// Each validator's versioned v4 PQ ML-DSA-65 signature at this height: the first stands.
+    pq_votes: BTreeMap<NodeId, PqSignedVote>,
+    /// This validator's own versioned v4 PQ vote, once it has signed here.
+    pq_bound: Option<PqSignedVote>,
     /// A block this validator built here.
     built: Option<Id>,
     /// When a build last found nothing to put in a block.
@@ -508,16 +517,26 @@ pub fn verify_cert_bls_aggregate_weighted(
 /// signers is counting the stake a certificate is checked against.
 pub struct Engine {
     node: NodeId,
-    key: SecretKey,
-    set: ValidatorSet,
+    /// Historical pre-upgrade BLS12-381 signing key (`None` in pure PQ mode).
+    key: Option<SecretKey>,
+    /// Historical pre-upgrade BLS12-381 validator set (`None` in pure PQ mode).
+    set: Option<ValidatorSet>,
+    /// Independent post-quantum ML-DSA-65 consensus signing key (`pq_consensus.key`).
+    pq_key: Option<Arc<PqSigningKey>>,
+    /// Independent post-quantum ML-DSA-65 validator set.
+    pq_set: Option<PqValidatorSet>,
+    /// Height-gated activation policy transitioning historical BLS v3 -> ML-DSA-65 v4.
+    pq_policy: PqActivationPolicy,
     members: usize,
-    /// Each member's ML-DSA-65 key: what a proposal is checked against.
+    /// Each member's ML-DSA-65 P2P identity key: what a proposal is checked against.
     identities: BTreeMap<NodeId, Vec<u8>>,
     epoch: u64,
     /// The 32-byte identity of the chain being driven.
     chain: Id,
-    /// A commitment to the validator set that produced a vote.
+    /// Historical BLS validator set commitment.
     set_root: Id,
+    /// Post-quantum ML-DSA-65 validator set commitment.
+    pq_set_root: Option<Id>,
     /// Vote binding policy controlling `Position::execution_state_root`.
     vote_binding: VoteBindingPolicy,
     /// Who proposes at each height and slot.
@@ -563,15 +582,21 @@ impl Engine {
     ) -> Result<Self, String> {
         let weights: Vec<(NodeId, u64)> =
             committee.members().iter().map(|m| (m.node, m.weight)).collect();
+        let pq_set = if committee.has_pq_keys() { Some(committee.pq_set()?) } else { None };
+        let pq_set_root = pq_set.as_ref().map(PqValidatorSet::root);
         Ok(Self {
             node,
-            key,
-            set: committee.set()?,
+            key: Some(key),
+            set: Some(committee.set()?),
+            pq_key: None,
+            pq_set,
+            pq_policy: PqActivationPolicy::held(),
             members: committee.len(),
             identities: committee.members().iter().map(|m| (m.node, m.identity.clone())).collect(),
             epoch,
             chain,
             set_root: committee.root(),
+            pq_set_root,
             vote_binding: VoteBindingPolicy::executed(),
             windower: Windower::new(&chain, &weights)?,
             window: WINDOW,
@@ -586,6 +611,84 @@ impl Engine {
             asked: None,
             looked: None,
         })
+    }
+
+    /// Construct a pure Post-Quantum ML-DSA-65 Quasar consensus engine using an
+    /// independent ML-DSA-65 consensus key (`pq_consensus.key`). Zero classical
+    /// BLS12-381 signing keys or votes are ever used or accepted.
+    pub fn new_pq(
+        node: NodeId,
+        pq_key: Arc<PqSigningKey>,
+        committee: &Committee,
+        epoch: u64,
+        chain: Id,
+    ) -> Result<Self, String> {
+        let weights: Vec<(NodeId, u64)> =
+            committee.members().iter().map(|m| (m.node, m.weight)).collect();
+        let pq_set = committee.pq_set()?;
+        let pq_set_root = pq_set.root();
+        Ok(Self {
+            node,
+            key: None,
+            set: None,
+            pq_key: Some(pq_key),
+            pq_set: Some(pq_set),
+            pq_policy: PqActivationPolicy::pq_only(),
+            members: committee.len(),
+            identities: committee.members().iter().map(|m| (m.node, m.identity.clone())).collect(),
+            epoch,
+            chain,
+            set_root: pq_set_root,
+            pq_set_root: Some(pq_set_root),
+            vote_binding: VoteBindingPolicy::executed(),
+            windower: Windower::new(&chain, &weights)?,
+            window: WINDOW,
+            gate: Arc::new(Gate::memory()),
+            ledger: None,
+            held: Held::memory(),
+            at: None,
+            later: BTreeMap::new(),
+            heights: BTreeMap::new(),
+            checks: BTreeMap::new(),
+            joined: 0,
+            asked: None,
+            looked: None,
+        })
+    }
+
+    /// Attach an independent ML-DSA-65 consensus key and height-gated activation
+    /// policy (`PqActivationPolicy::upgrade_at(H)` or `pq_only()`).
+    pub fn with_pq_activation(
+        mut self,
+        pq_key: Arc<PqSigningKey>,
+        policy: PqActivationPolicy,
+    ) -> Result<Self, String> {
+        if policy.activation_height.is_some() && self.pq_set.is_none() {
+            return Err("cannot activate PQ finality without ML-DSA-65 consensus keys in committee".into());
+        }
+        self.pq_key = Some(pq_key);
+        self.pq_policy = policy;
+        Ok(self)
+    }
+
+    pub fn pq_policy(&self) -> PqActivationPolicy {
+        self.pq_policy
+    }
+
+    pub fn pq_active(&self, height: u64) -> bool {
+        self.pq_policy.is_pq_active(height)
+    }
+
+    fn effective_set_root(&self, height: u64) -> Id {
+        if self.pq_active(height) {
+            self.pq_set_root.unwrap_or(self.set_root)
+        } else {
+            self.set_root
+        }
+    }
+
+    fn contains_member(&self, node: &NodeId) -> bool {
+        self.identities.contains_key(node)
     }
 
     /// Set the explicit vote binding policy (`Transport`, `Executed`, or
@@ -656,8 +759,23 @@ impl Engine {
         self.gate.held().is_none()
     }
 
-    pub fn set(&self) -> &ValidatorSet {
-        &self.set
+    pub fn set(&self) -> Option<&ValidatorSet> {
+        self.set.as_ref()
+    }
+
+    pub fn pq_set(&self) -> Option<&PqValidatorSet> {
+        self.pq_set.as_ref()
+    }
+
+    /// Total carried stake weight of the active validator set.
+    pub fn carried(&self) -> u64 {
+        if let Some(pq) = &self.pq_set {
+            pq.carried()
+        } else if let Some(bls) = &self.set {
+            bls.carried()
+        } else {
+            0
+        }
     }
 
     pub fn node(&self) -> NodeId {
@@ -666,8 +784,7 @@ impl Engine {
 
     /// How many distinct signatures a Quasar certificate needs from this set.
     pub fn quorum(&self) -> usize {
-        lux_consensus::finality::signer_floor(Finality::Quasar, self.set.len() as i64).max(0)
-            as usize
+        lux_consensus::finality::signer_floor(Finality::Quasar, self.members as i64).max(0) as usize
     }
 
     /// The validator whose window is `slot` at `height`.
@@ -712,7 +829,7 @@ impl Engine {
                 .vote_binding
                 .effective_state_root(block.height(), block.state_root()),
             payload_root: block.payload_root(),
-            validator_set_root: self.set_root,
+            validator_set_root: self.effective_set_root(block.height()),
         }
     }
 
@@ -748,6 +865,7 @@ impl Engine {
         let mesh = host.mesh();
         arrivals.extend(mesh.proposals().into_iter().map(|p| (p.from, Arrival::Proposal(p))));
         arrivals.extend(mesh.drain().into_iter().map(|(l, v)| (l, Arrival::Vote(Box::new(v)))));
+        arrivals.extend(mesh.drain_pq().into_iter().map(|(l, v)| (l, Arrival::PqVote(Box::new(v)))));
         out.quiet = arrivals.is_empty();
         for (link, a) in arrivals {
             self.arrive(&mut at, link, a, vm, host, &mut out);
@@ -801,13 +919,28 @@ impl Engine {
             out.events.push(Event::Refused(format!("letting go of a decided block: {e}")));
         }
         let slot = lux_consensus::vote::Slot { chain: self.chain, height, round: 0 };
-        let bound = votes
-            .standing(&slot)
-            .map(<[u8]>::to_vec)
-            .and_then(|m| host.resend(&m, &self.key, votes).ok());
+        let (bound, pq_bound) = if self.pq_active(height) {
+            let pq = votes
+                .standing(&slot)
+                .filter(|m| m.starts_with(PQ_VOTE_TAG))
+                .map(<[u8]>::to_vec)
+                .and_then(|m| {
+                    self.pq_key.as_deref().and_then(|sk| host.resend_pq(&m, sk, votes).ok())
+                });
+            (None, pq)
+        } else {
+            let bls = votes.standing(&slot).map(<[u8]>::to_vec).and_then(|m| {
+                self.key.as_ref().and_then(|sk| host.resend(&m, sk, votes).ok())
+            });
+            (bls, None)
+        };
         let mut own = BTreeMap::new();
         if let Some(v) = &bound {
             own.insert(self.node, v.clone());
+        }
+        let mut pq_own = BTreeMap::new();
+        if let Some(v) = &pq_bound {
+            pq_own.insert(self.node, v.clone());
         }
         let base = self.settle() * 2;
         let mut at = Instance {
@@ -822,6 +955,8 @@ impl Engine {
             refused: BTreeMap::new(),
             votes: own,
             bound,
+            pq_votes: pq_own,
+            pq_bound,
             built: None,
             empty: None,
             stalled: None,
@@ -831,7 +966,12 @@ impl Engine {
             backoff: base,
             attempts: 0,
         };
-        let Some(id) = at.bound.as_ref().map(|v| v.position.signed_identity()) else {
+        let Some(id) = at
+            .pq_bound
+            .as_ref()
+            .map(|v| v.position.signed_identity())
+            .or_else(|| at.bound.as_ref().map(|v| v.position.signed_identity()))
+        else {
             return at;
         };
         let kept = self
@@ -874,7 +1014,7 @@ impl Engine {
         host: &Host,
         out: &mut Step,
     ) {
-        if !self.set.contains(&link) {
+        if !self.contains_member(&link) {
             return;
         }
         match a {
@@ -882,12 +1022,12 @@ impl Engine {
             Arrival::Proposal(p) if p.height == at.height + 1 => {
                 self.later_from(link, Arrival::Proposal(p))
             }
-            Arrival::Vote(v) if v.position.height == at.height => self.voted(at, *v),
-            Arrival::Vote(v) if v.position.height > at.height => {
+            Arrival::Vote(v) if !self.pq_active(v.position.height) && v.position.height == at.height => {
+                self.voted(at, *v)
+            }
+            Arrival::Vote(v) if !self.pq_active(v.position.height) && v.position.height > at.height => {
                 let height = v.position.height;
                 let next = height == at.height + 1;
-                // A signer already heard this far on says nothing new — unless
-                // it is a vote to keep for the next height.
                 if !next && self.heights.get(&v.node).is_some_and(|h| *h >= height) {
                     return;
                 }
@@ -899,6 +1039,25 @@ impl Engine {
                 *h = (*h).max(height);
                 if next {
                     self.later_from(link, Arrival::Vote(v));
+                }
+            }
+            Arrival::PqVote(v) if self.pq_active(v.position.height) && v.position.height == at.height => {
+                self.voted_pq(at, *v)
+            }
+            Arrival::PqVote(v) if self.pq_active(v.position.height) && v.position.height > at.height => {
+                let height = v.position.height;
+                let next = height == at.height + 1;
+                if !next && self.heights.get(&v.node).is_some_and(|h| *h >= height) {
+                    return;
+                }
+                let settle = self.settle();
+                if !spend(&mut self.checks, link, AHEAD_EACH, settle) || !self.signed_pq(&v) {
+                    return;
+                }
+                let h = self.heights.entry(v.node).or_insert(0);
+                *h = (*h).max(height);
+                if next {
+                    self.later_from(link, Arrival::PqVote(v));
                 }
             }
             _ => {}
@@ -913,12 +1072,25 @@ impl Engine {
         }
     }
 
-    /// Whether `v` is an accepting vote on this chain that its signer signed.
+    /// Whether `v` is an accepting historical BLS vote on this chain that its
+    /// signer signed (pre-upgrade heights only).
     fn signed(&self, v: &SignedVote) -> bool {
+        let Some(set) = &self.set else {
+            return false;
+        };
         v.accept
             && v.position.chain_id == self.chain
             && v.position.round == 0
-            && v.verify(&self.set, self.epoch)
+            && v.verify(set, self.epoch)
+    }
+
+    /// Whether `v` is an accepting pure-PQ ML-DSA-65 vote on this chain that
+    /// its signer signed with its independent ML-DSA-65 consensus key.
+    fn signed_pq(&self, v: &PqSignedVote) -> bool {
+        let Some(set) = &self.pq_set else {
+            return false;
+        };
+        v.accept && v.position.chain_id == self.chain && v.position.round == 0 && v.verify(set)
     }
 
     /// A proposal: signed by its slot's proposer, each live frame looked at
@@ -956,9 +1128,10 @@ impl Engine {
             return;
         }
         let Some(identity) = self.identities.get(&who) else { return };
+        let set_root = self.effective_set_root(at.height);
         let header = proposer::header(
             &self.chain,
-            &self.set_root,
+            &set_root,
             &at.tip,
             at.height,
             p.slot,
@@ -1099,7 +1272,11 @@ impl Engine {
             at.retry = now + at.backoff;
         }
         self.stir(at);
-        let elsewhere = at.bound.as_ref().is_some_and(|v| v.position.signed_identity() != id);
+        let elsewhere = if self.pq_active(at.height) {
+            at.pq_bound.as_ref().is_some_and(|v| v.position.signed_identity() != id)
+        } else {
+            at.bound.as_ref().is_some_and(|v| v.position.signed_identity() != id)
+        };
         at.siblings.insert(id, s);
         // A block beside the one this validator signed: its proposer, and
         // whoever holds it, hear now what this validator signed and what it
@@ -1131,15 +1308,27 @@ impl Engine {
 
     /// How many verified votes at this height name block `id`.
     fn named(&self, at: &Instance, id: &Id) -> usize {
-        at.votes.values().filter(|v| v.position.signed_identity() == *id).count()
+        if self.pq_active(at.height) {
+            at.pq_votes.values().filter(|v| v.position.signed_identity() == *id).count()
+        } else {
+            at.votes.values().filter(|v| v.position.signed_identity() == *id).count()
+        }
     }
 
-    /// A vote at this height: the first from each validator, checked.
+    /// A historical v3 vote at this height: the first from each validator, checked.
     fn voted(&self, at: &mut Instance, v: SignedVote) {
         if at.votes.contains_key(&v.node) || !self.signed(&v) {
             return;
         }
         at.votes.insert(v.node, v);
+    }
+
+    /// A versioned v4 PQ ML-DSA-65 vote at this height: the first from each validator, checked.
+    fn voted_pq(&self, at: &mut Instance, v: PqSignedVote) {
+        if at.pq_votes.contains_key(&v.node) || !self.signed_pq(&v) {
+            return;
+        }
+        at.pq_votes.insert(v.node, v);
     }
 
     /// Build and propose, when this validator's window is open and nothing is
@@ -1152,7 +1341,11 @@ impl Engine {
     /// exist and hold every height.) A validator bound at the height builds
     /// nothing: it could never sign what it built.
     fn offer(&self, at: &mut Instance, vm: &dyn Vm, host: &Host, out: &mut Step) {
-        if at.bound.is_some() || !at.siblings.is_empty() || at.built.is_some() {
+        if at.bound.is_some()
+            || at.pq_bound.is_some()
+            || !at.siblings.is_empty()
+            || at.built.is_some()
+        {
             return;
         }
         let faults = self.members.saturating_sub(1) / 3;
@@ -1189,7 +1382,8 @@ impl Engine {
             )));
             return;
         }
-        match host.propose(&self.chain, &self.set_root, &at.tip, at.height, slot, block.bytes()) {
+        let set_root = self.effective_set_root(at.height);
+        match host.propose(&self.chain, &set_root, &at.tip, at.height, slot, block.bytes()) {
             Ok(p) => {
                 let frame = digest(&p);
                 at.built = Some(id);
@@ -1213,18 +1407,16 @@ impl Engine {
         votes: &mut Journal,
         out: &mut Step,
     ) {
-        if at.bound.is_some() {
+        let pq_mode = self.pq_active(at.height);
+        if (pq_mode && at.pq_bound.is_some()) || (!pq_mode && at.bound.is_some()) {
             return;
         }
         let Some(latest) = at.offered else { return };
         if latest.elapsed() < self.settle() {
             return;
         }
-        // Only a block that can still reach α: its verified votes and every
-        // validator not yet heard from. Arithmetic over signed votes, the same
-        // on every validator that has seen them — a block the votes already
-        // shut out is never where one more signature goes.
-        let open = self.members.saturating_sub(at.votes.len());
+        let seen_votes = if pq_mode { at.pq_votes.len() } else { at.votes.len() };
+        let open = self.members.saturating_sub(seen_votes);
         let need = self.quorum();
         let Some((&winner, sibling)) =
             at.siblings.iter().find(|(id, _)| self.named(at, id) + open >= need)
@@ -1232,6 +1424,50 @@ impl Engine {
             return;
         };
         let Ok(block) = vm.get(&winner) else { return };
+        let slot = lux_consensus::vote::Slot { chain: self.chain, height: at.height, round: 0 };
+
+        if pq_mode {
+            let Some(pq_key) = self.pq_key.as_deref() else {
+                out.events.push(Event::Refused("voting: missing PQ consensus key".into()));
+                return;
+            };
+            let tally =
+                match PqTally::new(self.position(block.as_ref()), Finality::Quasar, self.epoch) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        out.events.push(Event::Refused(format!("voting: {e:?}")));
+                        return;
+                    }
+                };
+            if let Some(standing) = votes.standing(&slot).map(<[u8]>::to_vec) {
+                if let Ok(v) = host.resend_pq(&standing, pq_key, votes) {
+                    at.pq_votes.insert(self.node, v.clone());
+                    at.pq_bound = Some(v);
+                }
+                return;
+            }
+            if let Err(e) = self.held.keep(&sibling.proposal) {
+                at.stalled = Some(Instant::now());
+                out.events.push(Event::Refused(format!("keeping the block it signs: {e}")));
+                return;
+            }
+            match host.vote_pq(&tally, pq_key, votes) {
+                Ok(v) => {
+                    at.pq_votes.insert(self.node, v.clone());
+                    at.pq_bound = Some(v);
+                }
+                Err(e) => {
+                    at.stalled = Some(Instant::now());
+                    out.events.push(Event::Refused(format!("voting: {e}")));
+                }
+            }
+            return;
+        }
+
+        let Some(bls_key) = self.key.as_ref() else {
+            out.events.push(Event::Refused("voting: missing historical BLS key".into()));
+            return;
+        };
         let tally = match Tally::new(self.position(block.as_ref()), Finality::Quasar, self.epoch) {
             Ok(t) => t,
             Err(e) => {
@@ -1239,24 +1475,19 @@ impl Engine {
                 return;
             }
         };
-        // Bound already, by a run this one does not remember: what stands is
-        // what this validator said, and it says that again.
-        let slot = lux_consensus::vote::Slot { chain: self.chain, height: at.height, round: 0 };
         if let Some(standing) = votes.standing(&slot).map(<[u8]>::to_vec) {
-            if let Ok(v) = host.resend(&standing, &self.key, votes) {
+            if let Ok(v) = host.resend(&standing, bls_key, votes) {
                 at.votes.insert(self.node, v.clone());
                 at.bound = Some(v);
             }
             return;
         }
-        // The block reaches the device before the signature does, so a restart
-        // that finds this validator bound can offer the block as well.
         if let Err(e) = self.held.keep(&sibling.proposal) {
             at.stalled = Some(Instant::now());
             out.events.push(Event::Refused(format!("keeping the block it signs: {e}")));
             return;
         }
-        match host.vote(&tally, &self.key, votes) {
+        match host.vote(&tally, bls_key, votes) {
             Ok(v) => {
                 at.votes.insert(self.node, v.clone());
                 at.bound = Some(v);
@@ -1271,8 +1502,14 @@ impl Engine {
     /// The block with α signatures at this height, and how many it has.
     fn leading(&self, at: &Instance) -> Option<(Id, usize)> {
         let mut count: BTreeMap<Id, usize> = BTreeMap::new();
-        for v in at.votes.values() {
-            *count.entry(v.position.signed_identity()).or_default() += 1;
+        if self.pq_active(at.height) {
+            for v in at.pq_votes.values() {
+                *count.entry(v.position.signed_identity()).or_default() += 1;
+            }
+        } else {
+            for v in at.votes.values() {
+                *count.entry(v.position.signed_identity()).or_default() += 1;
+            }
         }
         count.into_iter().max_by_key(|(id, c)| (*c, std::cmp::Reverse(*id)))
     }
@@ -1289,23 +1526,43 @@ impl Engine {
         if !at.siblings.contains_key(&id) && vm.verify(&id).is_err() {
             return false;
         }
-        let Ok(mut tally) = Tally::new(self.position(block.as_ref()), Finality::Quasar, self.epoch)
-        else {
-            return false;
-        };
-        // Each vote was checked against what it claimed; the certificate is
-        // over this block's own position. A vote that signed other roots under
-        // this block's id is not a vote for it, and is let go.
-        let mut wrong = Vec::new();
-        for (node, v) in &at.votes {
-            if v.position.signed_identity() == id && tally.add(v, &self.set).is_err() {
-                wrong.push(*node);
+        let cert = if self.pq_active(at.height) {
+            let Some(pq_set) = &self.pq_set else { return false };
+            let Ok(mut tally) =
+                PqTally::new(self.position(block.as_ref()), Finality::Quasar, self.epoch)
+            else {
+                return false;
+            };
+            let mut wrong = Vec::new();
+            for (node, v) in &at.pq_votes {
+                if v.position.signed_identity() == id && tally.add(v, pq_set).is_err() {
+                    wrong.push(*node);
+                }
             }
-        }
-        for node in wrong {
-            at.votes.remove(&node);
-        }
-        let Ok(cert) = tally.cert(&self.set, &self.set) else { return false };
+            for node in wrong {
+                at.pq_votes.remove(&node);
+            }
+            let Ok(pq_cert) = tally.cert(pq_set) else { return false };
+            pq_cert.to_wire_cert()
+        } else {
+            let Some(set) = &self.set else { return false };
+            let Ok(mut tally) =
+                Tally::new(self.position(block.as_ref()), Finality::Quasar, self.epoch)
+            else {
+                return false;
+            };
+            let mut wrong = Vec::new();
+            for (node, v) in &at.votes {
+                if v.position.signed_identity() == id && tally.add(v, set).is_err() {
+                    wrong.push(*node);
+                }
+            }
+            for node in wrong {
+                at.votes.remove(&node);
+            }
+            let Ok(c) = tally.cert(set, set) else { return false };
+            c
+        };
         match self.settle_run(vm, &[(block.as_ref(), &cert)]) {
             Ok(()) => {
                 if let Err(e) = self.lift() {
@@ -1340,10 +1597,17 @@ impl Engine {
             return false;
         }
         at.push = false;
-        let bound = at.bound.as_ref().map(|v| v.position.signed_identity());
-        if let Some(v) = &at.bound {
-            host.mesh().broadcast(v);
-        }
+        let bound = if self.pq_active(at.height) {
+            if let Some(v) = &at.pq_bound {
+                host.mesh().broadcast_pq(v);
+            }
+            at.pq_bound.as_ref().map(|v| v.position.signed_identity())
+        } else {
+            if let Some(v) = &at.bound {
+                host.mesh().broadcast(v);
+            }
+            at.bound.as_ref().map(|v| v.position.signed_identity())
+        };
         for (id, s) in &at.siblings {
             if s.own || bound == Some(*id) {
                 host.mesh().propose(&s.proposal);
@@ -1357,7 +1621,7 @@ impl Engine {
         }
         at.backoff = (at.backoff * 2).min(RETRY_MAX);
         at.retry = Instant::now() + at.backoff;
-        if at.siblings.is_empty() && at.votes.is_empty() {
+        if at.siblings.is_empty() && at.votes.is_empty() && at.pq_votes.is_empty() {
             return false;
         }
         at.attempts += 1;
@@ -1462,8 +1726,11 @@ impl Engine {
         Ok(vm.get(&vm.last_accepted())?.height())
     }
 
-    /// Whether `cert` is a Quasar certificate this committee issued: the rule
-    /// a live certificate is held to, recomputed from the set this node holds.
+    /// Whether `cert` is a Quasar certificate this committee issued:
+    /// - At PQ-active heights: verifies version-4 pure ML-DSA-65 `PqQuorumCert`
+    ///   and REJECTS classical BLS12-381 v3 certs.
+    /// - At pre-upgrade historical heights: verifies version-3 BLS12-381 certs
+    ///   (preserving historical chain replay).
     fn holds(&self, cert: &QuorumCert) -> Result<(), Failed> {
         if cert.tier != Finality::Quasar {
             return Err(Failed::NoCert(format!(
@@ -1471,8 +1738,24 @@ impl Engine {
                 cert.tier.name()
             )));
         }
-        cert.verify_weighted(&self.set, &self.set, self.epoch)
-            .map_err(|e| Failed::NoCert(format!("{e:?}")))
+        if self.pq_active(cert.position.height) {
+            let pq_set = self
+                .pq_set
+                .as_ref()
+                .ok_or_else(|| Failed::NoCert("missing PQ validator set".into()))?;
+            let pq_cert =
+                PqQuorumCert::from_wire_cert(cert).map_err(|e| Failed::NoCert(e.to_string()))?;
+            pq_cert
+                .verify(pq_set, Some(self.chain))
+                .map_err(|e| Failed::NoCert(e.to_string()))
+        } else {
+            let set = self
+                .set
+                .as_ref()
+                .ok_or_else(|| Failed::NoCert("historical BLS validator set unavailable".into()))?;
+            cert.verify_weighted(set, set, self.epoch)
+                .map_err(|e| Failed::NoCert(format!("{e:?}")))
+        }
     }
 
     /// Fetch what the peers certified beyond this node's tip, verify each
@@ -1640,7 +1923,7 @@ impl Engine {
         if signed_parent != parent {
             return Err(Failed::NoCert("a certificate that does not build on this tip".into()));
         }
-        if at.validator_set_root != self.set_root {
+        if at.validator_set_root != self.effective_set_root(height) {
             return Err(Failed::NoCert("a certificate from another validator set".into()));
         }
         Ok(())
@@ -1662,8 +1945,14 @@ impl Engine {
         parent: Id,
     ) -> Result<Box<dyn Block>, Failed> {
         let block = vm.parse(raw)?;
-        let signed = canonical_vote_message(&self.position(block.as_ref()), true);
-        let refused = if signed != cert.message() || block.parent() != parent {
+        let pos = self.position(block.as_ref());
+        let matches = if self.pq_active(block.height()) {
+            PqQuorumCert::from_wire_cert(cert)
+                .is_ok_and(|pq_cert| canonical_pq_vote_message(&pos, true) == pq_cert.message())
+        } else {
+            canonical_vote_message(&pos, true) == cert.message()
+        };
+        let refused = if !matches || block.parent() != parent {
             Some(Failed::NoCert("the certificate does not sign this block".into()))
         } else {
             vm.verify(&block.id()).err().map(Failed::Chain)
@@ -1739,14 +2028,17 @@ pub struct Member {
     /// The name, which is the hash of `identity`.
     pub node: NodeId,
     pub weight: u64,
-    /// The ML-DSA-65 public key this validator is named by and proves on every
-    /// link. Part of the commitment, so a set that swapped one validator's
-    /// transport identity is a different set.
+    /// The ML-DSA-65 P2P identity public key this validator is named by and
+    /// proves on every link and block proposal.
     pub identity: Vec<u8>,
-    /// The compressed BLS public key it votes with.
+    /// Historical compressed BLS public key (v3 pre-upgrade only; empty in pure PQ committees).
     pub key: Vec<u8>,
-    /// Proof this validator holds the BLS key it claims.
+    /// Historical BLS proof of possession (v3 pre-upgrade only; empty in pure PQ committees).
     pub proof: Vec<u8>,
+    /// Independent post-quantum ML-DSA-65 consensus public key (`pq_consensus.key`, 1952 bytes).
+    pub pq_key: Vec<u8>,
+    /// Chain-scoped ML-DSA-65 proof of possession over `chain || node || pq_key` (3309 bytes).
+    pub pq_proof: Vec<u8>,
 }
 
 fn unhex(s: &str, line: usize, what: &str) -> Result<Vec<u8>, String> {
@@ -1787,17 +2079,64 @@ impl Committee {
                 continue;
             }
             let parts: Vec<&str> = line.split_whitespace().collect();
-            let [identity, key, proof] = parts.as_slice() else {
-                return Err(format!("line {}: expected <identity> <key> <proof>", n + 1));
-            };
-            let identity = unhex(identity, n, "identity")?;
-            members.push(Member {
-                node: crate::pq::name(&identity),
-                weight: 1,
-                identity,
-                key: unhex(key, n, "key")?,
-                proof: unhex(proof, n, "proof")?,
-            });
+            match parts.as_slice() {
+                [identity_hex, col2_hex, col3_hex] => {
+                    let identity = unhex(identity_hex, n, "identity")?;
+                    let col2 = unhex(col2_hex, n, "key")?;
+                    let col3 = unhex(col3_hex, n, "proof")?;
+                    if col2.len() == PQ_PUBLIC_KEY_LEN && col3.len() == PQ_SIGNATURE_LEN {
+                        // Pure PQ 3-column line: <identity_pk> <pq_consensus_pk> <pq_pop>.
+                        members.push(Member {
+                            node: crate::pq::name(&identity),
+                            weight: 1,
+                            identity,
+                            key: Vec::new(),
+                            proof: Vec::new(),
+                            pq_key: col2,
+                            pq_proof: col3,
+                        });
+                    } else {
+                        // Legacy 3-column LP-10603 line: <identity_pk> <bls_pk> <bls_pop>.
+                        members.push(Member {
+                            node: crate::pq::name(&identity),
+                            weight: 1,
+                            identity,
+                            key: col2,
+                            proof: col3,
+                            pq_key: Vec::new(),
+                            pq_proof: Vec::new(),
+                        });
+                    }
+                }
+                [identity_hex, bls_key_hex, bls_proof_hex, pq_key_hex, pq_proof_hex] => {
+                    // Upgrade-transition 5-column line carrying both historical BLS and
+                    // independent ML-DSA-65 consensus credentials.
+                    let identity = unhex(identity_hex, n, "identity")?;
+                    let pq_key = unhex(pq_key_hex, n, "pq_key")?;
+                    let pq_proof = unhex(pq_proof_hex, n, "pq_proof")?;
+                    if pq_key.len() != PQ_PUBLIC_KEY_LEN || pq_proof.len() != PQ_SIGNATURE_LEN {
+                        return Err(format!(
+                            "line {}: invalid ML-DSA-65 consensus key/proof width",
+                            n + 1
+                        ));
+                    }
+                    members.push(Member {
+                        node: crate::pq::name(&identity),
+                        weight: 1,
+                        identity,
+                        key: unhex(bls_key_hex, n, "key")?,
+                        proof: unhex(bls_proof_hex, n, "proof")?,
+                        pq_key,
+                        pq_proof,
+                    });
+                }
+                _ => {
+                    return Err(format!(
+                        "line {}: expected <identity> <key> <proof> or upgrade 5-field line",
+                        n + 1
+                    ));
+                }
+            }
         }
         if members.is_empty() {
             return Err("a committee with no validators is not a committee".into());
@@ -1815,7 +2154,7 @@ impl Committee {
         Ok(Self { members, chain })
     }
 
-    /// What this validator publishes so others can put it in their committee.
+    /// What this validator publishes so others can put it in a legacy BLS committee.
     pub fn line(identity: &[u8], key: &[u8], proof: &[u8]) -> String {
         format!(
             "{} {} {}",
@@ -1823,6 +2162,80 @@ impl Committee {
             alloy_primitives::hex::encode(key),
             alloy_primitives::hex::encode(proof)
         )
+    }
+
+    /// Pure Post-Quantum committee line with independent P2P identity key and
+    /// independent ML-DSA-65 consensus key (`<identity_pk> <pq_consensus_pk> <pq_pop>`).
+    pub fn pq_line(identity: &[u8], pq_key: &[u8], pq_proof: &[u8]) -> String {
+        format!(
+            "{} {} {}",
+            alloy_primitives::hex::encode(identity),
+            alloy_primitives::hex::encode(pq_key),
+            alloy_primitives::hex::encode(pq_proof)
+        )
+    }
+
+    /// Upgrade-transition committee line carrying both historical BLS12-381 and
+    /// independent ML-DSA-65 consensus credentials.
+    pub fn upgrade_line(
+        identity: &[u8],
+        bls_key: &[u8],
+        bls_proof: &[u8],
+        pq_key: &[u8],
+        pq_proof: &[u8],
+    ) -> String {
+        format!(
+            "{} {} {} {} {}",
+            alloy_primitives::hex::encode(identity),
+            alloy_primitives::hex::encode(bls_key),
+            alloy_primitives::hex::encode(bls_proof),
+            alloy_primitives::hex::encode(pq_key),
+            alloy_primitives::hex::encode(pq_proof)
+        )
+    }
+
+    /// Whether every member in this committee carries independent ML-DSA-65
+    /// consensus credentials.
+    pub fn has_pq_keys(&self) -> bool {
+        !self.members.is_empty()
+            && self
+                .members
+                .iter()
+                .all(|m| m.pq_key.len() == PQ_PUBLIC_KEY_LEN && m.pq_proof.len() == PQ_SIGNATURE_LEN)
+    }
+
+    /// Whether every member in this committee carries historical BLS12-381 credentials.
+    pub fn has_bls_keys(&self) -> bool {
+        !self.members.is_empty() && self.members.iter().all(|m| !m.key.is_empty())
+    }
+
+    /// Build the pure Post-Quantum ML-DSA-65 validator set, verifying every
+    /// validator's chain-scoped ML-DSA-65 PoP over its independent consensus key.
+    pub fn pq_set(&self) -> Result<PqValidatorSet, String> {
+        let mut set = PqValidatorSet::new();
+        for m in &self.members {
+            set.insert_with_pop(&self.chain, m.node, m.weight, &m.pq_key, &m.pq_proof)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(set)
+    }
+
+    /// Deterministic SHA-256 commitment over the committee's independent
+    /// ML-DSA-65 consensus keys (byte-identical to Go `HashPQValidatorSet`).
+    pub fn pq_root(&self) -> Id {
+        if self.members.is_empty() {
+            return [0u8; 32];
+        }
+        let mut sorted: Vec<&Member> = self.members.iter().collect();
+        sorted.sort_unstable_by_key(|m| m.node);
+        let mut h = Sha256::new();
+        for m in sorted {
+            h.update(m.node);
+            h.update(m.weight.to_be_bytes());
+            h.update((m.pq_key.len() as u64).to_be_bytes());
+            h.update(&m.pq_key);
+        }
+        h.finalize().into()
     }
 
     /// Where `node` sits in the committee, if it is in it at all.

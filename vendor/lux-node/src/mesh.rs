@@ -73,8 +73,16 @@ use std::time::{Duration, Instant};
 
 use alloy_primitives::{keccak256, B256};
 use lux_consensus::cert::NodeId;
+use lux_consensus::pq::{PqSignedVote, PQ_VOTE_PAYLOAD_LEN};
 use lux_consensus::vote::{SignedVote, VoteTransport, VOTE, VOTE_PAYLOAD_LEN};
 use lux_consensus::zap;
+
+/// Pure Post-Quantum ML-DSA-65 Quasar consensus vote frame (`56`, inside the
+/// unclaimed warp band beside `57 = ASK`, `58 = TRANSACTION`, `59 = BLOCK`).
+pub const PQ_VOTE: u8 = 56;
+
+/// Exact byte length of a pure-PQ ML-DSA-65 vote frame payload (`3575` bytes).
+pub const PQ_VOTE_MAX: u32 = PQ_VOTE_PAYLOAD_LEN as u32;
 
 /// Ask a peer for the blocks it accepted, from a height.
 ///
@@ -316,8 +324,10 @@ struct Peer {
     awaiting: AtomicU64,
     /// The proposals this peer pushed that the node has not taken.
     proposals: Mutex<VecDeque<Proposal>>,
-    /// The votes this peer carried that the node has not taken.
+    /// Historical BLS12-381 votes carried by this peer (v3 pre-upgrade only).
     votes: Mutex<VecDeque<SignedVote>>,
+    /// Pure Post-Quantum ML-DSA-65 votes carried by this peer (v4 PQ finality).
+    pq_votes: Mutex<VecDeque<PqSignedVote>>,
     /// The frames on their way to this peer, and the writer they wake.
     outbound: Mutex<Outbound>,
     ready: Condvar,
@@ -411,6 +421,7 @@ impl Peer {
         !self.is_live()
             && self.proposals.lock().expect("a peer's queue").is_empty()
             && self.votes.lock().expect("a peer's queue").is_empty()
+            && self.pq_votes.lock().expect("a peer's pq queue").is_empty()
     }
 }
 
@@ -596,9 +607,12 @@ impl Outlet {
 /// can fork it.
 pub struct Mesh {
     core: Arc<Core>,
-    /// This node's own votes, on their way to its own tally.
+    /// This node's own historical v3 votes.
     inbox: Receiver<SignedVote>,
     post: Sender<SignedVote>,
+    /// This node's own pure-PQ ML-DSA-65 v4 votes.
+    pq_inbox: Receiver<PqSignedVote>,
+    pq_post: Sender<PqSignedVote>,
     /// Answers to this node's questions, by who gave them. Behind a lock so
     /// that asking is one question at a time.
     answers: Mutex<Receiver<(NodeId, Vec<u8>)>>,
@@ -608,6 +622,7 @@ pub struct Mesh {
 impl Mesh {
     pub fn new() -> Self {
         let (post, inbox) = mpsc::channel();
+        let (pq_post, pq_inbox) = mpsc::channel();
         let (reply, answers) = mpsc::channel();
         Mesh {
             core: Arc::new(Core {
@@ -620,6 +635,8 @@ impl Mesh {
             }),
             inbox,
             post,
+            pq_inbox,
+            pq_post,
             answers: Mutex::new(answers),
             reply,
         }
@@ -740,6 +757,7 @@ impl Mesh {
             awaiting: AtomicU64::new(NONE),
             proposals: Mutex::new(VecDeque::new()),
             votes: Mutex::new(VecDeque::new()),
+            pq_votes: Mutex::new(VecDeque::new()),
             outbound: Mutex::new(Outbound::default()),
             ready: Condvar::new(),
             reader: Mutex::new(None),
@@ -808,6 +826,25 @@ impl Mesh {
             votes.extend(p.votes.lock().expect("a peer's queue").drain(..).map(|v| (p.node, v)));
         }
         votes
+    }
+
+    /// Every pure Post-Quantum ML-DSA-65 vote that has arrived and not yet been
+    /// taken, with the link it came in on. Never blocks.
+    pub fn drain_pq(&self) -> Vec<(NodeId, PqSignedVote)> {
+        let mut votes: Vec<(NodeId, PqSignedVote)> =
+            self.pq_inbox.try_iter().map(|v| (v.node, v)).collect();
+        for p in self.core.peers.lock().expect("peers").iter() {
+            votes.extend(
+                p.pq_votes.lock().expect("a peer's pq queue").drain(..).map(|v| (p.node, v)),
+            );
+        }
+        votes
+    }
+
+    /// Disseminate this node's own pure-PQ ML-DSA-65 Quasar vote.
+    pub fn broadcast_pq(&self, vote: &PqSignedVote) {
+        let _ = self.pq_post.send(vote.clone());
+        self.core.send(PQ_VOTE, vote.encode());
     }
 
     /// Every proposal that has arrived and not yet been taken.
@@ -927,6 +964,15 @@ fn spawn_reader(
                 }
             }
             Ok((raw, payload)) => match zap::strip_flags(raw) {
+                PQ_VOTE => {
+                    if payload.len() != PQ_VOTE_MAX as usize {
+                        continue;
+                    }
+                    match PqSignedVote::decode(&payload) {
+                        Err(_) => continue,
+                        Ok(v) => keep(&peer.pq_votes, v, VOTES_MAX),
+                    }
+                }
                 VOTE => {
                     // A vote has a fixed size. Anything else claiming to be one
                     // is refused before the decoder is asked, so a peer cannot

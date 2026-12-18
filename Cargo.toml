@@ -30,6 +30,7 @@ lux-node = { path = "vendor/lux-node" }
 
 # Match hanzoai/engine's pinned hanzo-ml workspace crates when `--features embedded-engine*` is enabled.
 [patch.crates-io]
+lux-consensus = { path = "vendor/lux-consensus" }
 hanzo-kernel = { git = "https://github.com/hanzoai/ml.git", rev = "6101bdb5d85bc5009aa4378df34bc52728fd257e" }
 hanzo-kernel-macros = { git = "https://github.com/hanzoai/ml.git", rev = "6101bdb5d85bc5009aa4378df34bc52728fd257e" }
 hanzo-metal-kernels = { git = "https://github.com/hanzoai/ml.git", rev = "6101bdb5d85bc5009aa4378df34bc52728fd257e" }
