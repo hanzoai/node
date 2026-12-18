@@ -1207,7 +1207,7 @@ mod tests {
                 let slot_ids: Vec<(String, Id)> = slots
                     .iter()
                     .map(|s| {
-                        let g = crate::genesis::parse(&s.genesis).expect("parse");
+                        let g = prepare_slot_genesis(s, None).expect("prepare");
                         (s.key(), engine::stand_in(g.hash().0))
                     })
                     .collect();
@@ -1233,20 +1233,48 @@ mod tests {
         let dir = scratch("upgrades");
         let slots = resolve_slots(&[], &[]).expect("9 slots");
 
-        // 1. Default multi schedule: devnets schedule strict-PQ ONLY (ML-KEM, ML-DSA, SLH-DSA);
-        //    mainnets and testnets are HELD; block-0 hashes stay 100% identical across all 9.
+        // 1. Default multi schedule: hanzo/mainnet (36963) launches 0-premine PoAI + Full Strict-PQ
+        //    from genesis (t=0); all other 8 chains keep block-0 hashes 100% identical with
+        //    strict-PQ precompiles at PQ_UPGRADE_TIMESTAMP (and pqOnlyTimestamp on devnets).
         for slot in &slots {
             let raw_hash = crate::genesis::parse(&slot.genesis).expect("parse").hash();
             let prepared = prepare_slot_genesis(slot, None).expect("default prepare");
+            assert!(
+                !prepared.activations.iter().any(|a| a.address == lux_evm::xwing::ADDRESS),
+                "{}: xwingConfig must be excluded from strict-PQ",
+                slot.key()
+            );
+            if slot.key() == "hanzo/mainnet" {
+                assert!(
+                    prepared.alloc.iter().all(|(_, a)| a.balance.is_zero()),
+                    "hanzo/mainnet must have strictly 0 premine"
+                );
+                assert!(
+                    prepared
+                        .activations
+                        .iter()
+                        .any(|a| a.address == lux_evm::poai::ADDRESS && a.at == 0),
+                    "hanzo/mainnet: aiMiningConfig must be active at genesis (t=0)"
+                );
+                assert!(prepared.poai.is_some(), "hanzo/mainnet: PoAI config must be populated");
+                for (_, hex) in crate::precompile::STRICT_PQ {
+                    let addr: alloy_primitives::Address = hex.parse().unwrap();
+                    assert!(
+                        prepared.activations.iter().any(|a| a.address == addr && a.at == 0),
+                        "hanzo/mainnet: strict-PQ precompile {hex} not active at t=0"
+                    );
+                }
+                assert_eq!(
+                    prepared.chain.pq_only_timestamp,
+                    Some(0),
+                    "hanzo/mainnet must enforce pqOnlyTimestamp from genesis"
+                );
+                continue;
+            }
             assert_eq!(
                 prepared.hash(),
                 raw_hash,
                 "{}: default PQ schedule must not alter block 0",
-                slot.key()
-            );
-            assert!(
-                !prepared.activations.iter().any(|a| a.address == lux_evm::xwing::ADDRESS),
-                "{}: xwingConfig must be excluded from strict-PQ",
                 slot.key()
             );
             assert!(

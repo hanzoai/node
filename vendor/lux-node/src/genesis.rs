@@ -151,7 +151,8 @@ pub fn default_pq_upgrade(chain_id: u64) -> Option<&'static str> {
 /// at [`PQ_UPGRADE_TIMESTAMP`]. Localnet (`31337`) and custom chains return `None`.
 pub const fn default_pq_upgrade_timestamp(chain_id: u64) -> Option<u64> {
     match chain_id {
-        96369 | 96368 | 96367 | 36963 | 36962 | 36964 | 200200 | 200201 | 200202 => {
+        36963 => Some(0),
+        96369 | 96368 | 96367 | 36962 | 36964 | 200200 | 200201 | 200202 => {
             Some(PQ_UPGRADE_TIMESTAMP)
         }
         _ => None,
@@ -1293,6 +1294,64 @@ mod tests {
             let mut via_upgrade = before.clone();
             upgrade(&mut via_upgrade, upg_doc)
                 .unwrap_or_else(|e| panic!("{brand}/{env} upgrade(): {e}"));
+            via_upgrade.verify().unwrap_or_else(|e| panic!("{brand}/{env} verify(): {e}"));
+
+            let mut via_default = before.clone();
+            let added = apply_default_pq_upgrade(&mut via_default).expect("apply default");
+            assert!(!apply_default_pq_upgrade(&mut via_default).expect("idempotent second apply"));
+            via_default.verify().unwrap_or_else(|e| panic!("{brand}/{env} verify(): {e}"));
+            assert_eq!(via_default.hash(), via_upgrade.hash());
+            assert_eq!(via_default.activations, via_upgrade.activations);
+            assert_eq!(via_default.poai, via_upgrade.poai);
+
+            // Never include hybrid X-Wing in strict-PQ defaults.
+            assert!(
+                !via_default.activations.iter().any(|a| a.address == lux_evm::xwing::ADDRESS),
+                "{brand}/{env}: xwingConfig must be excluded from strict-PQ"
+            );
+
+            assert!(added, "{brand}/{env}: must schedule strict-PQ precompiles");
+
+            if brand == "hanzo" && env == "mainnet" {
+                // hanzo/mainnet (36963): 0-premine PoAI-only fair launch with Full Strict-PQ
+                // (ML-KEM, ML-DSA, SLH-DSA, aiMiningConfig, pqOnlyTimestamp) active from genesis.
+                assert!(
+                    before.alloc.iter().all(|(_, a)| a.balance.is_zero()),
+                    "hanzo/mainnet must have strictly 0 premine"
+                );
+                assert_eq!(entry.pq_upgrade_timestamp(), Some(0));
+                for (key, hex_addr) in crate::precompile::STRICT_PQ {
+                    let addr: Address = hex_addr.parse().expect("addr");
+                    assert!(
+                        via_default.activations.iter().any(|a| a.address == addr && a.at == 0),
+                        "hanzo/mainnet: {key} must be active at genesis (t=0)"
+                    );
+                    assert!(
+                        !refused(&via_default).iter().any(|r| r.contains(key)),
+                        "hanzo/mainnet: {key} must not be refused"
+                    );
+                }
+                assert!(
+                    via_default
+                        .activations
+                        .iter()
+                        .any(|a| a.address == lux_evm::poai::ADDRESS && a.at == 0),
+                    "hanzo/mainnet: aiMiningConfig must be active at genesis (t=0)"
+                );
+                let poai = via_default.poai.as_ref().expect("hanzo/mainnet poai config");
+                assert_eq!((poai.chain_id, poai.network_id, poai.generation, poai.threshold), (36963, 1, 1, 4));
+                assert_eq!(poai.attesters.len(), 5);
+                assert_eq!(poai.asset, lux_evm::poai::Asset::Native);
+                assert_eq!(poai.genesis_start, PQ_UPGRADE_TIMESTAMP);
+                assert_eq!(
+                    via_default.chain.pq_only_timestamp,
+                    Some(0),
+                    "hanzo/mainnet must enforce pqOnlyTimestamp from genesis"
+                );
+                continue;
+            }
+
+            // All other 8 canonical networks MUST keep block-0 hash & stateRoot 100% identical.
             assert_eq!(
                 via_upgrade.hash(),
                 hash_before,
@@ -1303,24 +1362,11 @@ mod tests {
                 root_before,
                 "{brand}/{env}: block-0 stateRoot changed after upgrade()!"
             );
-
-            let mut via_default = before.clone();
-            let added = apply_default_pq_upgrade(&mut via_default).expect("apply default");
-            assert!(!apply_default_pq_upgrade(&mut via_default).expect("idempotent second apply"));
             assert_eq!(via_default.hash(), hash_before);
-            assert_eq!(via_default.activations, via_upgrade.activations);
-
-            // Never include hybrid X-Wing or PoAI in strict-PQ defaults.
-            assert!(
-                !via_default.activations.iter().any(|a| a.address == lux_evm::xwing::ADDRESS),
-                "{brand}/{env}: xwingConfig must be excluded from strict-PQ"
-            );
             assert!(
                 !via_default.activations.iter().any(|a| a.address == lux_evm::poai::ADDRESS),
                 "{brand}/{env}: aiMiningConfig must stay on its separate track"
             );
-
-            assert!(added, "{brand}/{env}: must schedule strict-PQ precompiles");
             assert_eq!(entry.pq_upgrade_timestamp(), Some(PQ_UPGRADE_TIMESTAMP));
             assert!(
                 PQ_UPGRADE_TIMESTAMP > before.timestamp,
