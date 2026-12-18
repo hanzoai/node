@@ -35,6 +35,7 @@ use crate::host::{Config, Host};
 use crate::journal::Journal;
 use crate::keys::Keys;
 use crate::ledger::Ledger;
+use crate::qchain::QChainVm;
 use crate::relay::Relay;
 use crate::rpc::{Rpc, Serving};
 use crate::run::{Flags, L2, MESH, PRODUCE, RPC, WINDOWS};
@@ -208,8 +209,13 @@ pub fn parse_upgrade_map(
         return Err(format!("{source}: upgrade document must be a JSON object"));
     };
 
-    const SINGLE_KEYS: [&str; 3] =
-        ["precompileUpgrades", "stateUpgrades", "networkUpgradeOverrides"];
+    const SINGLE_KEYS: [&str; 5] = [
+        "precompileUpgrades",
+        "stateUpgrades",
+        "networkUpgradeOverrides",
+        "pqOnlyTimestamp",
+        "disableEcrecover",
+    ];
     let is_single = obj.is_empty()
         || obj.keys().any(|k| SINGLE_KEYS.iter().any(|s| k.eq_ignore_ascii_case(s)));
 
@@ -316,6 +322,15 @@ pub fn publish(spec: &Spec, flags: &Flags) -> Result<String, String> {
     publish_slots_with_upgrades(&data, &slots, &upgrades)
 }
 
+/// Print one 5-column BLS+ML-DSA-65 upgrade committee entry per enabled chain.
+pub fn publish_upgrade(spec: &Spec, flags: &Flags) -> Result<String, String> {
+    reject_single_chain_flags(flags)?;
+    let slots = resolve_slots(&flags.brands, &flags.networks)?;
+    let upgrades = load_upgrades(flags, &slots)?;
+    let data = data_dir(spec, flags)?;
+    publish_upgrade_slots_with_upgrades(&data, &slots, &upgrades)
+}
+
 /// Publish `<brand>/<network> <line>` entries for `slots` using the shared
 /// keypair at `data`.
 pub fn publish_slots(data: &Path, slots: &[ChainConfig]) -> Result<String, String> {
@@ -338,6 +353,26 @@ pub fn publish_slots_with_upgrades(
         let genesis = prepare_slot_genesis(slot, upgrades.get(&slot.key()).map(String::as_str))?;
         let chain = engine::stand_in(genesis.hash().0);
         lines.push(format!("{} {}", slot.key(), keys.publish(&chain)));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Publish 5-column `<brand>/<network> <id_pk> <bls_pk> <bls_pop> <pq_pk> <pq_pop>`
+/// upgrade entries for `slots` using the shared validator keys at `data`.
+pub fn publish_upgrade_slots_with_upgrades(
+    data: &Path,
+    slots: &[ChainConfig],
+    upgrades: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let keys = Keys::open(data)?;
+    let mut sorted = slots.to_vec();
+    sorted.sort_by(|a, b| a.brand.cmp(&b.brand).then_with(|| a.network.cmp(&b.network)));
+
+    let mut lines = Vec::with_capacity(sorted.len());
+    for slot in &sorted {
+        let genesis = prepare_slot_genesis(slot, upgrades.get(&slot.key()).map(String::as_str))?;
+        let chain = engine::stand_in(genesis.hash().0);
+        lines.push(format!("{} {}", slot.key(), keys.publish_upgrade(&chain)));
     }
     Ok(lines.join("\n"))
 }
@@ -584,6 +619,9 @@ impl MultiNode {
             committees,
             &source,
             &flags.peers,
+            flags.pq_finality_height,
+            &flags.pq_finality_heights,
+            flags.strict_sealed,
         )?;
 
         node.connect_all(Duration::from_secs(10));
@@ -626,6 +664,9 @@ impl MultiNode {
             committees,
             "committee",
             &[],
+            None,
+            &BTreeMap::new(),
+            false,
         )
     }
 
@@ -640,6 +681,9 @@ impl MultiNode {
         committees: BTreeMap<String, Committee>,
         source: &str,
         peer_bases: &[SocketAddr],
+        pq_finality_height: Option<u64>,
+        pq_finality_heights: &BTreeMap<String, u64>,
+        strict_sealed: bool,
     ) -> Result<MultiNode, String> {
         if prepared.is_empty() {
             return Err("multi-chain mode requires at least one chain".into());
@@ -711,18 +755,34 @@ impl MultiNode {
             );
             let held = Held::open(chain_dir.join("held"))
                 .map_err(|e| format!("{key}: cannot read held block: {e}"))?;
+            let slot_pq_height = pq_finality_heights.get(&key).copied().or(pq_finality_height);
             let engine = if !committee.has_bls_keys() && committee.has_pq_keys() {
                 Engine::new_pq(me, keys.pq_consensus.clone(), committee, 1, chain_id)?
             } else {
-                Engine::new(me, keys.consensus.clone(), committee, 1, chain_id)?
+                let eng = Engine::new(me, keys.consensus.clone(), committee, 1, chain_id)?;
+                if let Some(h) = slot_pq_height {
+                    eng.with_pq_activation(
+                        keys.pq_consensus.clone(),
+                        lux_consensus::pq::PqActivationPolicy::upgrade_at(h),
+                    )?
+                } else {
+                    eng
+                }
             }
             .with_ledger(ledger.clone())
             .with_gate(gate)
             .with_held(held)
             .with_window(window);
 
-            let host = Host::bind(Config { identity: identity.clone(), bind: mesh_bind })
-                .map_err(|e| format!("{key}: cannot bind validator mesh at {mesh_bind}: {e}"))?;
+            let host = if strict_sealed {
+                Host::bind_strict_pq(
+                    Config { identity: identity.clone(), bind: mesh_bind },
+                    chain_id,
+                )
+            } else {
+                Host::bind(Config { identity: identity.clone(), bind: mesh_bind })
+            }
+            .map_err(|e| format!("{key}: cannot bind validator mesh at {mesh_bind}: {e}"))?;
             let votes = Journal::open(chain_dir.join("votes"))
                 .map_err(|e| format!("{key}: cannot open signing journal: {e}"))?;
             let chain: Arc<dyn Vm> = Relay::attach(chain, ledger, &host);
@@ -771,6 +831,15 @@ impl MultiNode {
                 rpc = rpc.with(alias, slot.chain.clone());
             }
         }
+        // Mount the embedded LP-4015 Q-Chain VM at `/ext/bc/Q/rpc` & `/v1/chain/q/rpc`.
+        let qchain_dir = data.join("qchain");
+        std::fs::create_dir_all(&qchain_dir)
+            .map_err(|e| format!("cannot create {}: {e}", qchain_dir.display()))?;
+        let qchain = Arc::new(
+            QChainVm::open(&qchain_dir, [0u8; 32])
+                .map_err(|e| format!("cannot open Q-Chain ledger at {}: {e}", qchain_dir.display()))?,
+        );
+        rpc = QChainVm::register_on_rpc(rpc, qchain);
         if let Some(url) = archive {
             rpc = rpc.with_archive(url).map_err(|e| format!("--archive {e}"))?;
         }
@@ -1185,28 +1254,32 @@ mod tests {
                 "{}: aiMiningConfig stays on its separate track",
                 slot.key()
             );
+            for (_, hex) in crate::precompile::STRICT_PQ {
+                let addr: alloy_primitives::Address = hex.parse().unwrap();
+                assert!(
+                    prepared
+                        .activations
+                        .iter()
+                        .any(|a| a.address == addr && a.at == crate::genesis::PQ_UPGRADE_TIMESTAMP),
+                    "{}: strict-PQ precompile {hex} not scheduled at {}",
+                    slot.key(),
+                    crate::genesis::PQ_UPGRADE_TIMESTAMP
+                );
+            }
             if slot.network == "devnet" {
-                for (_, hex) in crate::precompile::STRICT_PQ {
-                    let addr: alloy_primitives::Address = hex.parse().unwrap();
-                    assert!(
-                        prepared
-                            .activations
-                            .iter()
-                            .any(|a| a.address == addr && a.at == crate::genesis::PQ_UPGRADE_DEVNET),
-                        "{}: strict-PQ precompile {hex} not scheduled on devnet",
-                        slot.key()
-                    );
-                }
+                assert_eq!(
+                    prepared.chain.pq_only_timestamp,
+                    Some(crate::genesis::PQ_UPGRADE_TIMESTAMP),
+                    "{}: devnet must enforce pqOnlyTimestamp",
+                    slot.key()
+                );
             } else {
-                for (_, hex) in crate::precompile::STRICT_PQ {
-                    let addr: alloy_primitives::Address = hex.parse().unwrap();
-                    assert!(
-                        !prepared.activations.iter().any(|a| a.address == addr),
-                        "{}: prod {} must hold strict-PQ precompile {hex}",
-                        slot.key(),
-                        slot.network
-                    );
-                }
+                assert_eq!(
+                    prepared.chain.pq_only_timestamp, None,
+                    "{}: prod {} keeps pqOnlyTimestamp unset",
+                    slot.key(),
+                    slot.network
+                );
             }
         }
 

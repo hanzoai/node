@@ -154,6 +154,8 @@ fn make_weighted_cast(
             identity: id.public().to_vec(),
             key: pk,
             proof,
+            pq_key: Vec::new(),
+            pq_proof: Vec::new(),
         });
     }
     let committee = Committee::from_members(members, chain).expect("weighted committee");

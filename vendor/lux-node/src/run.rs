@@ -26,6 +26,7 @@
 //! here is killed mid-write, because a validator that dies between recording a
 //! vote and sending it has to be able to come back and send it.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -114,6 +115,14 @@ fn command(spec: &Spec, args: &[String]) -> Result<(), String> {
             };
             println!("{line}");
         }
+        Command::PublishUpgrade(flags) => {
+            let line = if flags.is_multi() {
+                crate::multi::publish_upgrade(spec, &flags)?
+            } else {
+                publish_upgrade(spec, &flags)?
+            };
+            println!("{line}");
+        }
         Command::Run(flags) => {
             // Signals before anything long-running, so a Ctrl-C during startup
             // is still a clean stop.
@@ -171,11 +180,13 @@ pub fn usage(spec: &Spec) -> String {
                        vote execution_state_root binding mode (default executed)
   --executed-binding-height <H>
                        upgrade height at which binding transitions transport->executed
-  --pq-finality-height <H>
+  --pq-finality-height <H|k=H,...>
                        upgrade height at which Quasar finality transitions historical BLS v3 -> ML-DSA-65 v4
+  --strict-sealed      enforce LP-10602 v2 strict-PQ ChaCha20-Poly1305 AEAD framing on every peer link
   --import-chain-data <file>
                        import an RLP export at startup, before consensus
   --publish            print this validator's committee line, and exit
+  --publish-upgrade    print this validator's 5-column BLS+ML-DSA-65 upgrade committee line, and exit
   --version            print the version, and exit
   --help               print this text, and exit
 
@@ -209,6 +220,7 @@ pub enum Command {
     Help,
     Version,
     Publish(Flags),
+    PublishUpgrade(Flags),
     Run(Flags),
 }
 
@@ -239,6 +251,8 @@ pub struct Flags {
     pub vote_binding: Option<VoteBinding>,
     pub executed_binding_height: Option<u64>,
     pub pq_finality_height: Option<u64>,
+    pub pq_finality_heights: BTreeMap<String, u64>,
+    pub strict_sealed: bool,
 }
 
 impl Flags {
@@ -266,6 +280,7 @@ impl Command {
         }
         let mut flags = Flags::default();
         let mut publish = false;
+        let mut publish_upgrade = false;
         let mut seen: Vec<&str> = Vec::new();
         let mut it = args.iter();
         while let Some(arg) = it.next() {
@@ -279,8 +294,16 @@ impl Command {
                 publish = true;
                 continue;
             }
+            if name == "--publish-upgrade" {
+                publish_upgrade = true;
+                continue;
+            }
             if name == "--multi" {
                 flags.multi = true;
+                continue;
+            }
+            if name == "--strict-sealed" {
+                flags.strict_sealed = true;
                 continue;
             }
             let value = || it.clone().next().ok_or_else(|| format!("{arg} needs a value"));
@@ -360,15 +383,36 @@ impl Command {
                     flags.executed_binding_height = Some(h);
                 }
                 "--pq-finality-height" => {
-                    let h: u64 = v
-                        .parse()
-                        .map_err(|_| format!("{name}: {v} is not a non-negative integer"))?;
-                    flags.pq_finality_height = Some(h);
+                    if v.contains('=') {
+                        for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            let (k, raw_h) = entry.split_once('=').ok_or_else(|| {
+                                format!("{name}: expected '<brand>/<network>=<height>', got {entry:?}")
+                            })?;
+                            let h: u64 = raw_h.trim().parse().map_err(|_| {
+                                format!("{name}: {raw_h:?} is not a non-negative integer")
+                            })?;
+                            flags.pq_finality_heights.insert(k.trim().to_ascii_lowercase(), h);
+                        }
+                    } else {
+                        let h: u64 = v
+                            .parse()
+                            .map_err(|_| format!("{name}: {v} is not a non-negative integer"))?;
+                        flags.pq_finality_height = Some(h);
+                    }
                 }
                 _ => flags.import = Some(v.into()),
             }
         }
-        Ok(if publish { Command::Publish(flags) } else { Command::Run(flags) })
+        if publish && publish_upgrade {
+            return Err("--publish and --publish-upgrade are mutually exclusive".into());
+        }
+        Ok(if publish_upgrade {
+            Command::PublishUpgrade(flags)
+        } else if publish {
+            Command::Publish(flags)
+        } else {
+            Command::Run(flags)
+        })
     }
 }
 
@@ -560,6 +604,13 @@ pub fn publish(spec: &Spec, flags: &Flags) -> Result<String, String> {
     Ok(keys.publish(&on.chain))
 }
 
+/// The 5-column BLS+ML-DSA-65 upgrade committee line this validator publishes.
+pub fn publish_upgrade(spec: &Spec, flags: &Flags) -> Result<String, String> {
+    let keys = Keys::open(data(spec, flags)?)?;
+    let on = On::read(spec, flags)?;
+    Ok(keys.publish_upgrade(&on.chain))
+}
+
 /// The validators, from the one source the flags name.
 fn committee(flags: &Flags, on: &On) -> Result<(Committee, String), String> {
     match (&flags.committee, flags.pchain) {
@@ -706,8 +757,12 @@ impl Node {
             None => None,
         };
 
-        let host = Host::bind(Config { identity: Arc::new(keys.identity), bind: mesh_at })
-            .map_err(|e| format!("cannot bind the validator mesh at {mesh_at}: {e}"))?;
+        let host = if flags.strict_sealed {
+            Host::bind_strict_pq(Config { identity: Arc::new(keys.identity), bind: mesh_at }, on.chain)
+        } else {
+            Host::bind(Config { identity: Arc::new(keys.identity), bind: mesh_at })
+        }
+        .map_err(|e| format!("cannot bind the validator mesh at {mesh_at}: {e}"))?;
         // One signature per height, on the device before the key is used: the
         // file v0.2.x wrote, read the same way.
         let votes = Journal::open(data.join("votes"))

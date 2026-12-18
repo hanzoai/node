@@ -93,18 +93,21 @@ const LATER: &[&str] = &["pragueTime", "osakaTime", "verkleTime"];
 const UNSCHEDULED: u64 = i64::MAX as u64;
 
 /// Coordinated UTC activation timestamp for the strict-PQ precompile suite
-/// (`mlkemConfig`, `mldsaConfig`, `slhdsaConfig` — FIPS 203 / 204 / 205) on
-/// isolated devnets (`lux/devnet`, `hanzo/devnet`, `zoo/devnet`) ONLY.
+/// (`mlkemConfig`, `mldsaConfig`, `slhdsaConfig` — FIPS 203 / 204 / 205) across
+/// all nine canonical networks (`{lux,hanzo,zoo} × {devnet,testnet,mainnet}`).
 ///
-/// Production mainnet and testnet activation is intentionally HELD
-/// (`precompileUpgrades: []`, `default_pq_upgrade_timestamp == None`) until
-/// devnet conformance passes. Hybrid `xwingConfig` (classical X25519 +
-/// ML-KEM-768) is excluded from strict-PQ schedules, and `aiMiningConfig`
-/// remains on its own separate upgrade track.
+/// Hybrid `xwingConfig` (classical X25519 + ML-KEM-768) is excluded from
+/// strict-PQ schedules, and `aiMiningConfig` remains on its own separate
+/// upgrade track. Devnets also enforce `pqOnlyTimestamp` at this timestamp,
+/// while mainnets and testnets keep `pqOnlyTimestamp` unset until wallet and
+/// heartbeat signers migrate to EIP-2718 `0x50` PQ transactions.
 ///
-/// Strictly after every devnet's block-0 timestamp so block-0 genesis hashes
-/// remain 100% byte-identical.
-pub const PQ_UPGRADE_DEVNET: u64 = 1_798_761_600; // 2027-01-01T00:00:00Z
+/// Strictly after every chain's block-0 timestamp so all nine block-0 genesis
+/// hashes remain 100% byte-identical.
+pub const PQ_UPGRADE_TIMESTAMP: u64 = 1_797_563_100; // 2026-12-18T03:05:00Z
+
+/// Alias for [`PQ_UPGRADE_TIMESTAMP`] (devnet activation timestamp).
+pub const PQ_UPGRADE_DEVNET: u64 = PQ_UPGRADE_TIMESTAMP;
 
 /// Built-in per-chain `upgrade.json` documents for all nine canonical networks.
 /// Devnets schedule strict-PQ (`mlkemConfig`, `mldsaConfig`, `slhdsaConfig`);
@@ -144,11 +147,13 @@ pub fn default_pq_upgrade(chain_id: u64) -> Option<&'static str> {
 /// Built-in default scheduled strict-PQ precompile activation timestamp for a
 /// canonical EVM `chain_id`.
 ///
-/// Active on isolated devnets ONLY (`Some(PQ_UPGRADE_DEVNET)`); production
-/// mainnets and testnets return `None` (held until devnet conformance passes).
+/// Active across all nine canonical chains (`{lux,hanzo,zoo} × {devnet,testnet,mainnet}`)
+/// at [`PQ_UPGRADE_TIMESTAMP`]. Localnet (`31337`) and custom chains return `None`.
 pub const fn default_pq_upgrade_timestamp(chain_id: u64) -> Option<u64> {
     match chain_id {
-        96367 | 36964 | 200202 => Some(PQ_UPGRADE_DEVNET),
+        96369 | 96368 | 96367 | 36963 | 36962 | 36964 | 200200 | 200201 | 200202 => {
+            Some(PQ_UPGRADE_TIMESTAMP)
+        }
         _ => None,
     }
 }
@@ -156,25 +161,36 @@ pub const fn default_pq_upgrade_timestamp(chain_id: u64) -> Option<u64> {
 /// Apply the built-in default per-chain strict-PQ precompile upgrade for
 /// `genesis`'s `chain_id`, if one is registered.
 ///
-/// For isolated devnets this schedules `mlkemConfig`, `mldsaConfig`, and
-/// `slhdsaConfig` at [`PQ_UPGRADE_DEVNET`]. For production mainnets and
-/// testnets the built-in upgrade is held (`precompileUpgrades: []`), leaving
-/// their activation sets unchanged until an operator supplies an explicit
-/// `--upgrade` / `--upgrade-dir` schedule after devnet conformance passes.
+/// Schedules `mlkemConfig`, `mldsaConfig`, and `slhdsaConfig` at
+/// [`PQ_UPGRADE_TIMESTAMP`] across all nine canonical chains, and applies
+/// `pqOnlyTimestamp` on isolated devnets.
 ///
 /// Entries whose precompile is already activated in `genesis.activations` are
-/// preserved rather than errored. Returns `Ok(true)` if any activation was added.
+/// preserved rather than errored. Returns `Ok(true)` if any activation or
+/// `pqOnlyTimestamp` update was added.
 pub fn apply_default_pq_upgrade(genesis: &mut Genesis) -> Result<bool, String> {
     let Some(raw) = default_pq_upgrade(genesis.chain_id) else {
         return Ok(false);
     };
     let doc = Doc::parse(raw)?;
+    let mut added = false;
+    if let Some(ts) = field(&doc, "pqOnlyTimestamp", number)? {
+        if genesis.chain.pq_only_timestamp.is_none() {
+            genesis.chain.pq_only_timestamp = Some(ts);
+            added = true;
+        }
+    }
+    if let Some(disable) = field(&doc, "disableEcrecover", boolean)? {
+        if disable && !genesis.chain.disable_ecrecover {
+            genesis.chain.disable_ecrecover = true;
+            added = true;
+        }
+    }
     let lists = doc.fields("precompileUpgrades");
     let mut last = Vec::new();
     for list in lists {
         last = if list.is_null() { Vec::new() } else { entries(list)? };
     }
-    let mut added = false;
     let mut previous: Option<u64> = None;
     for (key, address, at, config) in last {
         if let Some(before) = previous.filter(|&before| at < before) {
@@ -1304,39 +1320,39 @@ mod tests {
                 "{brand}/{env}: aiMiningConfig must stay on its separate track"
             );
 
+            assert!(added, "{brand}/{env}: must schedule strict-PQ precompiles");
+            assert_eq!(entry.pq_upgrade_timestamp(), Some(PQ_UPGRADE_TIMESTAMP));
+            assert!(
+                PQ_UPGRADE_TIMESTAMP > before.timestamp,
+                "{brand}/{env}: upgrade ts must be > genesis ts"
+            );
+            for (key, hex_addr) in crate::precompile::STRICT_PQ {
+                let addr: Address = hex_addr.parse().expect("addr");
+                assert!(
+                    via_default
+                        .activations
+                        .iter()
+                        .any(|a| a.address == addr && a.at == PQ_UPGRADE_TIMESTAMP),
+                    "{brand}/{env}: {key} not scheduled at {PQ_UPGRADE_TIMESTAMP}"
+                );
+                assert!(
+                    !refused(&via_default).iter().any(|r| r.contains(key)),
+                    "{brand}/{env}: {key} must not be refused"
+                );
+            }
             match entry.environment {
                 Environment::Devnet => {
-                    assert!(added, "{brand}/{env}: devnet must schedule strict-PQ precompiles");
-                    assert_eq!(entry.pq_upgrade_timestamp(), Some(PQ_UPGRADE_DEVNET));
-                    assert!(
-                        PQ_UPGRADE_DEVNET > before.timestamp,
-                        "{brand}/{env}: devnet upgrade ts must be > genesis ts"
+                    assert_eq!(
+                        via_default.chain.pq_only_timestamp,
+                        Some(PQ_UPGRADE_TIMESTAMP),
+                        "{brand}/{env}: devnet must enforce pqOnlyTimestamp"
                     );
-                    for (key, hex_addr) in crate::precompile::STRICT_PQ {
-                        let addr: Address = hex_addr.parse().expect("addr");
-                        assert!(
-                            via_default
-                                .activations
-                                .iter()
-                                .any(|a| a.address == addr && a.at == PQ_UPGRADE_DEVNET),
-                            "{brand}/{env}: {key} not scheduled at {PQ_UPGRADE_DEVNET}"
-                        );
-                        assert!(
-                            !refused(&via_default).iter().any(|r| r.contains(key)),
-                            "{brand}/{env}: {key} must not be refused"
-                        );
-                    }
                 }
                 Environment::Testnet | Environment::Mainnet => {
-                    assert!(!added, "{brand}/{env}: prod testnet/mainnet must be HELD by default");
-                    assert_eq!(entry.pq_upgrade_timestamp(), None);
-                    for (key, hex_addr) in crate::precompile::STRICT_PQ {
-                        let addr: Address = hex_addr.parse().expect("addr");
-                        assert!(
-                            !via_default.activations.iter().any(|a| a.address == addr),
-                            "{brand}/{env}: {key} must stay HELD until devnet conformance passes"
-                        );
-                    }
+                    assert_eq!(
+                        via_default.chain.pq_only_timestamp, None,
+                        "{brand}/{env}: testnet/mainnet keeps pqOnlyTimestamp unset for wallet/heartbeat compat"
+                    );
                 }
             }
         }
