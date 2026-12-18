@@ -25,10 +25,8 @@
 //! gossiped. None of them is carried in from the caller.
 
 use alloy_consensus::{
-    Eip658Value, Header, Receipt, ReceiptEnvelope, Transaction as _, TxEnvelope, TxType,
-    EMPTY_OMMER_ROOT_HASH,
+    Eip658Value, Header, Receipt, ReceiptEnvelope, TxType, EMPTY_OMMER_ROOT_HASH,
 };
-use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, Bloom, Bytes, Log, B256, B64, U256};
 use revm::context::result::{EVMError, ExecutionResult};
 use revm::context::{Context, ContextSetters, ContextTr, Evm, TxEnv};
@@ -40,6 +38,7 @@ use revm::{DatabaseCommit as _, MainContext};
 use crate::fee;
 use crate::header;
 use crate::poai;
+use crate::pq_tx::{LuxReceipt, LuxTx, CLASSICAL_DISABLED_ERR};
 use crate::precompile::{self, Activation};
 use crate::root;
 use crate::rules::{Chain, WARP};
@@ -206,9 +205,14 @@ impl Env {
 
     /// The precompiles a block here runs under: Ethereum's for its fork, the
     /// modules its chain has turned on, and a refusal at every other active
-    /// one.
+    /// one. When `pqOnlyTimestamp` is active and `disable_ecrecover` is set,
+    /// the classical `ecrecover` precompile (`0x01`) is also disabled.
     fn precompiles(&self) -> Precompiles {
-        Precompiles::new(self.chain.spec(self.timestamp), self.profile)
+        let mut profile = self.profile;
+        if self.chain.at(self.timestamp).disable_ecrecover {
+            profile.ecrecover = true;
+        }
+        Precompiles::new(self.chain.spec(self.timestamp), profile)
             .serving(&self.actives())
             .refusing(self.refused())
     }
@@ -383,6 +387,9 @@ pub enum Invalid {
     /// It reached an active precompile this crate does not run — found only
     /// by running it, so a node that drops it has done the work for nothing.
     Unrun(String),
+    /// A classical secp256k1 transaction submitted or included at or after
+    /// `pqOnlyTimestamp`.
+    ClassicalDisabled,
 }
 
 impl core::fmt::Display for Invalid {
@@ -399,6 +406,7 @@ impl core::fmt::Display for Invalid {
             Invalid::Header(why) => write!(f, "header: {why}"),
             Invalid::Fee(why) => write!(f, "{why}"),
             Invalid::Unrun(why) => write!(f, "{why}"),
+            Invalid::ClassicalDisabled => write!(f, "{CLASSICAL_DISABLED_ERR}"),
         }
     }
 }
@@ -408,7 +416,7 @@ impl std::error::Error for Invalid {}
 /// What one transaction did.
 #[derive(Clone, Debug)]
 pub struct Applied {
-    pub receipt: ReceiptEnvelope,
+    pub receipt: LuxReceipt,
     /// Gas this transaction alone used.
     pub gas_used: u64,
     pub success: bool,
@@ -429,9 +437,12 @@ pub fn apply(
     world: &mut World,
     env: &Env,
     cumulative: u64,
-    tx: &TxEnvelope,
+    tx: &LuxTx,
     sender: Address,
 ) -> Result<Applied, Invalid> {
+    if tx.is_classical() && env.chain.at(env.timestamp).pq_only {
+        return Err(Invalid::ClassicalDisabled);
+    }
     if let Some(id) = tx.chain_id() {
         if id != env.chain_id {
             return Err(Invalid::ChainId {
@@ -449,6 +460,24 @@ pub fn apply(
             .is_some_and(|l| l.iter().any(|item| item.address == WARP))
     {
         return Err(Invalid::Predicate);
+    }
+    // revm treats non-standard EIP-2718 types (such as 0x50 PQ) as
+    // `TransactionType::Custom` and skips EIP-1559 fee-cap validation, so
+    // enforce the EIP-1559 invariants explicitly for native PQ transactions.
+    if tx.is_pq() {
+        let cap = tx.max_fee_per_gas();
+        let tip = tx.max_priority_fee_per_gas().unwrap_or(0);
+        if tip > cap {
+            return Err(Invalid::Rejected(format!(
+                "priority fee {tip} exceeds max fee {cap}"
+            )));
+        }
+        if cap < u128::from(env.base_fee) {
+            return Err(Invalid::Rejected(format!(
+                "max fee per gas {cap} is below base fee {}",
+                env.base_fee
+            )));
+        }
     }
 
     let (result, state) = run(world, env, to_revm(tx, sender), Checks::All)?;
@@ -478,7 +507,7 @@ pub fn apply(
         logs,
     };
     Ok(Applied {
-        receipt: envelope(tx.tx_type(), receipt),
+        receipt: envelope_for(tx, receipt),
         gas_used,
         success,
         output,
@@ -588,8 +617,8 @@ pub struct Built {
     /// seventeen after. See [`crate::header`] for why a shape is a layout and
     /// not one list with optional fields.
     pub header: header::Lux,
-    pub transactions: Vec<TxEnvelope>,
-    pub receipts: Vec<ReceiptEnvelope>,
+    pub transactions: Vec<LuxTx>,
+    pub receipts: Vec<LuxReceipt>,
 }
 
 impl Built {
@@ -685,7 +714,7 @@ pub fn execute(
     world: &mut World,
     parent: &header::Lux,
     env: &Env,
-    txs: Vec<(TxEnvelope, Address)>,
+    txs: Vec<(LuxTx, Address)>,
 ) -> Result<Built, Invalid> {
     begin(world, env, parent)?;
     let mut receipts = Vec::with_capacity(txs.len());
@@ -712,8 +741,8 @@ pub fn finish(
     world: &World,
     parent: &header::Lux,
     env: &Env,
-    transactions: Vec<TxEnvelope>,
-    receipts: Vec<ReceiptEnvelope>,
+    transactions: Vec<LuxTx>,
+    receipts: Vec<LuxReceipt>,
     gas_used: u64,
 ) -> Result<Built, Invalid> {
     if env.chain.at(env.timestamp).evm {
@@ -758,34 +787,35 @@ pub fn finish(
 }
 
 /// The bloom a receipt carries.
-fn bloom_of(r: &ReceiptEnvelope) -> Bloom {
-    match r {
-        ReceiptEnvelope::Legacy(r)
-        | ReceiptEnvelope::Eip2930(r)
-        | ReceiptEnvelope::Eip1559(r)
-        | ReceiptEnvelope::Eip4844(r)
-        | ReceiptEnvelope::Eip7702(r) => r.logs_bloom,
-    }
+fn bloom_of(r: &LuxReceipt) -> Bloom {
+    r.logs_bloom()
 }
 
 /// Wrap a receipt in the envelope its transaction type calls for. The type flag
 /// is part of what the receipts trie commits to, so a receipt filed under the
 /// wrong one changes the root.
-fn envelope(ty: TxType, receipt: Receipt) -> ReceiptEnvelope {
+fn envelope(ty: TxType, receipt: Receipt) -> LuxReceipt {
     let with_bloom = receipt.with_bloom();
-    match ty {
+    LuxReceipt::Ethereum(match ty {
         TxType::Legacy => ReceiptEnvelope::Legacy(with_bloom),
         TxType::Eip2930 => ReceiptEnvelope::Eip2930(with_bloom),
         TxType::Eip1559 => ReceiptEnvelope::Eip1559(with_bloom),
         TxType::Eip4844 => ReceiptEnvelope::Eip4844(with_bloom),
         TxType::Eip7702 => ReceiptEnvelope::Eip7702(with_bloom),
+    })
+}
+
+fn envelope_for(tx: &LuxTx, receipt: Receipt) -> LuxReceipt {
+    match tx {
+        LuxTx::Ethereum(eth) => envelope(eth.tx_type(), receipt),
+        LuxTx::Pq(_) => LuxReceipt::Pq(receipt.with_bloom()),
     }
 }
 
 /// A signed transaction as revm wants it stated.
-fn to_revm(tx: &TxEnvelope, sender: Address) -> TxEnv {
+fn to_revm(tx: &LuxTx, sender: Address) -> TxEnv {
     let mut builder = TxEnv::builder()
-        .tx_type(Some(tx.tx_type() as u8))
+        .tx_type(Some(tx.tx_type_byte()))
         .caller(sender)
         .gas_limit(tx.gas_limit())
         .kind(tx.kind())
@@ -805,7 +835,7 @@ fn to_revm(tx: &TxEnvelope, sender: Address) -> TxEnv {
 mod tests {
     use super::*;
     use crate::genesis;
-    use alloy_consensus::{SignableTransaction, TxEip1559, TxLegacy};
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope, TxLegacy};
     use alloy_primitives::{address, keccak256, Signature, TxKind};
     use k256::ecdsa::SigningKey;
 
@@ -860,12 +890,12 @@ mod tests {
         (g.world(), parent, env, who())
     }
 
-    fn send(nonce: u64, chain_id: u64, value: U256) -> (TxEnvelope, Address) {
+    fn send(nonce: u64, chain_id: u64, value: U256) -> (LuxTx, Address) {
         paying(nonce, chain_id, value, 1_000_000_000)
     }
 
     /// A transfer whose tip over the base fee is `tip`.
-    fn paying(nonce: u64, chain_id: u64, value: U256, tip: u128) -> (TxEnvelope, Address) {
+    fn paying(nonce: u64, chain_id: u64, value: U256, tip: u128) -> (LuxTx, Address) {
         let tx = TxEip1559 {
             chain_id,
             nonce,
@@ -877,7 +907,7 @@ mod tests {
             ..Default::default()
         };
         let sig = sign(tx.signature_hash());
-        (TxEnvelope::Eip1559(tx.into_signed(sig)), who())
+        (LuxTx::Ethereum(TxEnvelope::Eip1559(tx.into_signed(sig))), who())
     }
 
     /// The clock the tests verify by: well after every block they build.
@@ -1283,7 +1313,7 @@ mod tests {
             ..Default::default()
         };
         let sig = sign(tx.signature_hash());
-        let tx = TxEnvelope::Eip1559(tx.into_signed(sig));
+        let tx = LuxTx::Ethereum(TxEnvelope::Eip1559(tx.into_signed(sig)));
         let at = |t: u64| Env {
             poai: None,
             activations: vec![Activation {
@@ -1301,7 +1331,7 @@ mod tests {
     }
 
     /// A call to `to` from the test key, at `nonce`.
-    fn calling(nonce: u64, env: &Env, to: Address, input: Bytes) -> TxEnvelope {
+    fn calling(nonce: u64, env: &Env, to: Address, input: Bytes) -> LuxTx {
         let tx = TxEip1559 {
             chain_id: env.chain_id,
             nonce,
@@ -1313,7 +1343,7 @@ mod tests {
             ..Default::default()
         };
         let sig = sign(tx.signature_hash());
-        TxEnvelope::Eip1559(tx.into_signed(sig))
+        LuxTx::Ethereum(TxEnvelope::Eip1559(tx.into_signed(sig)))
     }
 
     #[test]
@@ -1375,7 +1405,7 @@ mod tests {
             ..Default::default()
         };
         let sig = sign(tx.signature_hash());
-        let tx: TxEnvelope = tx.into_signed(sig).into();
+        let tx: LuxTx = TxEnvelope::from(tx.into_signed(sig)).into();
         assert_eq!(
             apply(&mut world, &env, 0, &tx, who()).err(),
             Some(Invalid::Blob)
@@ -1667,7 +1697,7 @@ mod tests {
     }
 
     /// One receipt, so each field can be moved on its own.
-    fn one_receipt(ty: TxType, success: bool, cumulative: u64, logs: Vec<Log>) -> ReceiptEnvelope {
+    fn one_receipt(ty: TxType, success: bool, cumulative: u64, logs: Vec<Log>) -> LuxReceipt {
         envelope(
             ty,
             Receipt {
@@ -1678,7 +1708,7 @@ mod tests {
         )
     }
 
-    fn receipts_root(rs: &[ReceiptEnvelope]) -> B256 {
+    fn receipts_root(rs: &[LuxReceipt]) -> B256 {
         let encoded: Vec<Vec<u8>> = rs.iter().map(|r| r.encoded_2718()).collect();
         root::receipts(&encoded)
     }
@@ -1694,7 +1724,7 @@ mod tests {
             Bytes::from_static(b"data"),
         );
         let base = one_receipt(TxType::Eip1559, true, 21_000, vec![log.clone()]);
-        let root_of = |r: &ReceiptEnvelope| receipts_root(std::slice::from_ref(r));
+        let root_of = |r: &LuxReceipt| receipts_root(std::slice::from_ref(r));
         let want = root_of(&base);
 
         assert_ne!(
@@ -1736,9 +1766,9 @@ mod tests {
         // And the bloom is not decoration: it is inside the encoding, so a
         // receipt whose bloom was zeroed does not hash to the same value.
         let mut blanked = match base.clone() {
-            ReceiptEnvelope::Eip1559(mut r) => {
+            LuxReceipt::Ethereum(ReceiptEnvelope::Eip1559(mut r)) => {
                 r.logs_bloom = Bloom::ZERO;
-                ReceiptEnvelope::Eip1559(r)
+                LuxReceipt::Ethereum(ReceiptEnvelope::Eip1559(r))
             }
             other => other,
         };
@@ -1788,9 +1818,12 @@ mod tests {
             ..Default::default()
         };
         let sig = sign(tx.signature_hash());
-        let env_tx = TxEnvelope::Legacy(tx.into_signed(sig));
+        let env_tx = LuxTx::Ethereum(TxEnvelope::Legacy(tx.into_signed(sig)));
         let done = apply(&mut world, &env, 0, &env_tx, who()).expect("applies");
-        assert!(matches!(done.receipt, ReceiptEnvelope::Legacy(_)));
+        assert!(matches!(
+            done.receipt,
+            LuxReceipt::Ethereum(ReceiptEnvelope::Legacy(_))
+        ));
         assert_eq!(world.balance(&TO), U256::from(5u64));
     }
 
@@ -1973,11 +2006,11 @@ mod tests {
                 ..Default::default()
             };
             let sig = sign(tx.signature_hash());
-            let tx = TxEnvelope::Legacy(tx.into_signed(sig));
+            let tx = LuxTx::Ethereum(TxEnvelope::Legacy(tx.into_signed(sig)));
             apply(world, &env, 0, &tx, who()).expect("applies").receipt
         };
-        let status = |r: &ReceiptEnvelope| match r {
-            ReceiptEnvelope::Legacy(r) => {
+        let status = |r: &LuxReceipt| match r {
+            LuxReceipt::Ethereum(ReceiptEnvelope::Legacy(r)) => {
                 let r: &Receipt = &r.receipt;
                 r.status.coerce_status()
             }
@@ -2241,5 +2274,230 @@ mod tests {
         )
         .expect("runs");
         assert!(world.get(&TO).is_none(), "kept");
+    }
+
+    #[test]
+    fn pq_mldsa65_and_slhdsa_transfer_deploy_and_call_execute_in_lux_evm() {
+        use crate::pq_tx::{PqSigScheme, TxPq, PQ_TX_TYPE};
+        use alloy_eips::eip2930::AccessList;
+        use ml_dsa::{Keypair as _, MlDsa65, Seed, SigningKey as MlDsaSigningKey};
+        use slh_dsa::{Sha2_128s, SigningKey as SlhDsaSigningKey};
+
+        let mldsa_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&Seed::from([0x71u8; 32]));
+        let mldsa_sender = crate::pq_tx::derive_pq_address(
+            PqSigScheme::MlDsa65,
+            mldsa_sk.verifying_key().encode().as_slice(),
+        );
+
+        let slh_sk = SlhDsaSigningKey::<Sha2_128s>::slh_keygen_internal(
+            &[0x81u8; 16],
+            &[0x82u8; 16],
+            &[0x83u8; 16],
+        );
+        let slh_sender = crate::pq_tx::derive_pq_address(
+            PqSigScheme::SlhDsaSha2_128s,
+            slh_sk.as_ref().to_bytes().as_slice(),
+        );
+
+        let rich = U256::from(10u64).pow(U256::from(21u64));
+        let g = genesis::Genesis {
+            alloc: vec![
+                (mldsa_sender, genesis::Alloc::funded(rich)),
+                (slh_sender, genesis::Alloc::funded(rich)),
+            ],
+            ..genesis::mainnet()
+        };
+        let parent = g.sealed();
+        let env = g
+            .env()
+            .next(&parent, 0, parent.header.timestamp + 60)
+            .expect("derives");
+        let mut world = g.world();
+
+        // Runtime bytecode: stores calldata[0..32] into slot 0 and returns it.
+        const RUNTIME: [u8; 15] = [
+            0x60, 0x00, 0x35, 0x80, 0x60, 0x00, 0x55, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00,
+            0xf3,
+        ];
+        let mut initcode = Vec::with_capacity(25);
+        initcode.push(0x6e); // PUSH15
+        initcode.extend_from_slice(&RUNTIME);
+        initcode.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x0f, 0x60, 0x11, 0xf3]);
+
+        // 1. ML-DSA-65 value transfer.
+        let tx_transfer = TxPq {
+            chain_id: env.chain_id,
+            nonce: 0,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 30_000_000_000,
+            gas_limit: 100_000,
+            to: Some(TO),
+            value: U256::from(5_000u64),
+            data: Bytes::new(),
+            access_list: AccessList::default(),
+            sig_scheme: PqSigScheme::MlDsa65,
+            public_key: Bytes::new(),
+        }
+        .sign_mldsa65(&mldsa_sk);
+
+        // 2. ML-DSA-65 contract deployment.
+        let tx_deploy = TxPq {
+            chain_id: env.chain_id,
+            nonce: 1,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 30_000_000_000,
+            gas_limit: 200_000,
+            to: None,
+            value: U256::ZERO,
+            data: Bytes::from(initcode),
+            access_list: AccessList::default(),
+            sig_scheme: PqSigScheme::MlDsa65,
+            public_key: Bytes::new(),
+        }
+        .sign_mldsa65(&mldsa_sk);
+        let deployed_addr = mldsa_sender.create(1);
+
+        // 3. SLH-DSA-SHA2-128s contract call writing 0x42 to storage slot 0.
+        let mut calldata = [0u8; 32];
+        calldata[31] = 0x42;
+        let tx_call = TxPq {
+            chain_id: env.chain_id,
+            nonce: 0,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 30_000_000_000,
+            gas_limit: 200_000,
+            to: Some(deployed_addr),
+            value: U256::ZERO,
+            data: Bytes::copy_from_slice(&calldata),
+            access_list: AccessList::default(),
+            sig_scheme: PqSigScheme::SlhDsaSha2_128s,
+            public_key: Bytes::new(),
+        }
+        .sign_slhdsa_sha2_128s(&slh_sk);
+
+        let txs = vec![
+            (
+                LuxTx::Pq(tx_transfer.clone()),
+                tx_transfer.verify_and_recover().expect("mldsa65 transfer"),
+            ),
+            (
+                LuxTx::Pq(tx_deploy.clone()),
+                tx_deploy.verify_and_recover().expect("mldsa65 deploy"),
+            ),
+            (
+                LuxTx::Pq(tx_call.clone()),
+                tx_call.verify_and_recover().expect("slhdsa call"),
+            ),
+        ];
+
+        let built = execute(&mut world, &parent, &env, txs).expect("PQ block executes");
+        assert_eq!(built.transactions.len(), 3);
+        assert_eq!(built.receipts.len(), 3);
+        for r in &built.receipts {
+            assert_eq!(r.tx_type_byte(), PQ_TX_TYPE);
+            assert!(r.as_receipt_with_bloom().receipt.status.coerce_status());
+        }
+        assert_eq!(world.balance(&TO), U256::from(5_000u64));
+        assert_eq!(world.nonce(&mldsa_sender), 2);
+        assert_eq!(world.nonce(&slh_sender), 1);
+        assert_eq!(
+            world.code(&deployed_addr).original_byte_slice(),
+            &RUNTIME[..]
+        );
+        assert_eq!(
+            world.storage(&deployed_addr, U256::ZERO),
+            U256::from(0x42u64)
+        );
+    }
+
+    #[test]
+    fn pq_only_timestamp_gates_classical_txs_and_optionally_ecrecover() {
+        use crate::pq_tx::{PqSigScheme, TxPq};
+        use alloy_eips::eip2930::AccessList;
+        use ml_dsa::{Keypair as _, MlDsa65, Seed, SigningKey as MlDsaSigningKey};
+
+        let mldsa_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&Seed::from([0x91u8; 32]));
+        let pq_sender = crate::pq_tx::derive_pq_address(
+            PqSigScheme::MlDsa65,
+            mldsa_sk.verifying_key().encode().as_slice(),
+        );
+        let rich = U256::from(10u64).pow(U256::from(21u64));
+        // Contract that CALLs precompile 0x01 (ecrecover) and returns the call success flag.
+        const CALL_ECRECOVER: [u8; 22] = [
+            0x60, 0x20, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x01, 0x5a, 0xf1,
+            0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let probe = address!("000000000000000000000000000000000000c0de");
+        let g = genesis::Genesis {
+            alloc: vec![
+                (who(), genesis::Alloc::funded(rich)),
+                (pq_sender, genesis::Alloc::funded(rich)),
+                (
+                    probe,
+                    genesis::Alloc::contract(U256::ZERO, 1, Bytes::from_static(&CALL_ECRECOVER)),
+                ),
+            ],
+            ..genesis::mainnet()
+        };
+        let parent = g.sealed();
+        let cutoff = parent.header.timestamp + 100;
+        let base_env = g.env().next(&parent, 0, cutoff - 1).expect("pre-cutoff env");
+        let make_pq = |nonce: u64, to: Address| {
+            let signed = TxPq {
+                chain_id: base_env.chain_id,
+                nonce,
+                max_priority_fee_per_gas: 1_000_000_000,
+                max_fee_per_gas: 30_000_000_000,
+                gas_limit: 100_000,
+                to: Some(to),
+                value: U256::from(10u64),
+                data: Bytes::new(),
+                access_list: AccessList::default(),
+                sig_scheme: PqSigScheme::MlDsa65,
+                public_key: Bytes::new(),
+            }
+            .sign_mldsa65(&mldsa_sk);
+            let sender = signed.verify_and_recover().expect("recovers");
+            (LuxTx::Pq(signed), sender)
+        };
+
+        // Pre-cutoff: both classical and PQ succeed.
+        let mut pre_env = base_env.clone();
+        pre_env.chain.pq_only_timestamp = Some(cutoff);
+        let (classic_tx, classic_sender) = send(0, pre_env.chain_id, U256::from(10u64));
+        let (pq_tx0, pq_from) = make_pq(0, TO);
+        let mut world = g.world();
+        apply(&mut world, &pre_env, 0, &classic_tx, classic_sender)
+            .expect("classical succeeds before pqOnlyTimestamp");
+        apply(&mut world, &pre_env, 21_000, &pq_tx0, pq_from)
+            .expect("PQ succeeds before pqOnlyTimestamp");
+
+        // At cutoff (disable_ecrecover = false): classical tx rejected, PQ tx succeeds, ecrecover still works.
+        let mut at_env = g.env().next(&parent, 0, cutoff).expect("at-cutoff env");
+        at_env.chain.pq_only_timestamp = Some(cutoff);
+        at_env.chain.disable_ecrecover = false;
+        let (classic_tx1, _) = send(1, at_env.chain_id, U256::from(10u64));
+        assert_eq!(
+            apply(&mut world.clone(), &at_env, 0, &classic_tx1, classic_sender).err(),
+            Some(Invalid::ClassicalDisabled)
+        );
+        let (pq_probe_compat, _) = make_pq(1, probe);
+        let compat_res =
+            apply(&mut world.clone(), &at_env, 0, &pq_probe_compat, pq_from).expect("PQ succeeds");
+        assert_eq!(
+            U256::from_be_slice(&compat_res.output),
+            U256::from(1u64),
+            "ecrecover remains callable when disable_ecrecover = false"
+        );
+
+        // At cutoff (disable_ecrecover = true): classical tx rejected AND ecrecover returns 0 (refused).
+        at_env.chain.disable_ecrecover = true;
+        let strict_res =
+            apply(&mut world, &at_env, 0, &pq_probe_compat, pq_from).expect("PQ succeeds");
+        assert_eq!(
+            U256::from_be_slice(&strict_res.output),
+            U256::ZERO,
+            "ecrecover is refused when disable_ecrecover = true at pqOnlyTimestamp"
+        );
     }
 }

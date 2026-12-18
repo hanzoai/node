@@ -45,9 +45,10 @@
 //! two differ only for a child less than `TargetBlockRate` after that parent;
 //! this crate is the second, and has no nil.
 
-use alloy_consensus::{Header, ReceiptEnvelope, Transaction as _, TxEnvelope};
+use alloy_consensus::Header;
 use alloy_primitives::{Address, Bytes, U256};
 
+use crate::pq_tx::{LuxReceipt, LuxTx};
 use crate::rules::Chain;
 
 /// Seconds of gas use the window tracks: `feewindow.WindowLen`.
@@ -348,8 +349,8 @@ pub fn extra(window: &Window, durango: bool) -> Bytes {
 pub fn covered(
     base_fee: u64,
     cost: u64,
-    transactions: &[TxEnvelope],
-    receipts: &[ReceiptEnvelope],
+    transactions: &[LuxTx],
+    receipts: &[LuxReceipt],
 ) -> Result<(), String> {
     if base_fee == 0 {
         return Err("a base fee of 0".into());

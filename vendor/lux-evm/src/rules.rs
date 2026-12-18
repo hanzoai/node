@@ -67,6 +67,17 @@ pub struct Chain {
     /// `CancunTime`: transient storage, MCOPY, EIP-6780 SELFDESTRUCT, the blob
     /// opcodes, and the blob and beacon-root header fields.
     pub cancun: Option<u64>,
+    /// `pqOnlyTimestamp`: when classical secp256k1 transactions are rejected
+    /// and only native EIP-2718 PQ typed transactions (`0x50`) may execute.
+    /// Before this timestamp (or when `None`), both classical and PQ
+    /// transactions are accepted so historical RLP blocks replay identically.
+    pub pq_only_timestamp: Option<u64>,
+    /// Optional gate to also disable the classical `ecrecover` (`0x01`)
+    /// precompile once `pq_only_timestamp` is active. Defaults to `false` so
+    /// existing contracts verifying off-chain ECDSA signatures remain
+    /// backward-compatible while secp256k1 transaction origin is strictly
+    /// blocked.
+    pub disable_ecrecover: bool,
 }
 
 impl Chain {
@@ -82,6 +93,8 @@ impl Chain {
             durango: Some(0),
             shanghai: Some(0),
             cancun: Some(0),
+            pq_only_timestamp: None,
+            disable_ecrecover: false,
         }
     }
 
@@ -99,17 +112,22 @@ impl Chain {
             durango: None,
             shanghai: None,
             cancun: None,
+            pq_only_timestamp: None,
+            disable_ecrecover: false,
         }
     }
 
     /// The rules in force at `time`.
     pub const fn at(&self, time: u64) -> Rules {
+        let pq_only = forked(self.pq_only_timestamp, time);
         Rules {
             evm: forked(self.evm, time),
             split: forked(self.split, time),
             durango: forked(self.durango, time),
             shanghai: forked(self.shanghai, time),
             cancun: forked(self.cancun, time),
+            pq_only,
+            disable_ecrecover: pq_only && self.disable_ecrecover,
         }
     }
 
@@ -151,6 +169,10 @@ pub struct Rules {
     pub shanghai: bool,
     /// Ethereum's Cancun.
     pub cancun: bool,
+    /// Classical secp256k1 transactions are disabled; only PQ `0x50` txs run.
+    pub pq_only: bool,
+    /// Classical `ecrecover` (`0x01`) precompile is disabled at this timestamp.
+    pub disable_ecrecover: bool,
 }
 
 impl Rules {
@@ -256,5 +278,28 @@ mod tests {
     #[test]
     fn a_zero_price_block_rewards_nothing() {
         assert_eq!(Chain::lux().at(0).reward(21_000, 0, 0), 0);
+    }
+
+    #[test]
+    fn pq_only_timestamp_activates_at_its_second_and_gates_ecrecover_when_configured() {
+        let c = Chain {
+            pq_only_timestamp: Some(1_000),
+            disable_ecrecover: false,
+            ..Chain::lux()
+        };
+        assert!(!c.at(999).pq_only);
+        assert!(!c.at(999).disable_ecrecover);
+        assert!(c.at(1_000).pq_only);
+        assert!(!c.at(1_000).disable_ecrecover);
+
+        let strict = Chain {
+            pq_only_timestamp: Some(1_000),
+            disable_ecrecover: true,
+            ..Chain::lux()
+        };
+        assert!(!strict.at(999).pq_only);
+        assert!(!strict.at(999).disable_ecrecover);
+        assert!(strict.at(1_000).pq_only);
+        assert!(strict.at(1_000).disable_ecrecover);
     }
 }
