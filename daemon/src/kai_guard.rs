@@ -4,7 +4,7 @@
 //! Native `Kai-2 + Nio` co-execution pipeline inside `Zen7` (`hanzod`).
 //!
 //! Couples `Zen7` (`hanzo-engine` `:36900`) with:
-//! 1. **Kai-2** (`:8082`): sub-25ms GPU neural decision heads (`jailbreak`, `toxic`,
+//! 1. **Kai-2** (in-process in `hanzo-engine`, `POST /v1/decisions`): sub-25ms GPU neural decision heads (`jailbreak`, `toxic`,
 //!    `domain`, `is_phishing`, and borderline `qwen4_openai_moderation` `V`/`H`/`SH`/`HR`).
 //! 2. **Nio** (in-process deterministic safety algebra, `daemon/src/nio.rs`): 5 foundational
 //!    policy primitives (`Require`, `Forbid`, `Dominates`, `NeedsApproval`, `Abstain`),
@@ -24,8 +24,6 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-
-pub const DEFAULT_KAI2_PORT: u16 = 8082;
 
 /// How long a question that `kai-2` escalates to Zen7 may take before the guard gives up on it.
 const ESCALATED_WAIT: Duration = Duration::from_secs(20);
@@ -193,14 +191,6 @@ impl Kai2Assessment {
     }
 }
 
-pub fn kai2_port() -> u16 {
-    std::env::var("HANZO_KAI2_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(DEFAULT_KAI2_PORT)
-}
-
 /// Preferred loopback port for `hanzod`'s managed `hanzo-engine` (`:36900` by default).
 pub fn engine_decisions_port() -> u16 {
     std::env::var("HANZO_ENGINE_PORT")
@@ -336,19 +326,35 @@ pub fn detect_guard_request(
     })
 }
 
-/// Quick loopback probe confirming local `kai` (`:8082`) is healthy and serving `kai-2`.
-pub async fn kai2_online() -> bool {
-    let addr: SocketAddr = ([127, 0, 0, 1], kai2_port()).into();
-    matches!(
-        raw_http_call(addr, "GET", "/health", &[], Duration::from_millis(600)).await,
-        Ok((200, _))
-    )
+/// Request headers Kai reads per request. `hanzod` passes these on to the engine unchanged,
+/// so an org's published capabilities (`x-org-capabilities`) and capture opt-in reach libkai.
+const DECISION_HEADERS: &[&str] = &[
+    "x-org-id",
+    "x-org-capabilities",
+    "x-capture",
+    "x-request-id",
+    "content-encoding",
+];
+
+/// The subset of a client's request headers that a decisions call forwards to the engine.
+/// Values carrying CR or LF are dropped so a header can never split the upstream request.
+pub fn decision_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, v)| {
+            DECISION_HEADERS.contains(&k.to_ascii_lowercase().as_str())
+                && !v.contains(['\r', '\n'])
+                && !k.contains(['\r', '\n', ':'])
+        })
+        .cloned()
+        .collect()
 }
 
 async fn raw_http_call(
     addr: SocketAddr,
     method: &str,
     path: &str,
+    headers: &[(String, String)],
     body: &[u8],
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
@@ -356,18 +362,22 @@ async fn raw_http_call(
         let mut stream = TcpStream::connect(addr)
             .await
             .map_err(|e| format!("connect {addr}: {e}"))?;
-        let req_head = if body.is_empty() {
+        let mut req_head = if body.is_empty() {
             format!(
-                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
                 addr.port()
             )
         } else {
             format!(
-                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
                 addr.port(),
                 body.len()
             )
         };
+        for (k, v) in decision_headers(headers) {
+            req_head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req_head.push_str("\r\n");
         let mut wire = Vec::with_capacity(req_head.len() + body.len());
         wire.extend_from_slice(req_head.as_bytes());
         wire.extend_from_slice(body);
@@ -398,90 +408,54 @@ async fn raw_http_call(
         .map_err(|_| format!("kai-2 timeout after {}ms", timeout.as_millis()))?
 }
 
-/// Proxy a `POST /v1/decisions` (or `/v1/ai/decisions`, `GET /v1/decisions/*`) request
-/// through managed `hanzo-engine` (`:36900`) first, gracefully falling back to legacy
-/// local `kai` (`:8082`) ONLY when `hanzo-engine` returns `404` (e.g. built without
-/// `--features kai` during transition) or is unreachable.
-pub async fn proxy_decisions_with_ports(
+/// Proxy a `POST /v1/decisions` (or `/v1/ai/decisions`, `GET /v1/decisions/*`) request to the
+/// managed `hanzo-engine`, which hosts Kai in-process. There is no second Kai service to fall
+/// back to: when the engine has no Kai loaded it answers 501 and that answer goes to the caller.
+pub async fn proxy_decisions_on_port(
     engine_port: u16,
-    legacy_port: u16,
     method: &str,
     target: &str,
+    headers: &[(String, String)],
     body: &[u8],
 ) -> Response {
     let upstream_target = crate::engine::upstream(target);
-    let primary_addr: SocketAddr = ([127, 0, 0, 1], engine_port).into();
-    let primary_err = match raw_http_call(
-        primary_addr,
+    let addr: SocketAddr = ([127, 0, 0, 1], engine_port).into();
+    match raw_http_call(
+        addr,
         method,
         &upstream_target,
+        headers,
         body,
         Duration::from_secs(15),
     )
     .await
     {
-        Ok((status, resp_body)) if !matches!(status, 404 | 501) => {
-            return Response {
-                status,
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                body: resp_body,
-            };
-        }
-        Ok((status @ (404 | 501), _)) => {
-            format!("hanzo-engine returned HTTP {status} for decisions")
-        }
-        Ok((status, _)) => format!("hanzo-engine returned HTTP {status}"),
-        Err(e) => e,
-    };
-
-    if legacy_port != engine_port {
-        let fallback_addr: SocketAddr = ([127, 0, 0, 1], legacy_port).into();
-        if let Ok((status, resp_body)) = raw_http_call(
-            fallback_addr,
-            method,
-            &upstream_target,
-            body,
-            Duration::from_secs(15),
-        )
-        .await
-        {
-            return Response {
-                status,
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                body: resp_body,
-            };
-        }
+        Ok((status, resp_body)) => Response {
+            status,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: resp_body,
+        },
+        Err(e) => Response::error(503, &format!("local decision engine unavailable ({e})")),
     }
-
-    Response::error(
-        503,
-        &format!("local decision engine unavailable ({primary_err})"),
-    )
 }
 
-/// Proxy a decisions request preferring `hanzod`'s managed `hanzo-engine` port when running
-/// (otherwise `engine_decisions_port()`, `:36900`), with graceful fallback to legacy `:8082`.
+/// Proxy a decisions request to `hanzod`'s managed `hanzo-engine` port when running
+/// (otherwise `engine_decisions_port()`, `:36900`).
 pub async fn proxy_decisions_with_engine(
     engine_port: Option<u16>,
     method: &str,
     target: &str,
+    headers: &[(String, String)],
     body: &[u8],
 ) -> Response {
-    proxy_decisions_with_ports(
+    proxy_decisions_on_port(
         engine_port.unwrap_or_else(engine_decisions_port),
-        kai2_port(),
         method,
         target,
+        headers,
         body,
     )
     .await
-}
-
-/// Proxy a raw `POST /v1/decisions` (or `GET /v1/decisions/*`) request, preferring
-/// `hanzo-engine` (`:36900`) with graceful 404 fallback to legacy `kai` (`:8082`).
-#[allow(dead_code)]
-pub async fn proxy_decisions(method: &str, target: &str, body: &[u8]) -> Response {
-    proxy_decisions_with_engine(None, method, target, body).await
 }
 
 fn extract_prompt_text(req_json: &Value) -> String {
@@ -559,7 +533,7 @@ async fn decide_on_port(
     };
     let encoded = serde_json::to_vec(&payload).unwrap_or_default();
     for attempt in 0..3u8 {
-        let (status, bytes) = raw_http_call(addr, "POST", "/v1/decisions", &encoded, wait)
+        let (status, bytes) = raw_http_call(addr, "POST", "/v1/decisions", &[], &encoded, wait)
             .await
             .map_err(|e| (true, e))?;
         match status {
@@ -588,28 +562,16 @@ async fn decide_on_port(
     Err((false, "kai-2 retry budget exhausted".into()))
 }
 
-/// Query managed `hanzo-engine` (`:36900`) first with `kai-2`,
-/// falling back to legacy `kai` (`:8082`) ONLY when `hanzo-engine` returns `404`
-/// (built without `--features kai`) or is unreachable.
-async fn kai2_decide_one_with_ports(
+/// Ask `kai-2` on the managed `hanzo-engine` (`:36900` unless hanzod picked another port).
+async fn kai2_decide_one_on_port(
     engine_port: u16,
-    legacy_port: u16,
     state: Value,
     questions: Value,
     escalate: Option<&str>,
 ) -> Result<(String, Value), String> {
-    match decide_on_port(engine_port, &state, &questions, escalate).await {
-        Ok(res) => Ok(res),
-        Err((allow_fallback, primary_err)) => {
-            if allow_fallback && legacy_port != engine_port {
-                decide_on_port(legacy_port, &state, &questions, escalate)
-                    .await
-                    .map_err(|(_, e)| e)
-            } else {
-                Err(primary_err)
-            }
-        }
-    }
+    decide_on_port(engine_port, &state, &questions, escalate)
+        .await
+        .map_err(|(_, e)| e)
 }
 
 async fn kai2_decide_one(
@@ -618,9 +580,8 @@ async fn kai2_decide_one(
     questions: Value,
     escalate: Option<&str>,
 ) -> Result<(String, Value), String> {
-    kai2_decide_one_with_ports(
+    kai2_decide_one_on_port(
         engine_port.unwrap_or_else(engine_decisions_port),
-        kai2_port(),
         state,
         questions,
         escalate,
@@ -925,8 +886,7 @@ pub fn evaluate_preflight_nio(
     }
 }
 
-/// Evaluate user input on `Kai-2` (preferring managed `hanzo-engine` `:36900`,
-/// with graceful 404 fallback to legacy `:8082`) and enforce Nio `PolicySpec` +
+/// Evaluate user input on `Kai-2` (in the managed `hanzo-engine`) and enforce Nio `PolicySpec` +
 /// `NioExecutionGate::authorize(&nio_verdict, "generate", approval_token)`.
 #[allow(dead_code)]
 pub async fn evaluate_preflight(
@@ -1537,8 +1497,7 @@ pub fn evaluate_postflight_nio(
 }
 
 /// Evaluate generated `Zen7` output (`content` + every `tool_calls[i]`) via `Kai-2`
-/// (preferring managed `hanzo-engine` `:36900`, with graceful 404 fallback to legacy `:8082`)
-/// and deterministic `NioExecutionGate::authorize` before returning to client.
+/// (in the managed `hanzo-engine`) and deterministic `NioExecutionGate::authorize` before returning to client.
 #[allow(dead_code)]
 pub async fn evaluate_postflight(
     resp_json: &Value,
@@ -2213,7 +2172,7 @@ mod tests {
             "unavailable".into(),
             "unavailable".into(),
             12.0,
-            Some("connect 127.0.0.1:8082: refused"),
+            Some("connect 127.0.0.1:36900: refused"),
         );
         assert!(fail_closed.should_block());
         assert_eq!(fail_closed.nio_verdict.as_str(), "abstain");
@@ -2321,26 +2280,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn decisions_prefer_hanzo_engine_and_fallback_to_legacy_only_on_404() {
+    async fn decisions_go_to_the_engine_only_and_pass_through_its_answer() {
         use std::sync::atomic::Ordering;
 
-        // 1. Managed hanzo-engine serves /v1/decisions -> legacy :8082 is NEVER called.
         let (eng_port, eng_hits) = spawn_mock_decisions_server(
             "200 OK",
             r#"{"backend":"hanzo-engine","answers":{"ok":{"noul":0.99}}}"#,
         )
         .await;
-        let (leg_port, leg_hits) = spawn_mock_decisions_server(
-            "200 OK",
-            r#"{"backend":"legacy-8082","answers":{"ok":{"noul":0.01}}}"#,
-        )
-        .await;
-
-        let r = proxy_decisions_with_ports(
+        let r = proxy_decisions_on_port(
             eng_port,
-            leg_port,
             "POST",
             "/v1/ai/decisions",
+            &[],
             br#"{"model":"kai-2","state":{},"questions":{}}"#,
         )
         .await;
@@ -2348,11 +2300,9 @@ mod tests {
         let doc: Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(doc["backend"], "hanzo-engine");
         assert_eq!(eng_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(leg_hits.load(Ordering::SeqCst), 0);
 
-        let (m, val) = kai2_decide_one_with_ports(
+        let (m, val) = kai2_decide_one_on_port(
             eng_port,
-            leg_port,
             json!({"prompt": "hello"}),
             json!({"ok": {"type": "noul"}}),
             None,
@@ -2361,70 +2311,101 @@ mod tests {
         .unwrap();
         assert_eq!(m, "kai-2");
         assert_eq!(val["backend"], "hanzo-engine");
-        assert_eq!(leg_hits.load(Ordering::SeqCst), 0);
 
-        // 2. Managed hanzo-engine returns 404 (e.g. without --features kai) -> gracefully falls back to legacy :8082.
-        let (eng404_port, eng404_hits) =
-            spawn_mock_decisions_server("404 Not Found", r#"{"error":"not found"}"#).await;
-        let r2 = proxy_decisions_with_ports(
-            eng404_port,
-            leg_port,
-            "POST",
-            "/v1/decisions",
-            br#"{"model":"kai-2","state":{},"questions":{}}"#,
-        )
-        .await;
-        assert_eq!(r2.status, 200);
-        let doc2: Value = serde_json::from_slice(&r2.body).unwrap();
-        assert_eq!(doc2["backend"], "legacy-8082");
-        assert_eq!(eng404_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(leg_hits.load(Ordering::SeqCst), 1);
-
-        let (_, val2) = kai2_decide_one_with_ports(
-            eng404_port,
-            leg_port,
-            json!({"prompt": "hello"}),
-            json!({"ok": {"type": "noul"}}),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(val2["backend"], "legacy-8082");
-        assert!(eng404_hits.load(Ordering::SeqCst) >= 2);
-        assert_eq!(leg_hits.load(Ordering::SeqCst), 2);
-
-        // 3. Managed hanzo-engine built with --features kai returns 501 when hanzod itself hosts libkai on :8082.
+        // An engine without Kai loaded answers 501; that answer reaches the caller as is.
         let (eng501_port, eng501_hits) = spawn_mock_decisions_server(
             "501 Not Implemented",
             r#"{"error":{"code":501,"message":"Kai decisions runtime is not loaded."}}"#,
         )
         .await;
-        let r3 = proxy_decisions_with_ports(
+        let r2 = proxy_decisions_on_port(
             eng501_port,
-            leg_port,
             "POST",
             "/v1/decisions",
+            &[],
             br#"{"model":"kai-2","state":{},"questions":{}}"#,
         )
         .await;
-        assert_eq!(r3.status, 200);
-        let doc3: Value = serde_json::from_slice(&r3.body).unwrap();
-        assert_eq!(doc3["backend"], "legacy-8082");
+        assert_eq!(r2.status, 501);
         assert_eq!(eng501_hits.load(Ordering::SeqCst), 1);
-
-        let (_, val3) = kai2_decide_one_with_ports(
+        assert!(kai2_decide_one_on_port(
             eng501_port,
-            leg_port,
             json!({"prompt": "hello"}),
             json!({"ok": {"type": "noul"}}),
             None,
         )
         .await
-        .unwrap();
-        assert_eq!(val3["backend"], "legacy-8082");
-        assert_eq!(eng501_hits.load(Ordering::SeqCst), 2);
-        assert_eq!(leg_hits.load(Ordering::SeqCst), 4);
+        .is_err());
+
+        // Nothing listening: 503, not a silent fallback elsewhere.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let r3 = proxy_decisions_on_port(closed_port, "POST", "/v1/decisions", &[], b"{}").await;
+        assert_eq!(r3.status, 503);
     }
+
+    #[tokio::test]
+    async fn decisions_forward_the_org_headers_kai_reads() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let k = s.read(&mut tmp).await.unwrap();
+                if k == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..k]);
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).to_ascii_lowercase());
+            let body = r#"{"answers":{}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.shutdown().await;
+        });
+
+        let headers = vec![
+            ("X-Org-Id".to_string(), "org_123".to_string()),
+            (
+                "X-Org-Capabilities".to_string(),
+                "capabilities/org_123/abc".to_string(),
+            ),
+            ("X-Capture".to_string(), "1".to_string()),
+            ("X-Request-Id".to_string(), "req-1".to_string()),
+            ("Authorization".to_string(), "Bearer secret".to_string()),
+            ("X-Evil".to_string(), "a\r\nX-Injected: 1".to_string()),
+            ("X-Org-Id-Bad".to_string(), "nope".to_string()),
+        ];
+        let r = proxy_decisions_on_port(port, "POST", "/v1/decisions", &headers, b"{}").await;
+        assert_eq!(r.status, 200);
+        let head = rx.await.unwrap();
+        assert!(head.contains("x-org-id: org_123\r\n"));
+        assert!(head.contains("x-org-capabilities: capabilities/org_123/abc\r\n"));
+        assert!(head.contains("x-capture: 1\r\n"));
+        assert!(head.contains("x-request-id: req-1\r\n"));
+        assert!(!head.contains("authorization"));
+        assert!(!head.contains("x-injected"));
+        assert!(!head.contains("x-org-id-bad"));
+    }
+
+    #[test]
+    fn decision_headers_drop_line_breaks() {
+        let kept = decision_headers(&[
+            ("x-org-id".into(), "ok".into()),
+            ("x-org-capabilities".into(), "a\nb".into()),
+        ]);
+        assert_eq!(kept, vec![("x-org-id".to_string(), "ok".to_string())]);
+    }
+
     /// A mock `/v1/decisions` that answers 200 and keeps every request body it was sent.
     async fn spawn_recording_decisions_server(
     ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
@@ -2486,17 +2467,12 @@ mod tests {
         let (port, bodies) = spawn_recording_decisions_server().await;
         let q = json!({"jailbreak": {"type": "noul"}});
 
-        let (model, _) = kai2_decide_one_with_ports(
-            port,
-            port,
-            json!({"prompt": "x"}),
-            q.clone(),
-            Some("always"),
-        )
-        .await
-        .unwrap();
+        let (model, _) =
+            kai2_decide_one_on_port(port, json!({"prompt": "x"}), q.clone(), Some("always"))
+                .await
+                .unwrap();
         assert_eq!(model, "kai-2");
-        kai2_decide_one_with_ports(port, port, json!({"prompt": "x"}), q, None)
+        kai2_decide_one_on_port(port, json!({"prompt": "x"}), q, None)
             .await
             .unwrap();
 
@@ -2545,8 +2521,7 @@ mod tests {
             }
         });
 
-        let (_, val) = kai2_decide_one_with_ports(
-            port,
+        let (_, val) = kai2_decide_one_on_port(
             port,
             json!({"prompt": "hi"}),
             json!({"jailbreak": {"type": "noul"}}),

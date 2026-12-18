@@ -839,6 +839,17 @@ impl Engine {
                 "HANZO_INFRA_RESERVE_MIB",
                 "HANZO_MAX_CONCURRENT_LARGE_MODELS",
                 "IGPU_MEMORY_FRACTION",
+                // Kai runs inside the engine, next to Zen7; these configure it there.
+                "HANZO_KAI_LIB",
+                "HANZO_KAI_MODELS",
+                "HANZO_KAI_MODELS_DIR",
+                "HANZO_KAI_DEVICE",
+                "HANZO_KAI_QUEUE",
+                "HANZO_KAI_DEADLINE_MS",
+                "HANZO_KAI_REACH",
+                "KAI_CAPABILITIES",
+                "HANZO_ZEN7_URL",
+                "HANZO_ZEN7_MODEL",
             ]
             .iter()
             .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
@@ -1737,8 +1748,8 @@ impl Engine {
                                     "created": 0,
                                     "owned_by": "hanzo",
                                     "title": local_models::derive_title(&id),
-                                    "format": "gguf",
-                                    "model_type": "llm",
+                                    "format": if is_kai_decision_model(&id) { "safetensors" } else { "gguf" },
+                                    "model_type": if is_kai_decision_model(&id) { "decision" } else { "llm" },
                                     "size_bytes": 0,
                                     "source": "runtime:hanzo-engine",
                                     "runtime": "hanzo-engine",
@@ -1802,27 +1813,6 @@ impl Engine {
 
         // The guarded aliases (zen7+kai2, zen7+kai+nio, zen7-safe) route to the one zen7
         // engine and are resolved per request; they are not weights, so they are not listed.
-        if crate::kai_guard::kai2_online().await {
-            if !seen.contains("kai-2") {
-                seen.insert("kai-2".into());
-                data.push(json!({
-                    "id": "kai-2",
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": "hanzo",
-                    "title": "Kai 2.0 (UltraBERT-380M 32K Decision & Safety Engine)",
-                    "repo": "hanzoai/kai-2.0",
-                    "format": "safetensors",
-                    "model_type": "decision",
-                    "size_bytes": 0,
-                    "source": "runtime:kai",
-                    "runtime": "kai",
-                    "is_drafter": false,
-                    "loaded": true,
-                }));
-            }
-        }
-
         data
     }
 
@@ -2546,8 +2536,8 @@ impl Engine {
         }
 
         // Decision routes (`/v1/decisions`, `/v1/ai/decisions`, `/v1/engine/decisions`):
-        // route to managed `hanzo-engine` (:36900) first (without rewriting decision
-        // model names to the active LLM), with graceful 404 fallback to legacy `:8082`.
+        // go to the managed `hanzo-engine`, which hosts Kai in-process (decision model names
+        // are not rewritten to the active LLM). The org headers Kai reads go with them.
         if is_decisions_path(&path)
             || sub.is_some_and(|s| s == "/decisions" || s.starts_with("/decisions/"))
         {
@@ -2556,6 +2546,7 @@ impl Engine {
                 self.port(),
                 &req.method,
                 &target,
+                &req.headers,
                 &req.body,
             )
             .await;
@@ -2738,6 +2729,15 @@ pub fn top_level_aliases(engine: &Arc<Engine>) -> Vec<Arc<dyn Subsystem>> {
 /// Rewrite canonical `/v1/ai/<rest>` (and Wave-1 transitional alias `/v1/engine/<rest>`)
 /// to the upstream engine's `/v1/<rest>` (or `/health` for `/health`);
 /// top-level `/v1/<rest>` stays `/v1/<rest>`.
+/// Kai decision models (`kai`, `kai-1`, `kai-2`, `zkai-2`, ...) that `hanzo-engine` serves
+/// in-process next to Zen7 and lists in its own `/v1/models`.
+fn is_kai_decision_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    ["kai", "zkai"]
+        .iter()
+        .any(|p| id == *p || id.strip_prefix(p).is_some_and(|r| r.starts_with('-')))
+}
+
 pub fn upstream(target: &str) -> String {
     let rest = target
         .strip_prefix("/v1/ai")
@@ -3303,6 +3303,16 @@ fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kai_decision_models_are_listed_as_decisions() {
+        for id in ["kai", "kai-1", "kai-2", "zkai-2", "KAI-2"] {
+            assert!(super::is_kai_decision_model(id), "{id}");
+        }
+        for id in ["kaiju-7b", "zen7", "zkai", "kai2"] {
+            assert_eq!(super::is_kai_decision_model(id), id == "zkai", "{id}");
+        }
+    }
+
     use super::*;
 
     #[test]

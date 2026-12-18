@@ -24,7 +24,6 @@ mod gen_runner;
 mod ha;
 mod http;
 mod inventory;
-mod kai;
 mod kai_guard;
 mod ledger;
 mod lifecycle;
