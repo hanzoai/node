@@ -49,6 +49,7 @@ pub mod poai;
 pub mod precompile;
 pub mod root;
 pub mod rules;
+pub mod slhdsa;
 pub mod state;
 pub mod trie;
 pub mod xwing;

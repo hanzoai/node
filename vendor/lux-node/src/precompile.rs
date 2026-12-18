@@ -111,6 +111,19 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ("zkConfig", "0x0900000000000000000000000000000000000000"),
 ];
 
+/// The three pure NIST post-quantum cryptographic precompiles (FIPS 203 ML-KEM,
+/// FIPS 204 ML-DSA, FIPS 205 SLH-DSA) included in the strict-PQ precompile
+/// upgrade schedule.
+///
+/// Hybrid X-Wing (`xwingConfig`, classical X25519 + ML-KEM-768) is explicitly
+/// excluded from strict-PQ schedules, and Proof-of-AI (`aiMiningConfig`) is
+/// managed on its own separate upgrade track.
+pub const STRICT_PQ: &[(&str, &str)] = &[
+    ("mlkemConfig", "0x0000000000000000000000000000000000012201"),
+    ("mldsaConfig", "0x0000000000000000000000000000000000012202"),
+    ("slhdsaConfig", "0x0000000000000000000000000000000000012203"),
+];
+
 /// The address a config key names, if luxd registers one.
 pub fn address_of(key: &str) -> Option<Address> {
     REGISTRY.iter().find(|(k, _)| *k == key).map(|(_, a)| parse(a))
