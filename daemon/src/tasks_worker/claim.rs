@@ -458,6 +458,9 @@ impl TasksWorker {
         self.bridge_running_schedule_workflows(token).await;
 
         let queues = self.claim_queues();
+        // Try the same queues, serially, on one connection for this wake.
+        // Don't keep a socket or credential across jobs or configuration changes.
+        let transport = claim_transport();
         let mut claimed: Option<ClaimedActivity> = None;
         for (idx, q) in queues.iter().enumerate() {
             let wait = if idx + 1 == queues.len() {
@@ -469,8 +472,9 @@ impl TasksWorker {
             let tok = token.to_string();
             let wid = cfg.worker_id.clone();
             let q_name = q.clone();
+            let client = transport.clone();
             let got = tokio::task::spawn_blocking(move || {
-                claim_one(&api, &tok, &q_name, &wid, CLAIM_LEASE_SECS, wait)
+                claim_one(&client, &api, &tok, &q_name, &wid, CLAIM_LEASE_SECS, wait)
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -483,6 +487,7 @@ impl TasksWorker {
             }
         }
 
+        drop(transport);
         let Some(mut act) = claimed else {
             return Ok(false);
         };
@@ -1086,7 +1091,12 @@ pub(super) fn http_json_post(
     }
 }
 
+fn claim_transport() -> ureq::Agent {
+    ureq::AgentBuilder::new().redirects(0).max_idle_connections(1).build()
+}
+
 fn claim_one(
+    transport: &ureq::Agent,
     api: &str,
     token: &str,
     queue: &str,
@@ -1101,7 +1111,7 @@ fn claim_one(
         "leaseSeconds": lease_secs,
         "waitSeconds": wait_secs,
     });
-    match ureq::post(&url)
+    match transport.post(&url)
         .timeout(Duration::from_secs(wait_secs + 10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
@@ -1113,6 +1123,9 @@ fn claim_one(
                     .and_then(|v| v.parse::<u64>().ok())
                     .filter(|ms| *ms > 0)
                     .map(Duration::from_millis);
+                // ureq 2 returns even a zero-length 204 to the pool only
+                // when the response is turned into a reader.
+                drop(resp.into_reader());
                 return Ok((None, due));
             }
             let act: ClaimedActivity =
@@ -1127,6 +1140,10 @@ fn claim_one(
         Err(e) => Err(format!("claim {queue}: {e}")),
     }
 }
+
+#[cfg(test)]
+#[path = "claim_transport_test.rs"]
+mod claim_transport_test;
 
 /// A workflow or run id as the engine mints them: short, no path syntax.
 pub(crate) fn safe_id(v: &str) -> bool {
