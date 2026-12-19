@@ -155,6 +155,14 @@ Run it as a dedicated unprivileged user (e.g. `hanzo-jobs`), outside systemd, ni
 - `HANZO_RESEARCH_ALLOW_WORKSPACE=1` (jobs run on the host: GPU jobs need it) and `HANZO_WORKER_ID` unset.
 The worker holds the GPU lock for the length of each job; the embedded worker defers while it is held.
 
+A research run's `id` is its idempotency key (`POST /v1/research/runs`; the worker sends `task_<activity>`
+for attempt 1 and `attempt_<sha256(activity\0run)>_<n>` after). The same id and request returns the stored
+run and executes nothing; the same id with another request, or with a run still going, is 409. A request
+without an id gets `run_<nanos>_<pid>_<seq>`. The worker claims nothing while storage admission (I/O PSI or
+free space), a headroom floor, or an active dev or research run holds it; `GET /v1/node/worker` reports
+`busy_reason`. A claimed job that does not declare `required_backend: CPU` or `cpu_only` is GPU work and is
+released and offered again while utilisation is above `max_gpu_util_pct` or the GPU lock is held.
+
 ## Schedulable capacity (`/v1/node/capacity`)
 
 `node.capacity` in `hanzod.json` (`daemon/src/capacity.rs`) says how much of the machine the
