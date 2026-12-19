@@ -30,6 +30,7 @@ SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src"
 export CARGO_INCREMENTAL=0
 
+export HANZO_NODE_REVISION="$(git rev-parse HEAD)"
 cargo build --release --locked -p hanzod --bin hanzod -p hanzo-chain --bin hanzo-chain
 
 ver=$(./target/release/hanzod --version 2>&1)
