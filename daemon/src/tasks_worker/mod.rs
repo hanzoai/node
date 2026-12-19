@@ -77,6 +77,9 @@ pub struct WorkerConfig {
     pub cloud_api: String,
     pub worker_id: String,
     pub when_idle_only: bool,
+    /// Take only work addressed to this machine. Off, the worker also polls
+    /// `queue:any` and the shared `gpu-jobs` lane, where anyone in the org may leave
+    /// work. On unless `tasks_worker.targeted_only` is false.
     pub targeted_only: bool,
     pub max_gpu_util_pct: f64,
     pub probe_gpu_util: bool,
@@ -116,6 +119,13 @@ pub struct WorkerConfig {
     /// in `hanzod.json`; on unless set to false.
     #[serde(default = "default_true")]
     pub owner_runs: bool,
+    /// Run a claimed job that cloud did not stamp as submitted by the person this
+    /// machine is signed in as. Off, such a job is released for another machine and
+    /// never run here: a job for this machine is the owner's, or the owner said
+    /// otherwise. A fleet machine that serves the org turns it on.
+    /// `tasks_worker.accept_others` in `hanzod.json`.
+    #[serde(default)]
+    pub accept_others: bool,
 }
 
 fn default_true() -> bool {
@@ -129,6 +139,7 @@ pub struct WorkerConfigPatch {
     pub worker_id: Option<String>,
     pub when_idle_only: Option<bool>,
     pub targeted_only: Option<bool>,
+    pub accept_others: Option<bool>,
     pub max_gpu_util_pct: Option<f64>,
     pub max_job_memory_gb: Option<Option<u64>>,
     pub min_free_memory_gb: Option<u64>,
@@ -180,9 +191,16 @@ pub struct TasksWorker {
     deadlines: reactive::Deadlines,
     pub(super) stopped: AtomicBool,
     token_override: Mutex<Option<String>>,
+    /// Who this machine is signed in as, asked at each job: the person whose jobs it runs.
+    owner: fn() -> Option<String>,
     cached_cli_token: Mutex<Option<(String, i64)>>,
     gpu_lock_path: PathBuf,
     gpu_util_cache: Mutex<Option<(Instant, Option<f64>)>>,
+}
+
+/// The sub of the identity this machine is signed in as, if any.
+fn signed_in() -> Option<String> {
+    crate::me::owner().map(|o| o.sub)
 }
 
 pub(crate) fn sanitize_org_slug(raw: &str) -> Option<String> {
@@ -244,10 +262,7 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
         .get("when_idle_only")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let targeted_only = tw
-        .get("targeted_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let targeted_only = targeted_by_default(&tw);
     let max_gpu_util_pct = tw
         .get("max_gpu_util_pct")
         .and_then(Value::as_f64)
@@ -289,7 +304,20 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
             .unwrap_or_default(),
         force_busy_reason: None,
         owner_runs: tw.get("owner_runs").and_then(Value::as_bool).unwrap_or(true),
+        accept_others: accepts_others(&tw),
     }
+}
+
+/// Whether the machine takes only work addressed to it: unless the file says
+/// otherwise it does, so a new machine does not poll the lane every member of the org
+/// can leave work on.
+pub(crate) fn targeted_by_default(tw: &Value) -> bool {
+    tw.get("targeted_only").and_then(Value::as_bool).unwrap_or(true)
+}
+
+/// Whether the machine runs work its owner did not send: only when the file says so.
+pub(crate) fn accepts_others(tw: &Value) -> bool {
+    tw.get("accept_others").and_then(Value::as_bool).unwrap_or(false)
 }
 
 impl TasksWorker {
@@ -330,6 +358,7 @@ impl TasksWorker {
             deadlines: reactive::Deadlines::default(),
             stopped: AtomicBool::new(false),
             token_override: Mutex::new(None),
+            owner: signed_in,
             cached_cli_token: Mutex::new(None),
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
@@ -368,6 +397,7 @@ impl TasksWorker {
             deadlines: reactive::Deadlines::default(),
             stopped: AtomicBool::new(false),
             token_override: Mutex::new(Some(token.to_string())),
+            owner: || Some("sub-test-owner".to_string()),
             cached_cli_token: Mutex::new(None),
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
@@ -785,6 +815,7 @@ impl TasksWorker {
             "gpu_util_pct": st.gpu_util_pct,
             "when_idle_only": cfg.when_idle_only,
             "targeted_only": cfg.targeted_only,
+            "accept_others": cfg.accept_others,
             "max_gpu_util_pct": cfg.max_gpu_util_pct,
             "max_job_memory_gb": cfg.max_job_memory_gb,
             "min_free_memory_gb": cfg.min_free_memory_gb,
@@ -840,6 +871,9 @@ impl TasksWorker {
             }
             if let Some(targeted) = patch.targeted_only {
                 cfg.targeted_only = targeted;
+            }
+            if let Some(others) = patch.accept_others {
+                cfg.accept_others = others;
             }
             if let Some(m) = patch.p1_reserve_gb {
                 cfg.p1_reserve_gb = m;
@@ -994,6 +1028,7 @@ fn persist_worker_config(cfg: &WorkerConfig) -> std::io::Result<()> {
             ("worker_id", json!(cfg.worker_id)),
             ("when_idle_only", json!(cfg.when_idle_only)),
             ("targeted_only", json!(cfg.targeted_only)),
+            ("accept_others", json!(cfg.accept_others)),
             ("max_gpu_util_pct", json!(cfg.max_gpu_util_pct)),
             ("org", json!(cfg.org)),
         ],
