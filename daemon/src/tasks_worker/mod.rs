@@ -617,7 +617,8 @@ impl TasksWorker {
         }
         let has_cuda = self.hw.backends.iter().any(|b| b == "CUDA");
         let has_rocm = self.hw.backends.iter().any(|b| b == "ROCM");
-        if !has_cuda && !has_rocm {
+        let has_metal = cfg!(target_os = "macos") && self.hw.backends.iter().any(|b| b == "METAL");
+        if !has_cuda && !has_rocm && !has_metal {
             return None;
         }
         if let Some((at, cached)) = *self.gpu_util_cache.lock().unwrap() {
@@ -644,8 +645,23 @@ impl TasksWorker {
                     .filter_map(|l| l.trim().parse::<f64>().ok())
                     .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |m| m.max(v))))
             })
-        } else {
+        } else if has_rocm {
             hardware::read_rocm_gpu_busy_pct()
+        } else {
+            let out = tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::proc::bg_tokio_cmd("/usr/sbin/ioreg")
+                    .args(["-r", "-c", "IOAccelerator", "-d", "1", "-l", "-w", "0"])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)?;
+            if !out.status.success() {
+                return None;
+            }
+            hardware::metal_busy_pct(&String::from_utf8_lossy(&out.stdout))
         };
         *self.gpu_util_cache.lock().unwrap() = Some((Instant::now(), parsed));
         parsed

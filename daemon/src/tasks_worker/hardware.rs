@@ -546,6 +546,50 @@ fn probe_rocminfo_gpu() -> (Option<String>, Option<String>) {
     (None, None)
 }
 
+/// Read only aggregate device occupancy. Renderer/tiler percentages are not
+/// substitutes and an unavailable sample must never become "idle".
+pub(super) fn metal_busy_pct(text: &str) -> Option<f64> {
+    let mut peak: Option<f64> = None;
+    for stats in text
+        .lines()
+        .filter(|s| s.contains("\"PerformanceStatistics\""))
+    {
+        let (_, tail) = stats.split_once("\"Device Utilization %\"")?;
+        let number = tail
+            .trim_start()
+            .strip_prefix('=')?
+            .split([',', '}'])
+            .next()?
+            .trim();
+        let value: f64 = number.parse().ok()?;
+        if !(0.0..=100.0).contains(&value) {
+            return None;
+        }
+        peak = Some(value.max(peak.unwrap_or(value)));
+    }
+    peak
+}
+
+#[test]
+fn metal_utilization_is_a_measurement_not_a_default() {
+    let idle =
+        r#""PerformanceStatistics" = {"Renderer Utilization %"=85,"Device Utilization %"=0}"#;
+    let active =
+        r#""PerformanceStatistics" = {"Device Utilization %" = 9.5, "Tiler Utilization %"=2}"#;
+    assert_eq!(metal_busy_pct(idle), Some(0.));
+    assert_eq!(metal_busy_pct(&format!("{active}\n{idle}")), Some(9.5));
+    assert_eq!(metal_busy_pct(""), None);
+    assert_eq!(metal_busy_pct(r#""Device Utilization %"=0"#), None);
+    assert_eq!(
+        metal_busy_pct(r#""PerformanceStatistics"={"Renderer Utilization %"=0}"#),
+        None
+    );
+    for bad in ["NaN", "-1", "101", "", "\"0\""] {
+        let malformed = active.replace("9.5", bad);
+        assert_eq!(metal_busy_pct(&format!("{idle}\n{malformed}")), None);
+    }
+}
+
 pub fn read_rocm_gpu_busy_pct() -> Option<f64> {
     if !cfg!(target_os = "linux") {
         return None;
