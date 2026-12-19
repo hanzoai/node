@@ -41,20 +41,37 @@ fn execution_sandbox(input: &Value, queued: bool) -> Option<String> {
 /// machine's claim finds it.
 const FOREIGN_RETRY_SECS: u64 = 30;
 
-/// Why a claimed job is not this machine to run, or None when it is. A job is the
-/// machine's to run when cloud stamped it as sent by the person the machine is
-/// signed in as, or when the owner opted in to others' jobs (`accept_others`); an
-/// unstamped job is nobody's. `echo` runs nothing and is anyone's.
+/// The commands this machine can run for someone other than its owner: they go through
+/// the research runtime, which keeps a job named `hanzo-vm` inside the VM or refuses it.
+/// Every other type runs on the host (a coding turn's exec tool, a bot's or a team's
+/// tools) or runs nothing and needs no isolation (`echo`).
+const COMMANDS: [&str; 4] = ["hanzod.run", "research.bench", "research.tick", "fn.run"];
+
+/// Why a claimed job is not this machine to run, or None when it is. `sender` is the
+/// person cloud vouches for as having sent it (the claim's `vouched.submitter`, which no
+/// client can write); no voucher means nobody. A job is the machine's when its sender is
+/// the person the machine is signed in as. Anyone else's runs here only when the owner
+/// opted in (`accept_others`), and then only a command that runs in the VM with no host
+/// exec: another person's job never reaches the host. `echo` runs nothing and is anyone's.
 pub(super) fn foreign_refusal(
     act_type: &str,
     input: &Value,
+    queued: bool,
+    sender: Option<&str>,
     owner: Option<&str>,
     accept_others: bool,
 ) -> Option<&'static str> {
-    if accept_others || act_type == "echo" || owner_submitted(input, owner) {
+    if act_type == "echo" || owner_submitted(sender, owner) {
+        return None;
+    }
+    if !accept_others {
+        return Some("submitter_not_owner");
+    }
+    let sandboxed = job_sandbox(input, queued, false, false).as_deref() == Some("hanzo-vm");
+    if COMMANDS.contains(&act_type) && sandboxed {
         None
     } else {
-        Some("submitter_not_owner")
+        Some("foreign_job_needs_vm")
     }
 }
 
@@ -117,6 +134,26 @@ struct ClaimedActivity {
     task_queue: String,
     #[serde(default)]
     attempt: u32,
+    /// The lease this claim holds; every report on the job carries it back.
+    #[serde(rename = "leaseToken", default)]
+    lease_token: String,
+    /// Set by cloud's gate on the claim, never by a client: who sent the job.
+    #[serde(default)]
+    vouched: Option<Vouched>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Vouched {
+    #[serde(default)]
+    submitter: String,
+}
+
+impl ClaimedActivity {
+    /// Who cloud vouches sent the job. The job's own `_submitter` is not read: it is in
+    /// the input, which the sender wrote.
+    fn sender(&self) -> Option<&str> {
+        self.vouched.as_ref().map(|v| v.submitter.trim()).filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -441,6 +478,7 @@ impl TasksWorker {
         worker_id: &str,
         wf_id: &str,
         run_id: &str,
+        lease_token: &str,
         reason: &str,
         delay_secs: u64,
     ) {
@@ -451,12 +489,14 @@ impl TasksWorker {
         let wf = wf_id.to_string();
         let run = run_id.to_string();
         let why = reason.to_string();
+        let lease = lease_token.to_string();
         let _ = tokio::task::spawn_blocking(move || {
             let url =
                 format!("{api}{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf}/{run}/release");
             let body = json!({
                 "reason": why,
                 "identity": wid,
+                "leaseToken": lease,
                 "delaySeconds": delay_secs,
             });
             let _ = ureq::post(&url)
@@ -551,6 +591,7 @@ impl TasksWorker {
                 &cfg.worker_id,
                 &wf_id,
                 &run_id,
+                &act.lease_token,
                 &reason,
                 delay,
             )
@@ -561,15 +602,22 @@ impl TasksWorker {
         // A job this machine's owner did not send is not the owner's to have run
         // here unless the owner said so: another machine takes it.
         let owner = (self.owner)();
-        if let Some(reason) =
-            foreign_refusal(&act.r#type.name, &act.input, owner.as_deref(), cfg.accept_others)
-        {
+        let by_owner = owner_submitted(act.sender(), owner.as_deref());
+        if let Some(reason) = foreign_refusal(
+            &act.r#type.name,
+            &act.input,
+            is_queue_job,
+            act.sender(),
+            owner.as_deref(),
+            cfg.accept_others,
+        ) {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
                 &cfg.worker_id,
                 &wf_id,
                 &run_id,
+                &act.lease_token,
                 reason,
                 FOREIGN_RETRY_SECS,
             )
@@ -594,6 +642,7 @@ impl TasksWorker {
                     &cfg.worker_id,
                     &wf_id,
                     &run_id,
+                    &act.lease_token,
                     &reason,
                     10,
                 )
@@ -610,6 +659,7 @@ impl TasksWorker {
                 &cfg.worker_id,
                 &wf_id,
                 &run_id,
+                &act.lease_token,
                 "local_gpu_lock_held",
                 10,
             )
@@ -636,6 +686,7 @@ impl TasksWorker {
                         &cfg.worker_id,
                         &wf_id,
                         &run_id,
+                        &act.lease_token,
                         &format!("memory_admission:{e}"),
                         30,
                     )
@@ -664,7 +715,7 @@ impl TasksWorker {
                 Err((why, delay)) => {
                     drop(_reservation);
                     drop(_gpu_lock);
-                    self.release_or_let_expire(&cfg.cloud_api, token, &cfg.worker_id, &wf_id, &run_id, why, delay).await;
+                    self.release_or_let_expire(&cfg.cloud_api, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token, why, delay).await;
                     return Ok(false);
                 }
             }
@@ -680,6 +731,7 @@ impl TasksWorker {
             let wid = cfg.worker_id.clone();
             let wf = wf_id.clone();
             let run = run_id.clone();
+            let lease = act.lease_token.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(JOB_HEARTBEAT_SECS));
                 tick.tick().await;
@@ -698,6 +750,7 @@ impl TasksWorker {
                     let wid_c = wid.clone();
                     let wf_c = wf.clone();
                     let run_c = run.clone();
+                    let lease_c = lease.clone();
                     let beat = tokio::task::spawn_blocking(move || {
                         http_json_post(
                             &api_c,
@@ -705,7 +758,7 @@ impl TasksWorker {
                             &format!(
                                 "{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_c}/{run_c}/heartbeat"
                             ),
-                            &json!({ "details": { "worker": wid_c, "ts": rfc3339_now() } }),
+                            &heartbeat_body(&wid_c, &lease_c),
                         )
                     })
                     .await;
@@ -724,7 +777,7 @@ impl TasksWorker {
         // Dropping the run kills the job's whole process group (SIGTERM, then
         // SIGKILL after a grace period so a checkpointing job can save).
         let outcome = tokio::select! {
-            r = self.execute_claimed(&act.r#type.name, &wf_id, &run_id, act.attempt.max(1), &act.input, &cfg, token, is_queue_job) => r,
+            r = self.execute_claimed(&act.r#type.name, &wf_id, &run_id, act.attempt.max(1), &act.input, &cfg, token, is_queue_job, by_owner) => r,
             _ = canceled.notified() => Err("canceled".to_string()),
             _ = tokio::time::sleep(slice_limit.unwrap_or_default()), if slice_limit.is_some() => Err("research window ended".to_string()),
         };
@@ -751,20 +804,8 @@ impl TasksWorker {
             .await
             .ok_or_else(|| "no matching worker credential for result delivery".to_string())?;
         let auth = format!("Bearer {lease}");
-        let (path, payload, bridge_reason, succeeded) = match outcome {
-            Ok(result_val) => (
-                format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/complete"),
-                json!({ "result": result_val, "identity": wid }),
-                "completed via linked hanzod activity".to_string(),
-                true,
-            ),
-            Err(cause) => (
-                format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/fail"),
-                json!({ "cause": cause, "identity": wid }),
-                format!("activity failed: {cause}"),
-                false,
-            ),
-        };
+        let (path, payload, bridge_reason, succeeded) =
+            terminal_report(&wf_id, &run_id, &wid, &act.lease_token, outcome);
         let api_term = api.clone();
         let auth_term = auth.clone();
         let delivered = tokio::task::spawn_blocking(move || {
@@ -824,6 +865,7 @@ impl TasksWorker {
         cfg: &WorkerConfig,
         token: &str,
         is_queue_job: bool,
+        by_owner: bool,
     ) -> Result<Value, String> {
         if is_queue_job {
             // A queue job runs a command and nothing else: no model-driven coding
@@ -835,8 +877,6 @@ impl TasksWorker {
                 return Err("InvalidConfig: memory_gb (whole GiB) is required".to_string());
             }
         }
-        let owner = (self.owner)();
-        let by_owner = owner_submitted(input, owner.as_deref());
         match act_type {
             "echo" => Ok(json!({ "echo": input, "worker": cfg.worker_id })),
             "gen.run" | "coding.run" => {
@@ -1177,6 +1217,42 @@ pub(crate) fn safe_id(v: &str) -> bool {
 const TERMINAL_DELIVERY_ATTEMPTS: usize = 4;
 const TERMINAL_DELIVERY_BASE_BACKOFF: Duration = Duration::from_millis(250);
 
+/// A running job's heartbeat: the claimant and the lease the claim holds, which cloud checks.
+pub(super) fn heartbeat_body(wid: &str, lease: &str) -> Value {
+    json!({
+        "identity": wid,
+        "leaseToken": lease,
+        "details": { "worker": wid, "ts": rfc3339_now() },
+    })
+}
+
+/// What a job's end is reported with: the verb's path, its body (the claimant and the lease
+/// the claim holds, which cloud checks), why a bridged workflow is closed, and whether it
+/// succeeded.
+fn terminal_report(
+    wf_id: &str,
+    run_id: &str,
+    wid: &str,
+    lease: &str,
+    outcome: Result<Value, String>,
+) -> (String, Value, String, bool) {
+    let verb = |v: &str| format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/{v}");
+    match outcome {
+        Ok(result) => (
+            verb("complete"),
+            json!({ "result": result, "identity": wid, "leaseToken": lease }),
+            "completed via linked hanzod activity".to_string(),
+            true,
+        ),
+        Err(cause) => (
+            verb("fail"),
+            json!({ "cause": cause, "identity": wid, "leaseToken": lease }),
+            format!("activity failed: {cause}"),
+            false,
+        ),
+    }
+}
+
 fn is_idempotent_terminal_ack(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("activity terminal") || lower.contains("already completed") || lower.contains("already terminal")
@@ -1229,6 +1305,7 @@ fn deliver_terminal_outcome(
     wf_id: &str,
     run_id: &str,
     wid: &str,
+    lease: &str,
     outcome: Result<Value, String>,
     bridge_wf: Option<&str>,
     bridge_run: Option<&str>,
@@ -1236,20 +1313,8 @@ fn deliver_terminal_outcome(
     max_attempts: usize,
     base_backoff: Duration,
 ) -> Result<(), String> {
-    let (path, payload, bridge_reason, succeeded) = match outcome {
-        Ok(result_val) => (
-            format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/complete"),
-            json!({ "result": result_val, "identity": wid }),
-            "completed via linked hanzod activity".to_string(),
-            true,
-        ),
-        Err(cause) => (
-            format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/fail"),
-            json!({ "cause": cause, "identity": wid }),
-            format!("activity failed: {cause}"),
-            false,
-        ),
-    };
+    let (path, payload, bridge_reason, succeeded) =
+        terminal_report(wf_id, run_id, wid, lease, outcome);
 
     // Persist the terminal activity result BEFORE counting completion or
     // terminating any bridged workflow. If persistence fails, leave metrics
@@ -1359,6 +1424,7 @@ mod tests {
             "wf-1",
             "run-1",
             "worker-1",
+            "lease-1",
             Ok(json!({"answer": 42})),
             Some("bridge-wf"),
             Some("bridge-run"),
@@ -1390,6 +1456,7 @@ mod tests {
             "wf-2",
             "run-2",
             "worker-1",
+            "lease-1",
             Ok(json!({"ok": true})),
             Some("bridge-wf"),
             Some("bridge-run"),
@@ -1425,6 +1492,7 @@ mod tests {
             "wf-3",
             "run-3",
             "worker-1",
+            "lease-1",
             Ok(json!({"ok": true})),
             Some("bridge-wf"),
             Some("bridge-run"),
@@ -1453,6 +1521,7 @@ mod tests {
             "wf-4",
             "run-4",
             "worker-1",
+            "lease-1",
             Err("boom".to_string()),
             Some("bridge-wf"),
             Some("bridge-run"),
@@ -1481,14 +1550,11 @@ pub(super) fn needs_gpu(input: &Value) -> bool {
     !(cpu_backend || cpu_only)
 }
 
-/// Whether cloud stamped this job as submitted by `owner` (the vault's `sub`).
-/// No owner signed in, or no stamp, is never a match.
-pub(super) fn owner_submitted(input: &Value, owner: Option<&str>) -> bool {
+/// Whether cloud vouches that `owner` (the vault's `sub`) sent this job. No owner signed
+/// in, or no voucher, is never a match.
+pub(super) fn owner_submitted(sender: Option<&str>, owner: Option<&str>) -> bool {
     let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    input
-        .get("_submitter")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim() == owner)
+    sender.is_some_and(|s| s.trim() == owner)
 }
