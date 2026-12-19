@@ -85,7 +85,7 @@ impl MockTasksServer {
                 let method = parts.next().unwrap_or("");
                 let path = parts.next().unwrap_or("");
 
-                let (status, resp_body) = if method == "GET" && path.ends_with("/events") {
+                let (status, resp_body) = if method == "GET" && path.split('?').next().is_some_and(|p| p.ends_with("/events")) {
                     let sse = ": ok\n\nevent: activity.scheduled\ndata: {\"kind\":\"activity.scheduled\"}\n\n";
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -262,6 +262,32 @@ fn build_test_worker(
         dir.join("gpu.lock"),
     );
     (worker, research, notify)
+}
+
+#[tokio::test]
+async fn steady_heartbeats_never_issue_queue_claims() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    // Deliberately omit the network stream. Presence still must not
+    // degrade to periodic reads while a transport is disconnected.
+    let handle = worker.spawn_consumer(Duration::from_millis(55));
+    let until = Instant::now() + Duration::from_secs(5);
+    while srv.fleet_hbs.load(Ordering::SeqCst) < 4 && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(srv.fleet_hbs.load(Ordering::SeqCst) >= 4);
+    assert_eq!(worker.metrics.polls.load(Ordering::Relaxed), 1);
+    let scans = worker.claim_queues().len() as u64;
+    assert_eq!(srv.claims.load(Ordering::SeqCst), scans);
+    worker.wake();
+    let until = Instant::now() + Duration::from_secs(3);
+    while srv.claims.load(Ordering::SeqCst) < scans * 2 && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(srv.claims.load(Ordering::SeqCst), scans * 2);
+    worker.shutdown();
+    tokio::time::timeout(Duration::from_secs(2),handle).await.unwrap().unwrap();
 }
 
 #[tokio::test]

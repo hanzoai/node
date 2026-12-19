@@ -104,6 +104,7 @@ impl TasksWorker {
         }
 
         let reg = self.registration_payload(&cfg.worker_id);
+        let event_link = self.state.lock().unwrap().sse_connected;
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
         let gpus_count = self.effective().gpus;
@@ -141,6 +142,10 @@ impl TasksWorker {
                 "details": {
                     "gpus": gpus_count,
                     "ts": ts,
+                    "version": concat!("hanzod/", env!("CARGO_PKG_VERSION")),
+                    "revision": option_env!("HANZO_NODE_REVISION"),
+                    "sse_connected": event_link,
+                    "dispatch": "sse-v1",
                     "busy": is_busy,
                     "busy_reason": busy_reason,
                     "active_dev_sessions": active_dev,
@@ -189,6 +194,7 @@ impl TasksWorker {
         let wid = cfg.worker_id.clone();
         let tok = token.to_string();
         let gpus_count = self.effective().gpus;
+        let event_link = self.state.lock().unwrap().sse_connected;
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
 
@@ -198,6 +204,10 @@ impl TasksWorker {
                 "details": {
                     "gpus": gpus_count,
                     "ts": ts,
+                    "version": concat!("hanzod/", env!("CARGO_PKG_VERSION")),
+                    "revision": option_env!("HANZO_NODE_REVISION"),
+                    "sse_connected": event_link,
+                    "dispatch": "sse-v1",
                     "busy": is_busy,
                     "busy_reason": busy_reason,
                     "active_dev_sessions": active_dev,
@@ -412,6 +422,9 @@ impl TasksWorker {
                 .send_string(&body.to_string());
         })
         .await;
+        // Older replicas omit the not-before hint when relaying a release.
+        // This local one-shot deadline also covers a lost release response.
+        self.deadlines.arm("", Duration::from_secs(delay_secs.max(1)));
     }
 
     /// Runs one reactive claim-and-execute pass: skips claiming when busy, otherwise
@@ -460,7 +473,10 @@ impl TasksWorker {
             })
             .await
             .map_err(|e| e.to_string())??;
-            if let Some(act) = got {
+            if let Some(after) = got.1 {
+                self.deadlines.arm(q, after);
+            }
+            if let Some(act) = got.0 {
                 claimed = Some(act);
                 break;
             }
@@ -1077,7 +1093,7 @@ fn claim_one(
     worker_id: &str,
     lease_secs: u64,
     wait_secs: u64,
-) -> Result<Option<ClaimedActivity>, String> {
+) -> Result<(Option<ClaimedActivity>, Option<Duration>), String> {
     let url = format!("{api}{ENGINE_API}/namespaces/{JOBS_NS}/activities/claim");
     let body = json!({
         "taskQueue": queue,
@@ -1093,13 +1109,17 @@ fn claim_one(
     {
         Ok(resp) => {
             if resp.status() == 204 {
-                return Ok(None);
+                let due = resp.header("X-Hanzo-Next-Ready-Ms")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|ms| *ms > 0)
+                    .map(Duration::from_millis);
+                return Ok((None, due));
             }
             let act: ClaimedActivity =
                 serde_json::from_reader(resp.into_reader()).map_err(|e| e.to_string())?;
-            Ok(Some(act))
+            Ok((Some(act), None))
         }
-        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(ureq::Error::Status(404, _)) => Ok((None, None)),
         Err(ureq::Error::Status(code, resp)) => {
             let txt = resp.into_string().unwrap_or_default();
             Err(format!("claim {queue} HTTP {code}: {txt}"))

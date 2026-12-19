@@ -27,6 +27,7 @@ embedded-engine-rocm = ["embedded-engine", "hanzo-cli/rocm"]
 embedded-engine-vulkan = ["embedded-engine", "hanzo-cli/vulkan"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 # Who the machine is: the CLI's identity store, shared by crate, not by copy.
 hanzo-identity = { git = "https://github.com/hanzoai/cli", rev = "ad261f22320f29526395b5801f4dfca86314c2a7" }
 # Canonical in-process agentic harness: MCP + hanzoskills + gateway/local routing + target runner.

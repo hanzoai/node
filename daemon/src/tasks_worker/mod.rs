@@ -10,6 +10,7 @@
 
 mod claim;
 mod hardware;
+mod reactive;
 #[cfg(test)]
 mod tests;
 
@@ -29,7 +30,6 @@ pub(crate) use claim::safe_id;
 pub(crate) use hardware::companion_hanzo_link_running;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -174,6 +174,7 @@ pub struct TasksWorker {
     pub(super) cluster: Arc<ClusterCore>,
     pub(super) idle_notify: Arc<Notify>,
     pub(super) wake_notify: Arc<Notify>,
+    deadlines: reactive::Deadlines,
     pub(super) stopped: AtomicBool,
     token_override: Mutex<Option<String>>,
     cached_cli_token: Mutex<Option<(String, i64)>>,
@@ -322,6 +323,7 @@ impl TasksWorker {
             cluster,
             idle_notify,
             wake_notify: Arc::new(Notify::new()),
+            deadlines: reactive::Deadlines::default(),
             stopped: AtomicBool::new(false),
             token_override: Mutex::new(None),
             cached_cli_token: Mutex::new(None),
@@ -358,6 +360,7 @@ impl TasksWorker {
             cluster,
             idle_notify,
             wake_notify: Arc::new(Notify::new()),
+            deadlines: reactive::Deadlines::default(),
             stopped: AtomicBool::new(false),
             token_override: Mutex::new(Some(token.to_string())),
             cached_cli_token: Mutex::new(None),
@@ -873,119 +876,63 @@ impl TasksWorker {
         reg
     }
 
-    fn spawn_sse_listener(self: &Arc<Self>) {
-        let me = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("hanzod-tasks-sse".into())
-            .spawn(move || {
-                while !me.stopped.load(Ordering::Relaxed) {
-                    let cfg = me.cfg.lock().unwrap().clone();
-                    let Some(tok) = me.active_token() else {
-                        std::thread::sleep(Duration::from_secs(5));
-                        continue;
-                    };
-                    if !cfg.enabled {
-                        std::thread::sleep(Duration::from_secs(3));
-                        continue;
-                    }
-                    let url = format!("{}{ENGINE_API}/events", cfg.cloud_api);
-                    let req = ureq::get(&url)
-                        .set("Authorization", &format!("Bearer {tok}"))
-                        .set("Accept", "text/event-stream")
-                        .timeout(Duration::from_secs(300));
-                    match req.call() {
-                        Ok(resp) => {
-                            me.state.lock().unwrap().sse_connected = true;
-                            me.wake();
-                            let reader = BufReader::new(resp.into_reader());
-                            for line in reader.lines() {
-                                if me.stopped.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let Ok(l) = line else {
-                                    break;
-                                };
-                                if let Some(ev_name) = l.strip_prefix("event:") {
-                                    let kind = ev_name.trim();
-                                    if matches!(
-                                        kind,
-                                        "activity.scheduled"
-                                            | "activity.deferred"
-                                            | "activity.retrying"
-                                            | "activity.timedout"
-                                            | "workflow.started"
-                                            | "schedule.triggered"
-                                    ) {
-                                        me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
-                                        me.wake();
-                                    }
-                                }
-                            }
-                            me.state.lock().unwrap().sse_connected = false;
-                        }
-                        Err(_) => {
-                            me.state.lock().unwrap().sse_connected = false;
-                        }
-                    }
-                    if !me.stopped.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_secs(3));
-                    }
-                }
-            })
-            .ok();
-    }
-
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         self.spawn_sse_listener();
+        self.spawn_consumer(Duration::from_secs(HEARTBEAT_SECS))
+    }
+
+    fn spawn_consumer(self: &Arc<Self>, period: Duration) -> tokio::task::JoinHandle<()> {
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            let mut hb_tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
+            let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut registered = false;
-
+            let mut reconcile = true;
             while !me.stopped.load(Ordering::Relaxed) {
                 let enabled = me.cfg.lock().unwrap().enabled;
-                if !enabled {
+                if let Some(mut tok) = me.active_token().filter(|_| enabled) {
+                    if !registered {
+                        registered = me.register_and_heartbeat(&tok).await.is_ok();
+                        reconcile = registered;
+                    }
+                    if registered && reconcile {
+                        reconcile = false;
+                        while !me.stopped.load(Ordering::Relaxed) {
+                            match me.poll_and_execute_once(&tok, 0).await {
+                                Ok(true) => match me.active_token() {
+                                    Some(next) => tok = next,
+                                    None => break,
+                                },
+                                Ok(false) => break,
+                                Err(e) => {
+                                    // Reconcile after a successful re-link. Do not spin
+                                    // on a rejected credential or on a failed transport.
+                                    me.state.lock().unwrap().last_error = Some(e);
+                                    registered = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
                     me.state.lock().unwrap().linked = false;
                     registered = false;
-                    tokio::select! {
-                        _ = me.wake_notify.notified() => {}
-                        _ = hb_tick.tick() => {}
-                    }
-                    continue;
                 }
 
-                let Some(mut tok) = me.active_token() else {
-                    me.state.lock().unwrap().linked = false;
-                    registered = false;
-                    tokio::select! {
-                        _ = me.wake_notify.notified() => {}
-                        _ = hb_tick.tick() => {}
-                    }
-                    continue;
-                };
-
-                if !registered && me.register_and_heartbeat(&tok).await.is_ok() {
-                    registered = true;
-                }
-
-                while !me.stopped.load(Ordering::Relaxed) {
-                    let sse_up = me.state.lock().unwrap().sse_connected;
-                    let wait_secs = if sse_up { 0 } else { 2 };
-                    match me.poll_and_execute_once(&tok, wait_secs).await {
-                        Ok(true) => match me.active_token() {
-                            Some(next) => tok = next,
-                            None => break,
-                        },
-                        _ => break,
-                    }
-                }
-
+                if me.stopped.load(Ordering::Relaxed) { break; }
                 tokio::select! {
-                    _ = me.wake_notify.notified() => {}
-                    _ = me.idle_notify.notified() => {}
-                    _ = hb_tick.tick() => {
-                        if let Some(t) = me.active_token() {
-                            let _ = me.heartbeat_only(&t).await;
+                    _ = me.wake_notify.notified() => reconcile = true,
+                    _ = me.idle_notify.notified() => reconcile = true,
+                    _ = me.deadlines.wait() => reconcile = true,
+                    _ = heartbeat.tick() => {
+                        // Presence must be fresh even when no work exists. A steady
+                        // heartbeat is never permission to scan the job queues.
+                        if registered && me.cfg.lock().unwrap().enabled {
+                            if let Some(t) = me.active_token() {
+                                let blocked = me.state.lock().unwrap().busy;
+                                registered = me.heartbeat_only(&t).await.is_ok();
+                                reconcile = blocked && !me.state.lock().unwrap().busy;
+                            }
                         }
                     }
                 }
