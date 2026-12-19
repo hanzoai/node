@@ -12,6 +12,7 @@
 //! Run records to Hanzo Cloud (`/v1/research/{artifacts,runs}`).
 
 mod outbox;
+mod run_receipt;
 pub(crate) use outbox::Delivery;
 use crate::ledger::Ledger;
 use crate::me;
@@ -2803,7 +2804,13 @@ fn sync_to_cloud(
     let auth_header = format!("Bearer {bearer}");
     // Do not follow redirects carrying research data or authorization.
     let agent = ureq::AgentBuilder::new().redirects(0).build();
+    let mut uploaded = std::collections::BTreeSet::new();
     for (art, bytes) in blobs {
+        // execution.log and an explicit report often have identical content.
+        // Preserve both local paths and transfer each evidence blob once.
+        if !uploaded.insert((&art.kind, &art.sha256)) {
+            continue;
+        }
         let payload = json!({
             "kind": art.kind,
             "run_id": run.id,
@@ -2883,13 +2890,22 @@ fn sync_to_cloud(
     if let Some(p) = project {
         req = req.set("X-Project-Id", p);
     }
-    let response = req.send_string(&run_payload.to_string())
-        .map_err(|e| format!("runs: {e}"))?;
+    let confirm = || run_receipt::read_back(
+        &agent, cloud_api, &auth_header, project, &run_payload["runs"][0],
+    );
+    let response = match req.send_string(&run_payload.to_string()) {
+        Ok(response) => response,
+        Err(ureq::Error::Transport(err)) => {
+            return confirm().map_err(|e| format!("runs: {err}, {e}"));
+        }
+        Err(err) => return Err(format!("runs: {err}")),
+    };
     let receipt = research_receipt(response)?;
-    if receipt["recorded"].as_u64() != Some(1) {
-        return Err("runs: expected one recorded run".into());
+    match receipt["recorded"].as_u64() {
+        Some(1) => Ok(()),
+        Some(0) => confirm(),
+        _ => Err("runs: expected one recorded run".into()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
