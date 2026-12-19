@@ -1031,6 +1031,8 @@ pub struct ArtifactDigest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalResearchRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_result: Option<Value>,
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hypothesis_id: Option<String>,
@@ -2137,6 +2139,7 @@ impl Research {
 
         let started_ts = now_secs();
         let mut record = LocalResearchRun {
+            job_result: None,
             id: run_id.clone(),
             hypothesis_id: req.hypothesis_id.clone(),
             candidate_id: req.candidate_id.clone(),
@@ -2189,6 +2192,9 @@ impl Research {
                 }
                 if log_text.is_empty() {
                     log_text.push_str(&format!("exit_code={code}\n"));
+                }
+                if code == 0 && who == "tasks-worker" {
+                    record.job_result = explicit_job_result(&stdout);
                 }
                 let log_bytes = log_text.into_bytes();
                 let log_sha = sha256_hex(&log_bytes);
@@ -2614,6 +2620,18 @@ fn hash_workspace_artifact(workspace: &Path, rel: &str) -> Option<(ArtifactDiges
     ))
 }
 
+// Jobs can opt into returning a small JSON receipt. Never copy a transcript
+// into activity results. Treat the receipt as untrusted, worker-reported data.
+fn explicit_job_result(stdout: &[u8]) -> Option<Value> {
+    let text = String::from_utf8_lossy(stdout);
+    let raw = text.lines().rev().find_map(|line| line.strip_prefix("HANZO_RESULT:"))?;
+    if raw.len() > 4096 {
+        return None;
+    }
+    let result: Value = serde_json::from_str(&scrub_secrets(raw)).ok()?;
+    result.is_object().then_some(result)
+}
+
 fn parse_stdout_measures(stdout: &[u8]) -> (Vec<MeasureEntry>, Option<i64>) {
     let text = String::from_utf8_lossy(stdout);
     let mut measures = Vec::new();
@@ -2799,6 +2817,17 @@ mod tests {
         assert!(validate_sync_destination(Some("https://api.hanzo.ai/"), DEFAULT_CLOUD_API).is_ok());
         assert!(validate_sync_destination(Some("https://api.hanzo.ai.attacker.invalid"), DEFAULT_CLOUD_API).is_err());
         assert!(validate_sync_destination(Some("http://127.0.0.1:9000"), DEFAULT_CLOUD_API).is_err());
+    }
+
+    #[test]
+    fn job_receipts_are_explicit_and_bounded() {
+        assert_eq!(explicit_job_result(b"unrelated log"), None);
+        assert_eq!(explicit_job_result(b"HANZO_RESULT:[]"), None);
+        assert_eq!(explicit_job_result(b"HANZO_RESULT:{bad"), None);
+        let big = format!("HANZO_RESULT:{}", json!({"a": "x".repeat(4096)}));
+        assert_eq!(explicit_job_result(big.as_bytes()), None);
+        let out = b"other log\nHANZO_RESULT:{\"verified\":true}\n";
+        assert_eq!(explicit_job_result(out), Some(json!({"verified": true})));
     }
 
     #[tokio::test]
