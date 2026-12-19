@@ -678,21 +678,25 @@ async fn queue_job_waits_while_the_gpu_lock_is_held_and_holds_it_while_running()
     let lock = dir.path().join("gpu.lock");
     let holder = std::fs::OpenOptions::new().create(true).write(true).open(&lock).unwrap();
     assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
-    srv.queued.lock().unwrap().push((
-        "queue:dgx.p3".into(),
+    let job = (
+        "queue:dgx.p3".to_string(),
         json!({
             "execution": { "workflowId": "j1", "runId": "r1" },
             "type": { "name": "echo" },
             "taskQueue": "queue:dgx.p3",
             "input": {}
         }),
-    ));
-    // Someone else holds the lock: the job is released, not failed or run.
-    // (The worker's own busy gate sees the lock first and skips the claim.)
+    );
+    srv.queued.lock().unwrap().push(job.clone());
+    // Someone else holds the lock: the GPU job is claimed and released (not failed or run)
+    // so CPU-only jobs can still bypass the GPU gate.
     assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 1);
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
     assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
     drop(holder);
+    // Simulate the Tasks server re-offering the released activity once the lock clears.
+    srv.queued.lock().unwrap().push(job);
     assert!(worker
         .poll_and_execute_once("test-jwt-token", 0)
         .await
