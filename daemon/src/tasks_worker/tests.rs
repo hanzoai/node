@@ -130,7 +130,9 @@ impl MockTasksServer {
                     rr_c.lock().unwrap().push(payload);
                     (200, r#"{"recorded":1}"#.to_string())
                 } else if method == "POST" && path == "/v1/research/artifacts" {
-                    (200, r#"{"ok":true}"#.to_string())
+                    let payload: Value = serde_json::from_str(body_str).unwrap();
+                    let sha = payload["sha256"].as_str().unwrap();
+                    (200, json!({"sha256": sha, "ref": format!("sha256:{sha}")}).to_string())
                 } else if method == "GET" && path.contains("/workflows") {
                     (200, r#"{"executions":[]}"#.to_string())
                 } else {

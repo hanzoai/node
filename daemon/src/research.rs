@@ -2689,6 +2689,74 @@ fn parse_stdout_measures(stdout: &[u8]) -> (Vec<MeasureEntry>, Option<i64>) {
     (measures, answered)
 }
 
+// A lost upload response is ambiguous. Reconcile the exact object in the
+// same project without replaying the run or accepting an HTTP error as proof.
+fn research_receipt(resp: ureq::Response) -> Result<Value, String> {
+    use std::io::Read;
+    if !(200..300).contains(&resp.status()) {
+        return Err(format!("unexpected HTTP {}", resp.status()));
+    }
+    let mut data = Vec::new();
+    resp.into_reader()
+        .take(65537)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() > 65536 {
+        return Err("oversized research receipt".into());
+    }
+    serde_json::from_slice(&data).map_err(|e| format!("invalid research receipt: {e}"))
+}
+
+fn check_artifact_receipt(reply: &Value, digest: &str) -> Result<(), String> {
+    let address = format!("sha256:{digest}");
+    if reply["sha256"].as_str() != Some(digest)
+        || reply["ref"].as_str() != Some(&address)
+        || reply.get("content_sha256").is_some_and(|v| v.as_str() != Some(digest))
+    {
+        return Err("artifact acknowledgement does not match local bytes".into());
+    }
+    Ok(())
+}
+
+fn reconcile_artifact(
+    agent: &ureq::Agent,
+    cloud_api: &str,
+    auth: &str,
+    project: Option<&str>,
+    bytes: &[u8],
+) -> Result<(), String> {
+    use std::io::Read;
+    let digest = sha256_hex(bytes);
+    let mut req = agent
+        .get(&format!("{cloud_api}/v1/research/artifacts/{digest}"))
+        .timeout(Duration::from_secs(10))
+        .set("Authorization", auth);
+    if let Some(project) = project {
+        req = req.set("X-Project-Id", project);
+    }
+    let resp = req.call().map_err(|e| format!("artifact readback: {e}"))?;
+    if resp.status() != 200 {
+        return Err(format!("unexpected readback HTTP {}", resp.status()));
+    }
+    let mut reader = resp.into_reader().take(bytes.len() as u64 + 1);
+    let mut matched = 0;
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if bytes.get(matched..matched + n) != Some(&chunk[..n]) {
+            return Err("artifact readback differs".into());
+        }
+        matched += n;
+    }
+    if matched != bytes.len() {
+        return Err("truncated artifact readback".into());
+    }
+    Ok(())
+}
+
 fn sync_to_cloud(
     cloud_api: &str,
     bearer: &str,
@@ -2714,8 +2782,14 @@ fn sync_to_cloud(
         if let Some(p) = project {
             req = req.set("X-Project-Id", p);
         }
-        req.send_string(&payload.to_string())
-            .map_err(|e| format!("artifact {}: {e}", art.path))?;
+        match req.send_string(&payload.to_string()) {
+            Ok(resp) => check_artifact_receipt(&research_receipt(resp)?, &art.sha256)?,
+            Err(ureq::Error::Transport(err)) => {
+                reconcile_artifact(&agent, cloud_api, &auth_header, project, bytes)
+                    .map_err(|e| format!("artifact {}: {err}, {e}", art.path))?;
+            }
+            Err(err) => return Err(format!("artifact {}: {err}", art.path)),
+        }
     }
 
     let mut notes = format!("sandbox={}", run.sandbox);
@@ -2745,6 +2819,11 @@ fn sync_to_cloud(
         "when": run.started_at,
         "ended": run.ended_at.clone().unwrap_or_default(),
         "facts_digest": facts_digest,
+        "evidence_refs": run.artifacts.iter().map(|a| &a.r#ref).collect::<Vec<_>>(),
+        "visibility": "private",
+        "publishable": false,
+        "trainable": false,
+        "completion": run.completion,
         "measures": run.measures,
         "notes": notes,
     });
@@ -2762,14 +2841,18 @@ fn sync_to_cloud(
     }
     let run_payload = json!({ "runs": [run_entry] });
     let mut req = agent.post(&format!("{cloud_api}/v1/research/runs"))
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(45))
         .set("Authorization", &auth_header)
         .set("Content-Type", "application/json");
     if let Some(p) = project {
         req = req.set("X-Project-Id", p);
     }
-    req.send_string(&run_payload.to_string())
+    let response = req.send_string(&run_payload.to_string())
         .map_err(|e| format!("runs: {e}"))?;
+    let receipt = research_receipt(response)?;
+    if receipt["recorded"].as_u64() != Some(1) {
+        return Err("runs: expected one recorded run".into());
+    }
     Ok(())
 }
 
@@ -2778,6 +2861,113 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn lost_upload_reply_reconciles_before_submitting_a_single_run() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}", server.local_addr().unwrap());
+        let raw = b"result\n";
+        let sha = sha256_hex(raw);
+        let reference = format!("sha256:{sha}");
+        let art = ArtifactDigest {
+            path: "result.txt".into(), kind: "report".into(), bytes: raw.len(),
+            sha256: sha.clone(), r#ref: reference.clone(),
+        };
+        let run: LocalResearchRun = serde_json::from_value(json!({
+            "id":"test001","benchmark":"demo","split":"test","system":"demo",
+            "workspace":".","command":"ignored","sandbox":"workspace","status":"complete",
+            "completion":"complete","questions":1,"answered":1,"commit_sha":"",
+            "started_at":"2026-01-01T00:00:00Z","duration_ms":1,"measures":[],
+            "artifacts":[art],"cloud_synced":false,
+        })).unwrap();
+        let t = std::thread::spawn(move || {
+            for i in 0..3 {
+                let (mut conn, _) = server.accept().unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut request = BufReader::new(&conn);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(request.read_line(&mut headers).unwrap() > 0);
+                }
+                let size = headers.lines().find_map(|line| {
+                    let (k,v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("Content-Length").then(|| v.trim().parse::<usize>().unwrap())
+                }).unwrap_or_default();
+                let mut data = vec![0_u8; size];
+                request.read_exact(&mut data).unwrap();
+                let response = match i {
+                    0 => {
+                        assert!(headers.starts_with("POST /v1/research/artifacts "));
+                        let payload: Value = serde_json::from_slice(&data).unwrap();
+                        assert_eq!(payload["sha256"], sha);
+                        // Store committed, but the reply never reached the worker.
+                        continue;
+                    }
+                    1 => {
+                        assert!(headers.starts_with(&format!("GET /v1/research/artifacts/{sha} ")));
+                        raw.as_slice()
+                    }
+                    _ => {
+                        assert!(headers.starts_with("POST /v1/research/runs "));
+                        let payload: Value = serde_json::from_slice(&data).unwrap();
+                        assert_eq!(payload["runs"][0]["evidence_refs"][0], reference);
+                        br#"{"recorded":1}"#.as_slice()
+                    }
+                };
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).unwrap();
+                conn.write_all(response).unwrap();
+            }
+        });
+        sync_to_cloud(&api, "local-test", Some("trial"), &run, &[(art, raw.to_vec())]).unwrap();
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn cloud_acknowledgement_binds_both_hash_fields() {
+        let hash = sha256_hex(b"sample");
+        let mut receipt = json!({"sha256":hash, "ref":format!("sha256:{hash}")});
+        assert!(check_artifact_receipt(&receipt, &hash).is_ok());
+        assert!(check_artifact_receipt(&json!({"ok":true}), &hash).is_err());
+        receipt["ref"] = json!("file:///untrusted");
+        assert!(check_artifact_receipt(&receipt, &hash).is_err());
+        receipt["ref"] = json!(format!("sha256:{hash}"));
+        receipt["content_sha256"] = json!("wrong");
+        assert!(check_artifact_receipt(&receipt, &hash).is_err());
+    }
+
+    #[test]
+    fn cloud_reconciliation_matches_only_the_scoped_original() {
+        use std::io::{BufRead, BufReader, Write};
+        for (status, body, ok) in [
+            (200, "abcdef", true),
+            (200, "abcde", false),
+            (200, "abcdefg", false),
+            (200, "abcxef", false),
+            (404, "abcdef", false),
+            (302, "abcdef", false),
+        ] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let api = format!("http://{}", server.local_addr().unwrap());
+            let t = std::thread::spawn(move || {
+                let (mut conn, _) = server.accept().unwrap();
+                let mut request = BufReader::new(&conn);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(request.read_line(&mut headers).unwrap() > 0);
+                }
+                let h = headers.to_lowercase();
+                assert!(h.starts_with(&format!("get /v1/research/artifacts/{} ", sha256_hex(b"abcdef"))));
+                assert!(h.contains("\r\nx-project-id: trial\r\n"));
+                assert!(h.contains("\r\nauthorization: bearer local-test\r\n"));
+                write!(conn, "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let agent = ureq::AgentBuilder::new().redirects(0).build();
+            let result = reconcile_artifact(&agent, &api, "Bearer local-test", Some("trial"), b"abcdef");
+            t.join().unwrap();
+            assert_eq!(result.is_ok(), ok, "status={status} response={body}");
+        }
+    }
 
     #[test]
     fn research_run_ids_cannot_escape_workspace_paths() {
@@ -2928,12 +3118,23 @@ mod tests {
                     }
                     buf.extend_from_slice(&chunk[..n]);
                 }
+                let payload: Value = serde_json::from_slice(&buf[head_end..head_end + content_len]).unwrap();
+                let reply = if first_line.starts_with("POST /v1/research/artifacts ") {
+                    let sha = payload["sha256"].as_str().unwrap();
+                    json!({"sha256":sha,"ref":format!("sha256:{sha}")})
+                } else {
+                    let run = &payload["runs"][0];
+                    assert_eq!(run["evidence_refs"].as_array().unwrap().len(), 2);
+                    assert_eq!(run["facts_digest"], run["evidence_refs"][0]);
+                    assert_eq!(run["visibility"], "private");
+                    assert_eq!(run["completion"], "complete");
+                    json!({"recorded":1})
+                }.to_string();
                 rec_clone.lock().unwrap().push(first_line);
-                sock.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"recorded\":1}",
-                )
-                .await
-                .unwrap();
+                sock.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                ).as_bytes()).await.unwrap();
                 let _ = sock.shutdown().await;
             }
         });
