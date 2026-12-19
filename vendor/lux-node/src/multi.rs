@@ -21,11 +21,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
 use lux_consensus::cert::NodeId;
+use serde_json::{json, Value};
 
 use crate::engine::{self, Committee, Engine, Event, Peers};
 use crate::evm::Evm;
@@ -516,17 +517,31 @@ pub struct SlotMetrics {
     pub network: String,
     pub network_id: u32,
     pub chain_id: u64,
+    pub genesis_hash: B256,
     pub mesh: SocketAddr,
     pub aliases: Vec<String>,
     pub quorum: usize,
     pub committee_len: usize,
+    pub committee_members: Vec<NodeId>,
     peers_connected: AtomicUsize,
+    connected_peer_ids: RwLock<Vec<NodeId>>,
     height: AtomicU64,
 }
 
 impl SlotMetrics {
     pub fn peers_connected(&self) -> usize {
         self.peers_connected.load(Ordering::Relaxed)
+    }
+
+    pub fn connected_peer_ids(&self) -> Vec<NodeId> {
+        self.connected_peer_ids.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn set_connected_peers(&self, ids: Vec<NodeId>) {
+        self.peers_connected.store(ids.len(), Ordering::Relaxed);
+        if let Ok(mut w) = self.connected_peer_ids.write() {
+            *w = ids;
+        }
     }
 
     pub fn height(&self) -> u64 {
@@ -549,6 +564,97 @@ impl MultiMetrics {
 
     pub fn total_peers_expected(&self) -> usize {
         self.slots.iter().map(|s| s.committee_len.saturating_sub(1)).sum()
+    }
+
+    /// Public, IP-free committee snapshot across all hosted chains.
+    /// Contains ONLY public logical identities (ML-DSA-65 `nodeID` hex, seat
+    /// index, chain IDs, genesis hash, heights, quorum thresholds).
+    pub fn public_committee_json(&self) -> Value {
+        let local_hex = alloy_primitives::hex::encode(self.node_id);
+        let chains: Vec<Value> = self
+            .slots
+            .iter()
+            .map(|s| {
+                let connected: BTreeSet<NodeId> = s.connected_peer_ids().into_iter().collect();
+                let members: Vec<Value> = s
+                    .committee_members
+                    .iter()
+                    .enumerate()
+                    .map(|(seat, id)| {
+                        let is_self = *id == self.node_id;
+                        json!({
+                            "seat": seat,
+                            "nodeID": alloy_primitives::hex::encode(id),
+                            "self": is_self,
+                            "connected": is_self || connected.contains(id),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "key": s.key,
+                    "brand": s.brand,
+                    "network": s.network,
+                    "networkId": s.network_id,
+                    "chainId": s.chain_id,
+                    "genesisHash": format!("{:#x}", s.genesis_hash),
+                    "aliases": s.aliases,
+                    "height": s.height(),
+                    "quorum": s.quorum,
+                    "committeeSize": s.committee_len,
+                    "peersConnected": s.peers_connected(),
+                    "peersExpected": s.committee_len.saturating_sub(1),
+                    "hasQuorum": s.peers_connected() + 1 >= s.quorum,
+                    "members": members,
+                })
+            })
+            .collect();
+        json!({
+            "nodeID": local_hex,
+            "chainCount": self.slots.len(),
+            "peersConnected": self.total_peers_connected(),
+            "peersExpected": self.total_peers_expected(),
+            "chains": chains,
+        })
+    }
+
+    /// Public, IP-free peer gossip connectivity snapshot (`info.peers`).
+    pub fn public_peers_json(&self) -> Value {
+        let mut by_peer: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut chains = Vec::with_capacity(self.slots.len());
+        for s in &self.slots {
+            let peers = s.connected_peer_ids();
+            for p in &peers {
+                by_peer
+                    .entry(alloy_primitives::hex::encode(p))
+                    .or_default()
+                    .push(s.key.clone());
+            }
+            chains.push(json!({
+                "key": s.key,
+                "chainId": s.chain_id,
+                "networkId": s.network_id,
+                "peersConnected": peers.len(),
+                "peersExpected": s.committee_len.saturating_sub(1),
+                "quorum": s.quorum,
+                "committeeSize": s.committee_len,
+                "height": s.height(),
+            }));
+        }
+        let peers: Vec<Value> = by_peer
+            .into_iter()
+            .map(|(node_id, chain_keys)| {
+                json!({
+                    "nodeID": node_id,
+                    "chains": chain_keys,
+                })
+            })
+            .collect();
+        json!({
+            "nodeID": alloy_primitives::hex::encode(self.node_id),
+            "numPeers": peers.len(),
+            "peers": peers,
+            "chains": chains,
+        })
     }
 }
 
@@ -796,11 +902,14 @@ impl MultiNode {
                 network: cfg.network.clone(),
                 network_id: cfg.network_id,
                 chain_id: cfg.chain_id,
+                genesis_hash,
                 mesh: host.addr(),
                 aliases: aliases.clone(),
                 quorum: engine.quorum(),
                 committee_len: committee_members.len(),
+                committee_members: committee_members.clone(),
                 peers_connected: AtomicUsize::new(host.peer_count()),
+                connected_peer_ids: RwLock::new(host.mesh().members()),
                 height: AtomicU64::new(tip),
             });
             slots.push(Slot {
@@ -839,7 +948,48 @@ impl MultiNode {
             QChainVm::open(&qchain_dir, [0u8; 32])
                 .map_err(|e| format!("cannot open Q-Chain ledger at {}: {e}", qchain_dir.display()))?,
         );
-        rpc = QChainVm::register_on_rpc(rpc, qchain);
+        rpc = QChainVm::register_on_rpc(rpc, qchain.clone());
+        let pre_metrics = Arc::new(MultiMetrics {
+            node_id: me,
+            rpc: rpc_at,
+            slots: slots.iter().map(|s| s.metrics.clone()).collect(),
+        });
+        {
+            let m = pre_metrics.clone();
+            rpc = rpc.with_info_handler(Arc::new(move |method, _params| match method {
+                "info.getNodeID" => Some(Ok(json!({
+                    "nodeID": alloy_primitives::hex::encode(m.node_id),
+                }))),
+                "info.peers" => Some(Ok(m.public_peers_json())),
+                "info.getCommittee" => Some(Ok(m.public_committee_json())),
+                _ => None,
+            }));
+        }
+        {
+            let m = pre_metrics.clone();
+            rpc = rpc.with_committee_provider(Arc::new(move || m.public_committee_json()));
+        }
+        {
+            let m = pre_metrics.clone();
+            let q = qchain.clone();
+            rpc = rpc.with_cloud_state_provider(Arc::new(move || {
+                let qchain_tip = json!({
+                    "height": q.height(),
+                    "tipHash": format!("0x{}", alloy_primitives::hex::encode(q.last_accepted())),
+                    "epoch": q.latest_epoch_commitment().map(|e| e.epoch).unwrap_or(0),
+                    "epochCommitmentRoot": q
+                        .latest_epoch_commitment()
+                        .map(|e| format!("0x{}", alloy_primitives::hex::encode(e.commitment_root()))),
+                });
+                let ha = crate::rpc::current_cloud_state().unwrap_or_else(|| json!(null));
+                json!({
+                    "nodeID": alloy_primitives::hex::encode(m.node_id),
+                    "qchain": qchain_tip,
+                    "ha": ha,
+                    "committee": m.public_committee_json(),
+                })
+            }));
+        }
         if let Some(url) = archive {
             rpc = rpc.with_archive(url).map_err(|e| format!("--archive {e}"))?;
         }
@@ -848,7 +998,7 @@ impl MultiNode {
         let metrics = Arc::new(MultiMetrics {
             node_id: me,
             rpc: serving.addr(),
-            slots: slots.iter().map(|s| s.metrics.clone()).collect(),
+            slots: pre_metrics.slots.clone(),
         });
 
         Ok(MultiNode { node_id: me, slots, serving, metrics })
@@ -932,7 +1082,7 @@ impl MultiNode {
             }
         });
         for slot in &self.slots {
-            slot.metrics.peers_connected.store(slot.host.peer_count(), Ordering::Relaxed);
+            slot.metrics.set_connected_peers(slot.host.mesh().members());
         }
     }
 
@@ -1037,11 +1187,11 @@ fn drive_slot(mut slot: Slot, running: &AtomicBool) -> Result<(), String> {
     let mut why: Option<String> = None;
     let tip = slot.chain.get(&slot.chain.last_accepted()).map(|b| b.height()).unwrap_or(0);
     slot.metrics.height.store(tip, Ordering::Relaxed);
-    slot.metrics.peers_connected.store(slot.host.peer_count(), Ordering::Relaxed);
+    slot.metrics.set_connected_peers(slot.host.mesh().members());
     while running.load(Ordering::SeqCst) {
         if !slot.peers.is_empty() && met.elapsed() >= slot.window * 2 {
             slot.host.sweep(&slot.peers);
-            slot.metrics.peers_connected.store(slot.host.peer_count(), Ordering::Relaxed);
+            slot.metrics.set_connected_peers(slot.host.mesh().members());
             met = Instant::now();
         }
         let step = slot.engine.step(slot.chain.as_ref(), &slot.host, &mut slot.votes);

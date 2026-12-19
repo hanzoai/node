@@ -425,6 +425,53 @@ pub struct Applied {
     pub created: Option<Address>,
 }
 
+/// Maximum gas limit permitted for a protocol-native fee-exempt PoAI
+/// attestation/mint transaction (`applyAnchor`, `mint`, `applyParams`,
+/// `applyAttesters`). Bounds block-execution work while leaving ample room for
+/// 4-of-5 ML-DSA-65 attestation verification.
+pub const FEE_EXEMPT_POAI_MAX_GAS: u64 = 2_000_000;
+
+/// True when `tx` qualifies as a protocol-native fee-exempt PoAI bootstrap
+/// transaction on a chain with `aiMiningConfig` active.
+///
+/// Zero-premine chains (such as Hanzo Mainnet 36963) start with every account
+/// at balance 0 and `minBaseFee > 0`. Without fee-exempt admission for
+/// cryptographically attested PoAI state transitions (`applyAnchor`, `mint`,
+/// `applyParams`, `applyAttesters`), no account could ever pay gas for block 1
+/// to mint the initial $AI supply. Security is preserved fail-closed: only
+/// native PQ (`0x50`) calls directly to `poai::ADDRESS` with zero value, zero
+/// fee, bounded gas, and an attested-mutating selector qualify, and [`apply`]
+/// rejects (never commits) any fee-exempt PoAI call that reverts.
+pub fn is_fee_exempt_poai_tx(tx: &LuxTx, poai_active: bool) -> bool {
+    if !poai_active || !tx.is_pq() {
+        return false;
+    }
+    if tx.kind() != alloy_primitives::TxKind::Call(crate::poai::ADDRESS) {
+        return false;
+    }
+    if !tx.value().is_zero() {
+        return false;
+    }
+    if tx.max_fee_per_gas() != 0 || tx.max_priority_fee_per_gas().unwrap_or(0) != 0 {
+        return false;
+    }
+    if tx.gas_limit() == 0 || tx.gas_limit() > FEE_EXEMPT_POAI_MAX_GAS {
+        return false;
+    }
+    let input = tx.input();
+    if input.len() < 4 {
+        return false;
+    }
+    let sel = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
+    matches!(
+        sel,
+        crate::poai::selector::MINT
+            | crate::poai::selector::APPLY_ANCHOR
+            | crate::poai::selector::APPLY_PARAMS
+            | crate::poai::selector::APPLY_ATTESTERS
+    )
+}
+
 /// Run one transaction against `world` and commit what it did.
 ///
 /// `cumulative` is the gas the block has already used, because a receipt states
@@ -461,10 +508,11 @@ pub fn apply(
     {
         return Err(Invalid::Predicate);
     }
+    let fee_exempt_poai = is_fee_exempt_poai_tx(tx, env.active(&crate::poai::ADDRESS));
     // revm treats non-standard EIP-2718 types (such as 0x50 PQ) as
     // `TransactionType::Custom` and skips EIP-1559 fee-cap validation, so
     // enforce the EIP-1559 invariants explicitly for native PQ transactions.
-    if tx.is_pq() {
+    if tx.is_pq() && !fee_exempt_poai {
         let cap = tx.max_fee_per_gas();
         let tip = tx.max_priority_fee_per_gas().unwrap_or(0);
         if tip > cap {
@@ -480,7 +528,19 @@ pub fn apply(
         }
     }
 
-    let (result, state) = run(world, env, to_revm(tx, sender), Checks::All)?;
+    let checks = if fee_exempt_poai {
+        Checks::FeeExemptPoai
+    } else {
+        Checks::All
+    };
+    let (result, state) = run(world, env, to_revm(tx, sender), checks)?;
+    if fee_exempt_poai && !result.is_success() {
+        // Fail closed: an unattested, replayed, or otherwise reverting
+        // zero-fee PoAI call must never be committed into a block.
+        return Err(Invalid::Rejected(
+            "fee-exempt PoAI call reverted".into(),
+        ));
+    }
     let gas_used = result.gas_used();
     if cumulative.saturating_add(gas_used) > env.gas_limit {
         // Refused after running, because whether it fits is only known once the
@@ -526,6 +586,10 @@ pub fn apply(
 pub enum Checks {
     /// Every rule. What a block is verified under.
     All,
+    /// Protocol-native fee-exempt PoAI bootstrap (`applyAnchor`/`mint`/params):
+    /// only balance and base-fee checks are waived; nonce, block gas limit,
+    /// EIP-3607, and fail-closed execution success remain enforced.
+    FeeExemptPoai,
     /// The rules about being able to pay are set aside, and nothing else is.
     /// Only ever reachable through [`call`], which cannot commit.
     Simulated,
@@ -544,6 +608,7 @@ pub fn run(
 ) -> Result<(ExecutionResult, revm::state::EvmState), Invalid> {
     let spec = env.chain.spec(env.timestamp);
     let relaxed = checks == Checks::Simulated;
+    let fee_exempt = relaxed || checks == Checks::FeeExemptPoai;
     // The context borrows the world for exactly this transaction. Access lists
     // and warm slots are per-transaction state and are meant to be dropped
     // here; what carries between transactions is committed state, which lives
@@ -558,9 +623,9 @@ pub fn run(
             // block's (Go runs a call in a gas pool of its own). Every other
             // rule — gas metering, the interpreter, the precompile set — is
             // untouched.
-            c.disable_balance_check = relaxed;
+            c.disable_balance_check = fee_exempt;
             c.disable_block_gas_limit = relaxed;
-            c.disable_base_fee = relaxed;
+            c.disable_base_fee = fee_exempt;
             c.disable_nonce_check = relaxed;
             c.disable_eip3607 = relaxed;
         })
@@ -746,8 +811,14 @@ pub fn finish(
     gas_used: u64,
 ) -> Result<Built, Invalid> {
     if env.chain.at(env.timestamp).evm {
-        fee::covered(env.base_fee, env.block_gas_cost, &transactions, &receipts)
-            .map_err(Invalid::Fee)?;
+        fee::covered_with_poai(
+            env.base_fee,
+            env.block_gas_cost,
+            &transactions,
+            &receipts,
+            env.active(&crate::poai::ADDRESS),
+        )
+        .map_err(Invalid::Fee)?;
     }
     let encoded: Vec<Vec<u8>> = transactions.iter().map(|t| t.encoded_2718()).collect();
     let receipts_encoded: Vec<Vec<u8>> = receipts.iter().map(|r| r.encoded_2718()).collect();
@@ -813,7 +884,7 @@ fn envelope_for(tx: &LuxTx, receipt: Receipt) -> LuxReceipt {
 }
 
 /// A signed transaction as revm wants it stated.
-fn to_revm(tx: &LuxTx, sender: Address) -> TxEnv {
+pub fn to_revm(tx: &LuxTx, sender: Address) -> TxEnv {
     let mut builder = TxEnv::builder()
         .tx_type(Some(tx.tx_type_byte()))
         .caller(sender)
@@ -2499,5 +2570,150 @@ mod tests {
             U256::ZERO,
             "ecrecover is refused when disable_ecrecover = true at pqOnlyTimestamp"
         );
+    }
+
+    /// Zero-premine PQ-only chains (such as Hanzo Mainnet 36963) start with
+    /// every account at balance 0 and `base_fee > 0`. Protocol-native
+    /// fee-exempt PoAI calls (`0x50` PQ tx, 0 fee, 0 value, bounded gas,
+    /// attested PoAI mutating selector) must bootstrap native $AI from a
+    /// zero-balance caller, while forged/replayed PoAI calls, non-PoAI 0-fee
+    /// calls, and classical 0-fee calls are rejected fail-closed.
+    #[test]
+    fn fee_exempt_poai_bootstraps_zero_premine_chain_and_rejects_forgeries() {
+        use crate::pq_tx::{PqSigScheme, TxPq};
+        use alloy_eips::eip2930::AccessList;
+        use ml_dsa::{Keypair as _, MlDsa65, Seed, SigningKey as MlDsaSigningKey};
+
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/vectors/poai.json")).expect("json");
+        let v = file["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "mint_native_happy")
+            .unwrap();
+        let input = |i: usize| {
+            let s = v["steps"][i]["call"]["input"].as_str().unwrap();
+            Bytes::from(alloy_primitives::hex::decode(s).unwrap())
+        };
+        let c = &v["config"]["aiMiningConfig"];
+        let u = |k: &str| c[k].as_u64().unwrap();
+        let hex =
+            |x: &serde_json::Value| alloy_primitives::hex::decode(x.as_str().unwrap()).unwrap();
+        let cfg = poai::Config {
+            chain_id: u("chainId"),
+            network_id: u("networkId") as u32,
+            a_chain: hex(&c["aChainId"]).try_into().unwrap(),
+            generation: u("generation"),
+            corona_group_key: Vec::new(),
+            corona_key_era: 0,
+            attesters: c["attesters"].as_array().unwrap().iter().map(hex).collect(),
+            threshold: u("threshold") as u32,
+            asset: poai::Asset::Native,
+            genesis_start: u("genesisStart"),
+            params: None,
+        };
+
+        // Zero-premine genesis: no accounts funded at all, base_fee = 25 gwei, pqOnlyTimestamp = 0.
+        let g = genesis::Genesis {
+            alloc: Vec::new(),
+            ..genesis::mainnet()
+        };
+        let parent = g.sealed();
+        let mut world = g.world();
+        let mut env = g
+            .env()
+            .next(&parent, 0, v["steps"][1]["call"]["timestamp"].as_u64().unwrap())
+            .expect("env");
+        env.chain.pq_only_timestamp = Some(0);
+        env.activations.push(Activation {
+            address: poai::ADDRESS,
+            at: 0,
+        });
+        env.poai = Some(cfg.clone());
+        assert!(env.base_fee > 0, "base_fee must be nonzero on mainnet");
+        poai::configure(&mut poai::WorldLedger(&mut world), &cfg).expect("configures");
+
+        let mldsa_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&Seed::from([0x77u8; 32]));
+        let make_zero_fee_pq = |nonce: u64, to: Address, data: Bytes| {
+            let signed = TxPq {
+                chain_id: env.chain_id,
+                nonce,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 0,
+                gas_limit: FEE_EXEMPT_POAI_MAX_GAS,
+                to: Some(to),
+                value: U256::ZERO,
+                data,
+                access_list: AccessList::default(),
+                sig_scheme: PqSigScheme::MlDsa65,
+                public_key: Bytes::new(),
+            }
+            .sign_mldsa65(&mldsa_sk);
+            let sender = signed.verify_and_recover().expect("recovers");
+            (LuxTx::Pq(signed), sender)
+        };
+
+        // 1. Non-PoAI 0-fee PQ tx from zero-balance sender is rejected.
+        let (non_poai_tx, pq_sender) = make_zero_fee_pq(0, TO, Bytes::new());
+        assert_eq!(world.balance(&pq_sender), U256::ZERO);
+        assert!(!is_fee_exempt_poai_tx(&non_poai_tx, true));
+        assert!(
+            apply(&mut world, &env, 0, &non_poai_tx, pq_sender).is_err(),
+            "non-PoAI 0-fee tx must be rejected"
+        );
+
+        // 2. Forged/corrupted 0-fee PoAI call is rejected fail-closed and does NOT advance nonce.
+        let mut forged = input(0).to_vec();
+        let last = forged.len() - 1;
+        forged[last] ^= 0xff;
+        let (forged_tx, _) = make_zero_fee_pq(0, poai::ADDRESS, Bytes::from(forged));
+        assert!(is_fee_exempt_poai_tx(&forged_tx, true));
+        assert!(
+            apply(&mut world, &env, 0, &forged_tx, pq_sender).is_err(),
+            "forged 0-fee PoAI tx must be rejected fail-closed"
+        );
+        assert_eq!(world.nonce(&pq_sender), 0, "rejected tx must not mutate state");
+
+        // 3. Valid attested 0-fee PQ applyAnchor + mint seal full blocks via
+        // block::execute (exercising block::finish + fee::covered_with_poai)
+        // from balance == 0 and mint native $AI.
+        let (anchor_tx, _) = make_zero_fee_pq(0, poai::ADDRESS, input(0));
+        let block1 = execute(&mut world, &parent, &env, vec![(anchor_tx, pq_sender)])
+            .expect("valid attested 0-fee applyAnchor seals block 1");
+        assert_eq!(block1.header.header.number, 1);
+        assert_eq!(world.nonce(&pq_sender), 1);
+
+        let mut env2 = g
+            .env()
+            .next(&block1.header, env.block_gas_cost, env.timestamp + 1)
+            .expect("block 2 env");
+        env2.chain.pq_only_timestamp = Some(0);
+        env2.activations.push(Activation {
+            address: poai::ADDRESS,
+            at: 0,
+        });
+        env2.poai = Some(cfg.clone());
+        let (mint_tx, _) = make_zero_fee_pq(1, poai::ADDRESS, input(1));
+        let block2 = execute(&mut world, &block1.header, &env2, vec![(mint_tx, pq_sender)])
+            .expect("valid attested 0-fee mint seals block 2 even with nonzero block_gas_cost");
+        assert_eq!(block2.header.header.number, 2);
+        assert_eq!(world.nonce(&pq_sender), 2);
+
+        let user = address!("aa01000000000000000000000000000000000000");
+        let provider = address!("bb01000000000000000000000000000000000000");
+        assert_eq!(world.balance(&user), U256::from(700_000_000_000_000_000u64));
+        assert_eq!(
+            world.balance(&provider),
+            U256::from(300_000_000_000_000_000u64)
+        );
+
+        // 4. Replaying the same claim at 0 fee is rejected fail-closed (never committed).
+        let (replay_tx, _) = make_zero_fee_pq(2, poai::ADDRESS, input(1));
+        assert!(
+            apply(&mut world, &env, 0, &replay_tx, pq_sender).is_err(),
+            "replayed 0-fee PoAI mint must be rejected fail-closed"
+        );
+        assert_eq!(world.nonce(&pq_sender), 2);
     }
 }

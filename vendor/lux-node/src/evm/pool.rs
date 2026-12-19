@@ -190,6 +190,18 @@ impl Pool {
     /// Take `p` in, or refuse it. `nonce` is its sender's in the world the
     /// next block is built on.
     pub fn admit(&mut self, p: Pending, nonce: u64) -> Result<(), Error> {
+        self.admit_with_fee_exemption(p, nonce, false)
+    }
+
+    /// Take `p` in, optionally waiving only the base-fee floor for a
+    /// protocol-native fee-exempt PoAI bootstrap transaction that already
+    /// passed dry-run precompile validation in [`Evm::submit`].
+    pub fn admit_with_fee_exemption(
+        &mut self,
+        p: Pending,
+        nonce: u64,
+        fee_exempt: bool,
+    ) -> Result<(), Error> {
         let base_fee = self.base;
         if self.senders.contains_key(p.hash()) {
             return Ok(());
@@ -198,7 +210,7 @@ impl Pool {
         if n < nonce {
             return Err(Error::Invalid(format!("nonce too low: {n}, the next is {nonce}")));
         }
-        if p.tx.max_fee_per_gas() < base_fee {
+        if !fee_exempt && p.tx.max_fee_per_gas() < base_fee {
             return Err(Error::Invalid(format!(
                 "max fee per gas {} is below the base fee {base_fee}",
                 p.tx.max_fee_per_gas()
@@ -512,5 +524,22 @@ mod tests {
         small.refuse(b, 70);
         small.refuse(tx(3, 0, GWEI).sender, 60);
         assert_eq!((small.barred(&a, 0), small.barred(&b, 0)), (None, Some(70)));
+    }
+
+    #[test]
+    fn fee_exempt_admission_waives_only_base_fee() {
+        let mut pool = Pool::bounded(8, 8, 4, BASE);
+        let zero_fee = paying(1, 0, 0, 0);
+        assert!(
+            pool.admit_with_fee_exemption(zero_fee.clone(), 0, false).is_err(),
+            "normal admission refuses max_fee_per_gas < base_fee"
+        );
+        pool.admit_with_fee_exemption(zero_fee.clone(), 0, true)
+            .expect("fee-exempt PoAI admission waives base_fee floor");
+        assert!(holds(&pool, &zero_fee));
+        assert!(
+            pool.admit_with_fee_exemption(paying(2, 0, 0, 0), 1, true).is_err(),
+            "fee-exempt admission still enforces nonce floor"
+        );
     }
 }

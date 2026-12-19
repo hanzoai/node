@@ -139,12 +139,45 @@ fn sign_eip155_legacy_tx(chain_id: u64, nonce: u64, to: Address, value: U256) ->
     TxEnvelope::Legacy(signed).encoded_2718()
 }
 
-/// Create a minimal Anvil-funded genesis JSON for `chain_id` (zero block gas
-/// cost step so rapid test blocks never stall on dynamic fees).
+/// Deterministic FIPS 204 ML-DSA-65 signer for native `0x50` PQ transactions
+/// (required on `hanzo/mainnet` 36963 where `pqOnlyTimestamp = 0`).
+fn pq_signer() -> (ml_dsa::SigningKey<ml_dsa::MlDsa65>, Address) {
+    use ml_dsa::Keypair;
+    let seed = ml_dsa::Seed::try_from([0x42u8; 32].as_slice()).expect("32-byte seed");
+    let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed);
+    let pk = sk.verifying_key().encode();
+    let addr = lux_evm::pq_tx::derive_pq_address(lux_evm::pq_tx::PqSigScheme::MlDsa65, pk.as_slice());
+    (sk, addr)
+}
+
+/// Build an EIP-2718 `0x50` ML-DSA-65 signed PQ transfer.
+fn sign_pq_tx(chain_id: u64, nonce: u64, to: Address, value: U256) -> Vec<u8> {
+    let (sk, _) = pq_signer();
+    let signed = lux_evm::pq_tx::TxPq {
+        chain_id,
+        nonce,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: 30_000_000_000,
+        gas_limit: 21_000,
+        to: Some(to),
+        value,
+        data: Default::default(),
+        access_list: Default::default(),
+        sig_scheme: lux_evm::pq_tx::PqSigScheme::MlDsa65,
+        public_key: Default::default(),
+    }
+    .sign_mldsa65(&sk);
+    signed.encoded_2718()
+}
+
+/// Create a minimal funded genesis JSON for `chain_id` (both Anvil classical
+/// account #0 and the deterministic ML-DSA-65 PQ account, zero block gas cost
+/// step so rapid test blocks never stall on dynamic fees).
 fn funded_test_genesis(chain_id: u64) -> String {
     let (_, from) = anvil_signer();
+    let (_, pq_from) = pq_signer();
     format!(
-        r#"{{"config":{{"chainId":{chain_id},"feeConfig":{{"gasLimit":12000000,"targetBlockRate":2,"minBaseFee":25000000000,"targetGas":1000000000000,"baseFeeChangeDenominator":36,"minBlockGasCost":0,"maxBlockGasCost":1000000,"blockGasCostStep":0}}}},"gasLimit":"0xb71b00","difficulty":"0x0","baseFeePerGas":"0x5d21dba00","alloc":{{"{from:#x}":{{"balance":"0x3635c9adc5dea00000"}}}}}}"#
+        r#"{{"config":{{"chainId":{chain_id},"feeConfig":{{"gasLimit":12000000,"targetBlockRate":2,"minBaseFee":25000000000,"targetGas":1000000000000,"baseFeeChangeDenominator":36,"minBlockGasCost":0,"maxBlockGasCost":1000000,"blockGasCostStep":0}}}},"gasLimit":"0xb71b00","difficulty":"0x0","baseFeePerGas":"0x5d21dba00","alloc":{{"{from:#x}":{{"balance":"0x3635c9adc5dea00000"}},"{pq_from:#x}":{{"balance":"0x3635c9adc5dea00000"}}}}}}"#
     )
 }
 
@@ -172,7 +205,7 @@ fn boot_cluster(
     let slot_ids: Vec<(String, Id)> = slots
         .iter()
         .map(|s| {
-            let g = lux_node::genesis::parse(&s.genesis).expect("parse genesis");
+            let g = multi::prepare_slot_genesis(s, None).expect("prepare genesis");
             (s.key(), engine::stand_in(g.hash().0))
         })
         .collect();
@@ -290,9 +323,20 @@ fn five_nodes_three_brands_real_mainnet_mesh_and_rpc() {
                 json!({
                     "c": "/v1/chain/c",
                     "hanzo": "/v1/chain/hanzo",
+                    "q": "/v1/chain/q",
                     "zoo": "/v1/chain/zoo",
                 })
             );
+
+            // Public committee & peer info RPCs must return all 5 seats with zero private IPs.
+            let (code, comm) = http(at, "GET", "/v1/committee", "");
+            assert_eq!(code, 200, "node {i} /v1/committee");
+            assert_eq!(comm["chainCount"], 3);
+            assert!(!comm.to_string().contains("127.0.0.1"), "committee leaked loopback IP: {comm}");
+            let (code, peers_rpc) = rpc_call(at, "/v1/info", "info.peers", json!({}));
+            assert_eq!(code, 200, "node {i} info.peers");
+            assert_eq!(peers_rpc["result"]["numPeers"], 4);
+            assert!(!peers_rpc.to_string().contains("127.0.0.1"), "info.peers leaked IP: {peers_rpc}");
 
             for (alias, want_chain_hex, raw_genesis) in expected {
                 let (code, ch) = http(at, "GET", &format!("/v1/chain/{alias}/health"), "");
@@ -304,7 +348,9 @@ fn five_nodes_three_brands_real_mainnet_mesh_and_rpc() {
                 assert_eq!(code, 200);
                 assert_eq!(cid["result"], want_chain_hex, "node {i} {path} eth_chainId");
 
-                let want_hash = lux_node::genesis::parse(raw_genesis).unwrap().hash().to_string();
+                let mut want_g = lux_node::genesis::parse(raw_genesis).unwrap();
+                lux_node::genesis::apply_default_pq_upgrade(&mut want_g).unwrap();
+                let want_hash = want_g.hash().to_string();
                 let (code, blk) =
                     rpc_call(at, &path, "eth_getBlockByNumber", json!(["0x0", false]));
                 assert_eq!(code, 200);
@@ -392,7 +438,7 @@ fn five_nodes_all_nine_real_chains_mesh_routes_and_rss() {
             let (code, dir) = http(at, "GET", "/", "");
             assert_eq!(code, 200);
             let chains_obj = dir["chains"].as_object().expect("chains map");
-            assert_eq!(chains_obj.len(), 12, "3 canonical + 9 explicit routes");
+            assert_eq!(chains_obj.len(), 13, "3 canonical + 9 explicit routes + embedded Q-Chain");
 
             for (alias, want_chain_hex, raw_genesis) in routes {
                 assert!(chains_obj.contains_key(alias), "GET / missing {alias}");
@@ -405,7 +451,9 @@ fn five_nodes_all_nine_real_chains_mesh_routes_and_rss() {
                 assert_eq!(code, 200);
                 assert_eq!(cid["result"], want_chain_hex, "node {i} {path}");
 
-                let want_hash = lux_node::genesis::parse(raw_genesis).unwrap().hash().to_string();
+                let mut want_g = lux_node::genesis::parse(raw_genesis).unwrap();
+                lux_node::genesis::apply_default_pq_upgrade(&mut want_g).unwrap();
+                let want_hash = want_g.hash().to_string();
                 let (code, blk) =
                     rpc_call(at, &path, "eth_getBlockByNumber", json!(["0x0", false]));
                 assert_eq!(code, 200);
@@ -479,10 +527,15 @@ fn five_nodes_signed_evm_tx_and_single_host_loss_bft_resilience() {
             ("zoo", "/v1/chain/zoo/rpc", 200200u64),
         ];
 
-        // --- Phase 1: 5/5 validators alive, submit real EIP-155 legacy tx on all 3 brands ---
+        // --- Phase 1: 5/5 validators alive, submit real signed tx on all 3 brands ---
+        // hanzo/mainnet (36963) enforces strict-PQ (0x50 ML-DSA-65) from genesis.
         let mut tx_hashes_round1 = Vec::new();
         for (brand, path, chain_id) in chains {
-            let raw = sign_eip155_legacy_tx(chain_id, 0, recipient, value);
+            let raw = if chain_id == 36963 {
+                sign_pq_tx(chain_id, 0, recipient, value)
+            } else {
+                sign_eip155_legacy_tx(chain_id, 0, recipient, value)
+            };
             let (code, resp) = rpc_call(
                 rpcs[0],
                 path,
@@ -539,7 +592,11 @@ fn five_nodes_signed_evm_tx_and_single_host_loss_bft_resilience() {
 
         let mut tx_hashes_round2 = Vec::new();
         for (brand, path, chain_id) in chains {
-            let raw = sign_eip155_legacy_tx(chain_id, 1, recipient, value);
+            let raw = if chain_id == 36963 {
+                sign_pq_tx(chain_id, 1, recipient, value)
+            } else {
+                sign_eip155_legacy_tx(chain_id, 1, recipient, value)
+            };
             let (code, resp) = rpc_call(
                 live_rpcs[0],
                 path,

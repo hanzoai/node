@@ -147,6 +147,75 @@ pub struct LedgerStateSnapshot {
     pub domains: BTreeMap<String, CommittedDomainState>,
 }
 
+/// Canonical logical cloud services tracked for public on-chain visibility.
+pub const CANONICAL_LOGICAL_SERVICES: &[&str] = &[
+    "sql",
+    "kv",
+    "s3",
+    "pubsub",
+    "datastore",
+    "mpc",
+    "cloud",
+    "ingress",
+    "zt",
+    "enso",
+    "zen",
+];
+
+/// Public, IP-free representation of one HA domain's committed authority.
+/// Never carries network addresses, private LAN IPs, or internal hostnames.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicDomainState {
+    pub service: String,
+    pub epoch: u64,
+    pub owner_id: String,
+}
+
+/// Public, sanitized Quasar HA state commitment safe for on-chain anchoring
+/// and public blockchain/explorer RPC queries.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicStateSnapshot {
+    pub height: u64,
+    pub head_hash: String,
+    pub state_root: String,
+    pub public_state_hash: String,
+    pub quorum_term: u64,
+    pub has_quorum: bool,
+    pub committee_members_alive: usize,
+    pub quorum_threshold: u32,
+    pub domains: BTreeMap<String, PublicDomainState>,
+}
+
+/// Map an internal HA node identifier to a public, non-identifying logical ID.
+/// 20-byte hex ML-DSA-65 `NodeId`s are preserved in lowercase hex; internal
+/// hostnames (e.g. `dgx`, `evo`, `van`) or IPs are one-way domain-separated
+/// hashed so private topology never leaks onto public chains.
+pub fn sanitize_public_node_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "none".to_string();
+    }
+    let hex_candidate = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+    if hex_candidate.len() == 40 && hex_candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return hex_candidate.to_ascii_lowercase();
+    }
+    let mut h = Sha256::new();
+    h.update(b"hanzo-public-node-v1:");
+    h.update(trimmed.as_bytes());
+    let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("node-{}", &digest[..16])
+}
+
+/// Normalize an internal HA domain name to its canonical public logical service name.
+pub fn canonical_service_name(domain: &str) -> String {
+    match domain.trim().to_ascii_lowercase().as_str() {
+        "pg" | "postgres" | "postgresql" => "sql".to_string(),
+        "redis" | "valkey" => "kv".to_string(),
+        "clickhouse" | "ch" => "datastore".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Compute the deterministic SHA-256 state root over the sorted map of active
 /// `key -> {domain, epoch, owner, addr}`.
 pub fn compute_state_root(domains: &BTreeMap<String, CommittedDomainState>) -> String {
@@ -613,6 +682,45 @@ impl StateLedger {
             }),
         }
     }
+
+    /// Build a strictly sanitized public Quasar HA state commitment suitable
+    /// for on-chain anchoring and public explorer/RPC display. Strips all
+    /// private LAN IPs (`addr`) and internal hostnames (`owner`/`node_id`).
+    pub async fn public_snapshot(
+        backend: &Arc<dyn StorageBackend>,
+        quorum_term: u64,
+        has_quorum: bool,
+        committee_members_alive: usize,
+        quorum_threshold: u32,
+    ) -> Result<PublicStateSnapshot, String> {
+        let snap = Self::current_state(backend).await?;
+        let mut domains: BTreeMap<String, PublicDomainState> = BTreeMap::new();
+        for d in snap.domains.values() {
+            let service = canonical_service_name(&d.domain);
+            domains.insert(
+                service.clone(),
+                PublicDomainState {
+                    service,
+                    epoch: d.epoch,
+                    owner_id: sanitize_public_node_id(&d.owner),
+                },
+            );
+        }
+        let encoded = serde_json::to_vec(&(&snap.height, &snap.head_hash, &snap.state_root, &domains))
+            .map_err(|e| format!("marshal public state: {e}"))?;
+        let public_state_hash = sha256_hex(&encoded);
+        Ok(PublicStateSnapshot {
+            height: snap.height,
+            head_hash: snap.head_hash,
+            state_root: snap.state_root,
+            public_state_hash,
+            quorum_term,
+            has_quorum,
+            committee_members_alive,
+            quorum_threshold,
+            domains,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -930,5 +1038,57 @@ mod tests {
         assert_eq!(blocks[0].height, 1);
         assert_eq!(blocks[5].height, 6);
         reopened.stop().await;
+    }
+
+    #[tokio::test]
+    async fn public_snapshot_strips_private_ips_and_internal_hostnames() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open_quasar(dir.path()).await;
+
+        let _ = StateLedger::append(
+            &backend,
+            mk_entry("pg", "/hanzo/ha/pg/writer", "grant", 176, "dgx", "10.0.0.19:5432"),
+        )
+        .await
+        .unwrap();
+        let _ = StateLedger::append(
+            &backend,
+            mk_entry(
+                "kv",
+                "/hanzo/ha/kv/master",
+                "grant",
+                113,
+                "4e11d7cdbaa623cb463cdd764d689d96c210935d",
+                "10.0.0.57:6380",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let pub_snap = StateLedger::public_snapshot(&backend, 630, true, 3, 2)
+            .await
+            .unwrap();
+        let serialized = serde_json::to_string(&pub_snap).unwrap();
+
+        // Must never leak private LAN IPs, ports, or internal hostnames.
+        for forbidden in ["10.0.0.19", "10.0.0.57", "5432", "6380", "dgx", "\"addr\""] {
+            assert!(
+                !serialized.contains(forbidden),
+                "public_snapshot leaked forbidden token {forbidden:?}: {serialized}"
+            );
+        }
+
+        // Must preserve canonical logical service names, epochs, and ML-DSA-65 NodeIds.
+        assert_eq!(pub_snap.height, 2);
+        assert_eq!(pub_snap.quorum_term, 630);
+        assert!(pub_snap.has_quorum);
+        assert_eq!(pub_snap.domains["sql"].epoch, 176);
+        assert!(pub_snap.domains["sql"].owner_id.starts_with("node-"));
+        assert_eq!(
+            pub_snap.domains["kv"].owner_id,
+            "4e11d7cdbaa623cb463cdd764d689d96c210935d"
+        );
+        assert_eq!(pub_snap.public_state_hash.len(), 64);
+        backend.stop().await;
     }
 }

@@ -321,7 +321,8 @@ fn a_validator_that_starts_late_catches_up_and_signs_the_next_block() {
         assert_eq!(id, lead.id_at(h));
         let cert = ledger::decode(&raw).expect("decodes");
         assert_eq!(cert.position.height, h);
-        cert.verify_weighted(node.engine.set(), node.engine.set(), EPOCH)
+        let set = node.engine.set().expect("BLS validator set");
+        cert.verify_weighted(set, set, EPOCH)
             .expect("the kept certificate verifies");
     }
     // Catching up signed nothing: every height was decided without it.

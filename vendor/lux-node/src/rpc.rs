@@ -37,12 +37,144 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use crate::vm::{Error, Vm};
+
+/// Callback for node-level JSON-RPC methods (`info.getNodeID`, `info.peers`,
+/// `info.getCommittee`, `hanzo.getCloudState`, etc.).
+pub type InfoHandler = Arc<dyn Fn(&str, &Value) -> Option<Result<Value, Error>> + Send + Sync>;
+
+/// Callback returning a public, sanitized JSON snapshot (e.g. committee or
+/// Cloud HA state). Every value returned through public RPC endpoints is
+/// additionally filtered by [`sanitize_public_value`] to guarantee zero
+/// private LAN IP, internal hostname, or credential leakage.
+pub type PublicStateProvider = Arc<dyn Fn() -> Value + Send + Sync>;
+
+static CLOUD_STATE_PROVIDER: OnceLock<RwLock<Option<PublicStateProvider>>> = OnceLock::new();
+
+/// Register a process-wide sanitized public Cloud HA state provider consumed
+/// by `:19630` (`GET /v1/cloud/state` and `hanzo.getCloudState`).
+pub fn register_cloud_state_provider(provider: PublicStateProvider) {
+    let cell = CLOUD_STATE_PROVIDER.get_or_init(|| RwLock::new(None));
+    if let Ok(mut w) = cell.write() {
+        *w = Some(provider);
+    }
+}
+
+/// Read the latest public Cloud HA state from the registered provider, if any,
+/// passing it through [`sanitize_public_value`].
+pub fn current_cloud_state() -> Option<Value> {
+    let cell = CLOUD_STATE_PROVIDER.get()?;
+    let guard = cell.read().ok()?;
+    let mut val = guard.as_ref()?();
+    sanitize_public_value(&mut val);
+    Some(val)
+}
+
+/// Keys that must never appear in any public blockchain/RPC state payload.
+const FORBIDDEN_PUBLIC_KEYS: &[&str] = &[
+    "addr",
+    "address_ip",
+    "ip",
+    "private_ip",
+    "lan_ip",
+    "host",
+    "hostname",
+    "mesh",
+    "rpc",
+    "listen",
+    "quasar_listen",
+    "quasar_advertise",
+    "peers_addr",
+    "token",
+    "secret",
+    "password",
+    "private_key",
+    "signing_key",
+    "seed",
+    "mnemonic",
+    "cookie",
+    "authorization",
+];
+
+/// Returns `true` if `s` contains an RFC1918 / loopback IPv4 literal or
+/// `.local` / `.internal` host pattern that must never be published on-chain
+/// or over public RPC.
+pub fn contains_private_network_leak(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    if low.contains(".local")
+        || low.contains(".internal")
+        || low.contains(".svc.cluster")
+        || low.contains("127.0.0.")
+        || low.contains("localhost")
+    {
+        return true;
+    }
+    // Scan for dotted-quad IPv4 literals in private/loopback/link-local ranges.
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let token = &s[start..i];
+            let mut parts = token.split('.');
+            if let (Some(a), Some(b), Some(c), Some(d), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if let (Ok(o1), Ok(o2), Ok(_o3), Ok(_o4)) =
+                    (a.parse::<u8>(), b.parse::<u8>(), c.parse::<u8>(), d.parse::<u8>())
+                {
+                    let is_private = o1 == 10
+                        || o1 == 127
+                        || (o1 == 192 && o2 == 168)
+                        || (o1 == 172 && (16..=31).contains(&o2))
+                        || (o1 == 169 && o2 == 254)
+                        || (o1 == 100 && (64..=127).contains(&o2));
+                    if is_private {
+                        return true;
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Recursively scrub forbidden keys and private LAN IP / internal host strings
+/// from any JSON payload before it is served on public RPC surfaces.
+pub fn sanitize_public_value(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.retain(|k, _| {
+                let low = k.to_ascii_lowercase();
+                !FORBIDDEN_PUBLIC_KEYS.iter().any(|bad| low == *bad)
+            });
+            for v in map.values_mut() {
+                sanitize_public_value(v);
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                sanitize_public_value(item);
+            }
+        }
+        Value::String(s) => {
+            if contains_private_network_leak(s) {
+                *s = "[redacted]".to_string();
+            }
+        }
+        _ => {}
+    }
+}
 
 /// The largest request body this server will read.
 ///
@@ -90,6 +222,9 @@ pub struct Rpc {
     /// The chain served first, which `/` advertises as this node's RPC.
     primary: Option<String>,
     archive: Option<Archive>,
+    info_handler: Option<InfoHandler>,
+    committee_provider: Option<PublicStateProvider>,
+    cloud_state_provider: Option<PublicStateProvider>,
 }
 
 /// Where calls this node cannot answer are sent: `http://host:port`.
@@ -136,7 +271,28 @@ impl Rpc {
             chains: BTreeMap::new(),
             primary: None,
             archive: None,
+            info_handler: None,
+            committee_provider: None,
+            cloud_state_provider: None,
         }
+    }
+
+    /// Attach a handler for node-level JSON-RPC methods on `/v1/info`.
+    pub fn with_info_handler(mut self, handler: InfoHandler) -> Self {
+        self.info_handler = Some(handler);
+        self
+    }
+
+    /// Attach a provider for `GET /v1/committee` (sanitized public committee).
+    pub fn with_committee_provider(mut self, provider: PublicStateProvider) -> Self {
+        self.committee_provider = Some(provider);
+        self
+    }
+
+    /// Attach a provider for `GET /v1/cloud/state` and `hanzo.getCloudState`.
+    pub fn with_cloud_state_provider(mut self, provider: PublicStateProvider) -> Self {
+        self.cloud_state_provider = Some(provider);
+        self
     }
 
     /// Send what this node cannot answer to the archive at `url`, under the
@@ -267,7 +423,7 @@ impl Rpc {
     }
 
     /// The methods that belong to the node rather than to a chain.
-    fn node_call(&self, method: &str, _params: &Value) -> Result<Value, Error> {
+    fn node_call(&self, method: &str, params: &Value) -> Result<Value, Error> {
         match method {
             "info.getNodeVersion" => Ok(json!({
                 "version": self.version,
@@ -279,8 +435,43 @@ impl Rpc {
             "info.getBlockchainID" => Ok(json!({
                 "blockchains": self.chains.keys().map(|k| k.to_ascii_uppercase()).collect::<Vec<_>>(),
             })),
-            other => Err(Error::NoMethod(other.to_string())),
+            "hanzo.getCloudState" | "quasar.getState" => Ok(self.cloud_state_json()),
+            other => {
+                if let Some(ref handler) = self.info_handler {
+                    if let Some(res) = handler(other, params) {
+                        return res.map(|mut v| {
+                            sanitize_public_value(&mut v);
+                            v
+                        });
+                    }
+                }
+                Err(Error::NoMethod(other.to_string()))
+            }
         }
+    }
+
+    fn committee_json(&self) -> Value {
+        let mut val = match &self.committee_provider {
+            Some(p) => p(),
+            None => json!({"chains": []}),
+        };
+        sanitize_public_value(&mut val);
+        val
+    }
+
+    fn cloud_state_json(&self) -> Value {
+        let mut val = if let Some(ref p) = self.cloud_state_provider {
+            p()
+        } else if let Some(global) = current_cloud_state() {
+            global
+        } else {
+            json!({
+                "status": "unavailable",
+                "committee": self.committee_json(),
+            })
+        };
+        sanitize_public_value(&mut val);
+        val
     }
 
     /// Ask the archive, under the name this node was asked by.
@@ -293,7 +484,12 @@ impl Rpc {
     fn directory(&self) -> Value {
         let chains: serde_json::Map<String, Value> =
             self.chains.keys().map(|k| (k.clone(), json!(format!("/v1/chain/{k}")))).collect();
-        let mut endpoints = json!({"info": "/v1/info", "health": "/v1/health"});
+        let mut endpoints = json!({
+            "info": "/v1/info",
+            "health": "/v1/health",
+            "committee": "/v1/committee",
+            "cloudState": "/v1/cloud/state",
+        });
         if let Some(primary) = &self.primary {
             endpoints["rpc"] = json!(format!("/v1/chain/{primary}"));
         }
@@ -384,6 +580,8 @@ fn serve(node: &Rpc, stream: TcpStream) -> std::io::Result<()> {
             let (status, body) = node.health();
             respond(&stream, status, &body)
         }
+        Route::Committee => respond(&stream, 200, &node.committee_json()),
+        Route::CloudState => respond(&stream, 200, &node.cloud_state_json()),
         Route::ChainHealth(ref alias) => {
             if let Some(vm) = node.chain(alias) {
                 let healthy = vm.health().is_ok();
@@ -447,6 +645,8 @@ fn serve(node: &Rpc, stream: TcpStream) -> std::io::Result<()> {
 enum Route {
     Directory,
     Health,
+    Committee,
+    CloudState,
     ChainHealth(String),
     Node,
     Chain(String),
@@ -473,6 +673,8 @@ fn route(path: &str) -> Route {
     match parts.as_slice() {
         [] => Route::Directory,
         ["v1", "health"] | ["health"] | ["healthz"] => Route::Health,
+        ["v1", "committee"] => Route::Committee,
+        ["v1", "cloud", "state"] | ["v1", "quasar", "state"] => Route::CloudState,
         // A chain is keyed by its ALIAS, not by the spelling someone typed:
         // /v1/chain/c, /v1/chain/C, and /ext/bc/C/rpc name one chain, so the
         // alias is folded to upper case here and every caller downstream
@@ -853,5 +1055,91 @@ mod tests {
         let (_, dir) = call(serving.addr(), "GET", "/", "");
         assert_eq!(dir["archiveRpc"], format!("http://{at}"));
         assert_eq!(dir["chains"], json!({}), "an archive's chains are not advertised as ours");
+    }
+
+    #[test]
+    fn public_committee_and_cloud_state_routes_scrub_private_leaks() {
+        assert_eq!(route("/v1/committee"), Route::Committee);
+        assert_eq!(route("/v1/cloud/state"), Route::CloudState);
+        assert_eq!(route("/v1/quasar/state"), Route::CloudState);
+        assert!(contains_private_network_leak("10.0.0.19:5432"));
+        assert!(contains_private_network_leak("http://192.168.1.5:9630"));
+        assert!(contains_private_network_leak("dgx.local"));
+        assert!(contains_private_network_leak("sql.hanzo.svc.cluster.local"));
+        assert!(!contains_private_network_leak("4e11d7cdbaa623cb463cdd764d689d96c210935d"));
+        assert!(!contains_private_network_leak("https://api.hanzo.network/v1/chain/hanzo/rpc"));
+
+        let serving = Rpc::new(1, "hanzod/v0.6.9")
+            .with_info_handler(Arc::new(|method, _| match method {
+                "info.getNodeID" => Some(Ok(json!({
+                    "nodeID": "4e11d7cdbaa623cb463cdd764d689d96c210935d",
+                    "addr": "10.0.0.19:19640",
+                    "token": "secret-leak",
+                }))),
+                "info.peers" => Some(Ok(json!({
+                    "numPeers": 4,
+                    "peers": [{"nodeID": "7b2ff18121d1abf4e35f2df652d992948ac8e500", "ip": "10.0.0.57"}],
+                }))),
+                _ => None,
+            }))
+            .with_committee_provider(Arc::new(|| {
+                json!({
+                    "nodeID": "4e11d7cdbaa623cb463cdd764d689d96c210935d",
+                    "mesh": "10.0.0.19:19641",
+                    "chains": [{"key": "hanzo/mainnet", "chainId": 36963, "quorum": 4, "committeeSize": 5}],
+                })
+            }))
+            .with_cloud_state_provider(Arc::new(|| {
+                json!({
+                    "stateRoot": "0x3ee7a5d320e08877cac96df1c2cafb9730d962a648fb07beb0ed8ee8312ecaa8",
+                    "epoch": 176,
+                    "addr": "10.0.0.19:5432",
+                    "note": "leader at 10.0.0.19:5432",
+                })
+            }))
+            .listen("127.0.0.1:0".parse().expect("addr"))
+            .expect("listen");
+
+        let (code, node_id) = call(
+            serving.addr(),
+            "POST",
+            "/v1/info",
+            r#"{"jsonrpc":"2.0","id":1,"method":"info.getNodeID","params":{}}"#,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(node_id["result"]["nodeID"], "4e11d7cdbaa623cb463cdd764d689d96c210935d");
+        assert!(node_id["result"].get("addr").is_none());
+        assert!(node_id["result"].get("token").is_none());
+
+        let (code, peers) = call(
+            serving.addr(),
+            "POST",
+            "/v1/info",
+            r#"{"jsonrpc":"2.0","id":2,"method":"info.peers","params":{}}"#,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(peers["result"]["numPeers"], 4);
+        assert!(peers["result"]["peers"][0].get("ip").is_none());
+
+        let (code, comm) = call(serving.addr(), "GET", "/v1/committee", "");
+        assert_eq!(code, 200);
+        assert!(comm.get("mesh").is_none());
+        assert_eq!(comm["chains"][0]["chainId"], 36963);
+
+        let (code, cloud) = call(serving.addr(), "GET", "/v1/cloud/state", "");
+        assert_eq!(code, 200);
+        assert!(cloud.get("addr").is_none());
+        assert_eq!(cloud["note"], "[redacted]");
+        assert_eq!(cloud["epoch"], 176);
+
+        let (code, cloud_rpc) = call(
+            serving.addr(),
+            "POST",
+            "/v1/info",
+            r#"{"jsonrpc":"2.0","id":3,"method":"hanzo.getCloudState","params":{}}"#,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(cloud_rpc["result"]["epoch"], 176);
+        assert!(!cloud_rpc.to_string().contains("10.0.0."));
     }
 }

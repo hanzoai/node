@@ -256,7 +256,7 @@ fn five_node_pure_pq_mldsa65_quasar_certifies_rejects_bls_and_catches_up_fifth_n
         std::thread::scope(|scope| {
             for h in &mut hosts {
                 let p = all_peers.clone();
-                scope.spawn(move || h.sweep(&p));
+                scope.spawn(move || h.connect(&p, Duration::from_secs(5)));
             }
         });
         let caught = engines[4]
@@ -373,7 +373,7 @@ fn upgrade_gated_cluster_transitions_from_historical_bls_v3_to_mldsa65_v4_and_ca
         std::thread::scope(|scope| {
             for h in &mut hosts {
                 let p = all_peers.clone();
-                scope.spawn(move || h.sweep(&p));
+                scope.spawn(move || h.connect(&p, Duration::from_secs(5)));
             }
         });
         let caught = engines[4]

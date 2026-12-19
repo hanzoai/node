@@ -26,7 +26,9 @@ use std::path::{Path, PathBuf};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
-pub const DEFAULT_MIN_FREE_PCT: f64 = 20.0;
+/// A host may fill to 95% before new work is refused; the absolute floor
+/// below still protects small disks.
+pub const DEFAULT_MIN_FREE_PCT: f64 = 5.0;
 pub const DEFAULT_MIN_FREE_GIB: u64 = 64;
 pub const DEFAULT_MAX_IO_PSI_FULL_AVG10: f64 = 25.0;
 pub const DEFAULT_MAX_IO_PSI_FULL_AVG60: f64 = 20.0;
@@ -830,6 +832,11 @@ pub fn combined_governance_snapshot() -> ResourceGovernanceSnapshot {
 mod tests {
     use super::*;
 
+    /// The capacity cases below are written against a 20% floor.
+    fn policy20() -> StoragePolicy {
+        StoragePolicy { min_free_pct: 20.0, ..StoragePolicy::default() }
+    }
+
     fn healthy_metrics() -> StorageMetrics {
         StorageMetrics {
             mount_path: "/".to_string(),
@@ -859,7 +866,7 @@ mod tests {
     #[test]
     fn cumulative_atomic_disk_reservation_across_mounts_on_same_device() {
         let m = healthy_metrics(); // 600 GiB free on 1600 GiB (min 20% = 320 GiB)
-        let mut policy = StoragePolicy::default();
+        let mut policy = policy20();
         policy.max_concurrent_heavy_io_jobs = 4;
         // Existing lease on same device_id=259 already reserved 250 GiB.
         let existing = vec![StorageLeaseRecord {
@@ -889,7 +896,7 @@ mod tests {
     fn fail_closed_on_corrupted_ledger_and_missing_telemetry() {
         let tmp = std::env::temp_dir().join(format!("hanzo-storage-corrupt-{}.json", std::process::id()));
         fs::write(&tmp, "{corrupt json").unwrap();
-        let err = acquire_lease_at(&tmp, &healthy_metrics(), &StoragePolicy::default(), "b1", 10 * GIB)
+        let err = acquire_lease_at(&tmp, &healthy_metrics(), &policy20(), "b1", 10 * GIB)
             .expect_err("corrupt ledger must fail closed");
         assert!(err.contains("ERR_STORAGE_LEDGER_CORRUPT"), "got: {err}");
         let _ = fs::remove_file(&tmp);
@@ -898,7 +905,7 @@ mod tests {
         // Missing PSI telemetry must fail closed when required.
         let mut m = healthy_metrics();
         m.io_psi = None;
-        let mut p = StoragePolicy::default();
+        let mut p = policy20();
         p.require_psi_telemetry = true;
         let (res, _) = evaluate_admission_with_hysteresis(&m, &[], &p, "b1", 0, 1000, 0);
         let err = res.expect_err("missing psi must fail closed");
@@ -907,7 +914,7 @@ mod tests {
 
     #[test]
     fn hysteresis_and_cooldown_prevent_scheduling_oscillation() {
-        let policy = StoragePolicy::default();
+        let policy = policy20();
         let mut hot = healthy_metrics();
         hot.io_psi = Some(IoPressure { some_avg10: 40.0, some_avg60: 30.0, full_avg10: 30.0, full_avg60: 25.0 });
 
@@ -942,7 +949,7 @@ mod tests {
         ));
         let _ = fs::remove_file(&tmp);
         let m = healthy_metrics();
-        let policy = StoragePolicy::default();
+        let policy = policy20();
 
         let dead = StorageLedgerFile {
             version: 1,
@@ -976,7 +983,7 @@ mod tests {
     fn denies_build_when_nvme_temperature_exceeds_thermal_ceiling() {
         let mut m = healthy_metrics();
         m.nvme_max_temp_c = Some(71.0);
-        let (res, cd) = evaluate_admission_with_hysteresis(&m, &[], &StoragePolicy::default(), "cloud-build", 0, 2000, 0);
+        let (res, cd) = evaluate_admission_with_hysteresis(&m, &[], &policy20(), "cloud-build", 0, 2000, 0);
         assert!(res.unwrap_err().contains("ERR_STORAGE_THERMAL_DENIED"));
         assert_eq!(cd, 2060);
     }
@@ -1025,7 +1032,7 @@ mod tests {
             "expected NVMe Composite 56.0C (ignoring acpitz 86C & Sensor 1 84.85C), got {measured}"
         );
 
-        let policy = StoragePolicy::default();
+        let policy = policy20();
         assert_eq!(policy.max_nvme_temp_c, 70.0);
         assert_eq!(policy.clear_nvme_temp_c, 65.0);
 
@@ -1065,5 +1072,23 @@ mod tests {
             read_nvme_max_temp_c_from(&only_acpitz_nvme, &only_acpitz_hwmon),
             None
         );
+    }
+
+    #[test]
+    fn default_floor_admits_a_host_filled_to_ninety_four_percent() {
+        let mut m = healthy_metrics();
+        m.total_bytes = 3700 * GIB;
+        m.available_bytes = 222 * GIB;
+        m.free_pct = 6.0;
+        m.used_pct = 94.0;
+        let (res, _) = evaluate_admission_with_hysteresis(
+            &m, &[], &StoragePolicy::default(), "tasks_worker_claim", 0, 2000, 0);
+        assert!(res.is_ok(), "got: {res:?}");
+        m.available_bytes = 148 * GIB;
+        m.free_pct = 4.0;
+        m.used_pct = 96.0;
+        let (res, _) = evaluate_admission_with_hysteresis(
+            &m, &[], &StoragePolicy::default(), "tasks_worker_claim", 0, 2000, 0);
+        assert!(res.expect_err("below the floor").contains("ERR_STORAGE_CAPACITY_DENIED"));
     }
 }
