@@ -385,7 +385,9 @@ impl TasksWorker {
             st.busy_reason = busy_reason.clone();
             st.gpu_util_pct = gpu_util;
         }
-        if busy_reason.is_some() {
+        // A busy GPU alone does not stop the claim: a CPU-only job can still run,
+        // and a GPU job is released below by the same gate it would have met here.
+        if busy_reason.is_some() && self.busy_status_for(false).await.0.is_some() {
             self.metrics.busy_skips.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
@@ -460,7 +462,7 @@ impl TasksWorker {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !allow_busy {
-            if let (Some(reason), _) = self.busy_status().await {
+            if let (Some(reason), _) = self.busy_status_for(needs_gpu(&act.input)).await {
                 self.release_or_let_expire(
                     &cfg.cloud_api,
                     token,
@@ -777,6 +779,12 @@ impl TasksWorker {
                 if command.trim().is_empty() {
                     return Err("InvalidConfig: command or script required".to_string());
                 }
+                // The owner's own job runs on the host. Cloud writes `_submitter`
+                // from the submitting token (a body's value is dropped there), and
+                // it must name the person this machine is signed in as.
+                let owner_host = !is_queue_job
+                    && cfg.owner_runs
+                    && owner_submitted(input, crate::me::owner().map(|o| o.sub).as_deref());
                 // A queue job learns who it is and where to checkpoint. The
                 // directory is stable across attempts, so a job requeued after a
                 // lost worker (P2/P3) resumes instead of restarting.
@@ -862,11 +870,12 @@ impl TasksWorker {
                     // The operator, not the submitter, picks the sandbox on a queue
                     // job: GPU jobs need the host, and running on it is the
                     // operator's opt-in (HANZO_RESEARCH_ALLOW_WORKSPACE).
-                    sandbox: if is_queue_job {
+                    sandbox: if is_queue_job || owner_host {
                         Some("workspace".to_string())
                     } else {
                         input.get("sandbox").and_then(Value::as_str).map(str::to_owned)
                     },
+                    owner_host,
                     cloud_api: Some(cfg.cloud_api.clone()),
                     project: input
                         .get("project")
@@ -1298,4 +1307,28 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert!(paths.iter().all(|p| p.contains("/fail") && !p.contains("/terminate")));
     }
+}
+
+/// Whether a claimed job uses the GPU. Only a job that says it does not
+/// (`required_backend: "CPU"` or `cpu_only: true`) is CPU-only; anything else is
+/// treated as GPU work and waits for the GPU as before.
+pub(super) fn needs_gpu(input: &Value) -> bool {
+    let cpu_backend = input
+        .get("required_backend")
+        .and_then(Value::as_str)
+        .is_some_and(|b| b.trim().eq_ignore_ascii_case("CPU"));
+    let cpu_only = input.get("cpu_only").and_then(Value::as_bool).unwrap_or(false);
+    !(cpu_backend || cpu_only)
+}
+
+/// Whether cloud stamped this job as submitted by `owner` (the vault's `sub`).
+/// No owner signed in, or no stamp, is never a match.
+pub(super) fn owner_submitted(input: &Value, owner: Option<&str>) -> bool {
+    let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    input
+        .get("_submitter")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim() == owner)
 }

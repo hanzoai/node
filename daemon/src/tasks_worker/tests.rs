@@ -244,6 +244,7 @@ fn build_test_worker(
         gpu_lock_path: None,
         tiers: vec![],
         force_busy_reason: None,
+        owner_runs: true,
     };
     let worker = TasksWorker::for_test(
         cfg,
@@ -888,4 +889,28 @@ async fn fleet_registration_advertises_capacity_with_the_physical_machine() {
     assert_eq!(reg["cpus"], cap.cpus);
     assert_eq!(reg["memory"], cap.memory_bytes);
     assert_eq!(reg["gpus"].as_array().unwrap().len(), cap.gpus);
+}
+
+#[test]
+fn cpu_only_jobs_do_not_wait_for_the_gpu() {
+    use super::claim::needs_gpu;
+    assert!(needs_gpu(&serde_json::json!({"command": "nvidia-smi"})));
+    assert!(needs_gpu(&serde_json::json!({"required_backend": "CUDA"})));
+    assert!(!needs_gpu(&serde_json::json!({"required_backend": "cpu"})));
+    assert!(!needs_gpu(&serde_json::json!({"cpu_only": true})));
+    assert!(needs_gpu(&serde_json::json!({"cpu_only": false})));
+}
+
+#[test]
+fn only_the_owners_stamped_job_runs_on_the_host() {
+    use super::claim::owner_submitted;
+    let mine = serde_json::json!({"_submitter": "sub-zach", "command": "true"});
+    let theirs = serde_json::json!({"_submitter": "sub-denis", "command": "true"});
+    let unstamped = serde_json::json!({"command": "true"});
+    assert!(owner_submitted(&mine, Some("sub-zach")));
+    assert!(!owner_submitted(&theirs, Some("sub-zach")));
+    assert!(!owner_submitted(&unstamped, Some("sub-zach")));
+    // Nobody signed in here owns anything, even an empty stamp.
+    assert!(!owner_submitted(&mine, None));
+    assert!(!owner_submitted(&serde_json::json!({"_submitter": ""}), Some("")));
 }
