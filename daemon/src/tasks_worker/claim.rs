@@ -171,10 +171,11 @@ impl TasksWorker {
                 st.linked = true;
                 st.last_heartbeat = Some(ts);
                 st.last_error = None;
+                self.relink.notify_all();
                 Ok(())
             }
             Err(e) => {
-                self.state.lock().unwrap().last_error = Some(e.clone());
+                self.unlinked(Some(e.clone()));
                 Err(e)
             }
         }

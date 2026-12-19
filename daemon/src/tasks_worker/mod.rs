@@ -165,6 +165,9 @@ pub struct TasksWorker {
     pub(super) cfg: Mutex<WorkerConfig>,
     pub(super) hw: HardwareInventory,
     pub(super) state: Mutex<WorkerLiveState>,
+    // The stream sleeps while the worker is unlinked. Only successful
+    // registration and shutdown wake it, never a credential retry timer.
+    relink: std::sync::Condvar,
     pub metrics: WorkerMetrics,
     pub(super) dev: Arc<Dev>,
     pub(super) research: Arc<Research>,
@@ -314,6 +317,7 @@ impl TasksWorker {
             cfg: Mutex::new(cfg),
             hw,
             state: Mutex::new(WorkerLiveState::default()),
+            relink: std::sync::Condvar::new(),
             metrics: WorkerMetrics::default(),
             dev,
             research,
@@ -351,6 +355,7 @@ impl TasksWorker {
             cfg: Mutex::new(cfg),
             hw,
             state: Mutex::new(WorkerLiveState::default()),
+            relink: std::sync::Condvar::new(),
             metrics: WorkerMetrics::default(),
             dev,
             research,
@@ -390,9 +395,41 @@ impl TasksWorker {
     }
 
     pub fn shutdown(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
+        {
+            let _state = self.state.lock().unwrap();
+            self.stopped.store(true, Ordering::SeqCst);
+            self.relink.notify_all();
+        }
         self.wake_notify.notify_waiters();
         self.idle_notify.notify_waiters();
+    }
+
+    fn unlinked(&self, error: Option<String>) {
+        let mut st = self.state.lock().unwrap();
+        if st.last_error != error && error.as_deref() == Some("identity_required") {
+            eprintln!("hanzod tasks_worker: identity required, sign in with hanzo auth login on this worker");
+        }
+        st.linked = false;
+        st.sse_connected = false;
+        st.last_error = error;
+    }
+
+    fn wait_for_link(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        let _state = self.relink.wait_while(st, |st| {
+            !st.linked && !self.stopped.load(Ordering::SeqCst)
+        }).unwrap();
+        !self.stopped.load(Ordering::SeqCst)
+    }
+
+    async fn worker_credential(self: &Arc<Self>) -> Option<String> {
+        // A credential vault or a CLI refresh can block. Keep that work off
+        // the runtime shared with model service and consensus.
+        if !self.cfg.lock().unwrap().enabled {
+            return None;
+        }
+        let worker = Arc::clone(self);
+        tokio::task::spawn_blocking(move || worker.active_token()).await.ok().flatten()
     }
 
     pub fn active_token(&self) -> Option<String> {
@@ -890,8 +927,8 @@ impl TasksWorker {
             let mut reconcile = true;
             while !me.stopped.load(Ordering::Relaxed) {
                 let enabled = me.cfg.lock().unwrap().enabled;
-                if let Some(mut tok) = me.active_token().filter(|_| enabled) {
-                    if !registered {
+                if let Some(mut tok) = me.worker_credential().await {
+                    if !registered || !me.state.lock().unwrap().linked {
                         registered = me.register_and_heartbeat(&tok).await.is_ok();
                         reconcile = registered;
                     }
@@ -899,15 +936,19 @@ impl TasksWorker {
                         reconcile = false;
                         while !me.stopped.load(Ordering::Relaxed) {
                             match me.poll_and_execute_once(&tok, 0).await {
-                                Ok(true) => match me.active_token() {
+                                Ok(true) => match me.worker_credential().await {
                                     Some(next) => tok = next,
-                                    None => break,
+                                    None => {
+                                        me.unlinked(Some("identity_required".into()));
+                                        registered = false;
+                                        break;
+                                    }
                                 },
                                 Ok(false) => break,
                                 Err(e) => {
                                     // Reconcile after a successful re-link. Do not spin
                                     // on a rejected credential or on a failed transport.
-                                    me.state.lock().unwrap().last_error = Some(e);
+                                    me.unlinked(Some(e));
                                     registered = false;
                                     break;
                                 }
@@ -915,7 +956,7 @@ impl TasksWorker {
                         }
                     }
                 } else {
-                    me.state.lock().unwrap().linked = false;
+                    me.unlinked(enabled.then(|| "identity_required".into()));
                     registered = false;
                 }
 
@@ -928,7 +969,7 @@ impl TasksWorker {
                         // Presence must be fresh even when no work exists. A steady
                         // heartbeat is never permission to scan the job queues.
                         if registered && me.cfg.lock().unwrap().enabled {
-                            if let Some(t) = me.active_token() {
+                            if let Some(t) = me.worker_credential().await {
                                 let blocked = me.state.lock().unwrap().busy;
                                 registered = me.heartbeat_only(&t).await.is_ok();
                                 reconcile = blocked && !me.state.lock().unwrap().busy;

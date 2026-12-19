@@ -178,10 +178,11 @@ impl TasksWorker {
                     .redirects(0)
                     .build();
                 let mut failures = 0u32;
-                while !me.stopped.load(Ordering::Relaxed) {
+                while me.wait_for_link() {
                     let cfg = me.cfg.lock().unwrap().clone();
-                    let Some(tok) = me.active_token().filter(|_| cfg.enabled) else {
-                        std::thread::sleep(Duration::from_secs(5));
+                    let Some(tok) = cfg.enabled.then(|| me.active_token()).flatten() else {
+                        me.unlinked(cfg.enabled.then(|| "identity_required".into()));
+                        me.wake();
                         continue;
                     };
                     let url = format!(

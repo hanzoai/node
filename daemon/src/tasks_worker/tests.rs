@@ -271,6 +271,43 @@ fn build_test_worker(
 }
 
 #[tokio::test]
+async fn missing_identity_parks_stream_and_relinks_after_local_login() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    *worker.token_override.lock().unwrap() = Some(String::new());
+    let listener = Arc::clone(&worker);
+    let wait = tokio::task::spawn_blocking(move || listener.wait_for_link());
+    let consumer = worker.spawn_consumer(Duration::from_secs(60));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while worker.status_json()["last_error"] != "identity_required" {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert!(!wait.is_finished());
+    assert_eq!(worker.status_json()["linked"], false);
+    assert_eq!(srv.claims.load(Ordering::SeqCst), 0);
+    *worker.token_override.lock().unwrap() = Some("test-jwt-token".into());
+    worker.wake();
+    assert!(tokio::time::timeout(Duration::from_secs(4),wait).await.unwrap().unwrap());
+    assert_eq!(worker.status_json()["linked"], true);
+    assert!(worker.status_json()["last_error"].is_null());
+    worker.shutdown();
+    tokio::time::timeout(Duration::from_secs(3),consumer).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_releases_parked_event_stream() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let listener = Arc::clone(&worker);
+    let wait = tokio::task::spawn_blocking(move || listener.wait_for_link());
+    worker.shutdown();
+    assert!(!tokio::time::timeout(Duration::from_secs(2),wait).await.unwrap().unwrap());
+}
+
+#[tokio::test]
 async fn steady_heartbeats_never_issue_queue_claims() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
