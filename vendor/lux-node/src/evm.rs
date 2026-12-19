@@ -712,13 +712,13 @@ impl Evm {
         // replaces one — so a sender cannot commit its slots to more than its
         // balance, one affordable transaction at a time.
         let mut held = self.lock();
-        if tx.is_classical() {
-            let tip_ts =
-                held.blocks.get(&held.preferred).map_or(0, |b| b.header().timestamp);
-            let next_ts = unix_now().max(tip_ts);
-            if self.genesis.chain.at(next_ts).pq_only {
-                return Err(Error::Invalid(CLASSICAL_DISABLED_ERR.into()));
-            }
+        let tip_ts = held
+            .blocks
+            .get(&held.preferred)
+            .map_or(0, |b| b.header().timestamp);
+        let next_ts = unix_now().max(tip_ts);
+        if tx.is_classical() && self.genesis.chain.at(next_ts).pq_only {
+            return Err(Error::Invalid(CLASSICAL_DISABLED_ERR.into()));
         }
         if held.pending.get(&hash).is_some() {
             return Ok(hash);
@@ -732,12 +732,36 @@ impl Evm {
         let world = held.ahead(&sender);
         let nonce = world.nonce(&sender);
         let p = Pending { tx, sender };
-        let owed = held.pending.committed(&sender, p.tx.nonce()).saturating_add(p.cost());
-        if world.balance(&sender) < owed {
-            return Err(Error::Invalid(
-                "insufficient funds for gas * price + value, with what this sender has waiting"
-                    .into(),
-            ));
+        let sim_env = held
+            .blocks
+            .get(&held.preferred)
+            .and_then(|tip| self.env.next(tip.sealed(), 0, next_ts).ok());
+        let poai_active = sim_env
+            .as_ref()
+            .is_some_and(|env| env.active(&lux_evm::poai::ADDRESS));
+        if block::is_fee_exempt_poai_tx(&p.tx, poai_active) {
+            if p.tx.nonce() != nonce {
+                return Err(Error::Invalid(format!(
+                    "fee-exempt PoAI transaction must use current nonce {nonce}, got {}",
+                    p.tx.nonce()
+                )));
+            }
+            let env = sim_env.expect("poai_active implies sim_env");
+            let out = block::call(world.clone(), &env, block::to_revm(&p.tx, sender))
+                .map_err(|e| Error::Invalid(format!("fee-exempt PoAI validation failed: {e}")))?;
+            if !out.is_success() {
+                return Err(Error::Invalid(
+                    "fee-exempt PoAI transaction reverted during admission check".into(),
+                ));
+            }
+        } else {
+            let owed = held.pending.committed(&sender, p.tx.nonce()).saturating_add(p.cost());
+            if world.balance(&sender) < owed {
+                return Err(Error::Invalid(
+                    "insufficient funds for gas * price + value, with what this sender has waiting"
+                        .into(),
+                ));
+            }
         }
         held.pending.admit(p, nonce)?;
         Ok(hash)
