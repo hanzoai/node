@@ -13,6 +13,7 @@ struct MockTasksServer {
     claims: Arc<AtomicU64>,
     releases: Arc<AtomicU64>,
     fails: Arc<AtomicU64>,
+    failure_causes: Arc<Mutex<Vec<String>>>,
     completes: Arc<AtomicU64>,
     fleet_regs: Arc<AtomicU64>,
     fleet_hbs: Arc<AtomicU64>,
@@ -29,6 +30,7 @@ impl MockTasksServer {
         let claims = Arc::new(AtomicU64::new(0));
         let releases = Arc::new(AtomicU64::new(0));
         let fails = Arc::new(AtomicU64::new(0));
+        let failure_causes = Arc::new(Mutex::new(Vec::new()));
         let completes = Arc::new(AtomicU64::new(0));
         let fleet_regs = Arc::new(AtomicU64::new(0));
         let fleet_hbs = Arc::new(AtomicU64::new(0));
@@ -39,6 +41,7 @@ impl MockTasksServer {
         let cl_c = Arc::clone(&claims);
         let rel_c = Arc::clone(&releases);
         let fl_c = Arc::clone(&fails);
+        let causes = Arc::clone(&failure_causes);
         let cp_c = Arc::clone(&completes);
         let fr_c = Arc::clone(&fleet_regs);
         let fh_c = Arc::clone(&fleet_hbs);
@@ -123,6 +126,8 @@ impl MockTasksServer {
                     cp_c.fetch_add(1, Ordering::SeqCst);
                     (200, r#"{"status":"ACTIVITY_TASK_STATE_COMPLETED"}"#.to_string())
                 } else if method == "POST" && path.ends_with("/fail") {
+                    let body: Value = serde_json::from_str(body_str).unwrap_or_default();
+                    causes.lock().unwrap().push(body["cause"].as_str().unwrap_or_default().to_owned());
                     fl_c.fetch_add(1, Ordering::SeqCst);
                     (200, r#"{"status":"ACTIVITY_TASK_STATE_FAILED"}"#.to_string())
                 } else if method == "POST" && path == "/v1/research/runs" {
@@ -159,6 +164,7 @@ impl MockTasksServer {
             claims,
             releases,
             fails,
+            failure_causes,
             completes,
             fleet_regs,
             fleet_hbs,
@@ -358,6 +364,55 @@ async fn busy_research_run_skips_claim_then_idle_notify_completes_automatically(
     assert!(t0.elapsed() < Duration::from_secs(2));
     worker.shutdown();
     let _ = handle.await;
+}
+
+#[tokio::test]
+async fn gpu_research_retry_keeps_the_original_fault_and_syncs_both_receipts() {
+    for kind in ["research.tick", "research.bench"] {
+        let srv = MockTasksServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let (worker, research, _) = build_test_worker(dir.path(), &srv.addr);
+        // Same input on both claims. A marker in this test's temporary directory
+        // simulates a transient error without sharing the two run workspaces.
+        let marker = dir.path().join("first");
+        let command = format!("if mkdir '{}' 2>/dev/null; then exit 7; fi; exit 0", marker.display());
+        for attempt in [1, 2] {
+            srv.queued.lock().unwrap().push((
+                "gpu:dgx".into(),
+                json!({
+                    "execution": {"workflowId": "retry-wf", "runId": "retry-wf"},
+                    "type": {"name": kind},
+                    "taskQueue": "gpu:dgx",
+                    "attempt": attempt,
+                    "input": {"command": command, "sandbox": "workspace",
+                              "sync_cloud": true, "_attempt": 99}
+                }),
+            ));
+            assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+            assert_eq!(srv.fails.load(Ordering::SeqCst), 1);
+            assert_eq!(srv.completes.load(Ordering::SeqCst), attempt - 1);
+        }
+
+        let uploads = srv.research_runs.lock().unwrap();
+        assert_eq!(uploads.len(), 2);
+        let first = &uploads[0]["runs"][0];
+        let second = &uploads[1]["runs"][0];
+        assert_eq!(first["id"], "task_retry-wf");
+        assert_ne!(first["id"], second["id"]);
+        for (index, receipt) in [first, second].iter().enumerate() {
+            let by: Value = serde_json::from_str(receipt["by"].as_str().unwrap()).unwrap();
+            assert_eq!(by["attempt"], index + 1);
+            assert_eq!(by["workflow_id"], "retry-wf");
+            let run = research.get_run(receipt["id"].as_str().unwrap()).unwrap().unwrap();
+            assert!(run.cloud_synced);
+            assert_eq!(run.benchmark, kind);
+            assert_eq!(run.exit_code, Some(if index == 0 { 7 } else { 0 }));
+            assert_eq!(run.status, if index == 0 { "faulted" } else { "complete" });
+        }
+        let failures = srv.failure_causes.lock().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("task_retry-wf (attempt 1): command exited with status 7"));
+    }
 }
 
 #[tokio::test]

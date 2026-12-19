@@ -493,7 +493,6 @@ impl TasksWorker {
             let class = if matches!(class, "p1" | "p2" | "p3" | "p4") { class } else { "p4" };
             if let Some(o) = act.input.as_object_mut() {
                 o.insert("class".into(), json!(class));
-                o.insert("_attempt".into(), json!(act.attempt.max(1)));
             }
         }
         self.metrics.jobs_claimed.fetch_add(1, Ordering::Relaxed);
@@ -893,7 +892,6 @@ impl TasksWorker {
                 // lost worker (P2/P3) resumes instead of restarting.
                 let command = if is_queue_job && act_type == "hanzod.run" {
                     let dir = crate::paths::data().join("checkpoints").join(wf_id);
-                    let attempt = input.get("_attempt").and_then(Value::as_u64).unwrap_or(1);
                     format!(
                         "export JOB_ID='{wf_id}' JOB_ATTEMPT={attempt} CHECKPOINT_DIR='{d}'; mkdir -p \"$CHECKPOINT_DIR\"; {command}",
                         d = dir.display()
@@ -1010,9 +1008,10 @@ impl TasksWorker {
                 if run.status == "complete" {
                     Ok(json!(run))
                 } else {
-                    Err(run
-                        .error
-                        .unwrap_or_else(|| format!("command exited with {:?}", run.exit_code)))
+                    // A failed activity has no result payload. Keep the exact
+                    // receipt discoverable even after another claim succeeds.
+                    let cause = run.error.unwrap_or_else(|| format!("command exited with {:?}", run.exit_code));
+                    Err(format!("{} (attempt {attempt}): {cause}", run.id))
                 }
             }
             other => Err(format!("UnsupportedActivity: {other}")),
