@@ -13,7 +13,9 @@
 
 mod outbox;
 mod run_receipt;
+mod upload;
 pub(crate) use outbox::Delivery;
+pub(crate) use run_receipt::scientist_label;
 use crate::ledger::Ledger;
 use crate::me;
 use crate::paths;
@@ -2103,6 +2105,17 @@ impl Research {
         delivery: Option<Delivery>,
         resolve: impl FnOnce() -> Option<String> + Send + 'static,
     ) -> io::Result<LocalResearchRun> {
+        self.execute_with_renewal(who, req, delivery, resolve, || None).await
+    }
+
+    pub(crate) async fn execute_with_renewal(
+        &self,
+        who: &str,
+        req: ExecuteResearchReq,
+        delivery: Option<Delivery>,
+        resolve: impl FnOnce() -> Option<String> + Send + 'static,
+        renew: impl FnOnce() -> Option<String> + Send + 'static,
+    ) -> io::Result<LocalResearchRun> {
         let benchmark = req.benchmark.trim().to_string();
         let command = req.command.trim().to_string();
         if benchmark.is_empty() || command.is_empty() {
@@ -2119,7 +2132,7 @@ impl Research {
                 if let Some((mut run, bytes)) = self.saved_delivery(key)? {
                     if !run.cloud_synced {
                         let _active_guard = self.hold_active_guard();
-                        self.upload_measurement(&mut run, bytes, req.project, resolve).await?;
+                        self.upload_measurement(&mut run, bytes, req.project, resolve, renew).await?;
                         self.save_run(&run)?;
                     }
                     self.ledger.record(who, "research.redelivery",
@@ -2300,7 +2313,7 @@ impl Research {
                     self.stage_delivery(key, &record, &uploaded_blobs)?;
                 }
             }
-            self.upload_measurement(&mut record, uploaded_blobs, req.project, resolve).await?;
+            self.upload_measurement(&mut record, uploaded_blobs, req.project, resolve, renew).await?;
         }
 
         self.save_run(&record)?;
@@ -2318,13 +2331,14 @@ impl Research {
         uploaded_blobs: Vec<(ArtifactDigest, Vec<u8>)>,
         proj: Option<String>,
         resolve: impl FnOnce() -> Option<String> + Send + 'static,
+        renew: impl FnOnce() -> Option<String> + Send + 'static,
     ) -> io::Result<()> {
         let bearer = tokio::task::spawn_blocking(resolve).await.ok().flatten();
         if let Some(tok) = bearer {
             let api = self.cloud_api.clone();
             let run_clone = record.clone();
             let sync_res = tokio::task::spawn_blocking(move || {
-                sync_to_cloud(&api, &tok, proj.as_deref(), &run_clone, &uploaded_blobs)
+                sync_to_cloud(&api, &tok, proj.as_deref(), &run_clone, &uploaded_blobs, renew)
             })
             .await
             .map_err(io::Error::other)?;
@@ -2800,8 +2814,9 @@ fn sync_to_cloud(
     project: Option<&str>,
     run: &LocalResearchRun,
     blobs: &[(ArtifactDigest, Vec<u8>)],
+    renew: impl FnOnce() -> Option<String>,
 ) -> Result<(), String> {
-    let auth_header = format!("Bearer {bearer}");
+    let mut upload = upload::Upload::new(bearer, renew);
     // Do not follow redirects carrying research data or authorization.
     let agent = ureq::AgentBuilder::new().redirects(0).build();
     let mut uploaded = std::collections::BTreeSet::new();
@@ -2820,15 +2835,14 @@ fn sync_to_cloud(
         });
         let mut req = agent.post(&format!("{cloud_api}/v1/research/artifacts"))
             .timeout(Duration::from_secs(15))
-            .set("Authorization", &auth_header)
             .set("Content-Type", "application/json");
         if let Some(p) = project {
             req = req.set("X-Project-Id", p);
         }
-        match req.send_string(&payload.to_string()) {
+        match upload.post(req, &payload.to_string()) {
             Ok(resp) => check_artifact_receipt(&research_receipt(resp)?, &art.sha256)?,
             Err(ureq::Error::Transport(err)) => {
-                reconcile_artifact(&agent, cloud_api, &auth_header, project, bytes)
+                reconcile_artifact(&agent, cloud_api, &upload.header(), project, bytes)
                     .map_err(|e| format!("artifact {}: {err}, {e}", art.path))?;
             }
             Err(err) => return Err(format!("artifact {}: {err}", art.path)),
@@ -2871,7 +2885,7 @@ fn sync_to_cloud(
         "notes": notes,
     });
     if let Some(by) = &run.scientist {
-        run_entry["by"] = json!(by);
+        run_receipt::attach_scientist(&mut run_entry, by);
     }
     // The cloud Run names these `candidate` and `study`; under those keys a run joins its
     // study's improvement review and the candidate's promotion gate. The hypothesis has no
@@ -2885,15 +2899,15 @@ fn sync_to_cloud(
     let run_payload = json!({ "runs": [run_entry] });
     let mut req = agent.post(&format!("{cloud_api}/v1/research/runs"))
         .timeout(Duration::from_secs(45))
-        .set("Authorization", &auth_header)
         .set("Content-Type", "application/json");
     if let Some(p) = project {
         req = req.set("X-Project-Id", p);
     }
+    let result = upload.post(req, &run_payload.to_string());
     let confirm = || run_receipt::read_back(
-        &agent, cloud_api, &auth_header, project, &run_payload["runs"][0],
+        &agent, cloud_api, &upload.header(), project, &run_payload["runs"][0],
     );
-    let response = match req.send_string(&run_payload.to_string()) {
+    let response = match result {
         Ok(response) => response,
         Err(ureq::Error::Transport(err)) => {
             return confirm().map_err(|e| format!("runs: {err}, {e}"));
@@ -2971,7 +2985,7 @@ mod tests {
                 conn.write_all(response).unwrap();
             }
         });
-        sync_to_cloud(&api, "local-test", Some("trial"), &run, &[(art, raw.to_vec())]).unwrap();
+        sync_to_cloud(&api, "local-test", Some("trial"), &run, &[(art, raw.to_vec())], || None).unwrap();
         t.join().unwrap();
     }
 
@@ -3196,6 +3210,15 @@ mod tests {
 
     #[tokio::test]
     async fn expired_upload_can_finish_without_executing_another_trial() {
+        check_expired_upload(false).await;
+    }
+
+    #[tokio::test]
+    async fn same_lease_renewal_delivers_in_the_original_attempt() {
+        check_expired_upload(true).await;
+    }
+
+    async fn check_expired_upload(renew: bool) {
         let (addr, received, server) = test_upload_server(true).await;
         let api = format!("http://{addr}");
         let dir = tempfile::tempdir().unwrap();
@@ -3208,23 +3231,38 @@ mod tests {
             "benchmark":"test", "command":"printf x >> once && printf result", "artifact_paths":["once"]
         })).unwrap();
         let key = || Delivery::new("w","r","device",&api,&json!({"command":"measure"}),"test").unwrap();
-        let first = device.execute_with_sync_bearer(
-            "tasks-worker", req("first"), Some(key()), || Some("test".into())
-        ).await.unwrap();
-        assert!(first.error.as_deref().unwrap().contains("401"));
-        assert!(!first.cloud_synced);
-        let retried = device.execute_with_sync_bearer(
-            "tasks-worker", req("second"), Some(key()), || Some("test".into())
-        ).await.unwrap();
-        assert!(retried.cloud_synced, "{:?}", retried.error);
-        assert!(retried.error.is_none());
-        assert_eq!(first.id, retried.id);
-        assert_eq!(first.artifacts, retried.artifacts);
+        let done = if renew {
+            use base64::Engine as _;
+            let fixture = |exp: u32| {
+                let payload = json!({"sub":"worker", "org":"test", "exp":exp});
+                let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
+                format!("fixture.{body}.local")
+            };
+            device.execute_with_renewal(
+                "tasks-worker", req("first"), Some(key()),
+                move || Some(fixture(1)), move || Some(fixture(u32::MAX))
+            ).await.unwrap()
+        } else {
+            let first = device.execute_with_sync_bearer(
+                "tasks-worker", req("first"), Some(key()), || Some("test".into())
+            ).await.unwrap();
+            assert!(first.error.as_deref().unwrap().contains("401"));
+            assert!(!first.cloud_synced);
+            let retried = device.execute_with_sync_bearer(
+                "tasks-worker", req("second"), Some(key()), || Some("test".into())
+            ).await.unwrap();
+            assert_eq!(first.id, retried.id);
+            assert_eq!(first.artifacts, retried.artifacts);
+            retried
+        };
+        assert!(done.cloud_synced, "{:?}", done.error);
+        assert!(done.error.is_none());
         assert_eq!(std::fs::read(dir.path().join("once")).unwrap(), b"x");
         server.await.unwrap();
         assert_eq!(received.lock().unwrap().len(), 3);
         let (saved, pending) = device.saved_delivery(&key()).unwrap().unwrap();
         assert!(saved.cloud_synced);
+        assert_eq!(saved.id, done.id);
         assert!(pending.is_empty());
     }
 

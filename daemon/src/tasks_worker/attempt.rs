@@ -32,14 +32,14 @@ pub(super) fn attribution(
         "protocol",
         "trial",
         "mcp_version",
+        "mcp_client",
     ] {
-        let label = input["scientist"][key].as_str().map(str::trim).filter(|s| {
-            !s.is_empty()
-                && s.len() <= 128
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-:/@+".contains(&b))
-        });
-        data[key] = json!(label.unwrap_or("unknown"));
+        let value = if key == "mcp_client" {
+            &input["mcp_client"]
+        } else {
+            &input["scientist"][key]
+        };
+        data[key] = json!(crate::research::scientist_label(value).unwrap_or("unknown"));
     }
     data.to_string()
 }
@@ -59,6 +59,16 @@ mod tests {
         assert_ne!(second, receipt_id(&second, &second, 1));
         let long = "x".repeat(128);
         assert!(receipt_id(&long, &long, 1).len() <= 128);
+    }
+    #[test]
+    fn mcp_client_comes_from_the_receiving_transport() {
+        let mut input = json!({"mcp_client":"agent-kit@1","scientist":{"mcp_client":"forged"}});
+        let capture = |v: &Value| {
+            serde_json::from_str::<Value>(&attribution(v, "job", "run", 1, "node")).unwrap()
+        };
+        assert_eq!(capture(&input)["mcp_client"], "agent-kit@1");
+        input["mcp_client"] = json!("untrusted credentials");
+        assert_eq!(capture(&input)["mcp_client"], "unknown");
     }
     #[test]
     fn records_claim_identity_not_job_attempt_or_model_under_test() {

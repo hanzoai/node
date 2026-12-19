@@ -3,6 +3,35 @@
 use super::{research_receipt, Value};
 use std::{collections::BTreeSet, time::Duration};
 
+pub(crate) fn scientist_label(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-:/@+".contains(&b))
+    })
+}
+
+// Preserve the structured receipt while indexing its declared labels for Science.
+pub(super) fn attach_scientist(run: &mut Value, raw: &str) {
+    run["by"] = Value::String(raw.to_owned());
+    let Ok(receipt) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    if receipt["schema"] != "scientist/v1" {
+        return;
+    }
+    for (source, field) in [
+        ("model", "agent_model"),
+        ("harness", "agent_harness"),
+        ("mcp_client", "mcp_client"),
+    ] {
+        if let Some(value) = scientist_label(&receipt[source]).filter(|s| *s != "unknown") {
+            run[field] = Value::String(value.to_owned());
+        }
+    }
+}
+
 // Go JSON can encode 7.0 as 7. Only coerce integers inside the range
 // where conversion to f64 is one to one.
 fn same_number(x: &Value, y: &Value) -> bool {
@@ -70,7 +99,14 @@ fn matches(row: &Value, expected: &Value, project: &str) -> bool {
             return false;
         }
     }
-    for key in ["by", "study", "candidate"] {
+    for key in [
+        "by",
+        "study",
+        "candidate",
+        "agent_model",
+        "agent_harness",
+        "mcp_client",
+    ] {
         if ![&row[key], &expected[key]]
             .iter()
             .all(|v| v.is_null() || v.is_string())
@@ -152,6 +188,43 @@ mod tests {
         row["measures"][0]["value"] = json!(7);
         row["evidence_refs"] = json!([hash]);
         (row, expected)
+    }
+
+    #[test]
+    fn indexes_the_scientist_independently_of_the_subject() {
+        let (mut row, mut exp) = pair();
+        let who = json!({
+            "schema":"scientist/v1", "model":"family:small", "harness":"code-lab",
+            "mcp_client":"kit@1", "trial":"t1", "reasoning_effort":"medium"
+        })
+        .to_string();
+        attach_scientist(&mut exp, &who);
+        assert_eq!(exp["agent_model"], "family:small");
+        assert_eq!(exp["agent_harness"], "code-lab");
+        assert_eq!(exp["mcp_client"], "kit@1");
+        assert_eq!(exp["by"], who);
+        assert_eq!(exp["system"], "ra");
+        attach_scientist(&mut row, &who);
+        assert!(matches(&row, &exp, "z"));
+        for key in ["agent_model", "agent_harness", "mcp_client"] {
+            let mut changed = row.clone();
+            changed[key] = json!("unrelated");
+            assert!(!matches(&changed, &exp, "z"));
+        }
+    }
+
+    #[test]
+    fn no_model_guess_for_unknown_or_legacy_attribution() {
+        for raw in [
+            "old-run",
+            r#"{"schema":"scientist/v2","model":"future"}"#,
+            r#"{"schema":"scientist/v1","model":"unknown","harness":"bad label"}"#,
+            r#"{"schema":"scientist/v1","model":null}"#,
+        ] {
+            let mut item = json!({"system":"subject"});
+            attach_scientist(&mut item, raw);
+            assert_eq!(item, json!({"system":"subject","by":raw}));
+        }
     }
 
     #[test]
@@ -305,6 +378,7 @@ mod tests {
             Some("lab"),
             &run,
             &[(log, raw.to_vec()), (report, raw.to_vec())],
+            || None,
         )
         .unwrap();
         h.join().unwrap();
