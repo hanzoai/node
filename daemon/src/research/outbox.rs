@@ -76,6 +76,65 @@ fn check(art: &ArtifactDigest, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// The run's pending upload bytes, one per artifact in order, each matching its digest.
+fn pending(db: &Connection, run: &LocalResearchRun) -> io::Result<Blobs> {
+    let mut stmt = db
+        .prepare("SELECT part,content FROM research_pending WHERE run_id=?1 ORDER BY part")
+        .map_err(io::Error::other)?;
+    let mut rows = stmt.query([&run.id]).map_err(io::Error::other)?;
+    let mut blobs = Vec::new();
+    while let Some(row) = rows.next().map_err(io::Error::other)? {
+        let i = blobs.len();
+        if row.get::<_, i64>(0).map_err(io::Error::other)? != i as i64 {
+            return Err(invalid());
+        }
+        let art = run.artifacts.get(i).ok_or_else(invalid)?;
+        let bytes: Vec<u8> = row.get(1).map_err(io::Error::other)?;
+        check(art, &bytes)?;
+        blobs.push((art.clone(), bytes));
+    }
+    if blobs.len() != run.artifacts.len() {
+        return Err(invalid());
+    }
+    Ok(blobs)
+}
+
+/// Writes the finished run and the bytes it will upload.
+fn stage_in(tx: &Connection, run: &LocalResearchRun, blobs: &[(ArtifactDigest, Vec<u8>)]) -> io::Result<()> {
+    let payload = serde_json::to_string(run).map_err(io::Error::other)?;
+    if tx
+        .execute(
+            "UPDATE research_runs SET payload=?2 WHERE id=?1",
+            params![run.id, payload],
+        )
+        .map_err(io::Error::other)?
+        != 1
+    {
+        return Err(invalid());
+    }
+    for (pos, (_, bytes)) in blobs.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO research_pending(run_id,part,content) VALUES (?1,?2,?3)",
+            params![run.id, pos as i64, bytes],
+        )
+        .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+fn consistent(run: &LocalResearchRun, blobs: &[(ArtifactDigest, Vec<u8>)]) -> io::Result<()> {
+    if run.cloud_synced || run.artifacts.len() != blobs.len() || blobs.is_empty() {
+        return Err(invalid());
+    }
+    for (art, (meta, bytes)) in run.artifacts.iter().zip(blobs) {
+        if art != meta {
+            return Err(invalid());
+        }
+        check(art, bytes)?;
+    }
+    Ok(())
+}
+
 impl Research {
     /// Store the finished observation and its immutable upload bytes together
     /// before any network I/O. A completed delivery always keeps its original ID.
@@ -85,46 +144,39 @@ impl Research {
         run: &LocalResearchRun,
         blobs: &[(ArtifactDigest, Vec<u8>)],
     ) -> io::Result<()> {
-        if run.cloud_synced
-            || run.status != "complete"
-            || run.artifacts.len() != blobs.len()
-            || blobs.is_empty()
-        {
+        if run.status != "complete" {
             return Err(invalid());
         }
-        for (art, (meta, bytes)) in run.artifacts.iter().zip(blobs) {
-            if art != meta {
-                return Err(invalid());
-            }
-            check(art, bytes)?;
-        }
-        let payload = serde_json::to_string(run).map_err(io::Error::other)?;
+        consistent(run, blobs)?;
         self.with_db(|db| {
             let tx = db.unchecked_transaction().map_err(io::Error::other)?;
-            if tx
-                .execute(
-                    "UPDATE research_runs SET payload=?2 WHERE id=?1",
-                    params![run.id, payload],
-                )
-                .map_err(io::Error::other)?
-                != 1
-            {
-                return Err(invalid());
-            }
+            stage_in(&tx, run, blobs)?;
             tx.execute(
                 "INSERT INTO research_deliveries(job,scope,run_id) VALUES (?1,?2,?3)",
                 params![key.job, key.scope, run.id],
             )
             .map_err(io::Error::other)?;
-            for (pos, (_, bytes)) in blobs.iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO research_pending(run_id,part,content) VALUES (?1,?2,?3)",
-                    params![run.id, pos as i64, bytes],
-                )
-                .map_err(io::Error::other)?;
-            }
             tx.commit().map_err(io::Error::other)
         })
+    }
+
+    /// The same for a run no job delivers: a retry of its id uploads these bytes once.
+    pub(super) fn stage(
+        &self,
+        run: &LocalResearchRun,
+        blobs: &[(ArtifactDigest, Vec<u8>)],
+    ) -> io::Result<()> {
+        consistent(run, blobs)?;
+        self.with_db(|db| {
+            let tx = db.unchecked_transaction().map_err(io::Error::other)?;
+            stage_in(&tx, run, blobs)?;
+            tx.commit().map_err(io::Error::other)
+        })
+    }
+
+    /// What `run` has yet to upload; fails when the saved bytes do not match its artifacts.
+    pub(super) fn pending(&self, run: &LocalResearchRun) -> io::Result<Blobs> {
+        self.with_db(|db| pending(db, run))
     }
 
     pub(super) fn saved_delivery(
@@ -167,25 +219,7 @@ impl Research {
             }
             let mut blobs = Vec::new();
             if !run.cloud_synced {
-                let mut stmt = db
-                    .prepare(
-                        "SELECT part,content FROM research_pending WHERE run_id=?1 ORDER BY part",
-                    )
-                    .map_err(io::Error::other)?;
-                let mut rows = stmt.query([id]).map_err(io::Error::other)?;
-                while let Some(row) = rows.next().map_err(io::Error::other)? {
-                    let i = blobs.len();
-                    if row.get::<_, i64>(0).map_err(io::Error::other)? != i as i64 {
-                        return Err(invalid());
-                    }
-                    let art = run.artifacts.get(i).ok_or_else(invalid)?;
-                    let bytes: Vec<u8> = row.get(1).map_err(io::Error::other)?;
-                    check(art, &bytes)?;
-                    blobs.push((art.clone(), bytes));
-                }
-                if blobs.len() != run.artifacts.len() {
-                    return Err(invalid());
-                }
+                blobs = pending(db, &run)?;
                 // A successful command has no execution error. Discard only
                 // the expired upload diagnostic when making a fresh attempt.
                 run.error = None;

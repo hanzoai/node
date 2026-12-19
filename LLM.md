@@ -153,32 +153,44 @@ Run it as a dedicated unprivileged user (e.g. `hanzo-jobs`), outside systemd, ni
   `gpu_lock_path` (the same file the embedded worker uses; `~/.hanzo/research/controller/gpu.lock`
   by default), and `HANZO_STORAGE_MIN_FREE_PCT=0` with `HANZO_STORAGE_MIN_FREE_GIB=N` for an absolute floor;
 - `HANZO_RESEARCH_ALLOW_WORKSPACE=1` (jobs run on the host: GPU jobs need it) and `HANZO_WORKER_ID` unset.
-The worker holds the GPU lock for the length of each job; the embedded worker defers while it is held.
+The worker holds the GPU lock for the length of each GPU job; the embedded worker defers while it is held.
 
 ## Research run ids (`POST /v1/research/runs`)
 
-A run's `id` is its idempotency key. The worker sends `task_<workflow>` when the attempt is 1 and the
-workflow id equals the run id, and `attempt_<sha256(workflow\0run)>_<n>` otherwise, attempt 1 included. A
-request without an id gets `run_<nanos>_<pid>_<seq>`.
+A run's `id` is the key of its request. A retry of a request is that request's run and a different request
+never holds the id (`daemon/src/research/replay.rs`).
 
-The run records its caller (`owner`) and a digest of the request (`request`: command, benchmark, split,
-system, workspace, sandbox, hypothesis/candidate/study ids, artifact paths, compute budget, questions, sync
-settings, scientist). The runtime policy is checked first. Then the same caller repeating the same request on
-the same runtime is given the stored run: nothing executes, `research.replay` is written to the ledger, and a
-finished run that never uploaded (`cloud_synced` false) uploads once from the artifacts kept for it. Any other
-caller, request or runtime is 409, and so is a run still `running`. Rows from before `owner` existed read as
-nobody's retry.
+Derivation. A request with no id is a new run: `run_<nanos>_<pid>_<seq>` (clock, process and counter differ
+across restarts, processes on one database and calls). The task worker names a claim
+`task_<workflow>` (attempt 1, execution id equal to workflow id) or
+`attempt_<sha256(workflow, execution)>_<attempt>`; one attempt redelivered keeps its id, another attempt or
+workflow has another. Any other id comes from the caller.
 
-A `running` row is saved as `faulted` with error `interrupted` when its request is cancelled or returns early,
-and a `running` row older than a day and an hour is turned the same way when a process first opens the database
-(`research.sweep` in the ledger).
+Binding. The row that holds an id records the caller (`owner`), a digest of the request (`request`: command,
+benchmark, split, system, workspace, sandbox, hypothesis/candidate/study ids, artifact paths, compute budget,
+questions, sync settings, scientist) and the runtime. `reserve_run` takes an id with one insert that reads the
+holder back when the id is taken, so of any number of concurrent requests for one id exactly one reserves it.
+The runtime policy is checked first. A request whose owner, digest and runtime equal the holder's is a retry:
+it is given the stored run, nothing executes, `research.replay` is written to the ledger. Anything else is 409
+and writes nothing, and so is a retry of a run still `running` (the 409 names the run). Rows from before
+`owner` existed are nobody's retry.
+
+Upload once. With `sync_cloud` a finished run is saved with the bytes it will upload (`research_pending`,
+one store for the worker's delivery key and for any retried id) before any network I/O, and the rows go when
+`cloud_synced` is saved. A retry of a run that did not upload sends those bytes once; bytes that do not match
+the run's artifacts are refused (`InvalidData`) and nothing is sent.
+
+Orphans. A `running` row is saved as `faulted` with error `interrupted` when its request is cancelled or
+returns early (the command goes with it), and a `running` row older than the longest run the existing
+`max_compute_seconds` clamp allows plus an hour is turned the same way when a process first opens the
+database (`research.sweep` in the ledger). Nothing here limits a run's steps, time, cost or tokens.
 
 ## Claim gates
 
 The worker claims nothing while storage admission (I/O PSI or free space), a headroom floor, or an active dev
 or research run holds it; `GET /v1/node/worker` reports `busy_reason`. A claimed job that does not declare
-`required_backend: CPU` or `cpu_only` is GPU work and is released and offered again while utilisation is above
-`max_gpu_util_pct` or the GPU lock is held.
+`required_backend: CPU` or `cpu_only` is GPU work: it is released and offered again while utilisation is above
+`max_gpu_util_pct` or the GPU lock is held, and it holds the lock while it runs. A CPU job does neither.
 
 ## Schedulable capacity (`/v1/node/capacity`)
 
