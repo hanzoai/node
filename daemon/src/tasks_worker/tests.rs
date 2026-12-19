@@ -914,3 +914,56 @@ fn only_the_owners_stamped_job_runs_on_the_host() {
     assert!(!owner_submitted(&mine, None));
     assert!(!owner_submitted(&serde_json::json!({"_submitter": ""}), Some("")));
 }
+
+#[test]
+fn research_attempt_ids_keep_legacy_links_and_separate_retries() {
+    use super::claim::research_attempt_id;
+
+    assert_eq!(research_attempt_id("bench-1", 0), "task_bench-1");
+    assert_eq!(research_attempt_id("bench-1", 1), "task_bench-1");
+    assert_eq!(research_attempt_id("bench-1", 2), "task-retry_2_bench-1");
+    assert_ne!(research_attempt_id("bench-1_a2", 1), research_attempt_id("bench-1", 2));
+    let long = "x".repeat(128);
+    assert!(research_attempt_id(&long, 1).len() <= 128);
+    assert!(research_attempt_id(&long, u32::MAX).len() <= 128);
+    assert_ne!(research_attempt_id(&long, 1), research_attempt_id(&long, 2));
+}
+
+#[tokio::test]
+async fn research_tick_retry_records_distinct_attempt_and_ignores_input_attempt() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, research, _) = build_test_worker(dir.path(), &srv.addr);
+    let activity = |attempt, command| {
+        (
+            "gpu:dgx-hanzod".into(),
+            json!({
+                "execution": { "workflowId": "retry-wf", "runId": "retry-run" },
+                "type": { "name": "research.tick" },
+                "taskQueue": "gpu:dgx-hanzod",
+                "attempt": attempt,
+                "input": {
+                    "command": command,
+                    "sandbox": "workspace",
+                    "sync_cloud": false,
+                    "_attempt": 99
+                }
+            }),
+        )
+    };
+
+    srv.queued.lock().unwrap().push(activity(1, "exit 7"));
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 1);
+
+    srv.queued.lock().unwrap().push(activity(2, "printf retry_ok"));
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    let first = research.get_run("task_retry-wf").unwrap().unwrap();
+    let retry = research.get_run("task-retry_2_retry-wf").unwrap().unwrap();
+    assert_eq!(first.status, "faulted");
+    assert_eq!(first.exit_code, Some(7));
+    assert_eq!(retry.status, "complete");
+    assert!(research.get_run("task-retry_99_retry-wf").unwrap().is_none());
+}

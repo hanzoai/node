@@ -572,7 +572,7 @@ impl TasksWorker {
         // Dropping the run kills the job's whole process group (SIGTERM, then
         // SIGKILL after a grace period so a checkpointing job can save).
         let outcome = tokio::select! {
-            r = self.execute_claimed(&act.r#type.name, &wf_id, &act.input, &cfg, token, is_queue_job) => r,
+            r = self.execute_claimed(&act.r#type.name, &wf_id, act.attempt, &act.input, &cfg, token, is_queue_job) => r,
             _ = canceled.notified() => Err("canceled".to_string()),
         };
         hb_stop.store(true, Ordering::Relaxed);
@@ -661,6 +661,7 @@ impl TasksWorker {
         &self,
         act_type: &str,
         wf_id: &str,
+        attempt: u32,
         input: &Value,
         cfg: &WorkerConfig,
         token: &str,
@@ -847,7 +848,7 @@ impl TasksWorker {
                         .unwrap_or(true)
                 };
                 let req = ExecuteResearchReq {
-                    id: Some(format!("task_{wf_id}")),
+                    id: Some(research_attempt_id(wf_id, attempt)),
                     hypothesis_id,
                     candidate_id,
                     study_id,
@@ -1012,6 +1013,26 @@ pub(crate) fn safe_id(v: &str) -> bool {
         && v.len() <= 128
         && !v.contains("..")
         && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+// Preserve existing first-attempt receipt links. Keep retry IDs outside the
+// `task_` namespace so they cannot alias another workflow's first attempt.
+pub(super) fn research_attempt_id(wf_id: &str, attempt: u32) -> String {
+    use sha2::{Digest, Sha256};
+
+    let prefix = if attempt <= 1 {
+        "task_".to_string()
+    } else {
+        format!("task-retry_{attempt}_")
+    };
+    if prefix.len() + wf_id.len() <= 128 {
+        return format!("{prefix}{wf_id}");
+    }
+
+    // A valid workflow ID can itself be 128 bytes. Use a distinct namespace
+    // for the long-ID case so printable IDs do not alias hashed ones.
+    let digest = Sha256::digest(wf_id.as_bytes());
+    format!("task-digest_{}_{digest:x}", attempt.max(1))
 }
 
 const TERMINAL_DELIVERY_ATTEMPTS: usize = 4;
