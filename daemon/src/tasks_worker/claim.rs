@@ -980,7 +980,12 @@ impl TasksWorker {
                 let claimed = token.to_owned();
                 let run = self
                     .research
-                    .execute_with_sync_bearer("tasks-worker", req, move || {
+                    .execute_with_sync_bearer("tasks-worker", req,
+                        if sync_cloud && act_type == "hanzod.run" {
+                            Some(crate::research::Delivery::new(
+                                wf_id, execution_id, &cfg.worker_id, &cfg.cloud_api, input, token,
+                            ).map_err(|e| e.to_string())?)
+                        } else { None }, move || {
                         worker.credential_for_lease(&claimed)
                     })
                     .await

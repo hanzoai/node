@@ -58,18 +58,26 @@ pub(crate) fn lease_token(
     if expiry(&next).is_none_or(|exp| exp <= now + 30) {
         return None;
     }
-    let original = payload(claimed)?;
-    let replacement = payload(&next)?;
-    if original.get("sub")?.as_str()?.trim().is_empty() {
-        return None;
+    (lease_binding(claimed) == lease_binding(&next)).then_some(next)
+}
+
+/// A stable partition for the worker's *own* leased records. Local labels
+/// guard against accidental account changes. Cloud auth remains mandatory.
+pub(crate) fn lease_binding(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if let Some(v) = payload(token).filter(|p| {
+        p.get("exp").and_then(|e| e.as_i64()).is_some()
+            && p.get("sub").and_then(|s| s.as_str()).is_some_and(|s| !s.trim().is_empty())
+    }) {
+        let labels = [
+            "iss", "sub", "aud", "azp", "client_id", "owner", "name", "org", "orgs", "tenant", "type",
+        ];
+        // Keep absent distinct from explicit null and retain the original
+        // equality of JSON values including array order.
+        let parts: Vec<_> = labels.iter().map(|name| (v.get(*name).is_some(), v.get(*name))).collect();
+        return format!("iam:{:x}", Sha256::digest(serde_json::to_vec(&parts).expect("JSON labels")));
     }
-    let labels = [
-        "iss", "sub", "aud", "azp", "client_id", "owner", "name", "org", "orgs", "tenant", "type",
-    ];
-    labels
-        .iter()
-        .all(|name| original.get(*name) == replacement.get(*name))
-        .then_some(next)
+    format!("key:{:x}", Sha256::digest(token.as_bytes()))
 }
 
 /// Extract `(owner, name)` claims from a JWT payload (used only to identify this

@@ -11,6 +11,8 @@
 //! state in WAL SQLite across restarts, and synchronizing completed Evidence +
 //! Run records to Hanzo Cloud (`/v1/research/{artifacts,runs}`).
 
+mod outbox;
+pub(crate) use outbox::Delivery;
 use crate::ledger::Ledger;
 use crate::me;
 use crate::paths;
@@ -1983,6 +1985,7 @@ impl Research {
                  );",
             )
             .map_err(io::Error::other)?;
+            c.execute_batch(outbox::SCHEMA).map_err(io::Error::other)?;
             *guard = Some(c);
         }
         f(guard.as_ref().unwrap())
@@ -2007,7 +2010,8 @@ impl Research {
     fn save_run(&self, run: &LocalResearchRun) -> io::Result<()> {
         let payload = serde_json::to_string(run).map_err(io::Error::other)?;
         self.with_db(|c| {
-            let seq: i64 = c
+            let tx = c.unchecked_transaction().map_err(io::Error::other)?;
+            let seq: i64 = tx
                 .query_row(
                     "SELECT COALESCE(
                         (SELECT seq FROM research_runs WHERE id = ?1),
@@ -2017,13 +2021,17 @@ impl Research {
                     |r| r.get(0),
                 )
                 .map_err(io::Error::other)?;
-            c.execute(
+            tx.execute(
                 "INSERT INTO research_runs (id, seq, payload) VALUES (?1, ?2, ?3)
                  ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
                 params![run.id, seq, payload],
             )
             .map_err(io::Error::other)?;
-            Ok(())
+            if run.cloud_synced {
+                tx.execute("DELETE FROM research_pending WHERE run_id=?1", [&run.id])
+                    .map_err(io::Error::other)?;
+            }
+            tx.commit().map_err(io::Error::other)
         })
     }
 
@@ -2081,7 +2089,7 @@ impl Research {
         req: ExecuteResearchReq,
         bearer_override: Option<String>,
     ) -> io::Result<LocalResearchRun> {
-        self.execute_with_sync_bearer(who, req, move || bearer_override.or_else(me::fresh_token))
+        self.execute_with_sync_bearer(who, req, None, move || bearer_override.or_else(me::fresh_token))
             .await
     }
 
@@ -2091,6 +2099,7 @@ impl Research {
         &self,
         who: &str,
         req: ExecuteResearchReq,
+        delivery: Option<Delivery>,
         resolve: impl FnOnce() -> Option<String> + Send + 'static,
     ) -> io::Result<LocalResearchRun> {
         let benchmark = req.benchmark.trim().to_string();
@@ -2105,6 +2114,18 @@ impl Research {
         // Request parameters may never relax the daemon's execution or egress policy.
         if req.sync_cloud {
             validate_sync_destination(req.cloud_api.as_deref(), &self.cloud_api)?;
+            if let Some(key) = &delivery {
+                if let Some((mut run, bytes)) = self.saved_delivery(key)? {
+                    if !run.cloud_synced {
+                        let _active_guard = self.hold_active_guard();
+                        self.upload_measurement(&mut run, bytes, req.project, resolve).await?;
+                        self.save_run(&run)?;
+                    }
+                    self.ledger.record(who, "research.redelivery",
+                        &format!("{} synced={}", run.id, run.cloud_synced));
+                    return Ok(run);
+                }
+            }
         }
         let vm_bin = select_research_runtime(
             req.sandbox.as_deref(),
@@ -2273,34 +2294,12 @@ impl Research {
         }
 
         if req.sync_cloud {
-            let bearer = tokio::task::spawn_blocking(resolve).await.ok().flatten();
-            if let Some(tok) = bearer {
-                let api = self.cloud_api.clone();
-                let proj = req.project.clone();
-                let run_clone = record.clone();
-                let sync_res = tokio::task::spawn_blocking(move || {
-                    sync_to_cloud(&api, &tok, proj.as_deref(), &run_clone, &uploaded_blobs)
-                })
-                .await
-                .map_err(io::Error::other)?;
-                match sync_res {
-                    Ok(()) => record.cloud_synced = true,
-                    Err(e) => {
-                        let prev = record.error.take().unwrap_or_default();
-                        record.error = Some(if prev.is_empty() {
-                            format!("cloud sync failed: {e}")
-                        } else {
-                            format!("{prev}; cloud sync failed: {e}")
-                        });
-                    }
+            if let Some(key) = &delivery {
+                if record.status == "complete" {
+                    self.stage_delivery(key, &record, &uploaded_blobs)?;
                 }
-            } else {
-                let error = record.error.get_or_insert_with(String::new);
-                if !error.is_empty() {
-                    error.push_str(". ");
-                }
-                error.push_str("cloud sync failed: no matching credential available");
             }
+            self.upload_measurement(&mut record, uploaded_blobs, req.project, resolve).await?;
         }
 
         self.save_run(&record)?;
@@ -2310,6 +2309,43 @@ impl Research {
             &format!("{} status={} synced={}", record.id, record.status, record.cloud_synced),
         );
         Ok(record)
+    }
+
+    async fn upload_measurement(
+        &self,
+        record: &mut LocalResearchRun,
+        uploaded_blobs: Vec<(ArtifactDigest, Vec<u8>)>,
+        proj: Option<String>,
+        resolve: impl FnOnce() -> Option<String> + Send + 'static,
+    ) -> io::Result<()> {
+        let bearer = tokio::task::spawn_blocking(resolve).await.ok().flatten();
+        if let Some(tok) = bearer {
+            let api = self.cloud_api.clone();
+            let run_clone = record.clone();
+            let sync_res = tokio::task::spawn_blocking(move || {
+                sync_to_cloud(&api, &tok, proj.as_deref(), &run_clone, &uploaded_blobs)
+            })
+            .await
+            .map_err(io::Error::other)?;
+            match sync_res {
+                Ok(()) => record.cloud_synced = true,
+                Err(e) => {
+                    let prev = record.error.take().unwrap_or_default();
+                    record.error = Some(if prev.is_empty() {
+                        format!("cloud sync failed: {e}")
+                    } else {
+                        format!("{prev}; cloud sync failed: {e}")
+                    });
+                }
+            }
+        } else {
+            let error = record.error.get_or_insert_with(String::new);
+            if !error.is_empty() {
+                error.push_str(". ");
+            }
+            error.push_str("cloud sync failed: no matching credential available");
+        }
+        Ok(())
     }
 
     async fn handle(&self, who: &str, req: Request) -> Response {
@@ -3071,22 +3107,16 @@ mod tests {
         assert!(!dir.path().join("host-executed").exists());
     }
 
-    #[tokio::test]
-    async fn durable_execution_hashes_artifacts_enforces_budget_and_syncs_cloud() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("runs.sqlite");
-        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
-        let mut research = Research::with_db_path(db.clone(), ledger.clone());
-        research.allow_workspace = true;
-
+    async fn test_upload_server(deny_first: bool) -> (
+        std::net::SocketAddr, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>
+    ) {
         // Start a mock Cloud /v1/research HTTP server capturing artifact & run uploads.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        research.cloud_api = format!("http://{addr}");
         let received = Arc::new(Mutex::new(Vec::<String>::new()));
         let rec_clone = received.clone();
         let srv = tokio::spawn(async move {
-            for _ in 0..3 {
+            for n in 0..(3 + usize::from(deny_first)) {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -3119,6 +3149,12 @@ mod tests {
                     buf.extend_from_slice(&chunk[..n]);
                 }
                 let payload: Value = serde_json::from_slice(&buf[head_end..head_end + content_len]).unwrap();
+                if deny_first && n == 0 {
+                    assert!(first_line.starts_with("POST /v1/research/artifacts "));
+                    sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    let _ = sock.shutdown().await;
+                    continue;
+                }
                 let reply = if first_line.starts_with("POST /v1/research/artifacts ") {
                     let sha = payload["sha256"].as_str().unwrap();
                     json!({"sha256":sha,"ref":format!("sha256:{sha}")})
@@ -3138,6 +3174,54 @@ mod tests {
                 let _ = sock.shutdown().await;
             }
         });
+
+        (addr, received, srv)
+    }
+
+    #[tokio::test]
+    async fn expired_upload_can_finish_without_executing_another_trial() {
+        let (addr, received, server) = test_upload_server(true).await;
+        let api = format!("http://{addr}");
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let mut device = Research::with_db_path(dir.path().join("runs.sqlite"), ledger);
+        device.allow_workspace = true;
+        device.cloud_api = api.clone();
+        let req = |id: &str| serde_json::from_value(json!({
+            "id":id, "workspace":dir.path(), "sandbox":"workspace", "sync_cloud":true,
+            "benchmark":"test", "command":"printf x >> once && printf result", "artifact_paths":["once"]
+        })).unwrap();
+        let key = || Delivery::new("w","r","device",&api,&json!({"command":"measure"}),"test").unwrap();
+        let first = device.execute_with_sync_bearer(
+            "tasks-worker", req("first"), Some(key()), || Some("test".into())
+        ).await.unwrap();
+        assert!(first.error.as_deref().unwrap().contains("401"));
+        assert!(!first.cloud_synced);
+        let retried = device.execute_with_sync_bearer(
+            "tasks-worker", req("second"), Some(key()), || Some("test".into())
+        ).await.unwrap();
+        assert!(retried.cloud_synced, "{:?}", retried.error);
+        assert!(retried.error.is_none());
+        assert_eq!(first.id, retried.id);
+        assert_eq!(first.artifacts, retried.artifacts);
+        assert_eq!(std::fs::read(dir.path().join("once")).unwrap(), b"x");
+        server.await.unwrap();
+        assert_eq!(received.lock().unwrap().len(), 3);
+        let (saved, pending) = device.saved_delivery(&key()).unwrap().unwrap();
+        assert!(saved.cloud_synced);
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn durable_execution_hashes_artifacts_enforces_budget_and_syncs_cloud() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("runs.sqlite");
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let mut research = Research::with_db_path(db.clone(), ledger.clone());
+        research.allow_workspace = true;
+
+        let (addr, received, srv) = test_upload_server(false).await;
+        research.cloud_api = format!("http://{addr}");
 
         let ws = dir.path().join("ws1");
         let run = research
