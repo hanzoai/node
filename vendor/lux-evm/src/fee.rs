@@ -352,19 +352,42 @@ pub fn covered(
     transactions: &[LuxTx],
     receipts: &[LuxReceipt],
 ) -> Result<(), String> {
+    covered_with_poai(base_fee, cost, transactions, receipts, false)
+}
+
+/// Like [`covered`], while allowing protocol-native fee-exempt PoAI bootstrap
+/// transactions (when `poai_active` is true) to carry zero fee cap without
+/// failing the base-fee check. A block consisting solely of validated
+/// fee-exempt PoAI transactions is exempt from block gas cost so zero-premine
+/// chains can seal back-to-back `applyAnchor` + `mint` bootstrap blocks.
+pub fn covered_with_poai(
+    base_fee: u64,
+    cost: u64,
+    transactions: &[LuxTx],
+    receipts: &[LuxReceipt],
+    poai_active: bool,
+) -> Result<(), String> {
     if base_fee == 0 {
         return Err("a base fee of 0".into());
     }
     let mut paid = U256::ZERO;
     let mut before = 0u64;
+    let mut all_fee_exempt_poai = !transactions.is_empty();
     for (tx, receipt) in transactions.iter().zip(receipts) {
         let cumulative = receipt.cumulative_gas_used();
         let used = cumulative - before;
         before = cumulative;
+        if crate::block::is_fee_exempt_poai_tx(tx, poai_active) {
+            continue;
+        }
+        all_fee_exempt_poai = false;
         let tip = tx
             .effective_tip_per_gas(base_fee)
             .ok_or_else(|| format!("a fee cap of {} under the base fee", tx.max_fee_per_gas()))?;
         paid += U256::from(tip) * U256::from(used);
+    }
+    if all_fee_exempt_poai {
+        return Ok(());
     }
     let bought = paid / U256::from(base_fee);
     if bought < U256::from(cost) {

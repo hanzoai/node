@@ -811,8 +811,14 @@ pub fn finish(
     gas_used: u64,
 ) -> Result<Built, Invalid> {
     if env.chain.at(env.timestamp).evm {
-        fee::covered(env.base_fee, env.block_gas_cost, &transactions, &receipts)
-            .map_err(Invalid::Fee)?;
+        fee::covered_with_poai(
+            env.base_fee,
+            env.block_gas_cost,
+            &transactions,
+            &receipts,
+            env.active(&crate::poai::ADDRESS),
+        )
+        .map_err(Invalid::Fee)?;
     }
     let encoded: Vec<Vec<u8>> = transactions.iter().map(|t| t.encoded_2718()).collect();
     let receipts_encoded: Vec<Vec<u8>> = receipts.iter().map(|r| r.encoded_2718()).collect();
@@ -2669,17 +2675,29 @@ mod tests {
         );
         assert_eq!(world.nonce(&pq_sender), 0, "rejected tx must not mutate state");
 
-        // 3. Valid attested 0-fee PQ applyAnchor + mint succeed from balance == 0 and mint native $AI.
+        // 3. Valid attested 0-fee PQ applyAnchor + mint seal full blocks via
+        // block::execute (exercising block::finish + fee::covered_with_poai)
+        // from balance == 0 and mint native $AI.
         let (anchor_tx, _) = make_zero_fee_pq(0, poai::ADDRESS, input(0));
-        let anchor_res = apply(&mut world, &env, 0, &anchor_tx, pq_sender)
-            .expect("valid attested 0-fee applyAnchor succeeds");
-        assert!(anchor_res.success);
+        let block1 = execute(&mut world, &parent, &env, vec![(anchor_tx, pq_sender)])
+            .expect("valid attested 0-fee applyAnchor seals block 1");
+        assert_eq!(block1.header.header.number, 1);
         assert_eq!(world.nonce(&pq_sender), 1);
 
+        let mut env2 = g
+            .env()
+            .next(&block1.header, env.block_gas_cost, env.timestamp + 1)
+            .expect("block 2 env");
+        env2.chain.pq_only_timestamp = Some(0);
+        env2.activations.push(Activation {
+            address: poai::ADDRESS,
+            at: 0,
+        });
+        env2.poai = Some(cfg.clone());
         let (mint_tx, _) = make_zero_fee_pq(1, poai::ADDRESS, input(1));
-        let mint_res = apply(&mut world, &env, 0, &mint_tx, pq_sender)
-            .expect("valid attested 0-fee mint succeeds");
-        assert!(mint_res.success);
+        let block2 = execute(&mut world, &block1.header, &env2, vec![(mint_tx, pq_sender)])
+            .expect("valid attested 0-fee mint seals block 2 even with nonzero block_gas_cost");
+        assert_eq!(block2.header.header.number, 2);
         assert_eq!(world.nonce(&pq_sender), 2);
 
         let user = address!("aa01000000000000000000000000000000000000");
