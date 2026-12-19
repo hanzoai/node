@@ -202,7 +202,14 @@ impl TasksWorker {
                                 .eq_ignore_ascii_case("text/event-stream")
                         {
                             let opened = Instant::now();
-                            me.state.lock().unwrap().sse_connected = true;
+                            {
+                                let current = me.cfg.lock().unwrap();
+                                let mut state = me.state.lock().unwrap();
+                                if !current.same_registration(&cfg) || !state.linked {
+                                    continue;
+                                }
+                                state.sse_connected = true;
+                            }
                             // Subscribe first, then reconcile jobs that raced the handshake.
                             me.wake();
                             let _ = consume(BufReader::new(resp.into_reader()), |kind, raw| {
@@ -211,9 +218,8 @@ impl TasksWorker {
                                 }
                                 {
                                     let current = me.cfg.lock().unwrap();
-                                    if !current.enabled
-                                        || current.cloud_api != cfg.cloud_api
-                                        || current.worker_id != cfg.worker_id
+                                    if !current.same_registration(&cfg)
+                                        || !me.state.lock().unwrap().sse_connected
                                     {
                                         return false;
                                     }

@@ -185,6 +185,9 @@ impl TasksWorker {
 
     pub async fn register_and_heartbeat(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
+        if !cfg.enabled {
+            return Err("worker disabled".into());
+        }
         let (busy_reason, gpu_util) = self.busy_status().await;
         let is_busy = busy_reason.is_some();
         {
@@ -256,24 +259,49 @@ impl TasksWorker {
         .map_err(|e| e.to_string())?;
 
         match res {
-            Ok(ts) => {
-                self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
-                let mut st = self.state.lock().unwrap();
-                st.linked = true;
-                st.last_heartbeat = Some(ts);
-                st.last_error = None;
-                self.relink.notify_all();
-                Ok(())
-            }
+            Ok(ts) => self.record_presence(&cfg, ts, true),
             Err(e) => {
-                self.unlinked(Some(e.clone()));
+                let current = self.cfg.lock().unwrap();
+                if current.same_registration(&cfg) {
+                    self.unlinked(Some(e.clone()));
+                }
                 Err(e)
             }
         }
     }
 
+    // Match the response and publish it in one critical section, using the
+    // same config -> state lock order as apply_patch. A heartbeat arriving
+    // during a rename must never bring the replacement worker online.
+    pub(super) fn record_presence(
+        &self,
+        sent: &WorkerConfig,
+        ts: String,
+        registration: bool,
+    ) -> Result<(), String> {
+        let current = self.cfg.lock().unwrap();
+        if !current.enabled || !current.same_registration(sent) {
+            return Err("worker registration changed".into());
+        }
+        let mut st = self.state.lock().unwrap();
+        if !registration && !st.linked {
+            return Err("worker registration required".into());
+        }
+        self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
+        st.last_heartbeat = Some(ts);
+        if registration {
+            st.linked = true;
+            st.last_error = None;
+            self.relink.notify_all();
+        }
+        Ok(())
+    }
+
     pub async fn heartbeat_only(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
+        if !cfg.enabled {
+            return Err("worker disabled".into());
+        }
         let (busy_reason, gpu_util) = self.busy_status().await;
         let is_busy = busy_reason.is_some();
         {
@@ -319,13 +347,7 @@ impl TasksWorker {
         .map_err(|e| e.to_string())?;
 
         match res {
-            Ok(ts) => {
-                self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
-                let mut st = self.state.lock().unwrap();
-                st.linked = true;
-                st.last_heartbeat = Some(ts);
-                Ok(())
-            }
+            Ok(ts) => self.record_presence(&cfg, ts, false),
             Err(e) => self.register_and_heartbeat(token).await.or(Err(e)),
         }
     }
@@ -335,7 +357,7 @@ impl TasksWorker {
     /// parent workflow once the activity finishes. Zero-op on v1.54+ `ActivityType` schedules.
     async fn bridge_running_schedule_workflows(&self, token: &str) {
         let cfg = self.cfg.lock().unwrap().clone();
-        let queues = self.claim_queues();
+        let queues = self.claim_queues_for(&cfg);
         let api = cfg.cloud_api.clone();
         let tok = token.to_string();
 
@@ -551,12 +573,15 @@ impl TasksWorker {
 
         self.bridge_running_schedule_workflows(token).await;
 
-        let queues = self.claim_queues();
+        let queues = self.claim_queues_for(&cfg);
         // Try the same queues, serially, on one connection for this wake.
         // Don't keep a socket or credential across jobs or configuration changes.
         let transport = claim_transport();
         let mut claimed: Option<ClaimedActivity> = None;
         for (idx, q) in queues.iter().enumerate() {
+            if !self.cfg.lock().unwrap().same_registration(&cfg) {
+                return Ok(false);
+            }
             let wait = if idx + 1 == queues.len() {
                 long_poll_wait_secs
             } else {

@@ -316,6 +316,108 @@ async fn missing_identity_parks_stream_and_relinks_after_local_login() {
 }
 
 #[tokio::test]
+async fn worker_rename_cannot_inherit_presence_from_another_registration() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.register_and_heartbeat("test-jwt-token").await.unwrap();
+    worker.state.lock().unwrap().sse_connected = true;
+    let status = worker.apply_patch(WorkerConfigPatch {
+        worker_id: Some("evo.local".into()),
+        ..Default::default()
+    }, false).unwrap();
+    assert_eq!(status["worker_id"], "evo");
+    assert_eq!(status["linked"], false);
+    assert_eq!(status["sse_connected"], false);
+    assert!(status["last_heartbeat"].is_null());
+    assert!(worker.claim_queues().contains(&"queue:evo.p4".to_string()));
+    worker.register_and_heartbeat("test-jwt-token").await.unwrap();
+    assert_eq!(worker.status_json()["linked"], true);
+    assert_eq!(srv.fleet_regs.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn stale_heartbeat_and_late_registration_cannot_relink_changed_worker() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let old = worker.cfg.lock().unwrap().clone();
+    worker.record_presence(&old, "first".into(), true).unwrap();
+    worker.apply_patch(WorkerConfigPatch {
+        cloud_api: Some(format!("{}/new", srv.addr)),
+        ..Default::default()
+    }, false).unwrap();
+    let new = worker.cfg.lock().unwrap().clone();
+    assert!(worker.record_presence(&old, "old".into(), false).is_err());
+    assert!(worker.record_presence(&old, "late".into(), true).is_err());
+    assert!(worker.record_presence(&new, "heartbeat".into(), false).is_err());
+    assert!(!worker.state.lock().unwrap().linked);
+    worker.record_presence(&new, "registered".into(), true).unwrap();
+    assert!(worker.record_presence(&old, "stale".into(), false).is_err());
+    assert_eq!(worker.status_json()["last_heartbeat"], "registered");
+    assert_eq!(worker.metrics.heartbeats.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn equivalent_name_and_capacity_preserve_presence_but_disable_resets_it() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let old = worker.cfg.lock().unwrap().clone();
+    worker.record_presence(&old, "first".into(), true).unwrap();
+    worker.state.lock().unwrap().sse_connected = true;
+    let status = worker.apply_patch(WorkerConfigPatch {
+        worker_id: Some("DGX-HANZOD.local".into()),
+        min_free_memory_gb: Some(12),
+        ..Default::default()
+    }, false).unwrap();
+    assert_eq!(status["linked"], true);
+    assert_eq!(status["sse_connected"], true);
+    assert_eq!(status["last_heartbeat"], "first");
+    let status = worker.apply_patch(WorkerConfigPatch {
+        enabled: Some(false),
+        ..Default::default()
+    }, false).unwrap();
+    assert_eq!(status["linked"], false);
+    assert_eq!(status["sse_connected"], false);
+    assert!(worker.record_presence(&old, "late".into(), true).is_err());
+}
+
+#[tokio::test]
+async fn endpoint_change_wakes_a_new_registration_without_waiting_for_a_heartbeat() {
+    let first = MockTasksServer::start();
+    let second = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &first.addr);
+    let consumer = worker.spawn_consumer(Duration::from_secs(60));
+    let ready = |server: &MockTasksServer| {
+        let hbs = server.fleet_hbs.clone();
+        let claims = server.claims.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while hbs.load(Ordering::SeqCst) == 0 || claims.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+        }
+    };
+    ready(&first).await;
+    worker.apply_patch(WorkerConfigPatch {
+        cloud_api: Some(second.addr.clone()),
+        worker_id: Some("evo.local".into()),
+        ..Default::default()
+    }, false).unwrap();
+    ready(&second).await;
+    assert_eq!(second.fleet_regs.load(Ordering::SeqCst), 1);
+    let summary = worker.summary_json();
+    assert_eq!(summary["worker_id"], "evo");
+    assert_eq!(summary["linked"], true);
+    assert_eq!(summary["queues"][0], "queue:evo.p1");
+    worker.shutdown();
+    tokio::time::timeout(Duration::from_secs(3), consumer).await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn shutdown_releases_parked_event_stream() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();

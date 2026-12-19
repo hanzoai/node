@@ -132,6 +132,17 @@ fn default_true() -> bool {
     true
 }
 
+impl WorkerConfig {
+    // A heartbeat belongs to the registration that issued it. Changes to
+    // capacity or local admission do not require an event transport reset.
+    fn same_registration(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.worker_id == other.worker_id
+            && self.cloud_api == other.cloud_api
+            && self.org == other.org
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct WorkerConfigPatch {
     pub enabled: Option<bool>,
@@ -541,7 +552,10 @@ impl TasksWorker {
     }
 
     pub fn claim_queues(&self) -> Vec<String> {
-        let cfg = self.cfg.lock().unwrap().clone();
+        self.claim_queues_for(&self.cfg.lock().unwrap())
+    }
+
+    fn claim_queues_for(&self, cfg: &WorkerConfig) -> Vec<String> {
         let org = cfg.org.as_deref().and_then(sanitize_org_slug);
 
         // 1. Ordered P1-P4 queues: P1 release qualification, P2 alignment
@@ -785,9 +799,14 @@ impl TasksWorker {
         (None, util)
     }
 
+    fn registration_snapshot(&self) -> (WorkerConfig, WorkerLiveState) {
+        let cfg = self.cfg.lock().unwrap();
+        let state = self.state.lock().unwrap();
+        (cfg.clone(), state.clone())
+    }
+
     pub fn status_json(&self) -> Value {
-        let cfg = self.cfg.lock().unwrap().clone();
-        let st = self.state.lock().unwrap().clone();
+        let (cfg, st) = self.registration_snapshot();
         json!({
             "ok": true,
             "enabled": cfg.enabled,
@@ -796,7 +815,7 @@ impl TasksWorker {
             "worker_id": cfg.worker_id,
             "hostname": self.hw.hostname,
             "cloud_api": cfg.cloud_api,
-            "queues": self.claim_queues(),
+            "queues": self.claim_queues_for(&cfg),
             "capabilities": self.capabilities(),
             "os": self.hw.os,
             "arch": self.hw.arch,
@@ -839,14 +858,13 @@ impl TasksWorker {
     }
 
     pub fn summary_json(&self) -> Value {
-        let cfg = self.cfg.lock().unwrap().clone();
-        let st = self.state.lock().unwrap().clone();
+        let (cfg, st) = self.registration_snapshot();
         json!({
             "enabled": cfg.enabled,
             "linked": st.linked,
             "sse_connected": st.sse_connected,
             "worker_id": cfg.worker_id,
-            "queues": self.claim_queues(),
+            "queues": self.claim_queues_for(&cfg),
             "busy": st.busy,
             "busy_reason": st.busy_reason,
             "capabilities": self.capabilities(),
@@ -856,7 +874,8 @@ impl TasksWorker {
 
     pub fn apply_patch(&self, patch: WorkerConfigPatch, persist: bool) -> std::io::Result<Value> {
         {
-            let mut cfg = self.cfg.lock().unwrap();
+            let mut current = self.cfg.lock().unwrap();
+            let mut cfg = current.clone();
             if let Some(en) = patch.enabled {
                 cfg.enabled = en;
             }
@@ -899,6 +918,14 @@ impl TasksWorker {
             if persist {
                 persist_worker_config(&cfg)?;
             }
+            if !current.same_registration(&cfg) {
+                let mut state = self.state.lock().unwrap();
+                state.linked = false;
+                state.sse_connected = false;
+                state.last_heartbeat = None;
+                state.last_error = None;
+            }
+            *current = cfg;
         }
         self.wake();
         Ok(self.status_json())
@@ -969,6 +996,9 @@ impl TasksWorker {
                     if registered && reconcile {
                         reconcile = false;
                         while !me.stopped.load(Ordering::Relaxed) {
+                            if !me.state.lock().unwrap().linked {
+                                break;
+                            }
                             match me.poll_and_execute_once(&tok, 0).await {
                                 Ok(true) => match me.worker_credential().await {
                                     Some(next) => tok = next,
