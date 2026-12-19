@@ -353,11 +353,48 @@ fn live_pid_rss_bytes(pid: u32) -> usize {
         }
         0
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else { return 0 };
+        if pid == 0 {
+            return 0;
+        }
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // SAFETY: libproc fills an aligned proc_taskinfo. Only use a complete
+        // record. A vanished process or denied query gives no resident credit.
+        unsafe {
+            let n = libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, info.as_mut_ptr().cast(), size);
+            if n != size {
+                return 0;
+            }
+            usize::try_from(info.assume_init().pti_resident_size).unwrap_or(0)
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         0
     }
+}
+
+/// Charge the outstanding bytes once per process. A worker's own RSS
+/// cannot satisfy reservations for the jobs it will spawn.
+fn outstanding_bytes(leases: &[MemoryLeaseRecord], mut rss: impl FnMut(u32) -> usize) -> usize {
+    let mut engines = std::collections::BTreeMap::<u32, usize>::new();
+    let mut outstanding = 0usize;
+    for lease in leases {
+        if lease.weights_bytes == 0 || lease.pid == 0 {
+            outstanding = outstanding.saturating_add(lease.total_bytes);
+        } else {
+            let bytes = engines.entry(lease.pid).or_default();
+            *bytes = bytes.saturating_add(lease.total_bytes);
+        }
+    }
+    for (pid, bytes) in engines {
+        outstanding = outstanding.saturating_add(bytes.saturating_sub(rss(pid)));
+    }
+    outstanding
 }
 
 struct FlockGuard {
@@ -417,10 +454,7 @@ pub fn gtt_used_bytes() -> usize {
 /// figure, less what admitted leases have yet to touch, and never more than what
 /// the GPU's pinned GTT pages leave of the total. Swap is not capacity.
 pub fn effective_available(phys: PhysicalMemory, leases: &[MemoryLeaseRecord]) -> usize {
-    let unmaterialized: usize = leases
-        .iter()
-        .map(|l| l.total_bytes.saturating_sub(live_pid_rss_bytes(l.pid)))
-        .fold(0usize, usize::saturating_add);
+    let unmaterialized = outstanding_bytes(leases, live_pid_rss_bytes);
     phys.available_bytes
         .saturating_sub(unmaterialized)
         .min(phys.total_bytes.saturating_sub(gtt_used_bytes()))
@@ -612,7 +646,7 @@ fn check_admission_math<FRss>(
     phys: PhysicalMemory,
     policy: AdmissionPolicy,
     active_leases: &[MemoryLeaseRecord],
-    mut rss_fn: FRss,
+    rss_fn: FRss,
 ) -> io::Result<()>
 where
     FRss: FnMut(u32) -> usize,
@@ -657,10 +691,7 @@ where
         ));
     }
 
-    let unmaterialized: usize = active_leases
-        .iter()
-        .map(|l| l.total_bytes.saturating_sub(rss_fn(l.pid)))
-        .fold(0usize, usize::saturating_add);
+    let unmaterialized = outstanding_bytes(active_leases, rss_fn);
     let effective_avail = phys.available_bytes.saturating_sub(unmaterialized);
     let required_avail = requested_total.saturating_add(policy.infra_reserve_bytes);
     if effective_avail < required_avail {
@@ -684,6 +715,53 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_current_macos_rss_and_gives_no_credit_for_invalid_pid() {
+        assert!(live_pid_rss_bytes(std::process::id()) > 0);
+        assert_eq!(live_pid_rss_bytes(0), 0);
+        assert_eq!(live_pid_rss_bytes(u32::MAX), 0);
+    }
+
+    #[test]
+    fn deducts_resident_engine_ram_only_once_and_keeps_job_reservations() {
+        let mut leases = vec![MemoryLeaseRecord {
+            lease_id: "engine".into(),
+            pid: 101,
+            process_start_ticks: None,
+            model_id: "test".into(),
+            weights_bytes: 55 * GIB,
+            kv_bytes: 0,
+            overhead_bytes: 2 * GIB,
+            total_bytes: 57 * GIB,
+            updated_at_unix: 0,
+        }];
+        assert_eq!(outstanding_bytes(&leases, |_| 0), 57 * GIB);
+        assert_eq!(outstanding_bytes(&leases, |_| 17 * GIB), 40 * GIB);
+        assert_eq!(outstanding_bytes(&leases, |_| 60 * GIB), 0);
+        leases.push(MemoryLeaseRecord {
+            lease_id: "second".into(),
+            weights_bytes: 4 * GIB,
+            total_bytes: 6 * GIB,
+            ..leases[0].clone()
+        });
+        leases.push(MemoryLeaseRecord {
+            lease_id: "job".into(),
+            pid: 102,
+            weights_bytes: 0,
+            total_bytes: 2 * GIB,
+            ..leases[0].clone()
+        });
+        let mut calls = 0;
+        let pending = outstanding_bytes(&leases, |pid| {
+            assert_eq!(pid, 101);
+            calls += 1;
+            17 * GIB
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(pending, 48 * GIB);
+    }
 
     #[test]
     fn hanzod_denies_duplicate_model_spawn_when_physical_headroom_insufficient() {

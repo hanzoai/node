@@ -374,12 +374,16 @@ async fn claim_order_is_ordered_p1_to_p4_then_high_normal_low() {
     assert_eq!(
         q,
         vec![
+            "queue:dgx-hanzod.p1",
             "queue:dgx.p1",
             "queue:any.p1",
+            "queue:dgx-hanzod.p2",
             "queue:dgx.p2",
             "queue:any.p2",
+            "queue:dgx-hanzod.p3",
             "queue:dgx.p3",
             "queue:any.p3",
+            "queue:dgx-hanzod.p4",
             "queue:dgx.p4",
             "queue:any.p4",
             "gpu:dgx-hanzod.high",
@@ -430,24 +434,32 @@ async fn embedded_worker_claims_org_scoped_p1_to_p4_queues_when_configured() {
     worker.cfg.lock().unwrap().org = Some("hanzo".into());
     let q = worker.claim_queues();
     assert_eq!(
-        &q[..12],
+        &q[..20],
         &[
+            "queue:hanzo.dgx-hanzod.p1",
+            "queue:dgx-hanzod.p1",
             "queue:hanzo.dgx.p1",
             "queue:dgx.p1",
             "queue:any.p1",
+            "queue:hanzo.dgx-hanzod.p2",
+            "queue:dgx-hanzod.p2",
             "queue:hanzo.dgx.p2",
             "queue:dgx.p2",
             "queue:any.p2",
+            "queue:hanzo.dgx-hanzod.p3",
+            "queue:dgx-hanzod.p3",
             "queue:hanzo.dgx.p3",
             "queue:dgx.p3",
             "queue:any.p3",
+            "queue:hanzo.dgx-hanzod.p4",
+            "queue:dgx-hanzod.p4",
             "queue:hanzo.dgx.p4",
             "queue:dgx.p4",
             "queue:any.p4",
         ]
     );
     // Legacy queues still follow ordered P1-P4 queues.
-    assert_eq!(q[12], "gpu:dgx-hanzod.high");
+    assert_eq!(q[20], "gpu:dgx-hanzod.high");
 
     // Org-scoped P1 job is claimed before legacy normal jobs.
     srv.queued.lock().unwrap().push((
@@ -584,7 +596,7 @@ async fn queue_only_worker_serves_only_ordered_queue_tiers_while_embedded_includ
     let e = embedded.claim_queues();
     let q = queue.claim_queues();
     assert!(q.iter().all(|n| n.starts_with("queue:")), "{q:?}");
-    assert_eq!(q.first().unwrap(), "queue:dgx.p1");
+    assert_eq!(q.first().unwrap(), "queue:dgx-queue.p1");
     assert_eq!(q.last().unwrap(), "queue:any.p4");
     assert!(
         !q.iter().any(|n| n.starts_with("gpu:") || n.starts_with("hanzod:") || n.starts_with("gpu-jobs")),
@@ -592,7 +604,8 @@ async fn queue_only_worker_serves_only_ordered_queue_tiers_while_embedded_includ
     );
     // Unified 1-device-1-hanzod embedded worker claims all P1-P4 `queue:*` tiers first,
     // followed by legacy queues.
-    assert_eq!(&e[..q.len()], &q[..]);
+    let ordered: Vec<_> = q.iter().map(|name| name.replace("dgx-queue.", "dgx-hanzod.")).collect();
+    assert_eq!(&e[..q.len()], &ordered[..]);
     assert!(e.len() > q.len(), "embedded worker also serves legacy queues: {e:?}");
 }
 
@@ -603,7 +616,24 @@ async fn a_device_serves_only_its_configured_tiers() {
     let (w, _, _) = build_test_worker(dir.path(), &srv.addr);
     w.queue_only();
     w.cfg.lock().unwrap().tiers = vec!["p4".into()];
-    assert_eq!(w.claim_queues(), vec!["queue:dgx.p4", "queue:any.p4"]);
+    assert_eq!(
+        w.claim_queues(),
+        vec!["queue:dgx-queue.p4", "queue:dgx.p4", "queue:any.p4"]
+    );
+}
+
+#[tokio::test]
+async fn targeted_worker_includes_advertised_name_without_general_queue() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (w, _, _) = build_test_worker(dir.path(), &srv.addr);
+    {
+        let mut cfg = w.cfg.lock().unwrap();
+        cfg.worker_id = "lab".into();
+        cfg.targeted_only = true;
+        cfg.tiers = vec!["p4".into()];
+    }
+    assert_eq!(w.claim_queues(), vec!["queue:lab.p4", "queue:dgx.p4"]);
 }
 
 #[test]

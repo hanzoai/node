@@ -476,11 +476,18 @@ impl TasksWorker {
 
         // 1. Ordered P1-P4 queues: P1 release qualification, P2 alignment
         // evaluation, P3 training, P4 research.
-        let mut queue_bases = Vec::with_capacity(3);
-        if let Some(ref org_slug) = org {
-            queue_bases.push(format!("queue:{org_slug}.{}", self.hw.hostname));
+        // Fleet advertises worker_id. DHCP hostnames can differ from the
+        // configured ID, so continue accepting jobs for the old host too.
+        let mut queue_bases = Vec::with_capacity(5);
+        for name in [&cfg.worker_id, &self.hw.hostname] {
+            if let Some(ref org_slug) = org {
+                queue_bases.push(format!("queue:{org_slug}.{name}"));
+            }
+            queue_bases.push(format!("queue:{name}"));
+            if cfg.worker_id == self.hw.hostname {
+                break;
+            }
         }
-        queue_bases.push(format!("queue:{}", self.hw.hostname));
         if cfg.queue_only || !cfg.targeted_only {
             queue_bases.push("queue:any".to_string());
         }
