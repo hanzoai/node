@@ -24,6 +24,11 @@ sample defers the job, including on unsupported accelerators. This is a time
 budget. It cannot guarantee a hardware utilization cap or preempt a running
 job on a sudden increase in production traffic. Use spare devices only.
 
+CPU-only jobs declaring both `gpu_count: 0` and `sandbox: "hanzo-vm"` require an
+isolated runtime. Missing VM support fails closed. The queue still enforces
+admission and lease controls. VM jobs cannot serve as host disk audits.
+Record the scientist's reasoning_effort separately from the model under test.
+
 Canary on an idle non-serving host. Check actual claim and release receipts
 for a full rotation, memory headroom and production latency before expanding.
 Unset the roster and drain at a window boundary to restore normal P4 behavior.

@@ -21,6 +21,38 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
+/// Explicit CPU jobs may require isolation. The research runtime will refuse
+/// these jobs if the VM is unavailable. Never fall through to host execution.
+/// GPU queues retain operator-controlled host admission and workspace paths.
+fn execution_sandbox(input: &Value, queued: bool) -> Option<String> {
+    let requested = input.get("sandbox").and_then(Value::as_str);
+    if !queued {
+        return requested.map(str::to_owned);
+    }
+    if input.get("gpu_count").and_then(Value::as_u64) == Some(0)
+        && requested == Some("hanzo-vm")
+    {
+        return Some("hanzo-vm".into());
+    }
+    Some("workspace".into())
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_queue_preserves_required_vm_isolation() {
+    let cpu = json!({"gpu_count": 0, "sandbox": "hanzo-vm"});
+    assert_eq!(execution_sandbox(&cpu, true).as_deref(), Some("hanzo-vm"));
+    assert_eq!(execution_sandbox(&cpu, false).as_deref(), Some("hanzo-vm"));
+    assert_eq!(execution_sandbox(&json!({}), false), None);
+    for input in [
+        json!({"gpu_count": 0, "sandbox": "workspace"}),
+        json!({"gpu_count": 1}),
+        json!({}),
+    ] {
+        assert_eq!(execution_sandbox(&input, true).as_deref(), Some("workspace"));
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ClaimedActivity {
     execution: ExecutionRef,
@@ -894,14 +926,7 @@ impl TasksWorker {
                     artifact_paths,
                     max_compute_seconds: input.get("max_compute_seconds").and_then(Value::as_u64),
                     questions: input.get("questions").and_then(Value::as_i64),
-                    // The operator, not the submitter, picks the sandbox on a queue
-                    // job: GPU jobs need the host, and running on it is the
-                    // operator's opt-in (HANZO_RESEARCH_ALLOW_WORKSPACE).
-                    sandbox: if is_queue_job {
-                        Some("workspace".to_string())
-                    } else {
-                        input.get("sandbox").and_then(Value::as_str).map(str::to_owned)
-                    },
+                    sandbox: execution_sandbox(input, is_queue_job),
                     cloud_api: Some(cfg.cloud_api.clone()),
                     project: input
                         .get("project")

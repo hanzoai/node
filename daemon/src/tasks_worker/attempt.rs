@@ -26,6 +26,7 @@ pub(super) fn attribution(
         "agent_id",
         "model",
         "model_revision",
+        "reasoning_effort",
         "harness",
         "harness_revision",
         "protocol",
@@ -61,10 +62,11 @@ mod tests {
     }
     #[test]
     fn records_claim_identity_not_job_attempt_or_model_under_test() {
-        let input = json!({"system":"zen7","_attempt":99,"scientist":{"model":"fable-5.2","harness":"gen","secret":"hidden"}});
+        let input = json!({"system":"zen7","_attempt":99,"scientist":{"model":"fable-5.2","harness":"gen","reasoning_effort":"high","secret":"hidden"}});
         let raw = attribution(&input, "job", "run", 2, "evo");
         let row: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(row["model"], "fable-5.2");
+        assert_eq!(row["reasoning_effort"], "high");
         assert_eq!(row["attempt"], 2);
         assert_eq!(row["model_revision"], "unknown");
         assert!(!raw.contains("hidden"));
