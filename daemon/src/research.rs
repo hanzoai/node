@@ -1934,6 +1934,10 @@ impl Research {
         )
     }
 
+    pub fn allows_workspace(&self) -> bool {
+        self.allow_workspace
+    }
+
     pub fn active_runs(&self) -> usize {
         self.active.load(Ordering::SeqCst)
     }

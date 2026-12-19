@@ -419,14 +419,14 @@ impl TasksWorker {
             return Ok(false);
         };
         let is_queue_job = cfg.queue_only || act.task_queue.starts_with("queue:");
-        if is_queue_job {
-            // The class is the queue the job was claimed from, not a field the
-            // submitter can set: `queue:<host>.p2` is P2.
-            let class = act.task_queue.rsplit_once('.').map(|(_, c)| c).unwrap_or("p4");
-            let class = if matches!(class, "p1" | "p2" | "p3" | "p4") { class } else { "p4" };
-            if let Some(o) = act.input.as_object_mut() {
+        if let Some(o) = act.input.as_object_mut() {
+            o.insert("_attempt".into(), json!(act.attempt.max(1)));
+            if is_queue_job {
+                // The class is the queue the job was claimed from, not a field the
+                // submitter can set: `queue:<host>.p2` is P2.
+                let class = act.task_queue.rsplit_once('.').map(|(_, c)| c).unwrap_or("p4");
+                let class = if matches!(class, "p1" | "p2" | "p3" | "p4") { class } else { "p4" };
                 o.insert("class".into(), json!(class));
-                o.insert("_attempt".into(), json!(act.attempt.max(1)));
             }
         }
         self.metrics.jobs_claimed.fetch_add(1, Ordering::Relaxed);
@@ -838,8 +838,14 @@ impl TasksWorker {
                         .and_then(Value::as_bool)
                         .unwrap_or(true)
                 };
+                let attempt = input.get("_attempt").and_then(Value::as_u64).unwrap_or(1);
+                let research_run_id = if attempt <= 1 {
+                    format!("task_{wf_id}")
+                } else {
+                    format!("task_{wf_id}_a{attempt}")
+                };
                 let req = ExecuteResearchReq {
-                    id: Some(format!("task_{wf_id}")),
+                    id: Some(research_run_id),
                     hypothesis_id,
                     candidate_id,
                     study_id,
@@ -861,11 +867,22 @@ impl TasksWorker {
                     questions: input.get("questions").and_then(Value::as_i64),
                     // The operator, not the submitter, picks the sandbox on a queue
                     // job: GPU jobs need the host, and running on it is the
-                    // operator's opt-in (HANZO_RESEARCH_ALLOW_WORKSPACE).
+                    // operator's opt-in (HANZO_RESEARCH_ALLOW_WORKSPACE). On non-queue
+                    // `gpu:*` research tasks where the submitter did not ask for a
+                    // specific sandbox, honor the same operator opt-in so native-Linux
+                    // GPU nodes without a running microVM don't fail closed on attempt 1.
                     sandbox: if is_queue_job {
                         Some("workspace".to_string())
                     } else {
-                        input.get("sandbox").and_then(Value::as_str).map(str::to_owned)
+                        input
+                            .get("sandbox")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                self.research
+                                    .allows_workspace()
+                                    .then(|| "workspace".to_string())
+                            })
                     },
                     cloud_api: Some(cfg.cloud_api.clone()),
                     project: input

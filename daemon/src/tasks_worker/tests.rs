@@ -889,3 +889,60 @@ async fn fleet_registration_advertises_capacity_with_the_physical_machine() {
     assert_eq!(reg["memory"], cap.memory_bytes);
     assert_eq!(reg["gpus"].as_array().unwrap().len(), cap.gpus);
 }
+
+#[tokio::test]
+async fn research_tick_retry_uses_attempt_suffix_and_honors_operator_workspace_default() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+
+    // Attempt 1 fails (exit 1) without explicit `sandbox`, proving operator
+    // `allow_workspace` defaults `research.tick` to `workspace` instead of failing on hanzo-vm.
+    srv.next_claim.lock().unwrap().push_back((
+        "gpu:dgx".into(),
+        json!({
+            "execution": { "workflowId": "retry-wf-1", "runId": "retry-run-1" },
+            "type": { "name": "research.tick" },
+            "taskQueue": "gpu:dgx",
+            "attempt": 1,
+            "input": {
+                "command": "exit 1",
+                "sync_cloud": false
+            }
+        }),
+    ));
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+    assert_eq!(srv.failed.lock().unwrap().len(), 1);
+    assert!(
+        !srv.failed.lock().unwrap()[0].2.contains("hanzo-vm"),
+        "expected command exit failure, not hanzo-vm refusal: {:?}",
+        srv.failed.lock().unwrap()[0]
+    );
+
+    // Attempt 2 of the SAME workflowId must use `task_retry-wf-1_a2` instead of
+    // colliding with `research run ID already exists`, and succeed cleanly.
+    srv.next_claim.lock().unwrap().push_back((
+        "gpu:dgx".into(),
+        json!({
+            "execution": { "workflowId": "retry-wf-1", "runId": "retry-run-1" },
+            "type": { "name": "research.tick" },
+            "taskQueue": "gpu:dgx",
+            "attempt": 2,
+            "input": {
+                "command": "echo retry_ok",
+                "sync_cloud": false
+            }
+        }),
+    ));
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+    let completed = srv.completed.lock().unwrap();
+    assert_eq!(completed.len(), 1, "retry attempt 2 should succeed");
+    assert_eq!(completed[0].2["id"], "task_retry-wf-1_a2");
+    assert_eq!(completed[0].2["status"], "complete");
+}
