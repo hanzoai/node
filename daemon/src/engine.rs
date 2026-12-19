@@ -311,6 +311,8 @@ pub struct Engine {
     embedded: Mutex<Option<hanzo_cli::EmbeddedServerHandle>>,
     running_embedded: AtomicBool,
     embedded_models: StdMutex<Vec<String>>,
+    /// Exact model IDs reported by the running child/embedded `hanzo-engine` via `GET /v1/models`.
+    served_models: StdMutex<Vec<String>>,
     child_pid: StdMutex<Option<u32>>,
     port: StdMutex<Option<u16>>,
     active_model: StdMutex<Option<String>>,
@@ -362,6 +364,7 @@ impl Engine {
             embedded: Mutex::new(None),
             running_embedded: AtomicBool::new(false),
             embedded_models: StdMutex::new(Vec::new()),
+            served_models: StdMutex::new(Vec::new()),
             child_pid: StdMutex::new(None),
             port: StdMutex::new(None),
             active_model: StdMutex::new(None),
@@ -469,6 +472,7 @@ impl Engine {
                     *self.child_pid.lock().unwrap() = None;
                     *self.active_model.lock().unwrap() = None;
                     self.embedded_models.lock().unwrap().clear();
+                    self.served_models.lock().unwrap().clear();
                     *self.engine_started.lock().unwrap() = None;
                     self.running_embedded.store(false, Ordering::Release);
                     return None;
@@ -500,6 +504,7 @@ impl Engine {
             *self.child_pid.lock().unwrap() = None;
             *self.active_model.lock().unwrap() = None;
             self.embedded_models.lock().unwrap().clear();
+            self.served_models.lock().unwrap().clear();
             *self.engine_started.lock().unwrap() = None;
             self.running_embedded.store(false, Ordering::Release);
             *self.last_exit_code.lock().unwrap() = code;
@@ -895,6 +900,7 @@ impl Engine {
         //    (not `/health` or `/models` alone).
         let deadline = Instant::now() + startup_timeout;
         let mut up = false;
+        let mut ready_models: Vec<String> = Vec::new();
         let mut cancelled = false;
         let mut early_exit: Option<Option<i32>> = None;
         while Instant::now() < deadline {
@@ -912,11 +918,12 @@ impl Engine {
                     }
                 }
             }
-            if verify_generation_ready(port, spec.is_llm(), probe_generation).await {
+            if let Some(models) = probe_generation_ready(port, spec.is_llm(), probe_generation).await {
                 if self.epoch.load(Ordering::Acquire) != my_epoch {
                     cancelled = true;
                     break;
                 }
+                ready_models = models;
                 up = true;
                 break;
             }
@@ -931,6 +938,7 @@ impl Engine {
             *self.port.lock().unwrap() = None;
             *self.child_pid.lock().unwrap() = None;
             *self.active_model.lock().unwrap() = None;
+            self.served_models.lock().unwrap().clear();
             *self.engine_started.lock().unwrap() = None;
 
             if cancelled {
@@ -970,6 +978,7 @@ impl Engine {
         *self.child_pid.lock().unwrap() = pid;
         *self.launch_hint.lock().unwrap() = model_hint.map(str::to_owned);
         *self.active_model.lock().unwrap() = Some(spec.id().to_string());
+        *self.served_models.lock().unwrap() = ready_models;
         *self.engine_started.lock().unwrap() = Some(Instant::now());
         *self.last_used.lock().unwrap() = Instant::now();
         self.logs.push(
@@ -1150,6 +1159,7 @@ impl Engine {
             .unwrap_or_else(|| label.clone());
 
         let mut up = false;
+        let mut ready_models: Vec<String> = Vec::new();
         let mut cancelled = false;
         while Instant::now() < deadline {
             if self.epoch.load(Ordering::Acquire) != my_epoch {
@@ -1159,11 +1169,12 @@ impl Engine {
             if handle.is_finished() {
                 break;
             }
-            if verify_generation_ready(bound_port, is_llm, probe_generation).await {
+            if let Some(models) = probe_generation_ready(bound_port, is_llm, probe_generation).await {
                 if self.epoch.load(Ordering::Acquire) != my_epoch {
                     cancelled = true;
                     break;
                 }
+                ready_models = models;
                 up = true;
                 break;
             }
@@ -1176,6 +1187,7 @@ impl Engine {
             *self.child_pid.lock().unwrap() = None;
             *self.active_model.lock().unwrap() = None;
             self.embedded_models.lock().unwrap().clear();
+            self.served_models.lock().unwrap().clear();
             *self.engine_started.lock().unwrap() = None;
             self.running_embedded.store(false, Ordering::Release);
             if cancelled {
@@ -1206,6 +1218,7 @@ impl Engine {
         *self.launch_hint.lock().unwrap() = model_hint.map(str::to_owned);
         *self.active_model.lock().unwrap() = Some(active_id.clone());
         *self.embedded_models.lock().unwrap() = live_models;
+        *self.served_models.lock().unwrap() = ready_models;
         *self.engine_started.lock().unwrap() = Some(Instant::now());
         *self.last_used.lock().unwrap() = Instant::now();
         self.logs.push(
@@ -1314,6 +1327,7 @@ impl Engine {
         *self.child_pid.lock().unwrap() = None;
         *self.active_model.lock().unwrap() = None;
         self.embedded_models.lock().unwrap().clear();
+        self.served_models.lock().unwrap().clear();
         *self.engine_started.lock().unwrap() = None;
         self.running_embedded.store(false, Ordering::Release);
         #[cfg(feature = "embedded-engine")]
@@ -1529,22 +1543,59 @@ impl Engine {
         false
     }
 
-    /// Rewrite `"model"` in a JSON inference payload to `active_model_id` when the caller asked
-    /// for a Zen7 alias (`zen7`, `zen7-coder`, `zen7-cyber`, `default`).
+    /// Rewrite `"model"` in a JSON inference payload to a model ID the running `hanzo-engine`
+    /// actually serves. When `hanzo-engine` runs via `from-config` (serving e.g. `zen7`,
+    /// `zen7-coder`, `zen7-cyber`), preserve any directly served model or adapter verbatim and map
+    /// checkpoint/alias hints (e.g. `zen7-35b-a3b-v2l-evo-nvfp4`, `zenlm/zen7`) to the served ID
+    /// instead of overwriting with an unserved `active_model_id`.
     pub fn normalize_body_for_active(&self, body: Vec<u8>) -> Vec<u8> {
-        let Some(active) = self.active_model_id() else {
+        let active = self.active_model_id();
+        let served = self.served_models.lock().unwrap().clone();
+        if active.is_none() && served.is_empty() {
             return body;
-        };
+        }
         let Ok(mut val) = serde_json::from_slice::<Value>(&body) else {
             return body;
         };
         let Some(req_m) = val.get("model").and_then(|v| v.as_str()) else {
             return body;
         };
-        if req_m != active && Self::matches_active_or_alias(&active, req_m) {
-            val["model"] = json!(active);
-            if let Ok(encoded) = serde_json::to_vec(&val) {
-                return encoded;
+        if !served.is_empty() {
+            if req_m.eq_ignore_ascii_case("default") || served.iter().any(|s| s == req_m) {
+                return body;
+            }
+            let exact_ci = served.iter().find(|s| s.eq_ignore_ascii_case(req_m));
+            let target = exact_ci.or_else(|| {
+                let matches_active = active
+                    .as_deref()
+                    .is_some_and(|a| req_m == a || Self::matches_active_or_alias(a, req_m));
+                let matches_served = served.iter().any(|s| {
+                    Self::matches_active_or_alias(s, req_m)
+                        || Self::matches_active_or_alias(req_m, s)
+                });
+                if matches_active || matches_served {
+                    served
+                        .iter()
+                        .find(|s| s.eq_ignore_ascii_case("zen7"))
+                        .or_else(|| served.first())
+                } else {
+                    None
+                }
+            });
+            if let Some(target_id) = target {
+                val["model"] = json!(target_id);
+                if let Ok(encoded) = serde_json::to_vec(&val) {
+                    return encoded;
+                }
+            }
+            return body;
+        }
+        if let Some(active) = active {
+            if req_m != active && Self::matches_active_or_alias(&active, req_m) {
+                val["model"] = json!(active);
+                if let Ok(encoded) = serde_json::to_vec(&val) {
+                    return encoded;
+                }
             }
         }
         body
@@ -2727,6 +2778,11 @@ pub fn is_top_level_inference_path(path: &str) -> bool {
 /// 1. `GET /health` returns HTTP 200.
 /// 2. A bounded 1-token `POST /v1/chat/completions` probe returns HTTP 200 with a JSON `choices` array.
 async fn verify_generation_ready(port: u16, is_llm: bool, probe: bool) -> bool {
+    probe_generation_ready(port, is_llm, probe).await.is_some()
+}
+
+/// Probe `hanzo-engine` readiness and return the live served model IDs from `GET /v1/models`.
+async fn probe_generation_ready(port: u16, is_llm: bool, probe: bool) -> Option<Vec<String>> {
     let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
     let call = |method: &str, target: &str, body: Vec<u8>, secs: u64| {
         let req = Request {
@@ -2747,24 +2803,25 @@ async fn verify_generation_ready(port: u16, is_llm: bool, probe: bool) -> bool {
         }
     };
     if !matches!(call("GET", "/health", vec![], 5).await, Some(r) if r.status == 200) {
-        return false;
+        return None;
     }
-    // The engine names its own served model; asking for it by that name cannot miss.
-    let Some(models) = call("GET", "/v1/models", vec![], 5).await.filter(|r| r.status == 200) else {
-        return false;
-    };
-    let served = serde_json::from_slice::<Value>(&models.body).ok().and_then(|v| {
-        v.get("data")?
-            .as_array()?
-            .first()?
-            .get("id")?
-            .as_str()
-            .map(str::to_owned)
-    });
-    let Some(model) = served else { return false };
+    // The engine names its own served model(s); asking for one by that name cannot miss.
+    let models = call("GET", "/v1/models", vec![], 5).await.filter(|r| r.status == 200)?;
+    let served_ids: Vec<String> = serde_json::from_slice::<Value>(&models.body)
+        .ok()
+        .and_then(|v| {
+            let arr = v.get("data")?.as_array()?;
+            let ids: Vec<String> = arr
+                .iter()
+                .filter_map(|item| item.get("id")?.as_str().map(str::to_owned))
+                .filter(|id| !id.is_empty())
+                .collect();
+            (!ids.is_empty()).then_some(ids)
+        })?;
+    let model = served_ids[0].clone();
     // Embedding, reranking and drafter models cannot chat: health + models is their readiness.
     if !(is_llm && probe) {
-        return true;
+        return Some(served_ids);
     }
     let body = serde_json::to_vec(&json!({
         "model": model,
@@ -2775,11 +2832,14 @@ async fn verify_generation_ready(port: u16, is_llm: bool, probe: bool) -> bool {
     }))
     .unwrap_or_default();
     match call("POST", "/v1/chat/completions", body, 30).await {
-        Some(r) if r.status == 200 => serde_json::from_slice::<Value>(&r.body)
-            .ok()
-            .and_then(|v| v.get("choices").and_then(|c| c.as_array()).map(|a| !a.is_empty()))
-            .unwrap_or(false),
-        _ => false,
+        Some(r) if r.status == 200 => {
+            let ok = serde_json::from_slice::<Value>(&r.body)
+                .ok()
+                .and_then(|v| v.get("choices").and_then(|c| c.as_array()).map(|a| !a.is_empty()))
+                .unwrap_or(false);
+            ok.then_some(served_ids)
+        }
+        _ => None,
     }
 }
 
@@ -4521,5 +4581,28 @@ http.server.HTTPServer((host, port), H).serve_forever()
         assert!(active_ids.contains(&"zen7"));
         assert!(active_ids.contains(&"zen7-coder"));
         assert!(active_ids.contains(&"zen7-mini"));
+    }
+
+    #[test]
+    fn normalize_body_preserves_from_config_served_models_and_maps_checkpoint_aliases() {
+        let eng = Engine::new(Arc::new(Pins::of("{}", "{}")));
+        *eng.active_model.lock().unwrap() = Some("zen7-35b-a3b-v2l-evo-nvfp4".into());
+        *eng.served_models.lock().unwrap() = vec![
+            "zen7".into(),
+            "zen7-coder".into(),
+            "zen7-cyber".into(),
+        ];
+
+        for model in ["zen7", "zen7-coder", "zen7-cyber", "default"] {
+            let body = serde_json::to_vec(&json!({ "model": model, "messages": [] })).unwrap();
+            let out: Value = serde_json::from_slice(&eng.normalize_body_for_active(body)).unwrap();
+            assert_eq!(out["model"], model, "served alias {model} must pass through verbatim");
+        }
+
+        for alias in ["zen7-35b-a3b-v2l-evo-nvfp4", "zenlm/zen7"] {
+            let body = serde_json::to_vec(&json!({ "model": alias, "messages": [] })).unwrap();
+            let out: Value = serde_json::from_slice(&eng.normalize_body_for_active(body)).unwrap();
+            assert_eq!(out["model"], "zen7", "alias {alias} should map to served zen7");
+        }
     }
 }
