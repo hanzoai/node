@@ -409,6 +409,7 @@ async fn run() -> std::io::Result<()> {
     let bot_sub = Arc::new(bot::Bot::new(ledger.clone(), engine.clone()));
     let team_sub = Arc::new(team::Team::new(ledger.clone(), upstream.clone()));
     let ha_sub = ha::Ha::new(ledger.clone());
+    ha_sub.register_public_rpc_provider();
     let cluster_core = cluster::ClusterCore::new(ledger.clone(), upstream.clone());
     let coding_core = coding::CodingCore::new(dev_sub.clone(), ledger.clone());
     let lifecycle_sub = Arc::new(lifecycle::Lifecycle::new(

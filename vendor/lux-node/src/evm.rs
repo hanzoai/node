@@ -739,7 +739,8 @@ impl Evm {
         let poai_active = sim_env
             .as_ref()
             .is_some_and(|env| env.active(&lux_evm::poai::ADDRESS));
-        if block::is_fee_exempt_poai_tx(&p.tx, poai_active) {
+        let fee_exempt_poai = block::is_fee_exempt_poai_tx(&p.tx, poai_active);
+        if fee_exempt_poai {
             if p.tx.nonce() != nonce {
                 return Err(Error::Invalid(format!(
                     "fee-exempt PoAI transaction must use current nonce {nonce}, got {}",
@@ -763,7 +764,7 @@ impl Evm {
                 ));
             }
         }
-        held.pending.admit(p, nonce)?;
+        held.pending.admit_with_fee_exemption(p, nonce, fee_exempt_poai)?;
         Ok(hash)
     }
 
