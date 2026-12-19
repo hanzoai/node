@@ -253,6 +253,9 @@ fn build_test_worker(
         tiers: vec![],
         force_busy_reason: None,
         owner_runs: true,
+        // The fixture takes any job, so a test is about what it says; the tests of
+        // whose jobs a machine runs turn this off.
+        accept_others: true,
     };
     let worker = TasksWorker::for_test(
         cfg,
@@ -359,7 +362,8 @@ async fn gpu_research_retry_keeps_the_original_fault_and_syncs_both_receipts() {
                     "taskQueue": "gpu:dgx",
                     "attempt": attempt,
                     "input": {"command": command, "sandbox": "workspace",
-                              "sync_cloud": true, "_attempt": 99}
+                              "sync_cloud": true, "_attempt": 99,
+                              "_submitter": "sub-test-owner"}
                 }),
             ));
             assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
@@ -1040,4 +1044,117 @@ fn only_the_owners_stamped_job_runs_on_the_host() {
     // Nobody signed in here owns anything, even an empty stamp.
     assert!(!owner_submitted(&mine, None));
     assert!(!owner_submitted(&serde_json::json!({"_submitter": ""}), Some("")));
+}
+
+#[test]
+fn a_machine_takes_only_its_own_work_unless_told_otherwise() {
+    assert!(targeted_by_default(&json!({})));
+    assert!(targeted_by_default(&json!({"enabled": true})));
+    assert!(!targeted_by_default(&json!({"targeted_only": false})));
+    assert!(!accepts_others(&json!({})));
+    assert!(accepts_others(&json!({"accept_others": true})));
+}
+
+#[test]
+fn only_the_owners_jobs_and_echo_are_run_without_an_opt_in() {
+    use super::claim::foreign_refusal;
+    let mine = json!({"_submitter": "sub-zach", "command": "true"});
+    let theirs = json!({"_submitter": "sub-denis", "command": "true"});
+    let unstamped = json!({"command": "true"});
+    let owner = Some("sub-zach");
+    for ty in ["hanzod.run", "research.bench", "research.tick", "fn.run", "coding.run", "gen.run"] {
+        assert_eq!(foreign_refusal(ty, &mine, owner, false), None, "{ty}: the owner's own");
+        assert!(foreign_refusal(ty, &theirs, owner, false).is_some(), "{ty}: another person's");
+        assert!(foreign_refusal(ty, &unstamped, owner, false).is_some(), "{ty}: nobody's");
+        assert!(foreign_refusal(ty, &mine, None, false).is_some(), "{ty}: no owner signed in");
+        assert_eq!(foreign_refusal(ty, &theirs, owner, true), None, "{ty}: the owner opted in");
+    }
+    assert_eq!(foreign_refusal("echo", &theirs, owner, false), None);
+}
+
+#[test]
+fn nobody_but_the_owner_picks_a_folder_or_a_sandbox() {
+    use super::claim::{chosen_workspace, job_sandbox};
+    let asks = json!({"workspace": "/home/zach", "dir": "/etc", "sandbox": "workspace"});
+    assert_eq!(chosen_workspace(&asks, true).as_deref(), Some("/home/zach"));
+    assert_eq!(chosen_workspace(&asks, false), None);
+    assert_eq!(chosen_workspace(&json!({"dir": "/srv"}), true).as_deref(), Some("/srv"));
+    assert_eq!(chosen_workspace(&json!({"dir": "/srv"}), false), None);
+
+    // Off a queue, another person's job runs in the VM whatever it asks for.
+    for asked in [json!({}), asks.clone(), json!({"sandbox": "hanzo-vm"}), json!({"sandbox": "host"})] {
+        assert_eq!(job_sandbox(&asked, false, false, false).as_deref(), Some("hanzo-vm"));
+    }
+    // The owner's own job keeps their choice, and runs on the host when theirs to run.
+    assert_eq!(job_sandbox(&json!({}), false, true, false), None);
+    assert_eq!(job_sandbox(&asks, false, true, true).as_deref(), Some("workspace"));
+    assert_eq!(
+        job_sandbox(&json!({"sandbox": "hanzo-vm"}), false, true, true).as_deref(),
+        Some("hanzo-vm")
+    );
+    // A queue job's sandbox is the operator's: the host, or a CPU VM it asked for.
+    assert_eq!(job_sandbox(&asks, true, false, false).as_deref(), Some("workspace"));
+    assert_eq!(
+        job_sandbox(&json!({"gpu_count": 0, "sandbox": "hanzo-vm"}), true, false, false).as_deref(),
+        Some("hanzo-vm")
+    );
+}
+
+#[tokio::test]
+async fn a_job_its_owner_did_not_send_is_released_unrun_unless_the_owner_opted_in() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.cfg.lock().unwrap().accept_others = false;
+    let job = |id: &str, ty: &str, input: Value| {
+        (
+            "gpu-jobs".to_string(),
+            json!({
+                "execution": { "workflowId": id, "runId": format!("r-{id}") },
+                "type": { "name": ty },
+                "taskQueue": "gpu-jobs",
+                "input": input
+            }),
+        )
+    };
+    {
+        let mut q = srv.queued.lock().unwrap();
+        q.push(job("theirs", "hanzod.run", json!({"command": "true", "_submitter": "sub-denis"})));
+        q.push(job("nobody", "research.bench", json!({"command": "true"})));
+        q.push(job("agent", "coding.run", json!({"prompt": "list files", "workspace": "/"})));
+    }
+    for _ in 0..3 {
+        let ran = worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap();
+        assert!(!ran);
+    }
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 3, "all three left for another machine");
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 0, "yielded, never failed");
+    assert!(srv.research_runs.lock().unwrap().is_empty(), "nothing ran");
+
+    // The same machine, with the owner's opt-in, takes what it was refused.
+    worker.cfg.lock().unwrap().accept_others = true;
+    srv.queued.lock().unwrap().push(job("echoed", "echo", json!({"_submitter": "sub-denis"})));
+    worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap();
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn echo_runs_anywhere_with_no_opt_in() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.cfg.lock().unwrap().accept_others = false;
+    srv.queued.lock().unwrap().push((
+        "gpu-jobs".into(),
+        json!({
+            "execution": { "workflowId": "ping", "runId": "r-ping" },
+            "type": { "name": "echo" },
+            "taskQueue": "gpu-jobs",
+            "input": { "_submitter": "sub-denis" }
+        }),
+    ));
+    worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap();
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 0);
 }

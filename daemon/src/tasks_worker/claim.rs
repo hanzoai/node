@@ -37,6 +37,60 @@ fn execution_sandbox(input: &Value, queued: bool) -> Option<String> {
     Some("workspace".into())
 }
 
+/// How long a job this machine will not run stays out of its reach, so another
+/// machine's claim finds it.
+const FOREIGN_RETRY_SECS: u64 = 30;
+
+/// Why a claimed job is not this machine to run, or None when it is. A job is the
+/// machine's to run when cloud stamped it as sent by the person the machine is
+/// signed in as, or when the owner opted in to others' jobs (`accept_others`); an
+/// unstamped job is nobody's. `echo` runs nothing and is anyone's.
+pub(super) fn foreign_refusal(
+    act_type: &str,
+    input: &Value,
+    owner: Option<&str>,
+    accept_others: bool,
+) -> Option<&'static str> {
+    if accept_others || act_type == "echo" || owner_submitted(input, owner) {
+        None
+    } else {
+        Some("submitter_not_owner")
+    }
+}
+
+/// The folder a coding turn or a research run works in: the one the job names when
+/// the machine's owner sent it, and none otherwise. Whoever else sent it does not
+/// pick where on this machine it runs.
+pub(super) fn chosen_workspace(input: &Value, by_owner: bool) -> Option<String> {
+    if !by_owner {
+        return None;
+    }
+    input
+        .get("workspace")
+        .or_else(|| input.get("dir"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// The sandbox a job runs in. A queue job's is the operator's, except that an
+/// explicit CPU VM request is kept (see `execution_sandbox`). Off a queue it is the
+/// owner's own choice for the owner's own job, and the VM for anyone else's: what
+/// another person writes in `sandbox` never moves their command onto the host.
+pub(super) fn job_sandbox(
+    input: &Value,
+    queued: bool,
+    by_owner: bool,
+    owner_host: bool,
+) -> Option<String> {
+    if owner_host && input.get("sandbox").and_then(Value::as_str) != Some("hanzo-vm") {
+        return Some("workspace".to_string());
+    }
+    if !queued && !by_owner {
+        return Some("hanzo-vm".to_string());
+    }
+    execution_sandbox(input, queued)
+}
+
 #[cfg(test)]
 #[test]
 fn cpu_queue_preserves_required_vm_isolation() {
@@ -504,6 +558,25 @@ impl TasksWorker {
             return Ok(false);
         }
 
+        // A job this machine's owner did not send is not the owner's to have run
+        // here unless the owner said so: another machine takes it.
+        let owner = (self.owner)();
+        if let Some(reason) =
+            foreign_refusal(&act.r#type.name, &act.input, owner.as_deref(), cfg.accept_others)
+        {
+            self.release_or_let_expire(
+                &cfg.cloud_api,
+                token,
+                &cfg.worker_id,
+                &wf_id,
+                &run_id,
+                reason,
+                FOREIGN_RETRY_SECS,
+            )
+            .await;
+            return Ok(false);
+        }
+
         // Never trust a scheduled research job to override the host idle gate.
         let roster = std::env::var_os("HANZO_RESEARCH_P4_ROSTER").filter(|_| {
             is_queue_job && act.task_queue.ends_with(".p4") && act.r#type.name == "hanzod.run"
@@ -762,6 +835,8 @@ impl TasksWorker {
                 return Err("InvalidConfig: memory_gb (whole GiB) is required".to_string());
             }
         }
+        let owner = (self.owner)();
+        let by_owner = owner_submitted(input, owner.as_deref());
         match act_type {
             "echo" => Ok(json!({ "echo": input, "worker": cfg.worker_id })),
             "gen.run" | "coding.run" => {
@@ -774,11 +849,7 @@ impl TasksWorker {
                 if prompt.trim().is_empty() {
                     return Err("InvalidConfig: prompt or task required".to_string());
                 }
-                let workspace = input
-                    .get("workspace")
-                    .or_else(|| input.get("dir"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                let workspace = chosen_workspace(input, by_owner);
                 let model = input
                     .get("model")
                     .and_then(Value::as_str)
@@ -868,9 +939,7 @@ impl TasksWorker {
                 // The owner's own job runs on the host. Cloud writes `_submitter`
                 // from the submitting token (a body's value is dropped there), and
                 // it must name the person this machine is signed in as.
-                let owner_host = !is_queue_job
-                    && cfg.owner_runs
-                    && owner_submitted(input, crate::me::owner().map(|o| o.sub).as_deref());
+                let owner_host = !is_queue_job && cfg.owner_runs && by_owner;
                 // A queue job learns who it is and where to checkpoint. The
                 // directory is stable across attempts, so a job requeued after a
                 // lost worker (P2/P3) resumes instead of restarting.
@@ -945,11 +1014,7 @@ impl TasksWorker {
                         .to_string(),
                     system: input.get("system").and_then(Value::as_str).map(str::trim)
                         .filter(|s| !s.is_empty() && s.len() <= 128).unwrap_or(&cfg.worker_id).to_string(),
-                    workspace: input
-                        .get("workspace")
-                        .and_then(Value::as_str)
-                        .filter(|_| !is_queue_job)
-                        .map(str::to_owned),
+                    workspace: chosen_workspace(input, by_owner).filter(|_| !is_queue_job),
                     command,
                     artifact_paths,
                     max_compute_seconds: input.get("max_compute_seconds").and_then(Value::as_u64),
@@ -958,19 +1023,13 @@ impl TasksWorker {
                     // job (while preserving explicit CPU VM isolation). The machine
                     // owner's own non-queue jobs may run on the host unless they
                     // explicitly request hanzo-vm isolation.
-                    sandbox: if owner_host
-                        && input.get("sandbox").and_then(Value::as_str) != Some("hanzo-vm")
-                    {
-                        Some("workspace".to_string())
-                    } else {
-                        execution_sandbox(input, is_queue_job)
-                    },
+                    sandbox: job_sandbox(input, is_queue_job, by_owner, owner_host),
                     owner_host,
                     cloud_api: Some(cfg.cloud_api.clone()),
                     project: input
                         .get("project")
                         .and_then(Value::as_str)
-                        .filter(|_| !is_queue_job)
+                        .filter(|_| !is_queue_job && by_owner)
                         .map(str::to_owned),
                     sync_cloud,
                 };
