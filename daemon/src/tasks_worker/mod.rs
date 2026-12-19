@@ -110,6 +110,16 @@ pub struct WorkerConfig {
     pub min_free_disk_gb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub force_busy_reason: Option<String>,
+    /// Run a claimed job on this host when cloud stamped it as submitted by the
+    /// person this machine is signed in as (`_submitter` == the vault's `sub`).
+    /// Anyone else's job keeps the isolated runtime. `tasks_worker.owner_runs`
+    /// in `hanzod.json`; on unless set to false.
+    #[serde(default = "default_true")]
+    pub owner_runs: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -274,6 +284,7 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
             .unwrap_or_default(),
         force_busy_reason: None,
+        owner_runs: tw.get("owner_runs").and_then(Value::as_bool).unwrap_or(true),
     }
 }
 
@@ -424,18 +435,11 @@ impl TasksWorker {
             "team.task".to_string(),
             "fn.run".to_string(),
         ];
-        let has_kai2 = std::path::Path::new("/data/models/kai-models/kai-2.0/kai.json").is_file();
-        if has_kai2 {
-            caps.push("kai2.serve".to_string());
-        }
         if self.engine.port().is_some() {
             caps.push("engine.serve".to_string());
             if let Some(m) = self.engine.active_model_id() {
                 if m.to_ascii_lowercase().contains("zen7") {
                     caps.push("zen7.serve".to_string());
-                    if has_kai2 {
-                        caps.push("zen7+kai2.serve".to_string());
-                    }
                 }
             }
         }
@@ -641,6 +645,13 @@ impl TasksWorker {
     }
 
     pub async fn busy_status(&self) -> (Option<String>, Option<f64>) {
+        self.busy_status_for(true).await
+    }
+
+    /// [`busy_status`] for work that does (`gpu`) or does not use the GPU. A
+    /// CPU-only job does not wait for the GPU to idle or for its lock: those
+    /// gates are left out, every other one holds.
+    pub async fn busy_status_for(&self, gpu: bool) -> (Option<String>, Option<f64>) {
         let cfg = self.cfg.lock().unwrap().clone();
         if let Some(forced) = cfg.force_busy_reason.clone().filter(|s| !s.trim().is_empty()) {
             return (Some(forced), None);
@@ -650,7 +661,7 @@ impl TasksWorker {
             return (Some("capacity: no cpus or memory scheduled".into()), None);
         }
         // A withheld GPU is someone else's: CPU work runs whatever it is doing.
-        let watch_gpu = !self.gpu_withheld();
+        let watch_gpu = gpu && !self.gpu_withheld();
         if let Err(reason) = crate::storage_admission::check_workload_admission("tasks_worker_claim", 0) {
             return (Some(format!("storage_admission: {reason}")), None);
         }
@@ -822,6 +833,11 @@ impl TasksWorker {
         }
         if !self.hw.rocm.is_empty() {
             reg["rocm"] = json!(self.hw.rocm);
+        }
+        // Why this host is or is not on `/v1/devices`, so the fleet can show a
+        // machine that dials in but never links (dgx, evo, isis, van on 0.6.8).
+        if let Some(link) = crate::sync::device_link_summary() {
+            reg["deviceLink"] = link;
         }
         if let Some(port) = self.engine.port() {
             reg["engine"] = json!({

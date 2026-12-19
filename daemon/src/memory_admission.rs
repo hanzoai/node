@@ -723,7 +723,7 @@ mod tests {
 
         // Small sidecar (2 GiB < 8 GiB threshold) still coexists cleanly when physical headroom allows.
         check_admission_math(
-            "kai-sidecar",
+            "small-sidecar",
             2 * GIB,
             4 * GIB,
             phys,

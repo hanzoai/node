@@ -1088,6 +1088,11 @@ pub struct ExecuteResearchReq {
     pub project: Option<String>,
     #[serde(default)]
     pub sync_cloud: bool,
+    /// Set by the task worker, never by a request body: this is the machine
+    /// owner's own job, so it may run on the host though workspace execution is
+    /// off for everyone else.
+    #[serde(skip)]
+    pub owner_host: bool,
 }
 
 fn default_split() -> String {
@@ -2089,7 +2094,7 @@ impl Research {
         }
         let vm_bin = select_research_runtime(
             req.sandbox.as_deref(),
-            self.allow_workspace,
+            self.allow_workspace || req.owner_host,
             discover_hanzo_vm(),
         )?;
         let _active_guard = self.hold_active_guard();
@@ -2792,6 +2797,17 @@ mod tests {
     }
 
     #[test]
+    fn a_request_body_cannot_claim_owner_host() {
+        let req: ExecuteResearchReq = serde_json::from_value(serde_json::json!({
+            "benchmark": "b", "command": "true", "owner_host": true, "sandbox": "workspace"
+        }))
+        .unwrap();
+        assert!(!req.owner_host);
+        // Without the flag a workspace request stays refused when the host has not opted in.
+        assert!(select_research_runtime(req.sandbox.as_deref(), false || req.owner_host, None).is_err());
+    }
+
+    #[test]
     fn research_sync_destination_is_not_request_controlled() {
         assert!(validate_sync_destination(None, DEFAULT_CLOUD_API).is_ok());
         assert!(validate_sync_destination(Some("https://api.hanzo.ai/"), DEFAULT_CLOUD_API).is_ok());
@@ -2887,6 +2903,7 @@ mod tests {
                     cloud_api: Some(format!("http://{addr}")),
                     project: Some("do-lab".into()),
                     sync_cloud: true,
+                    owner_host: false,
                 },
                 Some("test-bearer-token".into()),
             )
@@ -2935,6 +2952,7 @@ mod tests {
                 cloud_api: None,
                 project: None,
                 sync_cloud: false,
+                    owner_host: false,
             },
             None,
         ).await;
@@ -2964,6 +2982,7 @@ mod tests {
                     cloud_api: None,
                     project: None,
                     sync_cloud: false,
+                    owner_host: false,
                 },
                 None,
             )
@@ -4399,6 +4418,7 @@ echo "bench ok"
                     cloud_api: Some("http://127.0.0.1:1".into()),
                     project: None,
                     sync_cloud: true,
+                    owner_host: false,
                 },
                 Some("tok".into()),
             )

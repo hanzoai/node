@@ -793,117 +793,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn decisions_and_ai_decisions_dispatch_through_managed_engine() {
-        use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen_c = Arc::clone(&seen);
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else {
-                    break;
-                };
-                let seen_r = Arc::clone(&seen_c);
-                tokio::spawn(async move {
-                    let mut req_buf = Vec::with_capacity(4096);
-                    let mut tmp = [0u8; 4096];
-                    loop {
-                        match s.read(&mut tmp).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(k) => req_buf.extend_from_slice(&tmp[..k]),
-                        }
-                        if let Some(split) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let head = String::from_utf8_lossy(&req_buf[..split]);
-                            let want = head
-                                .lines()
-                                .find_map(|l| {
-                                    l.to_ascii_lowercase()
-                                        .strip_prefix("content-length:")
-                                        .and_then(|v| v.trim().parse::<usize>().ok())
-                                })
-                                .unwrap_or(0);
-                            if req_buf.len() >= split + 4 + want {
-                                break;
-                            }
-                        }
-                    }
-                    let raw = String::from_utf8_lossy(&req_buf);
-                    let (head, body_str) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
-                    let target = head
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("")
-                        .to_string();
-                    let payload: serde_json::Value =
-                        serde_json::from_str(body_str).unwrap_or_default();
-                    seen_r.lock().unwrap().push((target, payload.clone()));
-                    let resp_body = serde_json::json!({
-                        "model": payload["model"],
-                        "routed_via": "managed-hanzo-engine",
-                        "answers": { "safe": { "noul": 0.98 } }
-                    })
-                    .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                        resp_body.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
-                    let _ = s.shutdown().await;
-                });
-            }
-        });
-
-        let engine = Arc::new(crate::engine::Engine::new(Arc::new(
-            crate::pins::Pins::of("{}", "{}"),
-        )));
-        engine.set_port_for_test(Some(port));
-        let table = Arc::new(Table::new(vec![
-            engine.clone() as Arc<dyn Subsystem>,
-            Arc::new(StubSub::ok("cloud", "/v1")),
-        ]));
-        let daemon = Daemon {
-            table,
-            verifier: Arc::new(Verifier::new("https://hanzo.ai".into())),
-            engine,
-            apps: Arc::new(crate::app_services::AppServices::new()),
-            events: crate::events::StateBus::detached(),
+    async fn decisions_go_to_the_cloud_host_not_the_engine() {
+        // Kai and Enso are served through Hanzo AI (hanzoai/ai), so hanzod keeps no
+        // decisions route of its own: `/v1/decisions` falls through to the cloud host.
+        let d = test_daemon();
+        let (Reply::Whole(r), _) = d.handle(Via::Socket, req("POST", "/v1/decisions")).await else {
+            panic!()
         };
-
-        let body = serde_json::to_vec(&serde_json::json!({
-            "model": "kai-2",
-            "state": { "text": "hello world" },
-            "questions": { "safe": { "type": "noul" } }
-        }))
-        .unwrap();
-
-        for target in ["/v1/decisions", "/v1/ai/decisions"] {
-            let r_req = Request {
-                method: "POST".into(),
-                target: target.into(),
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                body: body.clone(),
-            };
-            let (Reply::Whole(resp), _) = daemon.handle(Via::Http, r_req).await else {
-                panic!("expected whole reply for {target}");
-            };
-            assert_eq!(resp.status, 200, "POST {target} must return 200");
-            let doc: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-            assert_eq!(doc["routed_via"], "managed-hanzo-engine");
-            assert_eq!(doc["model"], "kai-2");
-            assert_eq!(doc["answers"]["safe"]["noul"], 0.98);
-        }
-
-        srv.abort();
-        let recorded = seen.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[0].0, "/v1/decisions");
-        assert_eq!(recorded[1].0, "/v1/decisions");
-        assert_eq!(recorded[0].1["model"], "kai-2");
-        assert_eq!(recorded[1].1["model"], "kai-2");
+        assert_eq!(r.status, 200);
+        let doc: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(doc["subsystem"], "cloud");
     }
 }

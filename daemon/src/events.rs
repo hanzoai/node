@@ -212,8 +212,8 @@ pub fn parse_models_json(body: &str) -> Vec<String> {
 }
 
 /// Normalizes model display IDs to the canonical hyphenated `family-version`
-/// convention (`zen-7`, `kai-2`, `enso-1`), while preserving backwards-compatible
-/// aliases on the wire (`zen7`, `zen7-mini`, `kai`, `kai-2.0`, `enso-*`).
+/// convention (`zen-7`), while preserving backwards-compatible aliases on the
+/// wire (`zen7`, `zen7-mini`).
 pub fn canonical_model_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("zen7") {
@@ -225,28 +225,14 @@ pub fn canonical_model_id(raw: &str) -> String {
     {
         return format!("zen-7-{rest}");
     }
-    if trimmed.eq_ignore_ascii_case("kai-2.0") {
-        return "kai-2".to_string();
-    }
     trimmed.to_string()
 }
 
-/// Normalizes endpoint model aliases for display:
-/// - Collapses Enso routing tiers (`enso-flash`, `enso-pro`, `enso-max`, `enso-ultra`, etc.) into `"enso-1"`.
-/// - Normalizes Kai's `"kai"` alias to `"kai-2"`.
-/// - Normalizes `"zen7"` / `"zen7-*"` to `"zen-7"` / `"zen-7-*"`.
-pub fn normalize_endpoint_models(source: &str, mut ids: Vec<String>) -> Vec<String> {
-    if source == "enso" && !ids.is_empty() {
-        if ids.iter().all(|id| id == "enso" || id.starts_with("enso-")) {
-            return vec!["enso-1".to_string()];
-        }
-    }
+/// Normalizes endpoint model aliases for display: `"zen7"` / `"zen7-*"` become
+/// `"zen-7"` / `"zen-7-*"`.
+pub fn normalize_endpoint_models(_source: &str, mut ids: Vec<String>) -> Vec<String> {
     for id in &mut ids {
-        if source == "kai" && id == "kai" {
-            *id = "kai-2".to_string();
-        } else {
-            *id = canonical_model_id(id);
-        }
+        *id = canonical_model_id(id);
     }
     ids.sort();
     ids.dedup();
@@ -378,8 +364,6 @@ fn read_ram_gib() -> (Option<f64>, Option<f64>) {
 fn probe_user_services() -> Vec<LocalServiceInfo> {
     const CANDIDATES: &[(&str, &str)] = &[
         ("hanzo-engine-zen7.service", "Zen 7 Engine (:36900)"),
-        ("hanzo-local-kai.service", "Kai Decision (:8082)"),
-        ("hanzo-local-enso.service", "Enso Engine (:8080)"),
         ("hanzo-local-zen.service", "Zen Router (:8081)"),
         ("hanzo-router.service", "Model Router (:1235)"),
     ];
@@ -460,7 +444,7 @@ fn collect_snapshot(
         }
     }
 
-    for (port, src) in [(36900u16, "engine"), (8082u16, "kai"), (8080u16, "enso")] {
+    for (port, src) in [(36900u16, "engine")] {
         for m in probe_local_models(port, src) {
             if !loaded.iter().any(|x| x.id == m.id && x.port == m.port) {
                 loaded.push(m);
