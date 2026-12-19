@@ -3,7 +3,7 @@
 
 //! Read-only unified fleet inventory for `hanzod` (`GET /v1/node/inventory`).
 //!
-//! Combines native accelerator services (`enso`, `zen`, `kai`), Kubernetes
+//! Combines native accelerator services (`zen`), Kubernetes
 //! control-plane/workload inspection, and in-process Quasar HA status using
 //! pure Rust (zero bash, `systemctl`, or `kubectl` subprocesses):
 //! - Native Linux systemd inspection via unit-file presence and `/proc/<pid>/cgroup`.
@@ -79,26 +79,12 @@ impl InventoryConfig {
             });
 
         Self {
-            native_services: vec![
-                NativeServiceSpec {
-                    name: "enso",
-                    unit: env_or("HANZO_INVENTORY_ENSO_UNIT", "hanzo-local-enso.service"),
-                    endpoint: env_or("HANZO_INVENTORY_ENSO_ADDR", "127.0.0.1:8080"),
-                    health_path: "/health",
-                },
-                NativeServiceSpec {
-                    name: "zen",
-                    unit: env_or("HANZO_INVENTORY_ZEN_UNIT", "hanzo-local-zen.service"),
-                    endpoint: env_or("HANZO_INVENTORY_ZEN_ADDR", "127.0.0.1:8081"),
-                    health_path: "/health",
-                },
-                NativeServiceSpec {
-                    name: "kai",
-                    unit: env_or("HANZO_INVENTORY_KAI_UNIT", "hanzo-local-kai.service"),
-                    endpoint: env_or("HANZO_INVENTORY_KAI_ADDR", "127.0.0.1:8082"),
-                    health_path: "/health",
-                },
-            ],
+            native_services: vec![NativeServiceSpec {
+                name: "zen",
+                unit: env_or("HANZO_INVENTORY_ZEN_UNIT", "hanzo-local-zen.service"),
+                endpoint: env_or("HANZO_INVENTORY_ZEN_ADDR", "127.0.0.1:8081"),
+                health_path: "/health",
+            }],
             kubeconfig_candidates,
             k8s_namespace: env_or("HANZO_INVENTORY_K8S_NAMESPACE", "hanzo"),
             k8s_api_override,
@@ -674,10 +660,10 @@ mod tests {
     fn parses_systemd_units_and_kubepods_from_cgroups() {
         assert_eq!(
             parse_systemd_unit_from_cgroup(
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hanzo-local-enso.service\n"
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hanzo-engine-zen7.service\n"
             )
             .as_deref(),
-            Some("hanzo-local-enso.service")
+            Some("hanzo-engine-zen7.service")
         );
         assert_eq!(
             parse_systemd_unit_from_cgroup("0::/system.slice/k3s.service\n").as_deref(),
@@ -733,9 +719,9 @@ users:
 
     #[tokio::test]
     async fn collects_unified_native_accelerator_and_k8s_inventory() {
-        let enso_addr = spawn_mock_http("200 OK", r#"{"ok":true}"#).await;
+        let engine_addr = spawn_mock_http("200 OK", r#"{"ok":true}"#).await;
         let zen_addr = spawn_mock_http("200 OK", r#"{"ok":true}"#).await;
-        let kai_addr = spawn_mock_http("503 Service Unavailable", r#"{"ok":false}"#).await;
+        let router_addr = spawn_mock_http("503 Service Unavailable", r#"{"ok":false}"#).await;
         let k8s_addr = spawn_mock_http(
             "200 OK",
             r#"{"items":[{"metadata":{"name":"sql-0","namespace":"hanzo"},"spec":{"nodeName":"evo"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}]}"#,
@@ -745,7 +731,7 @@ users:
         let tmp = tempfile::tempdir().unwrap();
         let unit_dir = tmp.path().join("systemd");
         std::fs::create_dir_all(&unit_dir).unwrap();
-        std::fs::write(unit_dir.join("hanzo-local-enso.service"), "[Unit]\n").unwrap();
+        std::fs::write(unit_dir.join("hanzo-engine-zen7.service"), "[Unit]\n").unwrap();
         std::fs::write(unit_dir.join("hanzo-local-zen.service"), "[Unit]\n").unwrap();
         std::fs::write(unit_dir.join("k3s.service"), "[Unit]\n").unwrap();
 
@@ -753,7 +739,7 @@ users:
         std::fs::create_dir_all(proc_dir.join("101")).unwrap();
         std::fs::write(
             proc_dir.join("101/cgroup"),
-            "0::/user.slice/hanzo-local-enso.service\n",
+            "0::/user.slice/hanzo-engine-zen7.service\n",
         )
         .unwrap();
         std::fs::create_dir_all(proc_dir.join("202")).unwrap();
@@ -777,9 +763,9 @@ users:
         let cfg = InventoryConfig {
             native_services: vec![
                 NativeServiceSpec {
-                    name: "enso",
-                    unit: "hanzo-local-enso.service".into(),
-                    endpoint: enso_addr,
+                    name: "engine",
+                    unit: "hanzo-engine-zen7.service".into(),
+                    endpoint: engine_addr,
                     health_path: "/health",
                 },
                 NativeServiceSpec {
@@ -789,9 +775,9 @@ users:
                     health_path: "/health",
                 },
                 NativeServiceSpec {
-                    name: "kai",
-                    unit: "hanzo-local-kai.service".into(),
-                    endpoint: kai_addr,
+                    name: "router",
+                    unit: "hanzo-router.service".into(),
+                    endpoint: router_addr,
                     health_path: "/health",
                 },
             ],
@@ -820,13 +806,13 @@ users:
         assert_eq!(inv["summary"]["ha_quorum"], true);
 
         let svcs = inv["native_services"].as_array().unwrap();
-        assert_eq!(svcs[0]["name"], "enso");
+        assert_eq!(svcs[0]["name"], "engine");
         assert_eq!(svcs[0]["systemd_state"], "active");
         assert_eq!(svcs[0]["healthy"], true);
         assert_eq!(svcs[1]["name"], "zen");
         assert_eq!(svcs[1]["systemd_state"], "inactive");
         assert_eq!(svcs[1]["healthy"], true);
-        assert_eq!(svcs[2]["name"], "kai");
+        assert_eq!(svcs[2]["name"], "router");
         assert_eq!(svcs[2]["systemd_state"], "not-found");
         assert_eq!(svcs[2]["healthy"], false);
         assert_eq!(svcs[2]["http_status"], 503);

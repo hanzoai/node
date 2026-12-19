@@ -33,8 +33,6 @@ mod gen_runner;
 mod ha;
 mod http;
 mod inventory;
-mod kai;
-mod kai_guard;
 mod ledger;
 mod lifecycle;
 mod link;
@@ -45,7 +43,6 @@ mod memory_admission;
 mod mesh;
 mod mesh_cloud;
 mod mine;
-mod nio;
 mod paths;
 mod pins;
 mod plugin;
@@ -387,15 +384,6 @@ async fn run() -> std::io::Result<()> {
     let engine = Arc::new(engine::Engine::new(pins.clone()));
     engine.spawn_idle_reaper();
     engine.spawn_autostart_supervisor();
-    let kai_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let kai_host = match kai::Config::from_env() {
-        Ok(Some(config)) => Some(kai::host(config, kai_stop.clone())),
-        Ok(None) => None,
-        Err(e) => {
-            eprintln!("hanzod kai: {e}");
-            None
-        }
-    };
     let idle_notify = Arc::new(tokio::sync::Notify::new());
     let dev_sub = Arc::new(dev::Dev::with_notify(
         ledger.clone(),
@@ -620,10 +608,6 @@ async fn run() -> std::io::Result<()> {
         engine.unload().await;
         if let Some(ec) = embedded_chain {
             let _ = tokio::task::spawn_blocking(move || ec.shutdown()).await;
-        }
-        kai_stop.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(h) = kai_host {
-            let _ = tokio::task::spawn_blocking(move || h.join()).await;
         }
     })
     .await;

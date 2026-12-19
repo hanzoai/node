@@ -8,7 +8,7 @@
 //!   `hanzod` registers directly as a `StatusNotifierItem` over the user D-Bus
 //!   session via pure-Rust `ksni` (zero C/GTK dependencies).
 //! - Displays live loaded local models (both `hanzod`-managed `Engine` and local
-//!   desktop inference endpoints such as Zen7 `:36900` and Kai `:8082`), live
+//!   desktop inference endpoints such as Zen7 `:36900`), live
 //!   GPU/RAM telemetry, local models on disk (click to load/unload), and local
 //!   Hanzo service toggles.
 //! - A Capacity submenu shows what the node capacity policy lets schedulers use
@@ -657,9 +657,6 @@ mod tests {
         let sample = r#"{"object":"list","data":[{"id":"default"},{"id":"zen7"},{"id":"zen7-mini"}]}"#;
         assert_eq!(parse_models_json(sample), vec!["zen7", "zen7-mini"]);
 
-        let kai = r#"{"object":"list","data":[{"id":"kai"},{"id":"kai-1"}]}"#;
-        assert_eq!(parse_models_json(kai), vec!["kai", "kai-1"]);
-
         let only_default = r#"{"object":"list","data":[{"id":"default"}]}"#;
         assert_eq!(parse_models_json(only_default), vec!["default"]);
 
@@ -667,18 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn enso_tiers_collapse_into_single_enso_entry() {
-        let tiers = vec![
-            "enso-flash".into(),
-            "enso-max".into(),
-            "enso-pro".into(),
-            "enso-ultra".into(),
-        ];
-        assert_eq!(normalize_endpoint_models("enso", tiers), vec!["enso-1"]);
-        assert_eq!(
-            normalize_endpoint_models("kai", vec!["kai".into()]),
-            vec!["kai-2"]
-        );
+    fn endpoint_models_use_canonical_zen_ids() {
         assert_eq!(
             normalize_endpoint_models("engine", vec!["zen7".into(), "zen7-mini".into()]),
             vec!["zen-7", "zen-7-mini"]
