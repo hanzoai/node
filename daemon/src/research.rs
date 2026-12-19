@@ -1033,6 +1033,8 @@ pub struct ArtifactDigest {
 pub struct LocalResearchRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scientist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_result: Option<Value>,
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hypothesis_id: Option<String>,
@@ -2097,6 +2099,17 @@ impl Research {
             self.allow_workspace || req.owner_host,
             discover_hanzo_vm(),
         )?;
+        // A disposable VM has no host mounts. Never treat a caller-provided
+        // directory or files left on the host as outputs of this guest.
+        if vm_bin.is_some()
+            && (req.workspace.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || !req.artifact_paths.is_empty())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "isolated VM jobs support guest-local files and captured output only",
+            ));
+        }
         let _active_guard = self.hold_active_guard();
 
         let run_id = req
@@ -2136,6 +2149,7 @@ impl Research {
         let started_ts = now_secs();
         let mut record = LocalResearchRun {
             scientist: req.scientist.clone(),
+            job_result: None,
             id: run_id.clone(),
             hypothesis_id: req.hypothesis_id.clone(),
             candidate_id: req.candidate_id.clone(),
@@ -2188,6 +2202,9 @@ impl Research {
                 }
                 if log_text.is_empty() {
                     log_text.push_str(&format!("exit_code={code}\n"));
+                }
+                if code == 0 && who == "tasks-worker" {
+                    record.job_result = explicit_job_result(&stdout);
                 }
                 let log_bytes = log_text.into_bytes();
                 let log_sha = sha256_hex(&log_bytes);
@@ -2406,13 +2423,12 @@ async fn run_command_bounded(
 ) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
     if let Some(vm) = vm_bin {
         let mut vm_cmd = proc::bg_tokio_cmd(vm);
+        // hanzo-vm boots disposable guests with run, not exec. Keep the
+        // command as one argument and create the working directory in-guest.
         vm_cmd
-            .arg("exec")
-            .arg("--workdir")
-            .arg(workspace)
-            .arg("--")
-            .arg("sh")
-            .arg("-lc")
+            .args(["run", "--", "/bin/sh", "-c"])
+            .arg(r#"mkdir -p /workspace && cd /workspace && exec /bin/sh -lc "$1""#)
+            .arg("hanzo-research")
             .arg(command);
         crate::capacity::confine(&mut vm_cmd);
         match run_process_bounded(vm_cmd, Duration::from_secs(max_secs), MAX_CAPTURE_BYTES).await {
@@ -2614,6 +2630,18 @@ fn hash_workspace_artifact(workspace: &Path, rel: &str) -> Option<(ArtifactDiges
     ))
 }
 
+// Jobs can opt into returning a small JSON receipt. Never copy a transcript
+// into activity results. Treat the receipt as untrusted, worker-reported data.
+fn explicit_job_result(stdout: &[u8]) -> Option<Value> {
+    let text = String::from_utf8_lossy(stdout);
+    let raw = text.lines().rev().find_map(|line| line.strip_prefix("HANZO_RESULT:"))?;
+    if raw.len() > 4096 {
+        return None;
+    }
+    let result: Value = serde_json::from_str(&scrub_secrets(raw)).ok()?;
+    result.is_object().then_some(result)
+}
+
 fn parse_stdout_measures(stdout: &[u8]) -> (Vec<MeasureEntry>, Option<i64>) {
     let text = String::from_utf8_lossy(stdout);
     let mut measures = Vec::new();
@@ -2813,6 +2841,17 @@ mod tests {
         assert!(validate_sync_destination(Some("https://api.hanzo.ai/"), DEFAULT_CLOUD_API).is_ok());
         assert!(validate_sync_destination(Some("https://api.hanzo.ai.attacker.invalid"), DEFAULT_CLOUD_API).is_err());
         assert!(validate_sync_destination(Some("http://127.0.0.1:9000"), DEFAULT_CLOUD_API).is_err());
+    }
+
+    #[test]
+    fn job_receipts_are_explicit_and_bounded() {
+        assert_eq!(explicit_job_result(b"unrelated log"), None);
+        assert_eq!(explicit_job_result(b"HANZO_RESULT:[]"), None);
+        assert_eq!(explicit_job_result(b"HANZO_RESULT:{bad"), None);
+        let big = format!("HANZO_RESULT:{}", json!({"a": "x".repeat(4096)}));
+        assert_eq!(explicit_job_result(big.as_bytes()), None);
+        let out = b"other log\nHANZO_RESULT:{\"verified\":true}\n";
+        assert_eq!(explicit_job_result(out), Some(json!({"verified": true})));
     }
 
     #[tokio::test]
@@ -4430,7 +4469,7 @@ echo "bench ok"
         let err = failed.error.unwrap_or_default();
         assert!(err.contains("exited with status 4") && err.contains("cloud sync failed"));
 
-        // Mock hanzo-vm: success (hanzo-vm), exit code 2 fallback (workspace), and timeout.
+        // Check the VM CLI contract, fail-closed exit 2, and timeout.
         let make_vm = |name: &str, body: &str| {
             let p = dir.path().join(name);
             std::fs::write(&p, body).unwrap();
@@ -4441,7 +4480,21 @@ echo "bench ok"
             }
             p
         };
-        let vm_ok = make_vm("vm-ok.sh", "#!/bin/sh\necho vm-ran\nexit 0\n");
+        let vm_ok = make_vm(
+            "vm-ok.sh",
+            r#"#!/bin/sh
+set -eu
+test "$#" = 7
+test "$1" = run
+test "$2" = --
+test "$3" = /bin/sh
+test "$4" = -c
+test "$5" = 'mkdir -p /workspace && cd /workspace && exec /bin/sh -lc "$1"'
+test "$6" = hanzo-research
+test "$7" = 'echo hi'
+echo vm-ran
+"#,
+        );
         let (code, so, _se, sb) = run_command_bounded(&ws, "echo hi", Some(&vm_ok), 5).await.unwrap();
         assert_eq!(code, 0);
         assert_eq!(sb, "hanzo-vm");
