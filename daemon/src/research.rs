@@ -2088,6 +2088,17 @@ impl Research {
             self.allow_workspace,
             discover_hanzo_vm(),
         )?;
+        // A disposable VM has no host mounts. Never treat a caller-provided
+        // directory or files left on the host as outputs of this guest.
+        if vm_bin.is_some()
+            && (req.workspace.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || !req.artifact_paths.is_empty())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "isolated VM jobs support guest-local files and captured output only",
+            ));
+        }
         let _active_guard = self.hold_active_guard();
 
         let run_id = req
@@ -2396,13 +2407,12 @@ async fn run_command_bounded(
 ) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
     if let Some(vm) = vm_bin {
         let mut vm_cmd = proc::bg_tokio_cmd(vm);
+        // hanzo-vm boots disposable guests with run, not exec. Keep the
+        // command as one argument and create the working directory in-guest.
         vm_cmd
-            .arg("exec")
-            .arg("--workdir")
-            .arg(workspace)
-            .arg("--")
-            .arg("sh")
-            .arg("-lc")
+            .args(["run", "--", "/bin/sh", "-c"])
+            .arg(r#"mkdir -p /workspace && cd /workspace && exec /bin/sh -lc "$1""#)
+            .arg("hanzo-research")
             .arg(command);
         crate::capacity::confine(&mut vm_cmd);
         match run_process_bounded(vm_cmd, Duration::from_secs(max_secs), MAX_CAPTURE_BYTES).await {
@@ -4398,7 +4408,7 @@ echo "bench ok"
         let err = failed.error.unwrap_or_default();
         assert!(err.contains("exited with status 4") && err.contains("cloud sync failed"));
 
-        // Mock hanzo-vm: success (hanzo-vm), exit code 2 fallback (workspace), and timeout.
+        // Check the VM CLI contract, fail-closed exit 2, and timeout.
         let make_vm = |name: &str, body: &str| {
             let p = dir.path().join(name);
             std::fs::write(&p, body).unwrap();
@@ -4409,7 +4419,21 @@ echo "bench ok"
             }
             p
         };
-        let vm_ok = make_vm("vm-ok.sh", "#!/bin/sh\necho vm-ran\nexit 0\n");
+        let vm_ok = make_vm(
+            "vm-ok.sh",
+            r#"#!/bin/sh
+set -eu
+test "$#" = 7
+test "$1" = run
+test "$2" = --
+test "$3" = /bin/sh
+test "$4" = -c
+test "$5" = 'mkdir -p /workspace && cd /workspace && exec /bin/sh -lc "$1"'
+test "$6" = hanzo-research
+test "$7" = 'echo hi'
+echo vm-ran
+"#,
+        );
         let (code, so, _se, sb) = run_command_bounded(&ws, "echo hi", Some(&vm_ok), 5).await.unwrap();
         assert_eq!(code, 0);
         assert_eq!(sb, "hanzo-vm");
