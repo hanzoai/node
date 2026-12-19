@@ -316,7 +316,7 @@ fn the_statement_it_stands_by_goes_back_out_and_is_counted() {
     // A peer is still on A and counting votes for it. It has not heard this
     // node's, because this node restarted between recording it and sending it.
     let mut waiting = Tally::new(at_a.clone(), Finality::Quasar, EPOCH).expect("tally");
-    hosts[1].collect(&mut waiting, engine.set());
+    hosts[1].collect(&mut waiting, engine.set().expect("BLS validator set"));
     assert_eq!(waiting.len(), 0, "the peer has not heard it yet");
 
     // This node takes up the height again, on a chain that holds other work:
@@ -327,7 +327,7 @@ fn the_statement_it_stands_by_goes_back_out_and_is_counted() {
     // The peer counts it: the bytes that went out are the bytes that were
     // signed, at the position the message itself names.
     for _ in 0..500 {
-        hosts[1].collect(&mut waiting, engine.set());
+        hosts[1].collect(&mut waiting, engine.set().expect("BLS validator set"));
         if !waiting.is_empty() {
             break;
         }

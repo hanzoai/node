@@ -250,6 +250,7 @@ impl Daemon {
                     | "/v1/ha/ledger"
                     | "/v1/ha/ledger/verify"
                     | "/v1/ha/state"
+                    | "/v1/ha/public-state"
                     | "/v1/cluster"
                     | "/v1/cluster/health"
                     | "/v1/k3s"

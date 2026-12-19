@@ -620,6 +620,7 @@ pub struct Ha {
     backend_ref: StdMutex<Option<Arc<dyn StorageBackend>>>,
     keeper_ref: StdMutex<Option<(SocketAddr, bool, Arc<KeeperAdapter>)>>,
     coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
+    public_state_cache: Arc<StdMutex<Option<Value>>>,
     runtime: AsyncMutex<Option<RunningHa>>,
 }
 
@@ -651,6 +652,7 @@ impl Ha {
             backend_ref: StdMutex::new(None),
             keeper_ref: StdMutex::new(None),
             coord_ref: StdMutex::new(None),
+            public_state_cache: Arc::new(StdMutex::new(None)),
             runtime: AsyncMutex::new(None),
         })
     }
@@ -889,6 +891,7 @@ impl Ha {
                     }
                 } else {
                     consecutive_failures = 0;
+                    this.refresh_public_state_cache().await;
                     Duration::from_secs(5)
                 };
                 if this.shutdown_flag.load(Ordering::Acquire) {
@@ -1133,6 +1136,62 @@ impl Ha {
             Err(e) => Response::error(500, &e),
         }
     }
+
+    async fn build_public_state_value(&self) -> Result<Value, String> {
+        let backend = self
+            .backend_ref
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "HA storage backend is not running".to_string())?;
+        let bstat = backend.status();
+        let pub_snap = StateLedger::public_snapshot(
+            &backend,
+            bstat.term,
+            bstat.has_quorum,
+            bstat.alive_peers.len(),
+            self.cfg.quorum,
+        )
+        .await?;
+        let mut val = json!(pub_snap);
+        hanzo_chain::sanitize_public_value(&mut val);
+        Ok(val)
+    }
+
+    pub async fn refresh_public_state_cache(&self) {
+        if let Ok(val) = self.build_public_state_value().await {
+            if let Ok(mut w) = self.public_state_cache.lock() {
+                *w = Some(val);
+            }
+        }
+    }
+
+    /// Register this `Ha` instance's cached sanitized public state with the
+    /// embedded validator RPC (`:19630` `GET /v1/cloud/state` and
+    /// `hanzo.getCloudState`).
+    pub fn register_public_rpc_provider(&self) {
+        let cache = Arc::clone(&self.public_state_cache);
+        hanzo_chain::register_cloud_state_provider(Arc::new(move || {
+            cache
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| json!({"status": "initializing"}))
+        }));
+    }
+
+    async fn ledger_public_state_response(&self) -> Response {
+        match self.build_public_state_value().await {
+            Ok(val) => {
+                if let Ok(mut w) = self.public_state_cache.lock() {
+                    *w = Some(val.clone());
+                }
+                Response::json(200, &val)
+            }
+            Err(e) if e.contains("not running") => Response::error(503, &e),
+            Err(e) => Response::error(500, &e),
+        }
+    }
 }
 
 impl Subsystem for Ha {
@@ -1151,6 +1210,8 @@ impl Subsystem for Ha {
     fn start(&self) -> Fut<'_, io::Result<()>> {
         Box::pin(async {
             let _ = self.ensure_running().await?;
+            self.register_public_rpc_provider();
+            self.refresh_public_state_cache().await;
             Ok(())
         })
     }
@@ -1170,6 +1231,9 @@ impl Subsystem for Ha {
                 }
                 ("GET", "/v1/ha/state") => {
                     Ok(Reply::Whole(self.ledger_state_response().await))
+                }
+                ("GET", "/v1/ha/public-state") => {
+                    Ok(Reply::Whole(self.ledger_public_state_response().await))
                 }
                 ("POST", "/v1/ha/grant") => Ok(Reply::Whole(self.grant(who, &req.body).await)),
                 _ => Ok(Reply::Whole(Response::error(404, "not found"))),
@@ -1585,6 +1649,23 @@ mod tests {
         assert_eq!(j_state["height"], 1);
         assert_eq!(j_state["domains"]["/hanzo/ha/s3/leader"]["owner"], "route-node");
         assert_eq!(j_state["domains"]["/hanzo/ha/s3/leader"]["addr"], "192.0.2.10:9000");
+
+        // GET /v1/ha/public-state (must scrub addr and internal hostnames)
+        let Reply::Whole(r_pub) = ha
+            .frame("test", req_get("/v1/ha/public-state"))
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(r_pub.status, 200);
+        let pub_text = String::from_utf8(r_pub.body.clone()).unwrap();
+        assert!(!pub_text.contains("192.0.2.10"), "addr leaked: {pub_text}");
+        assert!(!pub_text.contains("route-node"), "internal hostname leaked: {pub_text}");
+        let j_pub: Value = serde_json::from_slice(&r_pub.body).unwrap();
+        assert_eq!(j_pub["height"], 1);
+        assert_eq!(j_pub["domains"]["s3"]["epoch"], 1);
+        assert!(j_pub["domains"]["s3"]["owner_id"].as_str().unwrap().starts_with("node-"));
 
         ha.stop_embedded().await;
     }

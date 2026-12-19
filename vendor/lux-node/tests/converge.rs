@@ -387,7 +387,8 @@ fn agree(nodes: &[Option<Node>]) -> u64 {
         let id = up[0].chain.block_id_at(h).expect("a block");
         for n in &up {
             assert_eq!(n.chain.block_id_at(h).expect("a block"), id, "height {h}: one chain");
-            n.cert(h).verify_weighted(n.engine.set(), n.engine.set(), EPOCH).expect("certified");
+            let set = n.engine.set().expect("BLS validator set");
+            n.cert(h).verify_weighted(set, set, EPOCH).expect("certified");
         }
     }
     low

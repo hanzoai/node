@@ -16,6 +16,7 @@
 
 pub use lux_node::engine::{evm_chain_id, Committee};
 pub use lux_node::multi::{ChainConfig, MultiMetrics, MultiNode, SlotInfo, SlotMetrics};
+pub use lux_node::rpc::{register_cloud_state_provider, sanitize_public_value, PublicStateProvider};
 pub use lux_node::run::{Command, Flags};
 pub use lux_node::spec::{
     Brand, Environment, Network, NetworkEntry, NetworkRegistry, SigningDomain, Spec, LUX, ZOO,
