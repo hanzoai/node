@@ -37,6 +37,10 @@ pub const STANDARD_JSON: &str = include_str!("../../hanzo-standard.json");
 
 const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
 const DEFAULT_MAX_COMPUTE_SECONDS: u64 = 600;
+const MAX_COMPUTE_SECONDS: u64 = 86_400;
+/// A `running` row this old belongs to a process that is gone: no run may ask for
+/// longer than `MAX_COMPUTE_SECONDS`, and an hour covers the upload after it.
+const STALE_RUN_SECONDS: u64 = MAX_COMPUTE_SECONDS + 3_600;
 const DEFAULT_BENCH_TIMEOUT_SECONDS: u64 = 300;
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SHARE_RESOURCE_PCT: u8 = 95;
@@ -1009,21 +1013,41 @@ fn next_run_id() -> String {
     format!("run_{nanos:x}_{:x}_{seq:x}", std::process::id())
 }
 
-/// A retry is the run it retries: the same id and request return the stored
-/// record and execute nothing. The same id with another request is a conflict,
-/// and so is a run that has not finished.
+/// Digest of what decides a run: the request's command, where and how it runs, what is
+/// recorded about it and where it is uploaded. A retry must repeat all of it.
+fn request_digest(req: &ExecuteResearchReq, benchmark: &str, command: &str) -> String {
+    let fields = json!([
+        benchmark,
+        req.split.trim(),
+        req.system.trim(),
+        command,
+        req.workspace.as_deref().map(str::trim),
+        req.sandbox,
+        req.hypothesis_id,
+        req.candidate_id,
+        req.study_id,
+        req.artifact_paths,
+        req.max_compute_seconds,
+        req.questions,
+        req.sync_cloud,
+        req.cloud_api,
+        req.project,
+        req.owner_host,
+        req.scientist,
+    ]);
+    sha256_hex(fields.to_string().as_bytes())
+}
+
+/// A retry is the run it retries: the same caller, the same request, the same runtime.
+/// It gets the stored record and executes nothing. Another caller or request is a
+/// conflict, and so is a run that has not finished.
 fn replay(
     prior: LocalResearchRun,
-    benchmark: &str,
-    split: &str,
-    system: &str,
-    command: &str,
+    who: &str,
+    request: &str,
+    sandbox: &str,
 ) -> io::Result<LocalResearchRun> {
-    let same = prior.benchmark == benchmark
-        && prior.split == split
-        && prior.system == system
-        && prior.command == command;
-    if !same {
+    if prior.owner != who || prior.request != request || prior.sandbox != sandbox {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "research run ID already exists for a different request",
@@ -1036,6 +1060,55 @@ fn replay(
         ));
     }
     Ok(prior)
+}
+
+/// A run that never finished: its process is gone, or its request was cancelled.
+fn interrupted(run: &mut LocalResearchRun) {
+    run.status = "faulted".to_string();
+    run.completion = "partial".to_string();
+    run.error = Some("interrupted".to_string());
+    run.ended_at = Some(rfc3339_utc(now_secs()));
+}
+
+/// `error` without the clause a failed upload appended to it.
+fn without_sync_failure(error: Option<String>) -> Option<String> {
+    let error = error?;
+    let head = match error.find("cloud sync failed") {
+        Some(at) => error[..at].trim_end_matches(|c: char| c == ';' || c == '.' || c.is_whitespace()),
+        None => error.as_str(),
+    };
+    (!head.is_empty()).then(|| head.to_string())
+}
+
+/// Turns `running` rows older than `STALE_RUN_SECONDS` into interrupted runs, so an id
+/// whose process died does not answer 409 forever. Returns how many it turned.
+fn sweep_stale(c: &Connection) -> io::Result<usize> {
+    let cutoff = rfc3339_utc(now_secs().saturating_sub(STALE_RUN_SECONDS));
+    let mut stmt = c
+        .prepare("SELECT id, payload FROM research_runs WHERE payload LIKE '%\"status\":\"running\"%'")
+        .map_err(io::Error::other)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(io::Error::other)?
+        .collect::<Result<Vec<(String, String)>, _>>()
+        .map_err(io::Error::other)?;
+    let mut swept = 0;
+    for (id, raw) in rows {
+        let Ok(mut run) = serde_json::from_str::<LocalResearchRun>(&raw) else {
+            continue;
+        };
+        if run.status == "running" && run.started_at < cutoff {
+            interrupted(&mut run);
+            let payload = serde_json::to_string(&run).map_err(io::Error::other)?;
+            c.execute(
+                "UPDATE research_runs SET payload = ?1 WHERE id = ?2",
+                params![payload, id],
+            )
+            .map_err(io::Error::other)?;
+            swept += 1;
+        }
+    }
+    Ok(swept)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1065,6 +1138,13 @@ pub struct ArtifactDigest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalResearchRun {
+    /// Who made the request. A retry of this run must come from the same caller;
+    /// rows from before this field read "" and are never anyone's retry.
+    #[serde(default)]
+    pub owner: String,
+    /// Digest of the request (`request_digest`); "" on rows from before it existed.
+    #[serde(default)]
+    pub request: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scientist: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1197,6 +1277,26 @@ impl Drop for ActiveRunGuard<'_> {
     fn drop(&mut self) {
         if self.count.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.notify.notify_waiters();
+        }
+    }
+}
+
+/// A reserved run is finished or interrupted. Dropped before `done`, it saves the run as
+/// interrupted: a cancelled request, a client that went away and an early return all leave
+/// a finished row instead of a `running` one that answers 409 for the id forever.
+struct Reserved<'a> {
+    research: &'a Research,
+    who: &'a str,
+    id: String,
+    done: bool,
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Err(e) = self.research.interrupt(self.who, &self.id) {
+                eprintln!("hanzod research: could not save run {} as interrupted: {e}", self.id);
+            }
         }
     }
 }
@@ -2014,9 +2114,20 @@ impl Research {
                      id TEXT PRIMARY KEY,
                      seq INTEGER NOT NULL,
                      payload TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS research_blobs (
+                     run_id TEXT NOT NULL,
+                     sha256 TEXT NOT NULL,
+                     art TEXT NOT NULL,
+                     bytes BLOB NOT NULL,
+                     PRIMARY KEY (run_id, sha256)
                  );",
             )
             .map_err(io::Error::other)?;
+            let swept = sweep_stale(&c)?;
+            if swept > 0 {
+                self.ledger.record("hanzod", "research.sweep", &format!("{swept} interrupted"));
+            }
             *guard = Some(c);
         }
         f(guard.as_ref().unwrap())
@@ -2059,6 +2170,112 @@ impl Research {
             .map_err(io::Error::other)?;
             Ok(())
         })
+    }
+
+    /// Keeps what a run uploads when the upload did not happen, so a retry can send it.
+    fn keep_blobs(&self, id: &str, blobs: &[(ArtifactDigest, Vec<u8>)]) -> io::Result<()> {
+        self.with_db(|c| {
+            for (art, bytes) in blobs {
+                let described = serde_json::to_string(art).map_err(io::Error::other)?;
+                c.execute(
+                    "INSERT OR REPLACE INTO research_blobs (run_id, sha256, art, bytes)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, art.sha256, described, bytes],
+                )
+                .map_err(io::Error::other)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn load_blobs(&self, id: &str) -> io::Result<Vec<(ArtifactDigest, Vec<u8>)>> {
+        self.with_db(|c| {
+            let mut stmt = c
+                .prepare("SELECT art, bytes FROM research_blobs WHERE run_id = ?1 ORDER BY rowid")
+                .map_err(io::Error::other)?;
+            let rows = stmt
+                .query_map(params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                .map_err(io::Error::other)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (described, bytes) = row.map_err(io::Error::other)?;
+                let art = serde_json::from_str::<ArtifactDigest>(&described).map_err(io::Error::other)?;
+                out.push((art, bytes));
+            }
+            Ok(out)
+        })
+    }
+
+    fn drop_blobs(&self, id: &str) -> io::Result<()> {
+        self.with_db(|c| {
+            c.execute("DELETE FROM research_blobs WHERE run_id = ?1", params![id])
+                .map_err(io::Error::other)?;
+            Ok(())
+        })
+    }
+
+    /// Answers a request whose id already names a run. Only the same caller repeating the
+    /// same request is answered, with the stored run and an audit entry; nothing executes.
+    /// A run that finished but never uploaded gets one more upload from what it kept.
+    async fn replayed(
+        &self,
+        who: &str,
+        req: &ExecuteResearchReq,
+        prior: LocalResearchRun,
+        request: &str,
+        sandbox: &str,
+        resolve: impl FnOnce() -> Option<String> + Send + 'static,
+    ) -> io::Result<LocalResearchRun> {
+        let mut run = replay(prior, who, request, sandbox)?;
+        let mut note = String::new();
+        if req.sync_cloud && !run.cloud_synced && !run.artifacts.is_empty() {
+            let blobs = self.load_blobs(&run.id)?;
+            let bearer = if blobs.len() == run.artifacts.len() {
+                tokio::task::spawn_blocking(resolve).await.ok().flatten()
+            } else {
+                None
+            };
+            if let Some(tok) = bearer {
+                let api = self.cloud_api.clone();
+                let proj = req.project.clone();
+                let sent = run.clone();
+                let sync_res = tokio::task::spawn_blocking(move || {
+                    sync_to_cloud(&api, &tok, proj.as_deref(), &sent, &blobs)
+                })
+                .await
+                .map_err(io::Error::other)?;
+                match sync_res {
+                    Ok(()) => {
+                        run.cloud_synced = true;
+                        run.error = without_sync_failure(run.error.take());
+                        self.save_run(&run)?;
+                        self.drop_blobs(&run.id)?;
+                        note.push_str(" resynced");
+                    }
+                    Err(e) => note.push_str(&format!(" resync failed: {e}")),
+                }
+            }
+        }
+        self.ledger.record(
+            who,
+            "research.replay",
+            &format!("{} status={} synced={}{note}", run.id, run.status, run.cloud_synced),
+        );
+        Ok(run)
+    }
+
+    /// Saves a run that is still `running` as interrupted.
+    fn interrupt(&self, who: &str, id: &str) -> io::Result<()> {
+        let Some(mut run) = self.get_run(id)? else {
+            return Ok(());
+        };
+        if run.status != "running" {
+            return Ok(());
+        }
+        interrupted(&mut run);
+        self.save_run(&run)?;
+        self.ledger.record(who, "research.interrupt", &run.id);
+        Ok(())
     }
 
     pub fn list_runs(&self) -> io::Result<Vec<LocalResearchRun>> {
@@ -2148,9 +2365,6 @@ impl Research {
             .map(str::to_owned)
             .unwrap_or_else(next_run_id);
         validate_run_id(&run_id)?;
-        if let Some(prior) = self.get_run(&run_id)? {
-            return replay(prior, &benchmark, req.split.trim(), req.system.trim(), &command);
-        }
         let vm_bin = select_research_runtime(
             req.sandbox.as_deref(),
             self.allow_workspace || req.owner_host,
@@ -2166,6 +2380,17 @@ impl Research {
                 io::ErrorKind::InvalidInput,
                 "isolated VM jobs support guest-local files and captured output only",
             ));
+        }
+        let sandbox_kind = if vm_bin.is_some() {
+            "hanzo-vm".to_string()
+        } else {
+            "workspace".to_string()
+        };
+        let request = request_digest(&req, &benchmark, &command);
+        if let Some(prior) = self.get_run(&run_id)? {
+            return self
+                .replayed(who, &req, prior, &request, &sandbox_kind, resolve)
+                .await;
         }
         let _active_guard = self.hold_active_guard();
 
@@ -2185,17 +2410,13 @@ impl Research {
         let max_secs = req
             .max_compute_seconds
             .unwrap_or(DEFAULT_MAX_COMPUTE_SECONDS)
-            .clamp(1, 86_400);
+            .clamp(1, MAX_COMPUTE_SECONDS);
         let questions = req.questions.unwrap_or(1).max(1);
-
-        let sandbox_kind = if vm_bin.is_some() {
-            "hanzo-vm".to_string()
-        } else {
-            "workspace".to_string()
-        };
 
         let started_ts = now_secs();
         let mut record = LocalResearchRun {
+            owner: who.to_string(),
+            request,
             scientist: req.scientist.clone(),
             job_result: None,
             id: run_id.clone(),
@@ -2223,6 +2444,14 @@ impl Research {
             error: None,
         };
         self.reserve_run(&record)?;
+        // From here the row says `running`. If this call is cancelled or returns early,
+        // the guard saves it as interrupted, so the id is not wedged.
+        let mut reserved = Reserved {
+            research: self,
+            who,
+            id: run_id.clone(),
+            done: false,
+        };
         self.ledger.record(
             who,
             "research.start",
@@ -2308,17 +2537,20 @@ impl Research {
             }
         }
 
+        let mut unsent = Vec::new();
         if req.sync_cloud {
             let bearer = tokio::task::spawn_blocking(resolve).await.ok().flatten();
             if let Some(tok) = bearer {
                 let api = self.cloud_api.clone();
                 let proj = req.project.clone();
                 let run_clone = record.clone();
-                let sync_res = tokio::task::spawn_blocking(move || {
-                    sync_to_cloud(&api, &tok, proj.as_deref(), &run_clone, &uploaded_blobs)
+                let (sync_res, blobs) = tokio::task::spawn_blocking(move || {
+                    let sent = sync_to_cloud(&api, &tok, proj.as_deref(), &run_clone, &uploaded_blobs);
+                    (sent, uploaded_blobs)
                 })
                 .await
                 .map_err(io::Error::other)?;
+                unsent = blobs;
                 match sync_res {
                     Ok(()) => record.cloud_synced = true,
                     Err(e) => {
@@ -2336,10 +2568,15 @@ impl Research {
                     error.push_str(". ");
                 }
                 error.push_str("cloud sync failed: no matching credential available");
+                unsent = uploaded_blobs;
             }
         }
 
         self.save_run(&record)?;
+        reserved.done = true;
+        if req.sync_cloud && !record.cloud_synced {
+            self.keep_blobs(&record.id, &unsent)?;
+        }
         self.ledger.record(
             who,
             "research.finish",
@@ -2924,36 +3161,50 @@ mod tests {
         }
     }
 
+    /// One research request in `ws`: it appends a line to `runs.log`, so the lines
+    /// count the executions. `patch` overrides any field.
+    fn request(id: Option<&str>, ws: &Path, patch: Value) -> ExecuteResearchReq {
+        let mut body = json!({
+            "id": id, "benchmark": "retry", "command": "echo ran >> runs.log",
+            "workspace": ws, "sandbox": "workspace", "max_compute_seconds": 10
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        serde_json::from_value(body).unwrap()
+    }
+
+    fn executions(ws: &Path) -> usize {
+        std::fs::read_to_string(ws.join("runs.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    fn already_exists(r: &io::Result<LocalResearchRun>) -> bool {
+        matches!(r, Err(e) if e.kind() == io::ErrorKind::AlreadyExists)
+    }
+
+    fn research_in(dir: &Path) -> Research {
+        let ledger = Arc::new(Ledger::open(dir.join("ledger")));
+        let mut research = Research::with_db_path(dir.join("runs.sqlite"), ledger);
+        research.allow_workspace = true;
+        research
+    }
+
     #[tokio::test]
     async fn a_retry_is_the_same_run_and_a_new_request_is_a_new_run() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
-        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
-        let mut research = Research::with_db_path(dir.path().join("runs.sqlite"), ledger);
-        research.allow_workspace = true;
-        let req = |id: Option<&str>, command: &str| -> ExecuteResearchReq {
-            serde_json::from_value(json!({
-                "id": id, "benchmark": "retry", "command": command,
-                "workspace": ws, "sandbox": "workspace", "max_compute_seconds": 10
-            }))
-            .unwrap()
-        };
-        let executions = || {
-            std::fs::read_to_string(ws.join("runs.log"))
-                .unwrap_or_default()
-                .lines()
-                .count()
-        };
-        let already_exists = |r: &io::Result<LocalResearchRun>| {
-            matches!(r, Err(e) if e.kind() == io::ErrorKind::AlreadyExists)
-        };
+        let research = research_in(dir.path());
+        let req = |id: Option<&str>, command: &str| request(id, &ws, json!({ "command": command }));
 
         let first = research
             .execute("alice", req(Some("attempt-1"), "echo ran >> runs.log"), None)
             .await
             .unwrap();
         assert_eq!(first.status, "complete");
-        assert_eq!(executions(), 1);
+        assert_eq!(executions(&ws), 1);
 
         // The same id and request again: the same run, nothing executes.
         let retry = research
@@ -2963,14 +3214,14 @@ mod tests {
         assert_eq!(retry.id, first.id);
         assert_eq!(retry.started_at, first.started_at);
         assert_eq!(retry.artifacts, first.artifacts);
-        assert_eq!(executions(), 1);
+        assert_eq!(executions(&ws), 1);
 
         // The same id with another request is a conflict, and overwrites nothing.
         let clash = research
             .execute("alice", req(Some("attempt-1"), "echo other >> runs.log"), None)
             .await;
         assert!(already_exists(&clash));
-        assert_eq!(executions(), 1);
+        assert_eq!(executions(&ws), 1);
 
         // A failed run retries as that failure, not as "already exists".
         let failed = research.execute("alice", req(Some("attempt-2"), "exit 3"), None).await.unwrap();
@@ -2989,13 +3240,275 @@ mod tests {
             .execute("alice", req(Some("attempt-3"), "echo ran >> runs.log"), None)
             .await;
         assert!(already_exists(&busy));
-        assert_eq!(executions(), 1);
+        assert_eq!(executions(&ws), 1);
 
         // Requests without an id are new requests: each gets its own id and runs.
         let a = research.execute("alice", req(None, "echo ran >> runs.log"), None).await.unwrap();
         let b = research.execute("alice", req(None, "echo ran >> runs.log"), None).await.unwrap();
         assert_ne!(a.id, b.id);
-        assert_eq!(executions(), 3);
+        assert_eq!(executions(&ws), 3);
+    }
+
+    #[tokio::test]
+    async fn only_the_caller_that_made_a_run_is_given_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let research = research_in(dir.path());
+        let id = Some("task_wf");
+
+        let made = research.execute("tasks-worker", request(id, &ws, json!({})), None).await.unwrap();
+        assert_eq!(made.owner, "tasks-worker");
+
+        // Another caller with the exact id and request gets a conflict, not the record.
+        let squatter = research.execute("mallory", request(id, &ws, json!({})), None).await;
+        assert!(already_exists(&squatter));
+        // The same caller is given the run back, and the replay leaves an audit entry.
+        let again = research.execute("tasks-worker", request(id, &ws, json!({})), None).await.unwrap();
+        assert_eq!(again.started_at, made.started_at);
+        assert_eq!(executions(&ws), 1);
+        let audit = std::fs::read_to_string(dir.path().join("ledger")).unwrap();
+        assert!(audit.lines().any(|l| l.contains("research.replay") && l.contains("tasks-worker")));
+
+        // A row from before runs had owners is nobody's retry.
+        let mut legacy = made.clone();
+        legacy.id = "legacy".into();
+        legacy.owner = String::new();
+        legacy.request = String::new();
+        research.reserve_run(&legacy).unwrap();
+        let old = research.execute("tasks-worker", request(Some("legacy"), &ws, json!({})), None).await;
+        assert!(already_exists(&old));
+        assert_eq!(executions(&ws), 1);
+    }
+
+    #[tokio::test]
+    async fn every_part_of_a_request_must_repeat_for_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let research = research_in(dir.path());
+        let id = Some("task_parts");
+        research.execute("alice", request(id, &ws, json!({})), None).await.unwrap();
+
+        for patch in [
+            json!({"candidate_id": "c"}),
+            json!({"study_id": "s"}),
+            json!({"hypothesis_id": "h"}),
+            json!({"artifact_paths": ["out.txt"]}),
+            json!({"max_compute_seconds": 11}),
+            json!({"sync_cloud": true}),
+            json!({"questions": 5}),
+            json!({"split": "dev"}),
+            json!({"system": "other"}),
+            json!({"project": "p"}),
+        ] {
+            let r = research.execute("alice", request(id, &ws, patch.clone()), None).await;
+            assert!(already_exists(&r), "{patch} was answered with the stored run");
+        }
+        assert_eq!(executions(&ws), 1);
+
+        // The runtime policy is applied first: a host run is never the answer to a
+        // request the host may not run, or to one that asks for the VM.
+        let mut closed = research_in(dir.path());
+        closed.allow_workspace = false;
+        let denied = closed.execute("alice", request(id, &ws, json!({})), None).await;
+        assert!(matches!(denied, Err(ref e) if e.kind() == io::ErrorKind::InvalidInput));
+        let vm = research.execute("alice", request(id, &ws, json!({"sandbox": "hanzo-vm"})), None).await;
+        assert!(matches!(vm, Err(ref e) if e.kind() == io::ErrorKind::InvalidInput));
+        assert_eq!(executions(&ws), 1);
+    }
+
+    #[test]
+    fn a_request_digest_covers_everything_that_decides_a_run() {
+        let make = |patch: Value| {
+            let mut body = json!({"benchmark": "b", "command": "c", "split": "test", "system": "s"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            serde_json::from_value::<ExecuteResearchReq>(body).unwrap()
+        };
+        let digest = |r: &ExecuteResearchReq| request_digest(r, "b", "c");
+        let base = digest(&make(json!({})));
+        // The id names the run and padding is not content.
+        assert_eq!(base, digest(&make(json!({"id": "other", "split": " test "}))));
+        for patch in [
+            json!({"workspace": "/w"}),
+            json!({"sandbox": "workspace"}),
+            json!({"hypothesis_id": "h"}),
+            json!({"candidate_id": "c"}),
+            json!({"study_id": "s"}),
+            json!({"artifact_paths": ["a"]}),
+            json!({"max_compute_seconds": 5}),
+            json!({"questions": 2}),
+            json!({"sync_cloud": true}),
+            json!({"cloud_api": "https://api.hanzo.ai"}),
+            json!({"project": "p"}),
+            json!({"split": "dev"}),
+            json!({"system": "t"}),
+        ] {
+            assert_ne!(base, digest(&make(patch.clone())), "{patch}");
+        }
+        let mut owner = make(json!({}));
+        owner.owner_host = true;
+        assert_ne!(base, digest(&owner));
+        let mut researcher = make(json!({}));
+        researcher.scientist = Some("{\"agent_id\":\"x\"}".into());
+        assert_ne!(base, digest(&researcher));
+        let plain = make(json!({}));
+        assert_ne!(base, request_digest(&plain, "b2", "c"));
+        assert_ne!(base, request_digest(&plain, "b", "c2"));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_is_saved_as_interrupted_and_its_retry_gets_that_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let research = research_in(dir.path());
+        let slow = |id| request(Some(id), &ws, json!({"command": "sleep 30"}));
+
+        tokio::select! {
+            _ = research.execute("alice", slow("orphan"), None) => panic!("sleep 30 ended first"),
+            _ = async {
+                while research.get_run("orphan").unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+        }
+
+        let stopped = research.get_run("orphan").unwrap().unwrap();
+        assert_eq!(stopped.status, "faulted");
+        assert_eq!(stopped.error.as_deref(), Some("interrupted"));
+        assert!(stopped.ended_at.is_some());
+        let retry = research.execute("alice", slow("orphan"), None).await.unwrap();
+        assert_eq!(retry.started_at, stopped.started_at);
+        assert_eq!(retry.error.as_deref(), Some("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn a_restart_interrupts_stale_running_rows_and_keeps_young_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let research = research_in(dir.path());
+        let done = research.execute("alice", request(Some("done"), &ws, json!({})), None).await.unwrap();
+
+        let mut stale = done.clone();
+        stale.id = "stale".into();
+        stale.status = "running".into();
+        stale.started_at = rfc3339_utc(now_secs() - STALE_RUN_SECONDS - 60);
+        research.reserve_run(&stale).unwrap();
+        let mut young = done.clone();
+        young.id = "young".into();
+        young.status = "running".into();
+        young.started_at = rfc3339_utc(now_secs());
+        research.reserve_run(&young).unwrap();
+
+        // A new process opens the same database.
+        let restarted = research_in(dir.path());
+        let swept = restarted.get_run("stale").unwrap().unwrap();
+        assert_eq!(swept.status, "faulted");
+        assert_eq!(swept.error.as_deref(), Some("interrupted"));
+        assert_eq!(restarted.get_run("young").unwrap().unwrap().status, "running");
+        assert_eq!(restarted.get_run("done").unwrap().unwrap().status, "complete");
+        let audit = std::fs::read_to_string(dir.path().join("ledger")).unwrap();
+        assert!(audit.contains("research.sweep"));
+    }
+
+    #[test]
+    fn an_upload_failure_is_removed_from_the_error_once_it_is_made_good() {
+        let cut = |e: &str| without_sync_failure(Some(e.to_string()));
+        assert_eq!(
+            cut("command exited with status 1; cloud sync failed: runs: timed out"),
+            Some("command exited with status 1".to_string())
+        );
+        assert_eq!(
+            cut("boom. cloud sync failed: no matching credential available"),
+            Some("boom".to_string())
+        );
+        assert_eq!(cut("cloud sync failed: runs: timed out"), None);
+        assert_eq!(cut("plain"), Some("plain".to_string()));
+        assert_eq!(without_sync_failure(None), None);
+    }
+
+    /// Answers `count` uploads with 200 and records each request line.
+    async fn answer_uploads(listener: TcpListener, count: usize, seen: Arc<Mutex<Vec<String>>>) {
+        for _ in 0..count {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break buf.len();
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let length: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < head_end + length {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            seen.lock().unwrap().push(head.lines().next().unwrap_or("").to_string());
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"recorded\":1}",
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replay_uploads_once_what_the_first_run_could_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let mut research = research_in(dir.path());
+        research.cloud_api = api.clone();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server = tokio::spawn(answer_uploads(listener, 2, seen.clone()));
+        let req = || request(Some("task_up"), &ws, json!({"sync_cloud": true, "cloud_api": api}));
+
+        // No credential: the run completes, nothing is sent, and what it would send is kept.
+        let first = research.execute_with_sync_bearer("alice", req(), || None).await.unwrap();
+        assert_eq!(first.status, "complete");
+        assert!(!first.cloud_synced);
+        assert!(first.error.as_deref().unwrap_or("").contains("cloud sync failed"));
+        let still = research.execute_with_sync_bearer("alice", req(), || None).await.unwrap();
+        assert!(!still.cloud_synced);
+        assert!(seen.lock().unwrap().is_empty());
+
+        // The replay with a credential uploads the artifact and the run, once.
+        let sent = research
+            .execute_with_sync_bearer("alice", req(), || Some("token".to_string()))
+            .await
+            .unwrap();
+        assert!(sent.cloud_synced);
+        assert_eq!(sent.error, None);
+        server.await.unwrap();
+        let hits = seen.lock().unwrap().clone();
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].starts_with("POST /v1/research/artifacts "));
+        assert!(hits[1].starts_with("POST /v1/research/runs "));
+
+        // Uploaded: the kept bytes are gone and a further replay sends nothing.
+        assert!(research.load_blobs("task_up").unwrap().is_empty());
+        let last = research
+            .execute_with_sync_bearer("alice", req(), || Some("token".to_string()))
+            .await
+            .unwrap();
+        assert!(last.cloud_synced);
+        assert_eq!(executions(&ws), 1);
     }
 
     #[tokio::test]
