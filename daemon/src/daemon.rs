@@ -401,6 +401,11 @@ pub(crate) mod test_oidc {
                         } else if path == "/jwks.json" {
                             serde_json::json!({
                                 "keys": [{
+                                    "kty": "MLDSA",
+                                    "kid": "unrelated",
+                                    "alg": "MLDSA65",
+                                    "use": "sig",
+                                }, {
                                     "kty": "OKP",
                                     "crv": "Ed25519",
                                     "kid": KID,

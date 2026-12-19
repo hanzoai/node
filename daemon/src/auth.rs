@@ -8,7 +8,6 @@
 //! discovery advertises is the issuer tokens must carry. Redirects are never
 //! followed, and the key set is cached for ten minutes.
 
-use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use std::sync::Mutex;
@@ -94,11 +93,51 @@ impl Principal {
     }
 }
 
+/// Discoveries can include keys for other consumers (for example, MLDSA65).
+/// Select by identity before handing one key to the JWT library. Never guess
+/// which key an ambiguous token intended, or retry with a different key.
+#[derive(Clone, Deserialize)]
+struct SigningKeys {
+    keys: Vec<serde_json::Value>,
+}
+
+impl SigningKeys {
+    fn select(&self, kid: Option<&str>, alg: Algorithm) -> Result<DecodingKey, String> {
+        let (name, kty, curve) = match alg {
+            Algorithm::RS256 => ("RS256", "RSA", None),
+            Algorithm::ES256 => ("ES256", "EC", Some("P-256")),
+            Algorithm::EdDSA => ("EdDSA", "OKP", Some("Ed25519")),
+            _ => return Err("algorithm not accepted".into()),
+        };
+        let mut candidates = self.keys.iter().filter(|key| match kid {
+            Some(id) => !id.is_empty() && key.get("kid").and_then(|v| v.as_str()) == Some(id),
+            None => true,
+        });
+        let key = candidates.next().ok_or("no such signing key")?;
+        if candidates.next().is_some() {
+            return Err("ambiguous signing key".into());
+        }
+        if key.get("kty").and_then(|v| v.as_str()) != Some(kty)
+            || curve.is_some_and(|crv| key.get("crv").and_then(|v| v.as_str()) != Some(crv))
+            || key.get("alg").is_some_and(|v| v.as_str() != Some(name))
+            || key.get("use").is_some_and(|v| v.as_str() != Some("sig"))
+            || key.get("key_ops").is_some_and(|v| {
+                !v.as_array()
+                    .is_some_and(|ops| ops.iter().any(|value| value.as_str() == Some("verify")))
+            })
+        {
+            return Err("incompatible signing key".into());
+        }
+        let jwk = serde_json::from_value(key.clone()).map_err(|_| "invalid signing key")?;
+        DecodingKey::from_jwk(&jwk).map_err(|_| "unusable signing key".into())
+    }
+}
+
 struct Cached {
     at: Instant,
     origin: String,
     issuer: String,
-    keys: JwkSet,
+    keys: SigningKeys,
 }
 
 pub struct Verifier {
@@ -107,21 +146,29 @@ pub struct Verifier {
 }
 
 fn get_json(url: &str) -> Result<serde_json::Value, String> {
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(5)).build();
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(5))
+        .build();
     let r = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
     r.into_json().map_err(|e| format!("{url}: {e}"))
 }
 
 fn secure(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")
+    url.starts_with("https://")
+        || url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost")
 }
 
 impl Verifier {
     pub fn new(origin: String) -> Verifier {
-        Verifier { origin, cache: Mutex::new(None) }
+        Verifier {
+            origin,
+            cache: Mutex::new(None),
+        }
     }
 
-    fn keys(&self, origin: &str) -> Result<(String, JwkSet), String> {
+    fn keys(&self, origin: &str) -> Result<(String, SigningKeys), String> {
         if let Some(c) = self.cache.lock().unwrap().as_ref() {
             if c.origin == origin && c.at.elapsed() < TTL {
                 return Ok((c.issuer.clone(), c.keys.clone()));
@@ -130,15 +177,30 @@ impl Verifier {
         if !secure(origin) {
             return Err("the sign-in origin is not https".into());
         }
-        let disco = get_json(&format!("{}/.well-known/openid-configuration", origin.trim_end_matches('/')))?;
-        let issuer = disco.get("issuer").and_then(|v| v.as_str()).ok_or("discovery names no issuer")?.to_string();
-        let jwks_uri = disco.get("jwks_uri").and_then(|v| v.as_str()).ok_or("discovery names no jwks_uri")?;
+        let disco = get_json(&format!(
+            "{}/.well-known/openid-configuration",
+            origin.trim_end_matches('/')
+        ))?;
+        let issuer = disco
+            .get("issuer")
+            .and_then(|v| v.as_str())
+            .ok_or("discovery names no issuer")?
+            .to_string();
+        let jwks_uri = disco
+            .get("jwks_uri")
+            .and_then(|v| v.as_str())
+            .ok_or("discovery names no jwks_uri")?;
         if !secure(jwks_uri) {
             return Err("jwks_uri is not https".into());
         }
-        let keys: JwkSet = serde_json::from_value(get_json(jwks_uri)?).map_err(|e| e.to_string())?;
-        *self.cache.lock().unwrap() =
-            Some(Cached { at: Instant::now(), origin: origin.to_string(), issuer: issuer.clone(), keys: keys.clone() });
+        let keys: SigningKeys =
+            serde_json::from_value(get_json(jwks_uri)?).map_err(|e| e.to_string())?;
+        *self.cache.lock().unwrap() = Some(Cached {
+            at: Instant::now(),
+            origin: origin.to_string(),
+            issuer: issuer.clone(),
+            keys: keys.clone(),
+        });
         Ok((issuer, keys))
     }
 
@@ -147,22 +209,22 @@ impl Verifier {
     pub fn verify(&self, bearer: &str) -> Result<Principal, String> {
         let origin = self.origin.clone();
         let header = decode_header(bearer).map_err(|_| "malformed token")?;
-        let (issuer, keys) = self.keys(&origin)?;
-        let jwk = match &header.kid {
-            Some(kid) => keys.find(kid),
-            None => keys.keys.first(),
-        }
-        .ok_or("no such signing key")?;
-        let key = DecodingKey::from_jwk(jwk).map_err(|_| "unusable signing key")?;
-        let mut v = Validation::new(header.alg);
-        if !matches!(header.alg, Algorithm::RS256 | Algorithm::ES256 | Algorithm::EdDSA) {
+        if !matches!(
+            header.alg,
+            Algorithm::RS256 | Algorithm::ES256 | Algorithm::EdDSA
+        ) {
             return Err("algorithm not accepted".into());
         }
+        let (issuer, keys) = self.keys(&origin)?;
+        let key = keys.select(header.kid.as_deref(), header.alg)?;
+        let mut v = Validation::new(header.alg);
         v.set_issuer(&[issuer]);
         v.validate_aud = false;
         v.leeway = 30;
         v.set_required_spec_claims(&["exp", "iss"]);
-        let claims = decode::<Claims>(bearer, &key, &v).map_err(|e| format!("token refused: {e}"))?.claims;
+        let claims = decode::<Claims>(bearer, &key, &v)
+            .map_err(|e| format!("token refused: {e}"))?
+            .claims;
         principal(claims)
     }
 }
@@ -208,6 +270,58 @@ mod tests {
         // header decodes (alg none-ish garbage fails first), so use a real header
         let h = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.e30.c2ln";
         assert!(v.verify(h).unwrap_err().contains("not https"));
+    }
+
+    fn signing_key() -> serde_json::Value {
+        serde_json::json!({
+            "kty": "OKP", "crv": "Ed25519", "kid": "local", "use": "sig",
+            "alg": "EdDSA", "key_ops": ["verify"],
+            "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        })
+    }
+
+    #[test]
+    fn mixed_issuer_does_not_break_a_supported_key() {
+        let other = serde_json::json!({"kid":"pqc","alg":"MLDSA65","kty":"MLDSA"});
+        let keys = SigningKeys {
+            keys: vec![other, signing_key()],
+        };
+        assert!(keys.select(Some("local"), Algorithm::EdDSA).is_ok());
+        for kid in [Some("pqc"), Some("unknown"), Some(""), None] {
+            assert!(keys.select(kid, Algorithm::EdDSA).is_err());
+        }
+        assert!(SigningKeys {
+            keys: vec![signing_key()]
+        }
+        .select(None, Algorithm::EdDSA)
+        .is_ok());
+    }
+
+    #[test]
+    fn duplicate_or_incompatible_keys_are_refused() {
+        let dup = SigningKeys {
+            keys: vec![signing_key(), signing_key()],
+        };
+        assert!(dup.select(Some("local"), Algorithm::EdDSA).is_err());
+        for (field, value) in [
+            ("alg", serde_json::json!("ES256")),
+            ("crv", serde_json::json!("P-256")),
+            ("use", serde_json::json!("enc")),
+            ("key_ops", serde_json::json!(["sign"])),
+            ("key_ops", serde_json::json!(null)),
+        ] {
+            let mut key = signing_key();
+            key[field] = value;
+            assert!(SigningKeys { keys: vec![key] }
+                .select(Some("local"), Algorithm::EdDSA)
+                .is_err());
+        }
+        let keys = SigningKeys {
+            keys: vec![signing_key()],
+        };
+        for alg in [Algorithm::HS256, Algorithm::RS256, Algorithm::ES256] {
+            assert!(keys.select(Some("local"), alg).is_err());
+        }
     }
 
     fn claims(json: &str) -> Claims {
@@ -256,7 +370,11 @@ mod tests {
     #[test]
     fn a_token_minted_for_an_actor_says_so() {
         let acted = |extra: &str| {
-            principal(claims(&format!(r#"{{"owner":"acme","name":"z","sub":"u-1"{extra}}}"#))).unwrap().acted
+            principal(claims(&format!(
+                r#"{{"owner":"acme","name":"z","sub":"u-1"{extra}}}"#
+            )))
+            .unwrap()
+            .acted
         };
         assert!(acted(r#","act":{"sub":"key-1","owner":"acme"}"#));
         assert!(!acted(""));
@@ -279,7 +397,10 @@ mod tests {
             .await
             .unwrap();
         let (p, m) = (p.unwrap(), m.unwrap());
-        assert_eq!((p.label().as_str(), p.sub.as_str(), p.aud.as_slice()), ("lux/alice", "user-1", ["hanzo-cli".to_string()].as_slice()));
+        assert_eq!(
+            (p.label().as_str(), p.sub.as_str(), p.aud.as_slice()),
+            ("lux/alice", "user-1", ["hanzo-cli".to_string()].as_slice())
+        );
         assert_eq!(p.home_org().unwrap().org, "acme");
         assert_eq!(p.class, "");
         assert_eq!(m.class, "application");
