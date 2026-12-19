@@ -834,6 +834,11 @@ impl TasksWorker {
         if !self.hw.rocm.is_empty() {
             reg["rocm"] = json!(self.hw.rocm);
         }
+        // Why this host is or is not on `/v1/devices`, so the fleet can show a
+        // machine that dials in but never links (dgx, evo, isis, van on 0.6.8).
+        if let Some(link) = crate::sync::device_link_summary() {
+            reg["deviceLink"] = link;
+        }
         if let Some(port) = self.engine.port() {
             reg["engine"] = json!({
                 "url": format!("http://127.0.0.1:{port}"),

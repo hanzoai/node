@@ -50,6 +50,33 @@ const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap per binary
 /// engine `limited` with none.
 const MODELS_WITHIN: Duration = Duration::from_secs(3);
 
+/// The last device link-and-beat outcome, as the fleet registration reports it:
+/// whether this host is on `/v1/devices`, the status the cloud answered and why
+/// not when it is not. Kept apart from [`SyncCore`] so the task worker, which
+/// registers this host on the fleet, can say why the device row is missing.
+static DEVICE_LINK: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
+/// What [`DEVICE_LINK`] holds now, if a link has been tried since start.
+pub fn device_link_summary() -> Option<Value> {
+    DEVICE_LINK.lock().ok().and_then(|g| g.clone())
+}
+
+/// The summary the fleet sees of one link-and-beat: never a token or a body,
+/// only the state, the HTTP status and a short scrubbed reason.
+fn link_summary(st: &ComputeHeartbeatState) -> Value {
+    let error = st.last_error.as_deref().map(|e| {
+        let e = crate::research::scrub_secrets(e);
+        e.chars().take(160).collect::<String>()
+    });
+    json!({
+        "registered": st.registered,
+        "status": st.last_status_code,
+        "revoked": st.revoked,
+        "error": error,
+        "at": st.last_heartbeat_unix,
+    })
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -763,7 +790,11 @@ impl SyncCore {
             st.compute.last_heartbeat_unix = Some(now);
             st.compute.machine_id = next.as_ref().map(|l| l.id.clone());
             st.compute.machine_key = next.as_ref().map(|l| l.key.clone());
-            Self::record(&mut st.compute, &api, payload, outcome)
+            let r = Self::record(&mut st.compute, &api, payload, outcome);
+            if let Ok(mut g) = DEVICE_LINK.lock() {
+                *g = Some(link_summary(&st.compute));
+            }
+            r
         };
         self.keep(next.as_ref());
         result
@@ -1689,6 +1720,22 @@ mod tests {
         assert_eq!(me::command_token("true"), None);
         assert_eq!(me::command_token("printf ' tok \\n'"), Some("tok".into()));
         assert_eq!(me::command_token("exit 1"), None);
+    }
+
+    #[test]
+    fn link_summary_carries_why_and_no_secret() {
+        let mut st = ComputeHeartbeatState::default();
+        st.registered = false;
+        st.last_status_code = Some(409);
+        // A JWT-shaped value assembled at run time, so no token sits in the source.
+        let fake = ["eyJ", "hbGciOiJIUzI1NiJ9", ".", "eyJ", "zdWIiOiJ4In0", ".", "sig-not-real-0000"].concat();
+        st.last_error = Some(format!("HTTP 409 Bearer {fake}"));
+        let v = link_summary(&st);
+        assert_eq!(v["registered"], false);
+        assert_eq!(v["status"], 409);
+        let err = v["error"].as_str().unwrap();
+        assert!(err.starts_with("HTTP 409"));
+        assert!(!err.contains("eyJhbGci"), "token leaked: {err}");
     }
 
     #[test]
