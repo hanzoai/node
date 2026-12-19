@@ -79,6 +79,19 @@ struct TypeRef {
 }
 
 impl TasksWorker {
+    fn credential_for_lease(&self, claimed: &str) -> Option<String> {
+        crate::me::lease_token(claimed, super::now_secs() as i64, || self.active_token())
+    }
+
+    async fn lease_credential(self: &Arc<Self>, claimed: &str) -> Option<String> {
+        let worker = Arc::clone(self);
+        let original = claimed.to_owned();
+        tokio::task::spawn_blocking(move || worker.credential_for_lease(&original))
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub async fn register_and_heartbeat(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
         let (busy_reason, gpu_util) = self.busy_status().await;
@@ -603,8 +616,13 @@ impl TasksWorker {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    let Some(current) = me.lease_credential(&tok).await else {
+                        // Do not let the job keep using resources past its lease.
+                        canceled.notify_one();
+                        break;
+                    };
                     let api_c = api.clone();
-                    let auth = format!("Bearer {tok}");
+                    let auth = format!("Bearer {current}");
                     let wid_c = wid.clone();
                     let wf_c = wf.clone();
                     let run_c = run.clone();
@@ -626,7 +644,7 @@ impl TasksWorker {
                             canceled.notify_one();
                         }
                     }
-                    let _ = me.heartbeat_only(&tok).await;
+                    let _ = me.heartbeat_only(&current).await;
                 }
             })
         };
@@ -656,7 +674,11 @@ impl TasksWorker {
 
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
-        let auth = format!("Bearer {token}");
+        let lease = self
+            .lease_credential(token)
+            .await
+            .ok_or_else(|| "no matching worker credential for result delivery".to_string())?;
+        let auth = format!("Bearer {lease}");
         let (path, payload, bridge_reason, succeeded) = match outcome {
             Ok(result_val) => (
                 format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/complete"),
@@ -721,7 +743,7 @@ impl TasksWorker {
     }
 
     async fn execute_claimed(
-        &self,
+        self: &Arc<Self>,
         act_type: &str,
         wf_id: &str,
         execution_id: &str,
@@ -954,9 +976,13 @@ impl TasksWorker {
                         .map(str::to_owned),
                     sync_cloud,
                 };
+                let worker = Arc::clone(self);
+                let claimed = token.to_owned();
                 let run = self
                     .research
-                    .execute_task("tasks-worker", req, Some(token.to_string()))
+                    .execute_with_sync_bearer("tasks-worker", req, move || {
+                        worker.credential_for_lease(&claimed)
+                    })
                     .await
                     .map_err(|e| e.to_string())?;
                 if run.status == "complete" {

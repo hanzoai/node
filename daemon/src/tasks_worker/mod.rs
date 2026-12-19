@@ -931,7 +931,7 @@ impl TasksWorker {
                     continue;
                 }
 
-                let Some(tok) = me.active_token() else {
+                let Some(mut tok) = me.active_token() else {
                     me.state.lock().unwrap().linked = false;
                     registered = false;
                     tokio::select! {
@@ -949,7 +949,10 @@ impl TasksWorker {
                     let sse_up = me.state.lock().unwrap().sse_connected;
                     let wait_secs = if sse_up { 0 } else { 2 };
                     match me.poll_and_execute_once(&tok, wait_secs).await {
-                        Ok(true) => continue,
+                        Ok(true) => match me.active_token() {
+                            Some(next) => tok = next,
+                            None => break,
+                        },
                         _ => break,
                     }
                 }

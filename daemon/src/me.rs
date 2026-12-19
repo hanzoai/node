@@ -40,6 +40,38 @@ pub fn expiry(access_token: &str) -> Option<i64> {
     payload(access_token)?.get("exp")?.as_i64()
 }
 
+/// Select the credential for a running lease. The server authenticates every
+/// request. These local labels only prevent switching accounts on renewal.
+/// An opaque credential stays pinned and is never replaced by a vault login.
+pub(crate) fn lease_token(
+    claimed: &str,
+    now: i64,
+    renew: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if claimed.trim().is_empty() {
+        return None;
+    }
+    if expiry(claimed).is_none_or(|exp| exp > now + 30) {
+        return Some(claimed.to_owned());
+    }
+    let next = renew()?;
+    if expiry(&next).is_none_or(|exp| exp <= now + 30) {
+        return None;
+    }
+    let original = payload(claimed)?;
+    let replacement = payload(&next)?;
+    if original.get("sub")?.as_str()?.trim().is_empty() {
+        return None;
+    }
+    let labels = [
+        "iss", "sub", "aud", "azp", "client_id", "owner", "name", "org", "orgs", "tenant", "type",
+    ];
+    labels
+        .iter()
+        .all(|name| original.get(*name) == replacement.get(*name))
+        .then_some(next)
+}
+
 /// Extract `(owner, name)` claims from a JWT payload (used only to identify this
 /// machine's configured `HANZO_TOKEN_COMMAND` credential; HTTP callers are still
 /// cryptographically verified by `auth::Verifier`).
@@ -405,6 +437,27 @@ mod owner_tests {
     fn jwt(claims: &str) -> String {
         let b = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
         format!("{}.{}.sig", b(r#"{"alg":"none"}"#), b(claims))
+    }
+
+    #[test]
+    fn lease_credentials_are_renewed_only_near_expiry_for_the_same_principal() {
+        let old = jwt(r#"{"sub":"worker","iss":"iam","aud":"tasks","org":"team","exp":100}"#);
+        let fresh = jwt(r#"{"sub":"worker","iss":"iam","aud":"tasks","org":"team","exp":700}"#);
+        assert_eq!(lease_token(&old, 40, || panic!()), Some(old.clone()));
+        assert_eq!(lease_token(&old, 70, || Some(fresh.clone())), Some(fresh));
+        assert!(lease_token(&old, 120, || None).is_none());
+        assert!(lease_token(&old, 120, || Some(old.clone())).is_none());
+        assert_eq!(lease_token("pinned", 100, || panic!()).as_deref(), Some("pinned"));
+        assert!(lease_token("", 100, || panic!()).is_none());
+        for invalid in [
+            r#"{"sub":"other","iss":"iam","aud":"tasks","org":"team","exp":700}"#,
+            r#"{"sub":"worker","iss":"other","aud":"tasks","org":"team","exp":700}"#,
+            r#"{"sub":"worker","iss":"iam","aud":"tasks","org":"else","exp":700}"#,
+            r#"{"sub":"worker","iss":"iam","aud":"models","org":"team","exp":700}"#,
+            r#"{"sub":"worker","iss":"iam","org":"team","aud":"tasks"}"#,
+        ] {
+            assert!(lease_token(&old, 100, || Some(jwt(invalid))).is_none());
+        }
     }
 
     #[test]

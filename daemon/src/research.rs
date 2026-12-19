@@ -2081,6 +2081,18 @@ impl Research {
         req: ExecuteResearchReq,
         bearer_override: Option<String>,
     ) -> io::Result<LocalResearchRun> {
+        self.execute_with_sync_bearer(who, req, move || bearer_override.or_else(me::fresh_token))
+            .await
+    }
+
+    /// Resolve the upload credential after compute, while the activity lease
+    /// is still being renewed. A worker may never fall back to an unrelated user.
+    pub(crate) async fn execute_with_sync_bearer(
+        &self,
+        who: &str,
+        req: ExecuteResearchReq,
+        resolve: impl FnOnce() -> Option<String> + Send + 'static,
+    ) -> io::Result<LocalResearchRun> {
         let benchmark = req.benchmark.trim().to_string();
         let command = req.command.trim().to_string();
         if benchmark.is_empty() || command.is_empty() {
@@ -2261,7 +2273,7 @@ impl Research {
         }
 
         if req.sync_cloud {
-            let bearer = bearer_override.or_else(me::fresh_token);
+            let bearer = tokio::task::spawn_blocking(resolve).await.ok().flatten();
             if let Some(tok) = bearer {
                 let api = self.cloud_api.clone();
                 let proj = req.project.clone();
@@ -2282,6 +2294,12 @@ impl Research {
                         });
                     }
                 }
+            } else {
+                let error = record.error.get_or_insert_with(String::new);
+                if !error.is_empty() {
+                    error.push_str(". ");
+                }
+                error.push_str("cloud sync failed: no matching credential available");
             }
         }
 
