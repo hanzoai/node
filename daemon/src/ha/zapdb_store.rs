@@ -20,7 +20,7 @@ use crate::ha::zap::{
     WalRecord, ZapFrame, MSG_COMPACT, MSG_LOG_ENTRY, MSG_SNAPSHOT,
 };
 use zapdb::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::Path;
@@ -151,6 +151,68 @@ fn write_snapshot_to(
         snap.last_entry_term.to_be_bytes(),
     );
     meta_batch.commit().map_err(zapdb_err)?;
+    db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
+    Ok(())
+}
+
+/// Replaces everything in `floor` and `log` with `snap` in one write batch. The
+/// batch is journaled whole or not at all: after a crash the store holds the
+/// previous contents or the snapshot, never a mix of the two. Keys the snapshot
+/// does not carry are removed in the same batch; keys it does carry are
+/// overwritten, so no key is both removed and written.
+fn replace_snapshot_in(
+    db: &Database,
+    meta: &Keyspace,
+    floor: &Keyspace,
+    log: &Keyspace,
+    snap: &SnapshotData,
+) -> io::Result<()> {
+    let kept_floor: HashSet<&[u8]> = snap
+        .floor_entries
+        .iter()
+        .filter(|rec| !rec.deleted)
+        .map(|rec| rec.key.as_bytes())
+        .collect();
+    let kept_log: HashSet<[u8; 8]> = snap
+        .log_entries
+        .iter()
+        .map(|rec| rec.revision.to_be_bytes())
+        .collect();
+
+    let mut batch = db.batch();
+    for item in floor.iter() {
+        let key = item.key().map_err(zapdb_err)?;
+        let bytes: &[u8] = key.as_ref();
+        if !kept_floor.contains(bytes) {
+            batch.remove(floor, key);
+        }
+    }
+    for item in log.iter() {
+        let key = item.key().map_err(zapdb_err)?;
+        let bytes: &[u8] = key.as_ref();
+        let stale = match <[u8; 8]>::try_from(bytes) {
+            Ok(rev) => !kept_log.contains(&rev),
+            Err(_) => true,
+        };
+        if stale {
+            batch.remove(log, key);
+        }
+    }
+    for rec in snap.floor_entries.iter().filter(|rec| !rec.deleted) {
+        batch.insert(floor, rec.key.as_bytes(), encode_entry_bytes(rec));
+    }
+    for rec in &snap.log_entries {
+        batch.insert(log, rec.revision.to_be_bytes(), encode_entry_bytes(rec));
+    }
+    batch.insert(meta, META_TERM, snap.term.to_be_bytes());
+    batch.insert(meta, META_COMPACT_REV, snap.compact_revision.to_be_bytes());
+    batch.insert(meta, META_CURRENT_REV, snap.current_revision.to_be_bytes());
+    batch.insert(
+        meta,
+        META_LAST_ENTRY_TERM,
+        snap.last_entry_term.to_be_bytes(),
+    );
+    batch.commit().map_err(zapdb_err)?;
     db.persist(PersistMode::SyncAll).map_err(zapdb_err)?;
     Ok(())
 }
@@ -561,9 +623,7 @@ impl ZapdbWal {
         let inner = guard
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
-        inner.floor.clear().map_err(zapdb_err)?;
-        inner.log.clear().map_err(zapdb_err)?;
-        write_snapshot_to(&inner.db, &inner.meta, &inner.floor, &inner.log, snap)
+        replace_snapshot_in(&inner.db, &inner.meta, &inner.floor, &inner.log, snap)
     }
 
     pub fn sync_writes(&self) -> bool {
@@ -699,6 +759,113 @@ mod tests {
             "expected fjall ({zapdb_bytes_reopen}) < legacy WAL ({orig_bytes})"
         );
         store2.close().unwrap();
+    }
+
+    fn log_record(term: u64, revision: i64, key: &str, value: &str) -> WalRecord {
+        WalRecord {
+            rec_type: MSG_LOG_ENTRY,
+            term,
+            revision,
+            create_revision: revision,
+            version: 1,
+            created: true,
+            key: key.to_string(),
+            value: Some(value.as_bytes().to_vec()),
+            ..Default::default()
+        }
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for item in fs::read_dir(from).unwrap() {
+            let item = item.unwrap();
+            let dest = to.join(item.file_name());
+            if item.file_type().unwrap().is_dir() {
+                copy_dir(&item.path(), &dest);
+            } else {
+                fs::copy(item.path(), dest).unwrap();
+            }
+        }
+    }
+
+    fn journal_of(dir: &Path) -> std::path::PathBuf {
+        let mut journals: Vec<_> = fs::read_dir(dir.join(ZAPDB_DIR_NAME))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "jnl"))
+            .collect();
+        journals.sort_by_key(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        });
+        journals.pop().expect("a journal file")
+    }
+
+    /// Replaces a store of 20 entries at term 1 with a snapshot of 30 others at
+    /// term 2, and returns the directory as a crash right after the install
+    /// would leave it.
+    fn installed_image(image: &Path) {
+        let (live, donor_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = MvccStore::open(live.path(), true).unwrap();
+        for rev in 1..=20 {
+            store
+                .commit_records(&[log_record(1, rev, &format!("/old/{rev}"), "old")])
+                .unwrap();
+        }
+        let donor = MvccStore::open(donor_dir.path(), true).unwrap();
+        for rev in 1..=30 {
+            donor
+                .commit_records(&[log_record(2, rev, &format!("/new/{rev}"), "new")])
+                .unwrap();
+        }
+        let snap = donor.sync_payload(0, true).snapshot.unwrap();
+        assert!(store.install_snapshot(&snap).unwrap());
+        // The store is still open: the copy is what is on disk, nothing more.
+        copy_dir(live.path(), image);
+    }
+
+    #[test]
+    fn an_installed_snapshot_replaces_the_store_exactly() {
+        let image = tempfile::tempdir().unwrap();
+        installed_image(image.path());
+        let store = MvccStore::open(image.path(), true).unwrap();
+        assert_eq!((store.current_revision(), store.meta().0), (30, 2));
+        assert!(store.get("/new/30", 0, false).unwrap().1.is_some());
+        assert!(
+            store.get("/old/1", 0, false).unwrap().1.is_none(),
+            "a key the snapshot does not carry survived the install"
+        );
+    }
+
+    #[test]
+    fn a_crash_inside_a_snapshot_install_leaves_the_previous_store() {
+        let image = tempfile::tempdir().unwrap();
+        installed_image(image.path());
+        // The crash tore the end of the last journal write. The journal is
+        // pre-allocated, so the end of the write is its last non-zero byte.
+        let journal = journal_of(image.path());
+        let written = fs::read(&journal).unwrap();
+        let end = written.iter().rposition(|b| *b != 0).expect("the install is in the journal") + 1;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_len(end as u64 - 24)
+            .unwrap();
+
+        let store = MvccStore::open(image.path(), true).unwrap();
+        assert_eq!(store.current_revision(), 20, "the install was half applied");
+        assert_eq!(store.meta().0, 1);
+        for rev in 1..=20 {
+            let (_, kv) = store.get(&format!("/old/{rev}"), 0, false).unwrap();
+            assert_eq!(kv.unwrap().value, b"old");
+        }
+        assert!(
+            store.get("/new/1", 0, false).unwrap().1.is_none(),
+            "a key of the snapshot appeared without the rest"
+        );
     }
 
     #[test]
