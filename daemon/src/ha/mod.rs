@@ -705,8 +705,35 @@ impl HaConfig {
 struct DedicatedHaRuntime(Option<tokio::runtime::Runtime>);
 
 impl DedicatedHaRuntime {
+    fn new(rt: tokio::runtime::Runtime) -> Self {
+        Self(Some(rt))
+    }
+
+    fn handle(&self) -> Option<tokio::runtime::Handle> {
+        self.0.as_ref().map(|rt| rt.handle().clone())
+    }
+
     fn take(&mut self) -> Option<tokio::runtime::Runtime> {
         self.0.take()
+    }
+
+    /// Shut down the dedicated Tokio runtime off the async worker thread.
+    ///
+    /// Keeps the runtime wrapped in `DedicatedHaRuntime` even inside the
+    /// `spawn_blocking` closure so if this future is cancelled (e.g. by the
+    /// outer SIGTERM shutdown timeout) or the blocking task is dropped before
+    /// execution, `Drop` falls back to `shutdown_background()` instead of
+    /// panicking with `"Cannot drop a runtime in a context where blocking is not allowed"`.
+    async fn shutdown_off_thread(mut self, timeout: Duration) {
+        if self.0.is_none() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(rt) = self.take() {
+                rt.shutdown_timeout(timeout);
+            }
+        })
+        .await;
     }
 }
 
@@ -851,18 +878,22 @@ impl Ha {
         let ha_workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(8, 16))
             .unwrap_or(8);
-        let ha_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(ha_workers)
-            .thread_name("hanzo-ha-rt")
-            .enable_all()
-            .build()
-            .map_err(|e| {
-                let msg = format!("ha runtime: {e}");
-                *self.last_error.lock().unwrap() = Some(msg.clone());
-                *self.mode.lock().unwrap() = "error".into();
-                io::Error::other(msg)
-            })?;
-        let ha_handle = ha_rt.handle().clone();
+        let dedicated_rt = DedicatedHaRuntime::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(ha_workers)
+                .thread_name("hanzo-ha-rt")
+                .enable_all()
+                .build()
+                .map_err(|e| {
+                    let msg = format!("ha runtime: {e}");
+                    *self.last_error.lock().unwrap() = Some(msg.clone());
+                    *self.mode.lock().unwrap() = "error".into();
+                    io::Error::other(msg)
+                })?,
+        );
+        let ha_handle = dedicated_rt
+            .handle()
+            .expect("dedicated ha runtime initialized");
         let listen_addr = self.cfg.listen_addr.clone();
         let metrics_addr = self.cfg.metrics_addr.clone();
         let keeper_listen = self.cfg.keeper_listen.clone();
@@ -968,10 +999,9 @@ impl Ha {
         let (backend, server, keeper_server, quasar_zap_server) = match boot_res {
             Ok(quad) => quad,
             Err(msg) => {
-                let _ = tokio::task::spawn_blocking(move || {
-                    ha_rt.shutdown_timeout(Duration::from_secs(1));
-                })
-                .await;
+                dedicated_rt
+                    .shutdown_off_thread(Duration::from_secs(1))
+                    .await;
                 *self.last_error.lock().unwrap() = Some(msg.clone());
                 *self.mode.lock().unwrap() = "error".into();
                 return Err(io::Error::other(msg));
@@ -1013,7 +1043,7 @@ impl Ha {
             quasar_zap_server,
             lease_coord,
             ha_handle,
-            dedicated_rt: DedicatedHaRuntime(Some(ha_rt)),
+            dedicated_rt,
         });
         drop(rt);
         self.running_flag.store(true, Ordering::Release);
@@ -1107,12 +1137,12 @@ impl Ha {
             if let Some(lc) = r.lease_coord.take() {
                 lc.stop();
             }
-            if let Some(ha_rt) = r.dedicated_rt.take() {
+            if let Some(ha_handle) = r.dedicated_rt.handle() {
                 let keeper_server = r.keeper_server.take();
                 let quasar_zap_server = r.quasar_zap_server.take();
                 let server = r.server;
                 let backend = r.backend;
-                let stop_fut = ha_rt.handle().spawn(async move {
+                let stop_fut = ha_handle.spawn(async move {
                     if let Some(qz) = quasar_zap_server {
                         let _ = tokio::time::timeout(Duration::from_secs(2), qz.stop()).await;
                     }
@@ -1123,10 +1153,9 @@ impl Ha {
                     let _ = tokio::time::timeout(Duration::from_secs(2), backend.stop()).await;
                 });
                 let _ = tokio::time::timeout(Duration::from_secs(4), stop_fut).await;
-                let _ = tokio::task::spawn_blocking(move || {
-                    ha_rt.shutdown_timeout(Duration::from_millis(200));
-                })
-                .await;
+                r.dedicated_rt
+                    .shutdown_off_thread(Duration::from_millis(200))
+                    .await;
             } else {
                 if let Some(qz) = r.quasar_zap_server.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(2), qz.stop()).await;
@@ -3641,7 +3670,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let mut rt_guard = DedicatedHaRuntime(Some(rt));
+        let rt_guard = DedicatedHaRuntime(Some(rt));
         let handle = rt_guard.0.as_ref().unwrap().handle().clone();
 
         handle
@@ -3676,11 +3705,99 @@ mod tests {
             .await
             .unwrap();
 
-        if let Some(rt) = rt_guard.take() {
-            tokio::task::spawn_blocking(move || rt.shutdown_timeout(Duration::from_secs(1)))
-                .await
-                .unwrap();
+        rt_guard.shutdown_off_thread(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_stop_embedded_never_panics_dropping_runtime_on_async_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let grpc_port = crate::proc::free_port().unwrap();
+        let quasar_port = crate::proc::free_port().unwrap();
+        let metrics_port = crate::proc::free_port().unwrap();
+
+        let make_cfg = |d: &std::path::Path, gp: u16, qp: u16, mp: u16| HaConfig {
+            disabled: false,
+            backend: BackendKind::Quasar,
+            adapter: "kine".into(),
+            node_id: "sigterm-cancel-node".into(),
+            listen_addr: format!("127.0.0.1:{gp}"),
+            metrics_addr: format!("127.0.0.1:{mp}"),
+            keeper_listen: None,
+            keeper_digest_users: HashMap::new(),
+            keeper_iam_origin: None,
+            keeper_require_auth: false,
+            keeper_tls: KeeperTlsConfig::default(),
+            quasar_zap_listen: None,
+            quasar_zap_tls: QuasarZapTlsConfig::default(),
+            quasar_zap_cluster_seed: None,
+            quasar_zap_chain_id: HANZO_NETWORK_CHAIN_ID,
+            data_dir: d.to_path_buf(),
+            quasar_listen: format!("127.0.0.1:{qp}"),
+            quasar_advertise: format!("127.0.0.1:{qp}"),
+            peers: format!("sigterm-cancel-node@127.0.0.1:{qp}"),
+            quorum: 1,
+            heartbeat_interval: "200ms".into(),
+            lease_timeout: "2s".into(),
+            rpc_timeout: "2s".into(),
+            sync_writes: Some(false),
+            endpoint_override: None,
+            config_error: None,
+            coordinator: None,
+        };
+
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
+        let ha = Ha::with_config(
+            Arc::clone(&ledger),
+            make_cfg(dir.path(), grpc_port, quasar_port, metrics_port),
+        );
+        assert!(ha.ensure_running().await.unwrap());
+
+        // Simulate main.rs's outer SIGTERM shutdown timeout expiring mid-flight while
+        // `stop_embedded()` is awaiting `server.stop()`/`backend.stop()`. Before the fix,
+        // `r.dedicated_rt.take()` unwrapped the raw `tokio::runtime::Runtime` before `.await`,
+        // so dropping the cancelled future on the async worker panicked with:
+        // "Cannot drop a runtime in a context where blocking is not allowed".
+        {
+            let stop_fut = ha.stop_embedded();
+            tokio::pin!(stop_fut);
+            tokio::select! {
+                biased;
+                _ = &mut stop_fut => {}
+                _ = tokio::task::yield_now() => {}
+            }
         }
+        drop(ha);
+
+        // Also verify dropping a live `Ha` directly inside an async context (without
+        // calling `stop_embedded`) and a normal bounded `timeout(8s, stop_embedded)`
+        // both succeed cleanly without panicking.
+        let dir2 = tempfile::tempdir().unwrap();
+        let ha2 = Ha::with_config(
+            Arc::clone(&ledger),
+            make_cfg(
+                dir2.path(),
+                crate::proc::free_port().unwrap(),
+                crate::proc::free_port().unwrap(),
+                crate::proc::free_port().unwrap(),
+            ),
+        );
+        assert!(ha2.ensure_running().await.unwrap());
+        drop(ha2);
+
+        let dir3 = tempfile::tempdir().unwrap();
+        let ha3 = Ha::with_config(
+            ledger,
+            make_cfg(
+                dir3.path(),
+                crate::proc::free_port().unwrap(),
+                crate::proc::free_port().unwrap(),
+                crate::proc::free_port().unwrap(),
+            ),
+        );
+        assert!(ha3.ensure_running().await.unwrap());
+        tokio::time::timeout(Duration::from_secs(8), ha3.stop_embedded())
+            .await
+            .expect("graceful stop_embedded should complete well within SIGTERM budget");
     }
 
     #[tokio::test]
