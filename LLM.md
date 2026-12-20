@@ -279,20 +279,31 @@ sends it. The idle gate and GPU admission still apply.
 
 Job: `{v:1, eval, arm, shard, route, items:[{item, nonce, body}]}` (keys cloud stamps with a leading `_` are
 allowed, any other unknown key is refused so a gold answer cannot ride along). `route` is
-`{kind:"engine", model, checkpoint_sha256}` or `{kind:"provider", provider, model}`. `body` is a JSON string, at most
-256 KiB, naming `route.model`, not streaming; `nonce` is 64 lowercase hex, unique in the job. A job that is not v1,
-has more than 25 items or carries an invalid body fails with `InvalidConfig` before anything runs.
+`{kind:"engine", model, checkpoint_sha256}`; a route of any other kind is not served: every item comes back
+`error:"route not served"` and nothing runs (cloud calls providers itself). `body` is a JSON string, at most 256 KiB,
+naming `route.model`, not streaming; `nonce` is 64 lowercase hex, unique in the job. A job that is not v1, has more
+than 25 items or carries an invalid body fails with `InvalidConfig` before anything runs.
 
 Engine route: the engine's measured `base_model_sha256` (`GET /v1/learning/identity`) must equal `checkpoint_sha256`
 before the first item, every reply's `served_identity.engine.checkpoint_sha256` and ledger line must name it, and the
 whole measured identity must be unchanged after the last item; any mismatch fails the job (`IdentityMismatch`) with no
 sample. Each `body` is posted byte for byte through `Engine::dispatch_as` with `X-Hanzo-Request-Nonce: <nonce>`, so
-the attest path records it; the sample carries the ledger line from `x-hanzo-run-record` verbatim under `attest`
-(`Attestor::line`, `Ledger::find_recent`, newest 1 MiB), or `attest: null` and an `error` when attest refused or
-recorded nothing. Provider route: `{api}/v1/chat/completions` with the worker's own lease credential, no redirects,
-`attest: null`.
+the attest path records it. A host with no device key (`Signer::load`: the key at `machine::key_path` and the id
+`hanzod.json` holds for that key's fingerprint) generates nothing: every item is `error:"no device key: ..."`.
+
+`attest` (C1, `attest/sign.rs`, golden vector `attest/testdata/line_v1.json`) is the ledger line from
+`x-hanzo-run-record` verbatim (`Attestor::line`, `Ledger::find_recent`, newest 1 MiB) plus `output_ids_sha256 =
+SHA-256("hanzo/attest/output/v1" 0x00 || the generated ids as u32 little-endian)`, `completion_sha256 = SHA-256(the
+completion's UTF-8)`, `signer` (the device id), `alg:"ed25519"`, `signed:true` and `sig`, the unpadded base64url
+Ed25519 signature over `"hanzo/attest/line/v1" 0x00 || raw32 of record, nonce, item_sha256, request_sha256,
+prompt_hash, input_ids_sha256, base_model_sha256, output_ids_sha256, completion_sha256 || signer`. The line's own
+`output_ids_sha256`, the engine's measure (`hanzo/run/output-ids/v1`, ids then the count), moves to
+`engine_output_ids_sha256`. The ids are the ones the reply's `run.output_ids` lists; they must hash to the line's
+engine measure and be as many as its `output_tokens`, else the sample is an error with no `attest`. A sample whose
+line cannot be signed (a digest that is not bare lowercase hex, no ids, ids that are not the measured ones) has
+`error` set, keeps its completion and has `attest: null`; attest refused or recorded nothing is the same.
 
 Result: `{v:1, eval, arm, shard, samples:[{item, completion, finish, usage, served_identity, attest, error}]}`.
-`served_identity` is the reply's own value, verbatim, valid only as gen's `identity.rs` defines it (`engine` for an
-engine route, `provider` for a provider route); a reply without one is an error sample with an empty completion. The
-worker never grades, sees no gold and writes no job-level identity. A shard's items run in order, each bounded at 900 s.
+`served_identity` is the reply's own value, verbatim, valid only as gen's `identity.rs` defines it (`engine`); a reply
+without one is an error sample with an empty completion. The worker never grades, sees no gold and writes no
+job-level identity. A shard's items run in order, each bounded at 900 s.
