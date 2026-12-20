@@ -14,6 +14,15 @@ use std::time::Duration;
 /// A synchronous standby that never exists: a commit waits for it forever.
 const FENCED_SYNC: &str = "FIRST 1 (hanzo_fenced)";
 
+/// What the hook runs to read the timeline its volume's base backup began on. It calls the one function a
+/// superuser provisions (`provision.sql`) rather than `pg_read_file`, which reads any file of the data directory
+/// and which its role holds no `EXECUTE` on.
+const BACKUP_TIMELINE: &str = "SELECT hanzo_ha.backup_label_timeline()";
+
+/// The SQL a superuser runs to give the hook's role that function, and nothing else, on the engine.
+#[cfg(test)]
+pub(crate) const PROVISION: &str = include_str!("provision.sql");
+
 /// One connection's worth of SQL. Each call runs on a fresh session so a
 /// verification never reads a stale one.
 pub trait Sql: Send + Sync {
@@ -193,14 +202,11 @@ impl<S: Sql> Backend for PgBackend<S> {
 
     /// A volume restored from a base backup keeps the label of it beside the data
     /// (`backup_label.old`), and the label names the timeline the backup began on. A
-    /// volume that was never restored has none, and neither has one whose label the role
-    /// cannot read, which is an error.
+    /// volume that was never restored has none; a role that cannot call the function that
+    /// reads it (`provision.sql`) gets an error.
     fn restored_from(&self) -> BoxFut<'_, Result<Option<u64>, HookError>> {
         Box::pin(async move {
-            let r = self
-                .sql
-                .rows("SELECT coalesce(substring(pg_read_file('backup_label.old', 0, 4096, true) from 'START TIMELINE: ([0-9]+)'), '')")
-                .await?;
+            let r = self.sql.rows(BACKUP_TIMELINE).await?;
             let row = r.first().filter(|r| r.len() == 1).ok_or_else(|| HookError::Engine("no backup label row".into()))?;
             if row[0].is_empty() {
                 return Ok(None);
@@ -431,9 +437,9 @@ pub(crate) mod tests {
                     };
                     return Ok(vec![vec![v]]);
                 }
-                if sql.contains("pg_read_file('backup_label.old'") {
+                if sql == BACKUP_TIMELINE {
                     if p.no_files {
-                        return Err(HookError::Engine("fake: permission denied for function pg_read_file".into()));
+                        return Err(HookError::Engine("fake: permission denied for function backup_label_timeline".into()));
                     }
                     return Ok(vec![vec![p.backup.map(|t| t.to_string()).unwrap_or_default()]]);
                 }
@@ -446,6 +452,33 @@ pub(crate) mod tests {
                 Err(HookError::Engine(format!("fake: unhandled {sql}")))
             })
         }
+    }
+
+    #[test]
+    fn the_hook_reads_the_data_directory_through_one_function_and_holds_no_grant_on_pg_read_file() {
+        assert_eq!(BACKUP_TIMELINE, "SELECT hanzo_ha.backup_label_timeline()");
+        assert!(!BACKUP_TIMELINE.contains("pg_read_file"));
+        let code: String = PROVISION.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+        assert!(code.contains("CREATE OR REPLACE FUNCTION hanzo_ha.backup_label_timeline() RETURNS text"));
+        assert!(code.contains("SECURITY DEFINER"), "the function reads as its superuser owner");
+        assert!(code.contains("SET search_path = pg_catalog"), "a definer's search_path is fixed");
+        assert!(code.contains("ALTER FUNCTION hanzo_ha.backup_label_timeline() OWNER TO CURRENT_USER"));
+        assert!(code.contains("REVOKE ALL ON FUNCTION hanzo_ha.backup_label_timeline() FROM PUBLIC"), "a function is executable by PUBLIC until revoked");
+        assert!(code.contains("REVOKE ALL ON SCHEMA hanzo_ha FROM PUBLIC"));
+        // The grants are the schema's USAGE and this function's EXECUTE, to the role named at run time.
+        let grants: Vec<&str> = code.lines().map(str::trim).filter(|l| l.starts_with("GRANT")).collect();
+        assert_eq!(
+            grants,
+            [
+                "GRANT USAGE ON SCHEMA hanzo_ha TO :\"hook_role\";",
+                "GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline() TO :\"hook_role\";"
+            ]
+        );
+        // The one read is of the one file, and only the timeline leaves the function.
+        assert_eq!(code.matches("pg_read_file").count(), 1);
+        assert!(code.contains("pg_catalog.pg_read_file('backup_label.old', 0, 4096, true)"));
+        assert!(code.contains("'START TIMELINE: ([0-9]+)'"));
+        assert!(code.contains("rolsuper"), "run as a superuser or not at all");
     }
 
     #[test]

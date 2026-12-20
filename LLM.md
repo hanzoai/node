@@ -287,9 +287,11 @@ read, `u64::MAX` when it has seen none); `/position` reports `reseeded: false` u
 a standby on a later timeline whose volume was restored from a base backup that began on one, and
 the hook refuses `/promote` meanwhile. The timeline alone proves nothing, since an old primary that
 replays an archive reaches the new timeline with its tail in its files: the proof is the
-`START TIMELINE` of `backup_label.old` in the data directory, read with `pg_read_file`, which the
-hook's role needs `EXECUTE` on. A role that cannot read it, a volume with no label and a label of
-the old lineage all read `reseeded: false`. A mark of `u64::MAX` is never exceeded; the re-seed of
+`START TIMELINE` of `backup_label.old` in the data directory, read through `hanzo_ha.backup_label_timeline()`:
+a SECURITY DEFINER function a superuser creates with `daemon/src/ha/hooks/provision.sql` (it reads that one
+file and returns that one number, and the hook's role holds `EXECUTE` on it and on nothing that reads a file:
+`pg_read_file` reaches `global/1260`, every role's SCRAM verifier, and `server.key`). A role that cannot call
+it, a volume with no label and a label of the old lineage all read `reseeded: false`. A mark of `u64::MAX` is never exceeded; the re-seed of
 that member ends with removing `reseed_above` from its fence file, hanzod stopped. `/position` also
 carries `timeline` (the newest timeline in `pg_wal`, read with `pg_ls_waldir()`, so the hook's role
 needs it) and `fenced_epoch`. A promote clears the mark. `ha::promoter::eligible` ranks members by
