@@ -173,17 +173,17 @@ workflow has another. Any other id comes from the caller.
 
 Binding. The row that holds an id records the caller (`owner`), a digest of the request (`request`: command,
 benchmark, split, system, workspace, sandbox, hypothesis/candidate/study ids, artifact paths, compute budget,
-questions, sync settings, scientist) and the runtime. `reserve_run` takes an id with one insert that reads the
+questions) and the runtime. `reserve_run` takes an id with one insert that reads the
 holder back when the id is taken, so of any number of concurrent requests for one id exactly one reserves it.
 The runtime policy is checked first. A request whose owner, digest and runtime equal the holder's is a retry:
 it is given the stored run, nothing executes, `research.replay` is written to the ledger. Anything else is 409
 and writes nothing, and so is a retry of a run still `running` (the 409 names the run). Rows from before
 `owner` existed are nobody's retry.
 
-Upload once. With `sync_cloud` a finished run is saved with the bytes it will upload (`research_pending`,
-one store for the worker's delivery key and for any retried id) before any network I/O, and the rows go when
-`cloud_synced` is saved. A retry of a run that did not upload sends those bytes once; bytes that do not match
-the run's artifacts are refused (`InvalidData`) and nothing is sent.
+A run is a local record of what the machine did: `status`, `exit_code`, artifact digests, `job_result`. This machine
+posts no score, run or artifact to cloud's research routes, reads no score from a command's output, and `queue submit`
+has no upload flag. `POST /v1/research/bench` runs an opted-in `hanzo-gen` harness and returns its report to the
+caller. Scores come from cloud's eval service through `eval.run`.
 
 Orphans. A `running` row is saved as `faulted` with error `interrupted` when its request is cancelled or
 returns early (the command goes with it), and a `running` row older than the longest run the existing
@@ -278,3 +278,30 @@ settles on N operator commits and reveals; the A-chain has no route that takes o
 generation. The ledger line holds the fields that commit and reveal take. The Rust EVM
 (`vendor/lux-evm/src/poai`) credits only the ML-DSA-65 cert-set lane and refuses an envelope that
 carries the Corona lane; hanzod verifies no A-chain envelope and needs neither.
+
+## `eval.run` (sealed evals)
+
+`daemon/src/tasks_worker/eval.rs`. Cloud's eval service enqueues one shard (1 to 25 items) on this machine's own
+lane (`gpu:<worker id>` or `gpu:<hostname>`, at any tier); any other lane is released unfailed
+(`eval_needs_pinned_lane`), and a queue job is refused. It is not a foreign-job command: cloud, not a submitter,
+sends it. The idle gate and GPU admission still apply.
+
+Job: `{v:1, eval, arm, shard, route, items:[{item, nonce, body}]}` (keys cloud stamps with a leading `_` are
+allowed, any other unknown key is refused so a gold answer cannot ride along). `route` is
+`{kind:"engine", model, checkpoint_sha256}` or `{kind:"provider", provider, model}`. `body` is a JSON string, at most
+256 KiB, naming `route.model`, not streaming; `nonce` is 64 lowercase hex, unique in the job. A job that is not v1,
+has more than 25 items or carries an invalid body fails with `InvalidConfig` before anything runs.
+
+Engine route: the engine's measured `base_model_sha256` (`GET /v1/learning/identity`) must equal `checkpoint_sha256`
+before the first item, every reply's `served_identity.engine.checkpoint_sha256` and ledger line must name it, and the
+whole measured identity must be unchanged after the last item; any mismatch fails the job (`IdentityMismatch`) with no
+sample. Each `body` is posted byte for byte through `Engine::dispatch_as` with `X-Hanzo-Request-Nonce: <nonce>`, so
+the attest path records it; the sample carries the ledger line from `x-hanzo-run-record` verbatim under `attest`
+(`Attestor::line`, `Ledger::find_recent`, newest 1 MiB), or `attest: null` and an `error` when attest refused or
+recorded nothing. Provider route: `{api}/v1/chat/completions` with the worker's own lease credential, no redirects,
+`attest: null`.
+
+Result: `{v:1, eval, arm, shard, samples:[{item, completion, finish, usage, served_identity, attest, error}]}`.
+`served_identity` is the reply's own value, verbatim, valid only as gen's `identity.rs` defines it (`engine` for an
+engine route, `provider` for a provider route); a reply without one is an error sample with an empty completion. The
+worker never grades, sees no gold and writes no job-level identity. A shard's items run in order, each bounded at 900 s.
