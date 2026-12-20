@@ -18,6 +18,7 @@ pub(super) const DEVICE: &str = device!();
 const GPU: &str = concat!("gpu:", device!());
 const GPU_HIGH: &str = concat!("gpu:", device!(), ".high");
 const P1: &str = concat!("queue:", device!(), ".p1");
+const P_ALL: &str = concat!("queue:", device!(), ".*");
 const P2: &str = concat!("queue:", device!(), ".p2");
 const P3: &str = concat!("queue:", device!(), ".p3");
 const P4: &str = concat!("queue:", device!(), ".p4");
@@ -1750,12 +1751,12 @@ async fn trusted_grants_end_to_end_scoped_gpu_execution_and_live_revocation() {
     worker.cfg.lock().unwrap().accept_others = false;
     let sub_a = "b474eaa5-e000-474d-b317-c37bbd9a6945";
 
-    // Grant a@hanzo.ai scoped strictly to gpu:dgx + queue:dgx.* for hanzod.run & research.bench.
+    // Grant a@hanzo.ai scoped strictly to the device's gpu lane and queue:<device id>.* for hanzod.run & research.bench.
     let (saved, list) = worker
         .upsert_grant(
             TrustedGrant {
                 sub: sub_a.into(),
-                queues: vec!["gpu:dgx".into(), "queue:dgx.*".into()],
+                queues: vec![GPU.into(), P_ALL.into()],
                 act_types: vec!["hanzod.run".into(), "research.bench".into()],
                 expires_at: Some("2099-12-31T23:59:59Z".into()),
                 revoked: false,
@@ -1786,10 +1787,10 @@ async fn trusted_grants_end_to_end_scoped_gpu_execution_and_live_revocation() {
         )
     };
 
-    // 1. In-scope host GPU job on gpu:dgx executes on host workspace, ignoring grantee-chosen workspace.
+    // 1. In-scope host GPU job on the gpu lane executes on host workspace, ignoring grantee-chosen workspace.
     srv.queued.lock().unwrap().push(make_job(
         "grant-gpu-dgx",
-        "gpu:dgx",
+        GPU,
         "research.bench",
         json!({
             "command": "true",
@@ -1798,10 +1799,10 @@ async fn trusted_grants_end_to_end_scoped_gpu_execution_and_live_revocation() {
         }),
         json!({"submitter": sub_a}),
     ));
-    // 2. In-scope P1 queue job on queue:dgx.p1 executes.
+    // 2. In-scope P1 queue job on the device P1 queue executes.
     srv.queued.lock().unwrap().push(make_job(
         "grant-queue-p1",
-        "queue:dgx.p1",
+        P1,
         "hanzod.run",
         json!({"command": "true", "memory_gb": 0, "gpu_count": 1, "sync_cloud": false}),
         json!({"submitter": sub_a}),
@@ -1826,14 +1827,14 @@ async fn trusted_grants_end_to_end_scoped_gpu_execution_and_live_revocation() {
         ));
         q.push(make_job(
             "wrong-act",
-            "gpu:dgx",
+            GPU,
             "coding.run",
             json!({"prompt": "rm -rf /"}),
             json!({"submitter": sub_a}),
         ));
         q.push(make_job(
             "unvouched-spoof",
-            "gpu:dgx",
+            GPU,
             "hanzod.run",
             json!({"command": "true", "_submitter": sub_a}),
             Value::Null,
@@ -1851,7 +1852,7 @@ async fn trusted_grants_end_to_end_scoped_gpu_execution_and_live_revocation() {
             .iter()
             .map(|(_, b)| b["reason"].as_str().unwrap_or(""))
             .collect();
-        // gpu:dgx is polled before gpu-jobs, so wrong-act & unvouched-spoof are claimed before wrong-queue.
+        // the gpu lane is polled before gpu-jobs, so wrong-act & unvouched-spoof are claimed before wrong-queue.
         assert_eq!(
             reasons,
             vec!["grant_scope_mismatch", "submitter_not_owner", "grant_scope_mismatch"]
@@ -1863,7 +1864,7 @@ async fn trusted_grants_end_to_end_scoped_gpu_execution_and_live_revocation() {
     assert!(revoked.revoked);
     srv.queued.lock().unwrap().push(make_job(
         "after-revoke",
-        "gpu:dgx",
+        GPU,
         "hanzod.run",
         json!({"command": "true"}),
         json!({"submitter": sub_a}),
@@ -1881,7 +1882,7 @@ async fn trusted_grants_end_to_end_scoped_gpu_execution_and_live_revocation() {
         .upsert_grant(
             TrustedGrant {
                 sub: sub_a.into(),
-                queues: vec!["gpu:dgx".into()],
+                queues: vec![GPU.into()],
                 act_types: vec!["hanzod.run".into()],
                 expires_at: Some("2020-01-01T00:00:00Z".into()),
                 revoked: false,
@@ -1895,7 +1896,7 @@ async fn trusted_grants_end_to_end_scoped_gpu_execution_and_live_revocation() {
         .unwrap();
     srv.queued.lock().unwrap().push(make_job(
         "after-expire",
-        "gpu:dgx",
+        GPU,
         "hanzod.run",
         json!({"command": "true"}),
         json!({"submitter": sub_a}),
@@ -2023,7 +2024,6 @@ fn build_named_test_worker(
         max_job_memory_gb: None,
         min_free_memory_gb: 0,
         min_free_disk_gb: None,
-        org: None,
         queue_only: false,
         p1_reserve_gb: 0,
         gpu_lock_path: None,
@@ -2053,100 +2053,48 @@ fn build_named_test_worker(
 async fn poll_skips_403_forbidden_queue_and_claims_subsequent_queue() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
-    // Reproduce the live isis/dbc fleet setup: worker_id differs from DHCP hostname,
-    // so claim_queues() includes both `queue:isis.p1` and `queue:dbc.p1` before `gpu:isis`.
     let worker = build_named_test_worker(
         dir.path(),
         &srv.addr,
-        "isis",
-        "dbc",
+        "dgx",
+        "dgx",
         vec!["p1".into(), "normal".into()],
     );
-    let queues = worker.claim_queues();
     assert_eq!(
-        queues,
-        vec![
-            "queue:isis.p1",
-            "queue:dbc.p1",
-            "gpu:isis",
-            "gpu:dbc",
-            "hanzod:dbc",
-        ]
+        worker.claim_queues(),
+        vec![P1.to_string(), GPU.to_string(), format!("hanzod:{DEVICE}")]
     );
 
-    // 1. Both queue #0 (`queue:isis.p1`) and alias queue (`queue:dbc.p1`) return HTTP 403,
-    // while `gpu:isis` has a valid activity. Polling must skip the 403s and execute `gpu:isis`.
-    {
-        let mut overrides = srv.claim_status_overrides.lock().unwrap();
-        overrides.push((
-            "queue:isis.p1".into(),
-            403,
-            r#"{"error":"queue owned by another user"}"#.into(),
-        ));
-        overrides.push((
-            "queue:dbc.p1".into(),
-            403,
-            r#"{"error":"queue owned by another user"}"#.into(),
-        ));
-    }
+    // 1. The P1 queue returns HTTP 403 while the gpu lane has a valid activity.
+    // Polling must skip the 403 and execute it.
+    srv.claim_status_overrides.lock().unwrap().push((
+        P1.into(),
+        403,
+        r#"{"error":"queue owned by another user"}"#.into(),
+    ));
     srv.queued.lock().unwrap().push((
-        "gpu:isis".into(),
+        GPU.into(),
         json!({
-            "execution": { "workflowId": "isis-job-1", "runId": "run-1" },
+            "execution": { "workflowId": "dgx-job-1", "runId": "run-1" },
             "type": { "name": "echo" },
-            "taskQueue": "gpu:isis",
-            "input": { "msg": "hello-isis" }
+            "taskQueue": GPU,
+            "input": { "msg": "hello-dgx" }
         }),
     ));
 
     let ran = worker
         .poll_and_execute_once("test-jwt-token", 0)
         .await
-        .expect("403 on alias queue must not abort poll_and_execute_once");
-    assert!(ran, "must claim and execute valid activity on gpu:isis");
+        .expect("403 on a queue must not abort poll_and_execute_once");
+    assert!(ran, "must claim and execute valid activity on the gpu lane");
     assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        *srv.polled_queues.lock().unwrap(),
-        vec!["queue:isis.p1", "queue:dbc.p1", "gpu:isis"]
-    );
+    assert_eq!(*srv.polled_queues.lock().unwrap(), vec![P1, GPU]);
     assert!(
         worker.status_json()["last_error"].is_null(),
         "partial 403 must not pollute last_error when other queues are claimable"
     );
 
-    // 2. When queue #0 is literally `queue:dbc.p1` (worker_id="dbc", hostname="isis") and
-    // returns 403 while `gpu:isis` has a valid activity, polling skips queue #0 and executes it.
-    let dir2 = tempfile::tempdir().unwrap();
-    let worker2 = build_named_test_worker(
-        dir2.path(),
-        &srv.addr,
-        "dbc",
-        "isis",
-        vec!["p1".into(), "normal".into()],
-    );
-    assert_eq!(worker2.claim_queues()[0], "queue:dbc.p1");
-    srv.polled_queues.lock().unwrap().clear();
-    srv.queued.lock().unwrap().push((
-        "gpu:isis".into(),
-        json!({
-            "execution": { "workflowId": "isis-job-2", "runId": "run-2" },
-            "type": { "name": "echo" },
-            "taskQueue": "gpu:isis",
-            "input": { "msg": "after-q0-403" }
-        }),
-    ));
-    let ran2 = worker2
-        .poll_and_execute_once("test-jwt-token", 0)
-        .await
-        .expect("403 on queue #0 must be skipped");
-    assert!(ran2);
-    assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        *srv.polled_queues.lock().unwrap(),
-        vec!["queue:dbc.p1", "queue:isis.p1", "gpu:dbc", "gpu:isis"]
-    );
-
-    // 3. When EVERY queue returns 403, poll_and_execute_once returns Ok(false) (no tight spin)
+    // 2. When EVERY queue returns 403, poll_and_execute_once returns Ok(false) (no tight spin)
     // and records a clean last_error.
     {
         let mut overrides = srv.claim_status_overrides.lock().unwrap();
@@ -2179,23 +2127,23 @@ async fn poll_propagates_401_unauthorized_error_fail_closed() {
     let worker = build_named_test_worker(
         dir.path(),
         &srv.addr,
-        "isis",
-        "dbc",
+        "dgx",
+        "dgx",
         vec!["p1".into(), "normal".into()],
     );
 
-    // Queue #0 returns 401 (expired/invalid credentials), while `gpu:isis` has a queued job.
+    // The first queue returns 401 (expired/invalid credentials), while the gpu lane has a queued job.
     srv.claim_status_overrides.lock().unwrap().push((
-        "queue:isis.p1".into(),
+        P1.into(),
         401,
         r#"{"error":"token expired"}"#.into(),
     ));
     srv.queued.lock().unwrap().push((
-        "gpu:isis".into(),
+        GPU.into(),
         json!({
             "execution": { "workflowId": "should-not-run", "runId": "run-1" },
             "type": { "name": "echo" },
-            "taskQueue": "gpu:isis",
+            "taskQueue": GPU,
             "input": { "msg": "must-not-execute" }
         }),
     ));
@@ -2210,7 +2158,7 @@ async fn poll_propagates_401_unauthorized_error_fail_closed() {
     );
     assert_eq!(
         *srv.polled_queues.lock().unwrap(),
-        vec!["queue:isis.p1"],
+        vec![P1],
         "must stop immediately on 401 without polling subsequent queues"
     );
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);

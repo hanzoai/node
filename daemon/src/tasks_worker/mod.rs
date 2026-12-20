@@ -78,8 +78,8 @@ pub(super) fn rfc3339_now() -> String {
 pub struct TrustedGrant {
     /// Exact trimmed cloud-vouched IAM subject (`sub`).
     pub sub: String,
-    /// Scoped queue patterns: exact match like `"gpu:dgx"` or suffix wildcard
-    /// like `"queue:dgx.*"`. Empty list denies all queues (fail-closed).
+    /// Scoped queue patterns, named by device id: exact match like `"gpu:dev_<id>"` or suffix wildcard
+    /// like `"queue:dev_<id>.*"`. Empty list denies all queues (fail-closed).
     #[serde(default)]
     pub queues: Vec<String>,
     /// Scoped activity types (e.g. `["hanzod.run", "research.bench", "fn.run"]`).
