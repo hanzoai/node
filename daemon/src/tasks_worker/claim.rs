@@ -660,6 +660,10 @@ impl TasksWorker {
         // whose id is no device id claims nothing.
         let linked = (self.device)();
         if linked.as_deref().is_some_and(|id| !is_device_id(id)) {
+            crate::proc::rate_limited_eprintln(
+                "tasks_worker.claim.linked_id",
+                "hanzod tasks_worker: claiming nothing: this host is linked under an id that is no registry device id",
+            );
             return Ok(false);
         }
         let queues = self.claim_queues_for(linked.as_deref());
