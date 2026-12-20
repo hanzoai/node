@@ -72,22 +72,29 @@ impl std::fmt::Display for DbStopped {
 
 impl std::error::Error for DbStopped {}
 
+/// True for the error a log database returns once one of its own writes has
+/// failed. It says the database stopped, not why.
+pub(crate) fn db_stopped(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<DbStopped>())
+}
+
 /// Classifies a failed write. Running short of descriptors or memory, an
-/// interrupted call, and a store that has been closed say nothing about the
-/// disk: the write is refused and may be tried again, and the member does not
-/// give up its place over them.
+/// interrupted call, a timer that ran out and a store that has been closed say
+/// nothing about the disk: the write is refused and may be tried again, and the
+/// member does not give up its place over them. A timeout the filesystem itself
+/// reported (`ETIMEDOUT`) is a disk that does not answer, and is broken.
 pub(crate) fn fault_of(e: &io::Error) -> Option<Fault> {
     if matches!(
         e.kind(),
         io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
-            | io::ErrorKind::TimedOut
             | io::ErrorKind::OutOfMemory
             | io::ErrorKind::BrokenPipe
-    ) {
+    ) || (e.kind() == io::ErrorKind::TimedOut && e.raw_os_error().is_none())
+    {
         return None;
     }
-    if e.get_ref().is_some_and(|inner| inner.is::<DbStopped>()) {
+    if db_stopped(e) {
         return Some(Fault::Full);
     }
     match e.raw_os_error() {
@@ -307,6 +314,15 @@ mod tests {
             fault_of(&io::Error::new(io::ErrorKind::InvalidData, "torn")),
             Some(Fault::Broken)
         );
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_is_broken_and_a_timer_that_ran_out_is_not_the_disk() {
+        assert_eq!(
+            fault_of(&io::Error::from_raw_os_error(libc::ETIMEDOUT)),
+            Some(Fault::Broken)
+        );
+        assert_eq!(fault_of(&io::Error::new(io::ErrorKind::TimedOut, "deadline")), None);
     }
 
     #[test]

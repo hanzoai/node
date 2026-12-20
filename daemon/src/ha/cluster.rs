@@ -9,7 +9,7 @@ use crate::ha::backend::{
 };
 use crate::ha::hardstate::{self, Fault, HardState, MAX_TERM};
 use crate::ha::quasar_bft::{
-    compute_records_digest, decode_quorum_cert, encode_quorum_cert, QuasarBftConfig,
+    compute_records_digest, decode_quorum_cert, encode_quorum_cert, BftError, QuasarBftConfig,
     QuasarBftEngine, MIN_BFT_COMMITTEE,
 };
 use crate::ha::store::{records_fit, snapshot_fits, GroupOp, GroupOut, GroupResult, MvccStore};
@@ -932,15 +932,39 @@ impl QuasarBackend {
         self.bft.as_ref()
     }
 
+    /// Makes `term` durable in the BFT journal, and judges a failure as the
+    /// term file's is judged. A term that did not reach the journal leaves the
+    /// journal as it was, so a disk out of room stands the member down until
+    /// room returns; any other failure, or a journal already broken by a vote
+    /// that may not have reached it, halts the member for good.
     async fn persist_bft_term_if_needed(&self, term: u64) -> Result<(), BackendError> {
-        if let Some(ref bft) = self.bft {
-            let bft = Arc::clone(bft);
-            tokio::task::spawn_blocking(move || bft.persist_term(term))
-                .await
-                .map_err(|e| BackendError::Internal(format!("quasar-bft persist_term join: {e}")))?
-                .map_err(BackendError::from)?;
+        let Some(ref bft) = self.bft else {
+            return Ok(());
+        };
+        let bft = Arc::clone(bft);
+        match tokio::task::spawn_blocking(move || bft.persist_term(term)).await {
+            Ok(persisted) => self.judge_bft_persist(term, persisted),
+            Err(e) => {
+                self.halt(&format!("persist bft term {term}: {e}"));
+                Err(BackendError::Internal(format!(
+                    "quasar-bft persist_term join: {e}"
+                )))
+            }
         }
-        Ok(())
+    }
+
+    fn judge_bft_persist(&self, term: u64, persisted: Result<(), BftError>) -> Result<(), BackendError> {
+        match persisted {
+            Ok(()) => Ok(()),
+            Err(BftError::NotDurable(e)) => {
+                self.storage_failed(&e, &format!("persist bft term {term}: {e}"));
+                Err(BackendError::from(BftError::NotDurable(e)))
+            }
+            Err(e) => {
+                self.halt(&format!("persist bft term {term}: {e}"));
+                Err(BackendError::from(e))
+            }
+        }
     }
 
     pub fn bound_peer_addr(&self) -> Option<SocketAddr> {
@@ -1184,10 +1208,7 @@ impl QuasarBackend {
                 }
                 BackendError::Internal(format!("quasar persist term {term}: {e}"))
             })?;
-        if let Err(e) = self.persist_bft_term_if_needed(term).await {
-            self.halt(&format!("persist bft term {term}: {e}"));
-            return Err(e);
-        }
+        self.persist_bft_term_if_needed(term).await?;
         if started.elapsed() > self.cfg.heartbeat_interval {
             crate::proc::rate_limited_eprintln(
                 "quasar.slow_promise",

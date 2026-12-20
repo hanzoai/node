@@ -144,6 +144,24 @@ impl MvccStore {
     pub fn open(dir: &Path, sync_writes: bool) -> io::Result<Arc<Self>> {
         let wal = ZapdbWal::open(dir, sync_writes)?;
         let (snap, replay_stats) = wal.replay()?;
+        // A key the log database cannot store would stop the member at the
+        // next compaction, and every member holds the same log. It is refused
+        // here, with the revision, so nothing is lost silently.
+        if let Some(bad) = snap
+            .floor_entries
+            .iter()
+            .chain(&snap.log_entries)
+            .find(|r| !key_fits(&r.key))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "quasar store: the log holds a key the log database cannot store (revision {}, {} bytes, limit 1..={MAX_KEY_LEN}); it is not opened",
+                    bad.revision,
+                    bad.key.len()
+                ),
+            ));
+        }
         let loaded = Loaded::from(&snap);
         let (notify_tx, _) = watch::channel(loaded.cur_rev);
 
@@ -200,6 +218,16 @@ impl MvccStore {
     pub(crate) fn log_failed(&self, e: &std::io::Error) {
         match hardstate::fault_of(e) {
             None => {}
+            // A database that stopped itself does not say why. Met first, it is
+            // a fault this store never saw the cause of, and a reopened log
+            // that reads back whole proves nothing about writes the disk lost;
+            // only after the store saw the disk run out of room is it that
+            // again.
+            Some(Fault::Full) if hardstate::db_stopped(e) => {
+                if self.fault.load(Ordering::Acquire) != FULL {
+                    self.broke();
+                }
+            }
             Some(Fault::Full) => {
                 let _ =
                     self.fault
@@ -909,12 +937,15 @@ impl MvccStore {
             return Ok(());
         }
 
+        // A write the disk refused may still be in the log: a reopened log can
+        // read back an entry whose sync failed. The caller is told the outcome
+        // is unknown, never that nothing happened.
         if !log_to_apply.is_empty() {
             self.wal
                 .append_records(&log_to_apply, max_term, expected_rev, next_last_term)
                 .map_err(|e| {
                     self.log_failed(&e);
-                    BackendError::Internal(format!("quasar zapdb append: {e}"))
+                    BackendError::OutcomeUnknown(format!("quasar zapdb append: {e}"))
                 })?;
         }
 
@@ -946,7 +977,7 @@ impl MvccStore {
                 .compact_prune(crev, &promoted_floor, &removed_floor_keys)
                 .map_err(|e| {
                     self.log_failed(&e);
-                    BackendError::Internal(format!("quasar zapdb compact_prune: {e}"))
+                    BackendError::OutcomeUnknown(format!("quasar zapdb compact_prune: {e}"))
                 })?;
         }
         drop(_cguard);
@@ -1804,6 +1835,17 @@ mod fault_tests {
             Some(Fault::Broken),
             "a broken store was downgraded"
         );
+    }
+
+    #[test]
+    fn a_database_that_stopped_before_the_disk_said_why_is_broken() {
+        let (_dir, store) = open_with(1);
+        store.log_failed(&io::Error::other(hardstate::DbStopped));
+        assert_eq!(store.fault(), Some(Fault::Broken));
+        // Asking does not bring it back, and the room that appears later is no
+        // proof the writes it stopped over were whole.
+        store.recover().unwrap();
+        assert_eq!(store.fault(), Some(Fault::Broken));
     }
 
     #[test]

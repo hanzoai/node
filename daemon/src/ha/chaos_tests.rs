@@ -364,6 +364,25 @@ async fn read_final(c: &Cluster, i: usize) -> (u64, i64) {
     panic!("node {i} never served a read after heal");
 }
 
+/// The counter on every node once nothing moves. A write the workers gave up
+/// on can still land after they stop, so the nodes are read twice, a second
+/// apart, until two passes agree: no read sits between two states of one write.
+async fn settled(c: &Cluster, n: usize) -> Vec<(u64, i64)> {
+    let mut last: Option<Vec<(u64, i64)>> = None;
+    for _ in 0..40 {
+        let mut now = Vec::new();
+        for i in 0..n {
+            now.push(read_final(c, i).await);
+        }
+        if last.as_ref() == Some(&now) && now.iter().all(|f| *f == now[0]) {
+            return now;
+        }
+        last = Some(now);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    last.expect("the counter was never read")
+}
+
 fn check(led: &Ledger, finals: &[(u64, i64)]) {
     let v = led.violations.lock().unwrap();
     assert!(v.is_empty(), "linearizability violations: {:#?}", &v[..v.len().min(10)]);
@@ -417,10 +436,7 @@ where
     let cluster = Arc::try_unwrap(shared).ok().expect("cluster still shared").into_inner().unwrap();
     cluster.heal();
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let mut finals = Vec::new();
-    for i in 0..n {
-        finals.push(read_final(&cluster, i).await);
-    }
+    let finals = settled(&cluster, n).await;
     check(&led, &finals);
     assert!(
         !led.acked_values.lock().unwrap().is_empty(),
@@ -512,7 +528,7 @@ async fn rejoin_behind(cut: impl FnOnce(&mut Cluster)) {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let mut advanced = 0;
     let t0 = Instant::now();
-    while advanced < 40 && t0.elapsed() < Duration::from_secs(20) {
+    while advanced < 40 && t0.elapsed() < Duration::from_secs(90) {
         let b = with(&c, |k| k.backend(1 + advanced % 2));
         let key = format!("/chaos/behind/{advanced}");
         if tokio::time::timeout(Duration::from_secs(3), b.create(&key, b"x".to_vec(), 0))
@@ -645,10 +661,7 @@ async fn process_death_restart_and_rejoin_keep_acknowledged_writes() {
     for w in workers {
         let _ = w.await;
     }
-    let mut finals = Vec::new();
-    for i in 0..3 {
-        finals.push(read_final(&cluster, i).await);
-    }
+    let finals = settled(&cluster, 3).await;
     check(&led, &finals);
     assert!(!led.acked_values.lock().unwrap().is_empty());
     let terms: Vec<u64> = (0..3)

@@ -1725,3 +1725,76 @@ where
     }
     out
 }
+
+#[tokio::test]
+async fn a_bft_term_the_disk_had_no_room_for_stands_the_member_down_and_a_broken_journal_halts_it() {
+    use crate::ha::quasar_bft::BftError;
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    assert!(b.judge_bft_persist(5, Ok(())).is_ok());
+    assert!(!b.halted());
+
+    // Out of room: the member stands down, and does not halt for good.
+    assert!(b.judge_bft_persist(5, Err(BftError::NotDurable(enospc()))).is_err());
+    assert!(b.halted() && !b.halted.load(std::sync::atomic::Ordering::Acquire));
+    b.recover().await;
+    assert!(!b.halted(), "a member that found room again stayed down");
+
+    // Any other failure to write it, and a journal a vote already broke, are for good.
+    for e in [
+        BftError::NotDurable(io::Error::from_raw_os_error(libc::EIO)),
+        BftError::BrokenJournal,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = open_node(dir.path(), "n2").await;
+        assert!(b.judge_bft_persist(5, Err(e)).is_err());
+        assert!(b.halted.load(std::sync::atomic::Ordering::Acquire));
+        b.recover().await;
+        assert!(b.halted(), "a halted member came back");
+        StorageBackend::stop(&b).await;
+    }
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_log_holding_a_key_the_database_cannot_store_is_not_opened_and_names_the_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let wal = ZapdbWal::open(dir.path(), true).unwrap();
+        let long = "k".repeat(crate::ha::store::MAX_KEY_LEN + 1);
+        for (rev, key) in [(1, "/fine"), (2, ""), (3, long.as_str())] {
+            wal.append_records(&[tail(1, rev, key, "v")], 1, rev, 1).unwrap();
+        }
+        wal.close().unwrap();
+    }
+    let err = QuasarBackend::open(cfg(dir.path(), "n2")).await.err().expect("a log with a bad key was opened");
+    let said = err.to_string();
+    assert!(said.contains("revision 2"), "{said}");
+    assert!(said.contains("0 bytes"), "{said}");
+    // The first bad entry is named; a log without one opens.
+    let clean = tempfile::tempdir().unwrap();
+    {
+        let wal = ZapdbWal::open(clean.path(), true).unwrap();
+        wal.append_records(&[tail(1, 1, "/fine", "v")], 1, 1, 1).unwrap();
+        wal.close().unwrap();
+    }
+    let b = open_node(clean.path(), "n2").await;
+    assert_eq!(b.store.current_revision(), 1);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_single_member_write_whose_append_failed_reports_an_unknown_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1")];
+    c.quorum = 1;
+    c.listen_addr = String::new();
+    let b = QuasarBackend::open(c).await.unwrap();
+    assert!(!b.cfg.is_clustered());
+    // The log refuses the append for a reason that says nothing about whether
+    // the entry reached it: here it was closed under the store.
+    b.store.close().unwrap();
+    let r = b.create("/k", b"v".to_vec(), 0).await;
+    assert!(matches!(r, Err(BackendError::OutcomeUnknown(_))), "{r:?}");
+}

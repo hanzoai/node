@@ -464,19 +464,25 @@ A member acknowledges nothing it has not first made durable.
   (`MvccStore::fault`) takes the member out of service: it sends no heartbeat, answers no peer frame as a
   member (a forwarded write is handed back as no leader), reports no quorum and no writer, and refuses reads
   and writes; the lowest live id among the others becomes the writer. Two kinds of fault differ in how they
-  end (`hardstate::fault_of`). A disk out of room (`ENOSPC`, `EDQUOT`), or a log database that stopped
-  itself after a failed write, is `Fault::Full`: the heartbeat loop calls `recover` each tick, which writes a
+  end (`hardstate::fault_of`). A disk out of room (`ENOSPC`, `EDQUOT`) is `Fault::Full`, and so is a log
+  database that stopped itself after a failed write once the store has seen the disk run out of room; a
+  database that stops before the store saw why is `Fault::Broken`: the heartbeat loop calls `recover` each tick, which writes a
   mebibyte probe file, reopens the log, rebuilds the index from it exactly as a restart would, and clears
   the stand-down only if the reopened log holds every entry the member acknowledged (revision at or above
   its own, same last term); otherwise the store is broken. A majority out of room rejoins with no restart
-  once space frees. Every other refusal (`EIO`, a corrupt log, a panic under the commit lock, a failed
-  BFT journal) is `Fault::Broken` and ends only with a restart. A `Broken` fault is never downgraded.
+  once space frees. Every other refusal (`EIO`, `ETIMEDOUT` from the filesystem, a corrupt log, a panic
+  under the commit lock, a BFT journal a vote broke) is `Fault::Broken` and ends only with a restart. A
+  `Broken` fault is never downgraded. A BFT term that did not reach the journal is judged as the term file's
+  is (`judge_bft_persist`): out of room stands the member down, anything else halts it. A write the log
+  refused reports `OutcomeUnknown`, never a clean failure: a reopened log can read back an entry whose
+  sync failed.
 - **A key the log database cannot hold never reaches it.** Keys are 1 to 65535 bytes (`store::key_fits`).
   The writer refuses another key at `prepare_*`; every inbound append, snapshot push, BFT vote request,
   certified commit and pulled sync is checked before the term is promised and before the commit lock is
   taken; `commit_records` and `install_snapshot` check again before the lock; the log database's own
   entry points return an error rather than reach its assertion. A panic under the commit lock poisons it,
-  which marks the store `Broken` and stands the member down.
+  which marks the store `Broken` and stands the member down. A log that already holds such a key is refused at open, naming the revision and the key's length,
+  because every member holds the same log and each would stop at its next compaction.
 - **A batch is acknowledged only at the revision it was prepared on.** `commit_own` takes `sync_mu` and
   commits the writer's own batch only while the store still ends at the revision the batch was prepared on.
   A rival append that passed its claim check first finishes under `sync_mu`; the writer then holds that
@@ -507,12 +513,7 @@ A member acknowledges nothing it has not first made durable.
 - **A batch through `quasar_zap` is not atomic.** Items before a failure are committed; the reply is
   `ok:false` with their results and the `OUTCOME_UNKNOWN` text.
 
-## Promotion eligibility (`daemon/src/ha/promoter.rs`)
+## A promote swap with an unknown outcome (`daemon/src/ha/lease_coordinator.rs`)
 
-`eligible(me, holder, members, records)` needs `members - quorum + 1` fresh, ready positions (two of three,
-three of five): the number that must meet every majority that could have acknowledged a write. The replica
-with the highest position wins, ties to the lowest id. When that many replicas answer, the lapsed `holder`
-is left out of the comparison: its engine is fenced after the grace and what it holds beyond its replicas
-was never acknowledged. When fewer answer, a fresh `holder` stands in for the missing ones and `me` must
-match or exceed it. A swap whose outcome is unknown (`BackendError::OutcomeUnknown`) reads the lease back and
-counts as won when the record is the one written (`Elector::swap`).
+A lease swap whose outcome is unknown (`BackendError::OutcomeUnknown`) reads the lease back and counts as
+won when the record is the one written (`Elector::swap`); any other read leaves the takeover unclaimed.
