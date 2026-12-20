@@ -19,6 +19,7 @@ pub mod kine;
 pub mod lease_coordinator;
 pub mod promoter;
 pub mod quasar_bft;
+pub mod quasar_zap;
 pub mod state_ledger;
 pub mod store;
 pub mod zapdb_store;
@@ -33,6 +34,10 @@ use crate::ha::keeper_server::{
 };
 use crate::ha::kine::{KineAdapter, KineServerHandle};
 use crate::ha::lease_coordinator::{HaWriterLease, LeaseCoordinatorConfig, LeaseCoordinatorHandle};
+use crate::ha::quasar_zap::{
+    QuasarZapServer, QuasarZapServerConfig, QuasarZapServerHandle, QuasarZapTlsConfig,
+    HANZO_NETWORK_CHAIN_ID,
+};
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerEntry};
 use crate::ledger::Ledger;
 use crate::paths;
@@ -71,6 +76,16 @@ pub struct HaConfig {
     pub keeper_require_auth: bool,
     /// Optional or mandatory TLS 1.3 mTLS config for the Keeper TCP listener.
     pub keeper_tls: KeeperTlsConfig,
+    /// Optional native Pure-PQ ZAP Quasar coordination listener (`0x39`–`0x3D`, default port 9182)
+    /// directly serving Hanzo Datastore `Coordination::QuasarClient` over `hanzod`'s shared Quasar
+    /// consensus backend (zero separate `quasarkeeper`, zero legacy `:9181` Jute framing).
+    pub quasar_zap_listen: Option<String>,
+    /// Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + FIPS 204 `ML-DSA-65`) config for Quasar ZAP.
+    pub quasar_zap_tls: QuasarZapTlsConfig,
+    /// Optional deterministic cluster seed for QuasarCert FIPS 204 ML-DSA-65 validator signing.
+    pub quasar_zap_cluster_seed: Option<String>,
+    /// Chain ID embedded in signed `QuasarCert`s (defaults to `36963` / `hanzo.network`).
+    pub quasar_zap_chain_id: u32,
     pub data_dir: PathBuf,
     pub quasar_listen: String,
     pub quasar_advertise: String,
@@ -194,6 +209,9 @@ impl HaConfig {
                 "keeper_listen": cfg.keeper_listen,
                 "keeper_tls_mtls": cfg.keeper_tls.is_enabled(),
                 "keeper_require_auth": cfg.keeper_require_auth,
+                "quasar_zap_listen": cfg.quasar_zap_listen,
+                "quasar_zap_tls_mtls": cfg.quasar_zap_tls.is_enabled(),
+                "quasar_zap_pure_pq": cfg.quasar_zap_tls.pure_pq,
                 "sync_writes": cfg.client_endpoint().contains("sync=true"),
                 "writer_domains": domains,
             }),
@@ -411,6 +429,98 @@ impl HaConfig {
             }
         }
 
+        let quasar_zap_listen = str_opt(
+            &["HANZO_HA_QUASAR_ZAP_LISTEN", "HANZO_QUASAR_ZAP_LISTEN"],
+            "quasar_zap_listen",
+        )
+        .filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"));
+
+        let quasar_zap_pure_pq = str_opt(
+            &["HANZO_HA_QUASAR_ZAP_PURE_PQ", "HANZO_QUASAR_ZAP_PURE_PQ"],
+            "quasar_zap_pure_pq",
+        )
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or_else(|| {
+            json_cfg
+                .get("quasar_zap_pure_pq")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        });
+        let quasar_zap_require_client_cert = str_opt(
+            &[
+                "HANZO_HA_QUASAR_ZAP_REQUIRE_CLIENT_CERT",
+                "HANZO_QUASAR_ZAP_REQUIRE_CLIENT_CERT",
+            ],
+            "quasar_zap_require_client_cert",
+        )
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or_else(|| {
+            json_cfg
+                .get("quasar_zap_require_client_cert")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        });
+        let quasar_zap_require_tls = str_opt(
+            &[
+                "HANZO_HA_QUASAR_ZAP_REQUIRE_TLS",
+                "HANZO_QUASAR_ZAP_REQUIRE_TLS",
+            ],
+            "quasar_zap_require_tls",
+        )
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or_else(|| {
+            json_cfg
+                .get("quasar_zap_require_tls")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
+        let quasar_zap_tls = QuasarZapTlsConfig {
+            enabled: quasar_zap_require_tls,
+            pure_pq: quasar_zap_pure_pq,
+            require_client_cert: quasar_zap_require_client_cert,
+            cert_path: str_opt(
+                &["HANZO_HA_QUASAR_ZAP_TLS_CERT", "HANZO_QUASAR_ZAP_TLS_CERT"],
+                "quasar_zap_tls_cert",
+            )
+            .map(PathBuf::from),
+            key_path: str_opt(
+                &["HANZO_HA_QUASAR_ZAP_TLS_KEY", "HANZO_QUASAR_ZAP_TLS_KEY"],
+                "quasar_zap_tls_key",
+            )
+            .map(PathBuf::from),
+            ca_path: str_opt(
+                &["HANZO_HA_QUASAR_ZAP_TLS_CA", "HANZO_QUASAR_ZAP_TLS_CA"],
+                "quasar_zap_tls_ca",
+            )
+            .map(PathBuf::from),
+            ..Default::default()
+        };
+        if quasar_zap_listen.is_some() && quasar_zap_tls.is_enabled() {
+            let missing_cert_or_key =
+                quasar_zap_tls.cert_path.is_none() || quasar_zap_tls.key_path.is_none();
+            let missing_ca =
+                quasar_zap_tls.require_client_cert && quasar_zap_tls.ca_path.is_none();
+            if missing_cert_or_key || missing_ca {
+                keeper_config_errors.push(
+                    "quasar-zap Pure-PQ mTLS requires HANZO_HA_QUASAR_ZAP_TLS_CERT, HANZO_HA_QUASAR_ZAP_TLS_KEY, and HANZO_HA_QUASAR_ZAP_TLS_CA"
+                        .into(),
+                );
+            }
+        }
+        let quasar_zap_cluster_seed = str_opt(
+            &[
+                "HANZO_HA_QUASAR_ZAP_CLUSTER_SEED",
+                "HANZO_QUASAR_ZAP_CLUSTER_SEED",
+            ],
+            "quasar_zap_cluster_seed",
+        );
+        let quasar_zap_chain_id = str_opt(
+            &["HANZO_HA_QUASAR_ZAP_CHAIN_ID", "HANZO_QUASAR_ZAP_CHAIN_ID"],
+            "quasar_zap_chain_id",
+        )
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(HANZO_NETWORK_CHAIN_ID);
+
         let data_dir = str_opt(&["HANZO_HA_DATA_DIR"], "data_dir")
             .map(PathBuf::from)
             .unwrap_or_else(|| paths::data().join("ha"));
@@ -529,6 +639,10 @@ impl HaConfig {
             keeper_iam_origin,
             keeper_require_auth,
             keeper_tls,
+            quasar_zap_listen,
+            quasar_zap_tls,
+            quasar_zap_cluster_seed,
+            quasar_zap_chain_id,
             data_dir,
             quasar_listen,
             quasar_advertise,
@@ -603,10 +717,21 @@ struct RunningHa {
     backend: Arc<dyn StorageBackend>,
     server: KineServerHandle,
     keeper_server: Option<KeeperServerHandle>,
+    quasar_zap_server: Option<QuasarZapServerHandle>,
     lease_coord: Option<Arc<LeaseCoordinatorHandle>>,
     #[allow(dead_code)]
     ha_handle: tokio::runtime::Handle,
     dedicated_rt: DedicatedHaRuntime,
+}
+
+struct QuasarZapRef {
+    listen_addr: SocketAddr,
+    tls_enabled: bool,
+    pure_pq: bool,
+    chain_id: u32,
+    validator_mldsa_pub_key_hex: String,
+    adapter: Arc<KeeperAdapter>,
+    metrics: Arc<dyn Fn() -> (u64, usize, usize) + Send + Sync>,
 }
 
 pub struct Ha {
@@ -619,6 +744,7 @@ pub struct Ha {
     last_error: StdMutex<Option<String>>,
     backend_ref: StdMutex<Option<Arc<dyn StorageBackend>>>,
     keeper_ref: StdMutex<Option<(SocketAddr, bool, Arc<KeeperAdapter>)>>,
+    quasar_zap_ref: StdMutex<Option<QuasarZapRef>>,
     coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
     public_state_cache: Arc<StdMutex<Option<Value>>>,
     runtime: AsyncMutex<Option<RunningHa>>,
@@ -651,6 +777,7 @@ impl Ha {
             last_error: StdMutex::new(config_error),
             backend_ref: StdMutex::new(None),
             keeper_ref: StdMutex::new(None),
+            quasar_zap_ref: StdMutex::new(None),
             coord_ref: StdMutex::new(None),
             public_state_cache: Arc::new(StdMutex::new(None)),
             runtime: AsyncMutex::new(None),
@@ -744,12 +871,25 @@ impl Ha {
             require_auth: self.cfg.keeper_require_auth,
         };
         let keeper_tls = self.cfg.keeper_tls.clone();
+        let quasar_zap_listen = self.cfg.quasar_zap_listen.clone();
+        let quasar_zap_cfg = QuasarZapServerConfig {
+            node_id: self.cfg.node_id.clone(),
+            chain_id: self.cfg.quasar_zap_chain_id,
+            tls: self.cfg.quasar_zap_tls.clone(),
+            cluster_seed: self
+                .cfg
+                .quasar_zap_cluster_seed
+                .as_ref()
+                .map(|s| s.as_bytes().to_vec()),
+            ..Default::default()
+        };
 
         let boot_res: Result<
             (
                 Arc<dyn StorageBackend>,
                 KineServerHandle,
                 Option<KeeperServerHandle>,
+                Option<QuasarZapServerHandle>,
             ),
             String,
         > = ha_handle
@@ -768,18 +908,21 @@ impl Ha {
                         return Err(e);
                     }
                 };
+                // Share ONE KeeperAdapter across optional legacy :9181 and native Pure-PQ ZAP :9182.
+                let shared_keeper = if keeper_listen.is_some() || quasar_zap_listen.is_some() {
+                    match KeeperAdapter::start_with_auth(Arc::clone(&backend), keeper_auth).await {
+                        Ok(k) => Some(k),
+                        Err(e) => {
+                            server.stop().await;
+                            backend.stop().await;
+                            return Err(format!("lp0400 keeper adapter: {e}"));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let keeper_server = if let Some(kaddr) = keeper_listen {
-                    let kadapter =
-                        match KeeperAdapter::start_with_auth(Arc::clone(&backend), keeper_auth)
-                            .await
-                        {
-                            Ok(k) => k,
-                            Err(e) => {
-                                server.stop().await;
-                                backend.stop().await;
-                                return Err(format!("lp0400 keeper adapter: {e}"));
-                            }
-                        };
+                    let kadapter = Arc::clone(shared_keeper.as_ref().unwrap());
                     let kcfg = KeeperServerConfig {
                         tls: keeper_tls,
                         ..Default::default()
@@ -795,14 +938,30 @@ impl Ha {
                 } else {
                     None
                 };
-                Ok((backend, server, keeper_server))
+                let quasar_zap_server = if let Some(qz_addr) = quasar_zap_listen {
+                    let kadapter = Arc::clone(shared_keeper.as_ref().unwrap());
+                    match QuasarZapServer::serve(kadapter, &qz_addr, quasar_zap_cfg).await {
+                        Ok(qzh) => Some(qzh),
+                        Err(e) => {
+                            if let Some(ks) = keeper_server {
+                                ks.stop().await;
+                            }
+                            server.stop().await;
+                            backend.stop().await;
+                            return Err(format!("quasar-zap server: {e}"));
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((backend, server, keeper_server, quasar_zap_server))
             })
             .await
             .map_err(|e| format!("ha boot join: {e}"))
             .and_then(|r| r);
 
-        let (backend, server, keeper_server) = match boot_res {
-            Ok(triple) => triple,
+        let (backend, server, keeper_server, quasar_zap_server) = match boot_res {
+            Ok(quad) => quad,
             Err(msg) => {
                 let _ = tokio::task::spawn_blocking(move || {
                     ha_rt.shutdown_timeout(Duration::from_secs(1));
@@ -826,11 +985,24 @@ impl Ha {
         *self.keeper_ref.lock().unwrap() = keeper_server
             .as_ref()
             .map(|ks| (ks.listen_addr, ks.tls_enabled, Arc::clone(ks.adapter())));
+        *self.quasar_zap_ref.lock().unwrap() = quasar_zap_server.as_ref().map(|qz| {
+            let m = qz.metrics_fn();
+            QuasarZapRef {
+                listen_addr: qz.listen_addr,
+                tls_enabled: qz.tls_enabled,
+                pure_pq: qz.pure_pq,
+                chain_id: qz.chain_id,
+                validator_mldsa_pub_key_hex: qz.validator_mldsa_pub_key_hex.clone(),
+                adapter: Arc::clone(qz.adapter()),
+                metrics: m,
+            }
+        });
         *self.backend_ref.lock().unwrap() = Some(Arc::clone(&backend));
         *rt = Some(RunningHa {
             backend,
             server,
             keeper_server,
+            quasar_zap_server,
             lease_coord,
             ha_handle,
             dedicated_rt: DedicatedHaRuntime(Some(ha_rt)),
@@ -917,6 +1089,7 @@ impl Ha {
         self.running_flag.store(false, Ordering::SeqCst);
         *self.backend_ref.lock().unwrap() = None;
         *self.keeper_ref.lock().unwrap() = None;
+        *self.quasar_zap_ref.lock().unwrap() = None;
         *self.coord_ref.lock().unwrap() = None;
         let running = match tokio::time::timeout(Duration::from_secs(2), self.runtime.lock()).await {
             Ok(mut guard) => guard.take(),
@@ -928,9 +1101,13 @@ impl Ha {
             }
             if let Some(ha_rt) = r.dedicated_rt.take() {
                 let keeper_server = r.keeper_server.take();
+                let quasar_zap_server = r.quasar_zap_server.take();
                 let server = r.server;
                 let backend = r.backend;
                 let stop_fut = ha_rt.handle().spawn(async move {
+                    if let Some(qz) = quasar_zap_server {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), qz.stop()).await;
+                    }
                     if let Some(ks) = keeper_server {
                         let _ = tokio::time::timeout(Duration::from_secs(2), ks.stop()).await;
                     }
@@ -943,6 +1120,9 @@ impl Ha {
                 })
                 .await;
             } else {
+                if let Some(qz) = r.quasar_zap_server.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), qz.stop()).await;
+                }
                 if let Some(ks) = r.keeper_server.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(2), ks.stop()).await;
                 }
@@ -1015,6 +1195,31 @@ impl Ha {
                         "require_auth": kadapter.auth_config().require_auth,
                         "last_zxid": kadapter.last_committed_index(),
                         "active_watches": kadapter.watch_count(),
+                    })
+                })
+                .unwrap_or(Value::Null),
+            "quasar_zap_listen": self.cfg.quasar_zap_listen,
+            "quasar_zap": self
+                .quasar_zap_ref
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|qz| {
+                    let (last_height, active_watch_subscribers, active_connections) = (qz.metrics)();
+                    json!({
+                        "running": true,
+                        "listen": qz.listen_addr.to_string(),
+                        "protocol": "zap+pq",
+                        "opcodes": "0x39-0x3D",
+                        "consensus": "quasar",
+                        "tls_mtls": qz.tls_enabled,
+                        "pure_pq": qz.pure_pq,
+                        "chain_id": qz.chain_id,
+                        "validator_mldsa_pub_key_hex": qz.validator_mldsa_pub_key_hex,
+                        "last_zxid": qz.adapter.last_committed_index(),
+                        "last_height": last_height,
+                        "active_watch_subscribers": active_watch_subscribers,
+                        "active_connections": active_connections,
                     })
                 })
                 .unwrap_or(Value::Null),
@@ -1884,6 +2089,10 @@ mod tests {
             keeper_iam_origin: None,
             keeper_require_auth: false,
             keeper_tls: KeeperTlsConfig::default(),
+            quasar_zap_listen: None,
+            quasar_zap_tls: QuasarZapTlsConfig::default(),
+            quasar_zap_cluster_seed: None,
+            quasar_zap_chain_id: HANZO_NETWORK_CHAIN_ID,
             data_dir: dir.path().to_path_buf(),
             quasar_listen: String::new(),
             quasar_advertise: String::new(),
@@ -2816,6 +3025,10 @@ mod tests {
             keeper_iam_origin: None,
             keeper_require_auth: false,
             keeper_tls: KeeperTlsConfig::default(),
+            quasar_zap_listen: None,
+            quasar_zap_tls: QuasarZapTlsConfig::default(),
+            quasar_zap_cluster_seed: None,
+            quasar_zap_chain_id: HANZO_NETWORK_CHAIN_ID,
             data_dir: dir.path().to_path_buf(),
             quasar_listen: format!("127.0.0.1:{quasar_port}"),
             quasar_advertise: format!("127.0.0.1:{quasar_port}"),
@@ -3101,5 +3314,77 @@ mod tests {
         missing_tls.insert("HANZO_KEEPER_REQUIRE_TLS".into(), "true".into());
         let cfg2 = HaConfig::from_sources(&Value::Null, &missing_tls);
         assert!(cfg2.config_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn quasar_zap_runs_without_legacy_keeper_and_fails_closed_on_missing_mtls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // 1. Missing Pure-PQ mTLS credentials fail closed in HaConfig & preflight.
+        let mut missing_pq_tls = HashMap::new();
+        missing_pq_tls.insert("HANZO_HA_QUASAR_ZAP_LISTEN".into(), "127.0.0.1:9182".into());
+        missing_pq_tls.insert("HANZO_HA_QUASAR_ZAP_REQUIRE_TLS".into(), "true".into());
+        let bad_cfg = HaConfig::from_sources(&Value::Null, &missing_pq_tls);
+        assert!(bad_cfg.config_error.is_some());
+        let (ok, pf) = HaConfig::preflight(&Value::Null, &missing_pq_tls).await;
+        assert!(!ok);
+        assert_eq!(pf["quasar_zap_pure_pq"], true);
+
+        // 2. Native Quasar ZAP starts cleanly inside Ha with ZERO legacy :9181 Keeper listener.
+        let dir = tempfile::tempdir().unwrap();
+        let grpc_port = crate::proc::free_port().unwrap();
+        let metrics_port = crate::proc::free_port().unwrap();
+        let qz_port = crate::proc::free_port().unwrap();
+        let qz_addr = format!("127.0.0.1:{qz_port}");
+
+        let mut env = HashMap::new();
+        env.insert("HANZO_HA_NODE_ID".into(), "hanzod-qz-0".into());
+        env.insert("HANZO_HA_LISTEN_ADDRESS".into(), format!("127.0.0.1:{grpc_port}"));
+        env.insert("HANZO_HA_METRICS_BIND_ADDRESS".into(), format!("127.0.0.1:{metrics_port}"));
+        env.insert("HANZO_HA_DATA_DIR".into(), dir.path().display().to_string());
+        env.insert("HANZO_HA_SYNC".into(), "false".into());
+        env.insert("HANZO_HA_QUASAR_ZAP_LISTEN".into(), qz_addr.clone());
+        env.insert("HANZO_HA_QUASAR_ZAP_CLUSTER_SEED".into(), "test-cluster-seed".into());
+
+        let cfg = HaConfig::from_sources(&Value::Null, &env);
+        assert!(cfg.config_error.is_none());
+        assert!(cfg.keeper_listen.is_none());
+        assert_eq!(cfg.quasar_zap_listen.as_deref(), Some(qz_addr.as_str()));
+
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
+        let ha = Ha::with_config(ledger, cfg);
+        assert!(ha.ensure_running().await.unwrap());
+
+        let st = ha.status();
+        assert_eq!(st["running"], true);
+        assert_eq!(st["keeper"], Value::Null);
+        assert_eq!(st["quasar_zap"]["running"], true);
+        assert_eq!(st["quasar_zap"]["protocol"], "zap+pq");
+        assert_eq!(st["quasar_zap"]["opcodes"], "0x39-0x3D");
+        assert_eq!(st["quasar_zap"]["listen"], qz_addr);
+        assert_eq!(st["quasar_zap"]["chain_id"], HANZO_NETWORK_CHAIN_ID);
+        assert_eq!(
+            st["quasar_zap"]["validator_mldsa_pub_key_hex"]
+                .as_str()
+                .unwrap()
+                .len(),
+            1952 * 2
+        );
+
+        // Verify live ZAP v2 NodeID handshake directly on the embedded hanzod port.
+        let mut stream = tokio::net::TcpStream::connect(&qz_addr).await.unwrap();
+        let cli_hs = crate::ha::quasar_zap::encode_zap_node_id_handshake("datastore-probe");
+        stream.write_all(&(cli_hs.len() as u32).to_le_bytes()).await.unwrap();
+        stream.write_all(&cli_hs).await.unwrap();
+        let mut lbuf = [0u8; 4];
+        stream.read_exact(&mut lbuf).await.unwrap();
+        let peer_len = u32::from_le_bytes(lbuf) as usize;
+        let mut peer_buf = vec![0u8; peer_len];
+        stream.read_exact(&mut peer_buf).await.unwrap();
+        assert_eq!(
+            crate::ha::quasar_zap::decode_zap_node_id_handshake(&peer_buf).as_deref(),
+            Some("hanzod-qz-0")
+        );
+
+        ha.stop_embedded().await;
     }
 }
