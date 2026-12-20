@@ -15,11 +15,11 @@
 use super::*;
 
 /// A `running` row this old belongs to a process that is gone: no run may ask for
-/// longer than `MAX_COMPUTE_SECONDS`, and an hour covers the upload after it.
+/// longer than `MAX_COMPUTE_SECONDS`, and an hour covers the start and finish around it.
 const STALE_RUN_SECONDS: u64 = MAX_COMPUTE_SECONDS + 3_600;
 
-/// Digest of what decides a run: the request's command, where and how it runs, what is
-/// recorded about it and where it is uploaded. A retry must repeat all of it.
+/// Digest of what decides a run: the request's command, where and how it runs and what is
+/// recorded about it. A retry must repeat all of it.
 pub(super) fn request_digest(req: &ExecuteResearchReq, benchmark: &str, command: &str) -> String {
     let fields = json!([
         benchmark,
@@ -34,11 +34,7 @@ pub(super) fn request_digest(req: &ExecuteResearchReq, benchmark: &str, command:
         req.artifact_paths,
         req.max_compute_seconds,
         req.questions,
-        req.sync_cloud,
-        req.cloud_api,
-        req.project,
         req.owner_host,
-        req.scientist,
     ]);
     sha256_hex(fields.to_string().as_bytes())
 }
@@ -73,16 +69,6 @@ fn interrupted(run: &mut LocalResearchRun) {
     run.completion = "partial".to_string();
     run.error = Some("interrupted".to_string());
     run.ended_at = Some(rfc3339_utc(now_secs()));
-}
-
-/// `error` without the clause a failed upload appended to it.
-fn without_sync_failure(error: Option<String>) -> Option<String> {
-    let error = error?;
-    let head = match error.find("cloud sync failed") {
-        Some(at) => error[..at].trim_end_matches(|c: char| c == ';' || c == '.' || c.is_whitespace()),
-        None => error.as_str(),
-    };
-    (!head.is_empty()).then(|| head.to_string())
 }
 
 /// Turns `running` rows older than `STALE_RUN_SECONDS` into interrupted runs, so an id
@@ -139,31 +125,15 @@ impl Drop for Reserved<'_> {
 impl Research {
     /// Answers a request whose id already names a run. Only the same caller repeating the
     /// same request is answered, with the stored run and an audit entry; nothing executes.
-    /// A run that finished but never uploaded gets one more upload from the bytes staged
-    /// with it.
-    pub(super) async fn replayed(
+    pub(super) fn replayed(
         &self,
         who: &str,
-        req: &ExecuteResearchReq,
         prior: LocalResearchRun,
         request: &str,
         sandbox: &str,
-        resolve: impl FnOnce() -> Option<String> + Send + 'static,
-        renew: impl FnOnce() -> Option<String> + Send + 'static,
     ) -> io::Result<LocalResearchRun> {
-        let mut run = replay(prior, who, request, sandbox)?;
-        if req.sync_cloud && !run.cloud_synced && !run.artifacts.is_empty() {
-            let blobs = self.pending(&run)?;
-            let _active_guard = self.hold_active_guard();
-            run.error = without_sync_failure(run.error.take());
-            self.upload_measurement(&mut run, blobs, req.project.clone(), resolve, renew).await?;
-            self.save_run(&run)?;
-        }
-        self.ledger.record(
-            who,
-            "research.replay",
-            &format!("{} status={} synced={}", run.id, run.status, run.cloud_synced),
-        );
+        let run = replay(prior, who, request, sandbox)?;
+        self.ledger.record(who, "research.replay", &format!("{} status={}", run.id, run.status));
         Ok(run)
     }
 
@@ -185,7 +155,6 @@ impl Research {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::tests::test_upload_server;
 
     #[test]
     fn a_new_request_never_shares_a_run_id() {
@@ -239,7 +208,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         let research = research_in(dir.path());
-        let made = research.execute("alice", request(Some("held"), &ws, json!({})), None).await.unwrap();
+        let made = research.execute("alice", request(Some("held"), &ws, json!({}))).await.unwrap();
 
         let mut rival = made.clone();
         rival.owner = "bob".into();
@@ -266,7 +235,7 @@ mod tests {
         let req = |id: Option<&str>, command: &str| request(id, &ws, json!({ "command": command }));
 
         let first = research
-            .execute("alice", req(Some("attempt-1"), "echo ran >> runs.log"), None)
+            .execute("alice", req(Some("attempt-1"), "echo ran >> runs.log"))
             .await
             .unwrap();
         assert_eq!(first.status, "complete", "{:?}", first.error);
@@ -274,7 +243,7 @@ mod tests {
 
         // The same id and request again: the same run, nothing executes.
         let retry = research
-            .execute("alice", req(Some("attempt-1"), "echo ran >> runs.log"), None)
+            .execute("alice", req(Some("attempt-1"), "echo ran >> runs.log"))
             .await
             .unwrap();
         assert_eq!(retry.id, first.id);
@@ -284,15 +253,15 @@ mod tests {
 
         // The same id with another request is a conflict, and overwrites nothing.
         let clash = research
-            .execute("alice", req(Some("attempt-1"), "echo other >> runs.log"), None)
+            .execute("alice", req(Some("attempt-1"), "echo other >> runs.log"))
             .await;
         assert!(already_exists(&clash));
         assert_eq!(executions(&ws), 1);
 
         // A failed run retries as that failure, not as "already exists".
-        let failed = research.execute("alice", req(Some("attempt-2"), "exit 3"), None).await.unwrap();
+        let failed = research.execute("alice", req(Some("attempt-2"), "exit 3")).await.unwrap();
         assert_eq!(failed.status, "faulted");
-        let failed_again = research.execute("alice", req(Some("attempt-2"), "exit 3"), None).await.unwrap();
+        let failed_again = research.execute("alice", req(Some("attempt-2"), "exit 3")).await.unwrap();
         assert_eq!(failed_again.started_at, failed.started_at);
         assert_eq!(failed_again.error, failed.error);
         assert!(failed_again.error.as_deref().unwrap_or("").contains("status 3"));
@@ -303,14 +272,14 @@ mod tests {
         unfinished.status = "running".into();
         assert!(research.reserve_run(&unfinished).unwrap().is_none());
         let busy = research
-            .execute("alice", req(Some("attempt-3"), "echo ran >> runs.log"), None)
+            .execute("alice", req(Some("attempt-3"), "echo ran >> runs.log"))
             .await;
         assert!(already_exists(&busy));
         assert_eq!(executions(&ws), 1);
 
         // Requests without an id are new requests: each gets its own id and runs.
-        let a = research.execute("alice", req(None, "echo ran >> runs.log"), None).await.unwrap();
-        let b = research.execute("alice", req(None, "echo ran >> runs.log"), None).await.unwrap();
+        let a = research.execute("alice", req(None, "echo ran >> runs.log")).await.unwrap();
+        let b = research.execute("alice", req(None, "echo ran >> runs.log")).await.unwrap();
         assert_ne!(a.id, b.id);
         assert_eq!(executions(&ws), 3);
     }
@@ -322,14 +291,14 @@ mod tests {
         let research = research_in(dir.path());
         let id = Some("task_wf");
 
-        let made = research.execute("tasks-worker", request(id, &ws, json!({})), None).await.unwrap();
+        let made = research.execute("tasks-worker", request(id, &ws, json!({}))).await.unwrap();
         assert_eq!(made.owner, "tasks-worker");
 
         // Another caller with the exact id and request gets a conflict, not the record.
-        let squatter = research.execute("mallory", request(id, &ws, json!({})), None).await;
+        let squatter = research.execute("mallory", request(id, &ws, json!({}))).await;
         assert!(already_exists(&squatter));
         // The same caller is given the run back, and the replay leaves an audit entry.
-        let again = research.execute("tasks-worker", request(id, &ws, json!({})), None).await.unwrap();
+        let again = research.execute("tasks-worker", request(id, &ws, json!({}))).await.unwrap();
         assert_eq!(again.started_at, made.started_at);
         assert_eq!(executions(&ws), 1);
         let audit = std::fs::read_to_string(dir.path().join("ledger")).unwrap();
@@ -341,7 +310,7 @@ mod tests {
         legacy.owner = String::new();
         legacy.request = String::new();
         assert!(research.reserve_run(&legacy).unwrap().is_none());
-        let old = research.execute("tasks-worker", request(Some("legacy"), &ws, json!({})), None).await;
+        let old = research.execute("tasks-worker", request(Some("legacy"), &ws, json!({}))).await;
         assert!(already_exists(&old));
         assert_eq!(executions(&ws), 1);
     }
@@ -352,7 +321,7 @@ mod tests {
         let ws = dir.path().join("ws");
         let research = research_in(dir.path());
         let id = Some("task_parts");
-        research.execute("alice", request(id, &ws, json!({})), None).await.unwrap();
+        research.execute("alice", request(id, &ws, json!({}))).await.unwrap();
 
         for patch in [
             json!({"candidate_id": "c"}),
@@ -360,13 +329,11 @@ mod tests {
             json!({"hypothesis_id": "h"}),
             json!({"artifact_paths": ["out.txt"]}),
             json!({"max_compute_seconds": 11}),
-            json!({"sync_cloud": true}),
             json!({"questions": 5}),
             json!({"split": "dev"}),
             json!({"system": "other"}),
-            json!({"project": "p"}),
         ] {
-            let r = research.execute("alice", request(id, &ws, patch.clone()), None).await;
+            let r = research.execute("alice", request(id, &ws, patch.clone())).await;
             assert!(already_exists(&r), "{patch} was answered with the stored run");
         }
         assert_eq!(executions(&ws), 1);
@@ -375,9 +342,9 @@ mod tests {
         // request the host may not run, or to one that asks for the VM.
         let mut closed = research_in(dir.path());
         closed.allow_workspace = false;
-        let denied = closed.execute("alice", request(id, &ws, json!({})), None).await;
+        let denied = closed.execute("alice", request(id, &ws, json!({}))).await;
         assert!(matches!(denied, Err(ref e) if e.kind() == io::ErrorKind::InvalidInput));
-        let vm = research.execute("alice", request(id, &ws, json!({"sandbox": "hanzo-vm"})), None).await;
+        let vm = research.execute("alice", request(id, &ws, json!({"sandbox": "hanzo-vm"}))).await;
         assert!(matches!(vm, Err(ref e) if e.kind() == io::ErrorKind::InvalidInput));
         assert_eq!(executions(&ws), 1);
     }
@@ -404,9 +371,6 @@ mod tests {
             json!({"artifact_paths": ["a"]}),
             json!({"max_compute_seconds": 5}),
             json!({"questions": 2}),
-            json!({"sync_cloud": true}),
-            json!({"cloud_api": "https://api.hanzo.ai"}),
-            json!({"project": "p"}),
             json!({"split": "dev"}),
             json!({"system": "t"}),
         ] {
@@ -415,9 +379,6 @@ mod tests {
         let mut owner = make(json!({}));
         owner.owner_host = true;
         assert_ne!(base, digest(&owner));
-        let mut researcher = make(json!({}));
-        researcher.scientist = Some("{\"agent_id\":\"x\"}".into());
-        assert_ne!(base, digest(&researcher));
         let plain = make(json!({}));
         assert_ne!(base, request_digest(&plain, "b2", "c"));
         assert_ne!(base, request_digest(&plain, "b", "c2"));
@@ -439,7 +400,7 @@ mod tests {
 
         // The request goes away while its command runs.
         tokio::select! {
-            _ = research.execute("alice", slow("orphan"), None) => panic!("sleep 30 ended first"),
+            _ = research.execute("alice", slow("orphan")) => panic!("sleep 30 ended first"),
             _ = async {
                 while !ws.join("pid").exists()
                     || std::fs::read_to_string(ws.join("pid")).unwrap_or_default().trim().is_empty()
@@ -468,11 +429,11 @@ mod tests {
         assert!(!alive(&pid), "the cancelled command is still running");
 
         // Its retry is that run, not a second execution and not a conflict.
-        let retry = research.execute("alice", slow("orphan"), None).await.unwrap();
+        let retry = research.execute("alice", slow("orphan")).await.unwrap();
         assert_eq!(retry.started_at, stopped.started_at);
         assert_eq!(retry.error.as_deref(), Some("interrupted"));
         // Another caller is refused the same id.
-        let other = research.execute("bob", slow("orphan"), None).await;
+        let other = research.execute("bob", slow("orphan")).await;
         assert!(already_exists(&other));
     }
 
@@ -489,7 +450,7 @@ mod tests {
                     &ws,
                     json!({"command": "echo ran >> runs.log && sleep 0.3"}),
                 );
-                match research.execute("alice", req, None).await {
+                match research.execute("alice", req).await {
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists
                         && e.to_string().contains("still running") =>
                     {
@@ -539,7 +500,7 @@ mod tests {
                     json!({"command": format!("echo {i} >> runs.log && sleep 0.2")}),
                 );
                 let who = if i % 2 == 0 { "alice" } else { "bob" };
-                tokio::spawn(async move { (i, who, research.execute(who, req, None).await) })
+                tokio::spawn(async move { (i, who, research.execute(who, req).await) })
             })
             .collect();
         let mut won = Vec::new();
@@ -564,7 +525,7 @@ mod tests {
             .map(|_| {
                 let research = research.clone();
                 let req = request(None, &ws, json!({"command": "echo ran >> runs.log"}));
-                tokio::spawn(async move { research.execute("alice", req, None).await })
+                tokio::spawn(async move { research.execute("alice", req).await })
             })
             .collect();
         let mut ids = std::collections::HashSet::new();
@@ -580,7 +541,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         let research = research_in(dir.path());
-        let done = research.execute("alice", request(Some("done"), &ws, json!({})), None).await.unwrap();
+        let done = research.execute("alice", request(Some("done"), &ws, json!({}))).await.unwrap();
 
         let mut stale = done.clone();
         stale.id = "stale".into();
@@ -602,113 +563,5 @@ mod tests {
         assert_eq!(restarted.get_run("done").unwrap().unwrap().status, "complete");
         let audit = std::fs::read_to_string(dir.path().join("ledger")).unwrap();
         assert!(audit.contains("research.sweep"));
-    }
-
-    #[test]
-    fn an_upload_failure_is_removed_from_the_error_once_it_is_made_good() {
-        let cut = |e: &str| without_sync_failure(Some(e.to_string()));
-        assert_eq!(
-            cut("command exited with status 1; cloud sync failed: runs: timed out"),
-            Some("command exited with status 1".to_string())
-        );
-        assert_eq!(
-            cut("boom. cloud sync failed: no matching credential available"),
-            Some("boom".to_string())
-        );
-        assert_eq!(cut("cloud sync failed: runs: timed out"), None);
-        assert_eq!(cut("plain"), Some("plain".to_string()));
-        assert_eq!(without_sync_failure(None), None);
-    }
-
-    fn pending_rows(research: &Research) -> i64 {
-        research
-            .with_db(|db| {
-                db.query_row("SELECT COUNT(*) FROM research_pending", [], |r| r.get(0))
-                    .map_err(io::Error::other)
-            })
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_replay_uploads_once_what_the_first_run_could_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        let (addr, seen, server) = test_upload_server(false).await;
-        let api = format!("http://{addr}");
-        let mut research = research_in(dir.path());
-        research.cloud_api = api.clone();
-        let req = || {
-            request(
-                Some("task_up"),
-                &ws,
-                json!({"sync_cloud": true, "cloud_api": api, "artifact_paths": ["runs.log"]}),
-            )
-        };
-
-        // No credential: the run completes, nothing is sent, and what it would send is saved.
-        let first = research.execute_with_sync_bearer("alice", req(), None, || None).await.unwrap();
-        assert_eq!(first.status, "complete", "{:?}", first.error);
-        assert!(!first.cloud_synced);
-        assert_eq!(first.artifacts.len(), 2);
-        assert_eq!(pending_rows(&research), 2);
-
-        // Retried without one: the stored run again, one diagnostic, nothing sent.
-        let still = research.execute_with_sync_bearer("alice", req(), None, || None).await.unwrap();
-        assert_eq!(still.started_at, first.started_at);
-        assert!(!still.cloud_synced);
-        assert_eq!(still.error.as_deref().unwrap().matches("cloud sync failed").count(), 1);
-        assert!(seen.lock().unwrap().is_empty());
-
-        // Retried with one: both artifacts and the run are uploaded, once.
-        let sent = research
-            .execute_with_sync_bearer("alice", req(), None, || Some("token".to_string()))
-            .await
-            .unwrap();
-        assert!(sent.cloud_synced);
-        assert_eq!(sent.error, None);
-        assert_eq!(sent.started_at, first.started_at);
-        server.await.unwrap();
-        let hits = seen.lock().unwrap().clone();
-        assert_eq!(hits.len(), 3);
-        assert!(hits[..2].iter().all(|h| h.starts_with("POST /v1/research/artifacts ")));
-        assert!(hits[2].starts_with("POST /v1/research/runs "));
-
-        // Uploaded: the saved bytes are gone, and a further retry resolves no credential and
-        // sends nothing.
-        assert_eq!(pending_rows(&research), 0);
-        let last = research
-            .execute_with_sync_bearer("alice", req(), None, || panic!("already uploaded"))
-            .await
-            .unwrap();
-        assert!(last.cloud_synced);
-        assert_eq!(seen.lock().unwrap().len(), 3);
-        assert_eq!(executions(&ws), 1);
-    }
-
-    #[tokio::test]
-    async fn a_failed_run_keeps_its_upload_for_the_retry() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        let research = research_in(dir.path());
-        let req = || request(Some("attempt-bad"), &ws, json!({"command": "exit 3", "sync_cloud": true}));
-
-        let failed = research.execute_with_sync_bearer("alice", req(), None, || None).await.unwrap();
-        assert_eq!(failed.status, "faulted");
-        assert_eq!(pending_rows(&research), 1);
-        let kept = research.pending(&failed).unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].0, failed.artifacts[0]);
-
-        // Saved bytes that do not match the artifacts are refused, never uploaded.
-        research
-            .with_db(|db| {
-                db.execute("UPDATE research_pending SET content = x'00'", [])
-                    .map_err(io::Error::other)
-            })
-            .unwrap();
-        let broken = research
-            .execute_with_sync_bearer("alice", req(), None, || panic!("must not upload"))
-            .await;
-        assert!(matches!(broken, Err(ref e) if e.kind() == io::ErrorKind::InvalidData));
     }
 }
