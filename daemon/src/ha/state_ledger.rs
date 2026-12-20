@@ -55,10 +55,10 @@ pub fn now_timestamp_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Active committed authority for a single HA lease/domain key.
+/// Active committed authority for a single HA lease key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CommittedDomainState {
-    pub domain: String,
+pub struct CommittedServiceState {
+    pub service: String,
     pub epoch: u64,
     pub owner: String,
     pub addr: String,
@@ -69,7 +69,7 @@ pub struct CommittedDomainState {
 pub struct StateLedgerEntry {
     pub timestamp_ms: u64,
     pub node_id: String,
-    pub domain: String,
+    pub service: String,
     pub key: String,
     pub action: String,
     pub epoch: u64,
@@ -87,7 +87,7 @@ pub struct StateLedgerBlock {
     pub prev_hash: String,
     pub timestamp_ms: u64,
     pub node_id: String,
-    pub domain: String,
+    pub service: String,
     pub key: String,
     pub action: String,
     pub epoch: u64,
@@ -106,7 +106,7 @@ struct CanonicalBlockHeader<'a> {
     prev_hash: &'a str,
     timestamp_ms: u64,
     node_id: &'a str,
-    domain: &'a str,
+    service: &'a str,
     key: &'a str,
     action: &'a str,
     epoch: u64,
@@ -125,7 +125,7 @@ pub struct StateLedgerHead {
     pub head_hash: String,
     pub state_root: String,
     pub timestamp_ms: u64,
-    pub domains: BTreeMap<String, CommittedDomainState>,
+    pub services: BTreeMap<String, CommittedServiceState>,
 }
 
 /// Result of verifying the complete state ledger chain from genesis to head.
@@ -138,13 +138,13 @@ pub struct LedgerVerifyReport {
     pub verified_blocks: u64,
 }
 
-/// Current committed network HA state across all active domains.
+/// Current committed network HA state across all active services.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LedgerStateSnapshot {
     pub height: u64,
     pub head_hash: String,
     pub state_root: String,
-    pub domains: BTreeMap<String, CommittedDomainState>,
+    pub services: BTreeMap<String, CommittedServiceState>,
 }
 
 /// Canonical logical cloud services tracked for public on-chain visibility.
@@ -162,10 +162,28 @@ pub const CANONICAL_LOGICAL_SERVICES: &[&str] = &[
     "zen",
 ];
 
-/// Public, IP-free representation of one HA domain's committed authority.
+/// Reserved top-level metadata keys on [`PublicStateSnapshot`]. No service
+/// entry may reuse any of these names when flattened onto `ha`.
+pub const RESERVED_PUBLIC_STATE_KEYS: &[&str] = &[
+    "height",
+    "head_hash",
+    "state_root",
+    "public_state_hash",
+    "quorum_term",
+    "has_quorum",
+    "committee_members_alive",
+    "quorum_threshold",
+];
+
+/// Reports whether `name` collides with a reserved top-level `ha` metadata key.
+pub fn is_reserved_ha_field(name: &str) -> bool {
+    RESERVED_PUBLIC_STATE_KEYS.contains(&name)
+}
+
+/// Public, IP-free representation of one HA service's committed authority.
 /// Never carries network addresses, private LAN IPs, or internal hostnames.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PublicDomainState {
+pub struct PublicServiceState {
     pub service: String,
     pub epoch: u64,
     pub owner_id: String,
@@ -173,6 +191,9 @@ pub struct PublicDomainState {
 
 /// Public, sanitized Quasar HA state commitment safe for on-chain anchoring
 /// and public blockchain/explorer RPC queries.
+///
+/// Active service leases are flattened directly onto this object (`ha.kv`,
+/// `ha.sql`, `ha.pubsub`, `ha.s3`, `ha.datastore`, ...).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PublicStateSnapshot {
     pub height: u64,
@@ -183,13 +204,14 @@ pub struct PublicStateSnapshot {
     pub has_quorum: bool,
     pub committee_members_alive: usize,
     pub quorum_threshold: u32,
-    pub domains: BTreeMap<String, PublicDomainState>,
+    #[serde(flatten)]
+    pub services: BTreeMap<String, PublicServiceState>,
 }
 
 /// Map an internal HA node identifier to a public, non-identifying logical ID.
 /// 20-byte hex ML-DSA-65 `NodeId`s are preserved in lowercase hex; internal
-/// hostnames (e.g. `dgx`, `evo`, `van`) or IPs are one-way domain-separated
-/// hashed so private topology never leaks onto public chains.
+/// hostnames or IPs are one-way prefixed-SHA-256 hashed so private topology
+/// never leaks onto public chains.
 pub fn sanitize_public_node_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -206,9 +228,14 @@ pub fn sanitize_public_node_id(raw: &str) -> String {
     format!("node-{}", &digest[..16])
 }
 
-/// Normalize an internal HA domain name to its canonical public logical service name.
-pub fn canonical_service_name(domain: &str) -> String {
-    match domain.trim().to_ascii_lowercase().as_str() {
+/// Normalize an internal HA service name to its canonical public logical service name.
+pub fn canonical_service_name(service: &str) -> String {
+    let lowered = service.trim().to_ascii_lowercase();
+    let base = lowered
+        .strip_prefix("data.")
+        .or_else(|| lowered.strip_prefix("service."))
+        .unwrap_or(&lowered);
+    match base {
         "pg" | "postgres" | "postgresql" => "sql".to_string(),
         "redis" | "valkey" => "kv".to_string(),
         "clickhouse" | "ch" => "datastore".to_string(),
@@ -217,9 +244,10 @@ pub fn canonical_service_name(domain: &str) -> String {
 }
 
 /// Compute the deterministic SHA-256 state root over the sorted map of active
-/// `key -> {domain, epoch, owner, addr}`.
-pub fn compute_state_root(domains: &BTreeMap<String, CommittedDomainState>) -> String {
-    let encoded = serde_json::to_vec(domains).expect("BTreeMap<String, CommittedDomainState> serialization cannot fail");
+/// `key -> {service, epoch, owner, addr}`.
+pub fn compute_state_root(services: &BTreeMap<String, CommittedServiceState>) -> String {
+    let encoded = serde_json::to_vec(services)
+        .expect("BTreeMap<String, CommittedServiceState> serialization cannot fail");
     sha256_hex(&encoded)
 }
 
@@ -230,7 +258,7 @@ pub fn compute_block_hash(block: &StateLedgerBlock) -> String {
         prev_hash: &block.prev_hash,
         timestamp_ms: block.timestamp_ms,
         node_id: &block.node_id,
-        domain: &block.domain,
+        service: &block.service,
         key: &block.key,
         action: &block.action,
         epoch: block.epoch,
@@ -247,9 +275,9 @@ pub fn compute_block_hash(block: &StateLedgerBlock) -> String {
 
 /// Deterministic state transition function applied identically during `append` and `verify`.
 fn apply_transition(
-    domains: &mut BTreeMap<String, CommittedDomainState>,
+    services: &mut BTreeMap<String, CommittedServiceState>,
     key: &str,
-    domain: &str,
+    service: &str,
     action: &str,
     epoch: u64,
     owner: &str,
@@ -260,10 +288,10 @@ fn apply_transition(
     }
     match action {
         "grant" | "renew" | "reacquire" | "takeover" | "membership" => {
-            domains.insert(
+            services.insert(
                 key.to_string(),
-                CommittedDomainState {
-                    domain: domain.to_string(),
+                CommittedServiceState {
+                    service: service.to_string(),
                     epoch,
                     owner: owner.to_string(),
                     addr: addr.to_string(),
@@ -271,7 +299,7 @@ fn apply_transition(
             );
         }
         "expired" | "fence" => {
-            domains.remove(key);
+            services.remove(key);
         }
         // "withheld" keeps existing unexpired lease state intact until expiry or takeover.
         _ => {}
@@ -376,9 +404,9 @@ impl StateLedger {
     ) -> Result<StateLedgerBlock, String> {
         for _ in 0..MAX_APPEND_RETRIES {
             let (cur_rev, head_opt) = Self::read_head(backend).await?;
-            let (head_rev, prev_height, prev_hash, mut domains) = match head_opt {
+            let (head_rev, prev_height, prev_hash, mut services) = match head_opt {
                 None => (None, 0u64, GENESIS_PREV_HASH.to_string(), BTreeMap::new()),
-                Some((rev, head)) => (Some(rev), head.height, head.head_hash, head.domains),
+                Some((rev, head)) => (Some(rev), head.height, head.head_hash, head.services),
             };
 
             let next_height = prev_height
@@ -402,22 +430,22 @@ impl StateLedger {
             };
 
             apply_transition(
-                &mut domains,
+                &mut services,
                 &entry.key,
-                &entry.domain,
+                &entry.service,
                 &entry.action,
                 entry.epoch,
                 &entry.owner,
                 &entry.addr,
             );
-            let state_root = compute_state_root(&domains);
+            let state_root = compute_state_root(&services);
 
             let mut block = StateLedgerBlock {
                 height: next_height,
                 prev_hash: prev_hash.clone(),
                 timestamp_ms,
                 node_id: entry.node_id.clone(),
-                domain: entry.domain.clone(),
+                service: entry.service.clone(),
                 key: entry.key.clone(),
                 action: entry.action.clone(),
                 epoch: entry.epoch,
@@ -441,7 +469,7 @@ impl StateLedger {
                         head_hash: block.block_hash.clone(),
                         state_root,
                         timestamp_ms: block.timestamp_ms,
-                        domains,
+                        services,
                     };
                     Self::persist_head(backend, head_rev, &new_head).await?;
                     return Ok(block);
@@ -469,21 +497,21 @@ impl StateLedger {
                                 "corrupt block_hash on existing ledger block {next_height}"
                             ));
                         }
-                        let mut recovered_domains = match Self::read_head(backend).await?.1 {
+                        let mut recovered_services = match Self::read_head(backend).await?.1 {
                             Some((_, h)) if h.height >= next_height => continue,
-                            Some((_, h)) => h.domains,
+                            Some((_, h)) => h.services,
                             None => BTreeMap::new(),
                         };
                         apply_transition(
-                            &mut recovered_domains,
+                            &mut recovered_services,
                             &existing.key,
-                            &existing.domain,
+                            &existing.service,
                             &existing.action,
                             existing.epoch,
                             &existing.owner,
                             &existing.addr,
                         );
-                        let recovered_root = compute_state_root(&recovered_domains);
+                        let recovered_root = compute_state_root(&recovered_services);
                         if recovered_root != existing.state_root {
                             return Err(format!(
                                 "corrupt state_root on existing ledger block {next_height}"
@@ -494,7 +522,7 @@ impl StateLedger {
                             head_hash: existing.block_hash,
                             state_root: recovered_root,
                             timestamp_ms: existing.timestamp_ms,
-                            domains: recovered_domains,
+                            services: recovered_services,
                         };
                         Self::persist_head(backend, head_rev, &recovered_head).await?;
                     }
@@ -543,7 +571,7 @@ impl StateLedger {
                 ));
             }
             let empty_root = compute_state_root(&BTreeMap::new());
-            if head.head_hash != GENESIS_PREV_HASH || head.state_root != empty_root || !head.domains.is_empty() {
+            if head.head_hash != GENESIS_PREV_HASH || head.state_root != empty_root || !head.services.is_empty() {
                 return Err("corrupt genesis ledger head".into());
             }
             return Ok(LedgerVerifyReport {
@@ -577,7 +605,7 @@ impl StateLedger {
         }
 
         let mut expected_prev = GENESIS_PREV_HASH.to_string();
-        let mut domains: BTreeMap<String, CommittedDomainState> = BTreeMap::new();
+        let mut services: BTreeMap<String, CommittedServiceState> = BTreeMap::new();
 
         for h in 1..=head.height {
             let block = blocks_by_height
@@ -590,15 +618,15 @@ impl StateLedger {
                 ));
             }
             apply_transition(
-                &mut domains,
+                &mut services,
                 &block.key,
-                &block.domain,
+                &block.service,
                 &block.action,
                 block.epoch,
                 &block.owner,
                 &block.addr,
             );
-            let expected_state_root = compute_state_root(&domains);
+            let expected_state_root = compute_state_root(&services);
             if block.state_root != expected_state_root {
                 return Err(format!(
                     "state_root mismatch at height {h}: expected {expected_state_root}, got {}",
@@ -615,7 +643,7 @@ impl StateLedger {
             expected_prev = block.block_hash.clone();
         }
 
-        let final_state_root = compute_state_root(&domains);
+        let final_state_root = compute_state_root(&services);
         if head.head_hash != expected_prev {
             return Err(format!(
                 "ledger head_hash mismatch: expected {expected_prev}, got {}",
@@ -628,8 +656,8 @@ impl StateLedger {
                 head.state_root
             ));
         }
-        if head.domains != domains {
-            return Err("ledger head domains diverge from replayed block state".into());
+        if head.services != services {
+            return Err("ledger head services diverge from replayed block state".into());
         }
 
         Ok(LedgerVerifyReport {
@@ -662,7 +690,7 @@ impl StateLedger {
         Ok(out)
     }
 
-    /// Return the current committed HA network state snapshot across all domains.
+    /// Return the current committed HA network state snapshot across all services.
     pub async fn current_state(
         backend: &Arc<dyn StorageBackend>,
     ) -> Result<LedgerStateSnapshot, String> {
@@ -672,20 +700,21 @@ impl StateLedger {
                 height: 0,
                 head_hash: GENESIS_PREV_HASH.to_string(),
                 state_root: compute_state_root(&BTreeMap::new()),
-                domains: BTreeMap::new(),
+                services: BTreeMap::new(),
             }),
             Some((_, head)) => Ok(LedgerStateSnapshot {
                 height: head.height,
                 head_hash: head.head_hash,
                 state_root: head.state_root,
-                domains: head.domains,
+                services: head.services,
             }),
         }
     }
 
     /// Build a strictly sanitized public Quasar HA state commitment suitable
     /// for on-chain anchoring and public explorer/RPC display. Strips all
-    /// private LAN IPs (`addr`) and internal hostnames (`owner`/`node_id`).
+    /// private LAN IPs (`addr`) and internal hostnames (`owner`/`node_id`),
+    /// and flattens active services directly onto the `ha` object.
     pub async fn public_snapshot(
         backend: &Arc<dyn StorageBackend>,
         quorum_term: u64,
@@ -694,20 +723,24 @@ impl StateLedger {
         quorum_threshold: u32,
     ) -> Result<PublicStateSnapshot, String> {
         let snap = Self::current_state(backend).await?;
-        let mut domains: BTreeMap<String, PublicDomainState> = BTreeMap::new();
-        for d in snap.domains.values() {
-            let service = canonical_service_name(&d.domain);
-            domains.insert(
+        let mut services: BTreeMap<String, PublicServiceState> = BTreeMap::new();
+        for s in snap.services.values() {
+            let service = canonical_service_name(&s.service);
+            if service.is_empty() || is_reserved_ha_field(&service) {
+                continue;
+            }
+            services.insert(
                 service.clone(),
-                PublicDomainState {
+                PublicServiceState {
                     service,
-                    epoch: d.epoch,
-                    owner_id: sanitize_public_node_id(&d.owner),
+                    epoch: s.epoch,
+                    owner_id: sanitize_public_node_id(&s.owner),
                 },
             );
         }
-        let encoded = serde_json::to_vec(&(&snap.height, &snap.head_hash, &snap.state_root, &domains))
-            .map_err(|e| format!("marshal public state: {e}"))?;
+        let encoded =
+            serde_json::to_vec(&(&snap.height, &snap.head_hash, &snap.state_root, &services))
+                .map_err(|e| format!("marshal public state: {e}"))?;
         let public_state_hash = sha256_hex(&encoded);
         Ok(PublicStateSnapshot {
             height: snap.height,
@@ -718,7 +751,7 @@ impl StateLedger {
             has_quorum,
             committee_members_alive,
             quorum_threshold,
-            domains,
+            services,
         })
     }
 }
@@ -748,7 +781,7 @@ mod tests {
     }
 
     fn mk_entry(
-        domain: &str,
+        service: &str,
         key: &str,
         action: &str,
         epoch: u64,
@@ -758,7 +791,7 @@ mod tests {
         StateLedgerEntry {
             timestamp_ms: 1_797_026_400_000 + epoch * 1000,
             node_id: owner.to_string(),
-            domain: domain.to_string(),
+            service: service.to_string(),
             key: key.to_string(),
             action: action.to_string(),
             epoch,
@@ -771,7 +804,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn genesis_and_multi_domain_chain_append_and_verify() {
+    async fn genesis_and_multi_service_chain_append_and_verify() {
         let dir = tempfile::tempdir().unwrap();
         let backend = open_quasar(dir.path()).await;
 
@@ -782,7 +815,7 @@ mod tests {
         assert_eq!(empty.verified_blocks, 0);
         assert_eq!(empty.head_hash, GENESIS_PREV_HASH);
 
-        // Append genesis block (pg grant) and subsequent multi-domain transitions.
+        // Append genesis block (pg grant) and subsequent multi-service transitions.
         let b1 = StateLedger::append(
             &backend,
             mk_entry("pg", "/hanzo/ha/pg/writer", "grant", 1, "node-a", "192.0.2.1:5432"),
@@ -835,14 +868,14 @@ mod tests {
         assert_eq!(page[0].height, 2);
         assert_eq!(page[1].height, 3);
 
-        // Current state reflects all 3 domains with updated pg takeover.
+        // Current state reflects all 3 services with updated pg takeover.
         let state = StateLedger::current_state(&backend).await.unwrap();
         assert_eq!(state.height, 4);
-        assert_eq!(state.domains.len(), 3);
-        assert_eq!(state.domains["/hanzo/ha/pg/writer"].owner, "node-b");
-        assert_eq!(state.domains["/hanzo/ha/pg/writer"].epoch, 2);
-        assert_eq!(state.domains["/hanzo/ha/kv/master"].owner, "node-b");
-        assert_eq!(state.domains["/hanzo/ha/s3/leader"].owner, "node-c");
+        assert_eq!(state.services.len(), 3);
+        assert_eq!(state.services["/hanzo/ha/pg/writer"].owner, "node-b");
+        assert_eq!(state.services["/hanzo/ha/pg/writer"].epoch, 2);
+        assert_eq!(state.services["/hanzo/ha/kv/master"].owner, "node-b");
+        assert_eq!(state.services["/hanzo/ha/s3/leader"].owner, "node-c");
     }
 
     #[tokio::test]
@@ -1041,13 +1074,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_snapshot_strips_private_ips_and_internal_hostnames() {
+    async fn public_snapshot_strips_private_ips_flattens_services_and_blocks_reserved_keys() {
         let dir = tempfile::tempdir().unwrap();
         let backend = open_quasar(dir.path()).await;
 
         let _ = StateLedger::append(
             &backend,
-            mk_entry("pg", "/hanzo/ha/pg/writer", "grant", 176, "dgx", "10.0.0.19:5432"),
+            mk_entry("pg", "/hanzo/ha/pg/writer", "grant", 176, "internal-host-a", "192.0.2.19:5432"),
         )
         .await
         .unwrap();
@@ -1059,8 +1092,16 @@ mod tests {
                 "grant",
                 113,
                 "4e11d7cdbaa623cb463cdd764d689d96c210935d",
-                "10.0.0.57:6380",
+                "192.0.2.57:6380",
             ),
+        )
+        .await
+        .unwrap();
+        // Attempting to record a reserved metadata field name as a service must not
+        // collide with or overwrite top-level `ha` metadata.
+        let _ = StateLedger::append(
+            &backend,
+            mk_entry("height", "/hanzo/ha/height/leader", "grant", 9, "internal-host-a", "192.0.2.19:9999"),
         )
         .await
         .unwrap();
@@ -1069,26 +1110,33 @@ mod tests {
             .await
             .unwrap();
         let serialized = serde_json::to_string(&pub_snap).unwrap();
+        let as_json: serde_json::Value = serde_json::from_str(&serialized).unwrap();
 
-        // Must never leak private LAN IPs, ports, or internal hostnames.
-        for forbidden in ["10.0.0.19", "10.0.0.57", "5432", "6380", "dgx", "\"addr\""] {
+        // Must never leak private IPs, ports, internal hostnames, or nested wrapper keys.
+        for forbidden in ["192.0.2.19", "192.0.2.57", "5432", "6380", "internal-host-a", "\"addr\"", "\"domains\"", "\"leases\""] {
             assert!(
                 !serialized.contains(forbidden),
                 "public_snapshot leaked forbidden token {forbidden:?}: {serialized}"
             );
         }
 
-        // Must preserve canonical logical service names, epochs, and ML-DSA-65 NodeIds.
-        assert_eq!(pub_snap.height, 2);
-        assert_eq!(pub_snap.quorum_term, 630);
-        assert!(pub_snap.has_quorum);
-        assert_eq!(pub_snap.domains["sql"].epoch, 176);
-        assert!(pub_snap.domains["sql"].owner_id.starts_with("node-"));
+        // Flattened top-level service entries alongside metadata.
+        assert_eq!(as_json["height"], 3);
+        assert_eq!(as_json["quorum_term"], 630);
+        assert_eq!(as_json["has_quorum"], true);
+        assert_eq!(as_json["sql"]["service"], "sql");
+        assert_eq!(as_json["sql"]["epoch"], 176);
+        assert!(as_json["sql"]["owner_id"].as_str().unwrap().starts_with("node-"));
+        assert_eq!(as_json["kv"]["service"], "kv");
+        assert_eq!(as_json["kv"]["epoch"], 113);
         assert_eq!(
-            pub_snap.domains["kv"].owner_id,
+            as_json["kv"]["owner_id"],
             "4e11d7cdbaa623cb463cdd764d689d96c210935d"
         );
+        assert!(!pub_snap.services.contains_key("height"));
         assert_eq!(pub_snap.public_state_hash.len(), 64);
+        assert_eq!(canonical_service_name("data.pubsub"), "pubsub");
+        assert_eq!(canonical_service_name("service.git"), "git");
         backend.stop().await;
     }
 }

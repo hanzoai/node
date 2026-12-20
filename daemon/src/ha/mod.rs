@@ -33,7 +33,11 @@ use crate::ha::keeper_server::{
     KeeperServer, KeeperServerConfig, KeeperServerHandle, KeeperTlsConfig,
 };
 use crate::ha::kine::{KineAdapter, KineServerHandle};
-use crate::ha::lease_coordinator::{HaWriterLease, LeaseCoordinatorConfig, LeaseCoordinatorHandle};
+use crate::ha::lease_coordinator::{
+    ha_config_key, validate_service_name, HaWriterLease, LeaseCoordinatorConfig,
+    LeaseCoordinatorHandle, ServiceHaPolicy, DEFAULT_LEASE_TTL_SECS, DEFAULT_RENEW_INTERVAL_SECS,
+    HA_CONFIG_END, HA_CONFIG_PREFIX, MIN_POLICY_RENEW_INTERVAL_MS,
+};
 use crate::ha::quasar_zap::{
     QuasarZapServer, QuasarZapServerConfig, QuasarZapServerHandle, QuasarZapTlsConfig,
     HANZO_NETWORK_CHAIN_ID,
@@ -41,7 +45,7 @@ use crate::ha::quasar_zap::{
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerEntry};
 use crate::ledger::Ledger;
 use crate::paths;
-use crate::table::{Fut, Reply, Subsystem};
+use crate::table::{Fut, Reply, Standing, Subsystem};
 use crate::zap::{Request, Response};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -100,7 +104,7 @@ pub struct HaConfig {
     /// refuses to start rather than run with a configuration the operator did
     /// not mean.
     pub config_error: Option<String>,
-    /// Writer-lease domains this node may hold; `None` when none is declared.
+    /// Writer-lease services this node may hold; `None` when none is declared.
     pub coordinator: Option<LeaseCoordinatorConfig>,
 }
 
@@ -125,7 +129,7 @@ fn retired_setting(key: &str) -> Option<RetiredReason> {
             "HANZO_HA_KV_ADDR (KV authority is verified locally with ROLE)".into(),
         )),
         "HANZO_HA_LEASE_COORDINATOR" => Some(RetiredReason::Rename(
-            "nothing: the coordinator runs whenever any HANZO_HA_<DOMAIN>_ADDR is set"
+            "nothing: the coordinator runs whenever any HANZO_HA_<SERVICE>_ADDR is set"
                 .into(),
         )),
         "HANZO_KINE_LISTEN" => Some(RetiredReason::Rename("HANZO_HA_LISTEN_ADDRESS".into())),
@@ -180,21 +184,21 @@ impl HaConfig {
 
     /// `hanzod ha-preflight`: the settings a restart would load, checked
     /// without touching the running HA. Reports retired names, half-declared
-    /// writer domains and membership errors, and verifies (read-only) whether
+    /// writer services and membership errors, and verifies (read-only) whether
     /// each declared local writer is the primary. `ok` is false exactly when HA
     /// would refuse to start.
     #[allow(dead_code)] // called by the hanzod binary; the FFI library does not
     pub async fn preflight(root: &Value, env: &HashMap<String, String>) -> (bool, Value) {
         let cfg = Self::from_sources(root, env);
-        let mut domains = Vec::new();
+        let mut services = Vec::new();
         if let Some(lc) = &cfg.coordinator {
-            for d in &lc.domains {
-                domains.push(json!({
-                    "domain": d.name,
-                    "key": d.key,
-                    "addr": d.addr,
-                    "takeover": d.takeover,
-                    "local_writer": d.probe.verify().await,
+            for s in &lc.services {
+                services.push(json!({
+                    "service": s.name,
+                    "key": s.key,
+                    "addr": s.addr,
+                    "takeover": s.takeover,
+                    "local_writer": s.probe.verify().await,
                 }));
             }
         }
@@ -213,7 +217,7 @@ impl HaConfig {
                 "quasar_zap_tls_mtls": cfg.quasar_zap_tls.is_enabled(),
                 "quasar_zap_pure_pq": cfg.quasar_zap_tls.pure_pq,
                 "sync_writes": cfg.client_endpoint().contains("sync=true"),
-                "writer_domains": domains,
+                "writer_services": services,
             }),
         )
     }
@@ -980,6 +984,9 @@ impl Ha {
                 &ha_handle,
             ))
         });
+        if let Some(ref lc) = lease_coord {
+            lc.load_persisted_policies().await;
+        }
         *self.coord_ref.lock().unwrap() = lease_coord.clone();
 
         *self.keeper_ref.lock().unwrap() = keeper_server
@@ -1238,28 +1245,28 @@ impl Ha {
     }
 
     /// Operator grant of a writer lease to this node (`POST /v1/ha/grant`,
-    /// body `{"domain":"pg"|"kv"|"s3"|"pubsub"|"datastore"|"base"|"cloud"|"chain"}`).
+    /// body `{"service":"sql"|"pg"|"kv"|"s3"|"pubsub"|"datastore"|"base"|"cloud"|"chain"}`).
     /// The coordinator still requires a verified local primary and never
     /// preempts an unexpired lease.
     async fn grant(&self, who: &str, body: &[u8]) -> Response {
-        let domain = serde_json::from_slice::<Value>(body)
+        let service = serde_json::from_slice::<Value>(body)
             .ok()
-            .and_then(|v| v.get("domain").and_then(|d| d.as_str()).map(str::to_string));
-        let Some(domain) = domain else {
+            .and_then(|v| v.get("service").and_then(|s| s.as_str()).map(str::to_string));
+        let Some(service) = service else {
             return Response::error(
                 400,
-                "body must be {\"domain\":\"pg\"|\"kv\"|\"s3\"|\"pubsub\"|\"datastore\"|\"base\"|\"cloud\"|\"chain\"}",
+                "body must be {\"service\":\"sql\"|\"pg\"|\"kv\"|\"s3\"|\"pubsub\"|\"datastore\"|\"base\"|\"cloud\"|\"chain\"}",
             );
         };
         let coord = self.coord_ref.lock().unwrap().clone();
         let Some(coord) = coord else {
-            return Response::error(409, "no writer-lease domain is declared on this node");
+            return Response::error(409, "no writer-lease service is declared on this node");
         };
-        let Some(decision) = coord.grant(&domain).await else {
-            return Response::error(404, &format!("this node does not serve domain {domain:?}"));
+        let Some(decision) = coord.grant(&service).await else {
+            return Response::error(404, &format!("this node does not serve service {service:?}"));
         };
         let what = format!(
-            "{domain}: {:?} authorized={} {}",
+            "{service}: {:?} authorized={} {}",
             decision.outcome, decision.authorized, decision.detail
         );
         self.ledger.record(who, "ha.grant", &what);
@@ -1431,12 +1438,12 @@ impl Ha {
         Ok(())
     }
 
-    fn normalize_domain_name(domain_hint: Option<&str>, key: &str) -> String {
-        if let Some(d) = domain_hint.map(str::trim).filter(|s| !s.is_empty()) {
-            let stripped = d
+    fn normalize_service_name(service_hint: Option<&str>, key: &str) -> String {
+        if let Some(s) = service_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            let stripped = s
                 .strip_prefix("data.")
-                .or_else(|| d.strip_prefix("service."))
-                .unwrap_or(d);
+                .or_else(|| s.strip_prefix("service."))
+                .unwrap_or(s);
             return stripped.to_ascii_lowercase();
         }
         key.strip_prefix("/hanzo/ha/")
@@ -1449,7 +1456,7 @@ impl Ha {
         &self,
         backend: &Arc<dyn StorageBackend>,
         key: &str,
-        domain_hint: Option<&str>,
+        service_hint: Option<&str>,
         prev: Option<&HaWriterLease>,
         next: &HaWriterLease,
         committed_rev: i64,
@@ -1472,7 +1479,7 @@ impl Ha {
             } else {
                 bstat.node_id
             },
-            domain: Self::normalize_domain_name(domain_hint, key),
+            service: Self::normalize_service_name(service_hint, key),
             key: key.to_string(),
             action: action.to_string(),
             epoch: next.epoch,
@@ -1536,7 +1543,7 @@ impl Ha {
         let Some(val) = req_json.get("value") else {
             return Response::error(400, "body must include 'value'");
         };
-        let domain_hint = req_json.get("domain").and_then(|v| v.as_str());
+        let service_hint = req_json.get("service").and_then(|v| v.as_str());
         let Ok(encoded) = serde_json::to_vec(val) else {
             return Response::error(400, "failed to encode 'value'");
         };
@@ -1550,7 +1557,7 @@ impl Ha {
                     self.maybe_record_external_lease(
                         &backend,
                         key,
-                        domain_hint,
+                        service_hint,
                         None,
                         &lease,
                         new_rev,
@@ -1610,7 +1617,7 @@ impl Ha {
         let Some(val) = req_json.get("value") else {
             return Response::error(400, "body must include 'value'");
         };
-        let domain_hint = req_json.get("domain").and_then(|v| v.as_str());
+        let service_hint = req_json.get("service").and_then(|v| v.as_str());
         let Ok(encoded) = serde_json::to_vec(val) else {
             return Response::error(400, "failed to encode 'value'");
         };
@@ -1650,7 +1657,7 @@ impl Ha {
                     self.maybe_record_external_lease(
                         &backend,
                         key,
-                        domain_hint,
+                        service_hint,
                         prev_lease.as_ref(),
                         next,
                         new_rev,
@@ -1705,6 +1712,226 @@ impl Ha {
             Err(e) => Response::error(500, &e),
         }
     }
+
+    fn require_ha_admin<'a>(who: &str, standing: Standing<'a>) -> Result<(), Response> {
+        if who == "ha/lease-client" {
+            return Ok(());
+        }
+        match standing {
+            Standing::Socket => Ok(()),
+            Standing::Token(p) if p.owner == "admin" => Ok(()),
+            Standing::Token(_) => Err(Response::error(
+                403,
+                "superadmin (owner == admin) or HA lease token required",
+            )),
+            Standing::Open => Err(Response::error(
+                401,
+                "authentication required for /v1/ha/config",
+            )),
+        }
+    }
+
+    async fn config_list_response(&self) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        let mut services: std::collections::BTreeMap<String, ServiceHaPolicy> =
+            std::collections::BTreeMap::new();
+        if let Some(coord) = self.coord_ref.lock().unwrap().clone() {
+            for p in coord.active_policies() {
+                services.insert(p.service.clone(), p);
+            }
+        }
+        match backend.list(HA_CONFIG_PREFIX, HA_CONFIG_END, 0, 0, false).await {
+            Ok((_, kvs)) => {
+                for kv in kvs {
+                    if let Ok(p) = serde_json::from_slice::<ServiceHaPolicy>(&kv.value) {
+                        services.insert(p.service.clone(), p);
+                    }
+                }
+                Response::json(200, &json!({ "services": services }))
+            }
+            Err(e) => Response::error(503, &e.to_string()),
+        }
+    }
+
+    async fn config_get_response(&self, raw_service: &str) -> Response {
+        let service = match validate_service_name(raw_service) {
+            Ok(s) => s,
+            Err(e) => return Response::error(400, &e),
+        };
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        let key = ha_config_key(&service);
+        match backend.get(&key, 0, false).await {
+            Ok((_, Some(kv))) => match serde_json::from_slice::<ServiceHaPolicy>(&kv.value) {
+                Ok(policy) => Response::json(200, &json!(policy)),
+                Err(e) => Response::error(500, &format!("corrupt HA config: {e}")),
+            },
+            Ok((_, None)) => {
+                if let Some(coord) = self.coord_ref.lock().unwrap().clone() {
+                    if let Some(p) = coord
+                        .active_policies()
+                        .into_iter()
+                        .find(|p| p.service == service)
+                    {
+                        return Response::json(200, &json!(p));
+                    }
+                }
+                Response::error(404, &format!("no HA config for service {service:?}"))
+            }
+            Err(e) => Response::error(503, &e.to_string()),
+        }
+    }
+
+    async fn config_put_response(&self, who: &str, raw_service: &str, body: &[u8]) -> Response {
+        let service = match validate_service_name(raw_service) {
+            Ok(s) => s,
+            Err(e) => return Response::error(400, &e),
+        };
+        let Ok(req_json) = serde_json::from_slice::<Value>(body) else {
+            return Response::error(400, "invalid JSON body");
+        };
+        let Some(obj) = req_json.as_object() else {
+            return Response::error(400, "request body must be a JSON object");
+        };
+        if let Some(body_svc) = obj.get("service").and_then(|v| v.as_str()) {
+            match validate_service_name(body_svc) {
+                Ok(norm) if norm == service => {}
+                Ok(other) => {
+                    return Response::error(
+                        400,
+                        &format!("body service {other:?} does not match path service {service:?}"),
+                    );
+                }
+                Err(e) => return Response::error(400, &e),
+            }
+        }
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+
+        let key = ha_config_key(&service);
+        let (existing_rev, existing_policy) = match backend.get(&key, 0, false).await {
+            Ok((_, Some(kv))) => {
+                let p = serde_json::from_slice::<ServiceHaPolicy>(&kv.value).ok();
+                (Some(kv.mod_revision), p)
+            }
+            Ok((_, None)) => (None, None),
+            Err(e) => return Response::error(503, &e.to_string()),
+        };
+
+        let mut next = existing_policy
+            .or_else(|| {
+                self.coord_ref.lock().unwrap().clone().and_then(|c| {
+                    c.active_policies()
+                        .into_iter()
+                        .find(|p| p.service == service)
+                })
+            })
+            .unwrap_or_else(|| {
+                ServiceHaPolicy::default_for(
+                    &service,
+                    false,
+                    Duration::from_secs(DEFAULT_LEASE_TTL_SECS),
+                    Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS),
+                )
+            });
+
+        if let Some(v) = obj.get("enabled") {
+            let Some(b) = v.as_bool() else {
+                return Response::error(400, "'enabled' must be a boolean");
+            };
+            next.enabled = b;
+        }
+        if let Some(v) = obj.get("takeover") {
+            let Some(b) = v.as_bool() else {
+                return Response::error(400, "'takeover' must be a boolean");
+            };
+            next.takeover = b;
+        }
+        if let Some(v) = obj.get("fencing") {
+            let Some(b) = v.as_bool() else {
+                return Response::error(400, "'fencing' must be a boolean");
+            };
+            next.fencing = b;
+        }
+        let mut ttl_changed = false;
+        if let Some(v) = obj.get("lease_ttl_ms") {
+            let Some(n) = v.as_u64() else {
+                return Response::error(400, "'lease_ttl_ms' must be a positive integer");
+            };
+            next.lease_ttl_ms = n;
+            ttl_changed = true;
+        }
+        if let Some(v) = obj.get("renew_interval_ms") {
+            let Some(n) = v.as_u64() else {
+                return Response::error(400, "'renew_interval_ms' must be a positive integer");
+            };
+            next.renew_interval_ms = n;
+        } else if ttl_changed && next.renew_interval_ms >= next.lease_ttl_ms / 2 {
+            next.renew_interval_ms = (next.lease_ttl_ms / 3).max(MIN_POLICY_RENEW_INTERVAL_MS);
+        }
+
+        next.service = service.clone();
+        next.updated_at_ms = now_timestamp_ms();
+        next.updated_by = who.to_string();
+
+        if let Err(e) = next.validate() {
+            return Response::error(400, &e);
+        }
+
+        let payload = match serde_json::to_vec(&next) {
+            Ok(p) => p,
+            Err(e) => return Response::error(500, &format!("marshal HA config: {e}")),
+        };
+        let save_res = match existing_rev {
+            None => match backend.create(&key, payload.clone(), 0).await {
+                Ok(_) => Ok(()),
+                Err(BackendError::KeyExists) => match backend.get(&key, 0, false).await {
+                    Ok((_, Some(kv))) => backend
+                        .update(&key, payload, kv.mod_revision, 0)
+                        .await
+                        .map(|_| ()),
+                    Ok((_, None)) => Err(BackendError::Internal("config key vanished during retry".into())),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            },
+            Some(rev) => backend
+                .update(&key, payload, rev, 0)
+                .await
+                .and_then(|(_, _, ok)| {
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(BackendError::Internal(
+                            "concurrent HA config update; retry".into(),
+                        ))
+                    }
+                }),
+        };
+        if let Err(e) = save_res {
+            return Response::error(503, &e.to_string());
+        }
+
+        if let Some(coord) = self.coord_ref.lock().unwrap().clone() {
+            coord.apply_policy(&next);
+        }
+        self.ledger.record(
+            who,
+            "ha.config.put",
+            &format!(
+                "{service}: enabled={} takeover={} lease_ttl_ms={} renew_interval_ms={} fencing={}",
+                next.enabled, next.takeover, next.lease_ttl_ms, next.renew_interval_ms, next.fencing
+            ),
+        );
+        Response::json(200, &json!(next))
+    }
 }
 
 impl Subsystem for Ha {
@@ -1730,6 +1957,15 @@ impl Subsystem for Ha {
     }
 
     fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
+        self.frame_for(who, Standing::Open, req)
+    }
+
+    fn frame_for<'a>(
+        &'a self,
+        who: &'a str,
+        standing: Standing<'a>,
+        req: Request,
+    ) -> Fut<'a, io::Result<Reply>> {
         Box::pin(async move {
             let path = req.target.split('?').next().unwrap_or(&req.target);
             match (req.method.as_str(), path) {
@@ -1756,6 +1992,26 @@ impl Subsystem for Ha {
                 }
                 ("POST", "/v1/ha/leases/cas") => {
                     Ok(Reply::Whole(self.lease_cas_response(who, &req.body).await))
+                }
+                ("GET", "/v1/ha/config") => {
+                    if let Err(resp) = Self::require_ha_admin(who, standing) {
+                        return Ok(Reply::Whole(resp));
+                    }
+                    Ok(Reply::Whole(self.config_list_response().await))
+                }
+                ("GET", p) if p.starts_with("/v1/ha/config/") => {
+                    if let Err(resp) = Self::require_ha_admin(who, standing) {
+                        return Ok(Reply::Whole(resp));
+                    }
+                    let svc = p.strip_prefix("/v1/ha/config/").unwrap_or("");
+                    Ok(Reply::Whole(self.config_get_response(svc).await))
+                }
+                ("PUT", p) if p.starts_with("/v1/ha/config/") => {
+                    if let Err(resp) = Self::require_ha_admin(who, standing) {
+                        return Ok(Reply::Whole(resp));
+                    }
+                    let svc = p.strip_prefix("/v1/ha/config/").unwrap_or("");
+                    Ok(Reply::Whole(self.config_put_response(who, svc, &req.body).await))
                 }
                 ("POST", "/v1/ha/grant") => Ok(Reply::Whole(self.grant(who, &req.body).await)),
                 _ => Ok(Reply::Whole(Response::error(404, "not found"))),
@@ -2004,7 +2260,7 @@ mod tests {
     }
 
     #[test]
-    fn declared_writer_domain_reaches_the_coordinator() {
+    fn declared_writer_service_reaches_the_coordinator() {
         let mut env = env_of(LIVE_UNIT_ENV);
         env.extend(env_of(&[
             ("HANZO_HA_PG_ADDR", "192.0.2.2:5432"),
@@ -2012,16 +2268,16 @@ mod tests {
         ]));
         let cfg = HaConfig::from_sources(&Value::Null, &env);
         assert_eq!(cfg.config_error, None);
-        let lc = cfg.coordinator.expect("pg domain declared");
+        let lc = cfg.coordinator.expect("pg service declared");
         assert_eq!(lc.node_id, "b");
-        assert_eq!(lc.domains[0].addr, "192.0.2.2:5432");
-        assert!(!lc.domains[0].takeover);
+        assert_eq!(lc.services[0].addr, "192.0.2.2:5432");
+        assert!(!lc.services[0].takeover);
 
         assert_eq!(HaConfig::from_sources(&Value::Null, &env_of(LIVE_UNIT_ENV)).coordinator, None);
     }
 
     #[test]
-    fn a_half_declared_domain_or_an_outsider_refuses_ha() {
+    fn a_half_declared_service_or_an_outsider_refuses_ha() {
         let mut env = env_of(LIVE_UNIT_ENV);
         env.insert("HANZO_HA_PG_ADDR".into(), "192.0.2.2:5432".into());
         let err = HaConfig::from_sources(&Value::Null, &env).config_error.unwrap();
@@ -2116,7 +2372,7 @@ mod tests {
             StateLedgerEntry {
                 timestamp_ms: 1_797_026_400_000,
                 node_id: "route-node".into(),
-                domain: "s3".into(),
+                service: "s3".into(),
                 key: "/hanzo/ha/s3/leader".into(),
                 action: "grant".into(),
                 epoch: 1,
@@ -2149,7 +2405,7 @@ mod tests {
         let j_ledger: Value = serde_json::from_slice(&r_ledger.body).unwrap();
         assert_eq!(j_ledger["head"]["height"], 1);
         assert_eq!(j_ledger["blocks"].as_array().unwrap().len(), 1);
-        assert_eq!(j_ledger["blocks"][0]["domain"], "s3");
+        assert_eq!(j_ledger["blocks"][0]["service"], "s3");
         assert_eq!(j_ledger["state_root"], j_ledger["head"]["state_root"]);
 
         // GET /v1/ha/ledger/verify
@@ -2173,10 +2429,10 @@ mod tests {
         assert_eq!(r_state.status, 200);
         let j_state: Value = serde_json::from_slice(&r_state.body).unwrap();
         assert_eq!(j_state["height"], 1);
-        assert_eq!(j_state["domains"]["/hanzo/ha/s3/leader"]["owner"], "route-node");
-        assert_eq!(j_state["domains"]["/hanzo/ha/s3/leader"]["addr"], "192.0.2.10:9000");
+        assert_eq!(j_state["services"]["/hanzo/ha/s3/leader"]["owner"], "route-node");
+        assert_eq!(j_state["services"]["/hanzo/ha/s3/leader"]["addr"], "192.0.2.10:9000");
 
-        // GET /v1/ha/public-state (must scrub addr and internal hostnames)
+        // GET /v1/ha/public-state (must scrub addr and internal hostnames and flatten services)
         let Reply::Whole(r_pub) = ha
             .frame("test", req_get("/v1/ha/public-state"))
             .await
@@ -2188,10 +2444,12 @@ mod tests {
         let pub_text = String::from_utf8(r_pub.body.clone()).unwrap();
         assert!(!pub_text.contains("192.0.2.10"), "addr leaked: {pub_text}");
         assert!(!pub_text.contains("route-node"), "internal hostname leaked: {pub_text}");
+        assert!(!pub_text.contains("\"domains\""), "legacy domains wrapper leaked: {pub_text}");
         let j_pub: Value = serde_json::from_slice(&r_pub.body).unwrap();
         assert_eq!(j_pub["height"], 1);
-        assert_eq!(j_pub["domains"]["s3"]["epoch"], 1);
-        assert!(j_pub["domains"]["s3"]["owner_id"].as_str().unwrap().starts_with("node-"));
+        assert_eq!(j_pub["s3"]["service"], "s3");
+        assert_eq!(j_pub["s3"]["epoch"], 1);
+        assert!(j_pub["s3"]["owner_id"].as_str().unwrap().starts_with("node-"));
 
         ha.stop_embedded().await;
     }
@@ -2253,7 +2511,7 @@ mod tests {
         let j_abs: Value = serde_json::from_slice(&absent.body).unwrap();
         assert_eq!(j_abs["exists"], false);
 
-        // Create lease for data.pubsub -> 200 and records into StateLedger.
+        // Create lease for pubsub -> 200 and records into StateLedger.
         let lease1 = json!({
             "key": "/hanzo/ha/pubsub/leader",
             "node": "pubsub-a",
@@ -2270,7 +2528,7 @@ mod tests {
                     "/v1/ha/leases/create",
                     json!({
                         "key": "/hanzo/ha/pubsub/leader",
-                        "domain": "data.pubsub",
+                        "service": "pubsub",
                         "value": lease1,
                     }),
                 ),
@@ -2294,7 +2552,7 @@ mod tests {
                     "/v1/ha/leases/create",
                     json!({
                         "key": "/hanzo/ha/pubsub/leader",
-                        "domain": "data.pubsub",
+                        "service": "pubsub",
                         "value": lease1,
                     }),
                 ),
@@ -2326,7 +2584,7 @@ mod tests {
                     "/v1/ha/leases/cas",
                     json!({
                         "key": "/hanzo/ha/pubsub/leader",
-                        "domain": "data.pubsub",
+                        "service": "pubsub",
                         "expected_mod_rev": rev1,
                         "value": lease1_renew,
                     }),
@@ -2351,7 +2609,7 @@ mod tests {
                     "/v1/ha/leases/cas",
                     json!({
                         "key": "/hanzo/ha/pubsub/leader",
-                        "domain": "data.pubsub",
+                        "service": "pubsub",
                         "expected_mod_rev": rev1,
                         "value": lease1_renew,
                     }),
@@ -2381,7 +2639,7 @@ mod tests {
                     "/v1/ha/leases/cas",
                     json!({
                         "key": "/hanzo/ha/pubsub/leader",
-                        "domain": "data.pubsub",
+                        "service": "pubsub",
                         "expected_mod_rev": rev2,
                         "value": lease2,
                     }),
@@ -2405,7 +2663,7 @@ mod tests {
                     "/v1/ha/leases/cas",
                     json!({
                         "key": "/hanzo/ha/pubsub/leader",
-                        "domain": "data.pubsub",
+                        "service": "pubsub",
                         "expected_mod_rev": rev3,
                         "value": lease1_renew,
                     }),
@@ -2418,7 +2676,7 @@ mod tests {
         };
         assert_eq!(reg.status, 409);
 
-        // S3 /state companion key works via CAS without polluting StateLedger domains.
+        // S3 /state companion key works via CAS without polluting StateLedger services.
         let Reply::Whole(st_c) = ha
             .frame(
                 "ha/lease-client",
@@ -2426,7 +2684,7 @@ mod tests {
                     "/v1/ha/leases/create",
                     json!({
                         "key": "/hanzo/ha/s3/master/state",
-                        "domain": "data.s3",
+                        "service": "s3",
                         "value": { "epoch": 5, "writer": "s3-0", "max_volume_id": 42 },
                     }),
                 ),
@@ -2438,7 +2696,7 @@ mod tests {
         };
         assert_eq!(st_c.status, 200);
 
-        // Public state reflects pubsub at epoch 2 with ledger height 2 (not polluted by renewal or /state).
+        // Public state reflects pubsub flat at top level with ledger height 2 (not polluted by renewal or /state).
         let Reply::Whole(r_pub) = ha
             .frame("test", req_get("/v1/ha/public-state"))
             .await
@@ -2449,14 +2707,211 @@ mod tests {
         assert_eq!(r_pub.status, 200);
         let j_pub: Value = serde_json::from_slice(&r_pub.body).unwrap();
         assert_eq!(j_pub["height"], 2);
-        assert_eq!(j_pub["domains"]["pubsub"]["epoch"], 2);
-        assert!(j_pub["domains"].get("s3").is_none());
+        assert_eq!(j_pub["pubsub"]["service"], "pubsub");
+        assert_eq!(j_pub["pubsub"]["epoch"], 2);
+        assert!(j_pub.get("s3").is_none());
+        assert!(j_pub.get("domains").is_none());
 
         ha.stop_embedded().await;
     }
 
     #[tokio::test]
-    async fn grant_without_a_declared_domain_is_refused() {
+    async fn ha_config_api_enforces_auth_persists_and_hot_applies() {
+        use crate::auth::Principal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let grpc_addr = l1.local_addr().unwrap().to_string();
+        drop(l1);
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let metrics_addr = l2.local_addr().unwrap().to_string();
+        drop(l2);
+
+        let mut env = HashMap::new();
+        env.insert("HANZO_HA_NODE_ID".into(), "cfg-node".into());
+        env.insert("HANZO_HA_KV_ADDR".into(), "192.0.2.10:6380".into());
+        let mut cfg = HaConfig::from_sources(&Value::Null, &env);
+        cfg.listen_addr = grpc_addr.clone();
+        cfg.metrics_addr = metrics_addr.clone();
+        cfg.data_dir = dir.path().join("ha");
+        cfg.sync_writes = Some(false);
+        let ha = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg.clone());
+        ha.ensure_running().await.unwrap();
+
+        let mk_req = |method: &str, target: &str, val: Option<Value>| Request {
+            method: method.into(),
+            target: target.into(),
+            headers: vec![],
+            body: val.map(|v| serde_json::to_vec(&v).unwrap()).unwrap_or_default(),
+        };
+
+        // 1. Unauthenticated open standing is rejected (401).
+        let Reply::Whole(unauth) = ha
+            .frame_for("", Standing::Open, mk_req("GET", "/v1/ha/config", None))
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(unauth.status, 401);
+
+        // 2. Non-SuperAdmin IAM token (owner != "admin") is rejected (403).
+        let non_admin = Principal {
+            owner: "hanzo".into(),
+            name: "alice".into(),
+            sub: "u-1".into(),
+            aud: vec![],
+            azp: String::new(),
+            token_type: "access-token".into(),
+            class: String::new(),
+            scope: String::new(),
+            imp: false,
+            acted: false,
+            orgs: vec![],
+        };
+        let Reply::Whole(forbid) = ha
+            .frame_for(
+                "hanzo/alice",
+                Standing::Token(&non_admin),
+                mk_req(
+                    "PUT",
+                    "/v1/ha/config/kv",
+                    Some(json!({ "takeover": true })),
+                ),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(forbid.status, 403);
+
+        // 3. SuperAdmin IAM token (owner == "admin") reads initial active coordinator defaults.
+        let super_admin = Principal {
+            owner: "admin".into(),
+            name: "ops".into(),
+            sub: "u-0".into(),
+            aud: vec![],
+            azp: String::new(),
+            token_type: "access-token".into(),
+            class: String::new(),
+            scope: String::new(),
+            imp: false,
+            acted: false,
+            orgs: vec![],
+        };
+        let Reply::Whole(list0) = ha
+            .frame_for(
+                "admin/ops",
+                Standing::Token(&super_admin),
+                mk_req("GET", "/v1/ha/config", None),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(list0.status, 200);
+        let j_list0: Value = serde_json::from_slice(&list0.body).unwrap();
+        assert_eq!(j_list0["services"]["kv"]["enabled"], true);
+        assert_eq!(j_list0["services"]["kv"]["takeover"], false);
+
+        // 4. Reserved `ha` metadata field name is rejected (400).
+        let Reply::Whole(bad_svc) = ha
+            .frame_for(
+                "admin/ops",
+                Standing::Token(&super_admin),
+                mk_req("PUT", "/v1/ha/config/height", Some(json!({ "takeover": true }))),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(bad_svc.status, 400);
+
+        // 5. Invalid TTL is rejected (400).
+        let Reply::Whole(bad_ttl) = ha
+            .frame_for(
+                "admin/ops",
+                Standing::Token(&super_admin),
+                mk_req("PUT", "/v1/ha/config/kv", Some(json!({ "lease_ttl_ms": 500 }))),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(bad_ttl.status, 400);
+
+        // 6. PUT /v1/ha/config/kv via SuperAdmin persists to Quasar and hot-applies to LeaseCoordinator.
+        let Reply::Whole(put_kv) = ha
+            .frame_for(
+                "admin/ops",
+                Standing::Token(&super_admin),
+                mk_req(
+                    "PUT",
+                    "/v1/ha/config/kv",
+                    Some(json!({
+                        "enabled": true,
+                        "takeover": true,
+                        "lease_ttl_ms": 15000,
+                        "renew_interval_ms": 4000,
+                        "fencing": true,
+                    })),
+                ),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(put_kv.status, 200);
+        let j_put: Value = serde_json::from_slice(&put_kv.body).unwrap();
+        assert_eq!(j_put["service"], "kv");
+        assert_eq!(j_put["takeover"], true);
+        assert_eq!(j_put["lease_ttl_ms"], 15000);
+        assert_eq!(j_put["renew_interval_ms"], 4000);
+        assert_eq!(j_put["updated_by"], "admin/ops");
+
+        // Verify hot-applied onto live coordinator elector immediately (no restart).
+        let coord = ha.coord_ref.lock().unwrap().clone().unwrap();
+        let active = coord.active_policies();
+        assert_eq!(active[0].takeover, true);
+        assert_eq!(active[0].lease_ttl_ms, 15000);
+
+        // 7. Lease token client (`who == "ha/lease-client"`) can read GET /v1/ha/config & /v1/ha/config/kv.
+        let Reply::Whole(get_kv) = ha
+            .frame_for(
+                "ha/lease-client",
+                Standing::Open,
+                mk_req("GET", "/v1/ha/config/kv", None),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(get_kv.status, 200);
+        let j_get: Value = serde_json::from_slice(&get_kv.body).unwrap();
+        assert_eq!(j_get["takeover"], true);
+        assert_eq!(j_get["lease_ttl_ms"], 15000);
+
+        ha.stop_embedded().await;
+
+        // 8. Restart hanzod on same Quasar data_dir: persisted policy reloads at boot!
+        let ha2 = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg);
+        ha2.ensure_running().await.unwrap();
+        let coord2 = ha2.coord_ref.lock().unwrap().clone().unwrap();
+        let active2 = coord2.active_policies();
+        assert_eq!(active2[0].takeover, true);
+        assert_eq!(active2[0].lease_ttl_ms, 15000);
+        assert_eq!(active2[0].renew_interval_ms, 4000);
+        ha2.stop_embedded().await;
+    }
+
+    #[tokio::test]
+    async fn grant_without_a_declared_service_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = HaConfig::from_sources(&Value::Null, &env_of(LIVE_UNIT_ENV));
         let ha = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg);
@@ -2464,7 +2919,7 @@ mod tests {
             method: "POST".into(),
             target: "/v1/ha/grant".into(),
             headers: vec![],
-            body: br#"{"domain":"pg"}"#.to_vec(),
+            body: br#"{"service":"pg"}"#.to_vec(),
         };
         let Reply::Whole(resp) = ha.frame("test/operator", req).await.unwrap() else {
             panic!("expected a whole reply");
@@ -2505,8 +2960,8 @@ mod tests {
         env.insert("HANZO_HA_KV_ADDR".into(), "127.0.0.1:1".into());
         let (ok, report) = HaConfig::preflight(&Value::Null, &env).await;
         assert!(ok, "{report}");
-        assert_eq!(report["writer_domains"][0]["domain"], "kv");
-        assert_eq!(report["writer_domains"][0]["local_writer"], "unreachable");
+        assert_eq!(report["writer_services"][0]["service"], "kv");
+        assert_eq!(report["writer_services"][0]["local_writer"], "unreachable");
     }
 
     #[tokio::test]

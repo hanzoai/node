@@ -17,7 +17,7 @@
 //!   that has not heard one for that long fences itself, so a primary cut off
 //!   from the quorum cannot outlive the lease it was granted.
 //!
-//! Every call is idempotent and carries `{domain, epoch, holder, key}`. The
+//! Every call is idempotent and carries `{service, epoch, holder, key}`. The
 //! bearer token is read from a file on each call so it never sits in argv or
 //! the environment.
 
@@ -35,12 +35,12 @@ pub struct Hook {
     pub token_file: PathBuf,
 }
 
-/// Hooks and members for the domains that promote automatically.
+/// Hooks and members for the services that promote automatically.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Promotion {
     /// The quorum's member ids.
     pub members: Vec<String>,
-    /// Hook per domain name (`pg`, `kv`, ...).
+    /// Hook per service name (`pg`, `kv`, ...).
     pub hooks: std::collections::BTreeMap<String, Hook>,
 }
 
@@ -72,7 +72,7 @@ impl std::fmt::Display for HookError {
 
 #[derive(Serialize)]
 struct Call<'a> {
-    domain: &'a str,
+    service: &'a str,
     epoch: u64,
     holder: &'a str,
     key: &'a str,
@@ -140,7 +140,7 @@ impl Hook {
     async fn call(
         &self,
         path: &'static str,
-        domain: &str,
+        service: &str,
         epoch: u64,
         holder: &str,
         key: &str,
@@ -148,29 +148,29 @@ impl Hook {
         ttl_ms: Option<u64>,
         timeout: Duration,
     ) -> Result<(), HookError> {
-        let body = serde_json::to_string(&Call { domain, epoch, holder, key, follow, ttl_ms })
+        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms })
             .map_err(|e| HookError::Failed(e.to_string()))?;
         self.request("POST", path, Some(body), timeout).await.map(|_| ())
     }
 
-    pub async fn promote(&self, domain: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
-        self.call("/promote", domain, epoch, holder, key, None, None, HOOK_TRANSITION_TIMEOUT).await
+    pub async fn promote(&self, service: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
+        self.call("/promote", service, epoch, holder, key, None, None, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn demote(
         &self,
-        domain: &str,
+        service: &str,
         epoch: u64,
         holder: &str,
         key: &str,
         follow: Option<&str>,
     ) -> Result<(), HookError> {
-        self.call("/demote", domain, epoch, holder, key, follow, None, HOOK_TRANSITION_TIMEOUT).await
+        self.call("/demote", service, epoch, holder, key, follow, None, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn keepalive(
         &self,
-        domain: &str,
+        service: &str,
         epoch: u64,
         holder: &str,
         key: &str,
@@ -178,7 +178,7 @@ impl Hook {
     ) -> Result<(), HookError> {
         self.call(
             "/keepalive",
-            domain,
+            service,
             epoch,
             holder,
             key,
