@@ -339,6 +339,25 @@ async fn a_line_that_is_not_the_generations_is_not_returned() {
 }
 
 #[tokio::test]
+async fn a_line_for_another_record_than_the_replys_is_not_returned() {
+    let m = Tamper(Stub::new().await, |l| l["record"] = json!(hex32(0xee)));
+
+    let out = run(&m, &engine_job(vec![item(1)]), QUICK).await.unwrap();
+
+    assert!(out["samples"][0]["attest"].is_null());
+    assert_eq!(out["samples"][0]["error"], "the ledger line is not this generation's");
+}
+
+#[tokio::test]
+async fn a_line_that_names_another_checkpoint_than_the_pin_fails_the_job_and_signs_nothing() {
+    let m = Tamper(Stub::new().await, |l| l["base_model_sha256"] = json!(hex32(0x55)));
+
+    let err = run(&m, &engine_job(vec![item(1), item(2)]), QUICK).await.unwrap_err();
+
+    assert!(err.starts_with("IdentityMismatch"), "{err}");
+}
+
+#[tokio::test]
 async fn a_route_that_is_not_the_engine_is_not_served_and_nothing_runs() {
     let m = Stub::new().await;
     let mut other = provider_job(vec![item(1), item(2)]);
