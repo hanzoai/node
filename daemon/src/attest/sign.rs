@@ -14,19 +14,20 @@
 //!
 //! `M = "hanzo/attest/line/v1" || 0x00 || the nine digests as their raw bytes, in that order ||
 //! signer`, fixed length (345 bytes for a 36-byte id), so no separator is needed. `sig` is the
-//! Ed25519 signature over `M`, unpadded base64url. `alg` names the scheme, so a later registry
-//! key of another kind changes its value and not the shape. The vector in
-//! `testdata/line_v1.json` is the spec's worked example.
+//! ML-DSA-65 signature over `M` (FIPS 204, pure, empty context, deterministic: 3309 bytes),
+//! unpadded base64url, made with the node key `machine::KeyPair::sign` holds and the registry
+//! holds the public half of (1952 bytes). `alg` is exactly `ml-dsa-65`; no other value is ever
+//! written. The vector in `testdata/line_v1.json` is the spec's worked example.
 
 use super::{digest, Hash};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use crate::machine::{self, KeyPair};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub const ALG: &str = "ed25519";
+pub const ALG: &str = "ml-dsa-65";
 const LINE_TAG: &[u8] = b"hanzo/attest/line/v1";
 
 /// The nine digests a signature covers, in the order `M` takes them.
@@ -105,7 +106,7 @@ fn is_device_id(id: &str) -> bool {
 /// This host's device key and the id the registry issued for it.
 pub struct Signer {
     id: String,
-    key: Ed25519KeyPair,
+    key: KeyPair,
 }
 
 impl std::fmt::Debug for Signer {
@@ -115,7 +116,7 @@ impl std::fmt::Debug for Signer {
 }
 
 impl Signer {
-    pub fn new(id: String, key: Ed25519KeyPair) -> Result<Self, String> {
+    pub fn new(id: String, key: KeyPair) -> Result<Self, String> {
         if !is_device_id(&id) {
             return Err("the device id is not dev_ or src_ and 32 lowercase hex digits".into());
         }
@@ -124,18 +125,18 @@ impl Signer {
 
     /// The key at the machine's key path and the id kept for it in `hanzod.json`.
     pub fn load() -> Result<Self, String> {
-        let key = crate::machine::key_path().ok_or("no config directory for the device key")?;
+        let key = machine::key_path().ok_or("no config directory for the device key")?;
         Self::at(&crate::engine::config_path(), &key)
     }
 
-    /// The key at `key` and the id `settings` holds for it. The id is good only with the key
-    /// that linked it; a key that was never linked, or was replaced, does not sign. A missing
-    /// key is not made here: a key the registry has never seen proves nothing.
+    /// The ML-DSA-65 key at `key` and the id `settings` holds for it. The id is good only with
+    /// the key that linked it; a key that was never linked, or was replaced (an Ed25519 link
+    /// from an earlier build included), does not sign. A missing key is not made here: a key
+    /// the registry has never seen proves nothing.
     pub fn at(settings: &Path, key: &Path) -> Result<Self, String> {
-        let pkcs8 = std::fs::read(key).map_err(|e| format!("reading the device key {}: {e}", key.display()))?;
-        let pair = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| format!("{} is not an Ed25519 key", key.display()))?;
-        let link = crate::machine::saved(settings).ok_or("this host has no device id from the registry")?;
-        if link.key != crate::machine::fingerprint(&pair) {
+        let pair = machine::read_keypair(key)?;
+        let link = machine::saved(settings).ok_or("this host has no device id from the registry")?;
+        if link.key != machine::fingerprint(&pair) {
             return Err("the device id was issued for a different key than the one on disk".into());
         }
         Self::new(link.id, pair)
@@ -143,7 +144,7 @@ impl Signer {
 
     /// The public half, as the registry holds it.
     pub fn public(&self) -> &[u8] {
-        self.key.public_key().as_ref()
+        self.key.public()
     }
 
     /// `line` as the ledger wrote it with the completion's digest and the signature beside it.
@@ -151,17 +152,17 @@ impl Signer {
     pub fn sign(&self, line: &Value, completion: &str) -> Result<Value, String> {
         let d = Digests::of(line, completion)?;
         let m = message(&d, &self.id);
-        let sig = self.key.sign(&m);
-        UnparsedPublicKey::new(&ED25519, self.public())
-            .verify(&m, sig.as_ref())
-            .map_err(|_| "the signature does not verify under the device key".to_string())?;
+        let sig = self.key.sign(&m)?;
+        if sig.len() != machine::SIGNATURE_LEN || !machine::verify(self.public(), &m, &sig) {
+            return Err("the signature does not verify under the device key".into());
+        }
         let mut out = line.as_object().ok_or("the ledger line is not an object")?.clone();
         for (k, v) in [
             ("completion_sha256", json!(hex::encode(d.completion))),
             ("signer", json!(self.id)),
             ("alg", json!(ALG)),
             ("signed", json!(true)),
-            ("sig", json!(URL_SAFE_NO_PAD.encode(sig.as_ref()))),
+            ("sig", json!(URL_SAFE_NO_PAD.encode(&sig))),
         ] {
             out.insert(k.into(), v);
         }

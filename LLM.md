@@ -302,9 +302,14 @@ the attest path records it. A host with no device key (`Signer::load`: the key a
 
 `attest` (C1, `attest/sign.rs`, golden vector `attest/testdata/line_v1.json`) is the ledger line from
 `x-hanzo-run-record` verbatim (`Attestor::line`, `Ledger::find_recent`, newest 1 MiB) plus `completion_sha256 =
-SHA-256(the completion's UTF-8)`, `signer` (the device id), `alg:"ed25519"`, `signed:true` and `sig`, the unpadded
-base64url Ed25519 signature over `"hanzo/attest/line/v1" 0x00 || raw32 of record, nonce, item_sha256, request_sha256,
-prompt_hash, input_ids_sha256, base_model_sha256, output_ids_sha256, completion_sha256 || signer`. The signed
+SHA-256(the completion's UTF-8)`, `signer` (the device id), `alg:"ml-dsa-65"` (the only value ever written),
+`signed:true` and `sig`, the unpadded base64url ML-DSA-65 signature (FIPS 204, pure, empty context,
+deterministic: 3309 bytes, 4412 characters) of the node key (`machine::KeyPair::sign`, the 1952-byte public half
+is what the registry holds) over `"hanzo/attest/line/v1" 0x00 || raw32 of record, nonce, item_sha256, request_sha256,
+prompt_hash, input_ids_sha256, base_model_sha256, output_ids_sha256, completion_sha256 || signer`. The signer
+refuses a key that is not the ML-DSA-65 seed at `machine::key_path` and the link `hanzod.json` holds for that
+key's fingerprint, so a host linked under an Ed25519 key signs nothing until it links again. Requires
+`feat/pq-node-identity`; relink as a new device. The signed
 `output_ids_sha256` is the engine's own digest that the line already holds: `SHA-256("hanzo/run/output-ids/v1" ||
 each generated id as u32 little-endian || the count as u64 little-endian)`, no 0x00 after the tag, for one pass of
 one choice (`hanzo-engine` `run_record.rs`); a verifier with the ids recomputes it. A sample whose line cannot be

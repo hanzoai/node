@@ -2,20 +2,20 @@ use super::*;
 use crate::attest::{measure, plan_of, request_digests, Attestor, Origin};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use crate::machine::{self, KeyPair};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
 const DEVICE: &str = "dev_0123456789abcdef0123456789abcdef";
-const SEED: &[u8; 32] = b"hanzo-eval-test-seed-not-a-key!!";
+const SEED: [u8; 32] = *b"hanzo-eval-test-seed-not-a-key!!";
 
 fn test_signer() -> Arc<Signer> {
-    Arc::new(Signer::new(DEVICE.into(), Ed25519KeyPair::from_seed_unchecked(SEED).unwrap()).unwrap())
+    Arc::new(Signer::new(DEVICE.into(), KeyPair::from_seed(SEED)).unwrap())
 }
 
 fn public() -> Vec<u8> {
-    Ed25519KeyPair::from_seed_unchecked(SEED).unwrap().public_key().as_ref().to_vec()
+    KeyPair::from_seed(SEED).public().to_vec()
 }
 
 fn hex32(byte: u8) -> String {
@@ -243,7 +243,7 @@ fn verifies(public: &[u8], sample: &Value) -> bool {
         return false;
     };
     m.extend(signer.as_bytes());
-    a["alg"] == "ed25519" && a["signed"] == true && UnparsedPublicKey::new(&ED25519, public).verify(&m, &sig).is_ok()
+    a["alg"] == "ml-dsa-65" && a["signed"] == true && machine::verify(public, &m, &sig)
 }
 
 /// The digests a signature covers, in order.
@@ -282,7 +282,7 @@ async fn the_nonce_header_and_the_exact_body_reach_the_engine_and_the_ledger_lin
     assert_eq!(line["base_model_sha256"], hex32(9));
     assert!(verifies(&public(), s), "the sample verifies under the device's public key: {s}");
     assert_eq!(line["signer"], DEVICE);
-    assert_eq!(line["alg"], "ed25519");
+    assert_eq!(line["alg"], "ml-dsa-65");
     assert_eq!(line["signed"], true);
     assert_eq!(s["served_identity"], engine_identity(), "the reply's identity, as the engine wrote it");
     assert_eq!(out["samples"][1]["served_identity"], engine_identity());
@@ -564,10 +564,10 @@ async fn nothing_but_a_signed_line_is_returned_as_an_attest() {
     let out = run(&m, &engine_job(vec![item(1), item(2), item(3)]), QUICK).await.unwrap();
     for (i, s) in out["samples"].as_array().unwrap().iter().enumerate() {
         let a = &s["attest"];
-        assert_eq!((a["signed"].clone(), a["alg"].clone(), a["signer"].clone()), (json!(true), json!("ed25519"), json!(DEVICE)));
+        assert_eq!((a["signed"].clone(), a["alg"].clone(), a["signer"].clone()), (json!(true), json!("ml-dsa-65"), json!(DEVICE)));
         assert!(verifies(&public(), s), "{s}");
         let sig = URL_SAFE_NO_PAD.decode(a["sig"].as_str().unwrap()).unwrap();
-        assert_eq!(sig.len(), 64);
+        assert_eq!(sig.len(), 3309, "an ML-DSA-65 signature");
         assert!(!a["sig"].as_str().unwrap().contains('='), "unpadded base64url");
 
         assert_eq!(a["output_ids_sha256"], hex32(i as u8 + 1).as_str(), "the engine's own digest, as the line wrote it");
@@ -603,8 +603,11 @@ async fn changing_any_signed_digest_the_signer_or_the_completion_breaks_the_samp
     let mut other = s.clone();
     other["attest"]["completion_sha256"] = json!(hex::encode(Sha256::digest(b"answer 2")));
     assert!(!verifies(&public(), &other), "a digest swapped to match another text does not carry the signature");
-    let stranger = Ed25519KeyPair::from_seed_unchecked(&[4u8; 32]).unwrap();
-    assert!(!verifies(stranger.public_key().as_ref(), s), "another key does not verify it");
+    let stranger = KeyPair::from_seed([4u8; 32]);
+    assert!(!verifies(stranger.public(), s), "another key does not verify it");
+    let mut other = s.clone();
+    other["attest"]["alg"] = json!("ed25519");
+    assert!(!verifies(&public(), &other), "a line that names any other algorithm is not accepted");
 }
 
 #[tokio::test]

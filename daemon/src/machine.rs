@@ -228,6 +228,11 @@ pub fn local_ai(models: &[Value], live: bool) -> Value {
     p
 }
 
+/// The ML-DSA-65 key whose seed is the file at `path`. A missing file is an error, not a new key.
+pub fn read_keypair(path: &Path) -> Result<KeyPair, String> {
+    read_seed(path).map(KeyPair::from_seed)
+}
+
 fn read_seed(path: &Path) -> Result<[u8; SEED_LEN], String> {
     let bytes =
         std::fs::read(path).map_err(|e| format!("reading machine key {}: {e}", path.display()))?;
@@ -245,7 +250,7 @@ fn read_seed(path: &Path) -> Result<[u8; SEED_LEN], String> {
 /// racing to make it end up with one key.
 pub fn load_or_create_keypair(path: &Path) -> Result<KeyPair, String> {
     if path.is_file() {
-        return read_seed(path).map(KeyPair::from_seed);
+        return read_keypair(path);
     }
     let mut seed = [0u8; SEED_LEN];
     SystemRandom::new()
@@ -265,9 +270,7 @@ pub fn load_or_create_keypair(path: &Path) -> Result<KeyPair, String> {
             }
             Ok(KeyPair::from_seed(seed))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            read_seed(path).map(KeyPair::from_seed)
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_keypair(path),
         Err(e) => Err(format!("writing {}: {e}", path.display())),
     }
 }
