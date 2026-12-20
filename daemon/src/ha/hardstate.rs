@@ -49,11 +49,34 @@ fn corrupt(why: &str) -> io::Error {
     )
 }
 
-/// True when a failed write is a storage fault: the disk refused it. Running
-/// short of descriptors or memory, an interrupted call, and a store that has
-/// been closed say nothing about the disk; the write is refused and may be
-/// tried again, and the member does not give up its place over them.
-pub(crate) fn is_storage_fault(e: &io::Error) -> bool {
+/// What a failed write says about the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// The disk is out of room, or the log database stopped itself after a
+    /// failed write. The member stands down and rejoins once the log reopens
+    /// with every acknowledged entry in it and a probe write fits.
+    Full,
+    /// The disk refused the write for another reason. Only a restart clears it.
+    Broken,
+}
+
+/// The log database refuses every write once one of its own writes has failed.
+#[derive(Debug)]
+pub(crate) struct DbStopped;
+
+impl std::fmt::Display for DbStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("quasar zapdb: stopped after a failed write")
+    }
+}
+
+impl std::error::Error for DbStopped {}
+
+/// Classifies a failed write. Running short of descriptors or memory, an
+/// interrupted call, and a store that has been closed say nothing about the
+/// disk: the write is refused and may be tried again, and the member does not
+/// give up its place over them.
+pub(crate) fn fault_of(e: &io::Error) -> Option<Fault> {
     if matches!(
         e.kind(),
         io::ErrorKind::Interrupted
@@ -62,13 +85,44 @@ pub(crate) fn is_storage_fault(e: &io::Error) -> bool {
             | io::ErrorKind::OutOfMemory
             | io::ErrorKind::BrokenPipe
     ) {
-        return false;
+        return None;
     }
-    !matches!(
-        e.raw_os_error(),
-        Some(code) if code == libc::EMFILE || code == libc::ENFILE || code == libc::ENOMEM
-            || code == libc::EINTR || code == libc::EAGAIN
-    )
+    if e.get_ref().is_some_and(|inner| inner.is::<DbStopped>()) {
+        return Some(Fault::Full);
+    }
+    match e.raw_os_error() {
+        Some(code)
+            if code == libc::EMFILE
+                || code == libc::ENFILE
+                || code == libc::ENOMEM
+                || code == libc::EINTR
+                || code == libc::EAGAIN =>
+        {
+            None
+        }
+        Some(code) if code == libc::ENOSPC || code == libc::EDQUOT => Some(Fault::Full),
+        _ => Some(Fault::Broken),
+    }
+}
+
+const PROBE_FILE: &str = "quasar.probe";
+const PROBE_BYTES: usize = 1 << 20;
+
+/// Succeeds only when `dir` takes a durable write of a mebibyte: the room a
+/// member needs before it promises or acknowledges anything again.
+pub(crate) fn room(dir: &Path) -> io::Result<()> {
+    let path = dir.join(PROBE_FILE);
+    let wrote = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
+        f.write_all(&vec![0u8; PROBE_BYTES])?;
+        f.sync_all()
+    })();
+    let _ = fs::remove_file(&path);
+    wrote
 }
 
 /// Reads `dir/quasar.state`. `None` means the file does not exist: a data
@@ -222,10 +276,44 @@ mod tests {
 
     #[test]
     fn running_out_of_descriptors_is_not_a_storage_fault() {
-        assert!(!is_storage_fault(&io::Error::from_raw_os_error(libc::EMFILE)));
-        assert!(!is_storage_fault(&io::Error::from_raw_os_error(libc::ENFILE)));
-        assert!(!is_storage_fault(&io::Error::new(io::ErrorKind::BrokenPipe, "closed")));
-        assert!(is_storage_fault(&io::Error::from_raw_os_error(libc::ENOSPC)));
-        assert!(is_storage_fault(&io::Error::from_raw_os_error(libc::EIO)));
+        assert_eq!(fault_of(&io::Error::from_raw_os_error(libc::EMFILE)), None);
+        assert_eq!(fault_of(&io::Error::from_raw_os_error(libc::ENFILE)), None);
+        assert_eq!(
+            fault_of(&io::Error::new(io::ErrorKind::BrokenPipe, "closed")),
+            None
+        );
+        assert_eq!(
+            fault_of(&io::Error::from_raw_os_error(libc::EIO)),
+            Some(Fault::Broken)
+        );
+    }
+
+    #[test]
+    fn a_full_disk_and_a_stopped_database_are_recoverable_and_the_rest_are_not() {
+        assert_eq!(
+            fault_of(&io::Error::from_raw_os_error(libc::ENOSPC)),
+            Some(Fault::Full)
+        );
+        assert_eq!(
+            fault_of(&io::Error::from_raw_os_error(libc::EDQUOT)),
+            Some(Fault::Full)
+        );
+        assert_eq!(fault_of(&io::Error::other(DbStopped)), Some(Fault::Full));
+        assert_eq!(
+            fault_of(&io::Error::other("zapdb: something else")),
+            Some(Fault::Broken)
+        );
+        assert_eq!(
+            fault_of(&io::Error::new(io::ErrorKind::InvalidData, "torn")),
+            Some(Fault::Broken)
+        );
+    }
+
+    #[test]
+    fn a_probe_write_fits_a_directory_with_room_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        room(dir.path()).unwrap();
+        assert!(!dir.path().join(PROBE_FILE).exists());
+        assert!(room(&dir.path().join("missing")).is_err());
     }
 }

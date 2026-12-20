@@ -301,10 +301,23 @@ A member acknowledges nothing it has not first made durable.
 - **A failed write is not repeated under its term.** After any replicate that fails or is unknown the writer
   forgets its synced term; the next write probes, catches up from the best peer and claims a new term, so a
   revision is never written again under a term in which a replica may already hold a different entry.
-- **A member whose storage failed halts.** A failed write of the term file, the BFT term or the log
-  (`MvccStore::failed`) sets `halted` until restart. A halted member sends no heartbeat, answers no peer
-  frame as a member (a forwarded write is handed back as no leader), reports no quorum and no writer, and
-  refuses reads and writes; the lowest live id among the others becomes the writer.
+- **A member whose storage failed stands down.** A failed write of the term file, the BFT term or the log
+  (`MvccStore::fault`) takes the member out of service: it sends no heartbeat, answers no peer frame as a
+  member (a forwarded write is handed back as no leader), reports no quorum and no writer, and refuses reads
+  and writes; the lowest live id among the others becomes the writer. Two kinds of fault differ in how they
+  end (`hardstate::fault_of`). A disk out of room (`ENOSPC`, `EDQUOT`), or a log database that stopped
+  itself after a failed write, is `Fault::Full`: the heartbeat loop calls `recover` each tick, which writes a
+  mebibyte probe file, reopens the log, rebuilds the index from it exactly as a restart would, and clears
+  the stand-down only if the reopened log holds every entry the member acknowledged (revision at or above
+  its own, same last term); otherwise the store is broken. A majority out of room rejoins with no restart
+  once space frees. Every other refusal (`EIO`, a corrupt log, a panic under the commit lock, a failed
+  BFT journal) is `Fault::Broken` and ends only with a restart. A `Broken` fault is never downgraded.
+- **A key the log database cannot hold never reaches it.** Keys are 1 to 65535 bytes (`store::key_fits`).
+  The writer refuses another key at `prepare_*`; every inbound append, snapshot push, BFT vote request,
+  certified commit and pulled sync is checked before the term is promised and before the commit lock is
+  taken; `commit_records` and `install_snapshot` check again before the lock; the log database's own
+  entry points return an error rather than reach its assertion. A panic under the commit lock poisons it,
+  which marks the store `Broken` and stands the member down.
 - **A batch is acknowledged only at the revision it was prepared on.** `commit_own` takes `sync_mu` and
   commits the writer's own batch only while the store still ends at the revision the batch was prepared on.
   A rival append that passed its claim check first finishes under `sync_mu`; the writer then holds that
@@ -319,7 +332,9 @@ A member acknowledges nothing it has not first made durable.
   `write_mu` takes every queued write (up to `GROUP_MAX`) and commits them together, so a burst costs one
   quorum round and one fsync per member. An idle writer commits at once. `MvccStore::prepare_group` lets each
   write see the ones before it and fail alone, without consuming a revision. A write is answered only by the
-  batch that took it; a caller that goes away before then takes its slot back (`Queued`), so a write nobody
+  batch that took it, and only when that batch committed: when replication fails every caller in the
+  batch gets the error, including writes that changed nothing, because each answer was computed against
+  the state the batch would have made; a caller that goes away before then takes its slot back (`Queued`), so a write nobody
   waits for is never applied. A batch abandoned part-way answers `OutcomeUnknown`. Under BFT a batch holds one
   write: a certified batch is voted once at its height and a retry at that height must be the same statement.
 - **A writer that takes no write is passed over.** A write handed to a member (`forward_write`) that it

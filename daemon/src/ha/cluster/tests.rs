@@ -1426,3 +1426,302 @@ async fn a_tail_is_supported_only_when_a_majority_holds_it() {
     drop(st);
     StorageBackend::stop(&b).await;
 }
+
+// ── A batch that did not commit answers nobody ───────────────────────────────
+
+#[tokio::test]
+async fn a_batch_that_did_not_commit_answers_no_caller_from_its_own_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
+    c.rpc_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(hello("n1", &s1)).await;
+    b.store.commit_records(&[tail(1, 1, "/k", "old")]).unwrap();
+
+    let (k, fresh) = ("/k".to_string(), "/fresh".to_string());
+    let ops = vec![
+        GroupOp::Update { key: k.clone(), value: b"new".to_vec(), revision: 1, lease: 0 },
+        GroupOp::Create { key: fresh.clone(), value: b"a".to_vec(), lease: 0 },
+        // Answered from the batch's own state: the key exists only in it.
+        GroupOp::Create { key: fresh.clone(), value: b"b".to_vec(), lease: 0 },
+        // Answered from the batch's own state: the key's revision moved in it.
+        GroupOp::Update { key: k.clone(), value: b"late".to_vec(), revision: 1, lease: 0 },
+        // Changes nothing, so it needs no quorum of its own.
+        GroupOp::Delete { key: "/absent".into(), revision: 0 },
+    ];
+    let mut slots = Vec::new();
+    let mut answers = Vec::new();
+    for (id, op) in ops.into_iter().enumerate() {
+        let (tx, rx) = oneshot::channel();
+        slots.push(GroupSlot { id: id as u64, op, tx });
+        answers.push(rx);
+    }
+    b.commit_group(slots).await;
+    for (i, rx) in answers.into_iter().enumerate() {
+        let got = rx.await.unwrap();
+        assert!(got.is_err(), "write {i} was answered {got:?} by a batch that never committed");
+    }
+    assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"old"[..]));
+    assert_eq!(value_of(&b, "/fresh"), None);
+    assert_eq!(b.store.current_revision(), 1);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_batch_that_had_nothing_to_commit_still_answers_each_write_on_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
+    c.rpc_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(hello("n1", &s1)).await;
+    b.store.commit_records(&[tail(1, 1, "/k", "old")]).unwrap();
+
+    let ops = vec![
+        GroupOp::Create { key: "/k".into(), value: b"x".to_vec(), lease: 0 },
+        GroupOp::Delete { key: "/absent".into(), revision: 0 },
+    ];
+    let mut slots = Vec::new();
+    let mut answers = Vec::new();
+    for (id, op) in ops.into_iter().enumerate() {
+        let (tx, rx) = oneshot::channel();
+        slots.push(GroupSlot { id: id as u64, op, tx });
+        answers.push(rx);
+    }
+    b.commit_group(slots).await;
+    let mut got = Vec::new();
+    for rx in answers {
+        got.push(rx.await.unwrap());
+    }
+    assert!(matches!(got[0], Err(BackendError::KeyExists)), "{:?}", got[0]);
+    assert!(matches!(got[1], Ok(GroupOut::Changed(1, None, false))), "{:?}", got[1]);
+    StorageBackend::stop(&b).await;
+}
+
+// ── A key the log cannot hold ────────────────────────────────────────────────
+
+fn keyed(key: &str) -> WalRecord {
+    tail(5, 1, key, "v")
+}
+
+#[tokio::test]
+async fn an_append_with_a_key_the_log_cannot_hold_is_refused_before_the_term_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    let long = "k".repeat(crate::ha::store::MAX_KEY_LEN + 1);
+    for bad in ["", long.as_str()] {
+        let r = append(&b, "n1", 5, vec![keyed(bad)]).await;
+        assert!(!r.ok && !r.need_sync && !r.stale_term, "{r:?}");
+        assert!(r.err_msg.contains("key"), "{r:?}");
+    }
+    assert_eq!(b.state.read().unwrap().term, 0, "a refused frame moved the term");
+    assert_eq!(promised(dir.path()).0, 0, "a refused frame promised a term");
+    assert!(!b.halted());
+    // The longest key the database holds is taken, and the member goes on.
+    let longest = "k".repeat(crate::ha::store::MAX_KEY_LEN);
+    let r = append(&b, "n1", 5, vec![keyed(&longest)]).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(b.store.current_revision(), 1);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_pushed_snapshot_with_a_key_the_log_cannot_hold_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    b.store.commit_records(&[tail(1, 1, "/a", "1")]).unwrap();
+    let mut floor = snapshot_of(5, vec![tail(5, 2, "/b", "2")]);
+    floor.compact_revision = 2;
+    floor.floor_entries = vec![tail(5, 1, "", "x")];
+    let frame = b.handle_install_snapshot(&encode_snapshot_payload(&floor)).await;
+    let r = decode_append_resp(&frame.payload).unwrap();
+    assert!(!r.ok && r.err_msg.contains("key"), "{r:?}");
+    assert_eq!(b.state.read().unwrap().term, 0);
+    assert!(!b.halted() && !b.store.failed());
+    assert_eq!(b.store.current_revision(), 1);
+    // The commit lock was never taken: the next append commits.
+    let r = append(&b, "n1", 5, vec![tail(5, 2, "/c", "3")]).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(b.store.current_revision(), 2);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_client_write_with_a_key_the_log_cannot_hold_is_refused_at_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
+    c.rpc_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(hello("n1", &s1)).await;
+    let long = "k".repeat(crate::ha::store::MAX_KEY_LEN + 1);
+    for bad in ["", long.as_str()] {
+        let r = b.create(bad, b"v".to_vec(), 0).await;
+        assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+    }
+    assert_eq!(b.store.current_revision(), 0);
+    assert!(!b.halted());
+    StorageBackend::stop(&b).await;
+}
+
+// ── A disk that runs out of room ─────────────────────────────────────────────
+
+fn enospc() -> io::Error {
+    io::Error::from_raw_os_error(libc::ENOSPC)
+}
+
+async fn stood_down_until_released(b: &Arc<QuasarBackend>) {
+    for _ in 0..100 {
+        if !b.halted() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the member never rejoined");
+}
+
+#[tokio::test]
+async fn a_member_that_ran_out_of_room_stands_down_and_rejoins_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    let r = append(&b, "n1", 5, vec![tail(5, 1, "/a", "1")]).await;
+    assert!(r.ok, "{r:?}");
+
+    // The recovery waits behind the promise lock, so the stood-down member can
+    // be looked at while it is down.
+    let held = b.promise_mu.lock().await;
+    b.store.log_failed(&enospc());
+    assert!(b.halted());
+    let (quorum, writer, _, _, _) = b.cluster_role();
+    assert!(!quorum && writer.is_empty(), "a member out of room kept its role");
+    let hb = ZapFrame {
+        msg_type: MSG_HEARTBEAT_REQ,
+        flags: 0,
+        req_id: 1,
+        payload: encode_heartbeat(&hello("n1", "127.0.0.1:1")),
+    };
+    assert_ne!(b.handle_frame(hb).await.msg_type, MSG_HEARTBEAT_RESP);
+    drop(held);
+
+    stood_down_until_released(&b).await;
+    assert!(!b.store.failed());
+    assert_eq!(value_of(&b, "/a").as_deref(), Some(&b"1"[..]), "recovery lost an entry");
+    let r = append(&b, "n1", 5, vec![tail(5, 2, "/b", "2")]).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(b.store.current_revision(), 2);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_promise_the_disk_had_no_room_for_stands_the_member_down_and_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    let held = b.promise_mu.lock().await;
+    b.storage_failed(&enospc(), "persist term 7");
+    assert!(b.halted());
+    assert!(!b.halted.load(Ordering::Acquire), "running out of room is not a halt");
+    drop(held);
+    stood_down_until_released(&b).await;
+    assert!(b.state.read().unwrap().writer_synced_term == 0, "a rejoined member kept a stale claim");
+    let r = append(&b, "n1", 7, vec![]).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(promised(dir.path()).0, 7);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_member_whose_disk_is_broken_does_not_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    b.store.log_failed(&io::Error::from_raw_os_error(libc::EIO));
+    assert!(b.halted());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(b.halted(), "a member whose disk failed rejoined on its own");
+    assert!(b.halted.load(Ordering::Acquire));
+    StorageBackend::stop(&b).await;
+}
+
+/// Three members on real sockets, a majority of them out of room at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_majority_out_of_room_rejoins_and_takes_writes_again_without_a_restart() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let listen: Vec<String> = (0..3)
+        .map(|_| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        })
+        .collect();
+    let mut nodes = Vec::new();
+    for i in 0..3 {
+        let mut c = cfg(dirs[i].path(), &format!("n{i}"));
+        c.listen_addr = listen[i].clone();
+        c.peers = (0..3).map(|j| peer(&format!("n{j}"), &listen[j])).collect();
+        c.heartbeat_interval = Duration::from_millis(80);
+        c.lease_timeout = Duration::from_millis(600);
+        c.rpc_timeout = Duration::from_millis(800);
+        nodes.push(QuasarBackend::open(c).await.unwrap());
+    }
+    let write = |nodes: &Vec<Arc<QuasarBackend>>, key: String| {
+        let nodes = nodes.clone();
+        async move {
+            for _ in 0..150 {
+                for n in &nodes {
+                    let put = n.create(&key, b"v".to_vec(), 0);
+                    if matches!(tokio::time::timeout(Duration::from_secs(3), put).await, Ok(Ok(_))) {
+                        return true;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        }
+    };
+    assert!(write(&nodes, "/before".into()).await, "the cluster never took a first write");
+
+    let held: Vec<_> = futures_join(nodes.iter().map(|n| n.promise_mu.lock())).await;
+    for n in &nodes {
+        n.store.log_failed(&enospc());
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    for n in &nodes {
+        assert!(n.halted() && !n.status().has_quorum);
+        let r = tokio::time::timeout(Duration::from_secs(2), n.create("/while-full", b"v".to_vec(), 0)).await;
+        assert!(!matches!(r, Ok(Ok(_))), "a member out of room acknowledged a write: {r:?}");
+    }
+    drop(held);
+
+    assert!(write(&nodes, "/after".into()).await, "the cluster never took a write after room returned");
+    for n in &nodes {
+        stood_down_until_released(n).await;
+        let mut seen = false;
+        for _ in 0..100 {
+            if value_of(n, "/after").is_some() {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(seen, "a rejoined member never caught up");
+        assert_eq!(value_of(n, "/before").as_deref(), Some(&b"v"[..]), "a write acknowledged before the stall is gone");
+        assert_eq!(value_of(n, "/while-full"), None);
+    }
+    for n in &nodes {
+        StorageBackend::stop(n).await;
+    }
+}
+
+async fn futures_join<I, F>(it: I) -> Vec<F::Output>
+where
+    I: Iterator<Item = F>,
+    F: std::future::Future,
+{
+    let mut out = Vec::new();
+    for f in it {
+        out.push(f.await);
+    }
+    out
+}
