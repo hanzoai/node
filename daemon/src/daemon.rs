@@ -392,17 +392,57 @@ fn ha_lease_token_matches(bearer: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod test_oidc {
     use base64::Engine as _;
-    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+    use ml_dsa::{MlDsa65, Seed, SigningKey};
+    use ring::rand::{SecureRandom, SystemRandom};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    // Public IETF RFC 8037 Appendix A.1 Ed25519 test vector (not a real secret).
-    const RFC8037_D_B64: &str = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
-    const RFC8037_X_B64: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
-    const KID: &str = "test-ed25519-k1";
+    pub const PQ_KID: &str = "test-ml-dsa-65-k1";
 
+    /// A fresh ML-DSA-65 key: the 32-byte FIPS 204 seed is the private key.
+    pub fn random_seed() -> [u8; 32] {
+        let mut seed = [0u8; 32];
+        SystemRandom::new().fill(&mut seed).unwrap();
+        seed
+    }
+
+    /// The published form of `seed`'s verification key.
+    pub fn public_jwk(kid: &str, seed: &[u8; 32]) -> serde_json::Value {
+        let pk = SigningKey::<MlDsa65>::from_seed(&Seed::from(*seed))
+            .expanded_key()
+            .verifying_key()
+            .encode();
+        serde_json::json!({
+            "kty": "AKP", "alg": "ML-DSA-65", "use": "sig", "kid": kid,
+            "pub": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pk.as_slice()),
+        })
+    }
+
+    /// A compact JWS over `header` and `claims` signed with `seed` under `ctx`. The
+    /// header is signed as given, so a test can sign what a verifier must refuse.
+    pub fn compact(
+        header: &serde_json::Value,
+        claims: &serde_json::Value,
+        seed: &[u8; 32],
+        ctx: &[u8],
+    ) -> String {
+        let b64 = &base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let input = format!(
+            "{}.{}",
+            b64.encode(header.to_string()),
+            b64.encode(claims.to_string())
+        );
+        let sig = SigningKey::<MlDsa65>::from_seed(&Seed::from(*seed))
+            .expanded_key()
+            .sign_deterministic(input.as_bytes(), ctx)
+            .unwrap();
+        format!("{input}.{}", b64.encode(sig.encode().as_slice()))
+    }
+
+    /// An in-process OIDC issuer: discovery and a JWKS publishing one ML-DSA-65 key.
     pub struct MockOidc {
         pub origin: String,
+        pub pq_seed: [u8; 32],
         handle: tokio::task::JoinHandle<()>,
     }
 
@@ -418,6 +458,7 @@ pub(crate) mod test_oidc {
             let addr = listener.local_addr().unwrap();
             let origin = format!("http://{addr}");
             let origin_clone = origin.clone();
+            let pq_seed = random_seed();
             let handle = tokio::spawn(async move {
                 loop {
                     let Ok((mut s, _)) = listener.accept().await else { continue };
@@ -438,22 +479,7 @@ pub(crate) mod test_oidc {
                             })
                             .to_string()
                         } else if path == "/jwks.json" {
-                            serde_json::json!({
-                                "keys": [{
-                                    "kty": "MLDSA",
-                                    "kid": "unrelated",
-                                    "alg": "MLDSA65",
-                                    "use": "sig",
-                                }, {
-                                    "kty": "OKP",
-                                    "crv": "Ed25519",
-                                    "kid": KID,
-                                    "use": "sig",
-                                    "alg": "EdDSA",
-                                    "x": RFC8037_X_B64,
-                                }]
-                            })
-                            .to_string()
+                            serde_json::json!({ "keys": [public_jwk(PQ_KID, &pq_seed)] }).to_string()
                         } else {
                             "{}".to_string()
                         };
@@ -466,7 +492,7 @@ pub(crate) mod test_oidc {
                     });
                 }
             });
-            Self { origin, handle }
+            Self { origin, pq_seed, handle }
         }
 
         pub fn sign(&self, owner: &str, name: &str) -> String {
@@ -475,32 +501,15 @@ pub(crate) mod test_oidc {
 
         /// Sign `claims` with `iss` and a one-hour `exp` added.
         pub fn sign_claims(&self, mut claims: serde_json::Value) -> String {
-            let d = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(RFC8037_D_B64)
-                .unwrap();
-            let x = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(RFC8037_X_B64)
-                .unwrap();
-            let mut pkcs8_v2 = Vec::with_capacity(83);
-            pkcs8_v2.extend_from_slice(&[
-                0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
-                0x04, 0x20,
-            ]);
-            pkcs8_v2.extend_from_slice(&d);
-            pkcs8_v2.extend_from_slice(&[0x81, 0x21, 0x00]);
-            pkcs8_v2.extend_from_slice(&x);
-
-            let key = EncodingKey::from_ed_der(&pkcs8_v2);
-            let mut header = Header::new(Algorithm::EdDSA);
-            header.kid = Some(KID.to_string());
-            let exp = (std::time::SystemTime::now()
+            let exp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_secs()
-                + 3600) as usize;
+                + 3600;
             claims["iss"] = self.origin.clone().into();
             claims["exp"] = exp.into();
-            jsonwebtoken::encode(&header, &claims, &key).unwrap()
+            let header = serde_json::json!({ "alg": "ML-DSA-65", "kid": PQ_KID, "typ": "JWT" });
+            compact(&header, &claims, &self.pq_seed, &[])
         }
     }
 }
