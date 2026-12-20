@@ -253,7 +253,35 @@ Every hanzod Postgres session (the writer probe and the hook's SQL) goes through
 TLS 1.3, ML-KEM-1024 as the only key exchange group, ML-DSA as the only server signature, the server
 verified against the CA the conninfo names and against the host it dials. The conninfo file
 (`HANZO_HA_PG_CONNINFO_FILE`) must carry `sslmode=verify-full` and `sslrootcert=<path>`, the path a
-KMS render writes; anything less, a URI, or a local-socket host is refused and the probe reads
-`Unreachable`. There is no plaintext or classical fallback. A demoted primary does not rejoin by
-itself: `follow` answers 501 and the member stays fenced until its volume is re-seeded from the new
-writer; hanzod runs no `pg_ctl` or `pg_rewind` (the data directory is inside the sql pod).
+KMS render writes. There is no plaintext or classical fallback.
+
+No session is one of two things (`pg_tls::Refusal`). A server that does not answer is `Down`, and the
+probe reads `Unreachable`. A conninfo, a missing CA file, a certificate the CA did not issue or that
+is expired, a name it does not hold, a server that refuses TLS or offers no ML-KEM-1024: that is
+`Misconfigured`, no evidence about the server, and the probe reads `Verdict::Misconfigured`. A
+`Misconfigured` probe never fences an engine and never takes or grants a lease: a holder keeps the
+lease it holds (renewing, outcome `misconfigured`, `authorized` true) because the probe cannot
+judge its writer; a node without the lease does nothing. The reason is in the hanzod log
+(`hanzod ha pg probe misconfigured`). Fix the certificate or the CA; the next probe recovers.
+
+`HANZO_HA_PG_ADDR` is the address standbys dial: an IP and a port (`10.0.0.57:5432`,
+`[2001:db8::1]:5432`), parsed whole; a name or anything else stops hanzod starting. The hook
+parses the follow address the same way before it puts it in `primary_conninfo`.
+
+`HANZO_HA_PG_FOLLOW_CONNINFO` is the walreceiver's `primary_conninfo` template and must verify the
+writer: `sslmode=verify-full`, `sslrootcert=<path>`, `port={port}`, and the writer's IP as either
+`host={host}` (the certificate holds that IP) or a fixed `host=<name>` beside `hostaddr={host}` (the
+certificate holds that name). No other placeholder, no repeated key. A template that does not meet
+this stops the hook building.
+
+A demoted primary does not rejoin by itself: `follow` answers 501 and the member stays fenced until
+its volume is re-seeded from the new writer; hanzod runs no `pg_ctl` or `pg_rewind` (the data
+directory is inside the sql pod). Such a member holds writes the new writer never saw, so it must not
+win the next election. Its demote by another node's lease marks the hook's fence file
+(`reseed_above`, the engine's timeline then); `/position` reports `reseeded: false` until the engine
+is a standby on a later timeline, and the hook refuses `/promote` meanwhile. `/position` also
+carries `timeline` (the newest timeline in `pg_wal`, read with `pg_ls_waldir()`, so the hook's role
+needs it) and `fenced_epoch`. A promote clears the mark. `ha::promoter::eligible` ranks members by
+timeline then position, and a member that is not `reseeded`, does not say, or is a primary fenced
+below the lease epoch never promotes and is not counted as ahead. A hook that does not report
+`reseeded` (an older hanzod) blocks every takeover until it is upgraded.
