@@ -1,0 +1,171 @@
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! Durable promises of one quorum member: the highest term it has joined and the
+//! writer it follows in that term.
+//!
+//! A member acknowledges an append, a snapshot or a certified commit only after
+//! its promise is on stable storage, so a restart can never forget a term it
+//! already fenced. The record is one small file replaced atomically: write a
+//! temporary file, fsync it, rename it over `quasar.state`, fsync the directory.
+//! A reader sees the previous record or the new one, never a torn one.
+//!
+//! Layout: `magic u32 | term u64 | voted_for_len u16 | voted_for | crc32 u32`,
+//! all big endian, the checksum over everything before it.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+
+pub const STATE_FILE: &str = "quasar.state";
+pub(crate) const TMP_FILE: &str = "quasar.state.tmp";
+const MAGIC: u32 = 0x5153_5431; // "QST1"
+const MAX_VOTE_LEN: usize = 255;
+
+/// No term is ever promised, claimed or learned above this: the next-term
+/// arithmetic stays far from overflow.
+pub const MAX_TERM: u64 = 1 << 62;
+
+/// The furthest a peer's term may sit above this member's own. A writer claims
+/// terms one election at a time, so a distance this large is a corrupt or forged
+/// frame; acting on it would carry every member's term to the ceiling.
+pub const MAX_TERM_STEP: u64 = 1 << 32;
+
+/// The highest term a peer may name to a member currently at `cur`.
+pub fn reach(cur: u64) -> u64 {
+    cur.saturating_add(MAX_TERM_STEP).min(MAX_TERM)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HardState {
+    pub term: u64,
+    pub voted_for: String,
+}
+
+fn corrupt(why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("quasar: corrupt {STATE_FILE}: {why}"),
+    )
+}
+
+/// Reads `dir/quasar.state`. `None` means the file does not exist: a data
+/// directory written before terms were persisted. A file that exists but does
+/// not verify is an error; it is never read as an older state.
+pub fn load(dir: &Path) -> io::Result<Option<HardState>> {
+    let raw = match fs::read(dir.join(STATE_FILE)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if raw.len() < 4 + 8 + 2 + 4 {
+        return Err(corrupt("short"));
+    }
+    let (body, sum) = raw.split_at(raw.len() - 4);
+    if crc32fast::hash(body) != u32::from_be_bytes(sum.try_into().unwrap()) {
+        return Err(corrupt("checksum"));
+    }
+    if u32::from_be_bytes(body[0..4].try_into().unwrap()) != MAGIC {
+        return Err(corrupt("magic"));
+    }
+    let term = u64::from_be_bytes(body[4..12].try_into().unwrap());
+    let n = u16::from_be_bytes(body[12..14].try_into().unwrap()) as usize;
+    if body.len() != 14 + n {
+        return Err(corrupt("length"));
+    }
+    let voted_for = String::from_utf8(body[14..].to_vec()).map_err(|_| corrupt("vote"))?;
+    Ok(Some(HardState { term, voted_for }))
+}
+
+/// Replaces `dir/quasar.state` and returns only once the file and its directory
+/// entry are on stable storage.
+pub fn save(dir: &Path, hs: &HardState) -> io::Result<()> {
+    if hs.voted_for.len() > MAX_VOTE_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "quasar: voted_for too long",
+        ));
+    }
+    let mut raw = Vec::with_capacity(20 + hs.voted_for.len());
+    raw.extend_from_slice(&MAGIC.to_be_bytes());
+    raw.extend_from_slice(&hs.term.to_be_bytes());
+    raw.extend_from_slice(&(hs.voted_for.len() as u16).to_be_bytes());
+    raw.extend_from_slice(hs.voted_for.as_bytes());
+    let sum = crc32fast::hash(&raw);
+    raw.extend_from_slice(&sum.to_be_bytes());
+
+    let tmp = dir.join(TMP_FILE);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    f.write_all(&raw)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, dir.join(STATE_FILE))?;
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(dir.path()).unwrap(), None);
+        let a = HardState {
+            term: 7,
+            voted_for: "n1".into(),
+        };
+        save(dir.path(), &a).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), Some(a));
+        let b = HardState {
+            term: 9,
+            voted_for: String::new(),
+        };
+        save(dir.path(), &b).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), Some(b));
+        assert!(!dir.path().join(TMP_FILE).exists());
+    }
+
+    #[test]
+    fn a_damaged_file_is_an_error_never_an_older_state() {
+        let dir = tempfile::tempdir().unwrap();
+        save(
+            dir.path(),
+            &HardState {
+                term: 5,
+                voted_for: "n2".into(),
+            },
+        )
+        .unwrap();
+        let path = dir.path().join(STATE_FILE);
+        let mut raw = fs::read(&path).unwrap();
+        raw[6] ^= 0x01;
+        fs::write(&path, &raw).unwrap();
+        assert_eq!(
+            load(dir.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(&path, b"short").unwrap();
+        assert_eq!(
+            load(dir.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn an_interrupted_save_leaves_the_previous_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = HardState {
+            term: 3,
+            voted_for: "n0".into(),
+        };
+        save(dir.path(), &a).unwrap();
+        // A crash after the temporary file is written and before the rename.
+        fs::write(dir.path().join(TMP_FILE), b"half a record").unwrap();
+        assert_eq!(load(dir.path()).unwrap(), Some(a));
+    }
+}
