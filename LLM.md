@@ -312,16 +312,29 @@ file and returns that one number, and the hook's role holds `EXECUTE` on it and 
 `pg_read_file` reaches `global/1260`, every role's SCRAM verifier, and `server.key`). A role that cannot call
 it, a volume with no label and a label of the old lineage all read `reseeded: false`.
 
-The hook's role is no superuser, and the hook refuses to run as one: every operation reads
-`current_setting('is_superuser')` in its first statement and answers 502 when it is not `off`. The same file,
-run as `psql -1 -v ON_ERROR_STOP=1 -v hook_role=<role> -f provision.sql` (one transaction or nothing; it checks),
-creates the role (NOSUPERUSER, NOREPLICATION, member of `pg_read_all_settings` alone) and grants it `ALTER SYSTEM`
-on `default_transaction_read_only`, `synchronous_standby_names` and `primary_conninfo`, `EXECUTE` on `pg_promote`,
-`pg_reload_conf` and `pg_ls_waldir`, and `EXECUTE` on three SECURITY DEFINER functions it creates:
-`backup_label_timeline()`, `drop_writers()` (ends the client sessions of roles that are not superusers, the hook's
-own role's excepted; a fence needs no more, since a superuser's session cannot get a commit acknowledged against
-`FIRST 1 (hanzo_fenced)`) and `ensure_slot(name)` (a physical slot, a right of REPLICATION the role does not hold).
-It refuses a hook role that is a superuser or a member of another role. Not run against a live Postgres. A mark of `u64::MAX` is never exceeded; the re-seed of
+The hook's role is no superuser. A promote, a follow and a slot creation are refused (502) unless the session
+that runs them says `is_superuser` is `off`: `PgSessions::exec` reads it on the connection that runs the statement,
+for every such statement, and `/position` and the backup-label read carry it in their own row. A fence runs
+whatever the role (`exec_any`): the dead-man switch, a restart and a demote fence an engine whose conninfo still
+names a superuser, and log it (`ha.hook.pg.superuser`), since fencing only makes the engine safer. The fence is
+`default_transaction_read_only = on`, `synchronous_standby_names = 'FIRST 1 (hanzo_fenced)'`, a reload, and
+`hanzo_ha.drop_writers()`. Those are defaults a session may override (`SET default_transaction_read_only = off`,
+`SET synchronous_commit = local`), so the fence stops every client that keeps them and ends the sessions of roles
+that are not superusers; a client that connects afterwards and sets them writes, and only the writer's
+`pg_hba.conf` (an application role refused on a fenced member) stops it. A role that cannot call `drop_writers()`
+(`42501`, `42883`) fences without it and logs `ha.hook.pg.drop_writers`; any other error fails the fence.
+`provision.sql`, run as `psql -X -1 -v hook_role=<role> -f provision.sql` (it sets `ON_ERROR_STOP`, refuses
+`AUTOCOMMIT` off and anything but one transaction), creates the role (NOSUPERUSER, NOREPLICATION) and strips one
+that exists: refused when it owns an object in any database or holds a grant in another database, then
+`DROP OWNED BY`, its members revoked and its per-role settings reset, a membership beyond `pg_read_all_settings`
+refused; the run stops if anything of it remains. It grants `ALTER SYSTEM` on `default_transaction_read_only`,
+`synchronous_standby_names` and `primary_conninfo`, `EXECUTE` on `pg_promote`, `pg_reload_conf` and
+`pg_ls_waldir`, and `EXECUTE` on three SECURITY DEFINER functions it creates: `backup_label_timeline()`,
+`drop_writers()` (ends the client sessions of roles that are not superusers, the hook's own role's excepted) and
+`ensure_slot(name)` (a physical slot, a right of REPLICATION the role does not hold). `ALTER SYSTEM` on
+`primary_conninfo` takes any value (Postgres cannot limit a parameter grant to one), so the replication role signs in
+with a certificate, or with a password under `require_auth=scram-sha-256` (libpq 16) written in the template. The
+follow template carries no `password` and no fixed `hostaddr`. Not run against a live Postgres. A mark of `u64::MAX` is never exceeded; the re-seed of
 that member ends with removing `reseed_above` from its fence file, hanzod stopped. `/position` also
 carries `timeline` (the newest timeline in `pg_wal`, read with `pg_ls_waldir()`, so the hook's role
 needs it) and `fenced_epoch`. A promote clears the mark. `ha::promoter::eligible` ranks members by

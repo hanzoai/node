@@ -1,9 +1,16 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! PG hook. Fenced means two things at once: the server is read-only, and no
-//! commit can be acknowledged (a synchronous standby that does not exist). A
-//! session that turns read-only off still cannot get a commit acknowledged.
+//! PG hook. Fenced means two things at once: the server is read-only by default, and a commit made with the
+//! default `synchronous_commit` waits for a synchronous standby that does not exist. Both are defaults a session may
+//! override (`SET default_transaction_read_only = off`, `SET synchronous_commit = local`), so the fence ends the
+//! sessions of roles that are not superusers and stops every client that keeps the defaults. What stops a client that
+//! overrides them is the writer's `pg_hba.conf` (an application role that cannot connect to a fenced member), which
+//! this hook does not manage.
+//!
+//! Fencing is the safe direction and runs whatever role the hook connects as. Promoting, following and creating a
+//! slot are the operations that widen what the engine does, and each is refused unless its own session says its role
+//! is no superuser.
 
 use super::{Backend, BoxFut, Call, HookError, Role};
 use crate::ha::pg_tls::{conninfo_of, pairs};
@@ -44,7 +51,12 @@ fn unprivileged(is_superuser: Option<&str>) -> Result<(), HookError> {
 /// One connection's worth of SQL. Each call runs on a fresh session so a
 /// verification never reads a stale one.
 pub trait Sql: Send + Sync {
+    /// Runs one statement that changes the engine. The session that runs it first says whether its role is a
+    /// superuser, and the statement runs only when it says `off`: the check is made on that connection, for every
+    /// statement, and is never taken from an earlier one.
     fn exec<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<(), HookError>>;
+    /// Runs one statement whatever the session's role: the fence alone, which may only make the engine safer.
+    fn exec_any<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<(), HookError>>;
     fn rows<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<Vec<Vec<String>>, HookError>>;
 }
 
@@ -64,7 +76,10 @@ pub fn writer_addr(addr: &str) -> Result<SocketAddr, String> {
 /// template must: `sslmode=verify-full` and an `sslrootcert`, `port={port}`, and
 /// the writer's IP as either `host={host}` (the certificate holds that IP) or
 /// `hostaddr={host}` beside a fixed `host=<name>` (the certificate holds that
-/// name). Nothing else in it is a placeholder.
+/// name). Nothing else in it is a placeholder. It carries no `password`: the hook's role reads `primary_conninfo`
+/// (`pg_read_all_settings`), so a credential lives in the walreceiver's own passfile or in a client certificate. A
+/// fixed `hostaddr` is refused: the address is the writer's, filled in at the call. `require_auth` (libpq 16 and
+/// later) may be put in the template; the hook does not require it, since an older libpq rejects the keyword.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FollowTemplate(Vec<(String, String)>);
 
@@ -80,6 +95,9 @@ impl FollowTemplate {
         }
         if get("sslrootcert").is_none_or(str::is_empty) {
             return Err("follow conninfo: sslrootcert is required".into());
+        }
+        if get("password").is_some() {
+            return Err("follow conninfo: password is not allowed; primary_conninfo is readable by the hook's role".into());
         }
         let named = |v: Option<&str>| v.is_some_and(|v| !v.is_empty() && !v.contains(['{', '}']));
         match (get("host"), get("hostaddr")) {
@@ -175,14 +193,26 @@ impl<S: Sql> PgBackend<S> {
         }
     }
 
-    /// Whether the engine is a standby; and the first thing every operation that changes it asks, so a role
-    /// that is a superuser changes nothing.
-    async fn in_recovery(&self) -> Result<bool, HookError> {
+    /// Whether the engine is a standby, and what the session says of its role.
+    async fn state(&self) -> Result<(bool, Option<String>), HookError> {
         let r = self.sql.rows(IN_RECOVERY).await?;
         let row = r.first().filter(|r| r.len() == 2).ok_or_else(|| HookError::Engine("no recovery row".into()))?;
-        unprivileged(row.get(1).map(String::as_str))?;
-        Ok(row[0] == "true")
+        Ok((row[0] == "true", row.get(1).cloned()))
     }
+
+    /// Whether the engine is a standby; and the first thing every operation that widens what the engine does
+    /// asks, so a role that is a superuser changes nothing.
+    async fn in_recovery(&self) -> Result<bool, HookError> {
+        let (standby, superuser) = self.state().await?;
+        unprivileged(superuser.as_deref())?;
+        Ok(standby)
+    }
+}
+
+/// The SQLSTATEs of a role that cannot call a function: it does not exist for it (`42883`), or it may not execute it
+/// (`42501`). `PgSessions` ends every database error's message with its SQLSTATE.
+fn lacks_the_right(e: &HookError) -> bool {
+    matches!(e, HookError::Engine(m) if m.ends_with("(SQLSTATE 42883)") || m.ends_with("(SQLSTATE 42501)"))
 }
 
 pub(crate) fn quote_lit(s: &str) -> String {
@@ -245,19 +275,40 @@ impl<S: Sql> Backend for PgBackend<S> {
         })
     }
 
+    /// Fences whatever role the hook connects as: a role that is a superuser can fence like any other, and a hook
+    /// that did not fence on a lapsed lease would leave the old writer writing beside the new one.
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>> {
         Box::pin(async move {
-            if self.in_recovery().await? {
+            let (standby, superuser) = self.state().await?;
+            if unprivileged(superuser.as_deref()).is_err() {
+                crate::proc::rate_limited_eprintln(
+                    "ha.hook.pg.superuser",
+                    &format!(
+                        "hanzod ha hook: the engine's role reports is_superuser={superuser:?}: fencing anyway; promote, follow and \
+                         slot creation refuse until the conninfo names the role provision.sql creates"
+                    ),
+                );
+            }
+            if standby {
                 return Ok(()); // a standby refuses writes by being one
             }
-            self.sql.exec("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
-            self.sql.exec(&format!("ALTER SYSTEM SET synchronous_standby_names = {}", quote_lit(FENCED_SYNC))).await?;
-            self.sql.exec("SELECT pg_reload_conf()").await?;
+            self.sql.exec_any("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
+            self.sql.exec_any(&format!("ALTER SYSTEM SET synchronous_standby_names = {}", quote_lit(FENCED_SYNC))).await?;
+            self.sql.exec_any("SELECT pg_reload_conf()").await?;
             self.settled("default_transaction_read_only", |v| v == "on").await?;
             self.settled("synchronous_standby_names", |v| v.contains("hanzo_fenced")).await?;
-            // Drop the writers already connected: the sessions of roles that are not superusers, which cannot turn
-            // read-only off for good. A superuser's session is not dropped: it still cannot get a commit acknowledged.
-            self.sql.exec(DROP_WRITERS).await?;
+            // Drop the writers already connected: the sessions of roles that are not superusers. A role that holds
+            // no right to the function (`provision.sql` not run, or an older one) fences without it, and says so;
+            // any other error is the fence failing.
+            if let Err(e) = self.sql.exec_any(DROP_WRITERS).await {
+                if !lacks_the_right(&e) {
+                    return Err(e);
+                }
+                crate::proc::rate_limited_eprintln(
+                    "ha.hook.pg.drop_writers",
+                    &format!("hanzod ha hook: the fence stands but the writers already connected are not dropped: {}", e.message()),
+                );
+            }
             Ok(())
         })
     }
@@ -324,37 +375,47 @@ impl PgSessions {
         });
         Ok(client)
     }
+
+    /// One statement on a fresh session; with `checked`, the session first says whether its role is a superuser and
+    /// the statement does not run unless it says `off`. The check and the statement share the connection.
+    async fn run(&self, sql: &str, checked: bool, limit: Duration) -> Result<Vec<Vec<String>>, HookError> {
+        let c = self.client().await?;
+        if checked {
+            let said = query(&c, "SELECT current_setting('is_superuser')", self.timeout).await?;
+            unprivileged(said.first().and_then(|r| r.first()).map(String::as_str))?;
+        }
+        query(&c, sql, limit).await
+    }
+}
+
+async fn query(c: &tokio_postgres::Client, sql: &str, limit: Duration) -> Result<Vec<Vec<String>>, HookError> {
+    let msgs = tokio::time::timeout(limit, c.simple_query(sql))
+        .await
+        .map_err(|_| HookError::Engine("pg timed out".into()))?
+        .map_err(|e| match e.code() {
+            Some(code) => HookError::Engine(format!("pg: {e} (SQLSTATE {})", code.code())),
+            None => HookError::Engine(format!("pg: {e}")),
+        })?;
+    Ok(msgs
+        .into_iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => Some((0..r.len()).map(|i| r.get(i).unwrap_or("").to_string()).collect()),
+            _ => None,
+        })
+        .collect())
 }
 
 impl Sql for PgSessions {
     fn exec<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<(), HookError>> {
-        Box::pin(async move {
-            let c = self.client().await?;
-            tokio::time::timeout(self.timeout * 12, c.simple_query(sql))
-                .await
-                .map_err(|_| HookError::Engine("pg timed out".into()))?
-                .map_err(|e| HookError::Engine(format!("pg: {e}")))?;
-            Ok(())
-        })
+        Box::pin(async move { self.run(sql, true, self.timeout * 12).await.map(|_| ()) })
+    }
+
+    fn exec_any<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async move { self.run(sql, false, self.timeout * 12).await.map(|_| ()) })
     }
 
     fn rows<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<Vec<Vec<String>>, HookError>> {
-        Box::pin(async move {
-            let c = self.client().await?;
-            let msgs = tokio::time::timeout(self.timeout, c.simple_query(sql))
-                .await
-                .map_err(|_| HookError::Engine("pg timed out".into()))?
-                .map_err(|e| HookError::Engine(format!("pg: {e}")))?;
-            Ok(msgs
-                .into_iter()
-                .filter_map(|m| match m {
-                    tokio_postgres::SimpleQueryMessage::Row(r) => {
-                        Some((0..r.len()).map(|i| r.get(i).unwrap_or("").to_string()).collect())
-                    }
-                    _ => None,
-                })
-                .collect())
-        })
+        Box::pin(async move { self.run(sql, false, self.timeout).await })
     }
 }
 
@@ -376,6 +437,12 @@ pub(crate) mod tests {
         pub no_files: bool,
         /// The role the hook connects as is a superuser (it should not be).
         pub superuser: bool,
+        /// The role becomes a superuser once this many statements have run (a conninfo re-rendered under the hook).
+        pub su_after: Option<usize>,
+        /// The statements that ran without the session saying its role is no superuser.
+        pub unchecked: Vec<String>,
+        /// What `hanzo_ha.drop_writers()` answers when it fails.
+        pub drop_error: Option<String>,
         /// The server does not answer.
         pub down: bool,
         pub pending: Vec<(String, Option<String>)>,
@@ -408,34 +475,57 @@ pub(crate) mod tests {
         sql[a..b].replace("''", "'")
     }
 
+    fn is_super(p: &FakePg) -> bool {
+        p.superuser || p.su_after.is_some_and(|n| p.log.len() >= n)
+    }
+
+    impl Fake {
+        /// What the real session does: a checked statement says `is_superuser` first and runs only on `off`.
+        fn run(&self, sql: &str, checked: bool) -> Result<(), HookError> {
+            let mut p = self.0.lock().unwrap();
+            if p.down {
+                return Err(HookError::Engine("fake: down".into()));
+            }
+            if checked {
+                unprivileged(Some(if is_super(&p) { "on" } else { "off" }))?;
+            } else {
+                p.unchecked.push(sql.to_string());
+            }
+            p.log.push(sql.to_string());
+            if sql == DROP_WRITERS {
+                if let Some(e) = p.drop_error.clone() {
+                    return Err(HookError::Engine(e));
+                }
+            }
+            if let Some(rest) = sql.strip_prefix("ALTER SYSTEM SET ") {
+                let name = rest.split_whitespace().next().unwrap().to_string();
+                p.pending.push((name, Some(lit(sql))));
+            } else if let Some(rest) = sql.strip_prefix("ALTER SYSTEM RESET ") {
+                p.pending.push((rest.trim().to_string(), None));
+            } else if sql.starts_with("SELECT pg_reload_conf") {
+                let pend: Vec<_> = p.pending.drain(..).collect();
+                let reset = if p.recovery { "on" } else { "off" };
+                for (k, v) in pend {
+                    match v {
+                        Some(v) => p.live.insert(k, v),
+                        None => p.live.insert(k, reset.to_string()),
+                    };
+                }
+            } else if sql.starts_with("SELECT pg_promote") {
+                p.recovery = false;
+                p.timeline += 1;
+            }
+            Ok(())
+        }
+    }
+
     impl Sql for Fake {
         fn exec<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<(), HookError>> {
-            Box::pin(async move {
-                let mut p = self.0.lock().unwrap();
-                if p.down {
-                    return Err(HookError::Engine("fake: down".into()));
-                }
-                p.log.push(sql.to_string());
-                if let Some(rest) = sql.strip_prefix("ALTER SYSTEM SET ") {
-                    let name = rest.split_whitespace().next().unwrap().to_string();
-                    p.pending.push((name, Some(lit(sql))));
-                } else if let Some(rest) = sql.strip_prefix("ALTER SYSTEM RESET ") {
-                    p.pending.push((rest.trim().to_string(), None));
-                } else if sql.starts_with("SELECT pg_reload_conf") {
-                    let pend: Vec<_> = p.pending.drain(..).collect();
-                    let reset = if p.recovery { "on" } else { "off" };
-                    for (k, v) in pend {
-                        match v {
-                            Some(v) => p.live.insert(k, v),
-                            None => p.live.insert(k, reset.to_string()),
-                        };
-                    }
-                } else if sql.starts_with("SELECT pg_promote") {
-                    p.recovery = false;
-                    p.timeline += 1;
-                }
-                Ok(())
-            })
+            Box::pin(async move { self.run(sql, true) })
+        }
+
+        fn exec_any<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<(), HookError>> {
+            Box::pin(async move { self.run(sql, false) })
         }
 
         fn rows<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<Vec<Vec<String>>, HookError>> {
@@ -453,7 +543,7 @@ pub(crate) mod tests {
                     };
                     return Ok(vec![vec![v]]);
                 }
-                let su = if p.superuser { "on" } else { "off" }.to_string();
+                let su = if is_super(&p) { "on" } else { "off" }.to_string();
                 if sql == BACKUP_TIMELINE {
                     if p.no_files {
                         return Err(HookError::Engine("fake: permission denied for function backup_label_timeline".into()));
@@ -537,6 +627,22 @@ pub(crate) mod tests {
         }
         assert_eq!(code.matches("REPLICATION").count(), code.matches("NOREPLICATION").count(), "the role is given no REPLICATION");
         assert_eq!(code.matches("SUPERUSER").count(), code.matches("NOSUPERUSER").count(), "the role is made no SUPERUSER");
+        // A failed statement stops the run whatever the caller passed, and psql is run with autocommit on.
+        assert_eq!(PROVISION.lines().next(), Some("\\set ON_ERROR_STOP on"));
+        assert!(code.contains("\\if :AUTOCOMMIT"));
+        // A role that exists is stripped before it is granted anything: refused when it owns an object (nothing is
+        // reassigned or dropped), then DROP OWNED, its members revoked, its settings reset, and what remains refused.
+        assert!(!code.contains("REASSIGN OWNED"));
+        let owns = code.find("d.deptype = 'o'").expect("an owner is refused");
+        let strip = code.find("DROP OWNED BY :\"hook_role\";").expect("the role's grants are dropped");
+        let first_grant = code.find("\nGRANT ").unwrap();
+        assert!(owns < strip && strip < first_grant, "the strip comes after the refusals and before the first grant");
+        assert!(code.contains("d.dbid NOT IN (0,"), "a grant in another database is refused: DROP OWNED does not reach it");
+        assert!(code.contains("REVOKE %I FROM %I"), "members of the role are revoked");
+        assert!(code.contains("ALTER ROLE :\"hook_role\" RESET ALL;"));
+        assert!(code.contains("still has members after REVOKE") && code.contains("still holds something after DROP OWNED"));
+        // The fence is two defaults a session may override; the file says no more of it than that.
+        assert!(!PROVISION.contains("commit acknowledged"));
         // One transaction or nothing, and a schema that is created here or already the superuser's: no step between
         // looking for it and creating it that another session could take.
         assert!(code.contains("\\gset") && code.contains("pg_sleep") && code.contains("psql -1"), "the file checks it runs in one transaction");
@@ -561,24 +667,29 @@ pub(crate) mod tests {
         assert!(code.contains("slot !~ '^[a-z0-9_]{1,63}$'"), "a slot name is checked where the right is held");
     }
 
-    #[tokio::test]
-    async fn a_hook_whose_role_is_a_superuser_does_nothing_at_all() {
-        let call = Call {
+    fn promotion() -> Call {
+        Call {
             service: "pg".into(),
             epoch: 2,
             holder: "evo".into(),
             key: "/hanzo/ha/pg/writer".into(),
             follow: Some("10.0.0.57:5432".into()),
             ttl_ms: Some(30_000),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hook_whose_role_is_a_superuser_reads_nothing_it_trusts_and_changes_nothing_it_widens() {
         for recovery in [false, true] {
             let f = fake(recovery, 100);
             f.0.lock().unwrap().superuser = true;
             let b = PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow())).with_replication_slots(vec!["sql_0".into()]);
-            let mut errors = vec![b.role_position().await.map(|_| ()), b.restored_from().await.map(|_| ())];
-            errors.push(b.fence_writes().await);
-            errors.push(b.make_writable(&call).await);
-            errors.push(b.follow("10.0.0.57:5432").await);
+            let errors = [
+                b.role_position().await.map(|_| ()),
+                b.restored_from().await.map(|_| ()),
+                b.make_writable(&promotion()).await,
+                b.follow("10.0.0.57:5432").await,
+            ];
             for (i, e) in errors.into_iter().enumerate() {
                 let e = e.unwrap_err();
                 assert_eq!(e.status(), 502, "operation {i}");
@@ -586,6 +697,76 @@ pub(crate) mod tests {
             }
             let log = f.0.lock().unwrap().log.clone();
             assert!(log.is_empty(), "a superuser's hook changed the engine: {log:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hook_whose_role_is_a_superuser_still_fences() {
+        let f = fake(false, 100);
+        f.0.lock().unwrap().superuser = true;
+        let b = PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow()));
+        b.fence_writes().await.unwrap();
+        let s = f.0.lock().unwrap();
+        assert_eq!(s.live["default_transaction_read_only"], "on");
+        assert!(s.live["synchronous_standby_names"].contains("hanzo_fenced"));
+        assert!(s.log.iter().any(|l| l == DROP_WRITERS), "{:?}", s.log);
+        assert_eq!(s.unchecked, s.log, "the fence is the one thing that runs without the role check");
+        drop(s);
+
+        // A standby fences by being one, whatever the role.
+        let f = fake(true, 100);
+        f.0.lock().unwrap().superuser = true;
+        PgBackend::new(f.clone(), "ANY 1 (sql_0)", None).fence_writes().await.unwrap();
+        assert!(f.0.lock().unwrap().log.is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_statement_that_widens_the_engine_is_checked_on_its_own_session() {
+        // A fence is unchecked and nothing else is: a promote, a follow and a slot never reach the unchecked path.
+        let f = fake(true, 100);
+        let b = PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow())).with_replication_slots(vec!["sql_0".into()]);
+        b.make_writable(&promotion()).await.unwrap();
+        assert!(f.0.lock().unwrap().log.len() >= 5);
+        assert!(f.0.lock().unwrap().unchecked.is_empty(), "{:?}", f.0.lock().unwrap().unchecked);
+        let f = fake(true, 100);
+        PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow())).follow("10.0.0.57:5432").await.unwrap();
+        assert!(f.0.lock().unwrap().unchecked.is_empty());
+
+        // The role becomes a superuser between statements (the conninfo was re-rendered): each statement says again.
+        let f = fake(true, 100);
+        f.0.lock().unwrap().su_after = Some(1);
+        let err = PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow())).follow("10.0.0.57:5432").await.unwrap_err();
+        assert!(err.message().contains("must not be a superuser"), "{}", err.message());
+        let log = f.0.lock().unwrap().log.clone();
+        assert_eq!(log.len(), 1, "the reload was refused on its own session: {log:?}");
+        assert!(log[0].starts_with("ALTER SYSTEM SET primary_conninfo"));
+
+        // The slot is the last statement of a promotion, and has no read before it that could have caught the change.
+        let f = fake(true, 100);
+        f.0.lock().unwrap().su_after = Some(4);
+        let b = PgBackend::new(f.clone(), "ANY 1 (sql_0)", None).with_replication_slots(vec!["sql_0".into()]);
+        let err = b.make_writable(&promotion()).await.unwrap_err();
+        assert_eq!(err.status(), 502);
+        let log = f.0.lock().unwrap().log.clone();
+        assert!(log.last().is_some_and(|l| l == "SELECT pg_reload_conf()"), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("ensure_slot")), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_fence_goes_on_without_the_right_to_drop_sessions_and_stops_for_any_other_error() {
+        for (error, fences) in [
+            ("pg: permission denied for function drop_writers (SQLSTATE 42501)", true),
+            ("pg: function hanzo_ha.drop_writers() does not exist (SQLSTATE 42883)", true),
+            ("pg: canceling statement due to statement timeout (SQLSTATE 57014)", false),
+            ("pg timed out", false),
+            ("conninfo: no such file", false),
+            ("pg: permission denied for function drop_writers (SQLSTATE 42501) and more", false),
+        ] {
+            let f = fake(false, 100);
+            f.0.lock().unwrap().drop_error = Some(error.into());
+            let r = PgBackend::new(f.clone(), "ANY 1 (sql_0)", None).fence_writes().await;
+            assert_eq!(r.is_ok(), fences, "{error}: {r:?}");
+            assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on", "{error}: the engine is fenced either way");
         }
     }
 
@@ -673,6 +854,7 @@ pub(crate) mod tests {
             format!("host=sql.hanzo.svc hostaddr={{host}} port={{port}} {ca}"),
             format!("host={{host}} port={{port}} user=repl {ca}"),
             format!("host='sql.hanzo.svc' hostaddr='{{host}}' port='{{port}}' options='-c a=b' {ca}"),
+            format!("host=sql.hanzo.svc hostaddr={{host}} port={{port}} require_auth=scram-sha-256 {ca}"),
         ] {
             assert!(FollowTemplate::parse(&ok).is_ok(), "{ok}");
         }
@@ -691,6 +873,13 @@ pub(crate) mod tests {
             ("host=sql hostaddr={host} port={port} sslmode=verify-full sslmode=disable sslrootcert=/ca", "set twice"),
             ("host=sql host=evil hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca", "host set twice"),
             ("postgres://u@{host}:{port}/db?sslmode=verify-full", "a URI"),
+            ("host=sql hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca password=hunter2", "a password the role could read"),
+            ("host={host} port={port} sslmode=verify-full sslrootcert=/ca password=''", "an empty password is a password keyword"),
+            ("host=sql hostaddr=10.0.0.9 port={port} sslmode=verify-full sslrootcert=/ca", "a fixed hostaddr"),
+            ("host={host} hostaddr=10.0.0.9 port={port} sslmode=verify-full sslrootcert=/ca", "a fixed hostaddr beside the placeholder host"),
+            ("host=sql hostaddr={host} port={port} sslmode=prefer sslrootcert=/ca", "sslmode=prefer"),
+            ("host=sql hostaddr={host} port={port} sslmode=allow sslrootcert=/ca", "sslmode=allow"),
+            ("host=sql hostaddr={host} port={port} sslmode=disable sslrootcert=/ca", "sslmode=disable"),
         ] {
             assert!(FollowTemplate::parse(bad).is_err(), "{why}: {bad}");
         }

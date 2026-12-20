@@ -1,13 +1,20 @@
+\set ON_ERROR_STOP on
 -- What the hanzod hook needs from Postgres, and no more. Run once on the writer, as a superuser, in one
 -- transaction (the schema, its functions and the role replicate; a member restored from a base backup of the
 -- writer carries them):
 --
---   psql -1 -v ON_ERROR_STOP=1 -v hook_role=<the role HANZO_HA_PG_CONNINFO_FILE names> -f provision.sql
+--   psql -X -1 -v hook_role=<the role HANZO_HA_PG_CONNINFO_FILE names> -f provision.sql
+--
+-- A failed statement stops the run (this file sets ON_ERROR_STOP itself) and, under -1, rolls all of it back. -X keeps
+-- a psqlrc from changing the session; AUTOCOMMIT must be on, which the file checks.
 --
 -- The role is created here when it does not exist, with no superuser, replication, database-creating or
--- role-creating right. It is refused when it is a superuser or a member of any role: the hook connects as a role
--- of its own, and the hook refuses to run as a superuser. This file sets no credential; the role signs in with the
--- one the conninfo carries, and pg_hba.conf admits it as it admits any role.
+-- role-creating right. A role that exists is stripped to the same: the run is refused when it owns any object in any
+-- database, holds a grant in a database other than this one, is a superuser, or is a member of any role but
+-- pg_read_all_settings; otherwise every grant it holds here and on shared objects (parameters included), its default
+-- privileges, its per-role settings and its members are removed before the grants below are made. The hook connects
+-- as a role of its own, and refuses to promote, follow or create a slot as a superuser. This file sets no credential;
+-- the role signs in with the one the conninfo carries, and pg_hba.conf admits it as it admits any role.
 --
 -- What the role holds is what the hook runs and nothing beside it:
 --   ALTER SYSTEM on three parameters   fencing writes, opening a standby, pointing it at a new writer
@@ -17,6 +24,16 @@
 -- It holds no superuser and no REPLICATION (a base backup is every file of the cluster), no pg_signal_backend
 -- (it would end any non-superuser's backend, a walsender's too), no pg_monitor (it reads every session's query) and
 -- no EXECUTE on pg_read_file, which reads global/1260 (every role's SCRAM verifier) and server.key.
+--
+-- ALTER SYSTEM on primary_conninfo takes any value: Postgres cannot limit a parameter grant to a value. A role that
+-- points it at another host sends that host the walreceiver's credential, so the replication role signs in with a
+-- certificate, or with a password under `require_auth=scram-sha-256` (libpq 16) in the hook's conninfo template.
+
+-- Run with psql, and with AUTOCOMMIT on: with it off the first statement opens a transaction that psql never commits.
+\if :AUTOCOMMIT
+\else
+DO $$ BEGIN RAISE EXCEPTION 'run this file with psql -X -1: AUTOCOMMIT is off'; END $$;
+\endif
 
 -- The run is one transaction or it does nothing: what the checks below read cannot change between them and what
 -- follows them.
@@ -62,11 +79,58 @@ BEGIN
              AND n.nspowner <> (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER)) THEN
     RAISE EXCEPTION 'the schema hanzo_ha exists and another role owns it';
   END IF;
+  -- A role that owns an object is refused, not stripped: its objects would be reassigned to a superuser (a
+  -- SECURITY DEFINER function it wrote would then run as one) or dropped (data lost), and neither is this file's to
+  -- decide. pg_shdepend holds every database's rows, so an object in another database is seen here.
+  IF EXISTS (SELECT FROM pg_catalog.pg_shdepend d JOIN pg_catalog.pg_roles r ON r.oid = d.refobjid
+             WHERE d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass AND d.deptype = 'o' AND r.rolname = hook) THEN
+    RAISE EXCEPTION 'the role % owns objects: reassign or drop them first, this file strips grants and removes no object', hook;
+  END IF;
+  -- DROP OWNED below revokes the role's grants in this database and on shared objects; a grant in another database
+  -- it cannot reach.
+  IF EXISTS (SELECT FROM pg_catalog.pg_shdepend d JOIN pg_catalog.pg_roles r ON r.oid = d.refobjid
+             WHERE d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass AND r.rolname = hook
+             AND d.dbid NOT IN (0, (SELECT db.oid FROM pg_catalog.pg_database db WHERE db.datname = pg_catalog.current_database()))) THEN
+    RAISE EXCEPTION 'the role % holds grants in another database: run this file there, or revoke them first', hook;
+  END IF;
 END
 $$;
 
--- A role that existed keeps nothing it was given beyond these attributes and the grants below.
+-- A role that existed keeps nothing it was given beyond these attributes and the grants below: not a grant on an
+-- object, a shared object or a parameter (ALTER SYSTEM on archive_command is a command run as the server's user),
+-- not a default privilege, not a per-role setting, and no role that is a member of it.
 ALTER ROLE :"hook_role" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT;
+DROP OWNED BY :"hook_role";
+ALTER ROLE :"hook_role" RESET ALL;
+DO $$
+DECLARE
+  hook text := pg_catalog.current_setting('hanzo_ha.hook_role');
+  held record;
+BEGIN
+  FOR held IN SELECT m.rolname AS member
+              FROM pg_catalog.pg_auth_members am
+              JOIN pg_catalog.pg_roles m ON m.oid = am.member
+              JOIN pg_catalog.pg_roles g ON g.oid = am.roleid
+              WHERE g.rolname = hook LOOP
+    EXECUTE pg_catalog.format('REVOKE %I FROM %I', hook, held.member);
+  END LOOP;
+  FOR held IN SELECT db.datname AS datname
+              FROM pg_catalog.pg_db_role_setting s
+              JOIN pg_catalog.pg_roles r ON r.oid = s.setrole
+              JOIN pg_catalog.pg_database db ON db.oid = s.setdatabase
+              WHERE r.rolname = hook LOOP
+    EXECUTE pg_catalog.format('ALTER ROLE %I IN DATABASE %I RESET ALL', hook, held.datname);
+  END LOOP;
+  -- What was not removed is not left to a later reader to find: the run stops, and under -1 undoes itself.
+  IF EXISTS (SELECT FROM pg_catalog.pg_auth_members am JOIN pg_catalog.pg_roles g ON g.oid = am.roleid WHERE g.rolname = hook) THEN
+    RAISE EXCEPTION 'the role % still has members after REVOKE: revoke them by hand, naming their grantor', hook;
+  END IF;
+  IF EXISTS (SELECT FROM pg_catalog.pg_shdepend d JOIN pg_catalog.pg_roles r ON r.oid = d.refobjid
+             WHERE d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass AND r.rolname = hook) THEN
+    RAISE EXCEPTION 'the role % still holds something after DROP OWNED', hook;
+  END IF;
+END
+$$;
 REVOKE ALL ON FUNCTION pg_catalog.pg_read_file(text), pg_catalog.pg_read_file(text, bigint, bigint), pg_catalog.pg_read_file(text, bigint, bigint, boolean) FROM :"hook_role";
 
 REVOKE ALL ON SCHEMA hanzo_ha FROM PUBLIC;
@@ -81,7 +145,10 @@ AS $$
 $$;
 
 -- Drops the writers already connected: the client sessions of roles that are not superusers, the hook's own
--- role's excepted. A superuser's session is left alone and ends nothing for the hook; the caller gets the count.
+-- role's excepted; the caller gets the count. A superuser's session is left alone (the operator's own). This is the
+-- end of sessions that were open when the fence went up, not a barrier: default_transaction_read_only and
+-- synchronous_commit are settings any session may change, so a client that connects afterwards and sets them writes
+-- unless pg_hba.conf refuses it.
 CREATE OR REPLACE FUNCTION hanzo_ha.drop_writers() RETURNS integer
 LANGUAGE sql SECURITY DEFINER
 SET search_path = pg_catalog

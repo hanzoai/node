@@ -523,6 +523,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pg_role_that_is_a_superuser_is_fenced_at_start_on_a_lapsed_lease_and_by_a_demote() {
+        // A hook that starts with a conninfo naming a superuser still fences the engine.
+        let (h, f, _d) = pg_hook("evo", false, 100);
+        f.0.lock().unwrap().superuser = true;
+        h.init().await.unwrap();
+        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on");
+
+        // The conninfo is re-rendered under a running hook, and the lease then lapses: the dead-man switch fences.
+        let (h, f, _d) = pg_hook("evo", true, 100);
+        let mut c = call(7, "evo");
+        c.ttl_ms = Some(50);
+        h.promote(&c).await.unwrap();
+        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "off");
+        f.0.lock().unwrap().superuser = true;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(h.watchdog().await.unwrap());
+        let s = f.0.lock().unwrap();
+        assert_eq!(s.live["default_transaction_read_only"], "on");
+        assert!(s.live["synchronous_standby_names"].contains("hanzo_fenced"));
+        drop(s);
+
+        // A demote fences and persists the new epoch; its answer is an error because the position cannot be read.
+        let (h, f, d) = pg_hook("dgx", false, 9000);
+        f.0.lock().unwrap().superuser = true;
+        assert_eq!(h.demote(&call(13, "evo")).await.unwrap_err().status(), 502);
+        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on");
+        assert_eq!(Fence::new(d.path().join("fence")).read().unwrap().epoch, 13);
+        assert_eq!(mark(&d), Some(UNPROVABLE), "an engine that cannot be read is marked with a timeline nothing exceeds");
+
+        // Promoting as a superuser is still refused, and touches nothing.
+        let (h, f, _d) = pg_hook("evo", true, 100);
+        f.0.lock().unwrap().superuser = true;
+        assert_eq!(h.promote(&call(14, "evo")).await.unwrap_err().status(), 502);
+        assert!(f.0.lock().unwrap().log.is_empty());
+    }
+
+    #[tokio::test]
     async fn pg_stale_promote_is_refused_before_the_engine_is_touched() {
         let (h, f, _d) = pg_hook("dgx", false, 9000);
         h.demote(&call(13, "evo")).await.unwrap();
