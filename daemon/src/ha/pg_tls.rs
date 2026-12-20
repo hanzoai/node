@@ -45,11 +45,9 @@ fn connector(ca_pem: String) -> Result<tokio_rustls::TlsConnector, String> {
     build_pure_pq_client_connector(&QuasarZapTlsConfig { ca_pem: Some(ca_pem), ..Default::default() })
 }
 
-/// The conninfo without `sslmode` and `sslrootcert`, and the CA path. `sslmode` must be
-/// `verify-full` and `sslrootcert` must be present.
-fn take_tls(conninfo: &str) -> Result<(String, PathBuf), String> {
-    let mut rest: Vec<String> = Vec::new();
-    let (mut mode, mut root) = (None, None);
+/// The `key=value` pairs of a conninfo, in order, with the quoting undone.
+pub(crate) fn pairs(conninfo: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
     let mut s = conninfo.trim();
     if s.contains("://") {
         return Err("conninfo: want key=value pairs".into());
@@ -74,17 +72,34 @@ fn take_tls(conninfo: &str) -> Result<(String, PathBuf), String> {
             (after[..end].to_string(), &after[end..])
         };
         s = tail.trim_start();
-        match key {
+        out.push((key.to_string(), value));
+    }
+    Ok(out)
+}
+
+/// The conninfo these pairs make: every value quoted, so no value can carry a key.
+pub(crate) fn conninfo_of(pairs: &[(String, String)]) -> String {
+    let quoted = |(k, v): &(String, String)| format!("{k}='{}'", v.replace('\\', "\\\\").replace('\'', "\\'"));
+    pairs.iter().map(quoted).collect::<Vec<_>>().join(" ")
+}
+
+/// The conninfo without `sslmode` and `sslrootcert`, and the CA path. `sslmode` must be
+/// `verify-full` and `sslrootcert` must be present.
+fn take_tls(conninfo: &str) -> Result<(String, PathBuf), String> {
+    let (mut mode, mut root) = (None, None);
+    let mut rest = Vec::new();
+    for (key, value) in pairs(conninfo)? {
+        match key.as_str() {
             "sslmode" => mode = Some(value),
             "sslrootcert" => root = Some(value),
-            _ => rest.push(format!("{key}='{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))),
+            _ => rest.push((key, value)),
         }
     }
     if mode.as_deref() != Some("verify-full") {
         return Err(format!("conninfo: sslmode must be verify-full, not {:?}", mode.unwrap_or_default()));
     }
     let root = root.filter(|v| !v.is_empty()).ok_or("conninfo: sslrootcert is required")?;
-    Ok((rest.join(" "), PathBuf::from(root)))
+    Ok((conninfo_of(&rest), PathBuf::from(root)))
 }
 
 struct Tls(tokio_rustls::TlsConnector);

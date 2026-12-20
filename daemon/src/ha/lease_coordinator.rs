@@ -33,6 +33,7 @@
 //! Takeover is off by default.
 
 use crate::ha::backend::{BackendError, StorageBackend};
+use crate::ha::hooks::writer_addr;
 use crate::ha::promoter::{
     eligible, loopback_base, positions_prefix, prefix_end, Hook, PositionRecord, Promotion,
 };
@@ -533,7 +534,7 @@ impl LeaseCoordinatorConfig {
             (Some(addr), Some(file)) => services.push(ServiceLease {
                 name: "pg",
                 key: CANONICAL_PG_WRITER_KEY,
-                addr: host_port("HANZO_HA_PG_ADDR", &addr)?,
+                addr: writer_addr(&addr).map(|a| a.to_string()).map_err(|e| format!("HANZO_HA_PG_ADDR={e}"))?,
                 default_port: 5432,
                 probe: Probe::Pg {
                     conninfo_file: PathBuf::from(file),
@@ -2382,6 +2383,25 @@ mod tests {
         a.set(Verdict::Unreachable);
         assert_eq!(a.elector.reconcile(&store, SystemTime::now()).await.outcome, Outcome::Withheld);
         assert_eq!(stored(&store).await.unwrap().0, before.0);
+    }
+
+    #[test]
+    fn the_pg_writer_address_is_an_ip_and_a_port() {
+        let members: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let cfg = |addr: &'static str| {
+            let env = move |k: &str| match k {
+                "HANZO_HA_PG_ADDR" => Some(addr.to_string()),
+                "HANZO_HA_PG_CONNINFO_FILE" => Some("/x".to_string()),
+                _ => None,
+            };
+            LeaseCoordinatorConfig::from_lookup("a", &members, env)
+        };
+        let addr = |c: Result<Option<LeaseCoordinatorConfig>, String>| c.unwrap().unwrap().services[0].addr.clone();
+        assert_eq!(addr(cfg("192.0.2.57:5432")), "192.0.2.57:5432");
+        assert_eq!(addr(cfg(" [2001:db8::1]:5432 ")), "[2001:db8::1]:5432");
+        for bad in ["sql.hanzo.svc:5432", "x sslmode=disable host=evil:5432", "192.0.2.57", "192.0.2.57:0", ":5432"] {
+            assert!(cfg(bad).is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]

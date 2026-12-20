@@ -28,7 +28,7 @@ mod server;
 
 pub use fence::{Fence, FenceRecord};
 pub use kv::KvBackend;
-pub use pg::{PgBackend, Sql};
+pub use pg::{writer_addr, FollowTemplate, PgBackend, Sql};
 pub use server::{serve, spawn_from_env, HookConfig, HookHandle};
 
 use serde::{Deserialize, Serialize};
@@ -445,7 +445,7 @@ mod tests {
     fn pg_hook(node: &str, recovery: bool, lsn: u64) -> (Hook<PgBackend<pgt::Fake>>, pgt::Fake, tempfile::TempDir) {
         let d = tempfile::tempdir().unwrap();
         let f = pgt::fake(recovery, lsn);
-        let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some("host={host} port={port} user=repl".into()));
+        let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(pgt::follow()));
         (Hook::new(node, Fence::new(d.path().join("fence")), b), f, d)
     }
 
@@ -484,7 +484,7 @@ mod tests {
         let mut c = call(14, "evo");
         c.follow = Some("10.0.0.57:5432".into());
         h.demote(&c).await.unwrap();
-        assert_eq!(f.0.lock().unwrap().live["primary_conninfo"], "host=10.0.0.57 port=5432 user=repl");
+        assert!(f.0.lock().unwrap().live["primary_conninfo"].contains("hostaddr='10.0.0.57' port='5432'"));
         let (h2, _f2, _d2) = pg_hook("dgx", false, 100);
         assert_eq!(h2.demote(&c).await.unwrap_err().status(), 501);
     }

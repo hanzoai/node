@@ -6,6 +6,8 @@
 //! session that turns read-only off still cannot get a commit acknowledged.
 
 use super::{Backend, BoxFut, Call, HookError, Role};
+use crate::ha::pg_tls::{conninfo_of, pairs};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -19,12 +21,72 @@ pub trait Sql: Send + Sync {
     fn rows<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<Vec<Vec<String>>, HookError>>;
 }
 
+/// The address a Postgres writer serves on, as a standby is told to dial it:
+/// an IP and a port, parsed whole. A name, a space, a scope or a key is no address.
+pub fn writer_addr(addr: &str) -> Result<SocketAddr, String> {
+    let sa: SocketAddr = addr.parse().map_err(|_| format!("{addr:?}: want ip:port"))?;
+    let scoped = matches!(sa, SocketAddr::V6(v6) if v6.scope_id() != 0);
+    if sa.port() == 0 || sa.ip().is_unspecified() || sa.ip().is_multicast() || scoped {
+        return Err(format!("{addr:?}: not an address a writer serves on"));
+    }
+    Ok(sa)
+}
+
+/// The `primary_conninfo` of a standby that follows a new writer, with the
+/// writer's address left to fill. The walreceiver must verify the writer, so the
+/// template must: `sslmode=verify-full` and an `sslrootcert`, `port={port}`, and
+/// the writer's IP as either `host={host}` (the certificate holds that IP) or
+/// `hostaddr={host}` beside a fixed `host=<name>` (the certificate holds that
+/// name). Nothing else in it is a placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowTemplate(Vec<(String, String)>);
+
+impl FollowTemplate {
+    pub fn parse(conninfo: &str) -> Result<Self, String> {
+        let pairs = pairs(conninfo).map_err(|e| format!("follow conninfo: {e}"))?;
+        let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        if let Some((_, (k, _))) = pairs.iter().enumerate().find(|(i, (k, _))| pairs[..*i].iter().any(|(n, _)| n == k)) {
+            return Err(format!("follow conninfo: {k} is set twice"));
+        }
+        if get("sslmode") != Some("verify-full") {
+            return Err("follow conninfo: sslmode must be verify-full".into());
+        }
+        if get("sslrootcert").is_none_or(str::is_empty) {
+            return Err("follow conninfo: sslrootcert is required".into());
+        }
+        let named = |v: Option<&str>| v.is_some_and(|v| !v.is_empty() && !v.contains(['{', '}']));
+        match (get("host"), get("hostaddr")) {
+            (Some("{host}"), None) => {}
+            (host, Some("{host}")) if named(host) => {}
+            _ => return Err("follow conninfo: want host={host}, or a fixed host= with hostaddr={host}".into()),
+        }
+        if get("port") != Some("{port}") {
+            return Err("follow conninfo: want port={port}".into());
+        }
+        let stray = |(k, v): &&(String, String)| !matches!(k.as_str(), "host" | "hostaddr" | "port") && v.contains(['{', '}']);
+        if let Some((k, _)) = pairs.iter().find(stray) {
+            return Err(format!("follow conninfo: {k} holds a placeholder; only host, hostaddr and port may"));
+        }
+        Ok(FollowTemplate(pairs))
+    }
+
+    /// The conninfo for a standby to follow `addr`. Only an IP and a port go in:
+    /// a name, a space or a key in `addr` is no address at all.
+    fn render(&self, addr: &str) -> Result<String, String> {
+        let sa = writer_addr(addr).map_err(|e| format!("follow {e}"))?;
+        let (ip, port) = (sa.ip().to_string(), sa.port().to_string());
+        let filled: Vec<_> =
+            self.0.iter().map(|(k, v)| (k.clone(), v.replace("{host}", &ip).replace("{port}", &port))).collect();
+        Ok(conninfo_of(&filled))
+    }
+}
+
 pub struct PgBackend<S: Sql> {
     pub sql: S,
     /// synchronous_standby_names once writable; the engine's own durability floor.
     pub sync_names: String,
-    /// `primary_conninfo` for a standby following a new writer; `{host}` and `{port}` are filled.
-    pub follow_conninfo: Option<String>,
+    /// `primary_conninfo` for a standby following a new writer.
+    pub follow_conninfo: Option<FollowTemplate>,
     /// Physical replication slots ensured on promotion (`HANZO_HA_PG_REPLICATION_SLOTS`).
     pub replication_slots: Vec<String>,
     pub settle: Duration,
@@ -51,7 +113,7 @@ pub fn parse_replication_slots(raw: Option<String>) -> Result<Vec<String>, Strin
 }
 
 impl<S: Sql> PgBackend<S> {
-    pub fn new(sql: S, sync_names: impl Into<String>, follow_conninfo: Option<String>) -> Self {
+    pub fn new(sql: S, sync_names: impl Into<String>, follow_conninfo: Option<FollowTemplate>) -> Self {
         PgBackend {
             sql,
             sync_names: sync_names.into(),
@@ -185,11 +247,7 @@ impl<S: Sql> Backend for PgBackend<S> {
                 .follow_conninfo
                 .as_ref()
                 .ok_or_else(|| HookError::Unsupported("no follow conninfo configured".into()))?;
-            let (h, p) = addr
-                .rsplit_once(':')
-                .filter(|(h, p)| !h.is_empty() && p.parse::<u16>().map(|n| n > 0).unwrap_or(false))
-                .ok_or_else(|| HookError::Unsupported(format!("follow {addr:?}: want host:port")))?;
-            let ci = tpl.replace("{host}", h).replace("{port}", p);
+            let ci = tpl.render(addr).map_err(HookError::Unsupported)?;
             if !self.in_recovery().await? {
                 return Err(HookError::Unsupported(
                     "a demoted primary stays fenced until its volume is re-seeded from the new writer".into(),
@@ -285,6 +343,14 @@ pub(crate) mod tests {
         Fake(Arc::new(Mutex::new(p)))
     }
 
+    /// What a deployment sets in `HANZO_HA_PG_FOLLOW_CONNINFO`.
+    pub fn follow() -> FollowTemplate {
+        FollowTemplate::parse(
+            "host=sql.hanzo.svc hostaddr={host} port={port} user=repl sslmode=verify-full sslrootcert=/run/hanzo/pg-ca.crt",
+        )
+        .unwrap()
+    }
+
     fn lit(sql: &str) -> String {
         let a = sql.find('\'').unwrap() + 1;
         let b = sql.rfind('\'').unwrap();
@@ -352,21 +418,98 @@ pub(crate) mod tests {
         assert_eq!(quote_lit("a'b"), "'a''b'");
     }
 
+    const FOLLOWING: &str = "host='sql.hanzo.svc' hostaddr='10.0.0.57' port='5432' user='repl' sslmode='verify-full' sslrootcert='/run/hanzo/pg-ca.crt'";
+
     #[tokio::test]
     async fn a_demoted_primary_stays_fenced_and_a_standby_follows_by_conninfo() {
-        let tpl = Some("host={host} port={port} user=repl".to_string());
         let f = fake(false, 500);
-        let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", tpl.clone());
+        let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(follow()));
         let err = b.follow("10.0.0.57:5432").await.unwrap_err();
         assert_eq!(err.status(), 501);
         assert!(err.message().contains("re-seeded"));
         assert!(f.0.lock().unwrap().log.is_empty(), "a primary is not reconfigured in place");
 
         let f = fake(true, 500);
-        let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", tpl);
+        let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(follow()));
         b.follow("10.0.0.57:5432").await.unwrap();
         let log = f.0.lock().unwrap().log.clone();
-        assert!(log[0].starts_with("ALTER SYSTEM SET primary_conninfo = 'host=10.0.0.57 port=5432 user=repl'"), "{log:?}");
+        assert_eq!(log[0], format!("ALTER SYSTEM SET primary_conninfo = '{}'", FOLLOWING.replace('\'', "''")), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn the_follow_address_is_an_ip_and_a_port_and_nothing_else() {
+        let f = fake(true, 500);
+        let b = PgBackend::new(f.clone(), "ANY 1 (*)", Some(follow()));
+        for addr in [
+            "x sslmode=disable host=evil:5432",
+            "10.0.0.57:5432 sslmode=disable",
+            "10.0.0.57 sslmode=disable:5432",
+            "evil.example:5432",
+            "localhost:5432",
+            "10.0.0.57",
+            "10.0.0.57:0",
+            "10.0.0.57:5432:1",
+            "10.0.0.57:65536",
+            " 10.0.0.57:5432",
+            "10.0.0.57:5432 ",
+            "10.0.0.57:5432\n",
+            "'10.0.0.57':5432",
+            "10.0.0.57:5432'",
+            "[fe80::1%2]:5432",
+            "[2001:db8::1]",
+            "2001:db8::1:5432",
+            "0.0.0.0:5432",
+            "224.0.0.1:5432",
+            "",
+        ] {
+            let err = b.follow(addr).await.unwrap_err();
+            assert_eq!(err.status(), 501, "{addr:?}");
+        }
+        assert!(f.0.lock().unwrap().log.is_empty(), "nothing reached the engine");
+    }
+
+    #[tokio::test]
+    async fn an_ipv4_and_an_ipv6_writer_round_trip_into_the_conninfo() {
+        for (addr, ip) in [("10.0.0.57:5432", "10.0.0.57"), ("[2001:db8::1]:6432", "2001:db8::1")] {
+            let f = fake(true, 500);
+            let b = PgBackend::new(f.clone(), "ANY 1 (*)", Some(follow()));
+            b.follow(addr).await.unwrap();
+            let want = FOLLOWING.replace("10.0.0.57", ip).replace("'5432'", &format!("'{}'", addr.rsplit(':').next().unwrap()));
+            assert_eq!(f.0.lock().unwrap().live["primary_conninfo"], want);
+            let back = pairs(&want).unwrap();
+            assert!(back.contains(&("hostaddr".to_string(), ip.to_string())), "{back:?}");
+            assert!(ip.parse::<std::net::IpAddr>().is_ok());
+        }
+    }
+
+    #[test]
+    fn a_follow_template_must_verify_the_writer_and_say_where_the_address_goes() {
+        let ca = "sslmode=verify-full sslrootcert=/run/hanzo/pg-ca.crt";
+        for ok in [
+            format!("host=sql.hanzo.svc hostaddr={{host}} port={{port}} {ca}"),
+            format!("host={{host}} port={{port}} user=repl {ca}"),
+            format!("host='sql.hanzo.svc' hostaddr='{{host}}' port='{{port}}' options='-c a=b' {ca}"),
+        ] {
+            assert!(FollowTemplate::parse(&ok).is_ok(), "{ok}");
+        }
+        for (bad, why) in [
+            ("host=sql hostaddr={host} port={port} sslrootcert=/ca", "no sslmode"),
+            ("host=sql hostaddr={host} port={port} sslmode=require sslrootcert=/ca", "sslmode=require"),
+            ("host=sql hostaddr={host} port={port} sslmode=verify-ca sslrootcert=/ca", "sslmode=verify-ca"),
+            ("host=sql hostaddr={host} port={port} sslmode=verify-full", "no sslrootcert"),
+            ("host=sql hostaddr={host} port={port} sslmode=verify-full sslrootcert=", "empty sslrootcert"),
+            ("host=sql port={port} sslmode=verify-full sslrootcert=/ca", "the address goes nowhere"),
+            ("host={host} hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca", "both"),
+            ("hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca", "no name to verify"),
+            ("host=x{host} hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca", "a half placeholder in the name"),
+            ("host=sql hostaddr={host} port=5432 sslmode=verify-full sslrootcert=/ca", "a fixed port"),
+            ("host=sql hostaddr={host} port={port} user={host} sslmode=verify-full sslrootcert=/ca", "a placeholder elsewhere"),
+            ("host=sql hostaddr={host} port={port} sslmode=verify-full sslmode=disable sslrootcert=/ca", "set twice"),
+            ("host=sql host=evil hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca", "host set twice"),
+            ("postgres://u@{host}:{port}/db?sslmode=verify-full", "a URI"),
+        ] {
+            assert!(FollowTemplate::parse(bad).is_err(), "{why}: {bad}");
+        }
     }
 
     #[tokio::test]
