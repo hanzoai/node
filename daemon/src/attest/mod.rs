@@ -29,7 +29,8 @@
 //! Only hashes leave the host.
 //!
 //! The ledger line says `recorded`, not `attested`: it records what the engine measured and the
-//! host declared, it does not vouch for either.
+//! host declared, it does not vouch for either. `eval.run` returns the line signed with the
+//! device key, with the generated token ids and the completion bound in (`sign`).
 //!
 //! An answer that cannot be recorded is still answered, with the reason in the reply header and
 //! a line in the ledger: an unmeasured model, a reply without a run record, image/audio/video
@@ -45,6 +46,8 @@ use sha3::{Digest, Keccak256};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+pub mod sign;
 
 pub type Hash = [u8; 32];
 
