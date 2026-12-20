@@ -5,15 +5,15 @@
 //! Semantics match `pkg/drivers/quasar/store.go` with atomic LSM compaction.
 
 use crate::ha::backend::{key_in_range, BackendError, BatchOp, Event, EventBatch, KeyValue};
-use crate::ha::hardstate::{self, MAX_TERM};
-use crate::ha::zapdb_store::ZapdbWal;
+use crate::ha::hardstate::{self, Fault, MAX_TERM};
 use crate::ha::wal::ReplayStats;
 use crate::ha::zap::{SnapshotData, SyncResp, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY};
+use crate::ha::zapdb_store::ZapdbWal;
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
@@ -78,6 +78,44 @@ impl Entry {
     }
 }
 
+/// The longest key the log database holds: its key length is a `u16`.
+pub const MAX_KEY_LEN: usize = u16::MAX as usize;
+
+/// A key the log database can hold as a floor entry: 1 to 65535 bytes.
+pub(crate) fn key_fits(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_KEY_LEN
+}
+
+fn check_key(key: &str) -> Result<(), BackendError> {
+    if key_fits(key) {
+        return Ok(());
+    }
+    Err(BackendError::Unsupported(format!(
+        "key of {} bytes is outside 1..={MAX_KEY_LEN}",
+        key.len()
+    )))
+}
+
+/// Every log entry in `records` carries a key the log database can hold.
+/// Compaction marks carry no key.
+pub(crate) fn records_fit(records: &[WalRecord]) -> bool {
+    records
+        .iter()
+        .all(|r| r.rec_type != MSG_LOG_ENTRY || key_fits(&r.key))
+}
+
+/// Every entry a snapshot carries holds a key the log database can hold.
+pub(crate) fn snapshot_fits(snap: &SnapshotData) -> bool {
+    snap.floor_entries
+        .iter()
+        .chain(&snap.log_entries)
+        .all(|r| key_fits(&r.key))
+}
+
+const SOUND: u8 = 0;
+const FULL: u8 = 1;
+const BROKEN: u8 = 2;
+
 struct StoreInner {
     log: Vec<Arc<Entry>>,
     keys: BTreeMap<String, Vec<Arc<Entry>>>,
@@ -91,8 +129,12 @@ pub struct MvccStore {
     term: AtomicU64,
     last_entry_term: AtomicU64,
     closed: AtomicBool,
-    /// Set when a write to the log failed; the store never clears it.
-    io_failed: AtomicBool,
+    /// `SOUND`, `FULL` or `BROKEN`. A write the disk refused for want of room
+    /// sets `FULL`, which `recover` clears once the log reopens with every
+    /// acknowledged entry in it; any other refusal, and a panic under the
+    /// commit lock, set `BROKEN`, which only a restart clears.
+    fault: AtomicU8,
+    dir: PathBuf,
     wal: ZapdbWal,
     notify_tx: watch::Sender<i64>,
     pub replay_stats: ReplayStats,
@@ -100,51 +142,21 @@ pub struct MvccStore {
 
 impl MvccStore {
     pub fn open(dir: &Path, sync_writes: bool) -> io::Result<Arc<Self>> {
-        let mut inner = StoreInner {
-            log: Vec::new(),
-            keys: BTreeMap::new(),
-        };
-        let mut cur_rev: i64 = 0;
-        let mut compact_rev: i64 = 0;
-        let mut term: u64 = 0;
-        let mut last_entry_term: u64 = 0;
-
         let wal = ZapdbWal::open(dir, sync_writes)?;
         let (snap, replay_stats) = wal.replay()?;
-        if snap.current_revision > 0 || !snap.floor_entries.is_empty() || !snap.log_entries.is_empty() || snap.term > 0 {
-            load_snapshot_into(
-                &mut inner,
-                &mut term,
-                &mut compact_rev,
-                &mut cur_rev,
-                &mut last_entry_term,
-                &snap,
-            );
-        }
-        // A term above the ceiling is not one any member held: it is not carried
-        // into the store's own term.
-        if term > MAX_TERM {
-            term = inner
-                .keys
-                .values()
-                .flatten()
-                .map(|e| e.term)
-                .filter(|t| *t <= MAX_TERM)
-                .max()
-                .unwrap_or(0);
-        }
-
-        let (notify_tx, _) = watch::channel(cur_rev);
+        let loaded = Loaded::from(&snap);
+        let (notify_tx, _) = watch::channel(loaded.cur_rev);
 
         Ok(Arc::new(Self {
             commit_mu: Mutex::new(()),
-            inner: RwLock::new(inner),
-            current_revision: AtomicI64::new(cur_rev),
-            compact_revision: AtomicI64::new(compact_rev),
-            term: AtomicU64::new(term),
-            last_entry_term: AtomicU64::new(last_entry_term),
+            inner: RwLock::new(loaded.inner),
+            current_revision: AtomicI64::new(loaded.cur_rev),
+            compact_revision: AtomicI64::new(loaded.compact_rev),
+            term: AtomicU64::new(loaded.term),
+            last_entry_term: AtomicU64::new(loaded.last_entry_term),
             closed: AtomicBool::new(false),
-            io_failed: AtomicBool::new(false),
+            fault: AtomicU8::new(SOUND),
+            dir: dir.to_path_buf(),
             wal,
             notify_tx,
             replay_stats,
@@ -153,7 +165,7 @@ impl MvccStore {
 
     pub fn close(&self) -> io::Result<()> {
         self.closed.store(true, Ordering::SeqCst);
-        let _guard = self.commit_mu.lock().unwrap();
+        let _guard = self.commit_lock()?;
         self.wal.close()
     }
 
@@ -170,16 +182,87 @@ impl MvccStore {
         self.wal.size()
     }
 
-    /// True once a write to the log has failed. The log may then hold less than
-    /// the store has acknowledged, so the member above it stops serving.
+    /// True while a write to the log has failed and not been recovered. The
+    /// log may then hold less than the store has acknowledged, so the member
+    /// above it stops serving.
     pub fn failed(&self) -> bool {
-        self.io_failed.load(Ordering::Acquire)
+        self.fault.load(Ordering::Acquire) != SOUND
+    }
+
+    pub(crate) fn fault(&self) -> Option<Fault> {
+        match self.fault.load(Ordering::Acquire) {
+            SOUND => None,
+            FULL => Some(Fault::Full),
+            _ => Some(Fault::Broken),
+        }
     }
 
     pub(crate) fn log_failed(&self, e: &std::io::Error) {
-        if hardstate::is_storage_fault(e) {
-            self.io_failed.store(true, Ordering::Release);
+        match hardstate::fault_of(e) {
+            None => {}
+            Some(Fault::Full) => {
+                let _ =
+                    self.fault
+                        .compare_exchange(SOUND, FULL, Ordering::AcqRel, Ordering::Acquire);
+            }
+            Some(Fault::Broken) => self.fault.store(BROKEN, Ordering::Release),
         }
+    }
+
+    fn broke(&self) {
+        self.fault.store(BROKEN, Ordering::Release);
+    }
+
+    /// The commit lock. A panic under it leaves the log in an unknown state:
+    /// the store is marked broken and every later commit is refused.
+    fn commit_lock(&self) -> Result<MutexGuard<'_, ()>, io::Error> {
+        self.commit_mu.lock().map_err(|_| {
+            self.broke();
+            io::Error::other("quasar store: a commit panicked under the commit lock")
+        })
+    }
+
+    /// Brings a store that stopped for want of room back without a restart.
+    /// Succeeds only when a probe write fits, the log reopens, and the reopened
+    /// log holds every entry this store has acknowledged. The in-memory index is
+    /// rebuilt from the reopened log, so it is exactly what a restart would
+    /// load. A store that is not out of room is left as it is.
+    pub fn recover(&self) -> io::Result<()> {
+        if self.fault() != Some(Fault::Full) {
+            return Ok(());
+        }
+        hardstate::room(&self.dir)?;
+        let _cguard = self.commit_lock()?;
+        self.wal.reopen()?;
+        let (snap, _) = self.wal.replay()?;
+        let loaded = Loaded::from(&snap);
+        let mut inner = self.inner.write().unwrap();
+        let held_rev = self.current_revision.load(Ordering::Acquire);
+        let held_term = self.last_entry_term.load(Ordering::Acquire);
+        if loaded.cur_rev < held_rev
+            || (loaded.cur_rev == held_rev && loaded.last_entry_term != held_term)
+        {
+            drop(inner);
+            self.broke();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "quasar store: the reopened log lacks an acknowledged entry",
+            ));
+        }
+        *inner = loaded.inner;
+        self.set_term(loaded.term);
+        self.compact_revision
+            .store(loaded.compact_rev, Ordering::Release);
+        self.current_revision
+            .store(loaded.cur_rev, Ordering::Release);
+        self.last_entry_term
+            .store(loaded.last_entry_term, Ordering::Release);
+        let rev = loaded.cur_rev;
+        self.fault.store(SOUND, Ordering::Release);
+        drop(inner);
+        drop(_cguard);
+        let _ = self.notify_tx.send(rev);
+        Ok(())
     }
 
     pub fn current_revision(&self) -> i64 {
@@ -230,6 +313,7 @@ impl MvccStore {
         let inner = self.inner.read().unwrap();
         let cur_rev = self.current_revision.load(Ordering::Acquire);
         let prev_term = self.last_entry_term.load(Ordering::Acquire);
+        check_key(key).map_err(|e| (cur_rev, e))?;
         if let Some(latest) = latest_in(&inner, key) {
             if !latest.deleted {
                 return Err((cur_rev, BackendError::KeyExists));
@@ -405,6 +489,10 @@ impl MvccStore {
         for op in ops {
             match op {
                 GroupOp::Create { key, value, lease } => {
+                    if let Err(e) = check_key(key) {
+                        results.push(Err(e));
+                        continue;
+                    }
                     if current(&mut seen, key).is_some_and(|c| !c.deleted) {
                         results.push(Err(BackendError::KeyExists));
                         continue;
@@ -579,6 +667,7 @@ impl MvccStore {
                     }
                 }
                 BatchOp::Create { key, value, lease } => {
+                    check_key(key)?;
                     let cur = resolve(&mut overlay, key);
                     if cur.as_ref().is_some_and(|o| !o.deleted) {
                         return Err(BackendError::KeyExists);
@@ -614,6 +703,7 @@ impl MvccStore {
                     expected_rev,
                     lease,
                 } => {
+                    check_key(key)?;
                     let cur = resolve(&mut overlay, key);
                     match (expected_rev, cur) {
                         (Some(exp), Some(o)) if !o.deleted => {
@@ -744,6 +834,20 @@ impl MvccStore {
 
     // ── Durable Commit & Snapshot Install ────────────────────────────────────
 
+    /// Lets a write through to the log. A store that ran out of room tries to
+    /// recover first; a broken one refuses.
+    fn admit(&self) -> Result<(), BackendError> {
+        match self.fault() {
+            None => Ok(()),
+            Some(Fault::Full) => self
+                .recover()
+                .map_err(|e| BackendError::Internal(format!("quasar store: out of room: {e}"))),
+            Some(Fault::Broken) => Err(BackendError::Internal(
+                "quasar store: the log failed; restart the member".into(),
+            )),
+        }
+    }
+
     pub fn commit_records(self: &Arc<Self>, records: &[WalRecord]) -> Result<(), BackendError> {
         if records.is_empty() {
             return Ok(());
@@ -754,7 +858,15 @@ impl MvccStore {
                 rec.term
             )));
         }
-        let _cguard = self.commit_mu.lock().unwrap();
+        if !records_fit(records) {
+            return Err(BackendError::Unsupported(format!(
+                "a key outside 1..={MAX_KEY_LEN} bytes"
+            )));
+        }
+        self.admit()?;
+        let _cguard = self
+            .commit_lock()
+            .map_err(|e| BackendError::Internal(e.to_string()))?;
         let mut expected_rev = self.current_revision.load(Ordering::Acquire);
         let mut compact_rev = self.compact_revision.load(Ordering::Acquire);
         let mut max_term = self.term.load(Ordering::Acquire);
@@ -857,7 +969,10 @@ impl MvccStore {
         let store = Arc::clone(self);
         tokio::task::spawn_blocking(move || store.commit_records(&records))
             .await
-            .map_err(|e| BackendError::Internal(format!("quasar commit join: {e}")))?
+            .map_err(|e| {
+                self.broke();
+                BackendError::Internal(format!("quasar commit join: {e}"))
+            })?
     }
 
     /// Replaces the whole store with `snap`. A snapshot below this store's own
@@ -877,7 +992,15 @@ impl MvccStore {
                 "quasar store: snapshot term is past the ceiling".into(),
             ));
         }
-        let _cguard = self.commit_mu.lock().unwrap();
+        if !snapshot_fits(snap) {
+            return Err(BackendError::Unsupported(format!(
+                "a snapshot key outside 1..={MAX_KEY_LEN} bytes"
+            )));
+        }
+        self.admit()?;
+        let _cguard = self
+            .commit_lock()
+            .map_err(|e| BackendError::Internal(e.to_string()))?;
         if snap.current_revision < self.current_revision.load(Ordering::Acquire) {
             return Ok(false);
         }
@@ -913,7 +1036,10 @@ impl MvccStore {
         let store = Arc::clone(self);
         tokio::task::spawn_blocking(move || store.install_snapshot(&snap))
             .await
-            .map_err(|e| BackendError::Internal(format!("quasar install_snapshot join: {e}")))?
+            .map_err(|e| {
+                self.broke();
+                BackendError::Internal(format!("quasar install_snapshot join: {e}"))
+            })?
     }
 
     /// True when every committed write is fsynced before it is acknowledged.
@@ -1179,6 +1305,61 @@ fn log_index_after(mut rev: i64, compact_rev: i64) -> Result<usize, BackendError
     Ok(rev as usize)
 }
 
+/// The in-memory index and counters a log's contents load into.
+struct Loaded {
+    inner: StoreInner,
+    term: u64,
+    compact_rev: i64,
+    cur_rev: i64,
+    last_entry_term: u64,
+}
+
+impl Loaded {
+    fn from(snap: &SnapshotData) -> Self {
+        let mut inner = StoreInner {
+            log: Vec::new(),
+            keys: BTreeMap::new(),
+        };
+        let mut term: u64 = 0;
+        let mut compact_rev: i64 = 0;
+        let mut cur_rev: i64 = 0;
+        let mut last_entry_term: u64 = 0;
+        if snap.current_revision > 0
+            || !snap.floor_entries.is_empty()
+            || !snap.log_entries.is_empty()
+            || snap.term > 0
+        {
+            load_snapshot_into(
+                &mut inner,
+                &mut term,
+                &mut compact_rev,
+                &mut cur_rev,
+                &mut last_entry_term,
+                snap,
+            );
+        }
+        // A term above the ceiling is not one any member held: it is not carried
+        // into the store's own term.
+        if term > MAX_TERM {
+            term = inner
+                .keys
+                .values()
+                .flatten()
+                .map(|e| e.term)
+                .filter(|t| *t <= MAX_TERM)
+                .max()
+                .unwrap_or(0);
+        }
+        Self {
+            inner,
+            term,
+            compact_rev,
+            cur_rev,
+            last_entry_term,
+        }
+    }
+}
+
 fn load_snapshot_into(
     inner: &mut StoreInner,
     term: &mut u64,
@@ -1368,5 +1549,310 @@ mod group_tests {
         assert_eq!(revs, vec![1, 2, 3, 4], "contiguous, no gap for rejected writes");
         assert!(records[2].deleted);
         assert_eq!(records[3].create_revision, 4, "recreated key starts a new generation");
+    }
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+    use crate::ha::zap::MSG_LOG_ENTRY;
+
+    fn entry(term: u64, revision: i64, key: &str, value: &str) -> WalRecord {
+        WalRecord {
+            rec_type: MSG_LOG_ENTRY,
+            term,
+            revision,
+            create_revision: revision,
+            version: 1,
+            created: true,
+            key: key.into(),
+            value: Some(value.as_bytes().to_vec()),
+            ..Default::default()
+        }
+    }
+
+    fn open_with(n: i64) -> (tempfile::TempDir, Arc<MvccStore>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MvccStore::open(dir.path(), true).unwrap();
+        for i in 1..=n {
+            store
+                .commit_records(&[entry(1, i, &format!("/k{i}"), &format!("v{i}"))])
+                .unwrap();
+        }
+        (dir, store)
+    }
+
+    fn keys(store: &MvccStore) -> Vec<(String, i64, Vec<u8>)> {
+        store
+            .list("", "", 0, 0, false)
+            .unwrap()
+            .1
+            .into_iter()
+            .map(|kv| (kv.key, kv.mod_revision, kv.value))
+            .collect()
+    }
+
+    fn poison_commit_lock(store: &Arc<MvccStore>) {
+        let s = Arc::clone(store);
+        let _ = std::thread::spawn(move || {
+            let _held = s.commit_mu.lock().unwrap();
+            panic!("a panic under the commit lock");
+        })
+        .join();
+    }
+
+    fn enospc() -> io::Error {
+        io::Error::from_raw_os_error(libc::ENOSPC)
+    }
+
+    #[test]
+    fn a_key_the_log_cannot_hold_is_refused_before_the_commit_lock_is_taken() {
+        let (_dir, store) = open_with(1);
+        poison_commit_lock(&store);
+        let long = "k".repeat(MAX_KEY_LEN + 1);
+        for bad in ["", long.as_str()] {
+            let r = store.commit_records(&[entry(1, 2, bad, "x")]);
+            assert!(matches!(r, Err(BackendError::Unsupported(_))), "{r:?}");
+            assert!(
+                !store.failed(),
+                "a refused key was taken for a fault of the disk"
+            );
+        }
+        let snap = SnapshotData {
+            term: 1,
+            compact_revision: 0,
+            current_revision: 5,
+            last_entry_term: 1,
+            floor_entries: vec![entry(1, 1, "", "x")],
+            log_entries: Vec::new(),
+        };
+        assert!(matches!(
+            store.install_snapshot(&snap),
+            Err(BackendError::Unsupported(_))
+        ));
+        assert!(!store.failed());
+        // A key the database holds reaches the lock, which a panic poisoned.
+        assert!(store.commit_records(&[entry(1, 2, "/ok", "x")]).is_err());
+        assert_eq!(store.fault(), Some(Fault::Broken));
+    }
+
+    #[test]
+    fn a_panic_under_the_commit_lock_breaks_the_store_for_good() {
+        let (_dir, store) = open_with(2);
+        poison_commit_lock(&store);
+        assert!(!store.failed(), "nothing has failed yet");
+        assert!(store.commit_records(&[entry(1, 3, "/k3", "v3")]).is_err());
+        assert_eq!(store.fault(), Some(Fault::Broken));
+        assert!(store.close().is_err());
+        // A broken store is not recovered by asking.
+        store.recover().unwrap();
+        assert_eq!(store.fault(), Some(Fault::Broken));
+        assert!(store.commit_records(&[entry(1, 3, "/k3", "v3")]).is_err());
+    }
+
+    #[test]
+    fn a_write_that_cannot_hold_its_key_is_rejected_where_it_is_prepared() {
+        let (_dir, store) = open_with(0);
+        let long = "k".repeat(MAX_KEY_LEN + 1);
+        assert!(matches!(
+            store.prepare_create(1, "", b"v".to_vec(), 0),
+            Err((_, BackendError::Unsupported(_)))
+        ));
+        let ops = vec![
+            GroupOp::Create {
+                key: String::new(),
+                value: b"v".to_vec(),
+                lease: 0,
+            },
+            GroupOp::Create {
+                key: long.clone(),
+                value: b"v".to_vec(),
+                lease: 0,
+            },
+            GroupOp::Create {
+                key: "/ok".into(),
+                value: b"v".to_vec(),
+                lease: 0,
+            },
+        ];
+        let (records, _, _, results) = store.prepare_group(1, &ops);
+        assert!(matches!(results[0], Err(BackendError::Unsupported(_))));
+        assert!(matches!(results[1], Err(BackendError::Unsupported(_))));
+        assert!(
+            matches!(results[2], Ok(GroupOut::Created(1))),
+            "a refused write took the batch down"
+        );
+        assert_eq!(records.len(), 1);
+        let batch = vec![BatchOp::Create {
+            key: long,
+            value: b"v".to_vec(),
+            lease: 0,
+        }];
+        assert!(matches!(
+            store.prepare_batch(1, &batch),
+            Err(BackendError::Unsupported(_))
+        ));
+        let batch = vec![BatchOp::PutOrUpdate {
+            key: String::new(),
+            value: b"v".to_vec(),
+            expected_rev: None,
+            lease: 0,
+        }];
+        assert!(matches!(
+            store.prepare_batch(1, &batch),
+            Err(BackendError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn the_longest_key_survives_compaction() {
+        let (_dir, store) = open_with(0);
+        let longest = "k".repeat(MAX_KEY_LEN);
+        store.commit_records(&[entry(1, 1, &longest, "a")]).unwrap();
+        store.commit_records(&[entry(1, 2, "/b", "b")]).unwrap();
+        store
+            .commit_records(&[WalRecord {
+                rec_type: MSG_COMPACT,
+                term: 1,
+                revision: 2,
+                compact_revision: 2,
+                ..Default::default()
+            }])
+            .unwrap();
+        assert!(!store.failed());
+        assert_eq!(
+            store.get(&longest, 0, false).unwrap().1.unwrap().value,
+            b"a"
+        );
+    }
+
+    #[test]
+    fn a_compaction_over_a_key_already_in_the_log_that_the_database_cannot_hold_fails_without_a_panic(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = ZapdbWal::open(dir.path(), true).unwrap();
+        for bad in [
+            entry(1, 1, "", "x"),
+            entry(1, 1, &"k".repeat(MAX_KEY_LEN + 1), "x"),
+        ] {
+            let e = wal.compact_prune(1, &[bad.clone()], &[]).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            let snap = SnapshotData {
+                term: 1,
+                compact_revision: 1,
+                current_revision: 1,
+                last_entry_term: 1,
+                floor_entries: vec![bad],
+                log_entries: Vec::new(),
+            };
+            assert_eq!(
+                wal.install_snapshot(&snap).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let e = wal.compact_prune(1, &[], &[String::new()]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_store_that_ran_out_of_room_comes_back_with_everything_it_held() {
+        let (_dir, store) = open_with(3);
+        let before = keys(&store);
+        store.log_failed(&enospc());
+        assert_eq!(store.fault(), Some(Fault::Full));
+        assert!(store.failed());
+        store.recover().unwrap();
+        assert!(!store.failed());
+        assert_eq!(
+            keys(&store),
+            before,
+            "recovery changed what the store holds"
+        );
+        assert_eq!(store.current_revision(), 3);
+        store.commit_records(&[entry(1, 4, "/k4", "v4")]).unwrap();
+        assert_eq!(store.current_revision(), 4);
+    }
+
+    #[test]
+    fn a_write_to_a_store_that_ran_out_of_room_recovers_it_first() {
+        let (dir, store) = open_with(2);
+        store.log_failed(&enospc());
+        store.commit_records(&[entry(1, 3, "/k3", "v3")]).unwrap();
+        assert!(!store.failed());
+        drop(store);
+        let again = MvccStore::open(dir.path(), true).unwrap();
+        assert_eq!(
+            again.current_revision(),
+            3,
+            "the write after recovery was not durable"
+        );
+    }
+
+    #[test]
+    fn a_store_that_stopped_itself_stays_recoverable_when_it_reports_it_again() {
+        let (_dir, store) = open_with(1);
+        store.log_failed(&enospc());
+        // Every later write meets the stopped database.
+        store.log_failed(&io::Error::other(hardstate::DbStopped));
+        assert_eq!(store.fault(), Some(Fault::Full));
+        // A disk error from then on is another matter.
+        store.log_failed(&io::Error::from_raw_os_error(libc::EIO));
+        assert_eq!(store.fault(), Some(Fault::Broken));
+        store.log_failed(&enospc());
+        assert_eq!(
+            store.fault(),
+            Some(Fault::Broken),
+            "a broken store was downgraded"
+        );
+    }
+
+    #[test]
+    fn a_log_that_lost_an_acknowledged_entry_is_not_taken_back() {
+        let (_dir, store) = open_with(3);
+        // The log under the store falls behind what the store acknowledged.
+        let older = SnapshotData {
+            term: 1,
+            compact_revision: 0,
+            current_revision: 1,
+            last_entry_term: 1,
+            floor_entries: Vec::new(),
+            log_entries: vec![entry(1, 1, "/k1", "v1")],
+        };
+        store.wal.install_snapshot(&older).unwrap();
+        store.log_failed(&enospc());
+        let e = store.recover().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(store.fault(), Some(Fault::Broken));
+        assert_eq!(
+            store.current_revision(),
+            3,
+            "the store gave up entries it acknowledged"
+        );
+    }
+
+    #[test]
+    fn a_store_whose_disk_is_broken_refuses_writes_and_is_not_recovered() {
+        let (_dir, store) = open_with(1);
+        store.log_failed(&io::Error::from_raw_os_error(libc::EIO));
+        store.recover().unwrap();
+        assert_eq!(store.fault(), Some(Fault::Broken));
+        assert!(store.commit_records(&[entry(1, 2, "/k2", "v2")]).is_err());
+        assert_eq!(store.current_revision(), 1);
+    }
+
+    #[test]
+    fn reopening_the_log_releases_it_and_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = ZapdbWal::open(dir.path(), true).unwrap();
+        wal.append_records(&[entry(1, 1, "/a", "1"), entry(1, 2, "/b", "2")], 1, 2, 1)
+            .unwrap();
+        let (before, _) = wal.replay().unwrap();
+        wal.reopen().unwrap();
+        wal.reopen().unwrap();
+        let (after, _) = wal.replay().unwrap();
+        assert_eq!(after.current_revision, before.current_revision);
+        assert_eq!(after.log_entries.len(), 2);
+        wal.append_records(&[entry(1, 3, "/c", "3")], 1, 3, 1)
+            .unwrap();
     }
 }

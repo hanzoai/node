@@ -7,12 +7,12 @@
 use crate::ha::backend::{
     BackendError, BackendStatus, BatchOp, EventBatch, KeyValue, StorageBackend, WatchResult,
 };
+use crate::ha::hardstate::{self, Fault, HardState, MAX_TERM};
 use crate::ha::quasar_bft::{
     compute_records_digest, decode_quorum_cert, encode_quorum_cert, QuasarBftConfig,
     QuasarBftEngine, MIN_BFT_COMMITTEE,
 };
-use crate::ha::hardstate::{self, HardState, MAX_TERM};
-use crate::ha::store::{GroupOp, GroupOut, GroupResult, MvccStore};
+use crate::ha::store::{records_fit, snapshot_fits, GroupOp, GroupOut, GroupResult, MvccStore};
 use crate::ha::zap::{
     code_to_error, decode_append_req, decode_append_resp, decode_batch_ops,
     decode_bft_commit_req, decode_bft_sync_req, decode_bft_sync_resp, decode_bft_vote_req,
@@ -774,6 +774,9 @@ pub struct QuasarBackend {
     /// heartbeat, answers no peer, claims no quorum and is nobody's writer;
     /// only a restart clears it.
     halted: AtomicBool,
+    /// Set when this member's own storage ran out of room. It stands down as a
+    /// halted member does, and `recover` clears it once the disk takes writes.
+    stalled: AtomicBool,
     stop_notify: Notify,
     bg_tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
@@ -891,6 +894,7 @@ impl QuasarBackend {
             peer_rep_sem,
             closed: AtomicBool::new(false),
             halted: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
             stop_notify: Notify::new(),
             bg_tasks: StdMutex::new(Vec::new()),
         });
@@ -943,17 +947,21 @@ impl QuasarBackend {
         *self.transport.bound_addr.lock().unwrap()
     }
 
-    /// True once this member's own storage has failed: its log, or the file
-    /// that holds its term. Sticky until restart.
+    /// True while this member's own storage has failed: its log, or the file
+    /// that holds its term. A broken disk is sticky until restart; one that ran
+    /// out of room clears when `recover` finds room again.
     fn halted(&self) -> bool {
         if self.halted.load(Ordering::Acquire) {
             return true;
         }
-        if self.store.failed() {
-            self.halt("the log could not be written");
-            return true;
+        match self.store.fault() {
+            Some(Fault::Broken) => {
+                self.halt("the log could not be written");
+                true
+            }
+            Some(Fault::Full) => true,
+            None => self.stalled.load(Ordering::Acquire),
         }
-        false
     }
 
     fn halt(&self, why: &str) {
@@ -965,6 +973,58 @@ impl QuasarBackend {
                     self.cfg.node_id
                 ),
             );
+        }
+    }
+
+    /// Stands this member down for a write its own disk refused: out of room
+    /// recovers, anything else is a halt.
+    fn storage_failed(&self, e: &io::Error, why: &str) {
+        match hardstate::fault_of(e) {
+            None => {}
+            Some(Fault::Broken) => self.halt(why),
+            Some(Fault::Full) => {
+                if !self.stalled.swap(true, Ordering::AcqRel) {
+                    crate::proc::rate_limited_eprintln(
+                        "quasar.stalled",
+                        &format!(
+                            "quasar[{}]: out of room, member stood down: {why}",
+                            self.cfg.node_id
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// True while the member waits for room on its disk.
+    fn out_of_room(&self) -> bool {
+        self.store.fault() == Some(Fault::Full) || self.stalled.load(Ordering::Acquire)
+    }
+
+    /// Rejoins after running out of room, with no restart. The log reopens and
+    /// must hold every entry this member acknowledged, and a mebibyte must fit
+    /// on the disk. A write that was in flight may have reached some peers, so
+    /// the next write catches up before it claims a term. A member whose disk
+    /// is broken stays down.
+    async fn recover(self: &Arc<Self>) {
+        if self.halted.load(Ordering::Acquire) {
+            return;
+        }
+        let _promise = self.promise_mu.lock().await;
+        let store = Arc::clone(&self.store);
+        let dir = self.cfg.data_dir.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            store.recover()?;
+            hardstate::room(&dir)
+        })
+        .await;
+        match outcome {
+            Ok(Ok(())) => {
+                self.stalled.store(false, Ordering::Release);
+                self.state.write().unwrap().writer_synced_term = 0;
+            }
+            Ok(Err(e)) => self.storage_failed(&e, &format!("recovery: {e}")),
+            Err(e) => self.halt(&format!("recovery panicked: {e}")),
         }
     }
 
@@ -1119,8 +1179,8 @@ impl QuasarBackend {
             .await
             .map_err(|e| BackendError::Internal(format!("quasar persist term join: {e}")))?
             .map_err(|e| {
-                if e.kind() != io::ErrorKind::InvalidInput && hardstate::is_storage_fault(&e) {
-                    self.halt(&format!("persist term {term}: {e}"));
+                if e.kind() != io::ErrorKind::InvalidInput {
+                    self.storage_failed(&e, &format!("persist term {term}: {e}"));
                 }
                 BackendError::Internal(format!("quasar persist term {term}: {e}"))
             })?;
@@ -1450,6 +1510,9 @@ impl QuasarBackend {
                     if self.closed.load(Ordering::Acquire) {
                         return;
                     }
+                    if self.out_of_room() {
+                        self.recover().await;
+                    }
                     self.probe_peers().await;
                 }
             }
@@ -1666,7 +1729,11 @@ impl QuasarBackend {
         let reach = hardstate::reach(self.state.read().unwrap().term);
         let in_bounds = resp.term <= reach
             && records_within(resp.term, &resp.entries)
-            && resp.snapshot.as_ref().is_none_or(snapshot_within);
+            && records_fit(&resp.entries)
+            && resp
+                .snapshot
+                .as_ref()
+                .is_none_or(|s| snapshot_within(s) && snapshot_fits(s));
         if !in_bounds {
             return Err(BackendError::Internal(
                 "quasar: a peer's log carries a term out of range".into(),
@@ -1708,7 +1775,9 @@ impl QuasarBackend {
                     Err(_) => return Err(commit_err),
                 };
                 return match snap_resp.snapshot {
-                    Some(snap) if snapshot_within(&snap) && snap.term <= reach => {
+                    Some(snap)
+                        if snapshot_within(&snap) && snapshot_fits(&snap) && snap.term <= reach =>
+                    {
                         match self.install_pulled_snapshot(snap, decided, peer_addr).await {
                             Ok(true) => Ok(()),
                             Ok(false) | Err(_) => Err(commit_err),
@@ -2616,26 +2685,21 @@ impl QuasarBackend {
         };
         let ops: Vec<GroupOp> = batch.iter().map(|s| s.op.clone()).collect();
         let (records, prev_rev, prev_term, results) = self.store.prepare_group(term, &ops);
-        let replicated = if records.is_empty() {
-            Ok(())
-        } else {
+        if !records.is_empty() {
             let sent = self
                 .replicate_batch_to_quorum(term, prev_rev, prev_term, records)
                 .await;
-            if sent.is_ok() {
-                self.served(&self.cfg.node_id);
+            // Every answer in the batch was computed against the state the
+            // batch would have made, writes that changed nothing and writes
+            // that were refused included. A batch that did not commit made no
+            // such state, so none of its answers stand.
+            if let Err(e) = sent {
+                return fail_all(batch, e);
             }
-            sent
-        };
+            self.served(&self.cfg.node_id);
+        }
         for (slot, result) in batch.into_iter().zip(results) {
-            let out = match (&replicated, result) {
-                // A write that changed nothing needs no quorum.
-                (_, Ok(GroupOut::Changed(rev, kv, false))) => Ok(GroupOut::Changed(rev, kv, false)),
-                (_, Err(e)) => Err(e),
-                (Ok(()), ok) => ok,
-                (Err(e), Ok(_)) => Err(e.clone()),
-            };
-            let _ = slot.tx.send(out);
+            let _ = slot.tx.send(result);
         }
     }
 
@@ -3172,6 +3236,15 @@ impl QuasarBackend {
                 "quasar-bft: vote request carries a record from a later term than its own".into(),
             );
         }
+        if !records_fit(&req.records) {
+            return fail(
+                false,
+                false,
+                0,
+                0,
+                "quasar-bft: vote request carries a key the log cannot hold".into(),
+            );
+        }
         self.note_writer(&req.writer_id, req.term);
         // The term is on disk before this member signs for it.
         let local_term = match self.follow(req.term, Some(&req.writer_id)).await {
@@ -3296,6 +3369,14 @@ impl QuasarBackend {
                 "quasar-bft: commit carries a record from a later term than its own".into(),
             );
         }
+        if !records_fit(&req.records) {
+            return resp_err(
+                false,
+                0,
+                0,
+                "quasar-bft: commit carries a key the log cannot hold".into(),
+            );
+        }
         let local_term = match self.follow(req.term, Some(&req.writer_id)).await {
             Ok(Grant::Granted(t)) => t,
             Ok(Grant::Stale(t)) => {
@@ -3413,6 +3494,9 @@ impl QuasarBackend {
         }
         if !records_within(req.term, &req.records) {
             return refusal("quasar: append carries a record from a later term than its own");
+        }
+        if !records_fit(&req.records) {
+            return refusal("quasar: append carries a key the log cannot hold");
         }
         self.note_writer(&req.writer_id, req.term);
         // The term and the writer are on disk before anything below can be
@@ -3560,6 +3644,9 @@ impl QuasarBackend {
 
         if !snapshot_within(&snap) {
             return refusal("quasar: snapshot carries a record from a later term than its own");
+        }
+        if !snapshot_fits(&snap) {
+            return refusal("quasar: snapshot carries a key the log cannot hold");
         }
         let local_term = match self.follow(snap.term, None).await {
             Ok(Grant::Granted(t)) => t,

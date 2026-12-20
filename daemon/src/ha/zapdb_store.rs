@@ -14,6 +14,8 @@
 //! (and no `zapdb/` directory), `ZapdbWal::open` performs an atomic one-shot
 //! migration and preserves the original WAL as `kine.zap.log.pre-zapdb`.
 
+use crate::ha::hardstate::DbStopped;
+use crate::ha::store::key_fits;
 use crate::ha::wal::{ReplayStats, WAL_FILE_NAME, WAL_TMP_FILE_NAME};
 use crate::ha::zap::{
     decode_snapshot_payload, decode_wal_record, encode_wal_record, read_frame, SnapshotData,
@@ -23,7 +25,7 @@ use zapdb::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 pub const ZAPDB_DIR_NAME: &str = "zapdb";
@@ -51,6 +53,7 @@ struct ZapdbInner {
 
 pub struct ZapdbWal {
     inner: RwLock<Option<ZapdbInner>>,
+    zapdb_dir: PathBuf,
     sync_writes: bool,
 }
 
@@ -58,6 +61,7 @@ fn zapdb_err(err: zapdb::Error) -> io::Error {
     match err {
         zapdb::Error::Locked => io::Error::new(io::ErrorKind::WouldBlock, "zapdb database locked"),
         zapdb::Error::Io(e) => e,
+        zapdb::Error::Poisoned => io::Error::other(DbStopped),
         other => io::Error::other(format!("zapdb: {other}")),
     }
 }
@@ -116,6 +120,18 @@ fn open_db(path: &Path) -> io::Result<(Database, Keyspace, Keyspace, Keyspace)> 
     Ok((db, meta, floor, log))
 }
 
+/// The floor keyspace is keyed by the entry's own key, which the database holds
+/// at 1 to 65535 bytes; it refuses to build a batch with any other.
+fn floor_keys_fit<'a>(mut recs: impl Iterator<Item = &'a WalRecord>) -> io::Result<()> {
+    if recs.all(|r| key_fits(&r.key)) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "quasar zapdb: an entry's key is outside 1..=65535 bytes",
+    ))
+}
+
 fn write_snapshot_to(
     db: &Database,
     meta: &Keyspace,
@@ -123,6 +139,7 @@ fn write_snapshot_to(
     log: &Keyspace,
     snap: &SnapshotData,
 ) -> io::Result<()> {
+    floor_keys_fit(snap.floor_entries.iter())?;
     for chunk in snap.floor_entries.chunks(BATCH_CHUNK) {
         let mut batch = db.batch();
         for rec in chunk {
@@ -167,6 +184,7 @@ fn replace_snapshot_in(
     log: &Keyspace,
     snap: &SnapshotData,
 ) -> io::Result<()> {
+    floor_keys_fit(snap.floor_entries.iter())?;
     let kept_floor: HashSet<&[u8]> = snap
         .floor_entries
         .iter()
@@ -479,8 +497,24 @@ impl ZapdbWal {
                 floor,
                 log,
             })),
+            zapdb_dir,
             sync_writes,
         })
+    }
+
+    /// Closes the database and opens it again from what is on disk. Used after
+    /// the database stopped itself, which it does for good.
+    pub fn reopen(&self) -> io::Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        drop(guard.take());
+        let (db, meta, floor, log) = open_db(&self.zapdb_dir)?;
+        *guard = Some(ZapdbInner {
+            db,
+            meta,
+            floor,
+            log,
+        });
+        Ok(())
     }
 
     pub fn replay(&self) -> io::Result<(SnapshotData, ReplayStats)> {
@@ -588,6 +622,13 @@ impl ZapdbWal {
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
 
+        floor_keys_fit(promoted_floor.iter())?;
+        if !removed_floor_keys.iter().all(|k| key_fits(k)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "quasar zapdb: an entry's key is outside 1..=65535 bytes",
+            ));
+        }
         let mut batch = inner.db.batch();
         for rec in promoted_floor {
             if !rec.deleted {
