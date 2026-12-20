@@ -46,7 +46,9 @@ pub(super) const ITEM_TIMEOUT: Duration = Duration::from_secs(900);
 const WHO: &str = "tasks-worker/eval";
 /// The fields of a job. A key outside these that does not start with `_` is refused: cloud
 /// stamps `_`-prefixed keys itself, and nothing else may ride along.
-const JOB_KEYS: [&str; 8] = [
+const JOB_KEYS: [&str; 10] = [
+    "expected",
+    "deadline",
     "v",
     "eval",
     "arm",
@@ -80,6 +82,16 @@ pub(super) struct Job {
     pub shard: u64,
     pub route: Route,
     pub items: Vec<Item>,
+    expected: Option<Expected>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Expected {
+    identity: String,
+    binary: String,
+    weights: String,
+    revision: String,
+    deadline: u64,
 }
 
 fn bad(why: impl std::fmt::Display) -> String {
@@ -171,6 +183,42 @@ pub(super) fn parse(input: &Value) -> Result<Job, String> {
             return Err(bad("invalid engine reservation"));
         }
     }
+    let expected = if obj.contains_key("deadline") || obj.contains_key("expected") {
+        let p = field("expected")?
+            .as_object()
+            .ok_or_else(|| bad("expected engine pins"))?;
+        exact(
+            p,
+            &[
+                "identity_sha256",
+                "binary_sha256",
+                "weights_sha256",
+                "git_rev",
+            ],
+            "expected",
+        )?;
+        let revision = token(&p["git_rev"], "revision", 40)?;
+        if revision.len() != 40
+            || !revision
+                .bytes()
+                .all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+            || input["required_backend"] != "CUDA"
+            || input["memory_gb"] != 8
+        {
+            return Err(bad("expected pinned CUDA lane and engine revision"));
+        }
+        Some(Expected {
+            identity: hex64(&p["identity_sha256"], "identity")?,
+            binary: hex64(&p["binary_sha256"], "binary")?,
+            weights: hex64(&p["weights_sha256"], "weights")?,
+            revision,
+            deadline: field("deadline")?
+                .as_u64()
+                .ok_or_else(|| bad("deadline must be Unix seconds"))?,
+        })
+    } else {
+        None
+    };
     let raw = field("items")?
         .as_array()
         .ok_or_else(|| bad("items must be an array"))?;
@@ -199,9 +247,7 @@ pub(super) fn parse(input: &Value) -> Result<Job, String> {
         if fields.get("model").and_then(Value::as_str) != Some(model.as_str()) {
             return Err(bad("body names a model other than the route's"));
         }
-        if fields.contains_key("session_memory")
-            && (input["required_backend"] != "CUDA" || input["memory_gb"] != 8)
-        {
+        if fields.contains_key("session_memory") != expected.is_some() {
             return Err(bad("session memory needs the reserved CUDA lane"));
         }
         if fields.contains_key("stream") && fields["stream"] != false {
@@ -210,17 +256,32 @@ pub(super) fn parse(input: &Value) -> Result<Job, String> {
         if items.iter().any(|i| i.handle == handle || i.nonce == nonce) {
             return Err(bad("an item or nonce repeats"));
         }
-        items.push(Item { handle, nonce, body: body.to_owned() });
+        items.push(Item {
+            handle,
+            nonce,
+            body: body.to_owned(),
+        });
     }
-    Ok(Job { eval, arm, shard, route, items })
+    Ok(Job {
+        eval,
+        arm,
+        shard,
+        route,
+        items,
+        expected,
+    })
 }
 
 /// Why this machine does not take an `eval.run` job from `queue`, or None: only its own
 /// pinned lane, never an unlinked worker name or a shared queue.
 pub(super) fn refusal(queue: &str, device: Option<&str>) -> Option<&'static str> {
-    let own = device.filter(|id| super::is_device_id(id)).is_some_and(|id| {
-        ["", ".high", ".low"].iter().any(|tier| queue == format!("gpu:{id}{tier}"))
-    });
+    let own = device
+        .filter(|id| super::is_device_id(id))
+        .is_some_and(|id| {
+            ["", ".high", ".low"]
+                .iter()
+                .any(|tier| queue == format!("gpu:{id}{tier}"))
+        });
     (!own).then_some("eval_needs_pinned_lane")
 }
 
@@ -230,7 +291,16 @@ pub(super) trait Local: Send + Sync {
     /// What the engine measures of the model it serves for `model`.
     fn identity<'a>(&'a self, model: &'a str) -> Fut<'a, Result<Measured, String>>;
     /// One generation: `body` as the request body, with `nonce` for an engine route.
-    fn chat<'a>(&'a self, route: &'a Route, body: &'a [u8], nonce: &'a str) -> Fut<'a, Result<Response, String>>;
+    fn chat<'a>(
+        &'a self,
+        route: &'a Route,
+        body: &'a [u8],
+        nonce: &'a str,
+    ) -> Fut<'a, Result<Response, String>>;
+    /// An unavailable reading cannot establish an idle CUDA lane.
+    fn utilization(&self) -> Fut<'_, Option<f64>> {
+        Box::pin(async { None })
+    }
     /// The ledger line for the record handle `record`.
     fn line(&self, record: &str) -> Option<Value>;
 }
@@ -259,6 +329,24 @@ impl Live {
 }
 
 impl Local for Live {
+    fn utilization(&self) -> Fut<'_, Option<f64>> {
+        Box::pin(async move {
+            let cfg = self.worker.cfg.lock().unwrap().clone();
+            if !cfg.when_idle_only
+                || !cfg.probe_gpu_util
+                || self.worker.gpu_withheld()
+                || self.worker.dev.active_sessions_count() > 0
+                || self.worker.research.active_runs() > 0
+            {
+                return None;
+            }
+            self.worker
+                .sample_gpu_util(true)
+                .await
+                .filter(|u| (0.0..=cfg.max_gpu_util_pct.min(5.0)).contains(u))
+        })
+    }
+
     fn identity<'a>(&'a self, model: &'a str) -> Fut<'a, Result<Measured, String>> {
         Box::pin(async move {
             let raw = self
@@ -438,13 +526,36 @@ fn answer(l: &impl Local, job: &Job, item: &Item, resp: &Response, pinned: Optio
 }
 
 /// Run one `eval.run` job: the whole result, or an error and no sample.
-pub(super) async fn run(l: &impl Local, input: &Value, per_item: Duration) -> Result<Value, String> {
+pub(super) async fn run(
+    l: &impl Local,
+    input: &Value,
+    per_item: Duration,
+) -> Result<Value, String> {
     let job = parse(input)?;
     let pinned = match &job.route {
         Route::Engine { model, checkpoint } => {
-            let m = l.identity(model).await.map_err(|e| format!("EngineIdentity: {e}"))?;
+            let m = l
+                .identity(model)
+                .await
+                .map_err(|e| format!("EngineIdentity: {e}"))?;
             if m.base_model_sha256.to_ascii_lowercase() != *checkpoint {
-                return Err("IdentityMismatch: the engine serves a different checkpoint than the job pins".into());
+                return Err(
+                    "IdentityMismatch: the engine serves a different checkpoint than the job pins"
+                        .into(),
+                );
+            }
+            if let Some(p) = &job.expected {
+                if m.identity_sha256.as_ref() != Some(&p.identity)
+                    || m.binary_sha256.as_ref() != Some(&p.binary)
+                    || m.weights_sha256.as_ref() != Some(&p.weights)
+                    || m.git_rev.as_ref() != Some(&p.revision)
+                    || m.git_dirty != Some(false)
+                    || m.model != *model
+                {
+                    return Err(
+                        "IdentityMismatch: memory execution requires the registered engine".into(),
+                    );
+                }
             }
             Some(m)
         }
@@ -453,13 +564,21 @@ pub(super) async fn run(l: &impl Local, input: &Value, per_item: Duration) -> Re
 
     let mut samples = Vec::with_capacity(job.items.len());
     for item in &job.items {
+        let (util, limit) = if let Some(p) = &job.expected {
+            let util = l.utilization().await.ok_or("no quiet GPU observation")?;
+            let left = p.deadline.saturating_sub(super::now_secs());
+            if left <= 1 {
+                return Err("experiment expired".into());
+            }
+            (Some(util), per_item.min(Duration::from_secs(left - 1)))
+        } else {
+            (None, per_item)
+        };
         // The post-read of one generation is also the pre-read of the next.
         let started = std::time::Instant::now();
-        let got = tokio::time::timeout(
-            per_item,
-            l.chat(&job.route, item.body.as_bytes(), &item.nonce),
-        )
-        .await;
+        let got =
+            tokio::time::timeout(limit, l.chat(&job.route, item.body.as_bytes(), &item.nonce))
+                .await;
         let wall_us = started.elapsed().as_micros() as u64;
         if let (Route::Engine { model, .. }, Some(start)) = (&job.route, &pinned) {
             let end = l
@@ -478,6 +597,12 @@ pub(super) async fn run(l: &impl Local, input: &Value, per_item: Duration) -> Re
             Ok(Ok(resp)) => answer(l, &job, item, &resp, pinned.as_ref())?,
         };
         sample["wall_us"] = wall_us.into();
+        if let Some(gpu) = util {
+            if sample["error"] != "" {
+                return Err("incomplete memory generation".into());
+            }
+            sample["gpu_before_pct"] = gpu.into();
+        }
         samples.push(sample);
     }
     Ok(json!({ "v": 1, "eval": job.eval, "arm": job.arm, "shard": job.shard, "samples": samples }))

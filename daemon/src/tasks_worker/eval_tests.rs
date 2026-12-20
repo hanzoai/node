@@ -212,6 +212,12 @@ fn a_memory_item_requires_a_reservation_on_the_local_engine() {
     assert!(parse(&job).is_err());
     job["required_backend"] = json!("CUDA");
     job["memory_gb"] = json!(8);
+    assert!(parse(&job).is_err());
+    job["deadline"] = json!(super::super::now_secs() + 3600);
+    job["expected"] = json!({
+        "git_rev":"ab".repeat(20),"identity_sha256":hex32(13),
+        "binary_sha256":hex32(14),"weights_sha256":hex32(1),
+    });
     assert!(parse(&job).is_ok());
     job["memory_gb"] = json!(7);
     assert!(parse(&job).is_err());
@@ -318,6 +324,25 @@ async fn a_checkpoint_other_than_the_pin_fails_the_job_before_any_generation() {
 
     assert!(err.starts_with("IdentityMismatch"), "{err}");
     assert_eq!(m.calls(), 0, "nothing was generated");
+}
+
+#[tokio::test]
+async fn memory_rejects_a_different_engine_before_any_generation() {
+    let m = Stub::new().await;
+    let mut j = engine_job(vec![item(1)]);
+    let mut body: Value = serde_json::from_str(j["items"][0]["body"].as_str().unwrap()).unwrap();
+    body["session_memory"] = json!({"mode":"off"});
+    j["items"][0]["body"] = body.to_string().into();
+    j["memory_gb"] = json!(8);
+    j["required_backend"] = json!("CUDA");
+    j["deadline"] = json!(super::super::now_secs() + 60);
+    j["expected"] = json!({
+        "git_rev":"ab".repeat(20),"identity_sha256":hex32(13),
+        "binary_sha256":hex32(15),"weights_sha256":hex32(1),
+    });
+    let err = run(&m, &j, QUICK).await.unwrap_err();
+    assert!(err.starts_with("IdentityMismatch"), "{err}");
+    assert_eq!(m.calls(), 0);
 }
 
 #[tokio::test]

@@ -210,6 +210,7 @@ pub struct Measured {
     pub quant: Hash,
     pub base_model_sha256: String,
     pub identity_sha256: Option<String>,
+    pub weights_sha256: Option<String>,
     pub binary_sha256: Option<String>,
     pub engine_version: String,
     /// The revision the engine was built from, and whether tracked files differed: null when
@@ -302,6 +303,7 @@ pub fn measure(identity: &Value) -> Result<Measured, Refusal> {
         quant: root("quant", quant),
         base_model_sha256: text("base_model_sha256"),
         identity_sha256: identity["identity_sha256"].as_str().map(str::to_owned),
+        weights_sha256: identity["weights_sha256"].as_str().map(str::to_owned),
         binary_sha256: identity["binary_sha256"].as_str().map(str::to_owned),
         engine_version: text("engine_version"),
         git_rev: identity.get("git_rev").and_then(Value::as_str).map(str::to_owned),
