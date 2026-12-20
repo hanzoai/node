@@ -558,7 +558,7 @@ impl TasksWorker {
         if let Some(target) = obj.get("target_machine").and_then(Value::as_str) {
             let t = sanitize_hostname(target);
             if !t.is_empty() && t != worker_id && t != self.hw.hostname {
-                return Some((format!("target_machine_mismatch:{t}"), 0));
+                return Some((format!("target_machine_mismatch:{t}"), 5));
             }
         }
         let physical = self.physical();

@@ -471,6 +471,50 @@ async fn backend_mismatch_releases_without_failing() {
 }
 
 #[tokio::test]
+async fn target_machine_mismatch_releases_with_backoff() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+
+    srv.queued.lock().unwrap().push((
+        "gpu-jobs".into(),
+        json!({
+            "execution": { "workflowId": "evo-only-1", "runId": "r-evo" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": "gpu-jobs",
+            "input": {
+                "target_machine": "evo",
+                "command": "echo hi"
+            }
+        }),
+    ));
+
+    let ran = worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap();
+    assert!(!ran);
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
+    let reports = srv.reports.lock().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[0].1.get("reason").and_then(Value::as_str),
+        Some("target_machine_mismatch:evo")
+    );
+    assert!(
+        reports[0]
+            .1
+            .get("delaySeconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            >= 5,
+        "target_machine_mismatch must back off to avoid hot claim/release loops: {:?}",
+        reports[0].1
+    );
+}
+
+#[tokio::test]
 async fn claim_order_is_ordered_p1_to_p4_then_high_normal_low() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
