@@ -240,25 +240,26 @@ A `ready` provider on a desktop that advertises a zap makes the host a dispatch 
 can send work to it, and so can teammates when the device's share scope is team or org. A fleet
 `node` (app token) advertises no zap and is never dispatched to.
 
-## Compute attestation (`daemon/src/attest.rs`, HIP-1479)
+## Compute attestation (`daemon/src/attest/`, HIP-1479)
 
 One path: the engine measures and reports; hanzod records; the A-chain takes the hashes. The engine
 holds no key, signs nothing and serves no log. After every generation (`attest::lane`: chat
 completions, completions, messages, responses, `train/clients/*/sample`; whole or streamed, over ZAP
 or the loopback view) hanzod reads `GET /v1/learning/identity` (each time: the quantization moves on `/v1/re_isq`; only the hardware tier is cached per `Engine.generation`) and the
 reply's `timings.run` (`usage.run`, or `run` for a sample; for a stream the last 64 KiB), and appends
-one `engine.attest` line to `<data>/attest` (the action ledger format, 0600):
+one `engine.attest` line to `<data>/attest` (the action ledger format, 0600; a hash chain: each line carries `prev`, the SHA-256 of the line before it, and a line is returned a record id only after it is fsynced; hashing, not signing, so it shows an edit, a dropped or an inserted line, it does not stop a host that rewrites the whole file):
 
 | A-chain field | What hanzod records |
 | --- | --- |
 | `ModelSpecHash` preimage: `weightsRoot`, `tokenizerRoot` (+ effective chat template), `configRoot`, `quantRoot` | `weights_root`, `tokenizer_root`, `config_root`, `quant_root`: `keccak("hanzo/attest/root/v1" \|\| group \|\| 0 \|\| (name \|\| 0 \|\| sha256)...)` over the engine's per-file SHA-256 (`artifacts`: every file its loader opened, by role), sorted by name; the effective chat template joins `tokenizer`, the in-situ quantization (`quantization`, hashed as reported; moves on `/v1/re_isq`) and `hf_quant_config.json` join `quant`. Register these four roots in `AIModelRegistry`; `architectureHash`, `tensorRoot`, `licenseHash`, `lineageRoot`, `engineCompat` are the registrant's. |
-| `PromptHash` | `SHA-256("hanzo-prompt-v1" \|\| 0x00 \|\| item_input_sha256 \|\| config_hash \|\| nonce)`, each digest as its 32 bytes: gen `spec/fixtures/preimage.json`, the one definition. The harness sends the three in the request headers `x-hanzo-item-input-sha256`, `x-hanzo-config-hash`, `x-hanzo-nonce` (64 lowercase hex each); a request with none has no `prompt_hash`, a partial or malformed plan is refused. |
+| `PromptHash` | `SHA-256("hanzo/attest/prompt/v1" \|\| 0x00 \|\| nonce \|\| run_prompt_sha256)`, each digest as its 32 bytes: gen `spec/fixtures/preimage.json`, the one definition. The caller sends only the nonce, in `x-hanzo-request-nonce` (64 lowercase hex); `run_prompt_sha256` is the engine's digest of the ids it read (`input_ids_sha256` of the run record). A request without a nonce has no `prompt_hash`; a header that is not a digest is refused (`malformed`). A nonce is spent by the record that carries it (kept in the file, read back at boot); a second request with it is refused (`reused-nonce`), whoever sends it. |
+| `item_input_sha256`, `config_hash` | Optional claims. `x-hanzo-item-input-sha256` must equal the run's `input_ids_sha256`; `x-hanzo-config-hash` must equal `SHA-256("hanzo/attest/config/v1" \|\| 0x00 \|\| sampling_sha256 \|\| weights_root \|\| tokenizer_root \|\| config_root \|\| quant_root)`, which hanzod derives and records as `config_hash`. A claim that differs is refused (`mismatch`). The preimage never takes either from the caller. |
 | `CanonicalOutputHash` | Not derived here: the spec names the sample's `completion_sha256`, whose preimage it does not yet define. The record carries what the engine measured instead: `input_ids_sha256`, `output_ids_sha256` (token ids prefilled after templating and every server-added context, and committed), and `sampling_sha256`. |
-| `Attestation.Kind` | `tier` from `tee.rs`. `tee_quote` is null: no code collects a quote yet. |
+| `Attestation.Kind` | `declared_tier` from `tee.rs`: what the host says of itself (`nvidia-smi` on the PATH, `/dev/sev-guest`). `hardware_attested` is false and `tee_quote` null: it is true only for a quote collected and verified, and no code collects one yet. |
 
-A whole reply carries `x-hanzo-run-record` (the record id) or `x-hanzo-run-refused` (`unmeasured-model`,
-`no-run-record`, `unhashed-input`, `malformed`, `engine`); a refused generation is answered and recorded
-with `attested:false` and the reason.
+The line says `recorded: true`, not `attested`: it records what the engine measured and the host declared. A whole reply carries `x-hanzo-run-record` (the record id) or `x-hanzo-run-refused` (`unmeasured-model`,
+`no-run-record`, `unhashed-input`, `malformed`, `engine`, `mismatch`, `reused-nonce`, `ledger`); a refused generation is answered and noted
+with `recorded:false` and the reason, and has no id. `ledger` is a line that could not be written and fsynced, or a file whose chain is broken at boot (`ledger::verify`): a broken chain is not extended.
 
 Unmeasured: tensor-level roots, the engine binary (no `engineRoot`), and the hardware quote. A model
 whose loader does not measure its files (embedding, speech, diffusion, jepa) answers identity with 409

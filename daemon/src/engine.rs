@@ -2622,7 +2622,7 @@ impl Engine {
         model: Option<&str>,
         port: u16,
         auth: Option<&str>,
-        plan: &Result<Option<crate::attest::Plan>, crate::attest::Refusal>,
+        plan: &Result<crate::attest::Plan, crate::attest::Refusal>,
         body: &[u8],
     ) -> Result<crate::attest::Hash, crate::attest::Refusal> {
         let origin = crate::attest::Origin { who, model, port, auth, generation: self.generation() };
