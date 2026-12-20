@@ -97,24 +97,36 @@ pub(crate) fn quote_lit(s: &str) -> String {
 }
 
 impl<S: Sql> Backend for PgBackend<S> {
-    fn role_position(&self) -> BoxFut<'_, Result<(Role, u64), HookError>> {
+    fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
         Box::pin(async move {
+            // The timeline is the newest one any WAL segment on disk carries: the
+            // segment name leads with it, in hex. A checkpoint's timeline lags on a standby.
             let r = self
                 .sql
                 .rows(
                     "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
-                     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text",
+                     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
+                     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$')",
                 )
                 .await?;
-            let row = r.first().ok_or_else(|| HookError::Engine("no position row".into()))?;
+            let row = r.first().filter(|r| r.len() == 3).ok_or_else(|| HookError::Engine("no position row".into()))?;
             let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
             let pos = row[1]
                 .split('.')
                 .next()
                 .and_then(|v| v.parse::<u64>().ok())
                 .ok_or_else(|| HookError::Engine(format!("bad lsn {:?}", row[1])))?;
-            Ok((role, pos))
+            let timeline = u64::from_str_radix(&row[2], 16)
+                .ok()
+                .filter(|t| *t > 0)
+                .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
+            Ok((role, pos, Some(timeline)))
         })
+    }
+
+    /// A primary cannot follow another: it stays fenced until its volume is re-seeded.
+    fn reseed_on_demotion(&self) -> bool {
+        true
     }
 
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>> {
@@ -253,6 +265,10 @@ pub(crate) mod tests {
     pub struct FakePg {
         pub recovery: bool,
         pub lsn: u64,
+        /// The newest timeline in `pg_wal`; a promotion starts the next one.
+        pub timeline: u64,
+        /// The server does not answer.
+        pub down: bool,
         pub pending: Vec<(String, Option<String>)>,
         pub live: std::collections::HashMap<String, String>,
         pub log: Vec<String>,
@@ -262,7 +278,7 @@ pub(crate) mod tests {
     pub struct Fake(pub Arc<Mutex<FakePg>>);
 
     pub fn fake(recovery: bool, lsn: u64) -> Fake {
-        let mut p = FakePg { recovery, lsn, ..Default::default() };
+        let mut p = FakePg { recovery, lsn, timeline: 1, ..Default::default() };
         p.live.insert("default_transaction_read_only".into(), if recovery { "on".into() } else { "off".into() });
         p.live.insert("synchronous_standby_names".into(), "ANY 1 (*)".into());
         p.live.insert("primary_conninfo".into(), "".into());
@@ -279,6 +295,9 @@ pub(crate) mod tests {
         fn exec<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<(), HookError>> {
             Box::pin(async move {
                 let mut p = self.0.lock().unwrap();
+                if p.down {
+                    return Err(HookError::Engine("fake: down".into()));
+                }
                 p.log.push(sql.to_string());
                 if let Some(rest) = sql.strip_prefix("ALTER SYSTEM SET ") {
                     let name = rest.split_whitespace().next().unwrap().to_string();
@@ -296,6 +315,7 @@ pub(crate) mod tests {
                     }
                 } else if sql.starts_with("SELECT pg_promote") {
                     p.recovery = false;
+                    p.timeline += 1;
                 }
                 Ok(())
             })
@@ -304,6 +324,9 @@ pub(crate) mod tests {
         fn rows<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<Vec<Vec<String>>, HookError>> {
             Box::pin(async move {
                 let p = self.0.lock().unwrap();
+                if p.down {
+                    return Err(HookError::Engine("fake: down".into()));
+                }
                 if sql.starts_with("SELECT current_setting('") {
                     let name = sql.split('\'').nth(1).unwrap();
                     let v = if name == "transaction_read_only" {
@@ -314,7 +337,7 @@ pub(crate) mod tests {
                     return Ok(vec![vec![v]]);
                 }
                 if sql.starts_with("SELECT pg_is_in_recovery()::text,") {
-                    return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string()]]);
+                    return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline)]]);
                 }
                 if sql.starts_with("SELECT pg_is_in_recovery()::text") {
                     return Ok(vec![vec![p.recovery.to_string()]]);

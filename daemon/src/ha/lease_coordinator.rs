@@ -1013,7 +1013,10 @@ impl Elector {
             node: self.node_id.clone(),
             role: p.role,
             position: p.position,
+            timeline: p.timeline,
+            fenced_epoch: p.fenced_epoch,
             ready: p.ready,
+            reseeded: p.reseeded,
             updated_at: system_time_to_rfc3339(now),
         };
         let Ok(value) = serde_json::to_vec(&rec) else { return };
@@ -1135,7 +1138,7 @@ impl Elector {
             Ok(r) => r,
             Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
         };
-        if let Err(why) = eligible(&self.node_id, &lease.node, &self.promotion.members, &records) {
+        if let Err(why) = eligible(&self.node_id, &lease.node, lease.epoch, &self.promotion.members, &records) {
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
         let epoch = lease.epoch.max(st.high_water) + 1;

@@ -384,6 +384,7 @@ mod tests {
         assert_eq!(http(addr, "GET", "/position", Some("wrong!"), "").await.0, 401);
         let (c, p) = http(addr, "GET", "/position", Some("s3cret"), "").await;
         assert_eq!((c, p["role"].as_str(), p["position"].as_u64(), p["ready"].as_bool()), (200, Some("replica"), Some(99), Some(true)));
+        assert_eq!((p["reseeded"].as_bool(), p["timeline"].is_null()), (Some(true), true));
         let body = r#"{"service":"kv","epoch":5,"holder":"evo","key":"/hanzo/ha/kv/master"}"#;
         let (c, p) = http(addr, "POST", "/promote", Some("s3cret"), body).await;
         assert_eq!((c, p["role"].as_str(), p["fenced_epoch"].as_u64()), (200, Some("primary"), Some(5)));

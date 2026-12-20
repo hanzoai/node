@@ -8,12 +8,18 @@
 //! (`demote`), and become the writer (`promote`). Every call is idempotent and
 //! answers 200 only after the effect is verified on the engine itself.
 //!
-//! - `GET  /position` -> `{role, position, fenced_epoch, ready}`
+//! - `GET  /position` -> `{role, position, timeline, fenced_epoch, ready, reseeded}`
 //! - `POST /demote  {service, epoch, holder, key[, follow]}`
 //! - `POST /promote {service, epoch, holder, key}`
 //!
 //! The fenced epoch is persisted before the engine is touched, so a crash
 //! between the two leaves the engine fenced, never writable under a stale epoch.
+//!
+//! A primary engine that a newer writer supersedes keeps writes that writer never
+//! saw. Where the engine cannot follow from there (Postgres), the demote marks the
+//! fence record with the engine's timeline; the engine reports `reseeded: false`
+//! and refuses to promote until it is a standby on a later timeline, which only a
+//! re-seed from the new writer produces. A promote clears the mark.
 
 mod fence;
 mod kv;
@@ -90,13 +96,21 @@ pub const DEFAULT_TTL_MS: u64 = 30_000;
 pub struct Position {
     pub role: Role,
     pub position: u64,
+    /// The engine's history, which a promotion forks; `None` for an engine without one.
+    pub timeline: Option<u64>,
     pub fenced_epoch: u64,
     pub ready: bool,
+    /// False while the engine holds writes a newer writer never saw and has not
+    /// been re-seeded from that writer.
+    pub reseeded: bool,
 }
 
 /// The engine-specific primitives. Each verifies its own effect before returning.
 pub trait Backend: Send + Sync {
-    fn role_position(&self) -> BoxFut<'_, Result<(Role, u64), HookError>>;
+    fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>>;
+    /// Whether a primary that a newer writer supersedes keeps a tail it cannot
+    /// shed by following, so it must be re-seeded before it may write again.
+    fn reseed_on_demotion(&self) -> bool;
     /// Refuse every write and drop writers. Returns once a write is refused.
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>>;
     /// Become a writable primary. Returns once the engine is a primary that accepts writes.
@@ -175,8 +189,15 @@ impl<B: Backend> Hook<B> {
 
     pub async fn position(&self) -> Result<Position, HookError> {
         let rec = self.fence.read().map_err(|e| HookError::Engine(format!("fence unreadable: {e}")))?;
-        let (role, position) = self.backend.role_position().await?;
-        Ok(Position { role, position, fenced_epoch: rec.epoch, ready: self.ready.load(Ordering::SeqCst) })
+        let (role, position, timeline) = self.backend.role_position().await?;
+        Ok(Position {
+            role,
+            position,
+            timeline,
+            fenced_epoch: rec.epoch,
+            ready: self.ready.load(Ordering::SeqCst),
+            reseeded: reseeded(&rec, role, timeline),
+        })
     }
 
     pub async fn demote(&self, call: &Call) -> Result<Position, HookError> {
@@ -194,8 +215,9 @@ impl<B: Backend> Hook<B> {
             return Err(HookError::Stale(format!("epoch {} is below fenced epoch {}", call.epoch, rec.epoch)));
         }
         // Persist first: if the engine step fails the fence still stands.
+        let reseed_above = self.superseded(&rec, call).await;
         self.fence
-            .persist(FenceRecord { epoch: call.epoch, holder: call.holder.clone() })
+            .persist(FenceRecord { epoch: call.epoch, holder: call.holder.clone(), reseed_above })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
         *self.until.lock().unwrap() = None;
         self.backend.fence_writes().await?;
@@ -203,6 +225,21 @@ impl<B: Backend> Hook<B> {
             self.backend.follow(addr).await?;
         }
         Ok(())
+    }
+
+    /// The mark a demote leaves. A primary that another node's lease supersedes
+    /// holds writes the new writer never saw, so it is marked with its timeline
+    /// (the larger of that and any earlier mark); a standby holds none. An engine
+    /// that cannot be read is treated as a primary on no known timeline.
+    async fn superseded(&self, rec: &FenceRecord, call: &Call) -> Option<u64> {
+        if call.holder == self.node || !self.backend.reseed_on_demotion() {
+            return rec.reseed_above;
+        }
+        match self.backend.role_position().await {
+            Ok((Role::Replica, ..)) => rec.reseed_above,
+            Ok((Role::Primary, _, timeline)) => Some(rec.reseed_above.unwrap_or(0).max(timeline.unwrap_or(0))),
+            Err(_) => Some(rec.reseed_above.unwrap_or(0)),
+        }
     }
 
     pub async fn promote(&self, call: &Call) -> Result<Position, HookError> {
@@ -228,8 +265,16 @@ impl<B: Backend> Hook<B> {
         if call.holder != self.node {
             return Err(HookError::Stale(format!("this node is {}, not {}", self.node, call.holder)));
         }
+        if rec.reseed_above.is_some() {
+            let (role, _, timeline) = self.backend.role_position().await?;
+            if !reseeded(&rec, role, timeline) {
+                return Err(HookError::Unsupported(
+                    "this engine was superseded by a newer writer and must be re-seeded from it before it promotes".into(),
+                ));
+            }
+        }
         self.fence
-            .persist(FenceRecord { epoch: call.epoch, holder: call.holder.clone() })
+            .persist(FenceRecord { epoch: call.epoch, holder: call.holder.clone(), reseed_above: None })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
         self.backend.make_writable(call).await?;
         self.arm(call.ttl_ms);
@@ -239,6 +284,12 @@ impl<B: Backend> Hook<B> {
     fn read_fence(&self) -> Result<FenceRecord, HookError> {
         self.fence.read().map_err(|e| HookError::Engine(format!("fence unreadable: {e}")))
     }
+}
+
+/// An unmarked engine has nothing to shed. A marked one is re-seeded once it is
+/// a standby on a timeline later than the one it was superseded on.
+fn reseeded(rec: &FenceRecord, role: Role, timeline: Option<u64>) -> bool {
+    rec.reseed_above.is_none_or(|t| role == Role::Replica && timeline.is_some_and(|tl| tl > t))
 }
 
 /// What the HTTP surface needs, so one server serves any engine.
@@ -270,6 +321,14 @@ impl<B: Backend> Api for Hook<B> {
     fn watchdog(&self) -> BoxFut<'_, Result<bool, HookError>> {
         Box::pin(Hook::watchdog(self))
     }
+}
+
+/// The fake Postgres and the hook server, for tests that drive real hooks
+/// from the lease coordinator.
+#[cfg(test)]
+pub(crate) mod fixture {
+    pub(crate) use super::pg::tests::{fake, Fake};
+    pub(crate) use super::server::serve_on;
 }
 
 #[cfg(test)]
@@ -337,7 +396,7 @@ mod tests {
     #[tokio::test]
     async fn a_restarted_hook_fences_the_engine_until_promote_or_keepalive() {
         let d = tempfile::tempdir().unwrap();
-        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 4, holder: "dgx".into() }).unwrap();
+        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 4, holder: "dgx".into(), reseed_above: None }).unwrap();
         let (addr, st) = kvt::fake(true, 10).await;
         let h = Hook::new("dgx", Fence::new(d.path().join("fence")), KvBackend::new(addr, None, 1));
         h.init().await.unwrap();
@@ -431,9 +490,96 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pg_position_is_the_lsn() {
+    async fn pg_position_is_the_lsn_and_the_timeline() {
         let (h, _f, _d) = pg_hook("evo", true, 77);
         let p = h.position().await.unwrap();
-        assert_eq!((p.role, p.position), (Role::Replica, 77));
+        assert_eq!((p.role, p.position, p.timeline, p.reseeded), (Role::Replica, 77, Some(1), true));
+    }
+
+    fn mark(d: &tempfile::TempDir) -> Option<u64> {
+        Fence::new(d.path().join("fence")).read().unwrap().reseed_above
+    }
+
+    #[tokio::test]
+    async fn a_primary_superseded_by_a_newer_writer_must_be_reseeded_before_it_promotes() {
+        let (h, f, d) = pg_hook("dgx", false, 9000);
+        h.demote(&call(13, "evo")).await.unwrap();
+        assert_eq!(mark(&d), Some(1), "marked with the timeline it was superseded on");
+        let p = h.position().await.unwrap();
+        assert_eq!((p.role, p.timeline, p.reseeded), (Role::Primary, Some(1), false));
+
+        let before = f.0.lock().unwrap().log.len();
+        assert_eq!(h.promote(&call(14, "dgx")).await.unwrap_err().status(), 501);
+        assert_eq!(f.0.lock().unwrap().log.len(), before, "refused before the engine is touched");
+
+        // Re-seeded from the new writer: a standby on a later timeline.
+        {
+            let mut p = f.0.lock().unwrap();
+            p.recovery = true;
+            p.timeline = 2;
+        }
+        let p = h.position().await.unwrap();
+        assert_eq!((p.role, p.timeline, p.reseeded), (Role::Replica, Some(2), true));
+        let p = h.promote(&call(14, "dgx")).await.unwrap();
+        assert_eq!((p.role, p.reseeded), (Role::Primary, true));
+        assert_eq!(mark(&d), None, "a promote clears the mark");
+    }
+
+    #[tokio::test]
+    async fn a_standby_on_the_same_timeline_is_not_reseeded() {
+        let (h, f, _d) = pg_hook("dgx", false, 9000);
+        h.demote(&call(13, "evo")).await.unwrap();
+        f.0.lock().unwrap().recovery = true; // standby.signal alone changes nothing
+        assert!(!h.position().await.unwrap().reseeded);
+        assert_eq!(h.promote(&call(14, "dgx")).await.unwrap_err().status(), 501);
+    }
+
+    #[tokio::test]
+    async fn a_standby_demoted_by_a_newer_writer_carries_no_mark() {
+        let (h, _f, d) = pg_hook("van", true, 100);
+        h.demote(&call(14, "evo")).await.unwrap();
+        assert_eq!(mark(&d), None);
+        assert!(h.position().await.unwrap().reseeded);
+        h.promote(&call(15, "van")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fencing_oneself_does_not_mark_the_engine() {
+        let (h, _f, d) = pg_hook("dgx", false, 9000);
+        h.promote(&call(7, "dgx")).await.unwrap();
+        h.demote(&call(8, "dgx")).await.unwrap(); // a withheld renewal or a rolled-back promote
+        assert_eq!(mark(&d), None);
+        assert!(h.position().await.unwrap().reseeded);
+    }
+
+    #[tokio::test]
+    async fn the_mark_survives_a_later_demote_and_a_restart() {
+        let (h, f, d) = pg_hook("dgx", false, 9000);
+        h.demote(&call(13, "evo")).await.unwrap();
+        h.demote(&call(15, "van")).await.unwrap();
+        assert_eq!(mark(&d), Some(1));
+        let again = Hook::new("dgx", Fence::new(d.path().join("fence")), PgBackend::new(f, "ANY 1 (*)", None));
+        assert!(!again.position().await.unwrap().reseeded);
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_cannot_be_read_when_demoted_is_marked_on_no_known_timeline() {
+        let (h, f, d) = pg_hook("dgx", false, 9000);
+        f.0.lock().unwrap().down = true;
+        assert_eq!(h.demote(&call(13, "evo")).await.unwrap_err().status(), 502);
+        assert_eq!(mark(&d), Some(0));
+        f.0.lock().unwrap().down = false;
+        assert!(!h.position().await.unwrap().reseeded, "still a primary");
+        f.0.lock().unwrap().recovery = true;
+        assert!(h.position().await.unwrap().reseeded, "any standby is on a later timeline than none");
+    }
+
+    #[tokio::test]
+    async fn a_kv_master_resyncs_instead_of_being_marked() {
+        let (h, _st, d) = kv_hook("dgx", true, 500).await;
+        h.demote(&call(9, "evo")).await.unwrap();
+        assert_eq!(mark(&d), None);
+        let p = h.position().await.unwrap();
+        assert_eq!((p.timeline, p.reseeded), (None, true));
     }
 }
