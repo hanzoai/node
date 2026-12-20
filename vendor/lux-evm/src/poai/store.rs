@@ -43,7 +43,7 @@ pub struct Config {
     pub network_id: u32,
     pub a_chain: [u8; 32],
     pub generation: u64,
-    /// The A-chain's Corona group key. This crate has no Ringtail verifier, so
+    /// The A-chain's Corona group key. This crate has no Corona verifier, so
     /// it must be empty: [`verify`](Self::verify) fails closed on any other.
     pub corona_group_key: Vec<u8>,
     pub corona_key_era: u64,
@@ -71,7 +71,7 @@ impl Config {
         if self.chain_id == 0
             || distinct != n
             || self.a_chain == [0u8; 32]
-            // This crate has no Ringtail verifier. A pinned Corona key would let
+            // This crate has no Corona verifier. A pinned Corona key would let
             // a Go node accept envelopes this node refuses, so it is refused at
             // configure time rather than forking at the first Corona-signed mint.
             || !self.corona_group_key.is_empty()

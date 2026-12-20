@@ -326,12 +326,26 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
         return match d.engine.resolve_inference_target(model_hint.as_deref()).await {
             Ok((port, runtime)) => {
                 let auth = runtimes::upstream_auth_header(&runtime);
+                let plan = crate::attest::plan_of(|k| header(&head.headers, k), &body);
                 let out_body = if runtime == "hanzo-engine" {
                     d.engine.normalize_body_for_active(body)
                 } else {
                     body
                 };
-                proxy(c, head.method, head.target, head.headers, out_body, port, auth.as_deref(), origin.as_deref(), &[]).await
+                let headers: Vec<_> = head
+                    .headers
+                    .into_iter()
+                    .filter(|(k, _)| !crate::attest::is_nonce_header(k))
+                    .collect();
+                let (status, tail) = proxy(c, head.method, head.target, headers, out_body, port, auth.as_deref(), origin.as_deref(), &[]).await?;
+                if status < 400 {
+                    let who = crate::engine::local_principal();
+                    let _ = d
+                        .engine
+                        .attest_generation(&who, model_hint.as_deref(), port, auth.as_deref(), &plan, &tail)
+                        .await;
+                }
+                Ok(())
             }
             Err(r) => respond(&mut c, &r, origin.as_deref()).await,
         };
@@ -383,7 +397,7 @@ async fn proxy(
     upstream_auth: Option<&str>,
     origin: Option<&str>,
     extra_resp_headers: &[(String, String)],
-) -> io::Result<()> {
+) -> io::Result<(u16, Vec<u8>)> {
     let mut up = TcpStream::connect(("127.0.0.1", port)).await?;
     let mut out = format!(
         "{method} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -424,19 +438,44 @@ async fn proxy(
         }
         head_buf.extend_from_slice(&chunk[..n]);
     };
+    let mut status = 0;
+    let mut tail = Vec::new();
     if let Some(end) = head_end {
+        status = status_of(&head_buf[..end]);
         let rewritten = ensure_cors_and_extra_in_response_head(&head_buf[..end], origin, extra_resp_headers);
         c.write_all(&rewritten).await?;
         if end + 4 < head_buf.len() {
             c.write_all(&head_buf[end + 4..]).await?;
+            tail.extend_from_slice(&head_buf[end + 4..]);
         }
         c.flush().await?;
     } else if !head_buf.is_empty() {
         c.write_all(&head_buf).await?;
         c.flush().await?;
     }
-    tokio::io::copy(&mut up, &mut c).await?;
-    Ok(())
+    // Relay to the end, keeping the last bytes: the final event of a stream names its run.
+    loop {
+        let n = up.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        c.write_all(&chunk[..n]).await?;
+        tail.extend_from_slice(&chunk[..n]);
+        if tail.len() > 2 * crate::attest::TAIL {
+            tail.drain(..tail.len() - crate::attest::TAIL);
+        }
+    }
+    c.flush().await?;
+    Ok((status, tail))
+}
+
+/// The status code of an HTTP/1.1 response head, 0 when it has none.
+fn status_of(head: &[u8]) -> u16 {
+    std::str::from_utf8(head)
+        .ok()
+        .and_then(|h| h.split(' ').nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Streams coalesced daemon state updates as Server-Sent Events (`GET /v1/events`).
@@ -560,6 +599,50 @@ mod tests {
         let kept = ensure_cors_in_response_head(with);
         let text = String::from_utf8_lossy(&kept);
         assert_eq!(text.to_ascii_lowercase().matches("access-control-allow-origin").count(), 1);
+    }
+
+    /// A streamed generation is relayed byte for byte, and its last events are kept for the
+    /// attestation record however long the stream ran.
+    #[tokio::test]
+    async fn a_streamed_reply_is_relayed_whole_and_its_tail_names_the_run() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let filler = format!("data: {{\"delta\":\"{}\"}}\n\n", "x".repeat(1000));
+        let last = "data: {\"timings\":{\"run\":{\"rounds\":1}}}\n\ndata: [DONE]\n\n";
+        let mut sse = String::new();
+        for _ in 0..200 {
+            sse.push_str(&filler);
+        }
+        sse.push_str(last);
+        let served = sse.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = upstream.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+            s.write_all(served.as_bytes()).await.unwrap();
+        });
+
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = front.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+        let (c, _) = front.accept().await.unwrap();
+        let (status, tail) = proxy(c, "POST".into(), "/v1/chat/completions".into(), vec![], vec![], port, None, None, &[])
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        let relayed = String::from_utf8(client.await.unwrap()).unwrap();
+        assert!(relayed.ends_with(&sse), "every byte reaches the client");
+        assert!(sse.len() > 2 * crate::attest::TAIL, "the stream is longer than the tail kept");
+        assert!(tail.len() <= 2 * crate::attest::TAIL);
+        assert!(tail.ends_with(last.as_bytes()));
+        assert_eq!(crate::attest::run_of(&tail), Some(serde_json::json!({"rounds": 1})));
     }
 
     #[test]

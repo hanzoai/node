@@ -175,17 +175,17 @@ workflow has another. Any other id comes from the caller.
 
 Binding. The row that holds an id records the caller (`owner`), a digest of the request (`request`: command,
 benchmark, split, system, workspace, sandbox, hypothesis/candidate/study ids, artifact paths, compute budget,
-questions, sync settings, scientist) and the runtime. `reserve_run` takes an id with one insert that reads the
+questions) and the runtime. `reserve_run` takes an id with one insert that reads the
 holder back when the id is taken, so of any number of concurrent requests for one id exactly one reserves it.
 The runtime policy is checked first. A request whose owner, digest and runtime equal the holder's is a retry:
 it is given the stored run, nothing executes, `research.replay` is written to the ledger. Anything else is 409
 and writes nothing, and so is a retry of a run still `running` (the 409 names the run). Rows from before
 `owner` existed are nobody's retry.
 
-Upload once. With `sync_cloud` a finished run is saved with the bytes it will upload (`research_pending`,
-one store for the worker's delivery key and for any retried id) before any network I/O, and the rows go when
-`cloud_synced` is saved. A retry of a run that did not upload sends those bytes once; bytes that do not match
-the run's artifacts are refused (`InvalidData`) and nothing is sent.
+A run is a local record of what the machine did: `status`, `exit_code`, artifact digests, `job_result`. This machine
+posts no score, run or artifact to cloud's research routes, reads no score from a command's output, and `queue submit`
+has no upload flag. `POST /v1/research/bench` runs an opted-in `hanzo-gen` harness and returns its report to the
+caller. Scores come from cloud's eval service through `eval.run`.
 
 Orphans. A `running` row is saved as `faulted` with error `interrupted` when its request is cancelled or
 returns early (the command goes with it), and a `running` row older than the longest run the existing
@@ -298,3 +298,60 @@ needs it) and `fenced_epoch`. A promote clears the mark. `ha::promoter::eligible
 timeline then position, and a member that is not `reseeded`, does not say, or is a primary fenced
 below the lease epoch never promotes and is not counted as ahead. A hook that does not report
 `reseeded` (an older hanzod) blocks every takeover until it is upgraded.
+
+## Compute attestation (`daemon/src/attest/`, HIP-1479)
+
+One path: the engine measures and reports; hanzod records; the A-chain takes the hashes. The engine
+holds no key, signs nothing and serves no log. After every generation (`attest::lane`: chat
+completions, completions, messages, responses, `train/clients/*/sample`; whole or streamed, over ZAP
+or the loopback view) hanzod reads `GET /v1/learning/identity` (each time: the quantization moves on `/v1/re_isq`; only the hardware tier is cached per `Engine.generation`) and the
+reply's `timings.run` (`usage.run`, or `run` for a sample; for a stream the last 64 KiB), and appends
+one `engine.attest` line to `<data>/attest` (the action ledger format, 0600; a hash chain: each line carries `prev`, the SHA-256 of the line before it, and a line is returned a record id only after it is fsynced; hashing, not signing, so it shows an edit, a dropped or an inserted line, it does not stop a host that rewrites the whole file):
+
+| A-chain field | What hanzod records |
+| --- | --- |
+| `ModelSpecHash` preimage: `weightsRoot`, `tokenizerRoot` (+ effective chat template), `configRoot`, `quantRoot` | `weights_root`, `tokenizer_root`, `config_root`, `quant_root`: `keccak("hanzo/attest/root/v1" \|\| group \|\| 0 \|\| (name \|\| 0 \|\| sha256)...)` over the engine's per-file SHA-256 (`artifacts`: every file its loader opened, by role), sorted by name; the effective chat template joins `tokenizer`, the in-situ quantization (`quantization`, hashed as reported; moves on `/v1/re_isq`) and `hf_quant_config.json` join `quant`. Register these four roots in `AIModelRegistry`; `architectureHash`, `tensorRoot`, `licenseHash`, `lineageRoot`, `engineCompat` are the registrant's. |
+| `PromptHash` | `SHA-256("hanzo/attest/prompt/v1" \|\| 0x00 \|\| nonce \|\| input_ids \|\| item \|\| request)`, each digest as its 32 bytes: gen `spec/fixtures/preimage.json`, the one definition. The caller sends only the nonce, in `x-hanzo-request-nonce` (64 lowercase hex). `input_ids` is the engine's `input_ids_sha256` for the run; `item` and `request` are `item_sha256` (SHA-256 of the last message's content: a string's bytes, else its canonical JSON) and `request_sha256` (`SHA-256("hanzo/attest/request/v1" \|\| 0x00 \|\| canon(body))` of the body without that message and without `stream`, `stream_options`, `user`), which hanzod computes from the request body as received, before the model name is resolved to the served one. Nothing else is read from the caller. A request without a nonce has no `prompt_hash`; a header that is not a digest is refused (`malformed`), so is a nonce on a request with no message (nothing to bind). A nonce is spent by the record that carries it (kept in the file, read back at boot); a second request with it is refused (`reused-nonce`), whoever sends it. The record also holds `item_sha256`, `request_sha256` and hanzod's own `config_hash` (`SHA-256("hanzo/attest/config/v1" \|\| 0x00 \|\| sampling_sha256 \|\| weights_root \|\| tokenizer_root \|\| config_root \|\| quant_root)`, not part of the A-chain hash). |
+| `CanonicalOutputHash` | Not derived here. gen's spec defines it as `SHA-256("hanzo/attest/output/v1" \|\| 0x00 \|\| completion_sha256 \|\| output_ids_sha256)` over the SHA-256 of `choices[0].message.content` and the engine's `output_ids_sha256`; the record carries the engine's side of it: `input_ids_sha256`, `output_ids_sha256` (token ids prefilled after templating and every server-added context, and committed), and `sampling_sha256`. |
+| `Attestation.Kind` | `declared_tier` from `tee.rs`: what the host says of itself (`nvidia-smi` on the PATH, `/dev/sev-guest`). `hardware_attested` is false and `tee_quote` null: it is true only for a quote collected and verified, and no code collects one yet. |
+
+The line says `recorded: true`, not `attested`: it records what the engine measured and the host declared. A whole reply carries `x-hanzo-run-record` (the record id) or `x-hanzo-run-refused` (`unmeasured-model`,
+`no-run-record`, `unhashed-input`, `malformed`, `engine`, `reused-nonce`, `ledger`); a refused generation is answered and noted
+with `recorded:false` and the reason, and has no id. `ledger` is a line that could not be written and fsynced, or a file whose chain is broken at boot (`ledger::verify`): a broken chain is not extended.
+
+Unmeasured: tensor-level roots, the engine binary (no `engineRoot`), and the hardware quote. A model
+whose loader does not measure its files (embedding, speech, diffusion, jepa) answers identity with 409
+`unmeasured` and its generations are refused. `rounds > 1` is an agentic request: the digests chain its passes.
+
+Nothing is submitted to the A-chain from here. A task opens only from a committed C-chain intent and
+settles on N operator commits and reveals; the A-chain has no route that takes one hanzod-served
+generation. The ledger line holds the fields that commit and reveal take. The Rust EVM
+(`vendor/lux-evm/src/poai`) credits only the ML-DSA-65 cert-set lane and refuses an envelope that
+carries the Corona lane; hanzod verifies no A-chain envelope and needs neither.
+
+## `eval.run` (sealed evals)
+
+`daemon/src/tasks_worker/eval.rs`. Cloud's eval service enqueues one shard (1 to 25 items) on this machine's own
+lane (`gpu:<device id>` or `gpu:<hostname>`, at any tier); any other lane is released unfailed
+(`eval_needs_pinned_lane`), and a queue job is refused. It is not a foreign-job command: cloud, not a submitter,
+sends it. The idle gate and GPU admission still apply.
+
+Job: `{v:1, eval, arm, shard, route, items:[{item, nonce, body}]}` (keys cloud stamps with a leading `_` are
+allowed, any other unknown key is refused so a gold answer cannot ride along). `route` is
+`{kind:"engine", model, checkpoint_sha256}` or `{kind:"provider", provider, model}`. `body` is a JSON string, at most
+256 KiB, naming `route.model`, not streaming; `nonce` is 64 lowercase hex, unique in the job. A job that is not v1,
+has more than 25 items or carries an invalid body fails with `InvalidConfig` before anything runs.
+
+Engine route: the engine's measured `base_model_sha256` (`GET /v1/learning/identity`) must equal `checkpoint_sha256`
+before the first item, every reply's `served_identity.engine.checkpoint_sha256` and ledger line must name it, and the
+whole measured identity must be unchanged after the last item; any mismatch fails the job (`IdentityMismatch`) with no
+sample. Each `body` is posted byte for byte through `Engine::dispatch_as` with `X-Hanzo-Request-Nonce: <nonce>`, so
+the attest path records it; the sample carries the ledger line from `x-hanzo-run-record` verbatim under `attest`
+(`Attestor::line`, `Ledger::find_recent`, newest 1 MiB), or `attest: null` and an `error` when attest refused or
+recorded nothing. Provider route: `{api}/v1/chat/completions` with the worker's own lease credential, no redirects,
+`attest: null`.
+
+Result: `{v:1, eval, arm, shard, samples:[{item, completion, finish, usage, served_identity, attest, error}]}`.
+`served_identity` is the reply's own value, verbatim, valid only as gen's `identity.rs` defines it (`engine` for an
+engine route, `provider` for a provider route); a reply without one is an error sample with an empty completion. The
+worker never grades, sees no gold and writes no job-level identity. A shard's items run in order, each bounded at 900 s.

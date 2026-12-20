@@ -9,6 +9,7 @@
 //! busy-to-idle transitions — with zero fragile polling timers.
 
 mod claim;
+mod eval;
 mod hardware;
 mod placement;
 #[cfg(test)]
@@ -644,6 +645,7 @@ impl TasksWorker {
             "bot.run".to_string(),
             "team.task".to_string(),
             "fn.run".to_string(),
+            eval::TYPE.to_string(),
         ];
         if self.engine.port().is_some() {
             caps.push("engine.serve".to_string());

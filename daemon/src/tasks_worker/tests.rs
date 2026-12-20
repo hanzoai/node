@@ -268,8 +268,7 @@ fn build_test_worker(
             ledger.clone(),
             notify.clone(),
         )
-        .allow_workspace_for_test()
-        .with_cloud_api_for_test(api),
+        .allow_workspace_for_test(),
     );
     let bot = Arc::new(Bot::with_db_path(
         dir.join("bot.sqlite"),
@@ -380,8 +379,7 @@ async fn busy_research_run_skips_claim_then_idle_notify_completes_automatically(
             "input": {
                 "benchmark": "arc-mini",
                 "command": "printf '{\"measures\":[{\"metric\":\"score\",\"value\":1.0}]}\\n'",
-                "sandbox": "workspace",
-                "sync_cloud": false
+                "sandbox": "workspace"
             }
         }),
     ));
@@ -414,7 +412,7 @@ async fn busy_research_run_skips_claim_then_idle_notify_completes_automatically(
 }
 
 #[tokio::test]
-async fn gpu_research_retry_keeps_the_original_fault_and_syncs_both_receipts() {
+async fn gpu_research_retry_keeps_the_original_fault_and_files_nothing() {
     for kind in ["research.tick", "research.bench"] {
         let srv = MockTasksServer::start();
         let dir = tempfile::tempdir().unwrap();
@@ -440,18 +438,14 @@ async fn gpu_research_retry_keeps_the_original_fault_and_syncs_both_receipts() {
             assert_eq!(srv.completes.load(Ordering::SeqCst), attempt - 1);
         }
 
-        let uploads = srv.research_runs.lock().unwrap();
-        assert_eq!(uploads.len(), 2);
-        let first = &uploads[0]["runs"][0];
-        let second = &uploads[1]["runs"][0];
-        assert_eq!(first["id"], "task_retry-wf");
-        assert_ne!(first["id"], second["id"]);
-        for (index, receipt) in [first, second].iter().enumerate() {
-            let by: Value = serde_json::from_str(receipt["by"].as_str().unwrap()).unwrap();
-            assert_eq!(by["attempt"], index + 1);
-            assert_eq!(by["workflow_id"], "retry-wf");
-            let run = research.get_run(receipt["id"].as_str().unwrap()).unwrap().unwrap();
-            assert!(run.cloud_synced);
+        // Each attempt is its own local run; a `sync_cloud` the job names is not read, and
+        // nothing reaches cloud's research routes.
+        assert!(srv.research_runs.lock().unwrap().is_empty(), "a run was filed");
+        let runs = research.list_runs().unwrap(); // newest first
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1].id, "task_retry-wf");
+        assert!(runs[0].id.starts_with("attempt_") && runs[0].id.ends_with("_2"), "{}", runs[0].id);
+        for (index, run) in [&runs[1], &runs[0]].into_iter().enumerate() {
             assert_eq!(run.benchmark, kind);
             assert_eq!(run.exit_code, Some(if index == 0 { 7 } else { 0 }));
             assert_eq!(run.status, if index == 0 { "faulted" } else { "complete" });
@@ -656,8 +650,7 @@ async fn a_job_on_this_machines_id_queue_runs_before_the_legacy_queues() {
             "input": {
                 "memory_gb": 0,
                 "command": "printf 'HANZO_MEASURES: [{\"category\":\"all\",\"metric\":\"acc\",\"value\":1.0}]\\n'",
-                "sync_cloud": true,
-                "benchmark": "id.p1.test"
+                "benchmark": "org.p1.test"
             }
         }),
     ));
@@ -665,7 +658,7 @@ async fn a_job_on_this_machines_id_queue_runs_before_the_legacy_queues() {
     let left: Vec<String> = srv.queued.lock().unwrap().iter().map(|(tq, _)| tq.clone()).collect();
     assert_eq!(left, vec![legacy], "the P1 job must drain before legacy");
     assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
-    assert_eq!(srv.research_runs.lock().unwrap().len(), 1);
+    assert!(srv.research_runs.lock().unwrap().is_empty(), "a run was filed");
 }
 
 #[tokio::test]
@@ -999,7 +992,7 @@ async fn cpu_queue_job_runs_while_the_gpu_lock_is_held() {
 }
 
 #[tokio::test]
-async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
+async fn queue_only_worker_files_nothing_and_keeps_the_run_context_local() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (worker, research, _) = build_test_worker(dir.path(), &srv.addr);
@@ -1018,7 +1011,7 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
 
     let cmd = "printf 'HANZO_MEASURES: [{\"category\":\"all\",\"metric\":\"score\",\"value\":0.91}]\\n'";
 
-    // 1. Default queue job: sync_cloud remains false, no upload to /v1/research/runs.
+    // 1. A default queue job runs and leaves a local run.
     srv.queued.lock().unwrap().push((
         P3.into(),
         json!({
@@ -1032,12 +1025,12 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
         .poll_and_execute_once("test-jwt-token", 0)
         .await
         .unwrap());
-    assert_eq!(srv.research_runs.lock().unwrap().len(), 0);
     let def_run = research.get_run("task_q-default").unwrap().unwrap();
-    assert!(!def_run.cloud_synced);
+    assert_eq!(def_run.status, "complete");
 
-    // 2. Opt-in via --candidate / --study / --benchmark / --hypothesis / --sync-cloud:
-    //    syncs receipt to /v1/research/runs while still ignoring submitter workspace/sandbox.
+    // 2. The context a job names (--candidate / --study / --benchmark / --hypothesis) stays on
+    //    the local run while the submitter's workspace and sandbox are ignored. A `sync_cloud`
+    //    and a score the command prints are read by nothing.
     wait_lock_free(&worker).await;
     srv.queued.lock().unwrap().push((
         P1.into(),
@@ -1050,7 +1043,6 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
                 "command": cmd,
                 "candidate_id": "cand-101",
                 "study_id": "study-7",
-                "scientist": {"model":"fable-5.2","harness":"claude-code","trial":"trial-7"},
                 "system": "zen7",
                 "benchmark": "zen7-eval",
                 "hypothesis_id": "hyp-3",
@@ -1064,99 +1056,32 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
         .poll_and_execute_once("test-jwt-token", 0)
         .await
         .unwrap());
-    let synced_run = research.get_run("task_q-synced").unwrap().unwrap();
-    assert!(synced_run.cloud_synced, "error={:?}", synced_run.error);
-    assert_eq!(synced_run.candidate_id.as_deref(), Some("cand-101"));
-    assert_eq!(synced_run.study_id.as_deref(), Some("study-7"));
-    assert_eq!(synced_run.hypothesis_id.as_deref(), Some("hyp-3"));
-    assert_eq!(synced_run.benchmark, "zen7-eval");
-    assert_ne!(synced_run.workspace, "/tmp/must-be-ignored");
-    assert_eq!(synced_run.sandbox, "workspace");
+    let kept = research.get_run("task_q-synced").unwrap().unwrap();
+    assert_eq!(kept.status, "complete", "error={:?}", kept.error);
+    assert_eq!(kept.candidate_id.as_deref(), Some("cand-101"));
+    assert_eq!(kept.study_id.as_deref(), Some("study-7"));
+    assert_eq!(kept.hypothesis_id.as_deref(), Some("hyp-3"));
+    assert_eq!(kept.benchmark, "zen7-eval");
+    assert_ne!(kept.workspace, "/tmp/must-be-ignored");
+    assert_eq!(kept.sandbox, "workspace");
+    let record = serde_json::to_value(&kept).unwrap();
+    assert!(record.get("measures").is_none() && record.get("cloud_synced").is_none(), "{record}");
 
-    // 3. Opt-in implicitly via candidate_id (sync_cloud omitted).
-    wait_lock_free(&worker).await;
-    srv.queued.lock().unwrap().push((
-        P2.into(),
-        json!({
-            "execution": { "workflowId": "q-cand-only", "runId": "q-cand-only" },
-            "type": { "name": "hanzod.run" },
-            "taskQueue": P2,
-            "input": {
-                "memory_gb": 0,
-                "command": cmd,
-                "candidate_id": "cand-202",
-                "benchmark": "arc-mini"
-            }
-        }),
-    ));
-    assert!(worker
-        .poll_and_execute_once("test-jwt-token", 0)
-        .await
-        .unwrap());
-
-    // 4. Explicit sync_cloud: false suppresses upload even when candidate_id is present.
-    wait_lock_free(&worker).await;
-    srv.queued.lock().unwrap().push((
-        P4.into(),
-        json!({
-            "execution": { "workflowId": "q-opt-out", "runId": "r-out" },
-            "type": { "name": "hanzod.run" },
-            "taskQueue": P4,
-            "input": {
-                "memory_gb": 0,
-                "command": cmd,
-                "candidate_id": "cand-303",
-                "sync_cloud": false
-            }
-        }),
-    ));
-    assert!(worker
-        .poll_and_execute_once("test-jwt-token", 0)
-        .await
-        .unwrap());
-
-    let uploaded = srv.research_runs.lock().unwrap().clone();
-    assert_eq!(
-        uploaded.len(),
-        2,
-        "expected 2 synced runs, got {uploaded:?}"
-    );
-    let first = &uploaded[0]["runs"][0];
-    assert_eq!(first["id"], "task_q-synced");
-    assert_eq!(first["benchmark"], "zen7-eval");
-    assert_eq!(first["candidate"], "cand-101");
-    assert_eq!(first["study"], "study-7");
-    assert!(first["notes"].as_str().unwrap().contains("hypothesis_id=hyp-3"));
-    assert_eq!(first["system"], "zen7");
-    let who: Value = serde_json::from_str(first["by"].as_str().unwrap()).unwrap();
-    assert_eq!(who["model"], "fable-5.2");
-    assert_eq!(who["attempt"], 1);
-    assert!(first["notes"]
-        .as_str()
-        .unwrap()
-        .contains("study_id=study-7"));
-
-    let second = &uploaded[1]["runs"][0];
-    assert_eq!(second["id"], "task_q-cand-only");
-    assert_eq!(second["candidate"], "cand-202");
-
-    // A retry keeps the checkpoint key but reserves another immutable row.
+    // 3. A retry keeps the checkpoint key but reserves another immutable row.
     wait_lock_free(&worker).await;
     srv.queued.lock().unwrap().push((P1.into(), json!({
         "execution":{"workflowId":"q-synced","runId":"q-synced"},
         "attempt":2,"type":{"name":"hanzod.run"},"taskQueue":P1,
-        "input":{"memory_gb":0,"command":cmd,"sync_cloud":true,
-                 "scientist":{"model":"fable-5.2","harness":"claude-code","trial":"trial-7"},
-                 "benchmark":"zen7-eval","system":"zen7","study_id":"study-7"}
+        "input":{"memory_gb":0,"command":cmd,"benchmark":"zen7-eval","system":"zen7","study_id":"study-7"}
     })));
     assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
-    let uploads = srv.research_runs.lock().unwrap();
-    assert_eq!(uploads.len(), 3);
-    let retry = &uploads[2]["runs"][0];
-    assert_ne!(retry["id"], first["id"]);
-    let who2: Value = serde_json::from_str(retry["by"].as_str().unwrap()).unwrap();
-    assert_eq!(who2["attempt"], 2);
-    assert_eq!(who2["workflow_id"], who["workflow_id"]);
+    let retry = research.list_runs().unwrap().into_iter().next().unwrap(); // newest first
+    assert!(retry.id.starts_with("attempt_") && retry.id.ends_with("_2"), "{}", retry.id);
+    assert_eq!(retry.status, "complete");
+    assert_ne!(retry.id, kept.id);
+
+    // Nothing was filed with cloud, whatever the job asked.
+    assert!(srv.research_runs.lock().unwrap().is_empty(), "a run was filed");
 }
 
 #[test]

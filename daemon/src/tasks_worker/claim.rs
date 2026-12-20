@@ -299,7 +299,7 @@ impl TasksWorker {
         crate::me::lease_token(claimed, super::now_secs() as i64, || self.active_token())
     }
 
-    async fn lease_credential(self: &Arc<Self>, claimed: &str) -> Option<String> {
+    pub(super) async fn lease_credential(self: &Arc<Self>, claimed: &str) -> Option<String> {
         let worker = Arc::clone(self);
         let original = claimed.to_owned();
         tokio::task::spawn_blocking(move || worker.credential_for_lease(&original))
@@ -765,7 +765,9 @@ impl TasksWorker {
                 &cfg.trusted_grants,
                 now,
             ) == GrantDecision::Authorized;
-        if let Some(reason) = foreign_refusal(
+        // Eval also needs a current, device-bound lane. Neither the job type
+        // nor a device name grants permission to run on this host.
+        let refusal = foreign_refusal(
             &act.r#type.name,
             &act.task_queue,
             &act.input,
@@ -776,7 +778,15 @@ impl TasksWorker {
             &cfg.trusted_grants,
             cfg.accept_others,
             now,
-        ) {
+        )
+        .or_else(|| {
+            if act.r#type.name == super::eval::TYPE {
+                super::eval::refusal(&act.task_queue, (self.device)().as_deref())
+            } else {
+                None
+            }
+        });
+        if let Some(reason) = refusal {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
@@ -1232,23 +1242,8 @@ impl TasksWorker {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                // Queue jobs stay isolated from cloud research by default, and only
-                // sync immutable attempt receipts to `/v1/research` when explicitly
-                // opted in via `sync_cloud: true` or a `candidate_id` binding.
-                let sync_cloud = if is_queue_job {
-                    match input.get("sync_cloud").and_then(Value::as_bool) {
-                        Some(v) => v,
-                        None => candidate_id.is_some(),
-                    }
-                } else {
-                    input
-                        .get("sync_cloud")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true)
-                };
                 let req = ExecuteResearchReq {
                     id: Some(attempt::receipt_id(wf_id, execution_id, attempt)),
-                    scientist: Some(attempt::attribution(input, wf_id, execution_id, attempt, &cfg.worker_id)),
                     hypothesis_id,
                     candidate_id,
                     study_id,
@@ -1271,27 +1266,10 @@ impl TasksWorker {
                     // on the host unless they explicitly request hanzo-vm isolation.
                     sandbox: job_sandbox(input, is_queue_job, host_authorized, owner_host),
                     owner_host,
-                    cloud_api: Some(cfg.cloud_api.clone()),
-                    project: input
-                        .get("project")
-                        .and_then(Value::as_str)
-                        .filter(|_| !is_queue_job && by_owner)
-                        .map(str::to_owned),
-                    sync_cloud,
                 };
-                let worker = Arc::clone(self);
-                let refresh_worker = Arc::clone(self);
-                let claimed = token.to_owned();
                 let run = self
                     .research
-                    .execute_with_renewal("tasks-worker", req,
-                        if sync_cloud && act_type == "hanzod.run" {
-                            Some(crate::research::Delivery::new(
-                                wf_id, execution_id, &cfg.worker_id, &cfg.cloud_api, input, token,
-                            ).map_err(|e| e.to_string())?)
-                        } else { None }, move || {
-                        worker.credential_for_lease(&claimed)
-                    }, move || refresh_worker.active_token())
+                    .execute("tasks-worker", req)
                     .await
                     .map_err(|e| e.to_string())?;
                 if run.status == "complete" {
@@ -1302,6 +1280,10 @@ impl TasksWorker {
                     let cause = run.error.unwrap_or_else(|| format!("command exited with {:?}", run.exit_code));
                     Err(format!("{} (attempt {attempt}): {cause}", run.id))
                 }
+            }
+            super::eval::TYPE => {
+                let live = super::eval::Live::new(Arc::clone(self), cfg.cloud_api.clone(), token.to_owned());
+                super::eval::run(&live, input, super::eval::ITEM_TIMEOUT).await
             }
             other => Err(format!("UnsupportedActivity: {other}")),
         }

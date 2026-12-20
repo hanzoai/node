@@ -341,6 +341,8 @@ pub struct Engine {
     launch_hint: StdMutex<Option<String>>,
     reload_count: AtomicU64,
     last_exit_code: StdMutex<Option<i32>>,
+    /// One record per generation (HIP-1479).
+    attest: crate::attest::Attestor,
 }
 
 impl Engine {
@@ -383,6 +385,7 @@ impl Engine {
             launch_hint: StdMutex::new(None),
             reload_count: AtomicU64::new(0),
             last_exit_code: StdMutex::new(None),
+            attest: crate::attest::Attestor::new(crate::paths::data().join("attest")),
         }
     }
 
@@ -2568,6 +2571,8 @@ impl Engine {
         }
 
         // Inference / passthrough routes.
+        let attests = crate::attest::lane(&req.method, &path);
+        let plan = crate::attest::plan_of(|k| req.header(k), &req.body);
         let model_hint = extract_model_from_body(&req.body);
         let (port, rt) = match self.resolve_inference_target(model_hint.as_deref()).await {
             Ok(target) => target,
@@ -2582,25 +2587,73 @@ impl Engine {
         let upstream_req = Request {
             target: upstream(&req.target),
             body,
+            headers: req
+                .headers
+                .into_iter()
+                .filter(|(k, _)| !crate::attest::is_nonce_header(k))
+                .collect(),
             ..req
         };
-        let resp = fetch_with_auth(
+        let mut resp = fetch_with_auth(
             ([127, 0, 0, 1], port).into(),
             &upstream_req,
             upstream_auth.as_deref(),
         )
         .await?;
         self.record_usage_from_response(&resp);
+        if attests && resp.status < 400 {
+            let outcome = self
+                .attest_generation(who, model_hint.as_deref(), port, upstream_auth.as_deref(), &plan, &resp.body)
+                .await;
+            let ours = [crate::attest::RECORD_HEADER, crate::attest::REFUSED_HEADER];
+            resp.headers.retain(|(k, _)| !ours.iter().any(|o| k.eq_ignore_ascii_case(o)));
+            resp.headers.push(match outcome {
+                Ok(id) => (crate::attest::RECORD_HEADER.into(), hex::encode(id)),
+                Err(r) => (crate::attest::REFUSED_HEADER.into(), r.code().into()),
+            });
+        }
         Ok(Reply::Whole(resp))
+    }
+
+    /// Record the generation whose reply is `body` (the whole reply, or the tail of a stream).
+    pub async fn attest_generation(
+        &self,
+        who: &str,
+        model: Option<&str>,
+        port: u16,
+        auth: Option<&str>,
+        plan: &Result<crate::attest::Plan, crate::attest::Refusal>,
+        body: &[u8],
+    ) -> Result<crate::attest::Hash, crate::attest::Refusal> {
+        let origin = crate::attest::Origin { who, model, port, auth, generation: self.generation() };
+        self.attest.record(&origin, plan, body).await
+    }
+
+    /// What this engine measured of the model that serves `model` now, as the attest ledger
+    /// would bind it to a generation.
+    pub async fn measured(
+        &self,
+        who: &str,
+        model: Option<&str>,
+    ) -> Result<crate::attest::Measured, crate::attest::Refusal> {
+        let (port, rt) = self
+            .resolve_inference_target(model)
+            .await
+            .map_err(|r| crate::attest::Refusal::Engine(format!("no engine answered: {}", r.status)))?;
+        let auth = runtimes::upstream_auth_header(&rt);
+        let origin = crate::attest::Origin { who, model, port, auth: auth.as_deref(), generation: self.generation() };
+        self.attest.identity(&origin).await
+    }
+
+    /// The attest ledger line written for the generation whose record handle is `record`.
+    pub fn attested_line(&self, record: &str) -> Option<Value> {
+        self.attest.line(record)
     }
 
     /// Dispatch a top-level or internal inference frame (uses local operator identity when no
     /// HTTP principal was supplied).
     pub async fn dispatch(&self, req: Request) -> io::Result<Reply> {
-        let who = crate::me::effective_identity()
-            .map(|id| crate::me::label(&id))
-            .unwrap_or_else(|| "local/key".into());
-        self.dispatch_as(&who, req).await
+        self.dispatch_as(&local_principal(), req).await
     }
 
     fn record_usage_from_response(&self, resp: &Response) {
@@ -2665,6 +2718,13 @@ impl Subsystem for Engine {
     fn http_port(&self) -> Option<u16> {
         self.port()
     }
+}
+
+/// The local operator, `owner/name`, for a frame that carries no HTTP principal.
+pub fn local_principal() -> String {
+    crate::me::effective_identity()
+        .map(|id| crate::me::label(&id))
+        .unwrap_or_else(|| "local/key".into())
 }
 
 /// Top-level OpenAI & Anthropic/Claude route alias pointing to the local [`Engine`].
