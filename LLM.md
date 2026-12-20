@@ -218,8 +218,12 @@ toggles the base `gpu`.
 
 ## This host on the device registry (`/v1/devices`)
 
-`daemon/src/machine.rs` + `sync.rs`. hanzod links at `POST /v1/devices` with the CLI's Ed25519 key
-(`<config>/hanzo/source-key.ed25519`), so the daemon and the CLI are one device row. The answered id
+`daemon/src/machine.rs` + `sync.rs`. hanzod links at `POST /v1/devices` with the CLI's ML-DSA-65 key
+(`<config>/hanzo/source-key.mldsa65`: the 32-byte FIPS 204 seed, 0600), so the daemon and the CLI are
+one device row. On the wire the public key is 1952 bytes and a signature 3309, both unpadded base64url;
+signing is pure, deterministic, empty context, over the same bytes as before. A `source-key.ed25519`
+from an earlier build is never read (a new key is made beside it, the old file stays), so such a host
+links again as a new device. The answered id
 is kept in `hanzod.json` as `device.id` beside `device.key`, the hex SHA-256 of the public key that
 linked it. An id is used, and named on the mesh card as `device_id`, only while the key on disk has
 that fingerprint; a replaced key links again first. A 404 or 410 from the link or the beat clears

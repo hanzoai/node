@@ -58,7 +58,7 @@ libc = "0.2"
 sha2 = "0.10"
 base64 = "0.22"
 dirs = "5"
-# The host's machine identity: an Ed25519 key shared with the hanzo CLI signs every fleet heartbeat.
+# Randomness for the machine key's seed and the keeper wire's digests. The machine identity itself is ML-DSA-65 (ml-dsa, below).
 ring = "0.17"
 toml = "0.8"
 jsonwebtoken = "9"

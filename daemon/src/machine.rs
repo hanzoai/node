@@ -4,8 +4,10 @@
 //! This host on Hanzo Cloud: a device in `/v1/devices`.
 //!
 //! A host is ONE device per owner however many binaries run on it. The identity
-//! is the Ed25519 key at `<config>/hanzo/source-key.ed25519` (PKCS#8), the same
-//! file the `hanzo` CLI links with. Linking is idempotent on the owner and the
+//! is the ML-DSA-65 key (FIPS 204) whose 32-byte seed is the file
+//! `<config>/hanzo/source-key.mldsa65`, the same file the `hanzo` CLI links with.
+//! A `source-key.ed25519` left by an earlier build is never read: a new key is
+//! made beside it and the old file is left alone. Linking is idempotent on the owner and the
 //! key: the cloud answers the same id for the same pair, and refuses a second
 //! kind for it. The owner is the principal the bearer carries: the org's
 //! application identity makes a fleet `node`; a person makes the `desktop` the
@@ -25,8 +27,8 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Seed, Signature, SigningKey, VerifyingKey};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -51,7 +53,68 @@ pub fn kind(bearer: Option<&str>) -> &'static str {
 pub fn key_path() -> Option<PathBuf> {
     dirs::config_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
-        .map(|d| d.join("hanzo").join("source-key.ed25519"))
+        .map(|d| d.join("hanzo").join("source-key.mldsa65"))
+}
+
+/// The key a pre-ML-DSA build kept beside it. Never read.
+fn legacy_key_path() -> Option<PathBuf> {
+    key_path().map(|p| p.with_file_name("source-key.ed25519"))
+}
+
+/// Bytes of the seed file, of a public key and of a signature (FIPS 204, ML-DSA-65).
+pub const SEED_LEN: usize = 32;
+pub const PUBLIC_LEN: usize = 1952;
+pub const SIGNATURE_LEN: usize = 3309;
+
+/// This host's ML-DSA-65 key: the FIPS 204 seed and the public key it expands to.
+/// Signatures are pure, deterministic, with the empty context, so the cloud
+/// verifies exactly the bytes the host signed.
+#[derive(Clone)]
+pub struct KeyPair {
+    seed: [u8; SEED_LEN],
+    public: Vec<u8>,
+}
+
+impl std::fmt::Debug for KeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPair").field("fingerprint", &fingerprint(self)).finish()
+    }
+}
+
+impl KeyPair {
+    pub fn from_seed(seed: [u8; SEED_LEN]) -> KeyPair {
+        let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(seed));
+        let public = sk.expanded_key().verifying_key().encode().as_slice().to_vec();
+        KeyPair { seed, public }
+    }
+
+    /// The 1952-byte public key.
+    pub fn public(&self) -> &[u8] {
+        &self.public
+    }
+
+    /// The 3309-byte signature over `message`.
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, String> {
+        SigningKey::<MlDsa65>::from_seed(&Seed::from(self.seed))
+            .expanded_key()
+            .sign_deterministic(message, &[])
+            .map(|sig| sig.encode().as_slice().to_vec())
+            .map_err(|_| "ML-DSA-65 signing failed".to_string())
+    }
+}
+
+/// Whether `signature` is `public`'s ML-DSA-65 signature over `message`.
+pub fn verify(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let Ok(vk) = EncodedVerifyingKey::<MlDsa65>::try_from(public) else {
+        return false;
+    };
+    let Ok(sig) = EncodedSignature::<MlDsa65>::try_from(signature) else {
+        return false;
+    };
+    let Some(sig) = Signature::<MlDsa65>::decode(&sig) else {
+        return false;
+    };
+    VerifyingKey::<MlDsa65>::decode(&vk).verify_with_context(message, &[], &sig)
 }
 
 /// This host in the registry: the record id and the fingerprint of the key that
@@ -63,17 +126,14 @@ pub struct Linked {
 }
 
 /// A key's fingerprint: the lowercase hex SHA-256 of its public half.
-pub fn fingerprint(kp: &Ed25519KeyPair) -> String {
+pub fn fingerprint(kp: &KeyPair) -> String {
     use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(kp.public_key().as_ref()))
+    hex::encode(Sha256::digest(kp.public()))
 }
 
 /// The fingerprint of the key at `path`, without making one.
 pub fn fingerprint_at(path: &Path) -> Option<String> {
-    let pkcs8 = std::fs::read(path).ok()?;
-    Ed25519KeyPair::from_pkcs8(&pkcs8)
-        .ok()
-        .map(|kp| fingerprint(&kp))
+    read_seed(path).ok().map(|seed| fingerprint(&KeyPair::from_seed(seed)))
 }
 
 /// The link kept in the settings document at `cfg` (`device.id`, `device.key`).
@@ -168,44 +228,71 @@ pub fn local_ai(models: &[Value], live: bool) -> Value {
     p
 }
 
-/// Load the PKCS#8 Ed25519 keypair at `path`, generating and writing one (0600)
-/// when none exists.
-pub fn load_or_create_keypair(path: &std::path::Path) -> Result<Ed25519KeyPair, String> {
+fn read_seed(path: &Path) -> Result<[u8; SEED_LEN], String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("reading machine key {}: {e}", path.display()))?;
+    <[u8; SEED_LEN]>::try_from(bytes.as_slice()).map_err(|_| {
+        format!(
+            "invalid ML-DSA-65 seed in {}: want {SEED_LEN} bytes, found {}",
+            path.display(),
+            bytes.len()
+        )
+    })
+}
+
+/// Load the ML-DSA-65 key whose seed is the file at `path`, making one (0600)
+/// when none exists. The file appears whole or not at all, so the CLI and hanzod
+/// racing to make it end up with one key.
+pub fn load_or_create_keypair(path: &Path) -> Result<KeyPair, String> {
     if path.is_file() {
-        let pkcs8 = std::fs::read(path)
-            .map_err(|e| format!("reading machine key {}: {e}", path.display()))?;
-        return Ed25519KeyPair::from_pkcs8(&pkcs8)
-            .map_err(|_| format!("invalid Ed25519 keypair in {}", path.display()));
+        return read_seed(path).map(KeyPair::from_seed);
     }
-    let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-        .map_err(|_| "generating Ed25519 machine keypair".to_string())?;
+    let mut seed = [0u8; SEED_LEN];
+    SystemRandom::new()
+        .fill(&mut seed)
+        .map_err(|_| "no randomness for a machine key".to_string())?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating {}: {e}", parent.display()))?;
     }
-    write_private(path, doc.as_ref())?;
-    Ed25519KeyPair::from_pkcs8(doc.as_ref())
-        .map_err(|_| "loading generated Ed25519 machine keypair".to_string())
+    match write_new(path, &seed) {
+        Ok(()) => {
+            if legacy_key_path().is_some_and(|old| old.is_file()) {
+                eprintln!(
+                    "hanzod: made a new ML-DSA-65 machine key at {}; the Ed25519 key beside it is not read and is left in place",
+                    path.display()
+                );
+            }
+            Ok(KeyPair::from_seed(seed))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_seed(path).map(KeyPair::from_seed)
+        }
+        Err(e) => Err(format!("writing {}: {e}", path.display())),
+    }
 }
 
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+/// Write `bytes` to a private temporary file and link it to `path`: `path` is
+/// complete the moment it exists, and an existing one is never replaced.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // One name per call: threads of one process, and processes, never share a temporary.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{call}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("writing {}: {e}", path.display()))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("writing {}: {e}", path.display()))
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes).map_err(|e| format!("writing {}: {e}", path.display()))
-    }
+    let result = opts
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// The cloud's spelling of this OS and CPU.
@@ -261,7 +348,7 @@ pub fn host_name() -> String {
 pub fn link(
     api: &str,
     bearer: Option<&str>,
-    kp: &Ed25519KeyPair,
+    kp: &KeyPair,
     name: &str,
     version: &str,
     post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
@@ -272,7 +359,7 @@ pub fn link(
         "os": canonical_os(),
         "arch": canonical_arch(),
         "version": version,
-        "key": URL_SAFE_NO_PAD.encode(kp.public_key().as_ref()),
+        "key": URL_SAFE_NO_PAD.encode(kp.public()),
     });
     let (code, val) = post(
         &format!("{}/v1/devices", api.trim_end_matches('/')),
@@ -357,7 +444,7 @@ pub fn zap(bearer: Option<&str>, id: &str) -> String {
 pub fn beat(
     api: &str,
     bearer: Option<&str>,
-    kp: &Ed25519KeyPair,
+    kp: &KeyPair,
     id: &str,
     version: &str,
     zap: &str,
@@ -373,7 +460,7 @@ pub fn beat(
         "busy": busy,
     })
     .to_string();
-    let sig = URL_SAFE_NO_PAD.encode(kp.sign(signing_message(id, &doc).as_bytes()).as_ref());
+    let sig = URL_SAFE_NO_PAD.encode(kp.sign(signing_message(id, &doc).as_bytes())?);
     let body = json!({ "beat": doc, "sig": sig });
     post(
         &format!("{}/v1/devices/{id}/heartbeat", api.trim_end_matches('/')),
@@ -397,6 +484,115 @@ mod tests {
             ),
             "hanzo-source-heartbeat/2\ndev_0123456789abcdef0123456789abcdef\n4981f45477ae97110fc33cc7ef4e46190ce3030f2c3c136beafd9c8b4b508ab2\n"
         );
+    }
+
+    /// Go's `crypto/mldsa` and this crate agree byte for byte: the same seed gives
+    /// the same public key and the same deterministic signature, so the cloud
+    /// verifies what a host signs. The vector comes from the Go standard library.
+    #[test]
+    fn ml_dsa_65_matches_the_go_standard_library() {
+        use sha2::{Digest, Sha256};
+        let seed: [u8; SEED_LEN] = std::array::from_fn(|i| i as u8);
+        let kp = KeyPair::from_seed(seed);
+        let msg = b"hanzo-pq-kat/1\nthe message\n";
+        let sig = kp.sign(msg).unwrap();
+        assert_eq!((kp.public().len(), sig.len()), (PUBLIC_LEN, SIGNATURE_LEN));
+        assert_eq!(
+            hex::encode(Sha256::digest(kp.public())),
+            "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&sig)),
+            "a7d0af37f4cb69548ce89d4d9fc49372cf144befa3c2b4fefaed2c93521108e8"
+        );
+        assert!(verify(kp.public(), msg, &sig));
+    }
+
+    #[test]
+    fn a_signature_verifies_only_for_its_key_message_and_length() {
+        let a = KeyPair::from_seed([1; SEED_LEN]);
+        let b = KeyPair::from_seed([2; SEED_LEN]);
+        let sig = a.sign(b"m").unwrap();
+        assert!(verify(a.public(), b"m", &sig));
+        assert!(!verify(b.public(), b"m", &sig));
+        assert!(!verify(a.public(), b"n", &sig));
+        assert!(!verify(a.public(), b"m", &sig[1..]));
+        assert!(!verify(&a.public()[1..], b"m", &sig));
+        let mut flipped = sig.clone();
+        flipped[0] ^= 1;
+        assert!(!verify(a.public(), b"m", &flipped));
+        // Deterministic: the same key and message sign to the same bytes.
+        assert_eq!(a.sign(b"m").unwrap(), sig);
+    }
+
+    #[test]
+    fn the_key_file_is_a_private_32_byte_seed_made_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hanzo").join("source-key.mldsa65");
+        let kp = load_or_create_keypair(&path).unwrap();
+        let seed = std::fs::read(&path).unwrap();
+        assert_eq!(seed.len(), SEED_LEN);
+        assert_eq!(KeyPair::from_seed(seed.try_into().unwrap()).public(), kp.public());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(load_or_create_keypair(&path).unwrap().public(), kp.public());
+        // Nothing is left beside it.
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["source-key.mldsa65"]);
+    }
+
+    #[test]
+    fn many_first_starts_share_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source-key.mldsa65");
+        let barrier = std::sync::Barrier::new(8);
+        let keys = std::thread::scope(|s| {
+            let tasks: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        load_or_create_keypair(&path).unwrap().public().to_vec()
+                    })
+                })
+                .collect();
+            tasks.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert!(keys.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn an_ed25519_key_is_never_read_and_a_bad_seed_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("source-key.ed25519");
+        std::fs::write(&old, b"pkcs8 bytes of an old key").unwrap();
+        let path = dir.path().join("source-key.mldsa65");
+        load_or_create_keypair(&path).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"pkcs8 bytes of an old key");
+        assert_eq!(std::fs::read(&path).unwrap().len(), SEED_LEN);
+        std::fs::write(&path, [7u8; 31]).unwrap();
+        let err = load_or_create_keypair(&path).unwrap_err();
+        assert!(err.contains("want 32 bytes, found 31"), "{err}");
+        assert_eq!(fingerprint_at(&path), None);
+    }
+
+    #[test]
+    fn nothing_here_signs_or_verifies_ed25519() {
+        for (name, src) in [
+            ("machine.rs", include_str!("machine.rs")),
+            ("sync.rs", include_str!("sync.rs")),
+        ] {
+            let code = src.split("#[cfg(test)]").next().unwrap();
+            for banned in ["Ed25519KeyPair", "ring::signature", "ED25519,", "from_pkcs8"] {
+                assert!(!code.contains(banned), "{name} uses {banned}");
+            }
+        }
     }
 
     #[test]
@@ -432,10 +628,10 @@ mod tests {
     #[test]
     fn link_then_beat_signs_what_the_cloud_verifies() {
         let dir = tempfile::tempdir().unwrap();
-        let kp = load_or_create_keypair(&dir.path().join("source-key.ed25519")).unwrap();
+        let kp = load_or_create_keypair(&dir.path().join("source-key.mldsa65")).unwrap();
         // The same file loads the same key.
-        let again = load_or_create_keypair(&dir.path().join("source-key.ed25519")).unwrap();
-        assert_eq!(kp.public_key().as_ref(), again.public_key().as_ref());
+        let again = load_or_create_keypair(&dir.path().join("source-key.mldsa65")).unwrap();
+        assert_eq!(kp.public(), again.public());
 
         let seen = std::sync::Mutex::new(Vec::<(String, Value)>::new());
         let post =
@@ -497,12 +693,9 @@ mod tests {
         // The signature verifies over the cloud's message with the linked public key.
         let msg = signing_message("tgt_abc", doc);
         let sig = URL_SAFE_NO_PAD.decode(b1["sig"].as_str().unwrap()).unwrap();
-        let pk = ring::signature::UnparsedPublicKey::new(
-            &ring::signature::ED25519,
-            kp.public_key().as_ref(),
-        );
-        pk.verify(msg.as_bytes(), &sig)
-            .expect("signature must verify");
+        assert_eq!(sig.len(), SIGNATURE_LEN);
+        assert!(verify(kp.public(), msg.as_bytes(), &sig), "signature must verify");
+        assert!(!verify(kp.public(), b"another message", &sig));
         // The document names exactly the fields the cloud's beatDoc decodes.
         let d: Value = serde_json::from_str(doc).unwrap();
         let mut keys: Vec<_> = d.as_object().unwrap().keys().cloned().collect();
@@ -603,7 +796,7 @@ mod tests {
     fn a_link_is_kept_beside_its_key_and_named_only_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("hanzod.json");
-        let key = dir.path().join("source-key.ed25519");
+        let key = dir.path().join("source-key.mldsa65");
         std::fs::write(&cfg, r#"{"engine": {"model": "zen7"}, "mesh": {"secret": "s"}}"#).unwrap();
         #[cfg(unix)]
         {

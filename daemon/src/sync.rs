@@ -1552,7 +1552,7 @@ mod tests {
 
     fn test_core() -> (Arc<SyncCore>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        (core_at(dir.path(), &dir.path().join("source-key.ed25519")), dir)
+        (core_at(dir.path(), &dir.path().join("source-key.mldsa65")), dir)
     }
 
     /// The link as the heartbeat state, `hanzod.json` and the mesh card hold it.
@@ -1567,7 +1567,7 @@ mod tests {
     #[test]
     fn the_link_is_kept_with_its_key_and_forgotten_when_the_cloud_says_gone() {
         let (core, dir) = test_core();
-        let key = dir.path().join("source-key.ed25519");
+        let key = dir.path().join("source-key.mldsa65");
         let tok = || Some("tok".to_string());
         let beat = |core: &SyncCore, replies: Vec<(u16, &'static str)>| {
             let (api, sent) = cloud(replies);
@@ -1601,7 +1601,7 @@ mod tests {
 
         // A restart names it from the start while the key is the one that linked it,
         // and never under another key.
-        let other = dir.path().join("other.ed25519");
+        let other = dir.path().join("other.mldsa65");
         crate::machine::load_or_create_keypair(&other).unwrap();
         let rekeyed = core_at(dir.path(), &other);
         assert_eq!(rekeyed.mesh.self_card().device_id, "");
