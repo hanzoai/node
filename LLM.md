@@ -151,12 +151,14 @@ and HIP-1479 (this adds none).
   (`TestNoClassicalSignatures`). Any signer in any language matches
   `receipt/testdata/vectors.json` (regenerate with `UPDATE_VECTORS=1`).
 - The one classical key left is `ATTESTOR_SUBMIT_KEY` (`submit.go`): a secp256k1
-  key that signs the chain transaction carrying a mint. It pays gas and carries
-  no authority (the record is signed by the pinned ML-DSA attesters), but the
-  chain here has no native ML-DSA transaction (0x50), so the transaction cannot
-  move yet.
+  key that signs the EIP-1559 transaction carrying a mint. It pays gas and holds
+  no authority (the record is signed by the pinned ML-DSA attesters). It moves to
+  the chain's native ML-DSA-65 transaction (type 0x50, `vendor/lux-evm/src/pq_tx.rs`
+  on main; this branch predates it) once the attestor has a Go signer for that
+  encoding. luxfi/geth's `MLDSATx` is type 0x42 with another layout, so it is not
+  that signer.
 - A claim exists only where both statements verify and agree (`policy.go`). The
-  verifier trusts its network, one pinned usage issuer key, and the operator
+  verifier trusts its network, the pinned usage issuer keys and their quorum, and the operator
   registry; it trusts nothing the submitter adds. `claimId` is the node and the
   workload, so a fresh nonce does not make a second claim.
 - Epochs close in order, once (`ledger.go`). Each close yields a commitment
