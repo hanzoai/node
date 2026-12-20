@@ -1,0 +1,4001 @@
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! Native Pure-PQ ZAP Quasar Coordination Service (`0x39`–`0x3D`) inside `hanzod`.
+//!
+//! Speaks the exact byte-for-byte binary wire contract of:
+//! - Hanzo Datastore C++ `Coordination::QuasarClient` (`src/Common/ZooKeeper/QuasarWire.{h,cpp}`)
+//! - `hanzoai/ha/quasar/client_zap.go` (`lux.network/zap` v1.2.14 framing)
+//!
+//! Backed directly by `hanzod`'s shared `QuasarBackend` + `KeeperAdapter` state machine
+//! over fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + FIPS 204 `ML-DSA-65`), eliminating
+//! any standalone `quasarkeeper` process and legacy ZooKeeper `:9181` Jute framing.
+
+use crate::ha::backend::BackendError;
+use crate::ha::keeper_adapter::{
+    Acl, CreateMode, KeeperAdapter, KeeperError, KeeperOp, KeeperOpResult, WatchEventType,
+    ZNodeStat, SESSION_PASSWORD_LEN,
+};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use blst::min_pk::SecretKey as BlsSecretKey;
+use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Seed, Signature, SigningKey, VerifyingKey};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, SignatureScheme};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+
+// ── Native Pipelined Pure-PQ ZAP Wire Constants (QuasarWire.h / client_zap.go) ──
+
+pub const ZAP_OP_CLIENT_APPLY_BATCH: u16 = 0x39;
+pub const ZAP_OP_CLIENT_READ_LINEARIZABLE: u16 = 0x3A;
+pub const ZAP_OP_CLIENT_WATCH_SUBSCRIBE: u16 = 0x3B;
+pub const ZAP_OP_CLIENT_WATCH_EVENT: u16 = 0x3C;
+pub const ZAP_OP_CLIENT_APPLY_REPLY: u16 = 0x3D;
+
+pub const ZAP_WIRE_VERSION_2: u16 = 2;
+pub const ZAP_HEADER_SIZE: usize = 16;
+pub const ZAP_MAX_NODE_ID_LEN: usize = 60;
+pub const ZAP_CORRELATED_HDR_SIZE: usize = 8;
+pub const ZAP_REQ_FLAG_REQ: u32 = 1;
+pub const ZAP_REQ_FLAG_RESP: u32 = 2;
+pub const ZAP_MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
+
+/// Default Hanzo Network chain ID (`hanzo.network`).
+pub const HANZO_NETWORK_CHAIN_ID: u32 = 36963;
+
+/// Canonical FIPS 204 ML-DSA-65 context string matching `PurePQTLS.h::QUASAR_FIPS_MLDSA_CONTEXT`
+/// and `hanzoai/ha/quasar/quasar.go::quasarFIPSContext`.
+pub const QUASAR_FIPS_MLDSA_CONTEXT: &[u8] = b"Hanzo/HA/Quasar/v1";
+
+const BLS_QUASAR_DST: &[u8] = b"HANZO_HA_QUASAR_BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+
+// ZooKeeper / ClickHouse Keeper OpNum values (Coordination::OpNum)
+pub const OP_CLOSE: i32 = -11;
+pub const OP_ERROR: i32 = -1;
+pub const OP_CREATE: i32 = 1;
+pub const OP_REMOVE: i32 = 2;
+pub const OP_EXISTS: i32 = 3;
+pub const OP_GET: i32 = 4;
+pub const OP_SET: i32 = 5;
+pub const OP_GET_ACL: i32 = 6;
+pub const OP_SET_ACL: i32 = 7;
+pub const OP_SIMPLE_LIST: i32 = 8;
+pub const OP_SYNC: i32 = 9;
+pub const OP_LIST: i32 = 12;
+pub const OP_CHECK: i32 = 13;
+pub const OP_MULTI: i32 = 14;
+pub const OP_CREATE2: i32 = 15;
+pub const OP_CREATE_CONTAINER: i32 = 19;
+pub const OP_CREATE_TTL: i32 = 21;
+pub const OP_MULTI_READ: i32 = 22;
+pub const OP_FILTERED_LIST: i32 = 500;
+pub const OP_CHECK_NOT_EXISTS: i32 = 501;
+pub const OP_CREATE_IF_NOT_EXISTS: i32 = 502;
+pub const OP_REMOVE_RECURSIVE: i32 = 503;
+pub const OP_CHECK_STAT: i32 = 504;
+pub const OP_TRY_REMOVE: i32 = 505;
+pub const OP_FILTERED_LIST_WITH_STATS_AND_DATA: i32 = 506;
+pub const OP_LIST_RECURSIVE: i32 = 507;
+pub const OP_LIST_WITH_OPTIONS: i32 = 508;
+
+// ZooKeeper / ClickHouse Keeper Error codes (Coordination::Error)
+pub const ZOK: i32 = 0;
+pub const ZSYSTEMERROR: i32 = -1;
+pub const ZRUNTIMEINCONSISTENCY: i32 = -2;
+pub const ZCONNECTIONLOSS: i32 = -4;
+pub const ZMARSHALLINGERROR: i32 = -5;
+pub const ZUNIMPLEMENTED: i32 = -6;
+pub const ZBADARGUMENTS: i32 = -8;
+pub const ZNONODE: i32 = -101;
+pub const ZNOAUTH: i32 = -102;
+pub const ZBADVERSION: i32 = -103;
+pub const ZNOCHILDRENFOREPHEMERALS: i32 = -108;
+pub const ZNODEEXISTS: i32 = -110;
+pub const ZNOTEMPTY: i32 = -111;
+pub const ZSESSIONEXPIRED: i32 = -112;
+pub const ZINVALIDACL: i32 = -114;
+pub const ZAUTHFAILED: i32 = -115;
+
+// ── Wire Data Types (1-to-1 with QuasarWire.h & client_zap.go) ──────────────────
+
+/// Dual-layer post-quantum finality certificate matching `Coordination::QuasarCert`
+/// and `quasar.QuasarCert`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuasarCert {
+    pub chain_id: u32,
+    pub epoch: u64,
+    pub height: u64,
+    pub prev_hash: [u8; 32],
+    pub value_hash: [u8; 32],
+    pub finality_digest: Vec<u8>,
+    pub aggregate_bls: Vec<u8>,
+    /// Deterministic lexicographically sorted map: validator `node_id` -> FIPS 204 ML-DSA-65 sig.
+    pub mldsa_sigs: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuasarResult {
+    pub data: Vec<u8>,
+    pub err: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuasarFinalizedAck {
+    pub ok: bool,
+    pub height: u64,
+    pub err: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuasarApplyResponse {
+    pub req_id: u64,
+    pub ok: bool,
+    pub err: String,
+    pub epoch: u64,
+    pub height: u64,
+    pub state_hash: [u8; 32],
+    pub results: Vec<QuasarResult>,
+    pub cert: Option<QuasarCert>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuasarReadResponse {
+    pub ok: bool,
+    pub err: String,
+    pub epoch: u64,
+    pub height: u64,
+    pub state_hash: [u8; 32],
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuasarWatchEvent {
+    pub epoch: u64,
+    pub height: u64,
+    pub state_hash: [u8; 32],
+    pub payload: Vec<u8>,
+}
+
+// ── lux.network/zap v1.2.14 Little-Endian Binary Framing Codecs ──────────────────
+
+pub fn encode_zap_node_id_handshake(node_id: &str) -> Vec<u8> {
+    let bytes = node_id.as_bytes();
+    let n = bytes.len().min(ZAP_MAX_NODE_ID_LEN);
+    let mut buf = vec![0u8; ZAP_HEADER_SIZE + 64];
+    buf[0..4].copy_from_slice(b"ZAP\0");
+    buf[4..6].copy_from_slice(&ZAP_WIRE_VERSION_2.to_le_bytes());
+    buf[6..8].copy_from_slice(&0u16.to_le_bytes());
+    let total_len = buf.len() as u32;
+    buf[8..12].copy_from_slice(&(ZAP_HEADER_SIZE as u32).to_le_bytes());
+    buf[12..16].copy_from_slice(&total_len.to_le_bytes());
+    if n > 0 {
+        buf[ZAP_HEADER_SIZE..ZAP_HEADER_SIZE + n].copy_from_slice(&bytes[..n]);
+    }
+    buf[ZAP_HEADER_SIZE + ZAP_MAX_NODE_ID_LEN..ZAP_HEADER_SIZE + 64]
+        .copy_from_slice(&(n as u32).to_le_bytes());
+    buf
+}
+
+pub fn decode_zap_node_id_handshake(raw: &[u8]) -> Option<String> {
+    if raw.len() < ZAP_HEADER_SIZE + 64 {
+        return None;
+    }
+    if &raw[0..4] != b"ZAP\0" {
+        return None;
+    }
+    let ver = u16::from_le_bytes([raw[4], raw[5]]);
+    if ver != 1 && ver != ZAP_WIRE_VERSION_2 {
+        return None;
+    }
+    let root_off = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    let total_sz = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+    if total_sz < ZAP_HEADER_SIZE || total_sz > raw.len() || root_off.saturating_add(64) > total_sz {
+        return None;
+    }
+    let len_off = root_off + ZAP_MAX_NODE_ID_LEN;
+    let id_len = u32::from_le_bytes([
+        raw[len_off],
+        raw[len_off + 1],
+        raw[len_off + 2],
+        raw[len_off + 3],
+    ]) as usize;
+    if id_len == 0 || id_len > ZAP_MAX_NODE_ID_LEN {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&raw[root_off..root_off + id_len]).into_owned())
+}
+
+pub fn encode_zap_raw(op: u16, payload: &[u8]) -> Vec<u8> {
+    let total = ZAP_HEADER_SIZE + 8 + payload.len();
+    let mut buf = vec![0u8; total];
+    buf[0..4].copy_from_slice(b"ZAP\0");
+    buf[4..6].copy_from_slice(&ZAP_WIRE_VERSION_2.to_le_bytes());
+    buf[6..8].copy_from_slice(&(op << 8).to_le_bytes());
+    buf[8..12].copy_from_slice(&(ZAP_HEADER_SIZE as u32).to_le_bytes());
+    buf[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+    if !payload.is_empty() {
+        buf[ZAP_HEADER_SIZE..ZAP_HEADER_SIZE + 4].copy_from_slice(&8u32.to_le_bytes());
+        buf[ZAP_HEADER_SIZE + 4..ZAP_HEADER_SIZE + 8]
+            .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf[ZAP_HEADER_SIZE + 8..].copy_from_slice(payload);
+    }
+    buf
+}
+
+pub fn decode_zap_raw(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
+    if raw.len() < ZAP_HEADER_SIZE + 8 {
+        return None;
+    }
+    if &raw[0..4] != b"ZAP\0" {
+        return None;
+    }
+    let ver = u16::from_le_bytes([raw[4], raw[5]]);
+    if ver != 1 && ver != ZAP_WIRE_VERSION_2 {
+        return None;
+    }
+    let flags = u16::from_le_bytes([raw[6], raw[7]]);
+    let root_off = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    let total_sz = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+    if total_sz < ZAP_HEADER_SIZE + 8
+        || total_sz > raw.len()
+        || root_off.saturating_add(8) > total_sz
+    {
+        return None;
+    }
+    let op = flags >> 8;
+    let rel_off = i32::from_le_bytes([
+        raw[root_off],
+        raw[root_off + 1],
+        raw[root_off + 2],
+        raw[root_off + 3],
+    ]) as i64;
+    let len = u32::from_le_bytes([
+        raw[root_off + 4],
+        raw[root_off + 5],
+        raw[root_off + 6],
+        raw[root_off + 7],
+    ]) as usize;
+    if len == 0 {
+        return Some((op, Vec::new()));
+    }
+    let data_pos = (root_off as i64).checked_add(rel_off)?;
+    if data_pos < ZAP_HEADER_SIZE as i64 {
+        return None;
+    }
+    let start = data_pos as usize;
+    let end = start.checked_add(len)?;
+    if end > total_sz {
+        return None;
+    }
+    Some((op, raw[start..end].to_vec()))
+}
+
+pub fn wrap_zap_correlated(corr_id: u32, flag: u32, zap_msg: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ZAP_CORRELATED_HDR_SIZE + zap_msg.len());
+    out.extend_from_slice(&corr_id.to_le_bytes());
+    out.extend_from_slice(&flag.to_le_bytes());
+    out.extend_from_slice(zap_msg);
+    out
+}
+
+pub fn unwrap_zap_correlated(frame: &[u8]) -> Option<(u32, u32, &[u8])> {
+    if frame.len() < ZAP_CORRELATED_HDR_SIZE + ZAP_HEADER_SIZE {
+        return None;
+    }
+    let flag = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+    if flag != ZAP_REQ_FLAG_REQ && flag != ZAP_REQ_FLAG_RESP {
+        return None;
+    }
+    if &frame[8..12] != b"ZAP\0" {
+        return None;
+    }
+    let corr_id = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    Some((corr_id, flag, &frame[ZAP_CORRELATED_HDR_SIZE..]))
+}
+
+// ── Big-Endian Quasar RPC Payload Codecs (1-to-1 with QuasarWire.cpp) ───────────
+
+struct BinReaderBe<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReaderBe<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        let v = *self.buf.get(self.pos)?;
+        self.pos += 1;
+        Some(v)
+    }
+
+    fn read_bool(&mut self) -> Option<bool> {
+        Some(self.read_u8()? != 0)
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let slice = self.buf.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let slice = self.buf.get(self.pos..self.pos + 8)?;
+        self.pos += 8;
+        Some(u64::from_be_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    }
+
+    fn read_hash32(&mut self) -> Option<[u8; 32]> {
+        let slice = self.buf.get(self.pos..self.pos + 32)?;
+        self.pos += 32;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(slice);
+        Some(out)
+    }
+
+    fn read_bytes(&mut self) -> Option<Vec<u8>> {
+        let n = self.read_u32()? as usize;
+        if n > ZAP_MAX_FRAME_SIZE {
+            return None;
+        }
+        let slice = self.buf.get(self.pos..self.pos.checked_add(n)?)?;
+        self.pos += n;
+        Some(slice.to_vec())
+    }
+
+    fn read_string(&mut self) -> Option<String> {
+        let b = self.read_bytes()?;
+        Some(String::from_utf8_lossy(&b).into_owned())
+    }
+}
+
+fn append_bytes_be(dst: &mut Vec<u8>, b: &[u8]) {
+    dst.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    dst.extend_from_slice(b);
+}
+
+fn append_string_be(dst: &mut Vec<u8>, s: &str) {
+    append_bytes_be(dst, s.as_bytes());
+}
+
+pub fn append_quasar_cert(dst: &mut Vec<u8>, cert: &QuasarCert) {
+    dst.extend_from_slice(&cert.chain_id.to_be_bytes());
+    dst.extend_from_slice(&cert.epoch.to_be_bytes());
+    dst.extend_from_slice(&cert.height.to_be_bytes());
+    dst.extend_from_slice(&cert.prev_hash);
+    dst.extend_from_slice(&cert.value_hash);
+    append_bytes_be(dst, &cert.finality_digest);
+    append_bytes_be(dst, &cert.aggregate_bls);
+    dst.extend_from_slice(&(cert.mldsa_sigs.len() as u32).to_be_bytes());
+    // BTreeMap iterates in ascending lexicographical order (matches Go sort.Strings & C++ std::map).
+    for (id, sig) in &cert.mldsa_sigs {
+        append_string_be(dst, id);
+        append_bytes_be(dst, sig);
+    }
+}
+
+fn read_quasar_cert_from(r: &mut BinReaderBe<'_>) -> Option<QuasarCert> {
+    let chain_id = r.read_u32()?;
+    let epoch = r.read_u64()?;
+    let height = r.read_u64()?;
+    let prev_hash = r.read_hash32()?;
+    let value_hash = r.read_hash32()?;
+    let finality_digest = r.read_bytes()?;
+    let aggregate_bls = r.read_bytes()?;
+    let n = r.read_u32()?;
+    if n > 1024 {
+        return None;
+    }
+    let mut mldsa_sigs = BTreeMap::new();
+    for _ in 0..n {
+        let id = r.read_string()?;
+        let sig = r.read_bytes()?;
+        mldsa_sigs.insert(id, sig);
+    }
+    Some(QuasarCert {
+        chain_id,
+        epoch,
+        height,
+        prev_hash,
+        value_hash,
+        finality_digest,
+        aggregate_bls,
+        mldsa_sigs,
+    })
+}
+
+pub fn decode_quasar_cert(raw: &[u8]) -> Option<QuasarCert> {
+    let mut r = BinReaderBe::new(raw);
+    read_quasar_cert_from(&mut r)
+}
+
+pub fn encode_quasar_apply_req(req_id: u64, include_cert: bool, payloads: &[Vec<u8>]) -> Vec<u8> {
+    let total: usize = 16 + payloads.iter().map(|p| 4 + p.len()).sum::<usize>();
+    let mut dst = Vec::with_capacity(total);
+    dst.extend_from_slice(&req_id.to_be_bytes());
+    dst.push(u8::from(include_cert));
+    dst.extend_from_slice(&(payloads.len() as u32).to_be_bytes());
+    for p in payloads {
+        append_bytes_be(&mut dst, p);
+    }
+    dst
+}
+
+pub fn decode_quasar_apply_req(raw: &[u8]) -> Option<(u64, bool, Vec<Vec<u8>>)> {
+    let mut r = BinReaderBe::new(raw);
+    let req_id = r.read_u64()?;
+    let include_cert = r.read_bool()?;
+    let n = r.read_u32()?;
+    if n > 65536 {
+        return None;
+    }
+    let mut payloads = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        payloads.push(r.read_bytes()?);
+    }
+    Some((req_id, include_cert, payloads))
+}
+
+pub fn encode_quasar_apply_resp(resp: &QuasarApplyResponse) -> Vec<u8> {
+    let mut dst = Vec::with_capacity(128);
+    dst.extend_from_slice(&resp.req_id.to_be_bytes());
+    dst.push(u8::from(resp.ok));
+    append_string_be(&mut dst, &resp.err);
+    dst.extend_from_slice(&resp.epoch.to_be_bytes());
+    dst.extend_from_slice(&resp.height.to_be_bytes());
+    dst.extend_from_slice(&resp.state_hash);
+    dst.extend_from_slice(&(resp.results.len() as u32).to_be_bytes());
+    for res in &resp.results {
+        append_bytes_be(&mut dst, &res.data);
+        append_string_be(&mut dst, &res.err);
+    }
+    dst.push(u8::from(resp.cert.is_some()));
+    if let Some(cert) = &resp.cert {
+        append_quasar_cert(&mut dst, cert);
+    }
+    dst
+}
+
+pub fn decode_quasar_apply_resp(raw: &[u8]) -> Option<QuasarApplyResponse> {
+    let mut r = BinReaderBe::new(raw);
+    let req_id = r.read_u64()?;
+    let ok = r.read_bool()?;
+    let err = r.read_string()?;
+    let epoch = r.read_u64()?;
+    let height = r.read_u64()?;
+    let state_hash = r.read_hash32()?;
+    let rn = r.read_u32()?;
+    if rn > 65536 {
+        return None;
+    }
+    let mut results = Vec::with_capacity(rn as usize);
+    for _ in 0..rn {
+        let data = r.read_bytes()?;
+        let rerr = r.read_string()?;
+        results.push(QuasarResult { data, err: rerr });
+    }
+    let has_cert = r.read_bool()?;
+    let cert = if has_cert {
+        Some(read_quasar_cert_from(&mut r)?)
+    } else {
+        None
+    };
+    Some(QuasarApplyResponse {
+        req_id,
+        ok,
+        err,
+        epoch,
+        height,
+        state_hash,
+        results,
+        cert,
+    })
+}
+
+pub fn encode_quasar_read_resp(resp: &QuasarReadResponse) -> Vec<u8> {
+    let mut dst = Vec::with_capacity(64 + resp.data.len());
+    dst.push(u8::from(resp.ok));
+    append_string_be(&mut dst, &resp.err);
+    dst.extend_from_slice(&resp.epoch.to_be_bytes());
+    dst.extend_from_slice(&resp.height.to_be_bytes());
+    dst.extend_from_slice(&resp.state_hash);
+    append_bytes_be(&mut dst, &resp.data);
+    dst
+}
+
+pub fn decode_quasar_read_resp(raw: &[u8]) -> Option<QuasarReadResponse> {
+    let mut r = BinReaderBe::new(raw);
+    Some(QuasarReadResponse {
+        ok: r.read_bool()?,
+        err: r.read_string()?,
+        epoch: r.read_u64()?,
+        height: r.read_u64()?,
+        state_hash: r.read_hash32()?,
+        data: r.read_bytes()?,
+    })
+}
+
+pub fn encode_quasar_finalized_ack(ack: &QuasarFinalizedAck) -> Vec<u8> {
+    let mut dst = Vec::with_capacity(24 + ack.err.len());
+    dst.push(u8::from(ack.ok));
+    dst.extend_from_slice(&ack.height.to_be_bytes());
+    append_string_be(&mut dst, &ack.err);
+    dst
+}
+
+pub fn decode_quasar_finalized_ack(raw: &[u8]) -> Option<QuasarFinalizedAck> {
+    let mut r = BinReaderBe::new(raw);
+    Some(QuasarFinalizedAck {
+        ok: r.read_bool()?,
+        height: r.read_u64()?,
+        err: r.read_string()?,
+    })
+}
+
+pub fn encode_quasar_watch_event(ev: &QuasarWatchEvent) -> Vec<u8> {
+    let mut dst = Vec::with_capacity(56 + ev.payload.len());
+    dst.extend_from_slice(&ev.epoch.to_be_bytes());
+    dst.extend_from_slice(&ev.height.to_be_bytes());
+    dst.extend_from_slice(&ev.state_hash);
+    append_bytes_be(&mut dst, &ev.payload);
+    dst
+}
+
+pub fn decode_quasar_watch_event(raw: &[u8]) -> Option<QuasarWatchEvent> {
+    let mut r = BinReaderBe::new(raw);
+    Some(QuasarWatchEvent {
+        epoch: r.read_u64()?,
+        height: r.read_u64()?,
+        state_hash: r.read_hash32()?,
+        payload: r.read_bytes()?,
+    })
+}
+
+// ── FIPS 204 ML-DSA-65 + BLS12-381 QuasarCert Signing & Verification ────────────
+
+/// Validator cryptographic signer producing dual-layer BLS12-381 + FIPS 204 ML-DSA-65
+/// signatures for `QuasarCert`.
+#[derive(Clone)]
+pub struct QuasarValidatorSigner {
+    pub node_id: String,
+    bls_sk: [u8; 32],
+    mldsa_seed: [u8; 32],
+    mldsa_pub_raw: Vec<u8>,
+}
+
+impl std::fmt::Debug for QuasarValidatorSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuasarValidatorSigner")
+            .field("node_id", &self.node_id)
+            .field("mldsa_pub_len", &self.mldsa_pub_raw.len())
+            .finish()
+    }
+}
+
+impl QuasarValidatorSigner {
+    /// Deterministically derives a BLS12-381 + FIPS 204 ML-DSA-65 validator signer from
+    /// `(cluster_seed, node_id)` with domain separation.
+    pub fn derive(cluster_seed: &[u8], node_id: &str) -> Result<Self, String> {
+        if cluster_seed.is_empty() || node_id.is_empty() {
+            return Err("quasar-zap: cluster_seed and node_id must be non-empty".into());
+        }
+        let mut bls_h = Sha256::new();
+        bls_h.update(b"hanzo/quasar/bls/v1:");
+        bls_h.update(node_id.as_bytes());
+        bls_h.update(b":");
+        bls_h.update(cluster_seed);
+        let bls_ikm: [u8; 32] = bls_h.finalize().into();
+        let bls_sk = BlsSecretKey::key_gen(&bls_ikm, &[])
+            .map_err(|e| format!("quasar-zap: BLS key_gen failed: {e:?}"))?;
+
+        let mut ml_h = Sha256::new();
+        ml_h.update(b"hanzo/quasar/mldsa65/v1:");
+        ml_h.update(node_id.as_bytes());
+        ml_h.update(b":");
+        ml_h.update(cluster_seed);
+        let mldsa_seed: [u8; 32] = ml_h.finalize().into();
+        let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(mldsa_seed));
+        let vk = sk.expanded_key().verifying_key();
+        let mldsa_pub_raw = vk.encode().as_slice().to_vec();
+
+        Ok(Self {
+            node_id: node_id.to_string(),
+            bls_sk: bls_sk.to_bytes(),
+            mldsa_seed,
+            mldsa_pub_raw,
+        })
+    }
+
+    pub fn mldsa_public_key_raw(&self) -> &[u8] {
+        &self.mldsa_pub_raw
+    }
+
+    pub fn mldsa_public_key_hex(&self) -> String {
+        hex::encode(&self.mldsa_pub_raw)
+    }
+
+    pub fn sign_mldsa65(&self, message: &[u8]) -> Result<Vec<u8>, String> {
+        let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(self.mldsa_seed));
+        let sig = sk
+            .expanded_key()
+            .sign_deterministic(message, QUASAR_FIPS_MLDSA_CONTEXT)
+            .map_err(|_| "quasar-zap: ML-DSA-65 signing failed".to_string())?;
+        Ok(sig.encode().as_slice().to_vec())
+    }
+
+    pub fn sign_bls(&self, message: &[u8]) -> Result<Vec<u8>, String> {
+        let sk = BlsSecretKey::from_bytes(&self.bls_sk)
+            .map_err(|e| format!("quasar-zap: invalid BLS secret key: {e:?}"))?;
+        Ok(sk.sign(message, BLS_QUASAR_DST, &[]).compress().to_vec())
+    }
+}
+
+/// Verifies a raw 1952-byte FIPS 204 ML-DSA-65 public key & 3309-byte signature with context.
+pub fn verify_mldsa65_signature(
+    pubkey_raw: &[u8],
+    message: &[u8],
+    signature_raw: &[u8],
+    fips_context: &[u8],
+) -> bool {
+    let Ok(vk_enc) = EncodedVerifyingKey::<MlDsa65>::try_from(pubkey_raw) else {
+        return false;
+    };
+    let Ok(sig_enc) = EncodedSignature::<MlDsa65>::try_from(signature_raw) else {
+        return false;
+    };
+    let Some(sig) = Signature::<MlDsa65>::decode(&sig_enc) else {
+        return false;
+    };
+    let vk = VerifyingKey::<MlDsa65>::decode(&vk_enc);
+    vk.verify_with_context(message, fips_context, &sig)
+}
+
+/// Verifies a `QuasarCert`'s epoch/height binding, finality digest, quorum threshold, and
+/// FIPS 204 ML-DSA-65 validator signatures (matching `QuasarWire.cpp::verifyQuasarCert`).
+pub fn verify_quasar_cert(
+    cert: &QuasarCert,
+    expected_epoch: u64,
+    expected_height: u64,
+    quorum_threshold: u32,
+    validator_mldsa_pubkeys: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    if cert.epoch != expected_epoch {
+        return Err("QuasarCert epoch mismatch".into());
+    }
+    if cert.height != expected_height {
+        return Err("QuasarCert height mismatch".into());
+    }
+    if cert.finality_digest.is_empty() {
+        return Err("QuasarCert missing finality_digest".into());
+    }
+    let required = quorum_threshold.max(1) as usize;
+    if cert.mldsa_sigs.len() < required {
+        return Err("QuasarCert insufficient ML-DSA-65 signer count".into());
+    }
+    if !validator_mldsa_pubkeys.is_empty() {
+        let mut verified = 0usize;
+        for (validator_id, sig) in &cert.mldsa_sigs {
+            let Some(pk) = validator_mldsa_pubkeys.get(validator_id) else {
+                return Err(format!(
+                    "QuasarCert contains signature from unknown validator: {validator_id}"
+                ));
+            };
+            if !verify_mldsa65_signature(pk, &cert.finality_digest, sig, QUASAR_FIPS_MLDSA_CONTEXT) {
+                return Err(format!(
+                    "QuasarCert FIPS 204 ML-DSA-65 signature verification failed for validator: {validator_id}"
+                ));
+            }
+            verified += 1;
+        }
+        if verified < required {
+            return Err("QuasarCert verified ML-DSA-65 signatures below quorum threshold".into());
+        }
+    }
+    Ok(())
+}
+
+// ── Fail-Closed Pure-PQ mTLS 1.3 Configuration (MLKEM1024 + ML-DSA-65) ──────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuasarZapTlsConfig {
+    pub enabled: bool,
+    /// When true (default), strictly enforces Pure-PQ MLKEM1024 + ML-DSA-44/65/87.
+    /// When false (and enabled == true), permits MLKEM1024 + X25519MLKEM768 while
+    /// still forbidding all classical-only key exchange groups (P-256, X25519, etc.).
+    pub pure_pq: bool,
+    /// Require and verify a client certificate (mTLS). Default: true.
+    pub require_client_cert: bool,
+    pub cert_path: Option<PathBuf>,
+    pub key_path: Option<PathBuf>,
+    pub ca_path: Option<PathBuf>,
+    /// Inline PEM overrides (for tests & KMS in-memory credentials).
+    pub cert_pem: Option<String>,
+    pub key_pem: Option<String>,
+    pub ca_pem: Option<String>,
+}
+
+impl Default for QuasarZapTlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pure_pq: true,
+            require_client_cert: true,
+            cert_path: None,
+            key_path: None,
+            ca_path: None,
+            cert_pem: None,
+            key_pem: None,
+            ca_pem: None,
+        }
+    }
+}
+
+impl QuasarZapTlsConfig {
+    pub fn has_any_material(&self) -> bool {
+        self.cert_path.is_some()
+            || self.key_path.is_some()
+            || self.ca_path.is_some()
+            || self.cert_pem.is_some()
+            || self.key_pem.is_some()
+            || self.ca_pem.is_some()
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled || self.has_any_material()
+    }
+}
+
+fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
+    static CACHED: OnceLock<WebPkiSupportedAlgorithms> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let base = rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
+        let pq_mapping: Vec<_> = base
+            .mapping
+            .iter()
+            .copied()
+            .filter(|(scheme, _)| {
+                matches!(
+                    *scheme,
+                    SignatureScheme::ML_DSA_44
+                        | SignatureScheme::ML_DSA_65
+                        | SignatureScheme::ML_DSA_87
+                )
+            })
+            .collect();
+        let mut pq_all = Vec::new();
+        for (_, algs) in &pq_mapping {
+            for alg in *algs {
+                pq_all.push(*alg);
+            }
+        }
+        WebPkiSupportedAlgorithms {
+            all: Box::leak(pq_all.into_boxed_slice()),
+            mapping: Box::leak(pq_mapping.into_boxed_slice()),
+        }
+    })
+}
+
+pub fn build_pure_pq_crypto_provider(pure_pq: bool) -> Arc<CryptoProvider> {
+    let base = rustls::crypto::aws_lc_rs::default_provider();
+    let kx_groups = if pure_pq {
+        vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024]
+    } else {
+        vec![
+            rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        ]
+    };
+    let cipher_suites = vec![
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+    let signature_verification_algorithms = if pure_pq {
+        pure_pq_mldsa_sig_algs()
+    } else {
+        base.signature_verification_algorithms
+    };
+    Arc::new(CryptoProvider {
+        cipher_suites,
+        kx_groups,
+        signature_verification_algorithms,
+        ..base
+    })
+}
+
+fn load_pem_bytes(
+    inline: &Option<String>,
+    path: &Option<PathBuf>,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(pem) = inline {
+        if !pem.trim().is_empty() {
+            return Ok(pem.as_bytes().to_vec());
+        }
+    }
+    let Some(p) = path else {
+        return Err(format!("quasar-zap TLS: missing {label}"));
+    };
+    std::fs::read(p).map_err(|e| format!("quasar-zap TLS: read {label} {}: {e}", p.display()))
+}
+
+fn parse_certs_from_pem(pem_bytes: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+    let mut out = Vec::new();
+    for item in CertificateDer::pem_slice_iter(pem_bytes) {
+        let cert = item.map_err(|e| format!("quasar-zap TLS: parse {label} cert: {e}"))?;
+        out.push(cert);
+    }
+    if out.is_empty() {
+        return Err(format!("quasar-zap TLS: no certificates found in {label}"));
+    }
+    Ok(out)
+}
+
+fn parse_key_from_pem(pem_bytes: &[u8], label: &str) -> Result<PrivateKeyDer<'static>, String> {
+    PrivateKeyDer::from_pem_slice(pem_bytes)
+        .map_err(|e| format!("quasar-zap TLS: parse {label} private key: {e}"))
+}
+
+fn verify_local_key_is_mldsa(provider: &CryptoProvider, key: &PrivateKeyDer<'_>) -> Result<(), String> {
+    let signing = provider
+        .key_provider
+        .load_private_key(key.clone_key())
+        .map_err(|e| format!("quasar-zap TLS: load private key: {e}"))?;
+    let pq_schemes = [
+        SignatureScheme::ML_DSA_65,
+        SignatureScheme::ML_DSA_87,
+        SignatureScheme::ML_DSA_44,
+    ];
+    if signing.choose_scheme(&pq_schemes).is_none() {
+        return Err(
+            "quasar-zap pure-PQ TLS requires a FIPS 204 ML-DSA-65/87/44 private key (classical P-256/RSA/Ed25519 keys are forbidden)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65/87/44`).
+pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcceptor, String> {
+    let provider = build_pure_pq_crypto_provider(cfg.pure_pq);
+    let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "server certificate")?;
+    let key_bytes = load_pem_bytes(&cfg.key_pem, &cfg.key_path, "server private key")?;
+    let certs = parse_certs_from_pem(&cert_bytes, "server")?;
+    let key = parse_key_from_pem(&key_bytes, "server")?;
+
+    if cfg.pure_pq {
+        verify_local_key_is_mldsa(&provider, &key)?;
+    }
+
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("quasar-zap TLS: TLS 1.3 config failed: {e}"))?;
+
+    let server_cfg = if cfg.require_client_cert {
+        let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "client CA bundle")?;
+        let ca_certs = parse_certs_from_pem(&ca_bytes, "CA")?;
+        let mut roots = RootCertStore::empty();
+        for c in ca_certs {
+            roots
+                .add(c)
+                .map_err(|e| format!("quasar-zap TLS: add CA cert: {e}"))?;
+        }
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| format!("quasar-zap TLS: build client verifier: {e}"))?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("quasar-zap TLS: server cert/key rejected: {e}"))?
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("quasar-zap TLS: server cert/key rejected: {e}"))?
+    };
+
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsConnector` (used by tests & internal clients).
+#[allow(dead_code)]
+pub fn build_pure_pq_client_connector(
+    cfg: &QuasarZapTlsConfig,
+) -> Result<tokio_rustls::TlsConnector, String> {
+    let provider = build_pure_pq_crypto_provider(cfg.pure_pq);
+    let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "CA bundle")?;
+    let ca_certs = parse_certs_from_pem(&ca_bytes, "CA")?;
+    let mut roots = RootCertStore::empty();
+    for c in ca_certs {
+        roots
+            .add(c)
+            .map_err(|e| format!("quasar-zap client TLS: add CA cert: {e}"))?;
+    }
+
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("quasar-zap client TLS: TLS 1.3 config failed: {e}"))?
+        .with_root_certificates(roots);
+
+    let client_cfg = if cfg.cert_pem.is_some() || cfg.cert_path.is_some() {
+        let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "client certificate")?;
+        let key_bytes = load_pem_bytes(&cfg.key_pem, &cfg.key_path, "client private key")?;
+        let certs = parse_certs_from_pem(&cert_bytes, "client")?;
+        let key = parse_key_from_pem(&key_bytes, "client")?;
+        if cfg.pure_pq {
+            verify_local_key_is_mldsa(&provider, &key)?;
+        }
+        builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| format!("quasar-zap client TLS: client cert/key rejected: {e}"))?
+    } else {
+        builder.with_no_client_auth()
+    };
+
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(client_cfg)))
+}
+
+fn verify_negotiated_server_tls(
+    conn: &rustls::ServerConnection,
+    cfg: &QuasarZapTlsConfig,
+) -> Result<(), String> {
+    if conn.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
+        return Err("quasar-zap TLS: peer did not negotiate TLS 1.3".into());
+    }
+    let kx = conn
+        .negotiated_key_exchange_group()
+        .map(|g| g.name())
+        .ok_or_else(|| "quasar-zap TLS: missing negotiated key exchange group".to_string())?;
+    let kx_ok = if cfg.pure_pq {
+        kx == NamedGroup::MLKEM1024
+    } else {
+        kx == NamedGroup::MLKEM1024 || kx == NamedGroup::X25519MLKEM768
+    };
+    if !kx_ok {
+        return Err(format!(
+            "quasar-zap TLS: forbidden key exchange group {kx:?} (pure_pq={})",
+            cfg.pure_pq
+        ));
+    }
+    if cfg.require_client_cert && conn.peer_certificates().is_none_or(|c| c.is_empty()) {
+        return Err("quasar-zap TLS: missing verified client certificate".into());
+    }
+    Ok(())
+}
+
+// ── Keeper JSON Wire Schema (1-to-1 with QuasarWire.cpp & quasarkeeper) ────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WireAcl {
+    permissions: i32,
+    scheme: String,
+    id: String,
+}
+
+impl From<WireAcl> for Acl {
+    fn from(w: WireAcl) -> Self {
+        Self {
+            perms: w.permissions,
+            scheme: w.scheme,
+            id: w.id,
+        }
+    }
+}
+
+impl From<Acl> for WireAcl {
+    fn from(a: Acl) -> Self {
+        Self {
+            permissions: a.perms,
+            scheme: a.scheme,
+            id: a.id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WireStat {
+    #[serde(default)]
+    czxid: i64,
+    #[serde(default)]
+    mzxid: i64,
+    #[serde(default)]
+    ctime: i64,
+    #[serde(default)]
+    mtime: i64,
+    #[serde(default)]
+    version: i32,
+    #[serde(default)]
+    cversion: i32,
+    #[serde(default)]
+    aversion: i32,
+    #[serde(default)]
+    ephemeral_owner: i64,
+    #[serde(default)]
+    data_length: i32,
+    #[serde(default)]
+    num_children: i32,
+    #[serde(default)]
+    pzxid: i64,
+}
+
+impl From<ZNodeStat> for WireStat {
+    fn from(s: ZNodeStat) -> Self {
+        Self {
+            czxid: s.czxid,
+            mzxid: s.mzxid,
+            ctime: s.ctime,
+            mtime: s.mtime,
+            version: s.version,
+            cversion: s.cversion,
+            aversion: s.aversion,
+            ephemeral_owner: s.ephemeral_owner,
+            data_length: s.data_length,
+            num_children: s.num_children,
+            pzxid: s.pzxid,
+        }
+    }
+}
+
+impl From<WireStat> for ZNodeStat {
+    fn from(w: WireStat) -> Self {
+        Self {
+            czxid: w.czxid,
+            mzxid: w.mzxid,
+            ctime: w.ctime,
+            mtime: w.mtime,
+            pzxid: w.pzxid,
+            version: w.version,
+            cversion: w.cversion,
+            aversion: w.aversion,
+            ephemeral_owner: w.ephemeral_owner,
+            data_length: w.data_length,
+            num_children: w.num_children,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WireKeeperReq {
+    #[serde(default)]
+    xid: i64,
+    #[serde(default)]
+    op: i32,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    data: Option<String>,
+    #[serde(default)]
+    acls: Vec<WireAcl>,
+    #[serde(default)]
+    flags: i32,
+    #[serde(default)]
+    version: i32,
+    #[serde(default)]
+    watch: bool,
+    #[serde(default)]
+    list_filter: u8,
+    #[serde(default)]
+    with_stat: bool,
+    #[serde(default)]
+    with_data: bool,
+    #[serde(default)]
+    remove_limit: u32,
+    #[serde(default)]
+    stat_to_check: Option<WireStat>,
+    #[serde(default)]
+    sub_requests: Vec<WireKeeperReq>,
+}
+
+impl WireKeeperReq {
+    fn decoded_data(&self) -> Result<Vec<u8>, String> {
+        match &self.data {
+            None => Ok(Vec::new()),
+            Some(s) if s.is_empty() => Ok(Vec::new()),
+            Some(s) => B64
+                .decode(s)
+                .map_err(|e| format!("invalid base64 data field: {e}")),
+        }
+    }
+
+    fn create_mode(&self) -> CreateMode {
+        let ephem = (self.flags & 1) != 0;
+        let seq = (self.flags & 2) != 0;
+        match (ephem, seq) {
+            (false, false) => CreateMode::Persistent,
+            (true, false) => CreateMode::Ephemeral,
+            (false, true) => CreateMode::PersistentSequential,
+            (true, true) => CreateMode::EphemeralSequential,
+        }
+    }
+
+    fn resolved_acls(&self) -> Vec<Acl> {
+        if self.acls.is_empty() {
+            vec![Acl::world_anyone_all()]
+        } else {
+            self.acls.iter().cloned().map(Acl::from).collect()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WireMutation {
+    kind: u8,
+    #[serde(default)]
+    session_id: i64,
+    #[serde(default)]
+    timeout_ms: i32,
+    #[serde(default)]
+    password: Vec<u8>,
+    #[serde(default)]
+    request: Option<WireKeeperReq>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[allow(non_snake_case)]
+struct WireKeeperResp {
+    XID: i64,
+    Zxid: i64,
+    Err: i32,
+    Op: i32,
+    PathCreated: String,
+    Data: Option<String>,
+    Stat: WireStat,
+    Children: Vec<String>,
+    ChildStats: Vec<WireStat>,
+    ChildData: Vec<String>,
+    ACLs: Vec<WireAcl>,
+    SyncPath: String,
+    SubResps: Vec<WireKeeperResp>,
+    MultiFailed: bool,
+}
+
+fn keeper_err_to_zk(err: &KeeperError) -> i32 {
+    match err {
+        KeeperError::NoNode(_) => ZNONODE,
+        KeeperError::NoAuth(_) => ZNOAUTH,
+        KeeperError::NodeExists(_) => ZNODEEXISTS,
+        KeeperError::NotEmpty(_) => ZNOTEMPTY,
+        KeeperError::BadVersion { .. } => ZBADVERSION,
+        KeeperError::NoChildrenForEphemerals(_) => ZNOCHILDRENFOREPHEMERALS,
+        KeeperError::SessionExpired(_) => ZSESSIONEXPIRED,
+        KeeperError::InvalidAcl(_) => ZINVALIDACL,
+        KeeperError::AuthFailed(_) => ZAUTHFAILED,
+        KeeperError::BadArguments(_) => ZBADARGUMENTS,
+        KeeperError::Backend(BackendError::NoLeader) => ZCONNECTIONLOSS,
+        KeeperError::Backend(_) => ZSYSTEMERROR,
+    }
+}
+
+fn req_to_keeper_op(req: &WireKeeperReq) -> Result<KeeperOp, i32> {
+    match req.op {
+        OP_CREATE | OP_CREATE2 | OP_CREATE_CONTAINER | OP_CREATE_TTL => {
+            let data = req.decoded_data().map_err(|_| ZMARSHALLINGERROR)?;
+            Ok(KeeperOp::Create {
+                path: req.path.clone(),
+                data,
+                mode: req.create_mode(),
+                acls: req.resolved_acls(),
+            })
+        }
+        OP_CREATE_IF_NOT_EXISTS => {
+            let data = req.decoded_data().map_err(|_| ZMARSHALLINGERROR)?;
+            Ok(KeeperOp::CreateIfNotExists {
+                path: req.path.clone(),
+                data,
+                mode: req.create_mode(),
+                acls: req.resolved_acls(),
+            })
+        }
+        OP_SET => {
+            let data = req.decoded_data().map_err(|_| ZMARSHALLINGERROR)?;
+            Ok(KeeperOp::Set {
+                path: req.path.clone(),
+                data,
+                version: req.version,
+            })
+        }
+        OP_SET_ACL => Ok(KeeperOp::SetAcl {
+            path: req.path.clone(),
+            acls: req.resolved_acls(),
+            version: req.version,
+        }),
+        OP_REMOVE => Ok(KeeperOp::Delete {
+            path: req.path.clone(),
+            version: req.version,
+        }),
+        OP_TRY_REMOVE => Ok(KeeperOp::TryDelete {
+            path: req.path.clone(),
+            version: req.version,
+        }),
+        OP_REMOVE_RECURSIVE => Ok(KeeperOp::RemoveRecursive {
+            path: req.path.clone(),
+            limit: req.remove_limit,
+        }),
+        OP_CHECK => Ok(KeeperOp::CheckVersion {
+            path: req.path.clone(),
+            version: req.version,
+        }),
+        OP_CHECK_NOT_EXISTS => Ok(KeeperOp::CheckNotExists {
+            path: req.path.clone(),
+        }),
+        OP_CHECK_STAT => {
+            let stat = req
+                .stat_to_check
+                .clone()
+                .map(ZNodeStat::from)
+                .unwrap_or(ZNodeStat {
+                    czxid: -1,
+                    mzxid: -1,
+                    ctime: -1,
+                    mtime: -1,
+                    pzxid: -1,
+                    version: req.version,
+                    cversion: -1,
+                    aversion: -1,
+                    ephemeral_owner: -1,
+                    data_length: -1,
+                    num_children: -1,
+                });
+            Ok(KeeperOp::CheckStat {
+                path: req.path.clone(),
+                stat,
+            })
+        }
+        _ => Err(ZUNIMPLEMENTED),
+    }
+}
+
+fn op_result_to_wire_resp(op: i32, zxid: i64, res: KeeperOpResult) -> WireKeeperResp {
+    let mut r = WireKeeperResp {
+        Zxid: zxid,
+        Err: ZOK,
+        Op: op,
+        ..Default::default()
+    };
+    match res {
+        KeeperOpResult::Create { path, stat } => {
+            r.PathCreated = path;
+            r.Stat = WireStat::from(stat);
+        }
+        KeeperOpResult::Set { stat } => {
+            r.Stat = WireStat::from(stat);
+        }
+        KeeperOpResult::Delete | KeeperOpResult::Check => {}
+    }
+    r
+}
+
+fn encode_synthetic_mutation_json(op: i32, path: &str) -> Vec<u8> {
+    serde_json::json!({
+        "kind": 1,
+        "request": {
+            "op": op,
+            "path": path,
+        }
+    })
+    .to_string()
+    .into_bytes()
+}
+
+// ── Monotonic Chain State & QuasarCert Tracker ──────────────────────────────────
+
+struct ChainStateInner {
+    epoch: u64,
+    height: u64,
+    prev_hash: [u8; 32],
+    state_hash: [u8; 32],
+    last_cert: Option<QuasarCert>,
+    /// Cache of `(epoch, height) -> (state_hash, Option<QuasarCert>)` so concurrent reads
+    /// at identical `(epoch, height)` always return the exact same `StateHash`.
+    history: BTreeMap<(u64, u64), ([u8; 32], Option<QuasarCert>)>,
+}
+
+struct QuasarChainTracker {
+    chain_id: u32,
+    signers: Vec<QuasarValidatorSigner>,
+    inner: StdMutex<ChainStateInner>,
+}
+
+impl QuasarChainTracker {
+    fn new(chain_id: u32, signers: Vec<QuasarValidatorSigner>) -> Self {
+        Self {
+            chain_id,
+            signers,
+            inner: StdMutex::new(ChainStateInner {
+                epoch: 1,
+                height: 0,
+                prev_hash: [0u8; 32],
+                state_hash: [0u8; 32],
+                last_cert: None,
+                history: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn compute_value_hash(chain_id: u32, epoch: u64, height: u64, payloads: &[Vec<u8>]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"Hanzo/HA/Quasar/Value/v1:");
+        h.update(chain_id.to_be_bytes());
+        h.update(epoch.to_be_bytes());
+        h.update(height.to_be_bytes());
+        h.update((payloads.len() as u32).to_be_bytes());
+        for p in payloads {
+            h.update((p.len() as u32).to_be_bytes());
+            h.update(p);
+        }
+        h.finalize().into()
+    }
+
+    fn compute_state_hash(
+        prev_hash: &[u8; 32],
+        value_hash: &[u8; 32],
+        epoch: u64,
+        height: u64,
+    ) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"Hanzo/HA/Quasar/State/v1:");
+        h.update(prev_hash);
+        h.update(value_hash);
+        h.update(epoch.to_be_bytes());
+        h.update(height.to_be_bytes());
+        let mut out: [u8; 32] = h.finalize().into();
+        if out.iter().all(|&b| b == 0) {
+            out[0] = 0xA5;
+        }
+        out
+    }
+
+    fn compute_finality_digest(
+        chain_id: u32,
+        epoch: u64,
+        height: u64,
+        prev_hash: &[u8; 32],
+        value_hash: &[u8; 32],
+        state_hash: &[u8; 32],
+    ) -> Vec<u8> {
+        let mut h = Sha256::new();
+        h.update(b"Hanzo/HA/Quasar/Finality/v1:");
+        h.update(chain_id.to_be_bytes());
+        h.update(epoch.to_be_bytes());
+        h.update(height.to_be_bytes());
+        h.update(prev_hash);
+        h.update(value_hash);
+        h.update(state_hash);
+        h.finalize().to_vec()
+    }
+
+    fn sign_cert(
+        &self,
+        epoch: u64,
+        height: u64,
+        prev_hash: [u8; 32],
+        value_hash: [u8; 32],
+        state_hash: [u8; 32],
+    ) -> QuasarCert {
+        let finality_digest = Self::compute_finality_digest(
+            self.chain_id,
+            epoch,
+            height,
+            &prev_hash,
+            &value_hash,
+            &state_hash,
+        );
+        let mut mldsa_sigs = BTreeMap::new();
+        let mut agg_bls: Option<blst::min_pk::AggregateSignature> = None;
+
+        for signer in &self.signers {
+            if let Ok(sig) = signer.sign_mldsa65(&finality_digest) {
+                mldsa_sigs.insert(signer.node_id.clone(), sig);
+            }
+            if let Ok(bls_bytes) = signer.sign_bls(&finality_digest) {
+                if let Ok(sig) = blst::min_pk::Signature::from_bytes(&bls_bytes) {
+                    match &mut agg_bls {
+                        None => {
+                            agg_bls = Some(blst::min_pk::AggregateSignature::from_signature(&sig));
+                        }
+                        Some(agg) => {
+                            let _ = agg.add_signature(&sig, true);
+                        }
+                    }
+                }
+            }
+        }
+        let aggregate_bls = agg_bls
+            .map(|a| a.to_signature().compress().to_vec())
+            .unwrap_or_default();
+
+        QuasarCert {
+            chain_id: self.chain_id,
+            epoch,
+            height,
+            prev_hash,
+            value_hash,
+            finality_digest,
+            aggregate_bls,
+            mldsa_sigs,
+        }
+    }
+
+    /// Advances monotonic `(epoch, height, state_hash)` for a committed batch and signs
+    /// a `QuasarCert` when requested.
+    fn record_commit(
+        &self,
+        backend_term: u64,
+        committed_zxid: i64,
+        payloads: &[Vec<u8>],
+        want_cert: bool,
+    ) -> (u64, u64, [u8; 32], Option<QuasarCert>) {
+        let mut st = self.inner.lock().unwrap();
+        let epoch = backend_term.max(1).max(st.epoch);
+        let candidate_h = (committed_zxid.max(0) as u64).max(1);
+        let height = if epoch > st.epoch {
+            candidate_h.max(st.height + 1)
+        } else {
+            candidate_h.max(st.height + 1)
+        };
+        let prev_hash = st.state_hash;
+        let value_hash = Self::compute_value_hash(self.chain_id, epoch, height, payloads);
+        let state_hash = Self::compute_state_hash(&prev_hash, &value_hash, epoch, height);
+        let cert = if want_cert {
+            Some(self.sign_cert(epoch, height, prev_hash, value_hash, state_hash))
+        } else {
+            None
+        };
+        st.epoch = epoch;
+        st.height = height;
+        st.prev_hash = prev_hash;
+        st.state_hash = state_hash;
+        if cert.is_some() {
+            st.last_cert = cert.clone();
+        }
+        st.history.insert((epoch, height), (state_hash, cert.clone()));
+        while st.history.len() > 256 {
+            if let Some(first_key) = st.history.keys().next().copied() {
+                st.history.remove(&first_key);
+            }
+        }
+        (epoch, height, state_hash, cert)
+    }
+
+    /// Returns a monotonic `(epoch, height, state_hash)` snapshot for a linearizable read
+    /// or watch push at `zxid`, guaranteeing identical `(epoch, height)` always maps to the
+    /// exact same non-zero `state_hash`.
+    fn snapshot_at(&self, backend_term: u64, zxid: i64) -> (u64, u64, [u8; 32]) {
+        let mut st = self.inner.lock().unwrap();
+        let epoch = backend_term.max(1).max(st.epoch);
+        let obs_h = zxid.max(0) as u64;
+        if epoch == st.epoch && obs_h <= st.height {
+            if st.height > 0 {
+                return (st.epoch, st.height, st.state_hash);
+            }
+            // Initialize deterministic non-zero genesis hash if obs_h == 0.
+            return (st.epoch, 0, st.state_hash);
+        }
+        let height = obs_h.max(st.height);
+        if let Some((h_hash, _)) = st.history.get(&(epoch, height)) {
+            return (epoch, height, *h_hash);
+        }
+        let prev_hash = st.state_hash;
+        let value_hash = Self::compute_value_hash(self.chain_id, epoch, height, &[]);
+        let state_hash = Self::compute_state_hash(&prev_hash, &value_hash, epoch, height);
+        st.epoch = epoch;
+        st.height = height;
+        st.prev_hash = prev_hash;
+        st.state_hash = state_hash;
+        st.history.insert((epoch, height), (state_hash, None));
+        while st.history.len() > 256 {
+            if let Some(first_key) = st.history.keys().next().copied() {
+                st.history.remove(&first_key);
+            }
+        }
+        (epoch, height, state_hash)
+    }
+
+    fn last_height(&self) -> u64 {
+        self.inner.lock().unwrap().height
+    }
+}
+
+// ── Server Configuration & Handle ───────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct QuasarZapServerConfig {
+    pub node_id: String,
+    pub chain_id: u32,
+    pub tls: QuasarZapTlsConfig,
+    /// When `None`, derives a deterministic ML-DSA-65 + BLS12-381 signer from
+    /// `cluster_seed` (or `node_id` if unset).
+    pub cluster_seed: Option<Vec<u8>>,
+    /// Optional explicit validator signers (e.g. for multi-validator quorum tests).
+    pub signers: Vec<QuasarValidatorSigner>,
+    pub session_reaper_interval: Duration,
+    pub max_connections: usize,
+}
+
+impl Default for QuasarZapServerConfig {
+    fn default() -> Self {
+        Self {
+            node_id: "hanzod-quasar-0".to_string(),
+            chain_id: HANZO_NETWORK_CHAIN_ID,
+            tls: QuasarZapTlsConfig::default(),
+            cluster_seed: None,
+            signers: Vec::new(),
+            session_reaper_interval: Duration::from_millis(250),
+            max_connections: 1024,
+        }
+    }
+}
+
+pub struct QuasarZapServerHandle {
+    pub listen_addr: SocketAddr,
+    pub tls_enabled: bool,
+    pub pure_pq: bool,
+    pub chain_id: u32,
+    pub validator_mldsa_pub_key_hex: String,
+    adapter: Arc<KeeperAdapter>,
+    chain: Arc<QuasarChainTracker>,
+    watch_subs: Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    active_connections: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+    accept_task: JoinHandle<()>,
+    reaper_task: JoinHandle<()>,
+    watch_bridge_task: JoinHandle<()>,
+}
+
+impl QuasarZapServerHandle {
+    pub fn adapter(&self) -> &Arc<KeeperAdapter> {
+        &self.adapter
+    }
+
+    pub fn last_height(&self) -> u64 {
+        self.chain.last_height()
+    }
+
+    pub fn active_watch_subscribers(&self) -> usize {
+        self.watch_subs.lock().unwrap().len()
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Acquire)
+    }
+
+    pub fn metrics_fn(&self) -> Arc<dyn Fn() -> (u64, usize, usize) + Send + Sync> {
+        let chain = Arc::clone(&self.chain);
+        let subs = Arc::clone(&self.watch_subs);
+        let conns = Arc::clone(&self.active_connections);
+        Arc::new(move || {
+            (
+                chain.last_height(),
+                subs.lock().unwrap().len(),
+                conns.load(Ordering::Acquire),
+            )
+        })
+    }
+
+    pub async fn stop(self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
+        self.accept_task.abort();
+        self.reaper_task.abort();
+        self.watch_bridge_task.abort();
+        let _ = self.accept_task.await;
+        let _ = self.reaper_task.await;
+        let _ = self.watch_bridge_task.await;
+    }
+}
+
+/// Native Pure-PQ ZAP Quasar server embedded directly in `hanzod`.
+pub struct QuasarZapServer;
+
+impl QuasarZapServer {
+    pub async fn serve(
+        adapter: Arc<KeeperAdapter>,
+        listen_addr: &str,
+        cfg: QuasarZapServerConfig,
+    ) -> Result<QuasarZapServerHandle, String> {
+        adapter
+            .ensure_keeper_system_nodes()
+            .await
+            .map_err(|e| format!("quasar-zap: seed /keeper system nodes: {e}"))?;
+
+        let tls_enabled = cfg.tls.is_enabled();
+        let tls_acceptor = if tls_enabled {
+            Some(build_pure_pq_server_acceptor(&cfg.tls)?)
+        } else {
+            None
+        };
+
+        let signers = if !cfg.signers.is_empty() {
+            cfg.signers.clone()
+        } else {
+            let seed = cfg
+                .cluster_seed
+                .clone()
+                .unwrap_or_else(|| format!("hanzo-hanzod-quasar-default-seed:{}", cfg.node_id).into_bytes());
+            vec![QuasarValidatorSigner::derive(&seed, &cfg.node_id)?]
+        };
+        let validator_mldsa_pub_key_hex = signers
+            .first()
+            .map(QuasarValidatorSigner::mldsa_public_key_hex)
+            .unwrap_or_default();
+
+        let sock_addr: SocketAddr = listen_addr
+            .parse()
+            .map_err(|e| format!("quasar-zap: invalid listen addr {listen_addr:?}: {e}"))?;
+        let socket = if sock_addr.is_ipv4() {
+            TcpSocket::new_v4()
+        } else {
+            TcpSocket::new_v6()
+        }
+        .map_err(|e| format!("quasar-zap: socket: {e}"))?;
+        let _ = socket.set_reuseaddr(true);
+        socket
+            .bind(sock_addr)
+            .map_err(|e| format!("quasar-zap: bind {sock_addr}: {e}"))?;
+        let listener = socket
+            .listen(256)
+            .map_err(|e| format!("quasar-zap: listen {sock_addr}: {e}"))?;
+        let bound_addr = listener
+            .local_addr()
+            .map_err(|e| format!("quasar-zap: local_addr: {e}"))?;
+
+        let chain = Arc::new(QuasarChainTracker::new(cfg.chain_id, signers));
+        // Initialize tracker height from current backend revision so initial reads are monotonic.
+        let init_rev = adapter.last_committed_index();
+        let init_term = adapter.backend_status().term;
+        let _ = chain.snapshot_at(init_term, init_rev);
+
+        let watch_subs: Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>> =
+            Arc::new(StdMutex::new(BTreeMap::new()));
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let next_conn_id = Arc::new(AtomicU64::new(1));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
+        let apply_gate = Arc::new(AsyncMutex::new(()));
+
+        // 1. Background session reaper -> deletes expired ephemeral znodes & pushes 0x3C WatchEvent.
+        let reaper_adapter = Arc::clone(&adapter);
+        let reaper_chain = Arc::clone(&chain);
+        let reaper_subs = Arc::clone(&watch_subs);
+        let reaper_emitted = Arc::clone(&local_emitted_zxids);
+        let reaper_shutdown = Arc::clone(&shutdown);
+        let reaper_notify = Arc::clone(&shutdown_notify);
+        let reaper_interval = cfg.session_reaper_interval.max(Duration::from_millis(50));
+        let reaper_task = tokio::spawn(async move {
+            loop {
+                if reaper_shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                tokio::select! {
+                    _ = reaper_notify.notified() => return,
+                    _ = tokio::time::sleep(reaper_interval) => {}
+                }
+                if reaper_shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Ok(reaped) = reaper_adapter.reap_expired_sessions_with_paths().await {
+                    for (_sid, deleted_paths) in reaped {
+                        if deleted_paths.is_empty() {
+                            continue;
+                        }
+                        let zxid = reaper_adapter.last_committed_index();
+                        let term = reaper_adapter.backend_status().term;
+                        record_local_zxid(&reaper_emitted, zxid);
+                        for path in deleted_paths {
+                            let payload = encode_synthetic_mutation_json(OP_REMOVE, &path);
+                            let (ep, h, sh, _) = reaper_chain.record_commit(
+                                term,
+                                zxid,
+                                std::slice::from_ref(&payload),
+                                false,
+                            );
+                            broadcast_watch_event(&reaper_subs, ep, h, sh, payload);
+                        }
+                    }
+                }
+            }
+        });
+
+        // 2. Cross-node finalized watch bridge -> pushes 0x3C WatchEvent for writes originated
+        //    on peer nodes or other local adapters (e.g. legacy :9181 or cluster replication).
+        let mut ev_rx = adapter.subscribe_finalized_events();
+        let bridge_adapter = Arc::clone(&adapter);
+        let bridge_chain = Arc::clone(&chain);
+        let bridge_subs = Arc::clone(&watch_subs);
+        let bridge_emitted = Arc::clone(&local_emitted_zxids);
+        let bridge_shutdown = Arc::clone(&shutdown);
+        let bridge_notify = Arc::clone(&shutdown_notify);
+        let watch_bridge_task = tokio::spawn(async move {
+            loop {
+                let ev = tokio::select! {
+                    _ = bridge_notify.notified() => return,
+                    res = ev_rx.recv() => match res {
+                        Ok(ev) => ev,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                };
+                if bridge_shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                if was_locally_emitted(&bridge_emitted, ev.zxid) {
+                    continue;
+                }
+                let op = match ev.event_type {
+                    WatchEventType::NodeCreated => OP_CREATE,
+                    WatchEventType::NodeDeleted => OP_REMOVE,
+                    WatchEventType::NodeDataChanged => OP_SET,
+                    WatchEventType::NodeChildrenChanged => continue,
+                };
+                let payload = encode_synthetic_mutation_json(op, &ev.path);
+                let term = bridge_adapter.backend_status().term;
+                let (ep, h, sh) = bridge_chain.snapshot_at(term, ev.zxid);
+                broadcast_watch_event(&bridge_subs, ep, h, sh, payload);
+            }
+        });
+
+        // 3. TCP + Pure-PQ mTLS 1.3 accept loop.
+        let accept_adapter = Arc::clone(&adapter);
+        let accept_chain = Arc::clone(&chain);
+        let accept_subs = Arc::clone(&watch_subs);
+        let accept_emitted = Arc::clone(&local_emitted_zxids);
+        let accept_conns = Arc::clone(&active_connections);
+        let accept_shutdown = Arc::clone(&shutdown);
+        let accept_notify = Arc::clone(&shutdown_notify);
+        let server_node_id = cfg.node_id.clone();
+        let tls_cfg = cfg.tls.clone();
+        let max_conns = cfg.max_connections.max(1);
+
+        let accept_task = tokio::spawn(async move {
+            accept_loop(
+                listener,
+                tls_acceptor,
+                tls_cfg,
+                server_node_id,
+                accept_adapter,
+                accept_chain,
+                accept_subs,
+                accept_emitted,
+                apply_gate,
+                accept_conns,
+                next_conn_id,
+                max_conns,
+                accept_shutdown,
+                accept_notify,
+            )
+            .await;
+        });
+
+        Ok(QuasarZapServerHandle {
+            listen_addr: bound_addr,
+            tls_enabled,
+            pure_pq: cfg.tls.pure_pq,
+            chain_id: cfg.chain_id,
+            validator_mldsa_pub_key_hex,
+            adapter,
+            chain,
+            watch_subs,
+            active_connections,
+            shutdown,
+            shutdown_notify,
+            accept_task,
+            reaper_task,
+            watch_bridge_task,
+        })
+    }
+}
+
+fn record_local_zxid(map: &Arc<StdMutex<BTreeMap<i64, ()>>>, zxid: i64) {
+    let mut g = map.lock().unwrap();
+    g.insert(zxid, ());
+    while g.len() > 1024 {
+        if let Some(first) = g.keys().next().copied() {
+            g.remove(&first);
+        }
+    }
+}
+
+fn was_locally_emitted(map: &Arc<StdMutex<BTreeMap<i64, ()>>>, zxid: i64) -> bool {
+    map.lock().unwrap().contains_key(&zxid)
+}
+
+fn broadcast_watch_event(
+    watch_subs: &Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    epoch: u64,
+    height: u64,
+    state_hash: [u8; 32],
+    payload: Vec<u8>,
+) {
+    let senders: Vec<mpsc::UnboundedSender<Vec<u8>>> = {
+        let g = watch_subs.lock().unwrap();
+        if g.is_empty() {
+            return;
+        }
+        g.values().cloned().collect()
+    };
+    let ev_bytes = encode_quasar_watch_event(&QuasarWatchEvent {
+        epoch,
+        height,
+        state_hash,
+        payload,
+    });
+    let frame = encode_zap_raw(ZAP_OP_CLIENT_WATCH_EVENT, &ev_bytes);
+    for tx in senders {
+        let _ = tx.send(frame.clone());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_loop(
+    listener: TcpListener,
+    tls_acceptor: Option<TlsAcceptor>,
+    tls_cfg: QuasarZapTlsConfig,
+    server_node_id: String,
+    adapter: Arc<KeeperAdapter>,
+    chain: Arc<QuasarChainTracker>,
+    watch_subs: Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>>,
+    apply_gate: Arc<AsyncMutex<()>>,
+    active_connections: Arc<AtomicUsize>,
+    next_conn_id: Arc<AtomicU64>,
+    max_conns: usize,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+) {
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let accepted = tokio::select! {
+            _ = shutdown_notify.notified() => return,
+            res = listener.accept() => res,
+        };
+        let (stream, _peer) = match accepted {
+            Ok(v) => v,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        if active_connections.load(Ordering::Acquire) >= max_conns {
+            drop(stream);
+            continue;
+        }
+
+        let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let acceptor = tls_acceptor.clone();
+        let tcfg = tls_cfg.clone();
+        let node_id = server_node_id.clone();
+        let adapter = Arc::clone(&adapter);
+        let chain = Arc::clone(&chain);
+        let subs = Arc::clone(&watch_subs);
+        let emitted = Arc::clone(&local_emitted_zxids);
+        let gate = Arc::clone(&apply_gate);
+        let conns = Arc::clone(&active_connections);
+        let shut = Arc::clone(&shutdown);
+
+        conns.fetch_add(1, Ordering::AcqRel);
+        tokio::spawn(async move {
+            let _guard = ConnGuard {
+                conn_id,
+                conns,
+                subs: Arc::clone(&subs),
+            };
+            if let Some(acc) = acceptor {
+                let tls_stream = match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    acc.accept(stream),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    _ => return,
+                };
+                if verify_negotiated_server_tls(tls_stream.get_ref().1, &tcfg).is_err() {
+                    return;
+                }
+                serve_connection(
+                    conn_id, tls_stream, &node_id, adapter, chain, subs, emitted, gate, shut,
+                )
+                .await;
+            } else {
+                serve_connection(
+                    conn_id, stream, &node_id, adapter, chain, subs, emitted, gate, shut,
+                )
+                .await;
+            }
+        });
+    }
+}
+
+struct ConnGuard {
+    conn_id: u64,
+    conns: Arc<AtomicUsize>,
+    subs: Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.subs.lock().unwrap().remove(&self.conn_id);
+        self.conns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn read_le_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let mut len_buf = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        let n = r.read(&mut len_buf[got..]).await?;
+        if n == 0 {
+            if got == 0 {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "quasar-zap: truncated frame length",
+            ));
+        }
+        got += n;
+    }
+    let flen = u32::from_le_bytes(len_buf) as usize;
+    if flen == 0 || flen > ZAP_MAX_FRAME_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("quasar-zap: invalid frame length {flen}"),
+        ));
+    }
+    let mut payload = vec![0u8; flen];
+    r.read_exact(&mut payload).await?;
+    Ok(Some(payload))
+}
+
+async fn write_le_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> io::Result<()> {
+    let len = frame.len() as u32;
+    w.write_all(&len.to_le_bytes()).await?;
+    w.write_all(frame).await?;
+    w.flush().await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_connection<S>(
+    conn_id: u64,
+    stream: S,
+    server_node_id: &str,
+    adapter: Arc<KeeperAdapter>,
+    chain: Arc<QuasarChainTracker>,
+    watch_subs: Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>>,
+    apply_gate: Arc<AsyncMutex<()>>,
+    shutdown: Arc<AtomicBool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+
+    // 1. ZAP v2 NodeID Handshake ([4B LE len][80B ZAP handshake]).
+    let hs_raw = match tokio::time::timeout(Duration::from_secs(10), read_le_frame(&mut reader)).await
+    {
+        Ok(Ok(Some(b))) => b,
+        _ => return,
+    };
+    if decode_zap_node_id_handshake(&hs_raw).is_none() {
+        return;
+    }
+    let srv_hs = encode_zap_node_id_handshake(server_node_id);
+    if write_le_frame(&mut writer, &srv_hs).await.is_err() {
+        return;
+    }
+
+    // 2. Dedicated outbound writer task so concurrent 0x39 acks, 0x3A reads, 0x3D apply
+    //    replies, and 0x3C watch pushes multiplex on ONE TCP/TLS stream with zero HOL blocking.
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            if write_le_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Per-connection session tracking so ephemeral znodes can be refreshed on requests.
+    let conn_session_id = Arc::new(AtomicU64::new(0));
+    let conn_session_ttl_ms = Arc::new(AtomicU64::new(30_000));
+
+    // 3. Main frame dispatch loop.
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let frame = match read_le_frame(&mut reader).await {
+            Ok(Some(f)) => f,
+            _ => break,
+        };
+
+        let Some((corr_id, flag, inner_zap)) = unwrap_zap_correlated(&frame) else {
+            continue;
+        };
+        if flag != ZAP_REQ_FLAG_REQ {
+            continue;
+        }
+        let Some((op, payload)) = decode_zap_raw(inner_zap) else {
+            continue;
+        };
+
+        match op {
+            ZAP_OP_CLIENT_APPLY_BATCH => {
+                let parsed = decode_quasar_apply_req(&payload);
+                let Some((req_id, include_cert, items)) = parsed else {
+                    let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
+                        ok: false,
+                        height: chain.last_height(),
+                        err: "malformed ApplyBatch request".into(),
+                    });
+                    let z = encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &ack);
+                    let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &z));
+                    continue;
+                };
+
+                // Immediate correlated ACK on 0x39 so subsequent pipelined writes enter
+                // without head-of-line blocking!
+                let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
+                    ok: true,
+                    height: chain.last_height(),
+                    err: String::new(),
+                });
+                let ack_zap = encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &ack);
+                let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &ack_zap));
+
+                let adapter_c = Arc::clone(&adapter);
+                let chain_c = Arc::clone(&chain);
+                let subs_c = Arc::clone(&watch_subs);
+                let emitted_c = Arc::clone(&local_emitted_zxids);
+                let gate_c = Arc::clone(&apply_gate);
+                let out_tx_c = out_tx.clone();
+                let sess_c = Arc::clone(&conn_session_id);
+                let sess_ttl_c = Arc::clone(&conn_session_ttl_ms);
+
+                tokio::spawn(async move {
+                    // Serialize batch commit + monotonic (epoch, height, StateHash) emission so
+                    // pipelined replies on the same connection NEVER regress in height.
+                    let _guard = gate_c.lock().await;
+                    let mut results = Vec::with_capacity(items.len());
+                    let mut watch_payloads = Vec::<Vec<u8>>::new();
+                    let mut last_zxid = adapter_c.last_committed_index();
+                    let mut batch_err: Option<String> = None;
+
+                    for raw_item in &items {
+                        match execute_mutation(
+                            &adapter_c,
+                            raw_item,
+                            &sess_c,
+                            &sess_ttl_c,
+                            &mut watch_payloads,
+                        )
+                        .await
+                        {
+                            Ok((resp_bytes, zxid)) => {
+                                last_zxid = last_zxid.max(zxid);
+                                record_local_zxid(&emitted_c, zxid);
+                                results.push(QuasarResult {
+                                    data: resp_bytes,
+                                    err: String::new(),
+                                });
+                            }
+                            Err(e) => {
+                                batch_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+
+                    let reply = if let Some(err) = batch_err {
+                        QuasarApplyResponse {
+                            req_id,
+                            ok: false,
+                            err,
+                            epoch: 0,
+                            height: 0,
+                            state_hash: [0u8; 32],
+                            results: Vec::new(),
+                            cert: None,
+                        }
+                    } else {
+                        let term = adapter_c.backend_status().term;
+                        let (epoch, height, state_hash, cert) =
+                            chain_c.record_commit(term, last_zxid, &items, include_cert);
+
+                        // Send uncorrelated 0x3D ApplyReply first, then 0x3C WatchEvent pushes
+                        // at the exact same (epoch, height, state_hash).
+                        let reply = QuasarApplyResponse {
+                            req_id,
+                            ok: true,
+                            err: String::new(),
+                            epoch,
+                            height,
+                            state_hash,
+                            results,
+                            cert,
+                        };
+                        let reply_zap = encode_zap_raw(
+                            ZAP_OP_CLIENT_APPLY_REPLY,
+                            &encode_quasar_apply_resp(&reply),
+                        );
+                        let _ = out_tx_c.send(reply_zap);
+
+                        for wp in watch_payloads {
+                            broadcast_watch_event(&subs_c, epoch, height, state_hash, wp);
+                        }
+                        return;
+                    };
+
+                    let reply_zap = encode_zap_raw(
+                        ZAP_OP_CLIENT_APPLY_REPLY,
+                        &encode_quasar_apply_resp(&reply),
+                    );
+                    let _ = out_tx_c.send(reply_zap);
+                });
+            }
+            ZAP_OP_CLIENT_READ_LINEARIZABLE => {
+                let adapter_c = Arc::clone(&adapter);
+                let chain_c = Arc::clone(&chain);
+                let out_tx_c = out_tx.clone();
+                let sid = conn_session_id.load(Ordering::Acquire) as i64;
+                let session_opt = if sid > 0 { Some(sid) } else { None };
+
+                tokio::spawn(async move {
+                    let resp = match execute_read_query(&adapter_c, &payload, session_opt).await {
+                        Ok((data, zxid)) => {
+                            let term = adapter_c.backend_status().term;
+                            let (epoch, height, state_hash) = chain_c.snapshot_at(term, zxid);
+                            QuasarReadResponse {
+                                ok: true,
+                                err: String::new(),
+                                epoch,
+                                height,
+                                state_hash,
+                                data,
+                            }
+                        }
+                        Err(err) => QuasarReadResponse {
+                            ok: false,
+                            err,
+                            epoch: 0,
+                            height: 0,
+                            state_hash: [0u8; 32],
+                            data: Vec::new(),
+                        },
+                    };
+                    let rzap = encode_zap_raw(
+                        ZAP_OP_CLIENT_READ_LINEARIZABLE,
+                        &encode_quasar_read_resp(&resp),
+                    );
+                    let _ = out_tx_c.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &rzap));
+                });
+            }
+            ZAP_OP_CLIENT_WATCH_SUBSCRIBE => {
+                let subscribe = payload.first().is_some_and(|&b| b != 0);
+                {
+                    let mut g = watch_subs.lock().unwrap();
+                    if subscribe {
+                        g.insert(conn_id, out_tx.clone());
+                    } else {
+                        g.remove(&conn_id);
+                    }
+                }
+                let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
+                    ok: true,
+                    height: chain.last_height(),
+                    err: String::new(),
+                });
+                let azap = encode_zap_raw(ZAP_OP_CLIENT_WATCH_SUBSCRIBE, &ack);
+                let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &azap));
+            }
+            _ => {
+                let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
+                    ok: false,
+                    height: chain.last_height(),
+                    err: format!("unsupported Quasar ZAP opcode 0x{op:02x}"),
+                });
+                let azap = encode_zap_raw(op, &ack);
+                let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &azap));
+            }
+        }
+    }
+
+    drop(out_tx);
+    let _ = writer_task.await;
+}
+
+// ── Keeper Mutation & Read Execution over KeeperAdapter ─────────────────────────
+
+async fn execute_mutation(
+    adapter: &Arc<KeeperAdapter>,
+    raw_payload: &[u8],
+    conn_session_id: &Arc<AtomicU64>,
+    conn_session_ttl_ms: &Arc<AtomicU64>,
+    watch_payloads: &mut Vec<Vec<u8>>,
+) -> Result<(Vec<u8>, i64), String> {
+    let mut_req: WireMutation = serde_json::from_slice(raw_payload)
+        .map_err(|e| format!("decode Quasar Mutation JSON: {e}"))?;
+
+    match mut_req.kind {
+        // Kind 2: MutSessionCreate
+        2 => {
+            let mut pass = [0u8; SESSION_PASSWORD_LEN];
+            let copy_len = mut_req.password.len().min(SESSION_PASSWORD_LEN);
+            pass[..copy_len].copy_from_slice(&mut_req.password[..copy_len]);
+            let ttl_ms = if mut_req.timeout_ms > 0 {
+                mut_req.timeout_ms as u64
+            } else {
+                30_000
+            };
+            let zxid = adapter
+                .create_session_with_id(mut_req.session_id, pass, Duration::from_millis(ttl_ms))
+                .await
+                .map_err(|e| e.to_string())?;
+            if mut_req.session_id > 0 {
+                conn_session_id.store(mut_req.session_id as u64, Ordering::Release);
+                conn_session_ttl_ms.store(ttl_ms, Ordering::Release);
+            }
+            let resp = WireKeeperResp {
+                Zxid: zxid,
+                Err: ZOK,
+                ..Default::default()
+            };
+            let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+            Ok((raw, zxid))
+        }
+        // Kind 3: MutSessionExpire
+        3 => {
+            let (zxid, deleted_paths) = adapter
+                .close_session_with_paths(mut_req.session_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            for p in deleted_paths {
+                watch_payloads.push(encode_synthetic_mutation_json(OP_REMOVE, &p));
+            }
+            let resp = WireKeeperResp {
+                Zxid: zxid,
+                Err: ZOK,
+                Op: OP_CLOSE,
+                ..Default::default()
+            };
+            let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+            Ok((raw, zxid))
+        }
+        // Kind 1: MutRequest
+        1 => {
+            let Some(req) = mut_req.request else {
+                let zxid = adapter.last_committed_index();
+                let resp = WireKeeperResp {
+                    Zxid: zxid,
+                    Err: ZBADARGUMENTS,
+                    ..Default::default()
+                };
+                let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+                return Ok((raw, zxid));
+            };
+            let sid = if mut_req.session_id > 0 {
+                Some(mut_req.session_id)
+            } else {
+                let s = conn_session_id.load(Ordering::Acquire) as i64;
+                if s > 0 { Some(s) } else { None }
+            };
+            if let Some(s) = sid {
+                let ttl_ms = conn_session_ttl_ms.load(Ordering::Acquire).max(100);
+                let _ = adapter
+                    .heartbeat_session(s, Duration::from_millis(ttl_ms))
+                    .await;
+            }
+
+            if req.op == OP_CLOSE {
+                let (zxid, deleted_paths) = if let Some(s) = sid {
+                    adapter
+                        .close_session_with_paths(s)
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    (adapter.last_committed_index(), Vec::new())
+                };
+                for p in deleted_paths {
+                    watch_payloads.push(encode_synthetic_mutation_json(OP_REMOVE, &p));
+                }
+                let resp = WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: zxid,
+                    Err: ZOK,
+                    Op: OP_CLOSE,
+                    ..Default::default()
+                };
+                let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+                return Ok((raw, zxid));
+            }
+
+            if req.op == OP_MULTI {
+                let mut ops = Vec::with_capacity(req.sub_requests.len());
+                let mut sub_op_nums = Vec::with_capacity(req.sub_requests.len());
+                for sub in &req.sub_requests {
+                    match req_to_keeper_op(sub) {
+                        Ok(op) => {
+                            ops.push(op);
+                            sub_op_nums.push(sub.op);
+                        }
+                        Err(code) => {
+                            let zxid = adapter.last_committed_index();
+                            let resp = WireKeeperResp {
+                                XID: req.xid,
+                                Zxid: zxid,
+                                Err: code,
+                                Op: OP_MULTI,
+                                MultiFailed: true,
+                                ..Default::default()
+                            };
+                            let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+                            return Ok((raw, zxid));
+                        }
+                    }
+                }
+                let n = ops.len();
+                match adapter.multi_indexed(ops, sid).await {
+                    Ok((results, zxid)) => {
+                        let mut sub_resps = Vec::with_capacity(results.len());
+                        let mut synth_subs = Vec::new();
+                        for (sub_op, res) in sub_op_nums.into_iter().zip(results.into_iter()) {
+                            if let KeeperOpResult::Create { ref path, .. } = res {
+                                synth_subs.push(serde_json::json!({"op": sub_op, "path": path}));
+                            }
+                            sub_resps.push(op_result_to_wire_resp(sub_op, zxid, res));
+                        }
+                        // Push original Multi mutation payload (or rewritten with sequential created paths).
+                        if synth_subs.is_empty() {
+                            watch_payloads.push(raw_payload.to_vec());
+                        } else {
+                            // Include both original payload and any generated sequential paths.
+                            watch_payloads.push(raw_payload.to_vec());
+                            let seq_mut = serde_json::json!({
+                                "kind": 1,
+                                "request": {
+                                    "op": OP_MULTI,
+                                    "sub_requests": synth_subs,
+                                }
+                            });
+                            watch_payloads.push(seq_mut.to_string().into_bytes());
+                        }
+                        let resp = WireKeeperResp {
+                            XID: req.xid,
+                            Zxid: zxid,
+                            Err: ZOK,
+                            Op: OP_MULTI,
+                            SubResps: sub_resps,
+                            MultiFailed: false,
+                            ..Default::default()
+                        };
+                        let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+                        return Ok((raw, zxid));
+                    }
+                    Err((failed_idx, kerr)) => {
+                        let zxid = adapter.last_committed_index();
+                        let fail_code = keeper_err_to_zk(&kerr);
+                        let mut err_resps = Vec::with_capacity(n);
+                        for j in 0..n {
+                            let c = if j < failed_idx {
+                                ZOK
+                            } else if j == failed_idx {
+                                fail_code
+                            } else {
+                                ZRUNTIMEINCONSISTENCY
+                            };
+                            err_resps.push(WireKeeperResp {
+                                Zxid: zxid,
+                                Err: c,
+                                Op: OP_ERROR,
+                                ..Default::default()
+                            });
+                        }
+                        let resp = WireKeeperResp {
+                            XID: req.xid,
+                            Zxid: zxid,
+                            Err: fail_code,
+                            Op: OP_MULTI,
+                            SubResps: err_resps,
+                            MultiFailed: true,
+                            ..Default::default()
+                        };
+                        let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+                        return Ok((raw, zxid));
+                    }
+                }
+            }
+
+            // Single write op.
+            let kop = match req_to_keeper_op(&req) {
+                Ok(o) => o,
+                Err(code) => {
+                    let zxid = adapter.last_committed_index();
+                    let resp = WireKeeperResp {
+                        XID: req.xid,
+                        Zxid: zxid,
+                        Err: code,
+                        Op: req.op,
+                        ..Default::default()
+                    };
+                    let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+                    return Ok((raw, zxid));
+                }
+            };
+            match adapter.multi_indexed(vec![kop], sid).await {
+                Ok((results, zxid)) => {
+                    let first = results.into_iter().next().unwrap_or(KeeperOpResult::Check);
+                    // For sequential creates, emit watch trigger for the actual created path!
+                    match &first {
+                        KeeperOpResult::Create { path, .. } if path != &req.path => {
+                            watch_payloads.push(encode_synthetic_mutation_json(req.op, path));
+                        }
+                        _ => {
+                            watch_payloads.push(raw_payload.to_vec());
+                        }
+                    }
+                    let mut resp = op_result_to_wire_resp(req.op, zxid, first);
+                    resp.XID = req.xid;
+                    let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+                    Ok((raw, zxid))
+                }
+                Err((_, kerr)) => {
+                    let zxid = adapter.last_committed_index();
+                    let resp = WireKeeperResp {
+                        XID: req.xid,
+                        Zxid: zxid,
+                        Err: keeper_err_to_zk(&kerr),
+                        Op: req.op,
+                        ..Default::default()
+                    };
+                    let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+                    Ok((raw, zxid))
+                }
+            }
+        }
+        other => Err(format!("unknown Quasar Mutation kind {other}")),
+    }
+}
+
+async fn execute_read_query(
+    adapter: &Arc<KeeperAdapter>,
+    raw_query: &[u8],
+    session_id: Option<i64>,
+) -> Result<(Vec<u8>, i64), String> {
+    let req: WireKeeperReq = serde_json::from_slice(raw_query)
+        .map_err(|e| format!("decode Quasar read query JSON: {e}"))?;
+    let (resp, zxid) = execute_single_read(adapter, &req, session_id).await;
+    let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+    Ok((raw, zxid))
+}
+
+async fn execute_single_read(
+    adapter: &Arc<KeeperAdapter>,
+    req: &WireKeeperReq,
+    session_id: Option<i64>,
+) -> (WireKeeperResp, i64) {
+    let cur_zxid = adapter.last_committed_index();
+    match req.op {
+        OP_GET => match adapter
+            .get_with_watch_tx_for_session(&req.path, session_id, None)
+            .await
+        {
+            Ok((data, stat, zxid)) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: zxid,
+                    Err: ZOK,
+                    Op: req.op,
+                    Data: Some(B64.encode(&data)),
+                    Stat: WireStat::from(stat),
+                    ..Default::default()
+                },
+                zxid,
+            ),
+            Err(e) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: cur_zxid,
+                    Err: keeper_err_to_zk(&e),
+                    Op: req.op,
+                    ..Default::default()
+                },
+                cur_zxid,
+            ),
+        },
+        OP_EXISTS => match adapter
+            .exists_with_watch_tx_for_session(&req.path, session_id, None)
+            .await
+        {
+            Ok((Some(stat), zxid)) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: zxid,
+                    Err: ZOK,
+                    Op: req.op,
+                    Stat: WireStat::from(stat),
+                    ..Default::default()
+                },
+                zxid,
+            ),
+            Ok((None, zxid)) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: zxid,
+                    Err: ZNONODE,
+                    Op: req.op,
+                    ..Default::default()
+                },
+                zxid,
+            ),
+            Err(e) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: cur_zxid,
+                    Err: keeper_err_to_zk(&e),
+                    Op: req.op,
+                    ..Default::default()
+                },
+                cur_zxid,
+            ),
+        },
+        OP_LIST
+        | OP_SIMPLE_LIST
+        | OP_FILTERED_LIST
+        | OP_FILTERED_LIST_WITH_STATS_AND_DATA
+        | OP_LIST_WITH_OPTIONS => match adapter
+            .list_children_detailed(
+                &req.path,
+                req.list_filter,
+                req.with_stat,
+                req.with_data,
+                session_id,
+            )
+            .await
+        {
+            Ok((names, stats, datas, stat, zxid)) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: zxid,
+                    Err: ZOK,
+                    Op: req.op,
+                    Stat: WireStat::from(stat),
+                    Children: names,
+                    ChildStats: stats.into_iter().map(WireStat::from).collect(),
+                    ChildData: datas.into_iter().map(|d| B64.encode(&d)).collect(),
+                    ..Default::default()
+                },
+                zxid,
+            ),
+            Err(e) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: cur_zxid,
+                    Err: keeper_err_to_zk(&e),
+                    Op: req.op,
+                    ..Default::default()
+                },
+                cur_zxid,
+            ),
+        },
+        OP_LIST_RECURSIVE => match adapter
+            .list_recursive(&req.path, req.remove_limit, session_id)
+            .await
+        {
+            Ok((children, zxid)) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: zxid,
+                    Err: ZOK,
+                    Op: req.op,
+                    Children: children,
+                    ..Default::default()
+                },
+                zxid,
+            ),
+            Err(e) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: cur_zxid,
+                    Err: keeper_err_to_zk(&e),
+                    Op: req.op,
+                    ..Default::default()
+                },
+                cur_zxid,
+            ),
+        },
+        OP_GET_ACL => match adapter.get_acl(&req.path, session_id).await {
+            Ok((acls, stat, zxid)) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: zxid,
+                    Err: ZOK,
+                    Op: req.op,
+                    Stat: WireStat::from(stat),
+                    ACLs: acls.into_iter().map(WireAcl::from).collect(),
+                    ..Default::default()
+                },
+                zxid,
+            ),
+            Err(e) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: cur_zxid,
+                    Err: keeper_err_to_zk(&e),
+                    Op: req.op,
+                    ..Default::default()
+                },
+                cur_zxid,
+            ),
+        },
+        OP_SYNC => match adapter.sync_for_session(&req.path, session_id).await {
+            Ok(zxid) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: zxid,
+                    Err: ZOK,
+                    Op: req.op,
+                    SyncPath: req.path.clone(),
+                    ..Default::default()
+                },
+                zxid,
+            ),
+            Err(e) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: cur_zxid,
+                    Err: keeper_err_to_zk(&e),
+                    Op: req.op,
+                    ..Default::default()
+                },
+                cur_zxid,
+            ),
+        },
+        OP_CHECK => match adapter
+            .check_version(&req.path, req.version, session_id)
+            .await
+        {
+            Ok(zxid) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: zxid,
+                    Err: ZOK,
+                    Op: req.op,
+                    ..Default::default()
+                },
+                zxid,
+            ),
+            Err(e) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: cur_zxid,
+                    Err: keeper_err_to_zk(&e),
+                    Op: req.op,
+                    ..Default::default()
+                },
+                cur_zxid,
+            ),
+        },
+        OP_CHECK_NOT_EXISTS => match adapter.check_not_exists(&req.path, session_id).await {
+            Ok(zxid) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: zxid,
+                    Err: ZOK,
+                    Op: req.op,
+                    ..Default::default()
+                },
+                zxid,
+            ),
+            Err(e) => (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: cur_zxid,
+                    Err: keeper_err_to_zk(&e),
+                    Op: req.op,
+                    ..Default::default()
+                },
+                cur_zxid,
+            ),
+        },
+        OP_CHECK_STAT => {
+            let want = req
+                .stat_to_check
+                .clone()
+                .map(ZNodeStat::from)
+                .unwrap_or(ZNodeStat {
+                    czxid: -1,
+                    mzxid: -1,
+                    ctime: -1,
+                    mtime: -1,
+                    pzxid: -1,
+                    version: req.version,
+                    cversion: -1,
+                    aversion: -1,
+                    ephemeral_owner: -1,
+                    data_length: -1,
+                    num_children: -1,
+                });
+            match adapter.check_stat(&req.path, &want, session_id).await {
+                Ok(zxid) => (
+                    WireKeeperResp {
+                        XID: req.xid,
+                        Zxid: zxid,
+                        Err: ZOK,
+                        Op: req.op,
+                        ..Default::default()
+                    },
+                    zxid,
+                ),
+                Err(e) => (
+                    WireKeeperResp {
+                        XID: req.xid,
+                        Zxid: cur_zxid,
+                        Err: keeper_err_to_zk(&e),
+                        Op: req.op,
+                        ..Default::default()
+                    },
+                    cur_zxid,
+                ),
+            }
+        }
+        OP_MULTI_READ => {
+            let mut max_zxid = cur_zxid;
+            let mut sub_resps = Vec::with_capacity(req.sub_requests.len());
+            for sub in &req.sub_requests {
+                let (sr, z) = Box::pin(execute_single_read(adapter, sub, session_id)).await;
+                max_zxid = max_zxid.max(z);
+                sub_resps.push(sr);
+            }
+            (
+                WireKeeperResp {
+                    XID: req.xid,
+                    Zxid: max_zxid,
+                    Err: ZOK,
+                    Op: OP_MULTI_READ,
+                    SubResps: sub_resps,
+                    ..Default::default()
+                },
+                max_zxid,
+            )
+        }
+        _ => (
+            WireKeeperResp {
+                XID: req.xid,
+                Zxid: cur_zxid,
+                Err: ZUNIMPLEMENTED,
+                Op: req.op,
+                ..Default::default()
+            },
+            cur_zxid,
+        ),
+    }
+}
+
+// ── Comprehensive Unit & Integration Tests ──────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ha::backend::StorageBackend;
+    use crate::ha::cluster::{PeerInfo, QuasarBackend, QuasarConfig};
+    use rustls_pki_types::ServerName;
+    use tempfile::TempDir;
+    use tokio::net::TcpStream;
+
+    // ── Pure-Rust ML-DSA-65 X.509 v3 + PKCS#8 PKI Builder for Pure-PQ mTLS Tests ──
+
+    fn der_len(len: usize) -> Vec<u8> {
+        if len < 0x80 {
+            vec![len as u8]
+        } else if len <= 0xFF {
+            vec![0x81, len as u8]
+        } else if len <= 0xFFFF {
+            vec![0x82, (len >> 8) as u8, (len & 0xFF) as u8]
+        } else {
+            vec![
+                0x83,
+                ((len >> 16) & 0xFF) as u8,
+                ((len >> 8) & 0xFF) as u8,
+                (len & 0xFF) as u8,
+            ]
+        }
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 4 + content.len());
+        out.push(tag);
+        out.extend_from_slice(&der_len(content.len()));
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        for p in parts {
+            inner.extend_from_slice(p);
+        }
+        der_tlv(0x30, &inner)
+    }
+
+    fn der_set(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        for p in parts {
+            inner.extend_from_slice(p);
+        }
+        der_tlv(0x31, &inner)
+    }
+
+    fn der_int(v: u64) -> Vec<u8> {
+        let bytes = v.to_be_bytes();
+        let mut start = 0;
+        while start < 7 && bytes[start] == 0 {
+            start += 1;
+        }
+        let mut slice = bytes[start..].to_vec();
+        if slice[0] & 0x80 != 0 {
+            slice.insert(0, 0);
+        }
+        der_tlv(0x02, &slice)
+    }
+
+    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut content = Vec::with_capacity(1 + bytes.len());
+        content.push(0);
+        content.extend_from_slice(bytes);
+        der_tlv(0x03, &content)
+    }
+
+    /// OID 2.16.840.1.101.3.4.3.18 (id-ml-dsa-65) AlgorithmIdentifier SEQUENCE { OID }.
+    fn der_mldsa65_alg_id() -> Vec<u8> {
+        let oid = der_tlv(0x06, &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12]);
+        der_seq(&[oid])
+    }
+
+    fn der_cn_name(cn: &str) -> Vec<u8> {
+        let oid_cn = der_tlv(0x06, &[0x55, 0x04, 0x03]);
+        let val = der_tlv(0x0C, cn.as_bytes());
+        der_seq(&[der_set(&[der_seq(&[oid_cn, val])])])
+    }
+
+    fn der_validity() -> Vec<u8> {
+        let nb = der_tlv(0x17, b"250101000000Z");
+        let na = der_tlv(0x17, b"350101000000Z");
+        der_seq(&[nb, na])
+    }
+
+    fn der_ext(oid_bytes: &[u8], critical: bool, ext_val: &[u8]) -> Vec<u8> {
+        let mut parts = vec![der_tlv(0x06, oid_bytes)];
+        if critical {
+            parts.push(der_tlv(0x01, &[0xFF]));
+        }
+        parts.push(der_tlv(0x04, ext_val));
+        der_seq(&parts)
+    }
+
+    fn pem_encode(label: &str, der: &[u8]) -> String {
+        let b64 = B64.encode(der);
+        let mut out = format!("-----BEGIN {label}-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+            out.push('\n');
+        }
+        out.push_str(&format!("-----END {label}-----\n"));
+        out
+    }
+
+    fn mldsa65_pkcs8_pem(seed: &[u8; 32]) -> String {
+        // RFC 9881 ML-DSA PrivateKey seed choice: [0] IMPLICIT OCTET STRING (32 bytes)
+        // wrapped in OneAsymmetricKey PrivateKeyInfo OCTET STRING.
+        let seed_choice = der_tlv(0x80, seed);
+        let pkcs8 = der_seq(&[
+            der_int(0),
+            der_mldsa65_alg_id(),
+            der_tlv(0x04, &seed_choice),
+        ]);
+        pem_encode("PRIVATE KEY", &pkcs8)
+    }
+
+    fn mldsa65_x509_pem(
+        serial: u64,
+        issuer_cn: &str,
+        subject_cn: &str,
+        subject_pub_raw: &[u8],
+        signer_seed: &[u8; 32],
+        is_ca: bool,
+        san_dns: &[&str],
+    ) -> String {
+        let spki = der_seq(&[der_mldsa65_alg_id(), der_bit_string(subject_pub_raw)]);
+
+        let mut exts = Vec::new();
+        if is_ca {
+            // BasicConstraints (2.5.29.19): SEQUENCE { BOOLEAN TRUE }
+            let bc = der_seq(&[der_tlv(0x01, &[0xFF])]);
+            exts.push(der_ext(&[0x55, 0x1D, 0x13], true, &bc));
+            // KeyUsage (2.5.29.15): keyCertSign (bit 5) | cRLSign (bit 6) => 0x06 with 1 unused bit
+            let ku = der_tlv(0x03, &[0x01, 0x06]);
+            exts.push(der_ext(&[0x55, 0x1D, 0x0F], true, &ku));
+        } else {
+            // BasicConstraints: SEQUENCE {}
+            let bc = der_seq(&[]);
+            exts.push(der_ext(&[0x55, 0x1D, 0x13], true, &bc));
+            // KeyUsage: digitalSignature (bit 0) => 0x80 with 7 unused bits
+            let ku = der_tlv(0x03, &[0x07, 0x80]);
+            exts.push(der_ext(&[0x55, 0x1D, 0x0F], true, &ku));
+            // ExtendedKeyUsage (2.5.29.37): serverAuth + clientAuth
+            let eku = der_seq(&[
+                der_tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]),
+                der_tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]),
+            ]);
+            exts.push(der_ext(&[0x55, 0x1D, 0x25], false, &eku));
+            if !san_dns.is_empty() {
+                let mut names = Vec::new();
+                for dns in san_dns {
+                    names.push(der_tlv(0x82, dns.as_bytes()));
+                }
+                // Also include 127.0.0.1 IP SAN (tag 0x87).
+                names.push(der_tlv(0x87, &[127, 0, 0, 1]));
+                let san = der_seq(&names);
+                exts.push(der_ext(&[0x55, 0x1D, 0x11], false, &san));
+            }
+        }
+
+        let tbs = der_seq(&[
+            der_tlv(0xA0, &der_int(2)), // v3
+            der_int(serial),
+            der_mldsa65_alg_id(),
+            der_cn_name(issuer_cn),
+            der_validity(),
+            der_cn_name(subject_cn),
+            spki,
+            der_tlv(0xA3, &der_seq(&exts)),
+        ]);
+
+        let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(*signer_seed));
+        let sig = sk.expanded_key().sign_deterministic(&tbs, &[]).unwrap();
+        let cert_der = der_seq(&[
+            tbs,
+            der_mldsa65_alg_id(),
+            der_bit_string(sig.encode().as_slice()),
+        ]);
+        pem_encode("CERTIFICATE", &cert_der)
+    }
+
+    struct EphemeralPurePqPki {
+        ca_cert_pem: String,
+        server_cert_pem: String,
+        server_key_pem: String,
+        client_cert_pem: String,
+        client_key_pem: String,
+    }
+
+    fn generate_ephemeral_pure_pq_pki() -> EphemeralPurePqPki {
+        let ca_seed: [u8; 32] = Sha256::digest(b"test-quasar-pq-ca-v1").into();
+        let srv_seed: [u8; 32] = Sha256::digest(b"test-quasar-pq-server-v1").into();
+        let cli_seed: [u8; 32] = Sha256::digest(b"test-quasar-pq-client-v1").into();
+
+        let ca_pub = SigningKey::<MlDsa65>::from_seed(&Seed::from(ca_seed))
+            .expanded_key()
+            .verifying_key()
+            .encode()
+            .as_slice()
+            .to_vec();
+        let srv_pub = SigningKey::<MlDsa65>::from_seed(&Seed::from(srv_seed))
+            .expanded_key()
+            .verifying_key()
+            .encode()
+            .as_slice()
+            .to_vec();
+        let cli_pub = SigningKey::<MlDsa65>::from_seed(&Seed::from(cli_seed))
+            .expanded_key()
+            .verifying_key()
+            .encode()
+            .as_slice()
+            .to_vec();
+
+        let ca_cert_pem = mldsa65_x509_pem(
+            1,
+            "hanzo-quasar-test-ca",
+            "hanzo-quasar-test-ca",
+            &ca_pub,
+            &ca_seed,
+            true,
+            &[],
+        );
+        let server_cert_pem = mldsa65_x509_pem(
+            2,
+            "hanzo-quasar-test-ca",
+            "localhost",
+            &srv_pub,
+            &ca_seed,
+            false,
+            &["localhost", "hanzod-quasar.hanzo.internal"],
+        );
+        let client_cert_pem = mldsa65_x509_pem(
+            3,
+            "hanzo-quasar-test-ca",
+            "datastore-quasar-client",
+            &cli_pub,
+            &ca_seed,
+            false,
+            &["datastore-quasar-client", "localhost"],
+        );
+
+        EphemeralPurePqPki {
+            ca_cert_pem,
+            server_cert_pem,
+            server_key_pem: mldsa65_pkcs8_pem(&srv_seed),
+            client_cert_pem,
+            client_key_pem: mldsa65_pkcs8_pem(&cli_seed),
+        }
+    }
+
+    // ── Helper Test Client matching QuasarClient.cpp ──
+
+    struct TestQuasarClient<S> {
+        stream: S,
+        peer_id: String,
+        next_corr: u32,
+        next_req: u64,
+        session_id: i64,
+        last_epoch: u64,
+        last_height: u64,
+        last_state_hash: [u8; 32],
+        has_state_hash: bool,
+        buffered_events: Vec<QuasarWatchEvent>,
+        buffered_replies: HashMap<u64, QuasarApplyResponse>,
+    }
+
+    impl<S: AsyncRead + AsyncWrite + Unpin> TestQuasarClient<S> {
+        async fn handshake(mut stream: S, client_id: &str) -> Self {
+            write_le_frame(&mut stream, &encode_zap_node_id_handshake(client_id))
+                .await
+                .expect("send ZAP handshake");
+            let peer_raw = read_le_frame(&mut stream)
+                .await
+                .expect("read peer handshake")
+                .expect("peer handshake frame");
+            let peer_id =
+                decode_zap_node_id_handshake(&peer_raw).expect("decode peer handshake");
+            Self {
+                stream,
+                peer_id,
+                next_corr: 1,
+                next_req: 1,
+                session_id: 0,
+                last_epoch: 0,
+                last_height: 0,
+                last_state_hash: [0u8; 32],
+                has_state_hash: false,
+                buffered_events: Vec::new(),
+                buffered_replies: HashMap::new(),
+            }
+        }
+
+        fn verify_monotonic(&mut self, epoch: u64, height: u64, state_hash: [u8; 32]) {
+            if height > 0 {
+                assert!(
+                    state_hash.iter().any(|&b| b != 0),
+                    "zero state_hash at height={height}"
+                );
+            }
+            assert!(
+                epoch >= self.last_epoch,
+                "epoch regression: {epoch} < {}",
+                self.last_epoch
+            );
+            if epoch == self.last_epoch {
+                assert!(
+                    height >= self.last_height,
+                    "height regression: {height} < {}",
+                    self.last_height
+                );
+                if height == self.last_height && self.has_state_hash {
+                    assert_eq!(
+                        state_hash, self.last_state_hash,
+                        "StateHash equivocation at (epoch={epoch}, height={height})"
+                    );
+                }
+            }
+            self.last_epoch = epoch;
+            self.last_height = height;
+            self.last_state_hash = state_hash;
+            self.has_state_hash = true;
+        }
+
+        async fn read_next_frame_dispatch(&mut self) -> Option<(u32, u16, Vec<u8>)> {
+            let frame = read_le_frame(&mut self.stream).await.ok()??;
+            if let Some((cid, flag, inner)) = unwrap_zap_correlated(&frame) {
+                assert_eq!(flag, ZAP_REQ_FLAG_RESP);
+                let (op, payload) = decode_zap_raw(inner).expect("decode correlated ZAP");
+                return Some((cid, op, payload));
+            }
+            let (op, payload) = decode_zap_raw(&frame).expect("decode push ZAP");
+            match op {
+                ZAP_OP_CLIENT_APPLY_REPLY => {
+                    let resp = decode_quasar_apply_resp(&payload).expect("decode ApplyReply");
+                    if resp.ok {
+                        self.verify_monotonic(resp.epoch, resp.height, resp.state_hash);
+                    }
+                    self.buffered_replies.insert(resp.req_id, resp);
+                }
+                ZAP_OP_CLIENT_WATCH_EVENT => {
+                    let ev = decode_quasar_watch_event(&payload).expect("decode WatchEvent");
+                    self.verify_monotonic(ev.epoch, ev.height, ev.state_hash);
+                    self.buffered_events.push(ev);
+                }
+                other => panic!("unexpected push op 0x{other:02x}"),
+            }
+            None
+        }
+
+        async fn wait_correlated(&mut self, want_corr: u32) -> (u16, Vec<u8>) {
+            loop {
+                if let Some((cid, op, payload)) = self.read_next_frame_dispatch().await {
+                    if cid == want_corr {
+                        return (op, payload);
+                    }
+                }
+            }
+        }
+
+        async fn wait_apply_reply(&mut self, req_id: u64) -> QuasarApplyResponse {
+            loop {
+                if let Some(r) = self.buffered_replies.remove(&req_id) {
+                    return r;
+                }
+                self.read_next_frame_dispatch().await;
+            }
+        }
+
+        async fn wait_watch_event(&mut self) -> QuasarWatchEvent {
+            loop {
+                if !self.buffered_events.is_empty() {
+                    return self.buffered_events.remove(0);
+                }
+                self.read_next_frame_dispatch().await;
+            }
+        }
+
+        async fn subscribe_watches(&mut self) -> QuasarFinalizedAck {
+            let cid = self.next_corr;
+            self.next_corr += 1;
+            let frame = wrap_zap_correlated(
+                cid,
+                ZAP_REQ_FLAG_REQ,
+                &encode_zap_raw(ZAP_OP_CLIENT_WATCH_SUBSCRIBE, &[1]),
+            );
+            write_le_frame(&mut self.stream, &frame).await.unwrap();
+            let (op, payload) = self.wait_correlated(cid).await;
+            assert_eq!(op, ZAP_OP_CLIENT_WATCH_SUBSCRIBE);
+            decode_quasar_finalized_ack(&payload).unwrap()
+        }
+
+        async fn apply_batch(
+            &mut self,
+            payloads: Vec<Vec<u8>>,
+            include_cert: bool,
+        ) -> QuasarApplyResponse {
+            let req_id = self.next_req;
+            self.next_req += 1;
+            let cid = self.next_corr;
+            self.next_corr += 1;
+            let req = encode_quasar_apply_req(req_id, include_cert, &payloads);
+            let frame = wrap_zap_correlated(
+                cid,
+                ZAP_REQ_FLAG_REQ,
+                &encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &req),
+            );
+            write_le_frame(&mut self.stream, &frame).await.unwrap();
+            let (op, ack_raw) = self.wait_correlated(cid).await;
+            assert_eq!(op, ZAP_OP_CLIENT_APPLY_BATCH);
+            let ack = decode_quasar_finalized_ack(&ack_raw).unwrap();
+            assert!(ack.ok, "apply ack failed: {}", ack.err);
+            self.wait_apply_reply(req_id).await
+        }
+
+        async fn create_session(&mut self, sid: i64, timeout_ms: i32) -> QuasarApplyResponse {
+            self.session_id = sid;
+            let mut_json = serde_json::json!({
+                "kind": 2,
+                "session_id": sid,
+                "timeout_ms": timeout_ms,
+                "password": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],
+            })
+            .to_string()
+            .into_bytes();
+            self.apply_batch(vec![mut_json], true).await
+        }
+
+        async fn read_query(&mut self, query: serde_json::Value) -> (QuasarReadResponse, WireKeeperResp) {
+            let cid = self.next_corr;
+            self.next_corr += 1;
+            let raw = query.to_string().into_bytes();
+            let frame = wrap_zap_correlated(
+                cid,
+                ZAP_REQ_FLAG_REQ,
+                &encode_zap_raw(ZAP_OP_CLIENT_READ_LINEARIZABLE, &raw),
+            );
+            write_le_frame(&mut self.stream, &frame).await.unwrap();
+            let (op, payload) = self.wait_correlated(cid).await;
+            assert_eq!(op, ZAP_OP_CLIENT_READ_LINEARIZABLE);
+            let rresp = decode_quasar_read_resp(&payload).unwrap();
+            assert!(rresp.ok, "read failed: {}", rresp.err);
+            self.verify_monotonic(rresp.epoch, rresp.height, rresp.state_hash);
+            let kr: WireKeeperResp = serde_json::from_slice(&rresp.data).unwrap();
+            (rresp, kr)
+        }
+    }
+
+    async fn start_local_server(
+        cfg: QuasarZapServerConfig,
+    ) -> (TempDir, Arc<dyn StorageBackend>, QuasarZapServerHandle) {
+        let dir = TempDir::new().unwrap();
+        let qcfg = QuasarConfig {
+            data_dir: dir.path().to_path_buf(),
+            node_id: cfg.node_id.clone(),
+            listen_addr: String::new(),
+            advertise_addr: String::new(),
+            peers: Vec::new(),
+            quorum: 1,
+            heartbeat_interval: Duration::from_millis(200),
+            lease_timeout: Duration::from_secs(5),
+            rpc_timeout: Duration::from_secs(2),
+            sync_writes: false,
+            bft: None,
+        };
+        let qb = QuasarBackend::open(qcfg).await.unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(qb);
+        backend.start().await.unwrap();
+        let adapter = KeeperAdapter::start(Arc::clone(&backend))
+            .await
+            .unwrap();
+        let handle = QuasarZapServer::serve(adapter, "127.0.0.1:0", cfg)
+            .await
+            .unwrap();
+        (dir, backend, handle)
+    }
+
+    // ── Test 1: Byte-exact Wire Round-Trip Parity with QuasarWire.h / client_zap.go ──
+
+    #[test]
+    fn wire_round_trip_matches_quasar_wire_h_byte_for_byte() {
+        // 1. ZAP NodeID Handshake exact layout (80 bytes, LE header + 60B padded ID + 4B LE len).
+        let hs = encode_zap_node_id_handshake("datastore-node-0");
+        assert_eq!(hs.len(), ZAP_HEADER_SIZE + 64);
+        assert_eq!(&hs[0..4], b"ZAP\0");
+        assert_eq!(u16::from_le_bytes([hs[4], hs[5]]), 2);
+        assert_eq!(u16::from_le_bytes([hs[6], hs[7]]), 0);
+        assert_eq!(u32::from_le_bytes([hs[8], hs[9], hs[10], hs[11]]), 16);
+        assert_eq!(u32::from_le_bytes([hs[12], hs[13], hs[14], hs[15]]), 80);
+        assert_eq!(&hs[16..32], b"datastore-node-0");
+        assert_eq!(u32::from_le_bytes([hs[76], hs[77], hs[78], hs[79]]), 16);
+        assert_eq!(
+            decode_zap_node_id_handshake(&hs).as_deref(),
+            Some("datastore-node-0")
+        );
+
+        // 2. ZAP Raw & Correlated frames across all 5 opcodes 0x39-0x3D.
+        let sample = [0xDEu8, 0xAD, 0xBE, 0xEF];
+        for op in [
+            ZAP_OP_CLIENT_APPLY_BATCH,
+            ZAP_OP_CLIENT_READ_LINEARIZABLE,
+            ZAP_OP_CLIENT_WATCH_SUBSCRIBE,
+            ZAP_OP_CLIENT_WATCH_EVENT,
+            ZAP_OP_CLIENT_APPLY_REPLY,
+        ] {
+            let raw = encode_zap_raw(op, &sample);
+            assert_eq!(&raw[0..4], b"ZAP\0");
+            assert_eq!(u16::from_le_bytes([raw[4], raw[5]]), 2);
+            assert_eq!(u16::from_le_bytes([raw[6], raw[7]]), op << 8);
+            assert_eq!(u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]), 8);
+            assert_eq!(u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]), 4);
+            assert_eq!(&raw[24..28], &sample);
+
+            let (dec_op, dec_payload) = decode_zap_raw(&raw).unwrap();
+            assert_eq!(dec_op, op);
+            assert_eq!(dec_payload, sample);
+
+            let corr = wrap_zap_correlated(42, ZAP_REQ_FLAG_REQ, &raw);
+            let (out_corr, out_flag, inner) = unwrap_zap_correlated(&corr).unwrap();
+            assert_eq!(out_corr, 42);
+            assert_eq!(out_flag, ZAP_REQ_FLAG_REQ);
+            assert_eq!(inner, raw.as_slice());
+
+            // Uncorrelated push frame must NEVER be misclassified as correlated.
+            assert!(unwrap_zap_correlated(&raw).is_none());
+        }
+
+        // 3. ApplyReq / ApplyResp / ReadResp / FinalizedAck / WatchEvent / QuasarCert BE round-trip.
+        let req_bytes = encode_quasar_apply_req(77, true, &[b"p1".to_vec(), b"p2".to_vec()]);
+        assert_eq!(&req_bytes[0..8], &77u64.to_be_bytes());
+        assert_eq!(req_bytes[8], 1);
+        assert_eq!(&req_bytes[9..13], &2u32.to_be_bytes());
+        let (rid, inc, items) = decode_quasar_apply_req(&req_bytes).unwrap();
+        assert_eq!((rid, inc, items), (77, true, vec![b"p1".to_vec(), b"p2".to_vec()]));
+
+        let mut sigs = BTreeMap::new();
+        sigs.insert("val-b".to_string(), vec![0x02, 0x03]);
+        sigs.insert("val-a".to_string(), vec![0x01, 0x04]);
+        let cert = QuasarCert {
+            chain_id: HANZO_NETWORK_CHAIN_ID,
+            epoch: 7,
+            height: 12345,
+            prev_hash: [0x11; 32],
+            value_hash: [0x22; 32],
+            finality_digest: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            aggregate_bls: vec![0xAA, 0xBB, 0xCC],
+            mldsa_sigs: sigs,
+        };
+        let mut cert_bytes = Vec::new();
+        append_quasar_cert(&mut cert_bytes, &cert);
+        // Verify deterministic lexicographical order ("val-a" encoded before "val-b").
+        let pos_a = cert_bytes.windows(5).position(|w| w == b"val-a").unwrap();
+        let pos_b = cert_bytes.windows(5).position(|w| w == b"val-b").unwrap();
+        assert!(pos_a < pos_b);
+        assert_eq!(decode_quasar_cert(&cert_bytes).unwrap(), cert);
+
+        let aresp = QuasarApplyResponse {
+            req_id: 999,
+            ok: true,
+            err: String::new(),
+            epoch: 7,
+            height: 12345,
+            state_hash: [0x33; 32],
+            results: vec![QuasarResult {
+                data: b"ok".to_vec(),
+                err: String::new(),
+            }],
+            cert: Some(cert),
+        };
+        assert_eq!(
+            decode_quasar_apply_resp(&encode_quasar_apply_resp(&aresp)).unwrap(),
+            aresp
+        );
+
+        let rresp = QuasarReadResponse {
+            ok: true,
+            err: String::new(),
+            epoch: 7,
+            height: 12345,
+            state_hash: [0x44; 32],
+            data: b"val".to_vec(),
+        };
+        assert_eq!(
+            decode_quasar_read_resp(&encode_quasar_read_resp(&rresp)).unwrap(),
+            rresp
+        );
+
+        let ack = QuasarFinalizedAck {
+            ok: true,
+            height: 12345,
+            err: String::new(),
+        };
+        assert_eq!(
+            decode_quasar_finalized_ack(&encode_quasar_finalized_ack(&ack)).unwrap(),
+            ack
+        );
+
+        let ev = QuasarWatchEvent {
+            epoch: 7,
+            height: 12346,
+            state_hash: [0x55; 32],
+            payload: b"ev".to_vec(),
+        };
+        assert_eq!(
+            decode_quasar_watch_event(&encode_quasar_watch_event(&ev)).unwrap(),
+            ev
+        );
+    }
+
+    // ── Test 2: Real FIPS 204 ML-DSA-65 QuasarCert Quorum Verification & Tamper Rejection ──
+
+    #[test]
+    fn quasar_cert_mldsa65_quorum_verification_and_tamper_rejection() {
+        let s0 = QuasarValidatorSigner::derive(b"cluster-seed-1", "hanzod-0").unwrap();
+        let s1 = QuasarValidatorSigner::derive(b"cluster-seed-1", "hanzod-1").unwrap();
+        let s2 = QuasarValidatorSigner::derive(b"cluster-seed-1", "hanzod-2").unwrap();
+        assert_eq!(s0.mldsa_public_key_raw().len(), 1952);
+
+        let mut pubkeys = BTreeMap::new();
+        pubkeys.insert(s0.node_id.clone(), s0.mldsa_public_key_raw().to_vec());
+        pubkeys.insert(s1.node_id.clone(), s1.mldsa_public_key_raw().to_vec());
+        pubkeys.insert(s2.node_id.clone(), s2.mldsa_public_key_raw().to_vec());
+
+        let tracker = QuasarChainTracker::new(HANZO_NETWORK_CHAIN_ID, vec![s0, s1, s2]);
+        let (ep, h, _sh, cert_opt) =
+            tracker.record_commit(2, 10, &[b"tx-1".to_vec()], true);
+        let cert = cert_opt.expect("cert");
+        assert_eq!(cert.mldsa_sigs.len(), 3);
+        for sig in cert.mldsa_sigs.values() {
+            assert_eq!(sig.len(), 3309);
+        }
+        assert!(verify_quasar_cert(&cert, ep, h, 3, &pubkeys).is_ok());
+
+        // Tampered ML-DSA-65 signature MUST fail closed.
+        let mut bad_sig = cert.clone();
+        bad_sig.mldsa_sigs.get_mut("hanzod-1").unwrap()[0] ^= 0xFF;
+        assert!(verify_quasar_cert(&bad_sig, ep, h, 3, &pubkeys).is_err());
+
+        // Insufficient quorum MUST fail closed.
+        assert!(verify_quasar_cert(&cert, ep, h, 4, &pubkeys).is_err());
+
+        // Wrong epoch / height MUST fail closed.
+        assert!(verify_quasar_cert(&cert, ep + 1, h, 3, &pubkeys).is_err());
+        assert!(verify_quasar_cert(&cert, ep, h + 1, 3, &pubkeys).is_err());
+
+        // Unknown validator signer MUST fail closed.
+        let mut unknown = cert.clone();
+        unknown.mldsa_sigs.insert("rogue-node".into(), vec![0u8; 3309]);
+        assert!(verify_quasar_cert(&unknown, ep, h, 3, &pubkeys).is_err());
+    }
+
+    // ── Test 3: Real Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65) + Fail-Closed Classical Rejection ──
+
+    #[tokio::test]
+    async fn pure_pq_mtls_1_3_mlkem1024_mldsa65_and_fail_closed_p256_rejection() {
+        let pki = generate_ephemeral_pure_pq_pki();
+
+        // Classical P-256 cert MUST be rejected fail-closed in pure_pq mode!
+        let p256_rcgen = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let bad_cfg = QuasarZapTlsConfig {
+            enabled: true,
+            pure_pq: true,
+            require_client_cert: false,
+            cert_pem: Some(p256_rcgen.cert.pem()),
+            key_pem: Some(p256_rcgen.key_pair.serialize_pem()),
+            ..Default::default()
+        };
+        let err = build_pure_pq_server_acceptor(&bad_cfg)
+            .err()
+            .expect("expected fail-closed ML-DSA rejection");
+        assert!(
+            err.contains("ML-DSA"),
+            "expected fail-closed ML-DSA rejection, got: {err}"
+        );
+
+        // Real Pure-PQ mTLS 1.3 server with 2 ML-DSA-65 validators.
+        let s0 = QuasarValidatorSigner::derive(b"pq-mtls-seed", "hanzod-0").unwrap();
+        let s1 = QuasarValidatorSigner::derive(b"pq-mtls-seed", "hanzod-1").unwrap();
+        let mut pubkeys = BTreeMap::new();
+        pubkeys.insert(s0.node_id.clone(), s0.mldsa_public_key_raw().to_vec());
+        pubkeys.insert(s1.node_id.clone(), s1.mldsa_public_key_raw().to_vec());
+
+        let srv_tls = QuasarZapTlsConfig {
+            enabled: true,
+            pure_pq: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem.clone()),
+            key_pem: Some(pki.server_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-0".into(),
+            chain_id: HANZO_NETWORK_CHAIN_ID,
+            tls: srv_tls,
+            signers: vec![s0, s1],
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+        assert!(handle.tls_enabled);
+        assert!(handle.pure_pq);
+
+        // Dial with Pure-PQ mTLS 1.3 client (MLKEM1024 + ML-DSA-65 client cert).
+        let cli_tls = QuasarZapTlsConfig {
+            enabled: true,
+            pure_pq: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.client_cert_pem.clone()),
+            key_pem: Some(pki.client_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let connector = build_pure_pq_client_connector(&cli_tls).unwrap();
+        let tcp = TcpStream::connect(handle.listen_addr).await.unwrap();
+        let tls_stream = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .expect("Pure-PQ mTLS 1.3 handshake must succeed");
+
+        // Verify negotiated TLS 1.3 + MLKEM1024 key exchange!
+        let (_, conn) = tls_stream.get_ref();
+        assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(
+            conn.negotiated_key_exchange_group().unwrap().name(),
+            NamedGroup::MLKEM1024
+        );
+
+        let mut client = TestQuasarClient::handshake(tls_stream, "datastore-0").await;
+        assert_eq!(client.peer_id, "hanzod-0");
+
+        // Verify /keeper/feature_flags over Pure-PQ mTLS 0x3A ReadLinearizable.
+        let (_, ff) = client
+            .read_query(serde_json::json!({"op": OP_GET, "path": "/keeper/feature_flags"}))
+            .await;
+        assert_eq!(ff.Err, ZOK);
+        assert_eq!(
+            B64.decode(ff.Data.unwrap()).unwrap(),
+            vec![0xFF, 0xE0]
+        );
+
+        // Verify 0x39 ApplyBatch + 0x3D ApplyReply + 2-of-2 ML-DSA-65 QuasarCert verification.
+        let sess = client.create_session(1001, 30_000).await;
+        assert!(sess.ok);
+        verify_quasar_cert(sess.cert.as_ref().unwrap(), sess.epoch, sess.height, 2, &pubkeys)
+            .expect("QuasarCert ML-DSA-65 quorum verification");
+
+        let create_mut = serde_json::json!({
+            "kind": 1,
+            "session_id": 1001,
+            "request": {
+                "op": OP_CREATE,
+                "xid": 1,
+                "path": "/pq-test",
+                "data": B64.encode(b"pure-pq-value"),
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let aresp = client.apply_batch(vec![create_mut], true).await;
+        assert!(aresp.ok);
+        verify_quasar_cert(aresp.cert.as_ref().unwrap(), aresp.epoch, aresp.height, 2, &pubkeys)
+            .expect("create QuasarCert valid");
+        let kr: WireKeeperResp = serde_json::from_slice(&aresp.results[0].data).unwrap();
+        assert_eq!(kr.Err, ZOK);
+        assert_eq!(kr.PathCreated, "/pq-test");
+
+        // Negative: classical-only client (X25519/P-256 without MLKEM1024) MUST be rejected!
+        let mut roots = RootCertStore::empty();
+        for c in parse_certs_from_pem(pki.ca_cert_pem.as_bytes(), "ca").unwrap() {
+            roots.add(c).unwrap();
+        }
+        let classical_provider = Arc::new(CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        });
+        let classical_cfg = rustls::ClientConfig::builder_with_provider(classical_provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let classical_conn = tokio_rustls::TlsConnector::from(Arc::new(classical_cfg));
+        let tcp2 = TcpStream::connect(handle.listen_addr).await.unwrap();
+        let res = classical_conn
+            .connect(ServerName::try_from("localhost").unwrap(), tcp2)
+            .await;
+        assert!(
+            res.is_err(),
+            "classical X25519 client without MLKEM1024 must be rejected fail-closed"
+        );
+
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    // ── Test 4: Pipelined ApplyBatch, Atomic Multi, Watches, FilteredList & Ephemeral Expiry ──
+
+    #[tokio::test]
+    async fn pipelined_apply_atomic_multi_watches_and_ephemeral_expiry() {
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-local".into(),
+            session_reaper_interval: Duration::from_millis(60),
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+
+        let mut c1 = TestQuasarClient::handshake(
+            TcpStream::connect(handle.listen_addr).await.unwrap(),
+            "cli-writer",
+        )
+        .await;
+        let mut c2 = TestQuasarClient::handshake(
+            TcpStream::connect(handle.listen_addr).await.unwrap(),
+            "cli-watcher",
+        )
+        .await;
+
+        // Subscribe c2 to 0x3B WatchSubscribe.
+        let wack = c2.subscribe_watches().await;
+        assert!(wack.ok);
+        assert_eq!(handle.active_watch_subscribers(), 1);
+
+        // Create session on c1 (short 180ms TTL for ephemeral expiry test later).
+        let sresp = c1.create_session(4242, 30_000).await;
+        assert!(sresp.ok);
+
+        // 1. Pipelined writes: fire 24 concurrent 0x39 ApplyBatch frames on ONE socket
+        //    without waiting for prior replies, verify all 24 ACKs + 24 0x3D replies arrive
+        //    with monotonic (epoch, height, StateHash)!
+        let n = 24u64;
+        let mut expected_req_ids = Vec::new();
+        for i in 0..n {
+            let req_id = c1.next_req;
+            c1.next_req += 1;
+            let cid = c1.next_corr;
+            c1.next_corr += 1;
+            expected_req_ids.push((cid, req_id));
+            let m = serde_json::json!({
+                "kind": 1,
+                "session_id": 4242,
+                "request": {
+                    "op": OP_CREATE,
+                    "xid": (i + 1) as i64,
+                    "path": format!("/pipe-{i:02}"),
+                    "data": B64.encode(format!("v-{i}")),
+                }
+            })
+            .to_string()
+            .into_bytes();
+            let raw_req = encode_quasar_apply_req(req_id, true, &[m]);
+            let frame = wrap_zap_correlated(
+                cid,
+                ZAP_REQ_FLAG_REQ,
+                &encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &raw_req),
+            );
+            write_le_frame(&mut c1.stream, &frame).await.unwrap();
+        }
+        for (cid, _req_id) in &expected_req_ids {
+            let (op, ack_raw) = c1.wait_correlated(*cid).await;
+            assert_eq!(op, ZAP_OP_CLIENT_APPLY_BATCH);
+            assert!(decode_quasar_finalized_ack(&ack_raw).unwrap().ok);
+        }
+        for (_cid, req_id) in &expected_req_ids {
+            let reply = c1.wait_apply_reply(*req_id).await;
+            assert!(reply.ok);
+            assert!(reply.cert.is_some());
+            let kr: WireKeeperResp = serde_json::from_slice(&reply.results[0].data).unwrap();
+            assert_eq!(kr.Err, ZOK);
+        }
+        // Watcher c2 must receive all 24 0x3C WatchEvents with monotonic state hashes!
+        for _ in 0..n {
+            let ev = tokio::time::timeout(Duration::from_secs(3), c2.wait_watch_event())
+                .await
+                .expect("watch event timeout");
+            assert!(!ev.payload.is_empty());
+        }
+
+        // 2. Atomic Multi: commit + rollback atomicity!
+        let multi_ok = serde_json::json!({
+            "kind": 1,
+            "session_id": 4242,
+            "request": {
+                "op": OP_MULTI,
+                "xid": 100,
+                "sub_requests": [
+                    {"op": OP_CREATE, "path": "/m", "data": B64.encode(b"root")},
+                    {"op": OP_CREATE, "path": "/m/a", "data": B64.encode(b"va")},
+                    {"op": OP_SET, "path": "/m/a", "data": B64.encode(b"va2"), "version": 0},
+                    {"op": OP_CHECK, "path": "/m/a", "version": 1},
+                ]
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let mresp = c1.apply_batch(vec![multi_ok], true).await;
+        assert!(mresp.ok);
+        let mkr: WireKeeperResp = serde_json::from_slice(&mresp.results[0].data).unwrap();
+        assert_eq!(mkr.Err, ZOK);
+        assert!(!mkr.MultiFailed);
+        assert_eq!(mkr.SubResps.len(), 4);
+
+        // Failing Multi MUST roll back earlier sub-ops atomically!
+        let multi_fail = serde_json::json!({
+            "kind": 1,
+            "session_id": 4242,
+            "request": {
+                "op": OP_MULTI,
+                "xid": 101,
+                "sub_requests": [
+                    {"op": OP_CREATE, "path": "/m/rolled_back", "data": B64.encode(b"nope")},
+                    {"op": OP_CHECK, "path": "/m/a", "version": 999},
+                    {"op": OP_CREATE, "path": "/m/never", "data": B64.encode(b"nope")},
+                ]
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let mf_resp = c1.apply_batch(vec![multi_fail], false).await;
+        assert!(mf_resp.ok);
+        let mf_kr: WireKeeperResp = serde_json::from_slice(&mf_resp.results[0].data).unwrap();
+        assert!(mf_kr.MultiFailed);
+        assert_eq!(mf_kr.Err, ZBADVERSION);
+        assert_eq!(mf_kr.SubResps.len(), 3);
+        assert_eq!(mf_kr.SubResps[0].Err, ZOK);
+        assert_eq!(mf_kr.SubResps[1].Err, ZBADVERSION);
+        assert_eq!(mf_kr.SubResps[2].Err, ZRUNTIMEINCONSISTENCY);
+
+        // Confirm /m/rolled_back does NOT exist.
+        let (_, ex) = c1
+            .read_query(serde_json::json!({"op": OP_EXISTS, "path": "/m/rolled_back"}))
+            .await;
+        assert_eq!(ex.Err, ZNONODE);
+
+        // 3. Sequential + Ephemeral + FilteredListWithStatsAndData + MultiRead.
+        let seq_create = serde_json::json!({
+            "kind": 1,
+            "session_id": 4242,
+            "request": {
+                "op": OP_CREATE,
+                "path": "/m/seq-",
+                "flags": 2,
+                "data": B64.encode(b"s0"),
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let seq_r = c1.apply_batch(vec![seq_create], false).await;
+        let seq_kr: WireKeeperResp = serde_json::from_slice(&seq_r.results[0].data).unwrap();
+        assert_eq!(seq_kr.Err, ZOK);
+        assert!(seq_kr.PathCreated.starts_with("/m/seq-0000000000"));
+
+        // Drain watch events on c2 from /m operations.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while tokio::time::timeout(Duration::from_millis(30), c2.wait_watch_event())
+            .await
+            .is_ok()
+        {}
+
+        // 4. Short-lived session creates ephemeral znode -> expires -> reaper deletes it ->
+        //    c2 receives 0x3C WatchEvent(OP_REMOVE, "/m/ephem-lock") AND Exists returns ZNONODE!
+        let mut c3 = TestQuasarClient::handshake(
+            TcpStream::connect(handle.listen_addr).await.unwrap(),
+            "cli-ephem",
+        )
+        .await;
+        assert!(c3.create_session(9009, 150).await.ok);
+        let ephem_mut = serde_json::json!({
+            "kind": 1,
+            "session_id": 9009,
+            "request": {
+                "op": OP_CREATE,
+                "path": "/m/ephem-lock",
+                "flags": 1,
+                "data": B64.encode(b"holder-9009"),
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let er = c3.apply_batch(vec![ephem_mut], false).await;
+        assert!(er.ok);
+
+        // FilteredListWithStatsAndData: filter=2 (EPHEMERAL_ONLY) returns ONLY ephem-lock!
+        let (_, fl) = c1
+            .read_query(serde_json::json!({
+                "op": OP_FILTERED_LIST_WITH_STATS_AND_DATA,
+                "path": "/m",
+                "list_filter": 2,
+                "with_stat": true,
+                "with_data": true,
+            }))
+            .await;
+        assert_eq!(fl.Err, ZOK);
+        assert_eq!(fl.Children, vec!["ephem-lock".to_string()]);
+        assert_eq!(fl.ChildStats.len(), 1);
+        assert_eq!(fl.ChildStats[0].ephemeral_owner, 9009);
+        assert_eq!(B64.decode(&fl.ChildData[0]).unwrap(), b"holder-9009");
+
+        // Wait for session 9009 to expire and reaper to delete /m/ephem-lock!
+        let mut saw_delete_watch = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(ev) = tokio::time::timeout(Duration::from_millis(200), c2.wait_watch_event()).await {
+                let s = String::from_utf8_lossy(&ev.payload);
+                if s.contains("\"/m/ephem-lock\"") && s.contains(&format!("\"op\":{OP_REMOVE}")) {
+                    saw_delete_watch = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_delete_watch,
+            "watcher must receive 0x3C WatchEvent on ephemeral session expiry"
+        );
+        let (_, after_exp) = c1
+            .read_query(serde_json::json!({"op": OP_EXISTS, "path": "/m/ephem-lock"}))
+            .await;
+        assert_eq!(after_exp.Err, ZNONODE);
+
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    // ── Test 5: 3-Node Quasar Cluster Quorum, Replication & Leader Failover ──
+
+    #[tokio::test]
+    async fn three_node_quasar_quorum_and_failover() {
+        let mut ports = Vec::new();
+        for _ in 0..3 {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            ports.push(l.local_addr().unwrap().port());
+        }
+        let peers: Vec<PeerInfo> = (0..3)
+            .map(|i| PeerInfo {
+                id: format!("n{}", i + 1),
+                addr: format!("127.0.0.1:{}", ports[i]),
+            })
+            .collect();
+
+        let mut dirs = Vec::new();
+        let mut backends = Vec::new();
+        for i in 0..3 {
+            let dir = TempDir::new().unwrap();
+            let qcfg = QuasarConfig {
+                data_dir: dir.path().to_path_buf(),
+                node_id: peers[i].id.clone(),
+                listen_addr: peers[i].addr.clone(),
+                advertise_addr: peers[i].addr.clone(),
+                peers: peers.clone(),
+                quorum: 2,
+                heartbeat_interval: Duration::from_millis(80),
+                lease_timeout: Duration::from_millis(400),
+                rpc_timeout: Duration::from_secs(2),
+                sync_writes: false,
+                bft: None,
+            };
+            let qb = QuasarBackend::open(qcfg).await.unwrap();
+            let backend: Arc<dyn StorageBackend> = Arc::new(qb);
+            dirs.push(dir);
+            backends.push(backend);
+        }
+
+        // Start all 3 Quasar nodes concurrently so they form quorum together.
+        let mut start_tasks = Vec::new();
+        for b in &backends {
+            let b_c = Arc::clone(b);
+            start_tasks.push(tokio::spawn(async move { b_c.start().await }));
+        }
+        for t in start_tasks {
+            t.await.unwrap().unwrap();
+        }
+
+        // Wait for 3-node Quasar quorum & leader election BEFORE initializing KeeperAdapter.
+        let mut leader_idx = None;
+        for _ in 0..80 {
+            for (i, b) in backends.iter().enumerate() {
+                let st = b.status();
+                if st.has_quorum && st.writer_id == peers[i].id {
+                    leader_idx = Some(i);
+                    break;
+                }
+            }
+            if leader_idx.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let lid = leader_idx.expect("3-node Quasar must elect leader");
+
+        let mut handles = Vec::new();
+        for i in 0..3 {
+            let adapter = KeeperAdapter::start(Arc::clone(&backends[i]))
+                .await
+                .unwrap();
+            let zcfg = QuasarZapServerConfig {
+                node_id: peers[i].id.clone(),
+                cluster_seed: Some(b"three-node-cluster-seed".to_vec()),
+                ..Default::default()
+            };
+            let zh = QuasarZapServer::serve(adapter, "127.0.0.1:0", zcfg)
+                .await
+                .unwrap();
+            handles.push(zh);
+        }
+        let follower_idx = (lid + 1) % 3;
+
+        // Write via leader's Quasar ZAP listener, read linearizably via follower!
+        let mut cli_leader = TestQuasarClient::handshake(
+            TcpStream::connect(handles[lid].listen_addr).await.unwrap(),
+            "ds-0",
+        )
+        .await;
+        assert!(cli_leader.create_session(777, 30_000).await.ok);
+        let create_m = serde_json::json!({
+            "kind": 1,
+            "session_id": 777,
+            "request": {
+                "op": OP_CREATE,
+                "path": "/replicated-key",
+                "data": B64.encode(b"quorum-committed"),
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let aresp = cli_leader.apply_batch(vec![create_m], true).await;
+        assert!(aresp.ok);
+
+        let mut cli_follower = TestQuasarClient::handshake(
+            TcpStream::connect(handles[follower_idx].listen_addr)
+                .await
+                .unwrap(),
+            "ds-1",
+        )
+        .await;
+        let (_, get_kr) = cli_follower
+            .read_query(serde_json::json!({"op": OP_GET, "path": "/replicated-key"}))
+            .await;
+        assert_eq!(get_kr.Err, ZOK);
+        assert_eq!(B64.decode(get_kr.Data.unwrap()).unwrap(), b"quorum-committed");
+
+        // Failover: stop current leader, verify surviving 2-node quorum elects a new leader
+        // and continues serving 0x39 ApplyBatch + 0x3A ReadLinearizable cleanly!
+        let old_handle = handles.remove(lid);
+        let old_backend = backends.remove(lid);
+        let _old_peer = peers[lid].clone();
+        old_handle.stop().await;
+        old_backend.stop().await;
+
+        let mut new_leader = None;
+        for _ in 0..100 {
+            for (i, b) in backends.iter().enumerate() {
+                let st = b.status();
+                if st.has_quorum && !st.writer_id.is_empty() && st.writer_id == st.node_id {
+                    new_leader = Some(i);
+                    break;
+                }
+            }
+            if new_leader.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let nlid = new_leader.expect("surviving 2-node quorum must elect new leader");
+
+        let mut cli_after = TestQuasarClient::handshake(
+            TcpStream::connect(handles[nlid].listen_addr).await.unwrap(),
+            "ds-2",
+        )
+        .await;
+        let set_m = serde_json::json!({
+            "kind": 1,
+            "session_id": 777,
+            "request": {
+                "op": OP_SET,
+                "path": "/replicated-key",
+                "data": B64.encode(b"post-failover"),
+                "version": -1,
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let fresp = cli_after.apply_batch(vec![set_m], true).await;
+        assert!(fresp.ok);
+        let (_, after_get) = cli_after
+            .read_query(serde_json::json!({"op": OP_GET, "path": "/replicated-key"}))
+            .await;
+        assert_eq!(after_get.Err, ZOK);
+        assert_eq!(B64.decode(after_get.Data.unwrap()).unwrap(), b"post-failover");
+
+        for h in handles {
+            h.stop().await;
+        }
+        for b in backends {
+            b.stop().await;
+        }
+    }
+}

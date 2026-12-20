@@ -5370,6 +5370,7 @@ dependencies = [
  "ksni",
  "libc",
  "lux-consensus",
+ "ml-dsa",
  "prost",
  "rcgen 0.13.2",
  "ring",
