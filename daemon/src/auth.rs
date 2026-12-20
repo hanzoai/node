@@ -16,7 +16,6 @@
 use crate::ha::quasar_zap::verify_mldsa65_signature;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine as _;
-use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65};
 use serde::Deserialize;
 use std::sync::Mutex;
@@ -109,9 +108,9 @@ impl Principal {
     }
 }
 
-/// Discoveries can include keys for other consumers (for example, MLDSA65).
-/// Select by identity before handing one key to the JWT library. Never guess
-/// which key an ambiguous token intended, or retry with a different key.
+/// The issuer's published key set. Discovery can list keys for other consumers;
+/// only ML-DSA-65 AKP keys are verification keys here. Select by identity, never
+/// guess which key an ambiguous token intended, never retry with a different key.
 #[derive(Clone, Deserialize)]
 struct SigningKeys {
     keys: Vec<serde_json::Value>,
@@ -144,7 +143,7 @@ fn akp_public_key(entry: &serde_json::Value) -> Option<Vec<u8>> {
 impl SigningKeys {
     /// The one ML-DSA-65 key published under `kid`. An entry that is not such a key
     /// is skipped; two keys under one `kid` are refused, never chosen between.
-    fn select_mldsa(&self, kid: &str) -> Result<Vec<u8>, String> {
+    fn select(&self, kid: &str) -> Result<Vec<u8>, String> {
         let mut found = self
             .keys
             .iter()
@@ -155,36 +154,6 @@ impl SigningKeys {
             return Err("ambiguous signing key".into());
         }
         Ok(key)
-    }
-
-    fn select(&self, kid: Option<&str>, alg: Algorithm) -> Result<DecodingKey, String> {
-        let (name, kty, curve) = match alg {
-            Algorithm::RS256 => ("RS256", "RSA", None),
-            Algorithm::ES256 => ("ES256", "EC", Some("P-256")),
-            Algorithm::EdDSA => ("EdDSA", "OKP", Some("Ed25519")),
-            _ => return Err("algorithm not accepted".into()),
-        };
-        let mut candidates = self.keys.iter().filter(|key| match kid {
-            Some(id) => !id.is_empty() && key.get("kid").and_then(|v| v.as_str()) == Some(id),
-            None => true,
-        });
-        let key = candidates.next().ok_or("no such signing key")?;
-        if candidates.next().is_some() {
-            return Err("ambiguous signing key".into());
-        }
-        if key.get("kty").and_then(|v| v.as_str()) != Some(kty)
-            || curve.is_some_and(|crv| key.get("crv").and_then(|v| v.as_str()) != Some(crv))
-            || key.get("alg").is_some_and(|v| v.as_str() != Some(name))
-            || key.get("use").is_some_and(|v| v.as_str() != Some("sig"))
-            || key.get("key_ops").is_some_and(|v| {
-                !v.as_array()
-                    .is_some_and(|ops| ops.iter().any(|value| value.as_str() == Some("verify")))
-            })
-        {
-            return Err("incompatible signing key".into());
-        }
-        let jwk = serde_json::from_value(key.clone()).map_err(|_| "invalid signing key")?;
-        DecodingKey::from_jwk(&jwk).map_err(|_| "unusable signing key".into())
     }
 }
 
@@ -262,34 +231,13 @@ impl Verifier {
     /// Verify `bearer` and return its principal. Blocking: call it from
     /// `spawn_blocking`.
     pub fn verify(&self, bearer: &str) -> Result<Principal, String> {
-        let origin = self.origin.clone();
-        if names_ml_dsa(bearer) {
-            let jws = Jws::parse(bearer)?;
-            let (issuer, keys) = self.keys(&origin)?;
-            let key = keys.select_mldsa(&jws.kid)?;
-            if !verify_mldsa65_signature(&key, jws.signing_input.as_bytes(), &jws.signature, &[]) {
-                return Err("token refused: signature does not verify".into());
-            }
-            return principal(claims_of(&jws.payload, &issuer)?);
+        let jws = Jws::parse(bearer)?;
+        let (issuer, keys) = self.keys(&self.origin)?;
+        let key = keys.select(&jws.kid)?;
+        if !verify_mldsa65_signature(&key, jws.signing_input.as_bytes(), &jws.signature, &[]) {
+            return Err("token refused: signature does not verify".into());
         }
-        let header = decode_header(bearer).map_err(|_| "malformed token")?;
-        if !matches!(
-            header.alg,
-            Algorithm::RS256 | Algorithm::ES256 | Algorithm::EdDSA
-        ) {
-            return Err("algorithm not accepted".into());
-        }
-        let (issuer, keys) = self.keys(&origin)?;
-        let key = keys.select(header.kid.as_deref(), header.alg)?;
-        let mut v = Validation::new(header.alg);
-        v.set_issuer(&[issuer]);
-        v.validate_aud = false;
-        v.leeway = 30;
-        v.set_required_spec_claims(&["exp", "iss"]);
-        let claims = decode::<Claims>(bearer, &key, &v)
-            .map_err(|e| format!("token refused: {e}"))?
-            .claims;
-        principal(claims)
+        principal(claims_of(&jws.payload, &issuer)?)
     }
 }
 
@@ -298,17 +246,6 @@ fn segment(text: &str) -> Result<Vec<u8>, String> {
         .ok()
         .filter(|raw| !raw.is_empty())
         .ok_or_else(|| "malformed token".to_string())
-}
-
-/// Whether the token's JWS header declares ML-DSA-65. Reads the header only; it
-/// decides which verifier reads the token, never whether the token is accepted.
-fn names_ml_dsa(bearer: &str) -> bool {
-    let Some(header) = bearer.split('.').next().and_then(|h| segment(h).ok()) else {
-        return false;
-    };
-    serde_json::from_slice::<serde_json::Value>(&header)
-        .ok()
-        .is_some_and(|h| h.get("alg").and_then(|v| v.as_str()) == Some(ALG))
 }
 
 /// A compact JWS whose header names ML-DSA-65 and a key id and whose signature has
@@ -423,61 +360,10 @@ mod tests {
     #[test]
     fn a_non_https_origin_is_refused_before_any_fetch() {
         let v = Verifier::new("http://iam.example".into());
-        // header decodes (alg none-ish garbage fails first), so use a real header
-        let h = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.e30.c2ln";
-        assert!(v.verify(h).unwrap_err().contains("not https"));
-    }
-
-    fn signing_key() -> serde_json::Value {
-        serde_json::json!({
-            "kty": "OKP", "crv": "Ed25519", "kid": "local", "use": "sig",
-            "alg": "EdDSA", "key_ops": ["verify"],
-            "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
-        })
-    }
-
-    #[test]
-    fn mixed_issuer_does_not_break_a_supported_key() {
-        let other = serde_json::json!({"kid":"pqc","alg":"MLDSA65","kty":"MLDSA"});
-        let keys = SigningKeys {
-            keys: vec![other, signing_key()],
-        };
-        assert!(keys.select(Some("local"), Algorithm::EdDSA).is_ok());
-        for kid in [Some("pqc"), Some("unknown"), Some(""), None] {
-            assert!(keys.select(kid, Algorithm::EdDSA).is_err());
-        }
-        assert!(SigningKeys {
-            keys: vec![signing_key()]
-        }
-        .select(None, Algorithm::EdDSA)
-        .is_ok());
-    }
-
-    #[test]
-    fn duplicate_or_incompatible_keys_are_refused() {
-        let dup = SigningKeys {
-            keys: vec![signing_key(), signing_key()],
-        };
-        assert!(dup.select(Some("local"), Algorithm::EdDSA).is_err());
-        for (field, value) in [
-            ("alg", serde_json::json!("ES256")),
-            ("crv", serde_json::json!("P-256")),
-            ("use", serde_json::json!("enc")),
-            ("key_ops", serde_json::json!(["sign"])),
-            ("key_ops", serde_json::json!(null)),
-        ] {
-            let mut key = signing_key();
-            key[field] = value;
-            assert!(SigningKeys { keys: vec![key] }
-                .select(Some("local"), Algorithm::EdDSA)
-                .is_err());
-        }
-        let keys = SigningKeys {
-            keys: vec![signing_key()],
-        };
-        for alg in [Algorithm::HS256, Algorithm::RS256, Algorithm::ES256] {
-            assert!(keys.select(Some("local"), alg).is_err());
-        }
+        assert!(v
+            .verify(&sized_token(&random_seed()))
+            .unwrap_err()
+            .contains("not https"));
     }
 
     fn claims(json: &str) -> Claims {
@@ -604,7 +490,6 @@ mod tests {
     #[test]
     fn a_signature_of_the_wrong_length_is_refused_before_any_fetch() {
         let token = sized_token(&random_seed());
-        assert!(refusal(&token).contains("not https"));
         let (input, sig) = token.rsplit_once('.').unwrap();
         let raw = B64.decode(sig).unwrap();
         let longer = [raw.clone(), vec![0]].concat();
@@ -714,18 +599,20 @@ mod tests {
     #[test]
     fn a_key_is_chosen_by_kid_never_guessed() {
         let (a, b) = (random_seed(), random_seed());
-        let junk = serde_json::json!({"kid":"k","alg":"MLDSA65","kty":"MLDSA"});
+        let retired = serde_json::json!({"kid":"k","alg":"MLDSA65","kty":"MLDSA"});
         let keys = |entries: Vec<serde_json::Value>| SigningKeys { keys: entries };
-        let one = keys(vec![junk.clone(), signing_key(), public_jwk("k", &a)]);
+        let mut one = classical_jwks("k");
+        one.extend([retired, public_jwk("k", &a)]);
+        let one = keys(one);
         assert_eq!(
-            one.select_mldsa("k").unwrap(),
+            one.select("k").unwrap(),
             akp_public_key(&public_jwk("k", &a)).unwrap()
         );
         for kid in ["unknown", "", "K"] {
-            assert!(one.select_mldsa(kid).is_err());
+            assert!(one.select(kid).is_err());
         }
         let two = keys(vec![public_jwk("k", &a), public_jwk("k", &b)]);
-        assert_eq!(two.select_mldsa("k").unwrap_err(), "ambiguous signing key");
+        assert_eq!(two.select("k").unwrap_err(), "ambiguous signing key");
     }
 
     #[test]
@@ -748,6 +635,45 @@ mod tests {
         assert!(claims_of(b"not json", IAM).is_err());
     }
 
+    /// What an issuer that still published its old keys would list: an RSA, an EC
+    /// and an OKP key, every one under `kid`.
+    fn classical_jwks(kid: &str) -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"kty":"RSA","alg":"RS256","use":"sig","kid":kid,"n":"AQAB","e":"AQAB"}),
+            serde_json::json!({"kty":"EC","crv":"P-256","alg":"ES256","use":"sig","kid":kid,"x":"AQAB","y":"AQAB"}),
+            serde_json::json!({"kty":"OKP","crv":"Ed25519","alg":"EdDSA","use":"sig","kid":kid,"key_ops":["verify"],
+                "x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}),
+        ]
+    }
+
+    #[test]
+    fn a_classical_key_is_no_key_and_a_classical_alg_is_not_accepted() {
+        for jwk in classical_jwks("k") {
+            assert_eq!(
+                SigningKeys { keys: vec![jwk] }.select("k").unwrap_err(),
+                "no such signing key"
+            );
+        }
+        let (a, seed) = (public_jwk("a", &random_seed()), random_seed());
+        let mixed = SigningKeys {
+            keys: [classical_jwks("k"), vec![a]].concat(),
+        };
+        assert!(mixed.select("k").is_err());
+        assert!(mixed.select("a").is_ok());
+
+        // Signed with a valid ML-DSA-65 key, a header that names any other alg is
+        // refused before a key is read: refusal never reaches the https check.
+        let claims = payload(now() + 3600);
+        for alg in [
+            "RS256", "RS384", "RS512", "ES256", "ES384", "PS256", "EdDSA", "HS256", "none",
+        ] {
+            let token = compact(&header(alg), &claims, &seed, &[]);
+            assert_eq!(refusal(&token), "algorithm not accepted", "{alg}");
+        }
+        let rs256 = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.e30.c2ln";
+        assert_eq!(refusal(rs256), "algorithm not accepted");
+    }
+
     async fn through_discovery(
         oidc: &crate::daemon::test_oidc::MockOidc,
         token: String,
@@ -763,7 +689,7 @@ mod tests {
         let oidc = crate::daemon::test_oidc::MockOidc::start().await;
         let claims = serde_json::json!({ "owner": "lux", "name": "alice", "sub": "u-1", "aud": ["hanzo-cli"] });
 
-        let good = oidc.sign_pq(claims.clone());
+        let good = oidc.sign_claims(claims.clone());
         let p = through_discovery(&oidc, good.clone()).await.unwrap();
         assert_eq!(
             (p.label().as_str(), p.sub.as_str(), p.aud.as_slice()),

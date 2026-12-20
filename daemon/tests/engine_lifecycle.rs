@@ -4,11 +4,12 @@
 //! `/readyz`, `/metrics`, `/v1/ha`) is polled every 20 ms throughout; the daemon pid never
 //! changes and no poll fails. The "engine" is this test binary behind a shell shim.
 //!
-//! Auth is real: `hanzod` verifies an EdDSA bearer against a local OIDC discovery server.
+//! Auth is real: `hanzod` verifies an ML-DSA-65 bearer against a local OIDC discovery server.
 #![cfg(unix)]
 
 use base64::Engine as _;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use ml_dsa::{MlDsa65, Seed, SigningKey};
+use ring::rand::{SecureRandom, SystemRandom};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -46,8 +47,8 @@ fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &st
     Some((status, body))
 }
 
-/// A local OIDC provider: discovery + JWKS for one Ed25519 key.
-fn oidc(x: String) -> u16 {
+/// A local OIDC provider: discovery + JWKS for one ML-DSA-65 key.
+fn oidc(public: String) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -59,7 +60,7 @@ fn oidc(x: String) -> u16 {
             let body = if head.starts_with("GET /.well-known/openid-configuration") {
                 format!(r#"{{"issuer":"http://127.0.0.1:{port}","jwks_uri":"http://127.0.0.1:{port}/jwks"}}"#)
             } else {
-                format!(r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","x":"{x}","kid":"k","alg":"EdDSA","use":"sig"}}]}}"#)
+                format!(r#"{{"keys":[{{"kty":"AKP","alg":"ML-DSA-65","use":"sig","kid":"k","pub":"{public}"}}]}}"#)
             };
             let _ = write!(
                 c,
@@ -71,16 +72,17 @@ fn oidc(x: String) -> u16 {
     port
 }
 
-fn token(pkcs8: &[u8], issuer: &str, owner: &str) -> String {
+/// A compact JWS signed ML-DSA-65 with the empty context, as IAM issues.
+fn token(seed: &[u8; 32], issuer: &str, owner: &str) -> String {
     let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
-    let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
-    h.kid = Some("k".into());
-    jsonwebtoken::encode(
-        &h,
-        &serde_json::json!({ "iss": issuer, "exp": exp, "owner": owner, "name": "node-admin" }),
-        &jsonwebtoken::EncodingKey::from_ed_der(pkcs8),
-    )
-    .unwrap()
+    let header = serde_json::json!({ "alg": "ML-DSA-65", "kid": "k", "typ": "JWT" });
+    let claims = serde_json::json!({ "iss": issuer, "exp": exp, "owner": owner, "name": "node-admin" });
+    let input = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
+    let sig = SigningKey::<MlDsa65>::from_seed(&Seed::from(*seed))
+        .expanded_key()
+        .sign_deterministic(input.as_bytes(), &[])
+        .unwrap();
+    format!("{input}.{}", b64(sig.encode().as_slice()))
 }
 
 /// Engine children of `pid`. `hanzod` also spawns short-lived helpers (the token command), so
@@ -173,13 +175,13 @@ fn reload_never_interrupts_the_control_plane() {
     let model = tmp.path().join("fake-model.gguf");
     std::fs::write(&model, b"").unwrap();
 
-    let rng = ring::rand::SystemRandom::new();
-    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-    let oidc_port = oidc(b64(pair.public_key().as_ref()));
+    let mut seed = [0u8; 32];
+    SystemRandom::new().fill(&mut seed).unwrap();
+    let public = SigningKey::<MlDsa65>::from_seed(&Seed::from(seed)).expanded_key().verifying_key().encode();
+    let oidc_port = oidc(b64(public.as_slice()));
     let origin = format!("http://127.0.0.1:{oidc_port}");
-    let bearer = token(pkcs8.as_ref(), &origin, "acme");
-    let other_org = token(pkcs8.as_ref(), &origin, "other");
+    let bearer = token(&seed, &origin, "acme");
+    let other_org = token(&seed, &origin, "other");
     let token_file = tmp.path().join("token");
     std::fs::write(&token_file, &bearer).unwrap();
 

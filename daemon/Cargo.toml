@@ -61,7 +61,6 @@ dirs = "5"
 # The host's machine identity: an Ed25519 key shared with the hanzo CLI signs every fleet heartbeat.
 ring = "0.17"
 toml = "0.8"
-jsonwebtoken = "9"
 ureq = "2"
 # Pure native Rust HA Quasar+ZAP consensus + etcd v3 gRPC adapter (zero Go FFI, zero protoc).
 crc32fast = "1"
