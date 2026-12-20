@@ -259,6 +259,22 @@ pub(super) fn in_microvm(act_type: &str, input: &Value) -> Result<bool, String> 
     Ok(command)
 }
 
+// Go's decoder takes a JSON document nested up to 10000 deep and serde's stops at 128. A claim
+// nested past it is not read at all, whatever its class says.
+#[cfg(test)]
+#[test]
+fn a_claim_nested_past_serdes_limit_is_not_read() {
+    let claim = |depth: usize| {
+        format!(
+            r#"{{"execution":{{"workflowId":"w","runId":"r"}},"type":{{"name":"hanzod.run"}},"input":{{"runtime_class":"kvm","d":{}{}}}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    assert!(serde_json::from_reader::<_, ClaimedActivity>(claim(100).as_bytes()).is_ok());
+    assert!(serde_json::from_reader::<_, ClaimedActivity>(claim(200).as_bytes()).is_err());
+}
+
 /// The sandbox a job runs in. A command runs in the VM, whoever sent it and whatever else it
 /// asks for; the host is never its sandbox. A
 /// queue job's is the operator's, except that an explicit CPU VM request is kept (see
@@ -1309,7 +1325,7 @@ impl TasksWorker {
                 let host_authorized = by_owner || by_grant;
                 let owner_host = !is_queue_job && cfg.owner_runs && host_authorized && !microvm;
                 if microvm && self.research.vm_bin().is_none() {
-                    return Err("RuntimeUnavailable: runtime_class kvm needs the microVM runtime (hanzo-vm), which this machine does not have".to_string());
+                    return Err("RuntimeUnavailable: a command runs in the microVM runtime (hanzo-vm), which this machine does not have".to_string());
                 }
                 // A queue job learns who it is and where to checkpoint. The
                 // directory is stable across attempts, so a job requeued after a
