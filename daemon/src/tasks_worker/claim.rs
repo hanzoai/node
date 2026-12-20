@@ -1041,23 +1041,8 @@ impl TasksWorker {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                // Queue jobs stay isolated from cloud research by default, and only
-                // sync immutable attempt receipts to `/v1/research` when explicitly
-                // opted in via `sync_cloud: true` or a `candidate_id` binding.
-                let sync_cloud = if is_queue_job {
-                    match input.get("sync_cloud").and_then(Value::as_bool) {
-                        Some(v) => v,
-                        None => candidate_id.is_some(),
-                    }
-                } else {
-                    input
-                        .get("sync_cloud")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true)
-                };
                 let req = ExecuteResearchReq {
                     id: Some(attempt::receipt_id(wf_id, execution_id, attempt)),
-                    scientist: Some(attempt::attribution(input, wf_id, execution_id, attempt, &cfg.worker_id)),
                     hypothesis_id,
                     candidate_id,
                     study_id,
@@ -1080,27 +1065,10 @@ impl TasksWorker {
                     // explicitly request hanzo-vm isolation.
                     sandbox: job_sandbox(input, is_queue_job, by_owner, owner_host),
                     owner_host,
-                    cloud_api: Some(cfg.cloud_api.clone()),
-                    project: input
-                        .get("project")
-                        .and_then(Value::as_str)
-                        .filter(|_| !is_queue_job && by_owner)
-                        .map(str::to_owned),
-                    sync_cloud,
                 };
-                let worker = Arc::clone(self);
-                let refresh_worker = Arc::clone(self);
-                let claimed = token.to_owned();
                 let run = self
                     .research
-                    .execute_with_renewal("tasks-worker", req,
-                        if sync_cloud && act_type == "hanzod.run" {
-                            Some(crate::research::Delivery::new(
-                                wf_id, execution_id, &cfg.worker_id, &cfg.cloud_api, input, token,
-                            ).map_err(|e| e.to_string())?)
-                        } else { None }, move || {
-                        worker.credential_for_lease(&claimed)
-                    }, move || refresh_worker.active_token())
+                    .execute("tasks-worker", req)
                     .await
                     .map_err(|e| e.to_string())?;
                 if run.status == "complete" {

@@ -8,23 +8,17 @@
 //! (or via linked-desktop HIP-1350 relay), preferring hardware-isolated `hanzo-vm`
 //! microVM execution when installed, enforcing pre-registered `max_compute_seconds`
 //! budgets, content-addressing artifacts with SHA-256, persisting durable run
-//! state in WAL SQLite across restarts, and synchronizing completed Evidence +
-//! Run records to Hanzo Cloud (`/v1/research/{artifacts,runs}`).
+//! state in WAL SQLite across restarts. A run is a local record: this machine files
+//! no score and no receipt with Hanzo Cloud. Measured results come from cloud's eval
+//! service, which dispatches `eval.run` jobs and grades their completions itself.
 
-mod outbox;
 mod replay;
-mod run_receipt;
-mod upload;
-pub(crate) use outbox::Delivery;
 use replay::{request_digest, sweep_stale, Reserved};
-pub(crate) use run_receipt::scientist_label;
 use crate::ledger::Ledger;
-use crate::me;
 use crate::paths;
 use crate::proc;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
-use base64::Engine as _;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -42,7 +36,6 @@ use tokio::sync::Notify;
 
 pub const STANDARD_JSON: &str = include_str!("../../hanzo-standard.json");
 
-const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
 const DEFAULT_MAX_COMPUTE_SECONDS: u64 = 600;
 const MAX_COMPUTE_SECONDS: u64 = 86_400;
 const DEFAULT_BENCH_TIMEOUT_SECONDS: u64 = 300;
@@ -430,13 +423,9 @@ pub struct BenchResearchReq {
     pub tiers: Option<String>,
     pub model: Option<String>,
     pub pool: Option<String>,
-    pub submit: Option<bool>,
-    pub science_url: Option<String>,
     pub harness: Option<String>,
     pub task: Option<String>,
     pub timeout_seconds: Option<u64>,
-    #[serde(default)]
-    pub dry_run: bool,
 }
 
 fn coded_error(status: u16, code: &str, message: &str) -> Response {
@@ -1017,22 +1006,6 @@ fn next_run_id() -> String {
     format!("run_{nanos:x}_{:x}_{seq:x}", std::process::id())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MeasureEntry {
-    #[serde(default = "default_category")]
-    pub category: String,
-    pub metric: String,
-    pub value: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lo: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hi: Option<f64>,
-}
-
-fn default_category() -> String {
-    "all".to_string()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactDigest {
     pub path: String,
@@ -1051,8 +1024,6 @@ pub struct LocalResearchRun {
     /// Digest of the request (`request_digest`); "" on rows from before it existed.
     #[serde(default)]
     pub request: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scientist: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_result: Option<Value>,
     pub id: String,
@@ -1078,17 +1049,13 @@ pub struct LocalResearchRun {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<String>,
     pub duration_ms: u64,
-    pub measures: Vec<MeasureEntry>,
     pub artifacts: Vec<ArtifactDigest>,
-    pub cloud_synced: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ExecuteResearchReq {
-    #[serde(skip)]
-    pub scientist: Option<String>,
     pub id: Option<String>,
     pub hypothesis_id: Option<String>,
     pub candidate_id: Option<String>,
@@ -1106,10 +1073,6 @@ pub struct ExecuteResearchReq {
     pub max_compute_seconds: Option<u64>,
     pub questions: Option<i64>,
     pub sandbox: Option<String>,
-    pub cloud_api: Option<String>,
-    pub project: Option<String>,
-    #[serde(default)]
-    pub sync_cloud: bool,
     /// Set by the task worker, never by a request body: this is the machine
     /// owner's own job, so it may run on the host though workspace execution is
     /// off for everyone else.
@@ -1196,7 +1159,6 @@ pub struct Research {
     active: AtomicUsize,
     idle_notify: Arc<Notify>,
     allow_workspace: bool,
-    cloud_api: String,
 }
 
 impl Research {
@@ -1256,19 +1218,12 @@ impl Research {
             active: AtomicUsize::new(0),
             idle_notify,
             allow_workspace: std::env::var("HANZO_RESEARCH_ALLOW_WORKSPACE").as_deref() == Ok("1"),
-            cloud_api: DEFAULT_CLOUD_API.to_string(),
         }
     }
 
     #[cfg(test)]
     pub fn allow_workspace_for_test(mut self) -> Self {
         self.allow_workspace = true;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_cloud_api_for_test(mut self, api: impl Into<String>) -> Self {
-        self.cloud_api = api.into();
         self
     }
 
@@ -1531,14 +1486,15 @@ impl Research {
                 }
             }
         };
-        self.execute_bench_with_bins(who, bench_req, None, None).await
+        self.execute_bench_with_bin(who, bench_req, None).await
     }
 
-    pub async fn execute_bench_with_bins(
+    /// Runs a harness through `hanzo-gen --backend <harness> --cloud` and returns its report to
+    /// the caller. Nothing is filed: a score is made and held by cloud's eval service.
+    pub async fn execute_bench_with_bin(
         &self,
         who: &str,
         req: BenchResearchReq,
-        mcp_bin_override: Option<PathBuf>,
         gen_bin_override: Option<PathBuf>,
     ) -> Response {
         let tiers = req
@@ -1570,13 +1526,15 @@ impl Research {
             );
         }
 
-        let harness = req
+        let Some(harness) = req
             .harness
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("hanzo-mcp")
-            .to_ascii_lowercase();
+            .map(str::to_ascii_lowercase)
+        else {
+            return coded_error(400, "INVALID_HARNESS", "harness is required");
+        };
 
         let timeout_secs = req
             .timeout_seconds
@@ -1590,212 +1548,7 @@ impl Research {
         let report_path = std::env::temp_dir().join(format!("hanzo-bench-report-{run_tag}.json"));
         let _report_guard = TempFileGuard(report_path.clone());
 
-        // Path 1: Native `hanzo-mcp bench` (default 1 -> 19 canonical MCP ablation)
-        if harness == "hanzo-mcp" {
-            let model = req
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("zen7-native-baseline")
-                .to_string();
-            if !valid_cli_token(&model, 128) {
-                return coded_error(400, "INVALID_MODEL", "invalid model identifier");
-            }
-
-            let bin = match mcp_bin_override.or_else(|| discover_tool_binary("HANZO_MCP_BIN", "hanzo-mcp")) {
-                Some(p) => p,
-                None => {
-                    return coded_error(
-                        503,
-                        "BINARY_NOT_FOUND",
-                        "hanzo-mcp binary not found in PATH",
-                    );
-                }
-            };
-
-            let policy_opted_open_research =
-                policy.enabled && policy.pools.iter().any(|p| p == "open-research");
-            let should_submit = if req.dry_run {
-                false
-            } else {
-                match req.submit {
-                    Some(explicit) => explicit,
-                    None => pool == "open-research" && policy_opted_open_research,
-                }
-            };
-
-            let science_url = req
-                .science_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_CLOUD_API)
-                .to_string();
-            if !(science_url.starts_with("https://") || science_url.starts_with("http://127.0.0.1") || science_url.starts_with("http://localhost")) {
-                return coded_error(
-                    400,
-                    "INVALID_SCIENCE_URL",
-                    "science_url must be https:// or loopback http://",
-                );
-            }
-
-            let dry_path = std::env::temp_dir().join(format!("hanzo-bench-science-{run_tag}.json"));
-            let _dry_guard = TempFileGuard(dry_path.clone());
-
-            let mut cmd = proc::bg_tokio_cmd(&bin);
-            cmd.arg("bench")
-                .arg("--tiers")
-                .arg(&tiers)
-                .arg("--model")
-                .arg(&model)
-                .arg("--pool")
-                .arg(&pool)
-                .arg("--out")
-                .arg(&report_path)
-                .arg("--science-url")
-                .arg(&science_url)
-                .kill_on_drop(true);
-
-            if should_submit {
-                cmd.arg("--submit");
-            } else {
-                cmd.arg("--dry-run").arg(&dry_path);
-            }
-
-            self.ledger.record(
-                who,
-                "research.bench.start",
-                &format!("harness=hanzo-mcp tiers={tiers} pool={pool} submit={should_submit}"),
-            );
-
-            let t0 = Instant::now();
-            let output = match run_process_bounded(
-                cmd,
-                Duration::from_secs(timeout_secs),
-                MAX_CAPTURE_BYTES,
-            )
-            .await
-            {
-                Ok(o) => o,
-                Err(ProcessRunError::Spawn(e)) => {
-                    return coded_error(
-                        500,
-                        "BENCH_SPAWN_FAILED",
-                        &format!("failed to spawn hanzo-mcp: {e}"),
-                    );
-                }
-                Err(ProcessRunError::Timeout) => {
-                    return coded_error(
-                        504,
-                        "BENCH_TIMEOUT",
-                        &format!("hanzo-mcp bench timed out after {timeout_secs}s"),
-                    );
-                }
-            };
-            let duration_ms = t0.elapsed().as_millis() as u64;
-            let exit_code = output.exit_code;
-
-            let report_bytes = match std::fs::read(&report_path) {
-                Ok(b) => b,
-                Err(e) => {
-                    let stderr_snip = scrub_secrets(&String::from_utf8_lossy(&output.stderr))
-                        .chars()
-                        .take(512)
-                        .collect::<String>();
-                    return coded_error(
-                        502,
-                        "BENCH_REPORT_MISSING",
-                        &format!("hanzo-mcp bench exited {exit_code} without report ({e}): {stderr_snip}"),
-                    );
-                }
-            };
-            let report_sha256 = sha256_hex(&report_bytes);
-            let report: Value = match serde_json::from_slice(&report_bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    return coded_error(
-                        502,
-                        "BENCH_REPORT_INVALID",
-                        &format!("failed to parse hanzo-mcp JSON report: {e}"),
-                    );
-                }
-            };
-
-            let science_receipt = if should_submit {
-                let stdout_summary = scrub_secrets(&String::from_utf8_lossy(&output.stdout))
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .take(20)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                json!({
-                    "submitted": output.success,
-                    "mode": "submitted",
-                    "science_url": science_url,
-                    "benchmark_id": report.get("benchmark_id").cloned().unwrap_or(Value::Null),
-                    "report_sha256": report_sha256,
-                    "exit_code": exit_code,
-                    "summary": stdout_summary,
-                })
-            } else {
-                let dry_doc: Option<Value> = std::fs::read(&dry_path)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice(&b).ok());
-                json!({
-                    "submitted": false,
-                    "mode": "dry_run",
-                    "science_url": science_url,
-                    "benchmark_id": dry_doc.as_ref().and_then(|d| d.get("benchmark_id")).cloned()
-                        .or_else(|| report.get("benchmark_id").cloned())
-                        .unwrap_or(Value::Null),
-                    "report_sha256": dry_doc.as_ref().and_then(|d| d.get("report_sha256")).cloned()
-                        .unwrap_or_else(|| json!(report_sha256)),
-                    "endpoints": dry_doc.as_ref().and_then(|d| d.get("endpoints")).cloned()
-                        .unwrap_or_else(|| json!({
-                            "benchmarks": format!("{science_url}/v1/research/benchmarks"),
-                            "runs": format!("{science_url}/v1/research/runs"),
-                            "artifacts": format!("{science_url}/v1/research/artifacts"),
-                        })),
-                    "artifact_sha256": dry_doc
-                        .as_ref()
-                        .and_then(|d| d.pointer("/requests/POST ~1v1~1research~1artifacts/sha256"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                    "run_id": dry_doc
-                        .as_ref()
-                        .and_then(|d| d.pointer("/requests/POST ~1v1~1research~1artifacts/run_id"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                })
-            };
-
-            self.ledger.record(
-                who,
-                "research.bench.finish",
-                &format!("harness=hanzo-mcp exit={exit_code} sha256={report_sha256}"),
-            );
-
-            return Response::json(
-                if output.success { 200 } else { 502 },
-                &json!({
-                    "ok": output.success,
-                    "harness": "hanzo-mcp",
-                    "binary_path": bin.display().to_string(),
-                    "tiers": tiers,
-                    "model": model,
-                    "pool": pool,
-                    "submitted": should_submit && output.success,
-                    "exit_code": exit_code,
-                    "duration_ms": duration_ms,
-                    "report_sha256": report_sha256,
-                    "report": report,
-                    "science_receipt": science_receipt,
-                }),
-            );
-        }
-
-        // Path 2: Opted-in `hanzo-gen --backend <harness>` orchestration via metered Enso/Zen (--cloud)
+        // Opted-in `hanzo-gen --backend <harness>` orchestration via metered Enso/Zen (--cloud)
         if !is_supported_harness_id(&harness) {
             return coded_error(
                 400,
@@ -1944,7 +1697,6 @@ impl Research {
                 "tiers": tiers,
                 "model": model,
                 "pool": pool,
-                "submitted": false,
                 "exit_code": exit_code,
                 "duration_ms": duration_ms,
                 "report_sha256": report_sha256,
@@ -1954,13 +1706,6 @@ impl Research {
                 "stdout_truncated": output.stdout_truncated,
                 "stderr_truncated": output.stderr_truncated,
                 "scrub_verified": true,
-                "science_receipt": {
-                    "submitted": false,
-                    "mode": "hanzo_gen_metered_cloud",
-                    "backend": gen_backend,
-                    "model": model,
-                    "report_sha256": report_sha256,
-                },
             }),
         )
     }
@@ -1977,15 +1722,6 @@ impl Research {
         }
     }
 
-    pub async fn execute_task(
-        &self,
-        who: &str,
-        req: ExecuteResearchReq,
-        bearer: Option<String>,
-    ) -> io::Result<LocalResearchRun> {
-        self.execute(who, req, bearer).await
-    }
-
     fn with_db<T>(&self, f: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
         let mut guard = self.conn.lock().unwrap();
         if guard.is_none() {
@@ -2000,10 +1736,11 @@ impl Research {
                      id TEXT PRIMARY KEY,
                      seq INTEGER NOT NULL,
                      payload TEXT NOT NULL
-                 );",
+                 );
+                 DROP TABLE IF EXISTS research_pending;
+                 DROP TABLE IF EXISTS research_deliveries;",
             )
             .map_err(io::Error::other)?;
-            c.execute_batch(outbox::SCHEMA).map_err(io::Error::other)?;
             let swept = sweep_stale(&c)?;
             if swept > 0 {
                 self.ledger.record("hanzod", "research.sweep", &format!("{swept} interrupted"));
@@ -2055,10 +1792,6 @@ impl Research {
                 params![run.id, seq, payload],
             )
             .map_err(io::Error::other)?;
-            if run.cloud_synced {
-                tx.execute("DELETE FROM research_pending WHERE run_id=?1", [&run.id])
-                    .map_err(io::Error::other)?;
-            }
             tx.commit().map_err(io::Error::other)
         })
     }
@@ -2111,36 +1844,7 @@ impl Research {
         })
     }
 
-    pub async fn execute(
-        &self,
-        who: &str,
-        req: ExecuteResearchReq,
-        bearer_override: Option<String>,
-    ) -> io::Result<LocalResearchRun> {
-        self.execute_with_sync_bearer(who, req, None, move || bearer_override.or_else(me::fresh_token))
-            .await
-    }
-
-    /// Resolve the upload credential after compute, while the activity lease
-    /// is still being renewed. A worker may never fall back to an unrelated user.
-    pub(crate) async fn execute_with_sync_bearer(
-        &self,
-        who: &str,
-        req: ExecuteResearchReq,
-        delivery: Option<Delivery>,
-        resolve: impl FnOnce() -> Option<String> + Send + 'static,
-    ) -> io::Result<LocalResearchRun> {
-        self.execute_with_renewal(who, req, delivery, resolve, || None).await
-    }
-
-    pub(crate) async fn execute_with_renewal(
-        &self,
-        who: &str,
-        req: ExecuteResearchReq,
-        delivery: Option<Delivery>,
-        resolve: impl FnOnce() -> Option<String> + Send + 'static,
-        renew: impl FnOnce() -> Option<String> + Send + 'static,
-    ) -> io::Result<LocalResearchRun> {
+    pub async fn execute(&self, who: &str, req: ExecuteResearchReq) -> io::Result<LocalResearchRun> {
         let benchmark = req.benchmark.trim().to_string();
         let command = req.command.trim().to_string();
         if benchmark.is_empty() || command.is_empty() {
@@ -2150,22 +1854,6 @@ impl Research {
             ));
         }
 
-        // Request parameters may never relax the daemon's execution or egress policy.
-        if req.sync_cloud {
-            validate_sync_destination(req.cloud_api.as_deref(), &self.cloud_api)?;
-            if let Some(key) = &delivery {
-                if let Some((mut run, bytes)) = self.saved_delivery(key)? {
-                    if !run.cloud_synced {
-                        let _active_guard = self.hold_active_guard();
-                        self.upload_measurement(&mut run, bytes, req.project, resolve, renew).await?;
-                        self.save_run(&run)?;
-                    }
-                    self.ledger.record(who, "research.redelivery",
-                        &format!("{} synced={}", run.id, run.cloud_synced));
-                    return Ok(run);
-                }
-            }
-        }
         let run_id = req
             .id
             .as_deref()
@@ -2197,9 +1885,7 @@ impl Research {
         };
         let request = request_digest(&req, &benchmark, &command);
         if let Some(prior) = self.get_run(&run_id)? {
-            return self
-                .replayed(who, &req, prior, &request, &sandbox_kind, resolve, renew)
-                .await;
+            return self.replayed(who, prior, &request, &sandbox_kind);
         }
         let _active_guard = self.hold_active_guard();
 
@@ -2226,7 +1912,6 @@ impl Research {
         let mut record = LocalResearchRun {
             owner: who.to_string(),
             request,
-            scientist: req.scientist.clone(),
             job_result: None,
             id: run_id.clone(),
             hypothesis_id: req.hypothesis_id.clone(),
@@ -2247,17 +1932,13 @@ impl Research {
             started_at: rfc3339_utc(started_ts),
             ended_at: None,
             duration_ms: 0,
-            measures: Vec::new(),
             artifacts: Vec::new(),
-            cloud_synced: false,
             error: None,
         };
         // Of concurrent requests for one id, one reserves it and the rest are answered as
         // retries of that run.
         if let Some(prior) = self.reserve_run(&record)? {
-            return self
-                .replayed(who, &req, prior, &record.request, &sandbox_kind, resolve, renew)
-                .await;
+            return self.replayed(who, prior, &record.request, &sandbox_kind);
         }
         // From here the row says `running`. If this call is cancelled or returns early,
         // the guard saves it as interrupted, so the id is not wedged.
@@ -2278,7 +1959,6 @@ impl Research {
         let duration_ms = t0.elapsed().as_millis() as u64;
         let ended_str = rfc3339_utc(now_secs());
 
-        let mut uploaded_blobs: Vec<(ArtifactDigest, Vec<u8>)> = Vec::new();
         match exec_outcome {
             Ok((code, stdout, stderr, actual_sandbox)) => {
                 record.sandbox = actual_sandbox;
@@ -2307,30 +1987,18 @@ impl Research {
                     sha256: log_sha,
                     bytes: log_bytes.len(),
                 };
-                record.artifacts.push(log_art.clone());
-                uploaded_blobs.push((log_art, log_bytes));
+                record.artifacts.push(log_art);
 
                 // Hash declared output artifacts inside the workspace.
                 for rel in &req.artifact_paths {
-                    if let Some((art, bytes)) = hash_workspace_artifact(&workspace, rel) {
-                        record.artifacts.push(art.clone());
-                        uploaded_blobs.push((art, bytes));
+                    if let Some((art, _)) = hash_workspace_artifact(&workspace, rel) {
+                        record.artifacts.push(art);
                     }
                 }
 
-                let (mut parsed_measures, parsed_answered) = parse_stdout_measures(&stdout);
-                parsed_measures.push(MeasureEntry {
-                    category: "all".to_string(),
-                    metric: "duration_ms".to_string(),
-                    value: duration_ms as f64,
-                    lo: None,
-                    hi: None,
-                });
-                record.measures = parsed_measures;
-
                 if code == 0 {
                     record.status = "complete".to_string();
-                    record.answered = parsed_answered.unwrap_or(record.questions);
+                    record.answered = record.questions;
                     record.completion = if record.answered >= record.questions {
                         "complete".to_string()
                     } else {
@@ -2338,7 +2006,7 @@ impl Research {
                     };
                 } else {
                     record.status = "faulted".to_string();
-                    record.answered = parsed_answered.unwrap_or(0);
+                    record.answered = 0;
                     record.completion = "partial".to_string();
                     record.error = Some(format!("command exited with status {code}"));
                 }
@@ -2352,66 +2020,14 @@ impl Research {
             }
         }
 
-        if req.sync_cloud {
-            // The bytes to upload are saved with the finished run before any network I/O, so
-            // a lost upload is sent once, later, from what was measured.
-            if !uploaded_blobs.is_empty() {
-                match &delivery {
-                    Some(key) if record.status == "complete" => {
-                        self.stage_delivery(key, &record, &uploaded_blobs)?
-                    }
-                    _ => self.stage(&record, &uploaded_blobs)?,
-                }
-            }
-            self.upload_measurement(&mut record, uploaded_blobs, req.project, resolve, renew).await?;
-        }
-
         self.save_run(&record)?;
         reserved.done = true;
         self.ledger.record(
             who,
             "research.finish",
-            &format!("{} status={} synced={}", record.id, record.status, record.cloud_synced),
+            &format!("{} status={}", record.id, record.status),
         );
         Ok(record)
-    }
-
-    async fn upload_measurement(
-        &self,
-        record: &mut LocalResearchRun,
-        uploaded_blobs: Vec<(ArtifactDigest, Vec<u8>)>,
-        proj: Option<String>,
-        resolve: impl FnOnce() -> Option<String> + Send + 'static,
-        renew: impl FnOnce() -> Option<String> + Send + 'static,
-    ) -> io::Result<()> {
-        let bearer = tokio::task::spawn_blocking(resolve).await.ok().flatten();
-        if let Some(tok) = bearer {
-            let api = self.cloud_api.clone();
-            let run_clone = record.clone();
-            let sync_res = tokio::task::spawn_blocking(move || {
-                sync_to_cloud(&api, &tok, proj.as_deref(), &run_clone, &uploaded_blobs, renew)
-            })
-            .await
-            .map_err(io::Error::other)?;
-            match sync_res {
-                Ok(()) => record.cloud_synced = true,
-                Err(e) => {
-                    let prev = record.error.take().unwrap_or_default();
-                    record.error = Some(if prev.is_empty() {
-                        format!("cloud sync failed: {e}")
-                    } else {
-                        format!("{prev}; cloud sync failed: {e}")
-                    });
-                }
-            }
-        } else {
-            let error = record.error.get_or_insert_with(String::new);
-            if !error.is_empty() {
-                error.push_str(". ");
-            }
-            error.push_str("cloud sync failed: no matching credential available");
-        }
-        Ok(())
     }
 
     async fn handle(&self, who: &str, req: Request) -> Response {
@@ -2442,8 +2058,7 @@ impl Research {
                         Ok(r) => r,
                         Err(e) => return Response::error(400, &format!("invalid JSON body: {e}")),
                     };
-                    let bearer = req.bearer().map(str::to_owned);
-                    match self.execute(who, exec_req, bearer).await {
+                    match self.execute(who, exec_req).await {
                         Ok(run) => Response::json(200, &json!(run)),
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                             Response::error(409, &e.to_string())
@@ -2503,18 +2118,6 @@ async fn detect_git_head(workspace: &Path) -> String {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         _ => String::new(),
     }
-}
-
-fn validate_sync_destination(requested: Option<&str>, approved: &str) -> io::Result<()> {
-    if let Some(target) = requested {
-        if target.trim_end_matches('/') != approved.trim_end_matches('/') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "research sync destination is not approved by the daemon",
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn select_research_runtime(
@@ -2762,329 +2365,9 @@ fn explicit_job_result(stdout: &[u8]) -> Option<Value> {
     result.is_object().then_some(result)
 }
 
-fn parse_stdout_measures(stdout: &[u8]) -> (Vec<MeasureEntry>, Option<i64>) {
-    let text = String::from_utf8_lossy(stdout);
-    let mut measures = Vec::new();
-    let mut answered = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let json_part = if let Some(rest) = trimmed.strip_prefix("HANZO_MEASURES:") {
-            rest.trim()
-        } else if trimmed.starts_with('{') && trimmed.ends_with('}') {
-            trimmed
-        } else {
-            continue;
-        };
-        if let Ok(arr) = serde_json::from_str::<Vec<MeasureEntry>>(json_part) {
-            measures.extend(arr);
-        } else if let Ok(obj) = serde_json::from_str::<Value>(json_part) {
-            if let Some(m_arr) = obj.get("measures") {
-                if let Ok(parsed) = serde_json::from_value::<Vec<MeasureEntry>>(m_arr.clone()) {
-                    measures.extend(parsed);
-                }
-            }
-            if let Some(a) = obj.get("answered").and_then(Value::as_i64) {
-                answered = Some(a);
-            }
-        }
-    }
-    (measures, answered)
-}
-
-// A lost upload response is ambiguous. Reconcile the exact object in the
-// same project without replaying the run or accepting an HTTP error as proof.
-fn research_receipt(resp: ureq::Response) -> Result<Value, String> {
-    use std::io::Read;
-    if !(200..300).contains(&resp.status()) {
-        return Err(format!("unexpected HTTP {}", resp.status()));
-    }
-    let mut data = Vec::new();
-    resp.into_reader()
-        .take(65537)
-        .read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
-    if data.len() > 65536 {
-        return Err("oversized research receipt".into());
-    }
-    serde_json::from_slice(&data).map_err(|e| format!("invalid research receipt: {e}"))
-}
-
-fn check_artifact_receipt(reply: &Value, digest: &str) -> Result<(), String> {
-    let address = format!("sha256:{digest}");
-    if reply["sha256"].as_str() != Some(digest)
-        || reply["ref"].as_str() != Some(&address)
-        || reply.get("content_sha256").is_some_and(|v| v.as_str() != Some(digest))
-    {
-        return Err("artifact acknowledgement does not match local bytes".into());
-    }
-    Ok(())
-}
-
-fn reconcile_artifact(
-    agent: &ureq::Agent,
-    cloud_api: &str,
-    auth: &str,
-    project: Option<&str>,
-    bytes: &[u8],
-) -> Result<(), String> {
-    use std::io::Read;
-    let digest = sha256_hex(bytes);
-    let mut req = agent
-        .get(&format!("{cloud_api}/v1/research/artifacts/{digest}"))
-        .timeout(Duration::from_secs(10))
-        .set("Authorization", auth);
-    if let Some(project) = project {
-        req = req.set("X-Project-Id", project);
-    }
-    let resp = req.call().map_err(|e| format!("artifact readback: {e}"))?;
-    if resp.status() != 200 {
-        return Err(format!("unexpected readback HTTP {}", resp.status()));
-    }
-    let mut reader = resp.into_reader().take(bytes.len() as u64 + 1);
-    let mut matched = 0;
-    let mut chunk = [0_u8; 8192];
-    loop {
-        let n = reader.read(&mut chunk).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        if bytes.get(matched..matched + n) != Some(&chunk[..n]) {
-            return Err("artifact readback differs".into());
-        }
-        matched += n;
-    }
-    if matched != bytes.len() {
-        return Err("truncated artifact readback".into());
-    }
-    Ok(())
-}
-
-fn sync_to_cloud(
-    cloud_api: &str,
-    bearer: &str,
-    project: Option<&str>,
-    run: &LocalResearchRun,
-    blobs: &[(ArtifactDigest, Vec<u8>)],
-    renew: impl FnOnce() -> Option<String>,
-) -> Result<(), String> {
-    let mut upload = upload::Upload::new(bearer, renew);
-    // Do not follow redirects carrying research data or authorization.
-    let agent = ureq::AgentBuilder::new().redirects(0).build();
-    let mut uploaded = std::collections::BTreeSet::new();
-    for (art, bytes) in blobs {
-        // execution.log and an explicit report often have identical content.
-        // Preserve both local paths and transfer each evidence blob once.
-        if !uploaded.insert((&art.kind, &art.sha256)) {
-            continue;
-        }
-        let payload = json!({
-            "kind": art.kind,
-            "run_id": run.id,
-            "sha256": art.sha256,
-            "git_sha": run.commit_sha,
-            "content": base64::engine::general_purpose::STANDARD.encode(bytes),
-        });
-        let mut req = agent.post(&format!("{cloud_api}/v1/research/artifacts"))
-            .timeout(Duration::from_secs(15))
-            .set("Content-Type", "application/json");
-        if let Some(p) = project {
-            req = req.set("X-Project-Id", p);
-        }
-        match upload.post(req, &payload.to_string()) {
-            Ok(resp) => check_artifact_receipt(&research_receipt(resp)?, &art.sha256)?,
-            Err(ureq::Error::Transport(err)) => {
-                reconcile_artifact(&agent, cloud_api, &upload.header(), project, bytes)
-                    .map_err(|e| format!("artifact {}: {err}, {e}", art.path))?;
-            }
-            Err(err) => return Err(format!("artifact {}: {err}", art.path)),
-        }
-    }
-
-    let mut notes = format!("sandbox={}", run.sandbox);
-    if let Some(h) = &run.hypothesis_id {
-        notes.push_str(&format!(" hypothesis_id={h}"));
-    }
-    if let Some(c) = &run.candidate_id {
-        notes.push_str(&format!(" candidate_id={c}"));
-    }
-    if let Some(s) = &run.study_id {
-        notes.push_str(&format!(" study_id={s}"));
-    }
-    let facts_digest = run
-        .artifacts
-        .first()
-        .map(|a| a.r#ref.clone())
-        .unwrap_or_default();
-
-    let mut run_entry = json!({
-        "id": run.id,
-        "benchmark": run.benchmark,
-        "split": run.split,
-        "system": run.system,
-        "commit": run.commit_sha,
-        "questions": run.questions,
-        "answered": run.answered,
-        "when": run.started_at,
-        "ended": run.ended_at.clone().unwrap_or_default(),
-        "facts_digest": facts_digest,
-        "evidence_refs": run.artifacts.iter().map(|a| &a.r#ref).collect::<Vec<_>>(),
-        "visibility": "private",
-        "publishable": false,
-        "trainable": false,
-        "completion": run.completion,
-        "measures": run.measures,
-        "notes": notes,
-    });
-    if let Some(by) = &run.scientist {
-        run_receipt::attach_scientist(&mut run_entry, by);
-    }
-    // The cloud Run names these `candidate` and `study`; under those keys a run joins its
-    // study's improvement review and the candidate's promotion gate. The hypothesis has no
-    // field on a Run and travels in `notes`.
-    if let Some(c) = &run.candidate_id {
-        run_entry["candidate"] = json!(c);
-    }
-    if let Some(s) = &run.study_id {
-        run_entry["study"] = json!(s);
-    }
-    let run_payload = json!({ "runs": [run_entry] });
-    let mut req = agent.post(&format!("{cloud_api}/v1/research/runs"))
-        .timeout(Duration::from_secs(45))
-        .set("Content-Type", "application/json");
-    if let Some(p) = project {
-        req = req.set("X-Project-Id", p);
-    }
-    let result = upload.post(req, &run_payload.to_string());
-    let confirm = || run_receipt::read_back(
-        &agent, cloud_api, &upload.header(), project, &run_payload["runs"][0],
-    );
-    let response = match result {
-        Ok(response) => response,
-        Err(ureq::Error::Transport(err)) => {
-            return confirm().map_err(|e| format!("runs: {err}, {e}"));
-        }
-        Err(err) => return Err(format!("runs: {err}")),
-    };
-    let receipt = research_receipt(response)?;
-    match receipt["recorded"].as_u64() {
-        Some(1) => Ok(()),
-        Some(0) => confirm(),
-        _ => Err("runs: expected one recorded run".into()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    #[test]
-    fn lost_upload_reply_reconciles_before_submitting_a_single_run() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let api = format!("http://{}", server.local_addr().unwrap());
-        let raw = b"result\n";
-        let sha = sha256_hex(raw);
-        let reference = format!("sha256:{sha}");
-        let art = ArtifactDigest {
-            path: "result.txt".into(), kind: "report".into(), bytes: raw.len(),
-            sha256: sha.clone(), r#ref: reference.clone(),
-        };
-        let run: LocalResearchRun = serde_json::from_value(json!({
-            "id":"test001","benchmark":"demo","split":"test","system":"demo",
-            "workspace":".","command":"ignored","sandbox":"workspace","status":"complete",
-            "completion":"complete","questions":1,"answered":1,"commit_sha":"",
-            "started_at":"2026-01-01T00:00:00Z","duration_ms":1,"measures":[],
-            "artifacts":[art],"cloud_synced":false,
-        })).unwrap();
-        let t = std::thread::spawn(move || {
-            for i in 0..3 {
-                let (mut conn, _) = server.accept().unwrap();
-                conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                let mut request = BufReader::new(&conn);
-                let mut headers = String::new();
-                while !headers.ends_with("\r\n\r\n") {
-                    assert!(request.read_line(&mut headers).unwrap() > 0);
-                }
-                let size = headers.lines().find_map(|line| {
-                    let (k,v) = line.split_once(':')?;
-                    k.eq_ignore_ascii_case("Content-Length").then(|| v.trim().parse::<usize>().unwrap())
-                }).unwrap_or_default();
-                let mut data = vec![0_u8; size];
-                request.read_exact(&mut data).unwrap();
-                let response = match i {
-                    0 => {
-                        assert!(headers.starts_with("POST /v1/research/artifacts "));
-                        let payload: Value = serde_json::from_slice(&data).unwrap();
-                        assert_eq!(payload["sha256"], sha);
-                        // Store committed, but the reply never reached the worker.
-                        continue;
-                    }
-                    1 => {
-                        assert!(headers.starts_with(&format!("GET /v1/research/artifacts/{sha} ")));
-                        raw.as_slice()
-                    }
-                    _ => {
-                        assert!(headers.starts_with("POST /v1/research/runs "));
-                        let payload: Value = serde_json::from_slice(&data).unwrap();
-                        assert_eq!(payload["runs"][0]["evidence_refs"][0], reference);
-                        br#"{"recorded":1}"#.as_slice()
-                    }
-                };
-                write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).unwrap();
-                conn.write_all(response).unwrap();
-            }
-        });
-        sync_to_cloud(&api, "local-test", Some("trial"), &run, &[(art, raw.to_vec())], || None).unwrap();
-        t.join().unwrap();
-    }
-
-    #[test]
-    fn cloud_acknowledgement_binds_both_hash_fields() {
-        let hash = sha256_hex(b"sample");
-        let mut receipt = json!({"sha256":hash, "ref":format!("sha256:{hash}")});
-        assert!(check_artifact_receipt(&receipt, &hash).is_ok());
-        assert!(check_artifact_receipt(&json!({"ok":true}), &hash).is_err());
-        receipt["ref"] = json!("file:///untrusted");
-        assert!(check_artifact_receipt(&receipt, &hash).is_err());
-        receipt["ref"] = json!(format!("sha256:{hash}"));
-        receipt["content_sha256"] = json!("wrong");
-        assert!(check_artifact_receipt(&receipt, &hash).is_err());
-    }
-
-    #[test]
-    fn cloud_reconciliation_matches_only_the_scoped_original() {
-        use std::io::{BufRead, BufReader, Write};
-        for (status, body, ok) in [
-            (200, "abcdef", true),
-            (200, "abcde", false),
-            (200, "abcdefg", false),
-            (200, "abcxef", false),
-            (404, "abcdef", false),
-            (302, "abcdef", false),
-        ] {
-            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let api = format!("http://{}", server.local_addr().unwrap());
-            let t = std::thread::spawn(move || {
-                let (mut conn, _) = server.accept().unwrap();
-                let mut request = BufReader::new(&conn);
-                let mut headers = String::new();
-                while !headers.ends_with("\r\n\r\n") {
-                    assert!(request.read_line(&mut headers).unwrap() > 0);
-                }
-                let h = headers.to_lowercase();
-                assert!(h.starts_with(&format!("get /v1/research/artifacts/{} ", sha256_hex(b"abcdef"))));
-                assert!(h.contains("\r\nx-project-id: trial\r\n"));
-                assert!(h.contains("\r\nauthorization: bearer local-test\r\n"));
-                write!(conn, "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            });
-            let agent = ureq::AgentBuilder::new().redirects(0).build();
-            let result = reconcile_artifact(&agent, &api, "Bearer local-test", Some("trial"), b"abcdef");
-            t.join().unwrap();
-            assert_eq!(result.is_ok(), ok, "status={status} response={body}");
-        }
-    }
 
     #[test]
     fn research_run_ids_cannot_escape_workspace_paths() {
@@ -3161,14 +2444,6 @@ mod tests {
     }
 
     #[test]
-    fn research_sync_destination_is_not_request_controlled() {
-        assert!(validate_sync_destination(None, DEFAULT_CLOUD_API).is_ok());
-        assert!(validate_sync_destination(Some("https://api.hanzo.ai/"), DEFAULT_CLOUD_API).is_ok());
-        assert!(validate_sync_destination(Some("https://api.hanzo.ai.attacker.invalid"), DEFAULT_CLOUD_API).is_err());
-        assert!(validate_sync_destination(Some("http://127.0.0.1:9000"), DEFAULT_CLOUD_API).is_err());
-    }
-
-    #[test]
     fn job_receipts_are_explicit_and_bounded() {
         assert_eq!(explicit_job_result(b"unrelated log"), None);
         assert_eq!(explicit_job_result(b"HANZO_RESULT:[]"), None);
@@ -3188,152 +2463,19 @@ mod tests {
         assert!(!dir.path().join("host-executed").exists());
     }
 
-    pub(super) async fn test_upload_server(deny_first: bool) -> (
-        std::net::SocketAddr, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>
-    ) {
-        // Start a mock Cloud /v1/research HTTP server capturing artifact & run uploads.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let received = Arc::new(Mutex::new(Vec::<String>::new()));
-        let rec_clone = received.clone();
-        let srv = tokio::spawn(async move {
-            for n in 0..(3 + usize::from(deny_first)) {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let head_end = loop {
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos + 4;
-                    }
-                    let n = sock.read(&mut chunk).await.unwrap();
-                    if n == 0 {
-                        break buf.len();
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                };
-                let head_text = String::from_utf8_lossy(&buf[..head_end]).to_string();
-                let first_line = head_text.lines().next().unwrap_or("").to_string();
-                let content_len: usize = head_text
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                while buf.len() < head_end + content_len {
-                    let n = sock.read(&mut chunk).await.unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                let payload: Value = serde_json::from_slice(&buf[head_end..head_end + content_len]).unwrap();
-                if deny_first && n == 0 {
-                    assert!(first_line.starts_with("POST /v1/research/artifacts "));
-                    sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
-                    let _ = sock.shutdown().await;
-                    continue;
-                }
-                let reply = if first_line.starts_with("POST /v1/research/artifacts ") {
-                    let sha = payload["sha256"].as_str().unwrap();
-                    json!({"sha256":sha,"ref":format!("sha256:{sha}")})
-                } else {
-                    let run = &payload["runs"][0];
-                    assert_eq!(run["evidence_refs"].as_array().unwrap().len(), 2);
-                    assert_eq!(run["facts_digest"], run["evidence_refs"][0]);
-                    assert_eq!(run["visibility"], "private");
-                    assert_eq!(run["completion"], "complete");
-                    json!({"recorded":1})
-                }.to_string();
-                rec_clone.lock().unwrap().push(first_line);
-                sock.write_all(format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                    reply.len()
-                ).as_bytes()).await.unwrap();
-                let _ = sock.shutdown().await;
-            }
-        });
-
-        (addr, received, srv)
-    }
-
     #[tokio::test]
-    async fn expired_upload_can_finish_without_executing_another_trial() {
-        check_expired_upload(false).await;
-    }
-
-    #[tokio::test]
-    async fn same_lease_renewal_delivers_in_the_original_attempt() {
-        check_expired_upload(true).await;
-    }
-
-    async fn check_expired_upload(renew: bool) {
-        let (addr, received, server) = test_upload_server(true).await;
-        let api = format!("http://{addr}");
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
-        let mut device = Research::with_db_path(dir.path().join("runs.sqlite"), ledger);
-        device.allow_workspace = true;
-        device.cloud_api = api.clone();
-        let req = |id: &str| serde_json::from_value(json!({
-            "id":id, "workspace":dir.path(), "sandbox":"workspace", "sync_cloud":true,
-            "benchmark":"test", "command":"printf x >> once && printf result", "artifact_paths":["once"]
-        })).unwrap();
-        let key = || Delivery::new("w","r","device",&api,&json!({"command":"measure"}),"test").unwrap();
-        let done = if renew {
-            use base64::Engine as _;
-            let fixture = |exp: u32| {
-                let payload = json!({"sub":"worker", "org":"test", "exp":exp});
-                let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
-                format!("fixture.{body}.local")
-            };
-            device.execute_with_renewal(
-                "tasks-worker", req("first"), Some(key()),
-                move || Some(fixture(1)), move || Some(fixture(u32::MAX))
-            ).await.unwrap()
-        } else {
-            let first = device.execute_with_sync_bearer(
-                "tasks-worker", req("first"), Some(key()), || Some("test".into())
-            ).await.unwrap();
-            assert!(first.error.as_deref().unwrap().contains("401"));
-            assert!(!first.cloud_synced);
-            let retried = device.execute_with_sync_bearer(
-                "tasks-worker", req("second"), Some(key()), || Some("test".into())
-            ).await.unwrap();
-            assert_eq!(first.id, retried.id);
-            assert_eq!(first.artifacts, retried.artifacts);
-            retried
-        };
-        assert!(done.cloud_synced, "{:?}", done.error);
-        assert!(done.error.is_none());
-        assert_eq!(std::fs::read(dir.path().join("once")).unwrap(), b"x");
-        server.await.unwrap();
-        assert_eq!(received.lock().unwrap().len(), 3);
-        let (saved, pending) = device.saved_delivery(&key()).unwrap().unwrap();
-        assert!(saved.cloud_synced);
-        assert_eq!(saved.id, done.id);
-        assert!(pending.is_empty());
-    }
-
-    #[tokio::test]
-    async fn durable_execution_hashes_artifacts_enforces_budget_and_syncs_cloud() {
+    async fn durable_execution_hashes_artifacts_enforces_budget_and_files_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("runs.sqlite");
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
         let mut research = Research::with_db_path(db.clone(), ledger.clone());
         research.allow_workspace = true;
 
-        let (addr, received, srv) = test_upload_server(false).await;
-        research.cloud_api = format!("http://{addr}");
-
         let ws = dir.path().join("ws1");
         let run = research
             .execute(
                 "alice",
                 ExecuteResearchReq {
-                    scientist: None,
                     id: Some("exp-do-001".into()),
                     hypothesis_id: Some("sha256:hyp123".into()),
                     candidate_id: Some("sha256:cand456".into()),
@@ -3347,37 +2489,27 @@ mod tests {
                     max_compute_seconds: Some(15),
                     questions: Some(50),
                     sandbox: Some("workspace".into()),
-                    cloud_api: Some(format!("http://{addr}")),
-                    project: Some("do-lab".into()),
-                    sync_cloud: true,
                     owner_host: false,
                 },
-                Some("test-bearer-token".into()),
             )
             .await
             .unwrap();
 
-        srv.await.unwrap();
-
         assert_eq!(run.status, "complete");
         assert_eq!(run.completion, "complete");
         assert_eq!(run.answered, 50);
-        assert!(run.cloud_synced, "expected cloud sync to succeed: {:?}", run.error);
         assert_eq!(run.artifacts.len(), 2);
         assert!(run.artifacts.iter().any(|a| a.path == "out.txt" && a.r#ref.starts_with("sha256:")));
-        assert!(run.measures.iter().any(|m| m.metric == "pass@1" && (m.value - 0.84).abs() < 1e-9));
-
-        let hits = received.lock().unwrap().clone();
-        assert_eq!(hits.len(), 3);
-        assert!(hits[0].starts_with("POST /v1/research/artifacts "));
-        assert!(hits[2].starts_with("POST /v1/research/runs "));
+        // A score the command prints is not read: the record holds no measure, and nothing
+        // says the run was filed anywhere.
+        let record = serde_json::to_value(&run).unwrap();
+        assert!(record.get("measures").is_none() && record.get("cloud_synced").is_none(), "{record}");
 
         // Re-open Research on the same SQLite file to prove restart durability!
         let mut reopened = Research::with_db_path(db, ledger.clone());
         reopened.allow_workspace = true;
         let persisted = reopened.get_run("exp-do-001").unwrap().expect("persisted across restart");
         assert_eq!(persisted.artifacts, run.artifacts);
-        assert!(persisted.cloud_synced);
 
         let duplicate = reopened.execute(
             "alice",
@@ -3385,7 +2517,6 @@ mod tests {
                 id: Some("exp-do-001".into()),
                 hypothesis_id: None,
                 candidate_id: None,
-                scientist: None,
                 study_id: None,
                 benchmark: "duplicate".into(),
                 split: "test".into(),
@@ -3396,12 +2527,8 @@ mod tests {
                 max_compute_seconds: Some(1),
                 questions: Some(1),
                 sandbox: Some("workspace".into()),
-                cloud_api: None,
-                project: None,
-                sync_cloud: false,
-                    owner_host: false,
+                owner_host: false,
             },
-            None,
         ).await;
         assert!(matches!(duplicate, Err(ref e) if e.kind() == io::ErrorKind::AlreadyExists));
         assert!(!ws.join("duplicate.txt").exists());
@@ -3412,7 +2539,6 @@ mod tests {
             .execute(
                 "alice",
                 ExecuteResearchReq {
-                    scientist: None,
                     id: Some("exp-timeout".into()),
                     hypothesis_id: None,
                     candidate_id: None,
@@ -3426,12 +2552,8 @@ mod tests {
                     max_compute_seconds: Some(1),
                     questions: Some(10),
                     sandbox: Some("workspace".into()),
-                    cloud_api: None,
-                    project: None,
-                    sync_cloud: false,
                     owner_host: false,
                 },
-                None,
             )
             .await
             .unwrap();
@@ -3770,36 +2892,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bench_runs_native_mcp_and_enforces_opt_in_plus_cloud_flag_for_hanzo_gen() {
+    async fn bench_enforces_opt_in_plus_cloud_flag_for_hanzo_gen_and_files_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
         let policy_path = dir.path().join("hanzod-share-policy.json");
         let research = Research::with_paths(dir.path().join("runs.sqlite"), policy_path, ledger);
 
-        // 1. Mock `hanzo-mcp` executable writing a valid JSON report and dry-run Science receipt.
-        let mock_mcp = dir.path().join("mock-hanzo-mcp.sh");
-        std::fs::write(
-            &mock_mcp,
-            r#"#!/bin/sh
-OUT=""
-DRY=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --out) OUT="$2"; shift 2 ;;
-    --dry-run) DRY="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-printf '{"benchmark_id":"hanzo.mcp.ablation.1to19","pareto_winner":"T1","scrub_verified":true,"tiers":[]}\n' > "$OUT"
-if [ -n "$DRY" ]; then
-  printf '{"benchmark_id":"hanzo.mcp.ablation.1to19","report_sha256":"abc123","endpoints":{"runs":"https://api.hanzo.ai/v1/research/runs"}}\n' > "$DRY"
-fi
-echo "bench ok"
-"#,
-        )
-        .unwrap();
-
-        // 2. Mock `hanzo-gen` executable asserting --backend, --cloud, --model, --no-link args.
+        // Mock `hanzo-gen` executable asserting --backend, --cloud, --model, --no-link args.
         let mock_gen = dir.path().join("mock-hanzo-gen.sh");
         let args_log = dir.path().join("gen-args.txt");
         std::fs::write(
@@ -3814,42 +2913,22 @@ echo "bench ok"
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&mock_mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::set_permissions(&mock_gen, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        // Default `hanzo-mcp` bench succeeds with dry-run Science receipt (policy is default-off).
-        let mcp_resp = research
-            .execute_bench_with_bins(
-                "alice",
-                BenchResearchReq {
-                    tiers: Some("T1".into()),
-                    model: Some("zen7-native-baseline".into()),
-                    pool: Some("open-research".into()),
-                    ..BenchResearchReq::default()
-                },
-                Some(mock_mcp),
-                None,
-            )
-            .await;
-        assert_eq!(mcp_resp.status, 200);
-        let mcp_doc: Value = serde_json::from_slice(&mcp_resp.body).unwrap();
-        assert_eq!(mcp_doc["ok"], true);
-        assert_eq!(mcp_doc["harness"], "hanzo-mcp");
-        assert_eq!(mcp_doc["submitted"], false);
-        assert_eq!(mcp_doc["report"]["benchmark_id"], "hanzo.mcp.ablation.1to19");
-        assert_eq!(mcp_doc["science_receipt"]["mode"], "dry_run");
-        assert_eq!(mcp_doc["science_receipt"]["report_sha256"], "abc123");
+        // A run names its harness: there is no default, and no bench runs without one.
+        let none = research.execute_bench_with_bin("alice", BenchResearchReq::default(), None).await;
+        assert_eq!(none.status, 400);
+        assert_eq!(serde_json::from_slice::<Value>(&none.body).unwrap()["code"], "INVALID_HARNESS");
 
         // Third-party harness `claude` must be refused with 403 HARNESS_NOT_OPTED_IN before opt-in.
         let denied = research
-            .execute_bench_with_bins(
+            .execute_bench_with_bin(
                 "alice",
                 BenchResearchReq {
                     harness: Some("claude".into()),
                     ..BenchResearchReq::default()
                 },
-                None,
                 Some(mock_gen.clone()),
             )
             .await;
@@ -3875,14 +2954,13 @@ echo "bench ok"
 
         // Now `claude` runs via `hanzo-gen --backend claude --cloud --model enso-auto --no-link "<task>"`.
         let gen_resp = research
-            .execute_bench_with_bins(
+            .execute_bench_with_bin(
                 "alice",
                 BenchResearchReq {
                     harness: Some("claude".into()),
                     task: Some("run smoke bench".into()),
                     ..BenchResearchReq::default()
                 },
-                None,
                 Some(mock_gen),
             )
             .await;
@@ -3892,6 +2970,7 @@ echo "bench ok"
         assert_eq!(gen_doc["backend"], "claude");
         assert_eq!(gen_doc["credential_mode"], "hanzo_cloud_metered");
         assert_eq!(gen_doc["model"], "enso-auto");
+        assert!(gen_doc.get("science_receipt").is_none() && gen_doc.get("submitted").is_none(), "{gen_doc}");
 
         let recorded_args: Vec<String> = std::fs::read_to_string(&args_log)
             .unwrap()
@@ -4441,12 +3520,11 @@ echo "bench ok"
             p
         };
 
-        // Validation errors on tiers, pool, model, science_url, harness, unsupported gen backend.
+        // Validation errors on tiers, pool, harness, unsupported gen backend.
         let r = research
-            .execute_bench_with_bins(
+            .execute_bench_with_bin(
                 "alice",
                 BenchResearchReq { tiers: Some("T1;rm -rf".into()), ..Default::default() },
-                None,
                 None,
             )
             .await;
@@ -4454,132 +3532,20 @@ echo "bench ok"
         assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "INVALID_TIERS");
 
         let r = research
-            .execute_bench_with_bins(
+            .execute_bench_with_bin(
                 "alice",
                 BenchResearchReq { pool: Some("bad-pool".into()), ..Default::default() },
-                None,
                 None,
             )
             .await;
         assert_eq!(r.status, 400);
         assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "INVALID_POOL");
 
-        let r = research
-            .execute_bench_with_bins(
-                "alice",
-                BenchResearchReq { model: Some("bad model!".into()), ..Default::default() },
-                None,
-                None,
-            )
-            .await;
-        assert_eq!(r.status, 400);
-        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "INVALID_MODEL");
-
-        let dummy_mcp = make_exe("dummy-mcp.sh", "#!/bin/sh\nexit 0\n");
-        let r = research
-            .execute_bench_with_bins(
-                "alice",
-                BenchResearchReq {
-                    science_url: Some("http://evil.example".into()),
-                    ..Default::default()
-                },
-                Some(dummy_mcp.clone()),
-                None,
-            )
-            .await;
-        assert_eq!(r.status, 400);
-        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "INVALID_SCIENCE_URL");
-
-        // Missing report + scrubbed stderr secret.
-        let fail_no_report = make_exe(
-            "fail-no-report.sh",
-            "#!/bin/sh\necho 'fatal auth sk-ant-api03-supersecretvalue987654321' >&2\nexit 3\n",
-        );
-        let r = research
-            .execute_bench_with_bins("alice", BenchResearchReq::default(), Some(fail_no_report), None)
-            .await;
-        assert_eq!(r.status, 502);
-        let doc: Value = serde_json::from_slice(&r.body).unwrap();
-        assert_eq!(doc["code"], "BENCH_REPORT_MISSING");
-        assert!(!doc["message"].as_str().unwrap().contains("sk-ant-api03"));
-        assert!(doc["message"].as_str().unwrap().contains("[REDACTED]"));
-
-        // Invalid JSON report.
-        let bad_report = make_exe(
-            "bad-report.sh",
-            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in --out) OUT=\"$2\"; shift 2;; *) shift;; esac; done\nprintf '{not-json' > \"$OUT\"\n",
-        );
-        let r = research
-            .execute_bench_with_bins("alice", BenchResearchReq::default(), Some(bad_report), None)
-            .await;
-        assert_eq!(r.status, 502);
-        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "BENCH_REPORT_INVALID");
-
-        // Spawn failure (nonexistent binary path).
-        let r = research
-            .execute_bench_with_bins(
-                "alice",
-                BenchResearchReq::default(),
-                Some(dir.path().join("missing-mcp-bin")),
-                None,
-            )
-            .await;
-        assert_eq!(r.status, 500);
-        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "BENCH_SPAWN_FAILED");
-
-        // Timeout handling on hanzo-mcp (1s).
-        let slow_mcp = make_exe("slow-mcp.sh", "#!/bin/sh\nsleep 5\n");
-        let r = research
-            .execute_bench_with_bins(
-                "alice",
-                BenchResearchReq { timeout_seconds: Some(1), ..Default::default() },
-                Some(slow_mcp),
-                None,
-            )
-            .await;
-        assert_eq!(r.status, 504);
-        assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "BENCH_TIMEOUT");
-
-        // Explicit submit=true + dry_run=true fallback endpoints + secret scrubbing in stdout summary.
-        let submit_mcp = make_exe(
-            "submit-mcp.sh",
-            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in --out) OUT=\"$2\"; shift 2;; *) shift;; esac; done\nprintf '{\"benchmark_id\":\"hanzo.mcp.ablation.1to19\"}\n' > \"$OUT\"\necho 'submitted Bearer tok_secret_abc123456789'\n",
-        );
-        let r_submit = research
-            .execute_bench_with_bins(
-                "alice",
-                BenchResearchReq { submit: Some(true), ..Default::default() },
-                Some(submit_mcp.clone()),
-                None,
-            )
-            .await;
-        assert_eq!(r_submit.status, 200);
-        let s_doc: Value = serde_json::from_slice(&r_submit.body).unwrap();
-        assert_eq!(s_doc["submitted"], true);
-        assert_eq!(s_doc["science_receipt"]["mode"], "submitted");
-        assert!(!s_doc["science_receipt"]["summary"].as_str().unwrap().contains("tok_secret_abc123456789"));
-        assert!(s_doc["science_receipt"]["summary"].as_str().unwrap().contains("[REDACTED]"));
-
-        // dry_run=true without dry file uses fallback endpoints.
-        let r_dry = research
-            .execute_bench_with_bins(
-                "alice",
-                BenchResearchReq { dry_run: true, ..Default::default() },
-                Some(submit_mcp),
-                None,
-            )
-            .await;
-        assert_eq!(r_dry.status, 200);
-        let d_doc: Value = serde_json::from_slice(&r_dry.body).unwrap();
-        assert_eq!(d_doc["science_receipt"]["mode"], "dry_run");
-        assert!(d_doc["science_receipt"]["endpoints"]["runs"].as_str().unwrap().ends_with("/v1/research/runs"));
-
         // Unsupported harness & unsupported gen backend (`aider`).
         let r = research
-            .execute_bench_with_bins(
+            .execute_bench_with_bin(
                 "alice",
                 BenchResearchReq { harness: Some("unknown-harness".into()), ..Default::default() },
-                None,
                 None,
             )
             .await;
@@ -4587,10 +3553,9 @@ echo "bench ok"
         assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap()["code"], "INVALID_HARNESS");
 
         let r = research
-            .execute_bench_with_bins(
+            .execute_bench_with_bin(
                 "alice",
                 BenchResearchReq { harness: Some("aider".into()), ..Default::default() },
-                None,
                 None,
             )
             .await;
@@ -4607,10 +3572,9 @@ echo "bench ok"
         )
         .unwrap();
         let r = research
-            .execute_bench_with_bins(
+            .execute_bench_with_bin(
                 "alice",
                 BenchResearchReq { harness: Some("claude".into()), ..Default::default() },
-                None,
                 None,
             )
             .await;
@@ -4642,14 +3606,13 @@ echo "bench ok"
             "#!/bin/sh\necho 'key=sk-proj-secret1234567890abcdef'\necho 'err ghp_secret1234567890abcdef' >&2\nexit 7\n",
         );
         let r = research
-            .execute_bench_with_bins(
+            .execute_bench_with_bin(
                 "alice",
                 BenchResearchReq {
                     harness: Some("claude".into()),
                     model: Some("bad model;".into()),
                     ..Default::default()
                 },
-                None,
                 Some(ok_gen.clone()),
             )
             .await;
@@ -4658,10 +3621,9 @@ echo "bench ok"
 
         // Failing exit code on opted-in harness handled cleanly (502, exit_code=7) + secret scrubbing + default task.
         let r = research
-            .execute_bench_with_bins(
+            .execute_bench_with_bin(
                 "alice",
                 BenchResearchReq { harness: Some("claude".into()), ..Default::default() },
-                None,
                 Some(ok_gen),
             )
             .await;
@@ -4677,10 +3639,9 @@ echo "bench ok"
 
         // Spawn failure and timeout on gen path.
         let r = research
-            .execute_bench_with_bins(
+            .execute_bench_with_bin(
                 "alice",
                 BenchResearchReq { harness: Some("claude".into()), ..Default::default() },
-                None,
                 Some(dir.path().join("missing-gen-bin")),
             )
             .await;
@@ -4689,14 +3650,13 @@ echo "bench ok"
 
         let slow_gen = make_exe("slow-gen.sh", "#!/bin/sh\nsleep 5\n");
         let r = research
-            .execute_bench_with_bins(
+            .execute_bench_with_bin(
                 "alice",
                 BenchResearchReq {
                     harness: Some("claude".into()),
                     timeout_seconds: Some(1),
                     ..Default::default()
                 },
-                None,
                 Some(slow_gen),
             )
             .await;
@@ -4719,13 +3679,12 @@ echo "bench ok"
     async fn research_subsystem_runs_crud_health_vm_fallback_and_artifact_guards() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
-        let mut research = Research::with_db_path_and_notify(
+        let research = Research::with_db_path_and_notify(
             dir.path().join("runs.sqlite"),
             ledger.clone(),
             Arc::new(Notify::new()),
         )
         .allow_workspace_for_test();
-        research.cloud_api = "http://127.0.0.1:1".into();
         // Exercise constructors & Subsystem trait lifecycle.
         let _r_default = Research::new(ledger.clone());
         assert_eq!(research.name(), "research");
@@ -4815,8 +3774,9 @@ echo "bench ok"
         assert_eq!(run.split, "test");
         assert_eq!(run.system, "hanzod-local");
         assert_eq!(run.status, "complete");
-        assert_eq!(run.completion, "partial");
-        assert_eq!(run.answered, 1);
+        // What the command prints about itself is not read: the run answered what it was asked.
+        assert_eq!(run.completion, "complete");
+        assert_eq!(run.answered, 5);
         assert!(run.artifacts.iter().any(|a| a.path == "plot.png" && a.kind == "snapshot"));
         assert!(!run.artifacts.iter().any(|a| a.path == "empty.txt"));
         assert!(!run.artifacts.iter().any(|a| a.path.contains("escape")));
@@ -4843,15 +3803,14 @@ echo "bench ok"
         };
         assert_eq!(unk_r.status, 404);
 
-        // execute_task with failing exit code, empty stdout, and unreachable cloud_api (appends cloud sync error).
+        // execute with failing exit code and empty stdout.
         let failed = research
-            .execute_task(
+            .execute(
                 "alice",
                 ExecuteResearchReq {
                     id: Some("exp-fail".into()),
                     hypothesis_id: None,
                     candidate_id: None,
-                    scientist: None,
                     study_id: None,
                     benchmark: "mini-bench".into(),
                     split: "test".into(),
@@ -4862,20 +3821,15 @@ echo "bench ok"
                     max_compute_seconds: Some(5),
                     questions: Some(2),
                     sandbox: Some("workspace".into()),
-                    cloud_api: Some("http://127.0.0.1:1".into()),
-                    project: None,
-                    sync_cloud: true,
                     owner_host: false,
                 },
-                Some("tok".into()),
             )
             .await
             .unwrap();
         assert_eq!(failed.status, "faulted");
         assert_eq!(failed.exit_code, Some(4));
-        assert!(!failed.cloud_synced);
-        let err = failed.error.unwrap_or_default();
-        assert!(err.contains("exited with status 4") && err.contains("cloud sync failed"));
+        assert_eq!(failed.answered, 0);
+        assert_eq!(failed.error.as_deref(), Some("command exited with status 4"));
 
         // Check the VM CLI contract, fail-closed exit 2, and timeout.
         let make_vm = |name: &str, body: &str| {

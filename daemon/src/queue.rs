@@ -26,7 +26,7 @@ const USAGE: &str = "usage:
   hanzod queue submit [--name N] [--target HOST] [--org ORG] [--class p1|p2|p3|p4] [--attempts N]
         [--backend NVFP4|CUDA|ROCM|METAL|VULKAN|CPU] [--cpus N] [--memory-gb N] [--disk-gb N]
         [--timeout SECS] [--model PATH] [--out DIR]
-        [--candidate ID] [--study ID] [--benchmark NAME] [--hypothesis ID] [--sync-cloud] -- COMMAND...
+        [--candidate ID] [--study ID] [--benchmark NAME] [--hypothesis ID] -- COMMAND...
   hanzod queue ls [--limit N]
   hanzod queue get ID
   hanzod queue cancel ID
@@ -90,7 +90,6 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
                 };
                 input[key] = json!(trimmed);
             }
-            "--sync-cloud" => input["sync_cloud"] = json!(true),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -572,7 +571,7 @@ mod tests {
     #[test]
     fn submit_binds_optional_research_receipt_fields() {
         let s = build(
-            &a("--name eval --target dgx --class p2 --memory-gb 16 --candidate cand-42 --study study-7 --benchmark arc-agi-2 --hypothesis hyp-9 --sync-cloud -- ./eval.sh"),
+            &a("--name eval --target dgx --class p2 --memory-gb 16 --candidate cand-42 --study study-7 --benchmark arc-agi-2 --hypothesis hyp-9 -- ./eval.sh"),
             99,
         )
         .unwrap();
@@ -581,14 +580,12 @@ mod tests {
         assert_eq!(s.input["study_id"], "study-7");
         assert_eq!(s.input["benchmark"], "arc-agi-2");
         assert_eq!(s.input["hypothesis_id"], "hyp-9");
-        assert_eq!(s.input["sync_cloud"], true);
 
         let plain = build(&a("--memory-gb 8 -- ./plain.sh"), 100).unwrap();
         assert!(plain.input.get("candidate_id").is_none());
         assert!(plain.input.get("study_id").is_none());
         assert!(plain.input.get("benchmark").is_none());
         assert!(plain.input.get("hypothesis_id").is_none());
-        assert!(plain.input.get("sync_cloud").is_none());
     }
 
     #[test]
