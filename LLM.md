@@ -102,6 +102,8 @@ Refusal is the interesting half. Every one of these has a test or a run.
 - A validator that is not in the committee it was handed.
 - `--rpc` and `--mesh` on one address.
 - A `--chain` that is not exactly 32 bytes of hexadecimal.
+- A TLS key exchange other than ML-KEM-1024 on the Quasar ZAP listener or the
+  cloud relay session. No hybrid group, and no setting turns one on.
 
 ## Bringing a network up
 

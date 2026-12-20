@@ -76,7 +76,7 @@ tokio-stream = { version = "0.1", features = ["sync", "net"] }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 bytes = "1"
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
-# The outbound WebTransport session to the cloud relay; aws-lc-rs carries the X25519MLKEM768 key exchange the edge pins.
+# The outbound WebTransport session to the cloud relay; aws-lc-rs carries its ML-KEM-1024 key exchange.
 wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs"] }
 # Authenticated TLS 1.3 mTLS transport (including Pure-PQ MLKEM1024 + ML-DSA-65 for Quasar ZAP).
 rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std"] }
