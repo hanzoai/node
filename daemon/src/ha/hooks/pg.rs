@@ -13,6 +13,11 @@ use tokio::process::Command;
 /// A synchronous standby that never exists: a commit waits for it forever.
 const FENCED_SYNC: &str = "FIRST 1 (hanzo_fenced)";
 
+/// What every SQL member pins its libpq to (the `OPENSSL_CONF` of the sql manifest):
+/// ML-KEM-1024 alone, the one group the server accepts. libpq offers OpenSSL's own list
+/// otherwise, which does not carry it, and a handshake the server cannot take ends there.
+const PQ_GROUPS: &str = "openssl_conf = tls_conf\n[tls_conf]\nssl_conf = tls_sect\n[tls_sect]\nsystem_default = pq_groups\n[pq_groups]\nGroups = MLKEM1024\n";
+
 /// One connection's worth of SQL. Each call runs on a fresh session so a
 /// verification never reads a stale one.
 pub trait Sql: Send + Sync {
@@ -34,6 +39,8 @@ pub struct PgRewindConfig {
     pub source_conninfo: Option<String>,
     /// Maximum time allowed per `pg_ctl` / `pg_rewind` invocation.
     pub timeout: Duration,
+    /// Where the OpenSSL config that pins the commands' libpq to ML-KEM-1024 is written.
+    pub openssl_conf: PathBuf,
 }
 
 impl PgRewindConfig {
@@ -44,6 +51,7 @@ impl PgRewindConfig {
             pg_ctl_bin: PathBuf::from("pg_ctl"),
             source_conninfo: None,
             timeout: Duration::from_secs(90),
+            openssl_conf: crate::paths::data().join("pg-openssl.cnf"),
         }
     }
 
@@ -79,6 +87,7 @@ impl PgRewindConfig {
             pg_ctl_bin: PathBuf::from(pg_ctl_bin),
             source_conninfo,
             timeout: Duration::from_secs(timeout_secs),
+            openssl_conf: crate::paths::data().join("pg-openssl.cnf"),
         }))
     }
 }
@@ -198,20 +207,27 @@ impl<S: Sql> PgBackend<S> {
             )));
         }
 
+        // pg_rewind and the walreceiver of the server pg_ctl starts are libpq clients of the
+        // winning primary: they offer the one group it takes, or they are refused.
+        tokio::fs::write(&rewind.openssl_conf, PQ_GROUPS)
+            .await
+            .map_err(|e| HookError::Engine(format!("write {}: {e}", rewind.openssl_conf.display())))?;
+        let conf = rewind.openssl_conf.as_path();
+
         // Clean fast shutdown so PG writes its shutdown checkpoint before pg_rewind.
         let stop_args = pg_ctl_stop_args(&rewind.pg_data_dir);
-        run_pg_cmd(&rewind.pg_ctl_bin, &stop_args, rewind.timeout, "pg_ctl stop").await?;
+        run_pg_cmd(&rewind.pg_ctl_bin, &stop_args, rewind.timeout, "pg_ctl stop", conf).await?;
 
         // Rewind diverged blocks from the winning primary.
         let rewind_args = pg_rewind_args(&rewind.pg_data_dir, source_ci);
-        run_pg_cmd(&rewind.pg_rewind_bin, &rewind_args, rewind.timeout, "pg_rewind").await?;
+        run_pg_cmd(&rewind.pg_rewind_bin, &rewind_args, rewind.timeout, "pg_rewind", conf).await?;
 
         // Mark as standby and point primary_conninfo at the winning primary.
         write_standby_config(&rewind.pg_data_dir, follow_ci).await?;
 
         // Restart PostgreSQL into streaming recovery.
         let start_args = pg_ctl_start_args(&rewind.pg_data_dir);
-        run_pg_cmd(&rewind.pg_ctl_bin, &start_args, rewind.timeout, "pg_ctl start").await?;
+        run_pg_cmd(&rewind.pg_ctl_bin, &start_args, rewind.timeout, "pg_ctl start", conf).await?;
 
         // Verify PostgreSQL came back in recovery with the requested primary_conninfo.
         self.wait_for_recovery().await?;
@@ -255,8 +271,14 @@ pub(crate) fn pg_rewind_args(pg_data_dir: &Path, source_server: &str) -> Vec<Str
     ]
 }
 
-async fn run_pg_cmd(bin: &Path, args: &[String], timeout: Duration, label: &str) -> Result<(), HookError> {
-    let fut = Command::new(bin).args(args).output();
+async fn run_pg_cmd(
+    bin: &Path,
+    args: &[String],
+    timeout: Duration,
+    label: &str,
+    openssl_conf: &Path,
+) -> Result<(), HookError> {
+    let fut = Command::new(bin).args(args).env("OPENSSL_CONF", openssl_conf).output();
     let out = tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| HookError::Engine(format!("{label} timed out after {}s", timeout.as_secs())))?
@@ -709,7 +731,10 @@ pub(crate) mod tests {
 
         std::fs::write(
             &pg_rewind_script,
-            format!("#!/bin/sh\necho \"pg_rewind $*\" >> \"{}\"\nexit 0\n", log_file.display()),
+            format!(
+                "#!/bin/sh\necho \"pg_rewind $*\" >> \"{}\"\ngrep -q '^Groups = MLKEM1024$' \"$OPENSSL_CONF\" || exit 7\nexit 0\n",
+                log_file.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&pg_rewind_script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -720,6 +745,7 @@ pub(crate) mod tests {
             pg_ctl_bin: pg_ctl_script.clone(),
             source_conninfo: Some("host={host} port={port} user=rewind".into()),
             timeout: Duration::from_secs(10),
+            openssl_conf: d.path().join("pg-openssl.cnf"),
         };
         let backend = PgBackend::new(
             DiskBackedPg { pgdata: pgdata.clone(), started_marker: started_marker.clone() },
@@ -746,6 +772,9 @@ pub(crate) mod tests {
         );
         assert_eq!(commands[2], format!("pg_ctl -D {} -w start", pgdata.display()));
         assert!(pgdata.join("standby.signal").is_file());
+        // The fake pg_rewind exits non-zero unless its OPENSSL_CONF names ML-KEM-1024 alone.
+        let pinned = std::fs::read_to_string(d.path().join("pg-openssl.cnf")).unwrap();
+        assert!(pinned.contains("Groups = MLKEM1024\n") && !pinned.contains("X25519"), "{pinned}");
         let conf = std::fs::read_to_string(pgdata.join("postgresql.auto.conf")).unwrap();
         assert!(conf.contains("synchronous_standby_names = 'ANY 1 (evo_standby, van_standby)'"));
         assert!(conf.contains("primary_conninfo = 'host=10.0.0.57 port=5432 user=repl'"));
