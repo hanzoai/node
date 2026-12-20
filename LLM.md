@@ -107,7 +107,8 @@ Refusal is the interesting half. Every one of these has a test or a run.
 - A peer certificate or key that is not ML-DSA-65. The other ML-DSA sizes are
   not accepted.
 - A Quasar ZAP listener (`HANZO_HA_QUASAR_ZAP_LISTEN`) with no TLS bundle
-  (certificate, key, CA). The listener has no plaintext mode.
+  (certificate, key, CA). The listener has no plaintext mode, and no setting
+  turns off the client certificate: every client presents one the CA signed.
 - A Quasar ZAP listener with no cluster seed, or one under 32 bytes. Validator
   keys derive from the seed; no default seed exists.
 

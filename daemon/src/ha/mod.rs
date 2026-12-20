@@ -447,23 +447,8 @@ impl HaConfig {
         )
         .filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"));
 
-        let quasar_zap_require_client_cert = str_opt(
-            &[
-                "HANZO_HA_QUASAR_ZAP_REQUIRE_CLIENT_CERT",
-                "HANZO_QUASAR_ZAP_REQUIRE_CLIENT_CERT",
-            ],
-            "quasar_zap_require_client_cert",
-        )
-        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or_else(|| {
-            json_cfg
-                .get("quasar_zap_require_client_cert")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-        });
         let quasar_zap_tls = QuasarZapTlsConfig {
             enabled: quasar_zap_listen.is_some(),
-            require_client_cert: quasar_zap_require_client_cert,
             cert_path: str_opt(
                 &["HANZO_HA_QUASAR_ZAP_TLS_CERT", "HANZO_QUASAR_ZAP_TLS_CERT"],
                 "quasar_zap_tls_cert",
@@ -484,8 +469,7 @@ impl HaConfig {
         if quasar_zap_listen.is_some() {
             let missing_cert_or_key =
                 quasar_zap_tls.cert_path.is_none() || quasar_zap_tls.key_path.is_none();
-            let missing_ca =
-                quasar_zap_tls.require_client_cert && quasar_zap_tls.ca_path.is_none();
+            let missing_ca = quasar_zap_tls.ca_path.is_none();
             if missing_cert_or_key || missing_ca {
                 keeper_config_errors.push(
                     "quasar-zap Pure-PQ mTLS requires HANZO_HA_QUASAR_ZAP_TLS_CERT, HANZO_HA_QUASAR_ZAP_TLS_KEY, and HANZO_HA_QUASAR_ZAP_TLS_CA"

@@ -777,8 +777,6 @@ pub fn verify_quasar_cert(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuasarZapTlsConfig {
     pub enabled: bool,
-    /// Require and verify a client certificate (mTLS). Default: true.
-    pub require_client_cert: bool,
     pub cert_path: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
     pub ca_path: Option<PathBuf>,
@@ -792,7 +790,6 @@ impl Default for QuasarZapTlsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            require_client_cert: true,
             cert_path: None,
             key_path: None,
             ca_path: None,
@@ -926,28 +923,21 @@ pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcce
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("quasar-zap TLS: TLS 1.3 config failed: {e}"))?;
 
-    let server_cfg = if cfg.require_client_cert {
-        let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "client CA bundle")?;
-        let ca_certs = parse_certs_from_pem(&ca_bytes, "CA")?;
-        let mut roots = RootCertStore::empty();
-        for c in ca_certs {
-            roots
-                .add(c)
-                .map_err(|e| format!("quasar-zap TLS: add CA cert: {e}"))?;
-        }
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-            .build()
-            .map_err(|e| format!("quasar-zap TLS: build client verifier: {e}"))?;
-        builder
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(certs, key)
-            .map_err(|e| format!("quasar-zap TLS: server cert/key rejected: {e}"))?
-    } else {
-        builder
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| format!("quasar-zap TLS: server cert/key rejected: {e}"))?
-    };
+    let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "client CA bundle")?;
+    let ca_certs = parse_certs_from_pem(&ca_bytes, "CA")?;
+    let mut roots = RootCertStore::empty();
+    for c in ca_certs {
+        roots
+            .add(c)
+            .map_err(|e| format!("quasar-zap TLS: add CA cert: {e}"))?;
+    }
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+        .build()
+        .map_err(|e| format!("quasar-zap TLS: build client verifier: {e}"))?;
+    let server_cfg = builder
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("quasar-zap TLS: server cert/key rejected: {e}"))?;
 
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
@@ -1001,7 +991,7 @@ fn verify_negotiated_server_tls(
     if kx != NamedGroup::MLKEM1024 {
         return Err(format!("quasar-zap TLS: forbidden key exchange group {kx:?}"));
     }
-    if cfg.require_client_cert && conn.peer_certificates().is_none_or(|c| c.is_empty()) {
+    if conn.peer_certificates().is_none_or(|c| c.is_empty()) {
         return Err("quasar-zap TLS: missing verified client certificate".into());
     }
     Ok(())
@@ -3866,7 +3856,6 @@ pub(crate) mod tests {
     fn server_tls(pki: &EphemeralPurePqPki) -> QuasarZapTlsConfig {
         QuasarZapTlsConfig {
             enabled: true,
-            require_client_cert: true,
             cert_pem: Some(pki.server_cert_pem.clone()),
             key_pem: Some(pki.server_key_pem.clone()),
             ca_pem: Some(pki.ca_cert_pem.clone()),
@@ -3877,7 +3866,6 @@ pub(crate) mod tests {
     fn client_tls(pki: &EphemeralPurePqPki) -> QuasarZapTlsConfig {
         QuasarZapTlsConfig {
             enabled: true,
-            require_client_cert: true,
             cert_pem: Some(pki.client_cert_pem.clone()),
             key_pem: Some(pki.client_key_pem.clone()),
             ca_pem: Some(pki.ca_cert_pem.clone()),
@@ -4117,7 +4105,6 @@ pub(crate) mod tests {
         let p256_rcgen = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let bad_cfg = QuasarZapTlsConfig {
             enabled: true,
-            require_client_cert: false,
             cert_pem: Some(p256_rcgen.cert.pem()),
             key_pem: Some(p256_rcgen.key_pair.serialize_pem()),
             ..Default::default()
@@ -4139,7 +4126,6 @@ pub(crate) mod tests {
 
         let srv_tls = QuasarZapTlsConfig {
             enabled: true,
-            require_client_cert: true,
             cert_pem: Some(pki.server_cert_pem.clone()),
             key_pem: Some(pki.server_key_pem.clone()),
             ca_pem: Some(pki.ca_cert_pem.clone()),
@@ -4157,7 +4143,6 @@ pub(crate) mod tests {
         // Dial with Pure-PQ mTLS 1.3 client (MLKEM1024 + ML-DSA-65 client cert).
         let cli_tls = QuasarZapTlsConfig {
             enabled: true,
-            require_client_cert: true,
             cert_pem: Some(pki.client_cert_pem.clone()),
             key_pem: Some(pki.client_key_pem.clone()),
             ca_pem: Some(pki.ca_cert_pem.clone()),
@@ -4279,6 +4264,38 @@ pub(crate) mod tests {
         backend.stop().await;
         drop(dir);
         handle
+    }
+
+    #[tokio::test]
+    async fn a_tls_client_with_no_certificate_of_its_own_is_refused() {
+        let pki = generate_ephemeral_pure_pq_pki("nocert");
+        let (_dir, backend, handle) = start_local_server(serving(&pki, "hanzod-0")).await;
+        // It trusts the listener's CA and presents nothing of its own.
+        let no_cert = QuasarZapTlsConfig {
+            cert_pem: None,
+            key_pem: None,
+            ..client_tls(&pki)
+        };
+        let connector = build_pure_pq_client_connector(&no_cert).unwrap();
+        let tcp = TcpStream::connect(handle.listen_addr).await.unwrap();
+        let refused = match connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+        {
+            Err(_) => true,
+            // In TLS 1.3 the client finishes first; the refusal arrives as the
+            // first read.
+            Ok(mut stream) => {
+                let mut b = [0u8; 1];
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(3), stream.read(&mut b)).await,
+                    Ok(Err(_)) | Ok(Ok(0))
+                )
+            }
+        };
+        assert!(refused, "a client with no certificate was served");
+        handle.stop().await;
+        backend.stop().await;
     }
 
     #[tokio::test]
@@ -4566,13 +4583,10 @@ pub(crate) mod tests {
     /// failure as one the client cannot retry as a fresh write.
     #[tokio::test]
     async fn a_batch_that_fails_midway_reports_what_was_applied() {
-        let cfg = QuasarZapServerConfig {
-            node_id: "hanzod-local".into(),
-            ..Default::default()
-        };
-        let (_dir, _backend, handle) = start_local_server(cfg).await;
+        let pki = generate_ephemeral_pure_pq_pki("batch");
+        let (_dir, _backend, handle) = start_local_server(serving(&pki, "hanzod-local")).await;
         let mut c = TestQuasarClient::handshake(
-            TcpStream::connect(handle.listen_addr).await.unwrap(),
+            dial(handle.listen_addr, &pki).await,
             "cli-writer",
         )
         .await;

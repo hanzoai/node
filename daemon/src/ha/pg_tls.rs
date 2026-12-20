@@ -205,7 +205,7 @@ impl AsyncWrite for Stream {
 pub(crate) mod tests {
     use super::*;
     use crate::ha::quasar_zap::tests::{generate_ephemeral_pure_pq_pki, EphemeralPurePqPki};
-    use crate::ha::quasar_zap::build_pure_pq_server_acceptor;
+    use crate::ha::quasar_zap::build_pure_pq_crypto_provider;
     use rustls::crypto::CryptoProvider;
     use rustls::{NamedGroup, ServerConfig};
     use rustls_pki_types::pem::PemObject;
@@ -216,15 +216,19 @@ pub(crate) mod tests {
     use tokio::sync::oneshot;
     use tokio_rustls::TlsAcceptor;
 
+    /// A Postgres server's TLS end: Pure-PQ, asking for no client certificate.
     pub(crate) fn acceptor(pki: &EphemeralPurePqPki) -> TlsAcceptor {
-        build_pure_pq_server_acceptor(&QuasarZapTlsConfig {
-            enabled: true,
-            require_client_cert: false,
-            cert_pem: Some(pki.server_cert_pem.clone()),
-            key_pem: Some(pki.server_key_pem.clone()),
-            ..Default::default()
-        })
-        .unwrap()
+        let certs = CertificateDer::pem_slice_iter(pki.server_cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(pki.server_key_pem.as_bytes()).unwrap();
+        let config = ServerConfig::builder_with_provider(build_pure_pq_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        TlsAcceptor::from(Arc::new(config))
     }
 
     /// A server that offers only the hybrid X25519MLKEM768 group.
@@ -233,7 +237,9 @@ pub(crate) mod tests {
             kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
             ..rustls::crypto::aws_lc_rs::default_provider()
         });
-        let certs = CertificateDer::pem_slice_iter(pki.server_cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>().unwrap();
+        let certs = CertificateDer::pem_slice_iter(pki.server_cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         let key = PrivateKeyDer::from_pem_slice(pki.server_key_pem.as_bytes()).unwrap();
         let config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
