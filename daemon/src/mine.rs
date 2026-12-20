@@ -19,6 +19,8 @@ use std::path::PathBuf;
 
 const NETWORKS: [&str; 3] = ["mainnet", "testnet", "devnet"];
 const MAX_CONCURRENCY: u64 = 1024;
+/// The node's key is an ML-DSA-65 public key (FIPS 204): exactly this many bytes.
+const PUBLIC_KEY_LEN: usize = 1952;
 
 pub struct Mine {
     path: PathBuf,
@@ -60,8 +62,10 @@ impl Mine {
             return Err("network must be mainnet, testnet or devnet".into());
         }
         let public_key = v.get("public_key").and_then(Value::as_str).unwrap_or("");
-        if public_key.is_empty() || public_key.len() > 8192 {
-            return Err("public_key is required".into());
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::STANDARD.decode(public_key).unwrap_or_default();
+        if raw.len() != PUBLIC_KEY_LEN {
+            return Err(format!("public_key must be the node's base64 ML-DSA-65 public key ({PUBLIC_KEY_LEN} bytes)"));
         }
         let max = match v.get("max_concurrency") {
             None | Some(Value::Null) => 1,
@@ -109,7 +113,12 @@ impl Mine {
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .ok_or((409, "this node is not registered to mine".to_string()))?;
         let v: Value = serde_json::from_slice(body).map_err(|e| (400, format!("invalid JSON: {e}")))?;
-        let key = v.get("pub").and_then(Value::as_str).and_then(unhex).ok_or((400, "pub must be the node's hex Ed25519 public key".to_string()))?;
+        let key = v
+            .get("pub")
+            .and_then(Value::as_str)
+            .and_then(unhex)
+            .filter(|k| k.len() == PUBLIC_KEY_LEN)
+            .ok_or((400, format!("pub must be the node's hex ML-DSA-65 public key ({PUBLIC_KEY_LEN} bytes)")))?;
         use base64::Engine;
         let registered = base64::engine::general_purpose::STANDARD.decode(reg["public_key"].as_str().unwrap_or("")).unwrap_or_default();
         if key != registered {
@@ -169,8 +178,19 @@ mod tests {
         (d, m)
     }
 
+    /// A well-formed node key: the length is all registration checks; the
+    /// attestor checks what the key signs.
+    fn key(fill: u8) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(vec![fill; PUBLIC_KEY_LEN])
+    }
+
+    fn hexs(b: Vec<u8>) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
     fn body(network: &str) -> Vec<u8> {
-        json!({ "node_id": "node-1", "public_key": "AAAA", "network": network, "max_concurrency": 4 })
+        json!({ "node_id": "node-1", "public_key": key(0), "network": network, "max_concurrency": 4 })
             .to_string()
             .into_bytes()
     }
@@ -204,14 +224,22 @@ mod tests {
     #[test]
     fn refuses_what_it_cannot_honour() {
         let (_d, m) = mine();
+        let k = key(1);
+        let short = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(vec![1u8; 32])
+        };
         for bad in [
-            json!({ "node_id": "n", "public_key": "k", "network": "stagenet" }),
-            json!({ "node_id": "", "public_key": "k", "network": "testnet" }),
-            json!({ "node_id": "a b", "public_key": "k", "network": "testnet" }),
+            json!({ "node_id": "n", "public_key": k, "network": "stagenet" }),
+            json!({ "node_id": "", "public_key": k, "network": "testnet" }),
+            json!({ "node_id": "a b", "public_key": k, "network": "testnet" }),
             json!({ "node_id": "n", "network": "testnet" }),
-            json!({ "node_id": "n", "public_key": "k", "network": "testnet", "max_concurrency": 0 }),
-            json!({ "node_id": "n", "public_key": "k", "network": "testnet", "max_concurrency": 5000 }),
-            json!({ "node_id": "n", "public_key": "k", "network": "testnet", "model": 7 }),
+            json!({ "node_id": "n", "public_key": "k", "network": "testnet" }),
+            json!({ "node_id": "n", "public_key": short, "network": "testnet" }),
+            json!({ "node_id": "n", "public_key": format!("{k}AAAA"), "network": "testnet" }),
+            json!({ "node_id": "n", "public_key": k, "network": "testnet", "max_concurrency": 0 }),
+            json!({ "node_id": "n", "public_key": k, "network": "testnet", "max_concurrency": 5000 }),
+            json!({ "node_id": "n", "public_key": k, "network": "testnet", "model": 7 }),
         ] {
             assert!(m.register(bad.to_string().as_bytes()).is_err(), "{bad}");
         }
@@ -222,17 +250,18 @@ mod tests {
     #[test]
     fn forward_needs_a_registration_and_the_nodes_own_key() {
         let (_d, m) = mine();
-        // "AAAA" is base64 for three zero bytes
-        let w = json!({ "pub": "000000", "compute": "00" }).to_string();
+        // the registered key is 1952 zero bytes; a hex pub of the same bytes is the node's own
+        let w = json!({ "pub": hexs(vec![0u8; PUBLIC_KEY_LEN]), "compute": "00" }).to_string();
         assert_eq!(m.forward(w.as_bytes(), "http://127.0.0.1:1").unwrap_err().0, 409, "not registered");
         m.register(&body("testnet")).unwrap();
-        let other = json!({ "pub": "000001", "compute": "00" }).to_string();
+        let other = json!({ "pub": hexs(vec![1u8; PUBLIC_KEY_LEN]), "compute": "00" }).to_string();
         assert_eq!(m.forward(other.as_bytes(), "http://127.0.0.1:1").unwrap_err().0, 403, "another node's key");
-        let junk = json!({ "pub": "zz" }).to_string();
-        assert_eq!(m.forward(junk.as_bytes(), "http://127.0.0.1:1").unwrap_err().0, 400);
+        for junk in [json!({ "pub": "zz" }), json!({ "pub": "000001" }), json!({ "pub": hexs(vec![0u8; 32]) })] {
+            assert_eq!(m.forward(junk.to_string().as_bytes(), "http://127.0.0.1:1").unwrap_err().0, 400, "{junk}");
+        }
         assert_eq!(m.forward(b"nope", "http://127.0.0.1:1").unwrap_err().0, 400);
         assert_eq!(m.forward(w.as_bytes(), "http://127.0.0.1:1").unwrap_err().0, 502, "attestor down is reported, not swallowed");
-        assert!(m.register(json!({ "node_id": "n", "public_key": "k", "network": "testnet", "payout": "0x12" }).to_string().as_bytes()).is_err());
+        assert!(m.register(json!({ "node_id": "n", "public_key": key(0), "network": "testnet", "payout": "0x12" }).to_string().as_bytes()).is_err());
     }
 
     #[cfg(unix)]
