@@ -566,6 +566,10 @@ impl ZapdbWal {
         write_snapshot_to(&inner.db, &inner.meta, &inner.floor, &inner.log, snap)
     }
 
+    pub fn sync_writes(&self) -> bool {
+        self.sync_writes
+    }
+
     pub fn size(&self) -> i64 {
         let guard = self.inner.read().unwrap();
         guard

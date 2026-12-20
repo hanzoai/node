@@ -11,6 +11,7 @@ use crate::ha::quasar_bft::{
     compute_records_digest, decode_quorum_cert, encode_quorum_cert, QuasarBftConfig,
     QuasarBftEngine, MIN_BFT_COMMITTEE,
 };
+use crate::ha::hardstate::{self, HardState, MAX_TERM};
 use crate::ha::store::MvccStore;
 use crate::ha::zap::{
     code_to_error, decode_append_req, decode_append_resp, decode_batch_ops,
@@ -306,6 +307,35 @@ struct PooledConn {
     last_used: Instant,
 }
 
+/// How far a failed call got. `NotSent`: no byte of a complete request left this
+/// node, so the peer cannot have acted on it. `Unknown`: the whole request was
+/// written, so the peer may have acted on it and the reply was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    NotSent,
+    Unknown,
+}
+
+struct CallFail {
+    fate: Fate,
+    err: io::Error,
+}
+
+/// A pooled connection is reused only if the peer has not closed it since the
+/// last exchange: an idle connection holds no bytes, so a read that would block
+/// means it is still open. Writing a request into a dead connection is the one
+/// way a call can be lost without the caller learning whether it was received.
+fn pooled_conn_is_live(pc: &PooledConn) -> bool {
+    if !pc.stream.buffer().is_empty() {
+        return false;
+    }
+    let mut probe = [0u8; 1];
+    matches!(
+        pc.stream.get_ref().try_read(&mut probe),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock
+    )
+}
+
 struct ZapTransport {
     rpc_timeout: Duration,
     pools: StdMutex<HashMap<String, Vec<PooledConn>>>,
@@ -392,7 +422,7 @@ impl ZapTransport {
         let mut pools = self.pools.lock().unwrap();
         let list = pools.get_mut(addr)?;
         while let Some(pc) = list.pop() {
-            if pc.last_used.elapsed() <= MAX_POOL_IDLE {
+            if pc.last_used.elapsed() <= MAX_POOL_IDLE && pooled_conn_is_live(&pc) {
                 return Some(pc);
             }
         }
@@ -411,6 +441,26 @@ impl ZapTransport {
         }
     }
 
+    async fn dial(&self, addr: &str, timeout: Duration) -> io::Result<PooledConn> {
+        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                Ok(PooledConn {
+                    stream: BufReader::with_capacity(64 * 1024, s),
+                    last_used: Instant::now(),
+                })
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("quasar dial {addr} timed out"),
+            )),
+        }
+    }
+
+    /// Request/response exchange that may be repeated: heartbeats, appends,
+    /// syncs and read barriers are all idempotent. A failed exchange is tried
+    /// once more on a fresh connection.
     async fn call(
         &self,
         addr: &str,
@@ -418,11 +468,36 @@ impl ZapTransport {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> io::Result<ZapFrame> {
+        self.exchange(addr, msg_type, payload, timeout, 2)
+            .await
+            .map_err(|f| f.err)
+    }
+
+    /// One attempt, never repeated: for requests that are not idempotent. The
+    /// failure says whether the request may have reached the peer.
+    async fn call_once(
+        &self,
+        addr: &str,
+        msg_type: u8,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<ZapFrame, CallFail> {
+        self.exchange(addr, msg_type, payload, timeout, 1).await
+    }
+
+    async fn exchange(
+        &self,
+        addr: &str,
+        msg_type: u8,
+        payload: Vec<u8>,
+        timeout: Duration,
+        attempts: usize,
+    ) -> Result<ZapFrame, CallFail> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "quasar transport closed",
-            ));
+            return Err(CallFail {
+                fate: Fate::NotSent,
+                err: io::Error::new(io::ErrorKind::BrokenPipe, "quasar transport closed"),
+            });
         }
         let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
         let frame = ZapFrame {
@@ -432,62 +507,39 @@ impl ZapTransport {
             payload,
         };
 
+        // Once a whole frame has been written the peer may have acted on it,
+        // whatever happens next.
+        let mut fate = Fate::NotSent;
         let mut last_err = None;
-        for attempt in 0..2 {
-            let mut pc = if attempt == 0 {
-                if let Some(c) = self.take_pooled(addr) {
-                    c
-                } else {
-                    match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-                        Ok(Ok(s)) => {
-                            let _ = s.set_nodelay(true);
-                            PooledConn {
-                                stream: BufReader::with_capacity(64 * 1024, s),
-                                last_used: Instant::now(),
-                            }
-                        }
-                        Ok(Err(e)) => return Err(e),
-                        Err(_) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                format!("quasar dial {addr} timed out"),
-                            ))
-                        }
-                    }
-                }
-            } else {
-                match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-                    Ok(Ok(s)) => {
-                        let _ = s.set_nodelay(true);
-                        PooledConn {
-                            stream: BufReader::with_capacity(64 * 1024, s),
-                            last_used: Instant::now(),
-                        }
-                    }
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("quasar dial {addr} timed out"),
-                        ))
-                    }
-                }
+        for attempt in 0..attempts {
+            let pooled = if attempt == 0 { self.take_pooled(addr) } else { None };
+            let mut pc = match pooled {
+                Some(c) => c,
+                None => match self.dial(addr, timeout).await {
+                    Ok(c) => c,
+                    Err(err) => return Err(CallFail { fate, err }),
+                },
             };
 
-            let io_res = tokio::time::timeout(timeout, async {
-                write_frame_async(pc.stream.get_mut(), &frame).await?;
-                match read_frame_async(&mut pc.stream).await? {
-                    Some((resp, _)) => Ok(resp),
-                    None => Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "quasar: peer closed connection",
-                    )),
+            let deadline = tokio::time::Instant::now() + timeout;
+            match tokio::time::timeout_at(deadline, write_frame_async(pc.stream.get_mut(), &frame))
+                .await
+            {
+                Ok(Ok(_)) => fate = Fate::Unknown,
+                Ok(Err(e)) => {
+                    last_err = Some(e);
+                    continue;
                 }
-            })
-            .await;
-
-            match io_res {
-                Ok(Ok(resp)) => {
+                Err(_) => {
+                    last_err = Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("quasar rpc to {addr} timed out writing"),
+                    ));
+                    continue;
+                }
+            }
+            match tokio::time::timeout_at(deadline, read_frame_async(&mut pc.stream)).await {
+                Ok(Ok(Some((resp, _)))) => {
                     if resp.req_id != req_id {
                         last_err = Some(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -501,9 +553,13 @@ impl ZapTransport {
                     self.put_pooled(addr, pc);
                     return Ok(resp);
                 }
-                Ok(Err(e)) => {
-                    last_err = Some(e);
+                Ok(Ok(None)) => {
+                    last_err = Some(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "quasar: peer closed connection",
+                    ));
                 }
+                Ok(Err(e)) => last_err = Some(e),
                 Err(_) => {
                     last_err = Some(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -512,7 +568,10 @@ impl ZapTransport {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| io::Error::other("quasar rpc failed")))
+        Err(CallFail {
+            fate,
+            err: last_err.unwrap_or_else(|| io::Error::other("quasar rpc failed")),
+        })
     }
 
     async fn close(&self) {
@@ -528,6 +587,60 @@ impl ZapTransport {
 
 // ── Quasar Cluster State & Backend ───────────────────────────────────────────
 
+/// Reads the persisted promises and reconciles them with the log. The result is
+/// on disk when this returns.
+fn open_hard_state(dir: &std::path::Path, seen_in_log: u64) -> io::Result<HardState> {
+    let hs = match hardstate::load(dir)? {
+        Some(hs) if hs.term >= seen_in_log => return Ok(hs),
+        // The log has seen a higher term than the file recorded: the vote
+        // belonged to an older term.
+        Some(_) | None => HardState {
+            term: seen_in_log,
+            voted_for: String::new(),
+        },
+    };
+    hardstate::save(dir, &hs)?;
+    Ok(hs)
+}
+
+/// Marks the revisions this node has proposed and not yet committed, and clears
+/// the mark however the write ends, including when its future is dropped.
+struct InflightClaim<'a>(&'a StdMutex<Option<(i64, i64)>>);
+
+impl<'a> InflightClaim<'a> {
+    fn new(slot: &'a StdMutex<Option<(i64, i64)>>, range: Option<(i64, i64)>) -> Self {
+        *slot.lock().unwrap() = range;
+        Self(slot)
+    }
+}
+
+impl Drop for InflightClaim<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+/// The answer to a writer asking this member to join its term.
+enum Grant {
+    Granted(u64),
+    Stale(u64),
+}
+
+/// What a peer said to a replicated write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PeerReply {
+    /// Durably applied the records.
+    Accepted,
+    /// Refused: it has joined a higher term.
+    Stale(u64),
+    /// Answered and refused; nothing was applied there.
+    Refused,
+    /// The request never left this node; nothing was applied there.
+    NotSent,
+    /// The request may have been applied there.
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 struct PeerState {
     id: String,
@@ -541,6 +654,8 @@ struct PeerState {
 
 struct ClusterState {
     term: u64,
+    /// The writer this member follows in `term`; empty until it follows one.
+    voted_for: String,
     alive: HashMap<String, PeerState>,
     peer_fail: HashMap<String, Instant>,
     peer_fail_streak: HashMap<String, u32>,
@@ -559,7 +674,16 @@ pub struct QuasarBackend {
     write_mu: AsyncMutex<()>,
     /// Revisions this node has proposed and not yet committed locally.
     inflight: StdMutex<Option<(i64, i64)>>,
+    /// Serializes every read-decide-persist-install sequence over the term and
+    /// the vote, so a promise is on disk before it is visible or acknowledged.
+    promise_mu: AsyncMutex<()>,
+    /// Serializes changes to the store from peers: appends, pushed snapshots,
+    /// certified commits and the apply step of a pull. Never held across a call
+    /// to another node.
     sync_mu: AsyncMutex<()>,
+    /// Coalesces pulls from peers. Held across the pull's network exchange, so
+    /// only other pulls ever wait on it.
+    pull_mu: AsyncMutex<()>,
     probe_mu: AsyncMutex<()>,
     peer_rep_sem: HashMap<String, Arc<Semaphore>>,
     closed: AtomicBool,
@@ -569,6 +693,10 @@ pub struct QuasarBackend {
 
 impl QuasarBackend {
     pub async fn open(mut cfg: QuasarConfig) -> Result<Arc<Self>, BackendError> {
+        // A member acknowledges a write only after it is on stable storage.
+        if cfg.is_clustered() {
+            cfg.sync_writes = true;
+        }
         let bft: Option<Arc<QuasarBftEngine>> = if let Some(bft_cfg) = cfg.bft.clone() {
             if cfg.peers.len() < MIN_BFT_COMMITTEE {
                 return Err(BackendError::Internal(format!(
@@ -597,8 +725,24 @@ impl QuasarBackend {
         if let Some(ref bft_eng) = bft {
             store.set_term(bft_eng.persisted_term());
         }
-        let (term, rev, last_term, compact_rev) = store.meta();
+        let (log_term, rev, last_term, compact_rev) = store.meta();
         let now = Instant::now();
+
+        // The term and the vote are read back from disk. A data directory with
+        // no state file was written before they were persisted: it starts at
+        // the highest term its log has seen, and the file is written now.
+        let hard = {
+            let dir = cfg.data_dir.clone();
+            let seen = log_term
+                .max(last_term)
+                .max(bft.as_ref().map_or(0, |b| b.persisted_term()));
+            tokio::task::spawn_blocking(move || open_hard_state(&dir, seen))
+                .await
+                .map_err(|e| BackendError::Internal(format!("quasar open hard state join: {e}")))?
+                .map_err(|e| BackendError::Internal(format!("quasar open hard state: {e}")))?
+        };
+        let term = hard.term;
+        store.set_term(term);
 
         let mut peer_rep_sem = HashMap::new();
         for p in cfg.remote_peers() {
@@ -630,6 +774,7 @@ impl QuasarBackend {
             transport: Arc::clone(&transport),
             state: StdRwLock::new(ClusterState {
                 term,
+                voted_for: hard.voted_for,
                 alive,
                 peer_fail: HashMap::new(),
                 peer_fail_streak: HashMap::new(),
@@ -640,7 +785,9 @@ impl QuasarBackend {
             }),
             write_mu: AsyncMutex::new(()),
             inflight: StdMutex::new(None),
+            promise_mu: AsyncMutex::new(()),
             sync_mu: AsyncMutex::new(()),
+            pull_mu: AsyncMutex::new(()),
             probe_mu: AsyncMutex::new(()),
             peer_rep_sem,
             closed: AtomicBool::new(false),
@@ -752,6 +899,129 @@ impl QuasarBackend {
         (has_quorum, writer_id, writer_addr, st.term, ids)
     }
 
+    /// Records that `writer` spoke at `term`, so reads and catch-up know where
+    /// to find it. Liveness only; the promise is made by `follow`.
+    fn note_writer(&self, writer: &str, term: u64) {
+        if writer.is_empty() || writer == self.cfg.node_id {
+            return;
+        }
+        let mut st = self.state.write().unwrap();
+        let term = if term <= hardstate::reach(st.term) { term } else { 0 };
+        let fallback_addr = self.cfg.peer_addr(writer).unwrap_or_default();
+        let entry = st
+            .alive
+            .entry(writer.to_string())
+            .or_insert_with(|| PeerState {
+                id: writer.to_string(),
+                addr: fallback_addr.clone(),
+                last_seen: Instant::now(),
+                term,
+                revision: 0,
+                last_entry_term: 0,
+                compact_revision: 0,
+            });
+        if entry.addr.is_empty() {
+            entry.addr = fallback_addr;
+        }
+        entry.last_seen = Instant::now();
+        if term > entry.term {
+            entry.term = term;
+        }
+    }
+
+    /// Raises the in-memory term to `term` and forgets the vote. A higher term
+    /// heard from a peer is a hint, not a promise: it fences stale writers until
+    /// the next restart and is not written to disk. A term is promised, and
+    /// written, only where this node acknowledges a writer (`follow`) or claims
+    /// the term itself (`claim_term`). Returns whether the term rose.
+    fn learn_locked(&self, st: &mut ClusterState, term: u64) -> bool {
+        if term <= st.term || term > hardstate::reach(st.term) {
+            return false;
+        }
+        st.term = term;
+        st.voted_for.clear();
+        self.store.set_term(term);
+        true
+    }
+
+    /// Writes `(term, voted_for)` to disk and only then makes it visible.
+    /// `promise_mu` must be held. On error nothing has changed.
+    async fn install_promise(&self, term: u64, voted_for: &str) -> Result<(), BackendError> {
+        let started = Instant::now();
+        let dir = self.cfg.data_dir.clone();
+        let hs = HardState {
+            term,
+            voted_for: voted_for.to_string(),
+        };
+        tokio::task::spawn_blocking(move || hardstate::save(&dir, &hs))
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar persist term join: {e}")))?
+            .map_err(|e| BackendError::Internal(format!("quasar persist term {term}: {e}")))?;
+        self.persist_bft_term_if_needed(term).await?;
+        if started.elapsed() > self.cfg.heartbeat_interval {
+            crate::proc::rate_limited_eprintln(
+                "quasar.slow_promise",
+                &format!(
+                    "quasar[{}]: durable write is slow: term {term} took {:?}",
+                    self.cfg.node_id,
+                    started.elapsed()
+                ),
+            );
+        }
+        let mut st = self.state.write().unwrap();
+        if term >= st.term {
+            st.term = term;
+            st.voted_for = voted_for.to_string();
+        }
+        self.store.set_term(term);
+        Ok(())
+    }
+
+    /// Joins `term` behind `writer`, durably, before the caller acknowledges
+    /// anything from it. A lower term is refused. At the same term a different
+    /// writer moves the vote: terms are partitioned by member (`next_term`), so
+    /// two writers do not share one, and a replica that kept the vote of a
+    /// writer that lost would otherwise refuse the one that won. What keeps two
+    /// writers from both committing a revision is the replica's own log, which
+    /// refuses a second entry for a revision it already holds.
+    async fn follow(&self, term: u64, writer: Option<&str>) -> Result<Grant, BackendError> {
+        let _promise = self.promise_mu.lock().await;
+        let (cur, voted) = {
+            let st = self.state.read().unwrap();
+            (st.term, st.voted_for.clone())
+        };
+        if term < cur {
+            return Ok(Grant::Stale(cur));
+        }
+        if term > hardstate::reach(cur) {
+            return Err(BackendError::Internal(format!(
+                "quasar: term {term} is out of reach of term {cur}"
+            )));
+        }
+        let vote = writer.unwrap_or(if term == cur { voted.as_str() } else { "" });
+        if term > cur || vote != voted {
+            self.install_promise(term, vote).await?;
+        }
+        Ok(Grant::Granted(term))
+    }
+
+    /// Claims `term` for this node as the writer, durably. The term must be
+    /// above every term this node has joined; if another term was joined in the
+    /// meantime the claim fails and the caller starts over.
+    async fn claim_term(&self, term: u64) -> Result<u64, BackendError> {
+        let _promise = self.promise_mu.lock().await;
+        if term <= self.state.read().unwrap().term {
+            return Err(BackendError::NoLeader);
+        }
+        if term > MAX_TERM {
+            return Err(BackendError::Internal(format!(
+                "quasar: term {term} is past the ceiling"
+            )));
+        }
+        self.install_promise(term, &self.cfg.node_id).await?;
+        Ok(term)
+    }
+
     /// The next term this node may claim above `seen`. Terms are partitioned
     /// by member: a node only ever claims a term congruent to its own index
     /// modulo the member count. Two writers therefore never share a term, so
@@ -848,20 +1118,17 @@ impl QuasarBackend {
         };
         let raised_term = {
             let mut st = self.state.write().unwrap();
-            let raised = if msg.term > st.term {
-                st.term = msg.term;
-                self.store.set_term(msg.term);
-                Some(msg.term)
-            } else {
-                None
-            };
+            // A term out of reach of ours is not believed: it is neither
+            // learned nor counted when a writer picks the term it will claim.
+            let msg_term = if msg.term <= hardstate::reach(st.term) { msg.term } else { 0 };
+            let raised = self.learn_locked(&mut st, msg_term).then_some(msg_term);
             st.alive.insert(
                 msg.node_id.clone(),
                 PeerState {
                     id: msg.node_id.clone(),
                     addr,
                     last_seen: Instant::now(),
-                    term: msg.term,
+                    term: msg_term,
                     revision: msg.revision,
                     last_entry_term: msg.last_entry_term,
                     compact_revision: msg.compact_revision,
@@ -1020,14 +1287,8 @@ impl QuasarBackend {
                     ),
                 );
                 st.current_writer = new_writer.clone();
-                if new_writer == self.cfg.node_id && alive_ids.len() >= self.cfg.quorum {
-                    st.term = self.next_term(max_term);
-                    self.store.set_term(st.term);
-                    st.writer_synced_term = 0;
-                    Some(st.term)
-                } else {
-                    None
-                }
+                (new_writer == self.cfg.node_id && alive_ids.len() >= self.cfg.quorum)
+                    .then(|| self.next_term(max_term))
             } else {
                 None
             };
@@ -1041,7 +1302,11 @@ impl QuasarBackend {
         };
 
         if let Some(t) = raised_term {
-            let _ = self.persist_bft_term_if_needed(t).await;
+            // The claim is on disk before any append carries the term. If it
+            // fails, `ensure_writer_synced` claims again before the next write.
+            if self.claim_term(t).await.is_ok() {
+                self.state.write().unwrap().writer_synced_term = 0;
+            }
         }
 
         if let Some((bp, force_snap)) = best_peer {
@@ -1071,6 +1336,10 @@ impl QuasarBackend {
         self.mark_peer_failed(&peer.id);
     }
 
+    /// Pulls what this node lacks from `peer_addr`. The exchange with the peer
+    /// holds no lock that incoming appends need: only the apply step takes
+    /// `sync_mu`, so a peer that stops answering stalls this pull and nothing
+    /// else.
     async fn catch_up_from(
         &self,
         peer_addr: &str,
@@ -1083,76 +1352,55 @@ impl QuasarBackend {
         if let Some(ref bft) = self.bft {
             return self.catch_up_bft_from(bft, peer_addr, min_rev).await;
         }
-        let _sync_guard = self.sync_mu.lock().await;
+        let _pull = self.pull_mu.lock().await;
         let (_, local_rev, _, local_compact) = self.store.meta();
         if !force_snapshot && min_rev > 0 && local_rev >= min_rev {
             return Ok(());
         }
 
-        let req = SyncReq {
-            from_rev: local_rev,
-            force_snapshot,
-        };
-        let resp_frame = self
-            .transport
-            .call(
-                peer_addr,
-                MSG_SYNC_REQ,
-                encode_sync_req(&req),
-                self.cfg.rpc_timeout,
-            )
-            .await
-            .map_err(|e| BackendError::Internal(format!("quasar sync rpc: {e}")))?;
-        if resp_frame.msg_type != MSG_SYNC_RESP {
-            return Err(BackendError::Internal(
-                "quasar: unexpected sync response frame type".into(),
-            ));
-        }
-        let resp = decode_sync_resp(&resp_frame.payload)
-            .map_err(|e| BackendError::Internal(format!("quasar decode sync resp: {e}")))?;
-
+        let resp = self.sync_rpc(peer_addr, local_rev, force_snapshot).await?;
         if resp.term > 0 {
             let mut st = self.state.write().unwrap();
-            if resp.term > st.term {
-                st.term = resp.term;
-                self.store.set_term(resp.term);
-            }
+            self.learn_locked(&mut st, resp.term);
         }
 
         if resp.is_snapshot {
             if let Some(snap) = resp.snapshot {
-                return self.store.install_snapshot_async(snap).await;
+                let _apply = self.sync_mu.lock().await;
+                // A peer behind this node has nothing to give it.
+                self.store.install_snapshot_async(snap).await?;
+                return Ok(());
             }
         }
 
         if !resp.entries.is_empty() {
-            if let Err(commit_err) = self.store.commit_records_async(resp.entries).await {
-                let snap_req = SyncReq {
-                    from_rev: local_rev,
-                    force_snapshot: true,
+            let committed = {
+                let _apply = self.sync_mu.lock().await;
+                self.store.commit_records_async(resp.entries).await
+            };
+            if let Err(commit_err) = committed {
+                // The entries do not extend this log: ask for the peer's
+                // snapshot instead.
+                let snap_resp = match self.sync_rpc(peer_addr, local_rev, true).await {
+                    Ok(r) => r,
+                    Err(_) => return Err(commit_err),
                 };
-                if let Ok(snap_frame) = self
-                    .transport
-                    .call(
-                        peer_addr,
-                        MSG_SYNC_REQ,
-                        encode_sync_req(&snap_req),
-                        self.cfg.rpc_timeout,
-                    )
-                    .await
-                {
-                    if let Ok(snap_resp) = decode_sync_resp(&snap_frame.payload) {
-                        if let Some(snap) = snap_resp.snapshot {
-                            return self.store.install_snapshot_async(snap).await;
+                return match snap_resp.snapshot {
+                    Some(snap) => {
+                        let _apply = self.sync_mu.lock().await;
+                        match self.store.install_snapshot_async(snap).await {
+                            Ok(true) => Ok(()),
+                            Ok(false) | Err(_) => Err(commit_err),
                         }
                     }
-                }
-                return Err(commit_err);
+                    None => Err(commit_err),
+                };
             }
         }
 
         let cur_rev = self.store.current_revision();
         if resp.compact_revision > local_compact && resp.compact_revision <= cur_rev {
+            let _apply = self.sync_mu.lock().await;
             let _ = self
                 .store
                 .commit_records_async(vec![WalRecord {
@@ -1165,6 +1413,34 @@ impl QuasarBackend {
                 .await;
         }
         Ok(())
+    }
+
+    async fn sync_rpc(
+        &self,
+        peer_addr: &str,
+        from_rev: i64,
+        force_snapshot: bool,
+    ) -> Result<SyncResp, BackendError> {
+        let resp_frame = self
+            .transport
+            .call(
+                peer_addr,
+                MSG_SYNC_REQ,
+                encode_sync_req(&SyncReq {
+                    from_rev,
+                    force_snapshot,
+                }),
+                self.cfg.rpc_timeout,
+            )
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar sync rpc: {e}")))?;
+        if resp_frame.msg_type != MSG_SYNC_RESP {
+            return Err(BackendError::Internal(
+                "quasar: unexpected sync response frame type".into(),
+            ));
+        }
+        decode_sync_resp(&resp_frame.payload)
+            .map_err(|e| BackendError::Internal(format!("quasar decode sync resp: {e}")))
     }
 
     async fn ensure_writer_synced(self: &Arc<Self>) -> Result<u64, BackendError> {
@@ -1220,18 +1496,10 @@ impl QuasarBackend {
             self.catch_up_from(&bp.addr, bp.revision, force_snap).await?;
         }
 
-        let new_term = {
-            let mut st = self.state.write().unwrap();
-            if max_term >= st.term {
-                st.term = self.next_term(max_term);
-            } else if st.term == 0 {
-                st.term = 1;
-            }
-            self.store.set_term(st.term);
-            st.writer_synced_term = st.term;
-            st.term
-        };
-        self.persist_bft_term_if_needed(new_term).await?;
+        // Every term this node writes under is on disk before an append
+        // carries it.
+        let new_term = self.claim_term(self.next_term(max_term)).await?;
+        self.state.write().unwrap().writer_synced_term = new_term;
         Ok(new_term)
     }
 
@@ -1241,7 +1509,7 @@ impl QuasarBackend {
         peer_addr: &str,
         min_rev: i64,
     ) -> Result<(), BackendError> {
-        let _sync_guard = self.sync_mu.lock().await;
+        let _pull = self.pull_mu.lock().await;
         let local_rev = self.store.current_revision();
         if min_rev > 0 && local_rev >= min_rev {
             return Ok(());
@@ -1267,18 +1535,14 @@ impl QuasarBackend {
         if resp.term > 0 {
             let raised = {
                 let mut st = self.state.write().unwrap();
-                if resp.term > st.term {
-                    st.term = resp.term;
-                    self.store.set_term(resp.term);
-                    Some(resp.term)
-                } else {
-                    None
-                }
+                let t = resp.term;
+                self.learn_locked(&mut st, t).then_some(t)
             };
             if let Some(t) = raised {
                 self.persist_bft_term_if_needed(t).await?;
             }
         }
+        let _apply = self.sync_mu.lock().await;
         for (cert_bytes, rec_bytes) in resp.bundles {
             let cert = decode_quorum_cert(&cert_bytes).map_err(BackendError::from)?;
             let records = decode_records_bundle(&rec_bytes)
@@ -1326,15 +1590,15 @@ impl QuasarBackend {
                 None => Some((r.revision, r.revision)),
                 Some((lo, hi)) => Some((lo.min(r.revision), hi.max(r.revision))),
             });
-        *self.inflight.lock().unwrap() = range;
-        let res = async {
-            self.replicate_cft_records(term, prev_rev, prev_term, records.clone())
-                .await?;
-            self.store.commit_records_async(records).await
-        }
-        .await;
-        *self.inflight.lock().unwrap() = None;
-        res
+        let _claim = InflightClaim::new(&self.inflight, range);
+        self.replicate_cft_records(term, prev_rev, prev_term, records.clone())
+            .await?;
+        // A quorum holds the records. Whatever happens to the local commit, they
+        // will be in the next leader's log.
+        self.store
+            .commit_records_async(records)
+            .await
+            .map_err(|e| BackendError::OutcomeUnknown(format!("local commit after quorum: {e}")))
     }
 
     async fn replicate_and_certify_bft(
@@ -1410,13 +1674,8 @@ impl QuasarBackend {
                     Err((true, stale_term)) => {
                         let raised = {
                             let mut st = self.state.write().unwrap();
-                            let r = if stale_term > st.term {
-                                st.term = stale_term;
-                                self.store.set_term(stale_term);
-                                Some(stale_term)
-                            } else {
-                                None
-                            };
+                            let t = stale_term;
+                            let r = self.learn_locked(&mut st, t).then_some(t);
                             st.writer_synced_term = 0;
                             r
                         };
@@ -1487,7 +1746,11 @@ impl QuasarBackend {
                 }
             }
             if commit_acks < needed_remote {
-                return Err(BackendError::NoLeader);
+                // The certificate exists and is committed here: the write is
+                // final even though too few peers confirmed it in time.
+                return Err(BackendError::OutcomeUnknown(format!(
+                    "certified at height {height}, {commit_acks}/{needed_remote} peer commits confirmed"
+                )));
             }
         }
         Ok(())
@@ -1540,7 +1803,7 @@ impl QuasarBackend {
             return Err(BackendError::NoLeader);
         }
 
-        let (tx, mut rx) = mpsc::channel::<(bool, u64)>(remotes.len());
+        let (tx, mut rx) = mpsc::channel::<PeerReply>(remotes.len());
         for peer in remotes.iter().cloned() {
             let this = Arc::clone(self);
             let recs_clone = records.clone();
@@ -1556,24 +1819,35 @@ impl QuasarBackend {
         drop(tx);
 
         let mut acks = 0usize;
-        while let Some((ok, stale_term)) = rx.recv().await {
-            if stale_term > 0 {
-                let mut st = self.state.write().unwrap();
-                if stale_term > st.term {
-                    st.term = stale_term;
-                    self.store.set_term(stale_term);
+        let mut unknown = 0usize;
+        let mut stale = 0u64;
+        while let Some(reply) = rx.recv().await {
+            match reply {
+                PeerReply::Accepted => {
+                    acks += 1;
+                    if acks >= needed_remote {
+                        return Ok(());
+                    }
                 }
-                st.writer_synced_term = 0;
-                return Err(BackendError::NoLeader);
-            }
-            if ok {
-                acks += 1;
-                if acks >= needed_remote {
-                    return Ok(());
-                }
+                PeerReply::Stale(t) => stale = stale.max(t),
+                PeerReply::Unknown => unknown += 1,
+                PeerReply::Refused | PeerReply::NotSent => {}
             }
         }
-        Err(BackendError::NoLeader)
+
+        if stale > 0 {
+            let mut st = self.state.write().unwrap();
+            self.learn_locked(&mut st, stale);
+            st.writer_synced_term = 0;
+        }
+        if acks == 0 && unknown == 0 {
+            // Every peer refused or was never asked: nothing was applied.
+            return Err(BackendError::NoLeader);
+        }
+        // Some peer may hold the records and a later leader may commit them.
+        Err(BackendError::OutcomeUnknown(format!(
+            "{acks}/{needed_remote} replicas acknowledged, {unknown} did not answer"
+        )))
     }
 
     async fn replicate_one_peer_records(
@@ -1584,17 +1858,17 @@ impl QuasarBackend {
         prev_term: u64,
         records: Vec<WalRecord>,
         timeout: Duration,
-    ) -> (bool, u64) {
+    ) -> PeerReply {
         let _permit = if let Some(sem) = self.peer_rep_sem.get(&peer.id) {
             if self.is_peer_alive(&peer.id) && !self.is_peer_failing(&peer.id) {
                 match tokio::time::timeout(timeout, sem.acquire()).await {
                     Ok(Ok(p)) => Some(p),
-                    _ => return (false, 0),
+                    _ => return PeerReply::NotSent,
                 }
             } else {
                 match sem.try_acquire() {
                     Ok(p) => Some(p),
-                    Err(_) => return (false, 0),
+                    Err(_) => return PeerReply::NotSent,
                 }
             }
         } else {
@@ -1608,101 +1882,96 @@ impl QuasarBackend {
             prev_term,
             records: records.clone(),
         };
-        let resp_frame = match self
+        let resp = match self
             .transport
-            .call(&peer.addr, MSG_APPEND_REQ, encode_append_req(&req), timeout)
+            .exchange(&peer.addr, MSG_APPEND_REQ, encode_append_req(&req), timeout, 2)
             .await
         {
-            Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
-            _ => {
+            Ok(f) if f.msg_type == MSG_APPEND_RESP => match decode_append_resp(&f.payload) {
+                Ok(r) => r,
+                Err(_) => {
+                    self.mark_peer_failed(&peer.id);
+                    return PeerReply::Unknown;
+                }
+            },
+            Ok(_) => {
                 self.mark_peer_failed(&peer.id);
-                return (false, 0);
+                return PeerReply::Unknown;
             }
-        };
-        let Ok(resp) = decode_append_resp(&resp_frame.payload) else {
-            self.mark_peer_failed(&peer.id);
-            return (false, 0);
+            Err(fail) => {
+                self.mark_peer_failed(&peer.id);
+                return match fail.fate {
+                    Fate::NotSent => PeerReply::NotSent,
+                    Fate::Unknown => PeerReply::Unknown,
+                };
+            }
         };
         self.clear_peer_failed(&peer.id);
         if resp.stale_term {
-            return (false, resp.term);
+            return PeerReply::Stale(resp.term);
         }
         if resp.ok {
-            return (true, 0);
+            return PeerReply::Accepted;
         }
         if !resp.need_sync {
-            return (false, 0);
+            return PeerReply::Refused;
         }
 
+        // The peer lags: bring it up to date, then send the records again. Until
+        // the second append leaves, the records are applied nowhere new.
         let sync_payload = self.store.sync_payload(resp.revision, false);
-        if sync_payload.is_snapshot {
-            if let Some(snap) = sync_payload.snapshot {
-                let snap_resp = match self
-                    .transport
-                    .call(
-                        &peer.addr,
-                        MSG_SNAPSHOT,
-                        encode_snapshot_payload(&snap),
-                        timeout,
-                    )
-                    .await
-                {
-                    Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
-                    _ => return (false, 0),
+        let retry_req = if sync_payload.is_snapshot {
+            let Some(snap) = sync_payload.snapshot else {
+                return PeerReply::Refused;
+            };
+            let snap_resp = match self
+                .transport
+                .call(&peer.addr, MSG_SNAPSHOT, encode_snapshot_payload(&snap), timeout)
+                .await
+            {
+                Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
+                _ => return PeerReply::Refused,
+            };
+            let Ok(sr) = decode_append_resp(&snap_resp.payload) else {
+                return PeerReply::Refused;
+            };
+            if !sr.ok {
+                return if sr.stale_term {
+                    PeerReply::Stale(sr.term)
+                } else {
+                    PeerReply::Refused
                 };
-                let Ok(sr) = decode_append_resp(&snap_resp.payload) else {
-                    return (false, 0);
-                };
-                if !sr.ok {
-                    return (false, if sr.stale_term { sr.term } else { 0 });
-                }
-                let retry_frame = match self
-                    .transport
-                    .call(&peer.addr, MSG_APPEND_REQ, encode_append_req(&req), timeout)
-                    .await
-                {
-                    Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
-                    _ => return (false, 0),
-                };
-                let Ok(rr) = decode_append_resp(&retry_frame.payload) else {
-                    return (false, 0);
-                };
-                if rr.stale_term {
-                    return (false, rr.term);
-                }
-                return (rr.ok, 0);
             }
-        }
-
-        let mut batch = sync_payload.entries;
-        batch.extend(records);
-        let retry_req = AppendReq {
-            writer_id: self.cfg.node_id.clone(),
-            term,
-            prev_rev: resp.revision,
-            prev_term: 0,
-            records: batch,
+            req
+        } else {
+            let mut batch = sync_payload.entries;
+            batch.extend(records);
+            AppendReq {
+                writer_id: self.cfg.node_id.clone(),
+                term,
+                prev_rev: resp.revision,
+                prev_term: 0,
+                records: batch,
+            }
         };
-        let retry_frame = match self
+        match self
             .transport
-            .call(
-                &peer.addr,
-                MSG_APPEND_REQ,
-                encode_append_req(&retry_req),
-                timeout,
-            )
+            .exchange(&peer.addr, MSG_APPEND_REQ, encode_append_req(&retry_req), timeout, 1)
             .await
         {
-            Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
-            _ => return (false, 0),
-        };
-        let Ok(rr) = decode_append_resp(&retry_frame.payload) else {
-            return (false, 0);
-        };
-        if rr.stale_term {
-            return (false, rr.term);
+            Ok(f) if f.msg_type == MSG_APPEND_RESP => match decode_append_resp(&f.payload) {
+                Ok(rr) if rr.stale_term => PeerReply::Stale(rr.term),
+                Ok(rr) if rr.ok => PeerReply::Accepted,
+                Ok(rr) if rr.need_sync => PeerReply::Unknown,
+                Ok(_) => PeerReply::Refused,
+                Err(_) => PeerReply::Unknown,
+            },
+            Ok(_) => PeerReply::Unknown,
+            Err(fail) => match fail.fate {
+                Fate::NotSent => PeerReply::NotSent,
+                Fate::Unknown => PeerReply::Unknown,
+            },
         }
-        (rr.ok, 0)
     }
 
     /// Majority read barrier. A read is served only after a quorum (this node
@@ -1766,14 +2035,11 @@ impl QuasarBackend {
                 if max_term > 0 {
                     let raised = {
                         let mut st = self.state.write().unwrap();
-                        if max_term > st.term {
-                            st.term = max_term;
-                            self.store.set_term(max_term);
+                        let raised = self.learn_locked(&mut st, max_term);
+                        if raised {
                             st.writer_synced_term = 0;
-                            true
-                        } else {
-                            false
                         }
+                        raised
                     };
                     if raised {
                         let _ = self.persist_bft_term_if_needed(max_term).await;
@@ -1803,32 +2069,52 @@ impl QuasarBackend {
         self.catch_up_from(&writer_addr, min_rev, false).await
     }
 
+    /// Hands a client write to the writer, once. `Ok(None)` means the write
+    /// was not taken and nothing was applied: the request never left this node,
+    /// or the peer was not the writer. Once the request may have reached the
+    /// writer every failure is `OutcomeUnknown`: the writer may commit it, and
+    /// sending it again would apply it twice.
     async fn forward_write(
         &self,
         writer_addr: &str,
         req: ForwardWriteReq,
-    ) -> Result<ForwardWriteResp, BackendError> {
-        let frame = self
+    ) -> Result<Option<ForwardWriteResp>, BackendError> {
+        let frame = match self
             .transport
-            .call(
+            .call_once(
                 writer_addr,
                 MSG_FORWARD_WRITE_REQ,
                 encode_forward_write_req(&req),
                 self.cfg.rpc_timeout,
             )
             .await
-            .map_err(|e| BackendError::Internal(format!("quasar forward write: {e}")))?;
-        if frame.msg_type != MSG_FORWARD_WRITE_RESP {
-            return Err(BackendError::Internal(
-                "quasar: unexpected forward-write response frame".into(),
-            ));
+        {
+            Ok(f) => f,
+            Err(CallFail {
+                fate: Fate::NotSent,
+                ..
+            }) => return Ok(None),
+            Err(CallFail { err, .. }) => {
+                return Err(BackendError::OutcomeUnknown(format!(
+                    "forwarded write to {writer_addr}: {err}"
+                )))
+            }
+        };
+        let resp = match decode_forward_write_resp(&frame.payload) {
+            Ok(r) if frame.msg_type == MSG_FORWARD_WRITE_RESP => r,
+            _ => {
+                return Err(BackendError::OutcomeUnknown(format!(
+                    "forwarded write to {writer_addr}: unreadable reply"
+                )))
+            }
+        };
+        if resp.err_code == ERR_CODE_NO_LEADER {
+            return Ok(None);
         }
-        let resp = decode_forward_write_resp(&frame.payload)
-            .map_err(|e| BackendError::Internal(format!("decode forward write resp: {e}")))?;
         if resp.err_code == ERR_CODE_NONE && resp.rev > self.store.current_revision() {
             let _ = self.catch_up_from(writer_addr, resp.rev, false).await;
         }
-        Ok(resp)
+        Ok(Some(resp))
     }
 
     async fn wait_retry(self: &Arc<Self>) -> Result<(), BackendError> {
@@ -1896,15 +2182,15 @@ impl QuasarBackend {
                             lease,
                         },
                     )
-                    .await
+                    .await?
                 {
-                    Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                    Some(resp) => {
                         if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
                             return Err(err);
                         }
                         return Ok(resp.rev);
                     }
-                    _ => {
+                    None => {
                         self.wait_retry().await?;
                         continue;
                     }
@@ -1992,15 +2278,15 @@ impl QuasarBackend {
                             lease,
                         },
                     )
-                    .await
+                    .await?
                 {
-                    Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                    Some(resp) => {
                         if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
                             return Err(err);
                         }
                         return Ok((resp.rev, resp.kv, resp.ok));
                     }
-                    _ => {
+                    None => {
                         self.wait_retry().await?;
                         continue;
                     }
@@ -2088,15 +2374,15 @@ impl QuasarBackend {
                             lease: 0,
                         },
                     )
-                    .await
+                    .await?
                 {
-                    Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                    Some(resp) => {
                         if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
                             return Err(err);
                         }
                         return Ok((resp.rev, resp.kv, resp.ok));
                     }
-                    _ => {
+                    None => {
                         self.wait_retry().await?;
                         continue;
                     }
@@ -2177,15 +2463,15 @@ impl QuasarBackend {
                             lease: 0,
                         },
                     )
-                    .await
+                    .await?
                 {
-                    Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                    Some(resp) => {
                         if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
                             return Err(err);
                         }
                         return Ok(resp.rev);
                     }
-                    _ => {
+                    None => {
                         self.wait_retry().await?;
                         continue;
                     }
@@ -2268,15 +2554,15 @@ impl QuasarBackend {
                             lease: 0,
                         },
                     )
-                    .await
+                    .await?
                 {
-                    Ok(resp) if resp.err_code != ERR_CODE_NO_LEADER => {
+                    Some(resp) => {
                         if let Some(err) = code_to_error(resp.err_code, &resp.err_msg) {
                             return Err(err);
                         }
                         return Ok((resp.rev, resp.ok));
                     }
-                    _ => {
+                    None => {
                         self.wait_retry().await?;
                         continue;
                     }
@@ -2399,53 +2685,29 @@ impl QuasarBackend {
             Err(e) => return fail(false, false, 0, 0, e.to_string()),
         };
 
-        let (local_term, raised) = {
-            let mut st = self.state.write().unwrap();
-            if !req.writer_id.is_empty() && req.writer_id != self.cfg.node_id {
-                let fallback_addr = self.cfg.peer_addr(&req.writer_id).unwrap_or_default();
-                let entry = st
-                    .alive
-                    .entry(req.writer_id.clone())
-                    .or_insert_with(|| PeerState {
-                        id: req.writer_id.clone(),
-                        addr: fallback_addr.clone(),
-                        last_seen: Instant::now(),
-                        term: req.term,
-                        revision: 0,
-                        last_entry_term: 0,
-                        compact_revision: 0,
-                    });
-                if entry.addr.is_empty() {
-                    entry.addr = fallback_addr;
-                }
-                entry.last_seen = Instant::now();
-                if req.term > entry.term {
-                    entry.term = req.term;
-                }
-            }
-            if req.term < st.term {
+        self.note_writer(&req.writer_id, req.term);
+        // The term is on disk before this member signs for it.
+        let local_term = match self.follow(req.term, Some(&req.writer_id)).await {
+            Ok(Grant::Granted(t)) => t,
+            Ok(Grant::Stale(t)) => {
                 return fail(
                     true,
                     false,
-                    st.term,
+                    t,
                     self.store.current_revision(),
                     "stale term".into(),
-                );
+                )
             }
-            let raised = if req.term > st.term {
-                st.term = req.term;
-                self.store.set_term(req.term);
-                Some(req.term)
-            } else {
-                None
-            };
-            (st.term, raised)
+            Err(e) => {
+                return fail(
+                    false,
+                    false,
+                    self.state.read().unwrap().term,
+                    self.store.current_revision(),
+                    e.to_string(),
+                )
+            }
         };
-        if let Some(t) = raised {
-            if let Err(e) = self.persist_bft_term_if_needed(t).await {
-                return fail(false, false, local_term, self.store.current_revision(), e.to_string());
-            }
-        }
 
         if req.epoch_height != bft.config().epoch_height
             || pos.chain_id != bft.config().chain_id
@@ -2531,25 +2793,20 @@ impl QuasarBackend {
             Ok(r) => r,
             Err(e) => return resp_err(false, 0, 0, e.to_string()),
         };
-        let (local_term, raised) = {
-            let mut st = self.state.write().unwrap();
-            if req.term < st.term {
-                return resp_err(true, st.term, self.store.current_revision(), "stale term".into());
+        let local_term = match self.follow(req.term, Some(&req.writer_id)).await {
+            Ok(Grant::Granted(t)) => t,
+            Ok(Grant::Stale(t)) => {
+                return resp_err(true, t, self.store.current_revision(), "stale term".into())
             }
-            let raised = if req.term > st.term {
-                st.term = req.term;
-                self.store.set_term(req.term);
-                Some(req.term)
-            } else {
-                None
-            };
-            (st.term, raised)
+            Err(e) => {
+                return resp_err(
+                    false,
+                    self.state.read().unwrap().term,
+                    self.store.current_revision(),
+                    e.to_string(),
+                )
+            }
         };
-        if let Some(t) = raised {
-            if let Err(e) = self.persist_bft_term_if_needed(t).await {
-                return resp_err(false, local_term, self.store.current_revision(), e.to_string());
-            }
-        }
 
         let cert = match decode_quorum_cert(&req.cert_bytes) {
             Ok(c) => c,
@@ -2648,48 +2905,37 @@ impl QuasarBackend {
             }
         };
 
-        let local_term = {
-            let mut st = self.state.write().unwrap();
-            if !req.writer_id.is_empty() && req.writer_id != self.cfg.node_id {
-                let fallback_addr = self.cfg.peer_addr(&req.writer_id).unwrap_or_default();
-                let entry = st
-                    .alive
-                    .entry(req.writer_id.clone())
-                    .or_insert_with(|| PeerState {
-                        id: req.writer_id.clone(),
-                        addr: fallback_addr.clone(),
-                        last_seen: Instant::now(),
-                        term: req.term,
-                        revision: 0,
-                        last_entry_term: 0,
-                        compact_revision: 0,
-                    });
-                if entry.addr.is_empty() {
-                    entry.addr = fallback_addr;
-                }
-                entry.last_seen = Instant::now();
-                if req.term > entry.term {
-                    entry.term = req.term;
-                }
-            }
-            if req.term < st.term {
+        self.note_writer(&req.writer_id, req.term);
+        // The term and the writer are on disk before anything below can be
+        // acknowledged.
+        let local_term = match self.follow(req.term, Some(&req.writer_id)).await {
+            Ok(Grant::Granted(t)) => t,
+            Ok(Grant::Stale(t)) => {
                 return ZapFrame {
                     msg_type: MSG_APPEND_RESP,
                     flags: 0,
                     req_id: 0,
                     payload: encode_append_resp(&AppendResp {
                         stale_term: true,
-                        term: st.term,
+                        term: t,
                         revision: self.store.current_revision(),
                         ..Default::default()
                     }),
-                };
+                }
             }
-            if req.term > st.term {
-                st.term = req.term;
-                self.store.set_term(req.term);
+            Err(e) => {
+                return ZapFrame {
+                    msg_type: MSG_APPEND_RESP,
+                    flags: 0,
+                    req_id: 0,
+                    payload: encode_append_resp(&AppendResp {
+                        term: self.state.read().unwrap().term,
+                        revision: self.store.current_revision(),
+                        err_msg: e.to_string(),
+                        ..Default::default()
+                    }),
+                }
             }
-            st.term
         };
 
         let _sync_guard = self.sync_mu.lock().await;
@@ -2803,25 +3049,34 @@ impl QuasarBackend {
             }
         };
 
-        let local_term = {
-            let mut st = self.state.write().unwrap();
-            if snap.term < st.term {
+        let local_term = match self.follow(snap.term, None).await {
+            Ok(Grant::Granted(t)) => t,
+            Ok(Grant::Stale(t)) => {
                 return ZapFrame {
                     msg_type: MSG_APPEND_RESP,
                     flags: 0,
                     req_id: 0,
                     payload: encode_append_resp(&AppendResp {
                         stale_term: true,
-                        term: st.term,
+                        term: t,
                         revision: self.store.current_revision(),
                         ..Default::default()
                     }),
-                };
+                }
             }
-            if snap.term > st.term {
-                st.term = snap.term;
+            Err(e) => {
+                return ZapFrame {
+                    msg_type: MSG_APPEND_RESP,
+                    flags: 0,
+                    req_id: 0,
+                    payload: encode_append_resp(&AppendResp {
+                        term: self.state.read().unwrap().term,
+                        revision: self.store.current_revision(),
+                        err_msg: e.to_string(),
+                        ..Default::default()
+                    }),
+                }
             }
-            st.term
         };
 
         let _sync_guard = self.sync_mu.lock().await;
@@ -2844,16 +3099,33 @@ impl QuasarBackend {
                 }),
             };
         }
-        if let Err(e) = self.store.install_snapshot_async(snap).await {
-            return ZapFrame {
-                msg_type: MSG_APPEND_RESP,
-                flags: 0,
-                req_id: 0,
-                payload: encode_append_resp(&AppendResp {
-                    err_msg: e.to_string(),
-                    ..Default::default()
-                }),
-            };
+        match self.store.install_snapshot_async(snap).await {
+            Ok(true) => {}
+            // A commit landed between the check above and the install.
+            Ok(false) => {
+                return ZapFrame {
+                    msg_type: MSG_APPEND_RESP,
+                    flags: 0,
+                    req_id: 0,
+                    payload: encode_append_resp(&AppendResp {
+                        term: local_term,
+                        revision: self.store.current_revision(),
+                        err_msg: "snapshot would erase committed entries".into(),
+                        ..Default::default()
+                    }),
+                };
+            }
+            Err(e) => {
+                return ZapFrame {
+                    msg_type: MSG_APPEND_RESP,
+                    flags: 0,
+                    req_id: 0,
+                    payload: encode_append_resp(&AppendResp {
+                        err_msg: e.to_string(),
+                        ..Default::default()
+                    }),
+                };
+            }
         }
 
         ZapFrame {
@@ -3355,3 +3627,6 @@ impl StorageBackend for Arc<QuasarBackend> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

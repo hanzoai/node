@@ -54,6 +54,7 @@ pub const ERR_CODE_COMPACTED: u8 = 2;
 pub const ERR_CODE_FUTURE_REV: u8 = 3;
 pub const ERR_CODE_NO_LEADER: u8 = 4;
 pub const ERR_CODE_INTERNAL: u8 = 5;
+pub const ERR_CODE_OUTCOME_UNKNOWN: u8 = 6;
 
 #[derive(Debug, Clone)]
 pub struct ZapFrame {
@@ -858,6 +859,7 @@ pub fn error_to_code(err: Option<&BackendError>) -> (u8, String) {
         Some(BackendError::Compacted { .. }) => (ERR_CODE_COMPACTED, String::new()),
         Some(BackendError::FutureRev) => (ERR_CODE_FUTURE_REV, String::new()),
         Some(BackendError::NoLeader) => (ERR_CODE_NO_LEADER, String::new()),
+        Some(BackendError::OutcomeUnknown(m)) => (ERR_CODE_OUTCOME_UNKNOWN, m.clone()),
         Some(other) => (ERR_CODE_INTERNAL, other.to_string()),
     }
 }
@@ -869,6 +871,7 @@ pub fn code_to_error(code: u8, msg: &str) -> Option<BackendError> {
         ERR_CODE_COMPACTED => Some(BackendError::Compacted { compact_rev: 0 }),
         ERR_CODE_FUTURE_REV => Some(BackendError::FutureRev),
         ERR_CODE_NO_LEADER => Some(BackendError::NoLeader),
+        ERR_CODE_OUTCOME_UNKNOWN => Some(BackendError::OutcomeUnknown(msg.to_string())),
         _ => Some(BackendError::Internal(if msg.is_empty() {
             "quasar: remote internal error".to_string()
         } else {
