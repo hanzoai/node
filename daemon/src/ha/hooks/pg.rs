@@ -77,8 +77,9 @@ pub fn writer_addr(addr: &str) -> Result<SocketAddr, String> {
 /// template must: `sslmode=verify-full` and an `sslrootcert`, `port={port}`, and
 /// the writer's IP as either `host={host}` (the certificate holds that IP) or
 /// `hostaddr={host}` beside a fixed `host=<name>` (the certificate holds that
-/// name). Nothing else in it is a placeholder. It carries no `password`: the hook's role reads `primary_conninfo`
-/// (`pg_read_all_settings`), so a credential lives in the walreceiver's own passfile or in a client certificate. A
+/// name). Nothing else in it is a placeholder. It carries no `password` and no `sslpassword`: the hook's role reads
+/// `primary_conninfo` (`pg_read_all_settings`), so a credential lives in the walreceiver's own passfile or in a client
+/// certificate. A
 /// fixed `hostaddr` is refused: the address is the writer's, filled in at the call. `require_auth` (libpq 16 and
 /// later) may be put in the template; the hook does not require it, since an older libpq rejects the keyword.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,8 +98,10 @@ impl FollowTemplate {
         if get("sslrootcert").is_none_or(str::is_empty) {
             return Err("follow conninfo: sslrootcert is required".into());
         }
-        if get("password").is_some() {
-            return Err("follow conninfo: password is not allowed; primary_conninfo is readable by the hook's role".into());
+        for secret in ["password", "sslpassword"] {
+            if get(secret).is_some() {
+                return Err(format!("follow conninfo: {secret} is not allowed; primary_conninfo is readable by the hook's role"));
+            }
         }
         let named = |v: Option<&str>| v.is_some_and(|v| !v.is_empty() && !v.contains(['{', '}']));
         match (get("host"), get("hostaddr")) {
@@ -389,6 +392,30 @@ impl PgSessions {
     }
 }
 
+/// The most of a server's message that reaches a log or an error.
+const SAID_MAX: usize = 256;
+
+/// Whether a character may stand in a server's message that is logged: not a control (Cc), a line or paragraph separator
+/// (Zl, Zp) or a format character (Cf), which a terminal or a log viewer reads as a break, a reordering or a hidden span.
+fn inert(c: char) -> bool {
+    !(c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'))
+}
+
+/// A server's message as one bounded line: each character that is not inert is a space, and more than `SAID_MAX` characters
+/// end in `...`.
+fn one_line(said: &str) -> String {
+    let mut line: String = said.chars().take(SAID_MAX).map(|c| if inert(c) { c } else { ' ' }).collect();
+    if said.chars().nth(SAID_MAX).is_some() {
+        line.push_str("...");
+    }
+    line
+}
+
 async fn query(c: &tokio_postgres::Client, sql: &str, limit: Duration) -> Result<Vec<Vec<String>>, HookError> {
     let msgs = tokio::time::timeout(limit, c.simple_query(sql))
         .await
@@ -396,8 +423,7 @@ async fn query(c: &tokio_postgres::Client, sql: &str, limit: Duration) -> Result
         .map_err(|e| match e.as_db_error() {
             // The server's message says what failed, on one line; the SQLSTATE is the end of it and the only part read.
             Some(db) => {
-                let said: String = db.message().chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-                HookError::Engine(format!("pg: db error: {said} (SQLSTATE {})", db.code().code()))
+                HookError::Engine(format!("pg: db error: {} (SQLSTATE {})", one_line(db.message()), db.code().code()))
             }
             None => HookError::Engine(format!("pg: {e}")),
         })?;
@@ -1064,6 +1090,35 @@ pub(crate) mod tests {
         assert!(!lacks_the_right(&err), "a code written in the message is not the code of the error");
     }
 
+    #[tokio::test]
+    async fn the_servers_message_holds_no_separator_no_format_character_and_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = generate_ephemeral_pure_pq_pki("pg");
+        for (said, want) in [
+            ("a\u{2028}b\u{2029}c", "a b c"),
+            ("a\u{202e}b\u{202d}c\u{2066}d\u{2069}e", "a b c d e"),
+            ("a\u{200b}b\u{200f}c\u{feff}d\u{ad}e\u{2060}f", "a b c d e f"),
+            ("a\u{e0041}b\u{e007f}c\u{85}d", "a b c d"),
+            ("ОШИБКА: функция не существует «x»", "ОШИБКА: функция не существует «x»"),
+        ] {
+            let message = said.to_string();
+            let server = wire(&pki, move |sql: &str| if sql == DROP_WRITERS { answer_error("ERROR", "57014", &message) } else { answer_done() }).await;
+            let err = sessions(dir.path(), &pki, server.port).exec_any(DROP_WRITERS).await.unwrap_err();
+            assert_eq!(err.message(), format!("pg: db error: {want} (SQLSTATE 57014)"), "{said:?}");
+        }
+        let long = "x".repeat(SAID_MAX + 100);
+        let server = wire(&pki, move |sql: &str| if sql == DROP_WRITERS { answer_error("ERROR", "57014", &long) } else { answer_done() }).await;
+        let err = sessions(dir.path(), &pki, server.port).exec_any(DROP_WRITERS).await.unwrap_err();
+        assert_eq!(err.message(), format!("pg: db error: {}... (SQLSTATE 57014)", "x".repeat(SAID_MAX)));
+    }
+
+    #[test]
+    fn a_line_is_bounded_by_characters_not_bytes() {
+        let exact = "я".repeat(SAID_MAX);
+        assert_eq!(one_line(&exact), exact);
+        assert_eq!(one_line(&format!("{exact}я")), format!("{exact}..."));
+    }
+
     #[test]
     fn literals_are_quoted() {
         assert_eq!(quote_lit("a'b"), "'a''b'");
@@ -1161,6 +1216,8 @@ pub(crate) mod tests {
             ("postgres://u@{host}:{port}/db?sslmode=verify-full", "a URI"),
             ("host=sql hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca password=hunter2", "a password the role could read"),
             ("host={host} port={port} sslmode=verify-full sslrootcert=/ca password=''", "an empty password is a password keyword"),
+            ("host=sql hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca sslkey=/k sslpassword=hunter2", "a key password the role could read"),
+            ("host={host} port={port} sslmode=verify-full sslrootcert=/ca sslpassword=''", "an empty sslpassword is an sslpassword keyword"),
             ("host=sql hostaddr=10.0.0.9 port={port} sslmode=verify-full sslrootcert=/ca", "a fixed hostaddr"),
             ("host={host} hostaddr=10.0.0.9 port={port} sslmode=verify-full sslrootcert=/ca", "a fixed hostaddr beside the placeholder host"),
             ("host=sql hostaddr={host} port={port} sslmode=prefer sslrootcert=/ca", "sslmode=prefer"),
