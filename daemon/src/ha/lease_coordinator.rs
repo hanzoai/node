@@ -50,7 +50,9 @@ use tokio::time::Instant;
 
 pub const CANONICAL_PG_WRITER_KEY: &str = "/hanzo/ha/pg/writer";
 pub const CANONICAL_KV_MASTER_KEY: &str = "/hanzo/ha/kv/master";
-pub const CANONICAL_S3_FILER_KEY: &str = "/hanzo/ha/s3/filer";
+pub const CANONICAL_S3_MASTER_KEY: &str = "/hanzo/ha/s3/master";
+pub const CANONICAL_S3_FILER_KEY: &str = CANONICAL_S3_MASTER_KEY;
+pub const CANONICAL_PUBSUB_LEADER_KEY: &str = "/hanzo/ha/pubsub/leader";
 pub const CANONICAL_DATASTORE_WRITER_KEY: &str = "/hanzo/ha/datastore/writer";
 pub const CANONICAL_BASE_WRITER_KEY: &str = "/hanzo/ha/base/writer";
 pub const CANONICAL_CLOUD_LEADER_KEY: &str = "/hanzo/ha/cloud/leader";
@@ -323,11 +325,19 @@ struct HttpDomainSpec {
 const HTTP_DOMAINS: &[HttpDomainSpec] = &[
     HttpDomainSpec {
         name: "s3",
-        key: CANONICAL_S3_FILER_KEY,
-        default_port: 9000,
+        key: CANONICAL_S3_MASTER_KEY,
+        default_port: 9333,
         addr_env: "HANZO_HA_S3_ADDR",
         health_env: "HANZO_HA_S3_HEALTH_URL",
         takeover_env: "HANZO_HA_S3_TAKEOVER",
+    },
+    HttpDomainSpec {
+        name: "pubsub",
+        key: CANONICAL_PUBSUB_LEADER_KEY,
+        default_port: 4222,
+        addr_env: "HANZO_HA_PUBSUB_ADDR",
+        health_env: "HANZO_HA_PUBSUB_HEALTH_URL",
+        takeover_env: "HANZO_HA_PUBSUB_TAKEOVER",
     },
     HttpDomainSpec {
         name: "datastore",
@@ -367,7 +377,7 @@ impl LeaseCoordinatorConfig {
     /// Topology comes from configuration, never from built-in addresses:
     /// - `pg`: `HANZO_HA_PG_ADDR` + `HANZO_HA_PG_CONNINFO_FILE` (+ `HANZO_HA_PG_TAKEOVER`)
     /// - `kv`: `HANZO_HA_KV_ADDR` (+ `HANZO_HA_KV_PROBE_ADDR`, `HANZO_HA_KV_PASSWORD_FILE`, `HANZO_HA_KV_TAKEOVER`)
-    /// - `s3`, `datastore`, `base`, `cloud`, `chain`: `HANZO_HA_<SVC>_ADDR` +
+    /// - `s3`, `pubsub`, `datastore`, `base`, `cloud`, `chain`: `HANZO_HA_<SVC>_ADDR` +
     ///   `HANZO_HA_<SVC>_HEALTH_URL` (+ `HANZO_HA_<SVC>_TAKEOVER`)
     ///
     /// Timing is configurable via `HANZO_HA_LEASE_TTL_SECS` (default 30),
@@ -2678,7 +2688,7 @@ mod tests {
     }
 
     #[test]
-    fn all_seven_service_domains_parse_with_canonical_keys_and_defaults() {
+    fn all_eight_service_domains_parse_with_canonical_keys_and_defaults() {
         let cfg = LeaseCoordinatorConfig::from_lookup(
             "a",
             &members(&["a", "b", "c"]),
@@ -2686,9 +2696,12 @@ mod tests {
                 ("HANZO_HA_PG_ADDR", "192.0.2.1:5432"),
                 ("HANZO_HA_PG_CONNINFO_FILE", "/run/hanzo/pg-probe"),
                 ("HANZO_HA_KV_ADDR", "192.0.2.1:6380"),
-                ("HANZO_HA_S3_ADDR", "192.0.2.1:9000"),
-                ("HANZO_HA_S3_HEALTH_URL", "http://127.0.0.1:9000/minio/health/live"),
+                ("HANZO_HA_S3_ADDR", "192.0.2.1:9333"),
+                ("HANZO_HA_S3_HEALTH_URL", "http://127.0.0.1:9333/cluster/writer"),
                 ("HANZO_HA_S3_TAKEOVER", "true"),
+                ("HANZO_HA_PUBSUB_ADDR", "192.0.2.1:4222"),
+                ("HANZO_HA_PUBSUB_HEALTH_URL", "http://127.0.0.1:8223/primary"),
+                ("HANZO_HA_PUBSUB_TAKEOVER", "1"),
                 ("HANZO_HA_DATASTORE_ADDR", "192.0.2.1:8123"),
                 ("HANZO_HA_DATASTORE_HEALTH_URL", "http://127.0.0.1:8123/ping"),
                 ("HANZO_HA_BASE_ADDR", "192.0.2.1:8090"),
@@ -2710,7 +2723,7 @@ mod tests {
         assert_eq!(cfg.probe_timeout, Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS));
         assert_eq!(cfg.probe_timeout, Duration::from_secs(10));
 
-        assert_eq!(cfg.domains.len(), 7);
+        assert_eq!(cfg.domains.len(), 8);
         let summary: Vec<(&str, &str, bool)> = cfg
             .domains
             .iter()
@@ -2721,7 +2734,8 @@ mod tests {
             vec![
                 ("pg", CANONICAL_PG_WRITER_KEY, false),
                 ("kv", CANONICAL_KV_MASTER_KEY, false),
-                ("s3", CANONICAL_S3_FILER_KEY, true),
+                ("s3", CANONICAL_S3_MASTER_KEY, true),
+                ("pubsub", CANONICAL_PUBSUB_LEADER_KEY, true),
                 ("datastore", CANONICAL_DATASTORE_WRITER_KEY, false),
                 ("base", CANONICAL_BASE_WRITER_KEY, false),
                 ("cloud", CANONICAL_CLOUD_LEADER_KEY, false),

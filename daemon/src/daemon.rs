@@ -251,6 +251,7 @@ impl Daemon {
                     | "/v1/ha/ledger/verify"
                     | "/v1/ha/state"
                     | "/v1/ha/public-state"
+                    | "/v1/ha/leases"
                     | "/v1/cluster"
                     | "/v1/cluster/health"
                     | "/v1/k3s"
@@ -276,6 +277,13 @@ impl Daemon {
             me::effective_identity().map(|id| me::label(&id)).unwrap_or_default()
         } else {
             match req.bearer() {
+                Some(b)
+                    if via == Via::Http
+                        && (path == "/v1/ha/leases/create" || path == "/v1/ha/leases/cas")
+                        && ha_lease_token_matches(b) =>
+                {
+                    "ha/lease-client".into()
+                }
                 Some(b) if via == Via::Socket && (b.starts_with("sk-") || b.starts_with("hk-")) => {
                     me::effective_identity()
                         .map(|id| me::label(&id))
@@ -348,6 +356,31 @@ impl Daemon {
             }
         }
     }
+}
+
+/// Constant-time comparison against `HANZO_HA_LEASE_TOKEN_FILE` (read on each
+/// request so rotated tokens take effect without restarting `hanzod`).
+fn ha_lease_token_matches(bearer: &str) -> bool {
+    let Ok(path) = std::env::var("HANZO_HA_LEASE_TOKEN_FILE") else {
+        return false;
+    };
+    let path = path.trim();
+    if path.is_empty() {
+        return false;
+    }
+    let Ok(expected) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let expected = expected.trim().as_bytes();
+    let got = bearer.trim().as_bytes();
+    if expected.is_empty() || expected.len() != got.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in expected.iter().zip(got.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 #[cfg(test)]

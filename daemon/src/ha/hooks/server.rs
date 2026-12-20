@@ -57,7 +57,11 @@ impl HookConfig {
             "kv" => {
                 let addr = get("HANZO_HA_KV_PROBE_ADDR").or_else(|| get("HANZO_HA_KV_ADDR")).ok_or("HANZO_HA_KV_ADDR is required")?;
                 let min = get("HANZO_HA_KV_MIN_REPLICAS").map(|v| v.parse::<u32>().map_err(|e| e.to_string())).transpose()?.unwrap_or(1);
-                Ok(Arc::new(Hook::new(&self.node, fence, KvBackend::new(addr, get("HANZO_HA_KV_PASSWORD_FILE").map(PathBuf::from), min).with_user(get("HANZO_HA_KV_USER")))))
+                let pw_file = get("HANZO_HA_KV_HOOK_PASSWORD_FILE")
+                    .or_else(|| get("HANZO_HA_KV_PASSWORD_FILE"))
+                    .map(PathBuf::from);
+                let user = get("HANZO_HA_KV_HOOK_USER").or_else(|| get("HANZO_HA_KV_USER"));
+                Ok(Arc::new(Hook::new(&self.node, fence, KvBackend::new(addr, pw_file, min).with_user(user))))
             }
             "pg" => {
                 let file = get("HANZO_HA_PG_CONNINFO_FILE").ok_or("HANZO_HA_PG_CONNINFO_FILE is required")?;
@@ -436,7 +440,7 @@ mod tests {
         let get = move |k: &str| match k {
             "HANZO_HA_KV_HOOK_URL" => Some(url.clone()),
             "HANZO_HA_KV_HOOK_TOKEN_FILE" => Some(tok_s.clone()),
-            "HANZO_HA_NODE_ID" => Some("evo".into()),
+            "HANZO_HA_NODE_ID" => Some("node-a".into()),
             "HANZO_HA_KV_FENCE_FILE" => Some(fence_s.clone()),
             "HANZO_HA_KV_ADDR" => Some(kv_addr.clone()),
             _ => None,
@@ -478,7 +482,7 @@ mod tests {
         let get = move |k: &str| match k {
             "HANZO_HA_KV_HOOK_URL" => Some(url.clone()),
             "HANZO_HA_KV_HOOK_TOKEN_FILE" => Some(tok_s.clone()),
-            "HANZO_HA_NODE_ID" => Some("evo".into()),
+            "HANZO_HA_NODE_ID" => Some("node-a".into()),
             "HANZO_HA_KV_FENCE_FILE" => Some(fence_s.clone()),
             "HANZO_HA_KV_ADDR" => Some(dead_addr.clone()),
             _ => None,
@@ -489,6 +493,98 @@ mod tests {
         // Hook is listening and fails closed (502) while the engine is unreachable.
         let (code, _) = http(h.addr(), "GET", "/position", Some("hook-tok"), "").await;
         assert_eq!(code, 502);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn kv_hook_prefers_dedicated_hook_acl_credentials_over_probe_credentials() {
+        let d = tempfile::tempdir().unwrap();
+        let tok = d.path().join("tok");
+        let fence = d.path().join("fence");
+        let probe_pw = d.path().join("probe.pass");
+        let hook_pw = d.path().join("ha.pass");
+        std::fs::write(&tok, "hook-tok\n").unwrap();
+        std::fs::write(&probe_pw, "probe-only-pass\n").unwrap();
+        std::fs::write(&hook_pw, "ha-hook-pass\n").unwrap();
+
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kv_addr = l.local_addr().unwrap().to_string();
+        let seen_auth = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let seen_c = seen_auth.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = l.accept().await else { return };
+                let seen_c = seen_c.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = sock.into_split();
+                    let mut r = BufReader::new(r);
+                    while let Ok(super::super::kv::tests::FakeKv { .. }) = Ok::<_, ()>(super::super::kv::tests::FakeKv::default()) {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let n: usize = line.trim().trim_start_matches('*').parse().unwrap_or(0);
+                        let mut parts = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let mut len_line = String::new();
+                            if r.read_line(&mut len_line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let len: usize = len_line.trim().trim_start_matches('$').parse().unwrap_or(0);
+                            let mut buf = vec![0u8; len + 2];
+                            if r.read_exact(&mut buf).await.is_err() {
+                                return;
+                            }
+                            buf.truncate(len);
+                            parts.push(String::from_utf8_lossy(&buf).into_owned());
+                        }
+                        let cmd = parts.first().map(|s| s.to_uppercase()).unwrap_or_default();
+                        let reply = match cmd.as_str() {
+                            "AUTH" => {
+                                seen_c.lock().unwrap().push(parts.clone());
+                                "+OK\r\n".to_string()
+                            }
+                            "INFO" => {
+                                let t = "role:slave\r\nslave_repl_offset:77\r\n";
+                                format!("${}\r\n{}\r\n", t.len(), t)
+                            }
+                            "CONFIG" => "+OK\r\n".to_string(),
+                            "SET" => "-READONLY replica\r\n".to_string(),
+                            "CLIENT" => ":0\r\n".to_string(),
+                            _ => "+OK\r\n".to_string(),
+                        };
+                        if w.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let tok_s = tok.to_string_lossy().into_owned();
+        let fence_s = fence.to_string_lossy().into_owned();
+        let probe_s = probe_pw.to_string_lossy().into_owned();
+        let hook_s = hook_pw.to_string_lossy().into_owned();
+        let get = move |k: &str| match k {
+            "HANZO_HA_KV_HOOK_URL" => Some("http://127.0.0.1:0".into()),
+            "HANZO_HA_KV_HOOK_TOKEN_FILE" => Some(tok_s.clone()),
+            "HANZO_HA_NODE_ID" => Some("node-a".into()),
+            "HANZO_HA_KV_FENCE_FILE" => Some(fence_s.clone()),
+            "HANZO_HA_KV_ADDR" => Some(kv_addr.clone()),
+            "HANZO_HA_KV_PASSWORD_FILE" => Some(probe_s.clone()),
+            "HANZO_HA_KV_HOOK_USER" => Some("ha".into()),
+            "HANZO_HA_KV_HOOK_PASSWORD_FILE" => Some(hook_s.clone()),
+            _ => None,
+        };
+
+        let mut handles = spawn_from_env(&get).await.unwrap();
+        let h = handles.remove(0);
+        let (code, pos) = http(h.addr(), "GET", "/position", Some("hook-tok"), "").await;
+        assert_eq!(code, 200);
+        assert_eq!(pos["position"].as_u64(), Some(77));
+        let auths = seen_auth.lock().unwrap().clone();
+        assert!(!auths.is_empty());
+        assert_eq!(auths[0], vec!["AUTH", "ha", "ha-hook-pass"]);
         h.shutdown().await;
     }
 }
