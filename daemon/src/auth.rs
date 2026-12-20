@@ -19,6 +19,7 @@ use base64::Engine as _;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65};
 use serde::Deserialize;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -209,10 +210,21 @@ fn get_json(url: &str) -> Result<serde_json::Value, String> {
     r.into_json().map_err(|e| format!("{url}: {e}"))
 }
 
-fn secure(url: &str) -> bool {
-    url.starts_with("https://")
-        || url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://localhost")
+/// https anywhere; plain http only to the loopback host itself, compared as parsed.
+fn secure(address: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(address) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(host)) => host == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 impl Verifier {
@@ -478,6 +490,83 @@ mod tests {
         for alg in [Algorithm::HS256, Algorithm::RS256, Algorithm::ES256] {
             assert!(keys.select(Some("local"), alg).is_err());
         }
+    }
+
+    #[test]
+    fn plain_http_is_allowed_only_to_the_loopback_host_itself() {
+        for allowed in [
+            "https://iam.example",
+            "http://localhost",
+            "http://LOCALHOST:8000/jwks",
+            "http://127.0.0.1:3690",
+            "http://[::1]:3690/jwks",
+        ] {
+            assert!(secure(allowed), "{allowed}");
+        }
+        for refused in [
+            "http://iam.example",
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://localhost@evil.example/",
+            "http://127.0.0.1@evil.example/",
+            "http://evil.example/localhost",
+            "http://127.0.0.2",
+            "http://[::2]",
+            "ftp://localhost",
+            "localhost",
+            "",
+        ] {
+            assert!(!secure(refused), "{refused}");
+        }
+    }
+
+    /// A discovery document served on loopback that names `jwks_uri`; returns its origin.
+    fn discovery_naming(jwks_uri: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let body = serde_json::json!({ "issuer": origin, "jwks_uri": jwks_uri }).to_string();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).map(|n| n > 2).unwrap_or(false) {
+                    line.clear();
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        origin
+    }
+
+    #[test]
+    fn a_look_alike_loopback_origin_or_jwks_uri_is_refused_before_any_key_is_fetched() {
+        let token = sized_token(&random_seed());
+        for origin in [
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+        ] {
+            let refused = Verifier::new(origin.into()).verify(&token).unwrap_err();
+            assert_eq!(refused, "the sign-in origin is not https", "{origin}");
+        }
+        for jwks_uri in [
+            "http://localhost.evil.example/jwks",
+            "http://127.0.0.1.evil.example/jwks",
+        ] {
+            let refused = Verifier::new(discovery_naming(jwks_uri))
+                .verify(&token)
+                .unwrap_err();
+            assert_eq!(refused, "jwks_uri is not https", "{jwks_uri}");
+        }
+        // The loopback host itself passes the check and fails later, at the fetch.
+        let reached = Verifier::new(discovery_naming("http://127.0.0.1:1/jwks"))
+            .verify(&token)
+            .unwrap_err();
+        assert!(reached.contains("127.0.0.1:1/jwks"), "{reached}");
     }
 
     fn claims(json: &str) -> Claims {

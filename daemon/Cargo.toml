@@ -63,6 +63,7 @@ ring = "0.17"
 toml = "0.8"
 jsonwebtoken = "9"
 ureq = "2"
+url = "2"
 # Pure native Rust HA Quasar+ZAP consensus + etcd v3 gRPC adapter (zero Go FFI, zero protoc).
 crc32fast = "1"
 lux-consensus = "1.23.1"
