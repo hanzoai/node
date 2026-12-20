@@ -60,7 +60,7 @@ fn oidc(public: String) -> u16 {
             let body = if head.starts_with("GET /.well-known/openid-configuration") {
                 format!(r#"{{"issuer":"http://127.0.0.1:{port}","jwks_uri":"http://127.0.0.1:{port}/jwks"}}"#)
             } else {
-                format!(r#"{{"keys":[{{"kty":"AKP","alg":"ML-DSA-65","use":"sig","kid":"k","pub":"{public}"}}]}}"#)
+                format!(r#"{{"keys":[{{"kty":"MLDSA","alg":"MLDSA65","use":"sig","kid":"k","x":"{public}"}}]}}"#)
             };
             let _ = write!(
                 c,
@@ -75,7 +75,7 @@ fn oidc(public: String) -> u16 {
 /// A compact JWS signed ML-DSA-65 with the empty context, as IAM issues.
 fn token(seed: &[u8; 32], issuer: &str, owner: &str) -> String {
     let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
-    let header = serde_json::json!({ "alg": "ML-DSA-65", "kid": "k", "typ": "JWT" });
+    let header = serde_json::json!({ "alg": "MLDSA65", "kid": "k", "typ": "JWT" });
     let claims = serde_json::json!({ "iss": issuer, "exp": exp, "owner": owner, "name": "node-admin" });
     let input = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
     let sig = SigningKey::<MlDsa65>::from_seed(&Seed::from(*seed))

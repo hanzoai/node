@@ -222,6 +222,14 @@ while the policy has `gpu: false`; memory admission (engine budget and job reser
 `memory_gib` as its ceiling. Running jobs finish when a window closes. The tray's Capacity menu
 toggles the base `gpu`.
 
+## Node IAM
+
+`daemon/src/auth.rs` checks IAM discovery, the unique signing key named by the JWS,
+the ML-DSA-65 signature, issuer and expiration before the daemon admits its owner.
+The issuer contract is Hanzo IAM `pkg/schema.AlgMLDSA65` (`MLDSA65`, `kty=MLDSA`,
+base64url `x`). A change to the published key format requires a coordinated IAM and
+node release. Machine registration and CLI bearer verification are separate checks.
+
 ## This host on the device registry (`/v1/devices`)
 
 `daemon/src/machine.rs` + `sync.rs`. hanzod links at `POST /v1/devices` with the CLI's Ed25519 key

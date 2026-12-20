@@ -413,8 +413,8 @@ pub(crate) mod test_oidc {
             .verifying_key()
             .encode();
         serde_json::json!({
-            "kty": "AKP", "alg": "ML-DSA-65", "use": "sig", "kid": kid,
-            "pub": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pk.as_slice()),
+            "kty": "MLDSA", "alg": "MLDSA65", "use": "sig", "kid": kid,
+            "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pk.as_slice()),
         })
     }
 
@@ -508,7 +508,7 @@ pub(crate) mod test_oidc {
                 + 3600;
             claims["iss"] = self.origin.clone().into();
             claims["exp"] = exp.into();
-            let header = serde_json::json!({ "alg": "ML-DSA-65", "kid": PQ_KID, "typ": "JWT" });
+            let header = serde_json::json!({ "alg": "MLDSA65", "kid": PQ_KID, "typ": "JWT" });
             compact(&header, &claims, &self.pq_seed, &[])
         }
     }

@@ -1,10 +1,10 @@
 //! Bearer verification. A caller's IAM access token is checked against the
 //! issuer's published keys before anything is routed for it.
 //!
-//! A token IAM issues is a compact JWS signed ML-DSA-65 (draft-ietf-cose-dilithium):
-//! header `{"alg":"ML-DSA-65","kid":...}`, FIPS 204 signature over the ASCII
+//! A token IAM issues is a compact JWS signed ML-DSA-65:
+//! header `{"alg":"MLDSA65","kid":...}`, FIPS 204 signature over the ASCII
 //! `b64url(header).b64url(payload)` with the empty context, verified against the
-//! issuer's `kty: AKP` JWK whose `kid` the header names.
+//! issuer's `kty: MLDSA` JWK whose `kid` the header names.
 //!
 //! The issuer and key set come from OIDC discovery, never from a compiled
 //! issuer: discovery is read at `<origin>/.well-known/openid-configuration`
@@ -23,10 +23,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TTL: Duration = Duration::from_secs(600);
 
-/// The JWS `alg` of FIPS 204 ML-DSA-65, and the `alg` of the AKP JWK that verifies it.
-const ALG: &str = "ML-DSA-65";
-/// The JWK key type of an algorithm key pair.
-const KTY: &str = "AKP";
+/// Hanzo IAM pkg/schema.AlgMLDSA65 and the key type it publishes at jwks_uri.
+const ALG: &str = "MLDSA65";
+const KTY: &str = "MLDSA";
 /// Clock skew tolerated on `exp`, in seconds.
 const LEEWAY: u64 = 30;
 
@@ -109,24 +108,24 @@ impl Principal {
 }
 
 /// The issuer's published key set. Discovery can list keys for other consumers;
-/// only ML-DSA-65 AKP keys are verification keys here. Select by identity, never
+/// only ML-DSA-65 signing keys are verification keys here. Select by identity, never
 /// guess which key an ambiguous token intended, never retry with a different key.
 #[derive(Clone, Deserialize)]
 struct SigningKeys {
     keys: Vec<serde_json::Value>,
 }
 
-/// The verification key a JWKS entry publishes: an AKP key whose `alg` is exactly
-/// ML-DSA-65, whose `use` is `sig` or unset, and whose `pub` is a base64url
+/// The verification key a JWKS entry publishes: an IAM key whose `alg` is exactly
+/// `MLDSA65`, whose `use` is `sig` or unset, and whose `x` is a base64url
 /// (unpadded) FIPS 204 public key. Any other entry is no key.
-fn akp_public_key(entry: &serde_json::Value) -> Option<Vec<u8>> {
+fn iam_public_key(entry: &serde_json::Value) -> Option<Vec<u8>> {
     let text = |name: &str| entry.get(name).and_then(|v| v.as_str());
     if text("kty") != Some(KTY) || text("alg") != Some(ALG) {
         return None;
     }
     match entry.get("use") {
         None => {}
-        Some(serde_json::Value::String(u)) if u.is_empty() || u == "sig" => {}
+        Some(serde_json::Value::String(u)) if u == "sig" => {}
         Some(_) => return None,
     }
     if entry.get("key_ops").is_some_and(|ops| {
@@ -135,25 +134,23 @@ fn akp_public_key(entry: &serde_json::Value) -> Option<Vec<u8>> {
     }) {
         return None;
     }
-    let raw = B64.decode(text("pub")?).ok()?;
+    let raw = B64.decode(text("x")?).ok()?;
     EncodedVerifyingKey::<MlDsa65>::try_from(raw.as_slice()).ok()?;
     Some(raw)
 }
 
 impl SigningKeys {
-    /// The one ML-DSA-65 key published under `kid`. An entry that is not such a key
-    /// is skipped; two keys under one `kid` are refused, never chosen between.
+    /// Require exactly one named key before checking its type and use.
     fn select(&self, kid: &str) -> Result<Vec<u8>, String> {
         let mut found = self
             .keys
             .iter()
-            .filter(|key| key.get("kid").and_then(|v| v.as_str()) == Some(kid))
-            .filter_map(akp_public_key);
+            .filter(|key| key.get("kid").and_then(|v| v.as_str()) == Some(kid));
         let key = found.next().ok_or("no such signing key")?;
         if found.next().is_some() {
             return Err("ambiguous signing key".into());
         }
-        Ok(key)
+        iam_public_key(key).ok_or_else(|| "incompatible signing key".to_owned())
     }
 }
 
@@ -293,19 +290,13 @@ impl<'a> Jws<'a> {
 }
 
 /// The claims of a verified payload: `iss` is the discovered issuer, `exp` is
-/// present and not past (with leeway). `aud` and `nbf` are not checked.
+/// required, and an optional `nbf` bounds the start of the validity window.
 fn claims_of(payload: &[u8], issuer: &str) -> Result<Claims, String> {
     let value: serde_json::Value =
         serde_json::from_slice(payload).map_err(|_| "token refused: payload is not JSON")?;
     let exp = value
         .get("exp")
-        .and_then(|v| {
-            v.as_u64().or_else(|| {
-                v.as_f64()
-                    .filter(|f| f.is_finite() && *f >= 0.0 && *f < u64::MAX as f64)
-                    .map(|f| f.round() as u64)
-            })
-        })
+        .and_then(serde_json::Value::as_u64)
         .ok_or("token refused: no exp")?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -313,6 +304,12 @@ fn claims_of(payload: &[u8], issuer: &str) -> Result<Claims, String> {
         .as_secs();
     if exp < now.saturating_sub(LEEWAY) {
         return Err("token refused: expired".into());
+    }
+    if let Some(nbf) = value.get("nbf") {
+        let start = nbf.as_u64().ok_or("token refused: invalid nbf")?;
+        if start > now.saturating_add(LEEWAY) || start >= exp {
+            return Err("token refused: not yet valid".into());
+        }
     }
     match value.get("iss").and_then(|v| v.as_str()) {
         Some(iss) if iss == issuer => {}
@@ -427,7 +424,7 @@ mod tests {
     async fn a_signed_token_verifies_to_the_claims_it_carries() {
         let oidc = crate::daemon::test_oidc::MockOidc::start().await;
         let person = oidc.sign_claims(serde_json::json!({
-            "owner": "lux", "name": "alice", "sub": "user-1", "aud": ["hanzo-cli"],
+            "owner": "hanzo", "name": "alice", "sub": "user-1", "aud": ["hanzo-cli"], "azp": "hanzo-cli",
             "tokenType": "access-token", "orgs": [{"org": "acme", "role": "owner"}],
         }));
         let machine = oidc.sign_claims(serde_json::json!({
@@ -441,9 +438,14 @@ mod tests {
         let (p, m) = (p.unwrap(), m.unwrap());
         assert_eq!(
             (p.label().as_str(), p.sub.as_str(), p.aud.as_slice()),
-            ("lux/alice", "user-1", ["hanzo-cli".to_string()].as_slice())
+            (
+                "hanzo/alice",
+                "user-1",
+                ["hanzo-cli".to_string()].as_slice()
+            )
         );
         assert_eq!(p.home_org().unwrap().org, "acme");
+        assert_eq!(p.azp, "hanzo-cli");
         assert_eq!(p.class, "");
         assert_eq!(m.class, "application");
     }
@@ -483,7 +485,7 @@ mod tests {
         let token = sized_token(&seed);
         let signature = B64.decode(token.rsplit('.').next().unwrap()).unwrap();
         assert_eq!(signature.len(), 3309);
-        let key = akp_public_key(&public_jwk("k", &seed)).unwrap();
+        let key = iam_public_key(&public_jwk("k", &seed)).unwrap();
         assert_eq!(key.len(), 1952);
     }
 
@@ -510,7 +512,7 @@ mod tests {
         for alg in [
             "none",
             "HS256",
-            "MLDSA65",
+            "ML-DSA-65",
             "ml-dsa-65",
             "ML-DSA-44",
             "ML-DSA-87",
@@ -543,9 +545,9 @@ mod tests {
     }
 
     #[test]
-    fn a_key_set_resolves_only_ml_dsa_65_akp_keys() {
+    fn a_key_set_resolves_only_iam_ml_dsa_65_keys() {
         let seed = random_seed();
-        let ok = |key: serde_json::Value| akp_public_key(&key).is_some();
+        let ok = |key: serde_json::Value| iam_public_key(&key).is_some();
         let key = public_jwk("k", &seed);
         assert!(ok(key.clone()));
         let mut no_use = key.clone();
@@ -553,15 +555,15 @@ mod tests {
         assert!(ok(no_use));
         let mut empty_use = key.clone();
         empty_use["use"] = "".into();
-        assert!(ok(empty_use));
+        assert!(!ok(empty_use));
 
-        let pubkey = key["pub"].as_str().unwrap().to_string();
+        let pubkey = key["x"].as_str().unwrap().to_string();
         let mutations: Vec<(&str, Option<serde_json::Value>)> = vec![
             ("kty", Some("RSA".into())),
             ("kty", Some("OKP".into())),
-            ("kty", Some("MLDSA".into())),
+            ("kty", Some("AKP".into())),
             ("kty", None),
-            ("alg", Some("MLDSA65".into())),
+            ("alg", Some("ML-DSA-65".into())),
             ("alg", Some("ML-DSA-87".into())),
             ("alg", Some("RS256".into())),
             ("alg", None),
@@ -569,16 +571,13 @@ mod tests {
             ("use", Some(5.into())),
             ("key_ops", Some(serde_json::json!(["sign"]))),
             ("key_ops", Some(serde_json::Value::Null)),
-            ("pub", None),
-            ("pub", Some(7.into())),
-            ("pub", Some(pubkey[..pubkey.len() - 4].into())),
-            ("pub", Some(format!("{pubkey}AAAA").into())),
-            ("pub", Some(format!("{pubkey}=").into())),
-            (
-                "pub",
-                Some(pubkey.replace('-', "+").replace('_', "/").into()),
-            ),
-            ("pub", Some("".into())),
+            ("x", None),
+            ("x", Some(7.into())),
+            ("x", Some(pubkey[..pubkey.len() - 4].into())),
+            ("x", Some(format!("{pubkey}AAAA").into())),
+            ("x", Some(format!("{pubkey}=").into())),
+            ("x", Some(pubkey.replace('-', "+").replace('_', "/").into())),
+            ("x", Some("".into())),
         ];
         for (field, value) in mutations {
             let mut key = key.clone();
@@ -590,27 +589,29 @@ mod tests {
             }
             assert!(!ok(key.clone()), "{field} = {:?}", key.get(field));
         }
-        let mut retired = key.clone();
-        let raw = retired.as_object_mut().unwrap().remove("pub").unwrap();
-        retired["x"] = raw;
-        assert!(!ok(retired));
+        let mut other_format = key.clone();
+        let raw = other_format.as_object_mut().unwrap().remove("x").unwrap();
+        other_format["pub"] = raw;
+        assert!(!ok(other_format));
     }
 
     #[test]
     fn a_key_is_chosen_by_kid_never_guessed() {
         let (a, b) = (random_seed(), random_seed());
-        let retired = serde_json::json!({"kid":"k","alg":"MLDSA65","kty":"MLDSA"});
+        let other_format = serde_json::json!({"kid":"other","alg":"ML-DSA-65","kty":"AKP"});
         let keys = |entries: Vec<serde_json::Value>| SigningKeys { keys: entries };
-        let mut one = classical_jwks("k");
-        one.extend([retired, public_jwk("k", &a)]);
+        let mut one = classical_jwks("unrelated");
+        one.extend([other_format, public_jwk("k", &a)]);
         let one = keys(one);
         assert_eq!(
             one.select("k").unwrap(),
-            akp_public_key(&public_jwk("k", &a)).unwrap()
+            iam_public_key(&public_jwk("k", &a)).unwrap()
         );
         for kid in ["unknown", "", "K"] {
             assert!(one.select(kid).is_err());
         }
+        let mixed = keys(vec![public_jwk("k", &a), classical_jwks("k").remove(0)]);
+        assert_eq!(mixed.select("k").unwrap_err(), "ambiguous signing key");
         let two = keys(vec![public_jwk("k", &a), public_jwk("k", &b)]);
         assert_eq!(two.select("k").unwrap_err(), "ambiguous signing key");
     }
@@ -622,6 +623,13 @@ mod tests {
         assert!(read(payload(now() + 3600)).is_ok());
         assert!(read(payload(now() - 10)).is_ok(), "inside the leeway");
         assert!(refused(payload(now() - 3600)).contains("expired"));
+        let mut window = payload(now() + 3600);
+        window["nbf"] = (now() - 60).into();
+        assert!(read(window.clone()).is_ok());
+        window["nbf"] = (now() + 600).into();
+        assert!(refused(window.clone()).contains("not yet valid"));
+        window["nbf"] = "tomorrow".into();
+        assert!(refused(window).contains("invalid nbf"));
         let mut other = payload(now() + 3600);
         other["iss"] = "https://other.example".into();
         assert!(refused(other).contains("issuer"));
@@ -651,7 +659,7 @@ mod tests {
         for jwk in classical_jwks("k") {
             assert_eq!(
                 SigningKeys { keys: vec![jwk] }.select("k").unwrap_err(),
-                "no such signing key"
+                "incompatible signing key"
             );
         }
         let (a, seed) = (public_jwk("a", &random_seed()), random_seed());
@@ -734,8 +742,8 @@ mod tests {
             .unwrap_err()
             .contains("no such signing key"));
 
-        // The retired kty and alg names never resolve to the key.
-        let retired = compact(&header("MLDSA65"), &stamped, &oidc.pq_seed, &[]);
-        assert!(through_discovery(&oidc, retired).await.is_err());
+        // A different algorithm name cannot select the IAM key.
+        let other_format = compact(&header("ML-DSA-65"), &stamped, &oidc.pq_seed, &[]);
+        assert!(through_discovery(&oidc, other_format).await.is_err());
     }
 }
