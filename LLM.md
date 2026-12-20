@@ -295,7 +295,18 @@ replays an archive reaches the new timeline with its tail in its files: the proo
 a SECURITY DEFINER function a superuser creates with `daemon/src/ha/hooks/provision.sql` (it reads that one
 file and returns that one number, and the hook's role holds `EXECUTE` on it and on nothing that reads a file:
 `pg_read_file` reaches `global/1260`, every role's SCRAM verifier, and `server.key`). A role that cannot call
-it, a volume with no label and a label of the old lineage all read `reseeded: false`. A mark of `u64::MAX` is never exceeded; the re-seed of
+it, a volume with no label and a label of the old lineage all read `reseeded: false`.
+
+The hook's role is no superuser, and the hook refuses to run as one: every operation reads
+`current_setting('is_superuser')` in its first statement and answers 502 when it is not `off`. The same file,
+run as `psql -1 -v ON_ERROR_STOP=1 -v hook_role=<role> -f provision.sql` (one transaction or nothing; it checks),
+creates the role (NOSUPERUSER, NOREPLICATION, member of `pg_read_all_settings` alone) and grants it `ALTER SYSTEM`
+on `default_transaction_read_only`, `synchronous_standby_names` and `primary_conninfo`, `EXECUTE` on `pg_promote`,
+`pg_reload_conf` and `pg_ls_waldir`, and `EXECUTE` on three SECURITY DEFINER functions it creates:
+`backup_label_timeline()`, `drop_writers()` (ends the client sessions of roles that are not superusers, the hook's
+own role's excepted; a fence needs no more, since a superuser's session cannot get a commit acknowledged against
+`FIRST 1 (hanzo_fenced)`) and `ensure_slot(name)` (a physical slot, a right of REPLICATION the role does not hold).
+It refuses a hook role that is a superuser or a member of another role. Not run against a live Postgres. A mark of `u64::MAX` is never exceeded; the re-seed of
 that member ends with removing `reseed_above` from its fence file, hanzod stopped. `/position` also
 carries `timeline` (the newest timeline in `pg_wal`, read with `pg_ls_waldir()`, so the hook's role
 needs it) and `fenced_epoch`. A promote clears the mark. `ha::promoter::eligible` ranks members by

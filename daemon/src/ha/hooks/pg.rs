@@ -14,14 +14,32 @@ use std::time::Duration;
 /// A synchronous standby that never exists: a commit waits for it forever.
 const FENCED_SYNC: &str = "FIRST 1 (hanzo_fenced)";
 
-/// What the hook runs to read the timeline its volume's base backup began on. It calls the one function a
-/// superuser provisions (`provision.sql`) rather than `pg_read_file`, which reads any file of the data directory
-/// and which its role holds no `EXECUTE` on.
-const BACKUP_TIMELINE: &str = "SELECT hanzo_ha.backup_label_timeline()";
+/// What the hook runs to read the timeline its volume's base backup began on, and whether its role is a superuser. It
+/// calls the one function a superuser provisions (`provision.sql`) rather than `pg_read_file`, which reads any file of
+/// the data directory and which its role holds no `EXECUTE` on.
+const BACKUP_TIMELINE: &str = "SELECT hanzo_ha.backup_label_timeline(), current_setting('is_superuser')";
 
-/// The SQL a superuser runs to give the hook's role that function, and nothing else, on the engine.
+/// What the hook runs to know whether the engine is a standby, and whether its role is a superuser.
+const IN_RECOVERY: &str = "SELECT pg_is_in_recovery()::text, current_setting('is_superuser')";
+
+/// What the hook runs to drop the writers already connected. The function (`provision.sql`) ends the sessions of
+/// roles that are not superusers, the hook's own role's excepted, and no others; its role holds no right to end a session itself.
+const DROP_WRITERS: &str = "SELECT hanzo_ha.drop_writers()";
+
+/// The SQL a superuser runs to create the hook's role, with what it may do and nothing else, on the engine.
 #[cfg(test)]
 pub(crate) const PROVISION: &str = include_str!("provision.sql");
+
+/// The hook's role is no superuser: `provision.sql` creates it with the rights the hook uses and no more, and a
+/// session that reports otherwise holds every right regardless, so it is refused before it does anything.
+fn unprivileged(is_superuser: Option<&str>) -> Result<(), HookError> {
+    match is_superuser {
+        Some("off") => Ok(()),
+        other => Err(HookError::Engine(format!(
+            "the hook's role must not be a superuser (is_superuser is {other:?}): create it with provision.sql"
+        ))),
+    }
+}
 
 /// One connection's worth of SQL. Each call runs on a fresh session so a
 /// verification never reads a stale one.
@@ -157,9 +175,13 @@ impl<S: Sql> PgBackend<S> {
         }
     }
 
+    /// Whether the engine is a standby; and the first thing every operation that changes it asks, so a role
+    /// that is a superuser changes nothing.
     async fn in_recovery(&self) -> Result<bool, HookError> {
-        let r = self.sql.rows("SELECT pg_is_in_recovery()::text").await?;
-        Ok(r.first().and_then(|r| r.first()).map(String::as_str) == Some("true"))
+        let r = self.sql.rows(IN_RECOVERY).await?;
+        let row = r.first().filter(|r| r.len() == 2).ok_or_else(|| HookError::Engine("no recovery row".into()))?;
+        unprivileged(row.get(1).map(String::as_str))?;
+        Ok(row[0] == "true")
     }
 }
 
@@ -177,10 +199,12 @@ impl<S: Sql> Backend for PgBackend<S> {
                 .rows(
                     "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
                      THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
-                     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$')",
+                     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+                     current_setting('is_superuser')",
                 )
                 .await?;
-            let row = r.first().filter(|r| r.len() == 3).ok_or_else(|| HookError::Engine("no position row".into()))?;
+            let row = r.first().filter(|r| r.len() == 4).ok_or_else(|| HookError::Engine("no position row".into()))?;
+            unprivileged(row.get(3).map(String::as_str))?;
             let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
             let pos = row[1]
                 .split('.')
@@ -207,7 +231,8 @@ impl<S: Sql> Backend for PgBackend<S> {
     fn restored_from(&self) -> BoxFut<'_, Result<Option<u64>, HookError>> {
         Box::pin(async move {
             let r = self.sql.rows(BACKUP_TIMELINE).await?;
-            let row = r.first().filter(|r| r.len() == 1).ok_or_else(|| HookError::Engine("no backup label row".into()))?;
+            let row = r.first().filter(|r| r.len() == 2).ok_or_else(|| HookError::Engine("no backup label row".into()))?;
+            unprivileged(row.get(1).map(String::as_str))?;
             if row[0].is_empty() {
                 return Ok(None);
             }
@@ -230,13 +255,9 @@ impl<S: Sql> Backend for PgBackend<S> {
             self.sql.exec("SELECT pg_reload_conf()").await?;
             self.settled("default_transaction_read_only", |v| v == "on").await?;
             self.settled("synchronous_standby_names", |v| v.contains("hanzo_fenced")).await?;
-            // Drop the writers already connected; walsenders are not client backends.
-            self.sql
-                .exec(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                     WHERE pid <> pg_backend_pid() AND backend_type = 'client backend'",
-                )
-                .await?;
+            // Drop the writers already connected: the sessions of roles that are not superusers, which cannot turn
+            // read-only off for good. A superuser's session is not dropped: it still cannot get a commit acknowledged.
+            self.sql.exec(DROP_WRITERS).await?;
             Ok(())
         })
     }
@@ -259,12 +280,7 @@ impl<S: Sql> Backend for PgBackend<S> {
             self.settled("synchronous_standby_names", move |v| v == want).await?;
             self.settled("transaction_read_only", |v| v == "off").await?;
             for slot in &self.replication_slots {
-                let q = quote_lit(slot);
-                let sql = format!(
-                    "SELECT pg_create_physical_replication_slot({q}) \
-                     WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = {q})"
-                );
-                self.sql.exec(&sql).await?;
+                self.sql.exec(&format!("SELECT hanzo_ha.ensure_slot({})", quote_lit(slot))).await?;
             }
             Ok(())
         })
@@ -317,8 +333,6 @@ impl Sql for PgSessions {
             tokio::time::timeout(self.timeout * 12, c.simple_query(sql))
                 .await
                 .map_err(|_| HookError::Engine("pg timed out".into()))?
-                // A terminated session answers with an error; that is the effect asked for.
-                .or_else(|e| if sql.contains("pg_terminate_backend") { Ok(Vec::new()) } else { Err(e) })
                 .map_err(|e| HookError::Engine(format!("pg: {e}")))?;
             Ok(())
         })
@@ -360,6 +374,8 @@ pub(crate) mod tests {
         pub backup: Option<u64>,
         /// The role may not read the data directory's files.
         pub no_files: bool,
+        /// The role the hook connects as is a superuser (it should not be).
+        pub superuser: bool,
         /// The server does not answer.
         pub down: bool,
         pub pending: Vec<(String, Option<String>)>,
@@ -437,48 +453,148 @@ pub(crate) mod tests {
                     };
                     return Ok(vec![vec![v]]);
                 }
+                let su = if p.superuser { "on" } else { "off" }.to_string();
                 if sql == BACKUP_TIMELINE {
                     if p.no_files {
                         return Err(HookError::Engine("fake: permission denied for function backup_label_timeline".into()));
                     }
-                    return Ok(vec![vec![p.backup.map(|t| t.to_string()).unwrap_or_default()]]);
+                    return Ok(vec![vec![p.backup.map(|t| t.to_string()).unwrap_or_default(), su]]);
                 }
-                if sql.starts_with("SELECT pg_is_in_recovery()::text,") {
-                    return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline)]]);
+                if sql == IN_RECOVERY {
+                    return Ok(vec![vec![p.recovery.to_string(), su]]);
                 }
-                if sql.starts_with("SELECT pg_is_in_recovery()::text") {
-                    return Ok(vec![vec![p.recovery.to_string()]]);
+                if sql.starts_with("SELECT pg_is_in_recovery()::text,") && sql.ends_with("current_setting('is_superuser')") {
+                    return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline), su]]);
                 }
                 Err(HookError::Engine(format!("fake: unhandled {sql}")))
             })
         }
     }
 
+    /// The statements of provision.sql, comments removed.
+    fn provisioned() -> String {
+        PROVISION.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n")
+    }
+
     #[test]
     fn the_hook_reads_the_data_directory_through_one_function_and_holds_no_grant_on_pg_read_file() {
-        assert_eq!(BACKUP_TIMELINE, "SELECT hanzo_ha.backup_label_timeline()");
+        assert_eq!(BACKUP_TIMELINE, "SELECT hanzo_ha.backup_label_timeline(), current_setting('is_superuser')");
         assert!(!BACKUP_TIMELINE.contains("pg_read_file"));
-        let code: String = PROVISION.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+        let code = provisioned();
         assert!(code.contains("CREATE OR REPLACE FUNCTION hanzo_ha.backup_label_timeline() RETURNS text"));
-        assert!(code.contains("SECURITY DEFINER"), "the function reads as its superuser owner");
-        assert!(code.contains("SET search_path = pg_catalog"), "a definer's search_path is fixed");
-        assert!(code.contains("ALTER FUNCTION hanzo_ha.backup_label_timeline() OWNER TO CURRENT_USER"));
-        assert!(code.contains("REVOKE ALL ON FUNCTION hanzo_ha.backup_label_timeline() FROM PUBLIC"), "a function is executable by PUBLIC until revoked");
+        // The one read is of the one file, and only the timeline leaves the function.
+        assert_eq!(code.matches("pg_read_file('backup_label.old'").count(), 1);
+        assert!(code.contains("pg_catalog.pg_read_file('backup_label.old', 0, 4096, true)"));
+        assert!(code.contains("'START TIMELINE: ([0-9]+)'"));
+        // Nothing grants the hook's role the function; what it holds of it is revoked, an earlier grant included.
+        assert!(!code.lines().any(|l| l.trim_start().starts_with("GRANT") && l.contains("pg_read_file")));
+        for overload in ["pg_read_file(text)", "pg_read_file(text, bigint, bigint)", "pg_read_file(text, bigint, bigint, boolean)"] {
+            assert!(code.contains(&format!("pg_catalog.{overload}")), "{overload} is not revoked from the hook's role");
+        }
+    }
+
+    #[test]
+    fn the_hook_role_holds_what_the_hook_runs_and_no_more() {
+        let code = provisioned();
+        // Every function that acts as its superuser owner is the owner's alone to define: a fixed search_path, no
+        // access for PUBLIC, and an owner that is the superuser running the file.
+        for (create, bare) in [
+            ("hanzo_ha.backup_label_timeline() RETURNS text", "hanzo_ha.backup_label_timeline()"),
+            ("hanzo_ha.drop_writers() RETURNS integer", "hanzo_ha.drop_writers()"),
+            ("hanzo_ha.ensure_slot(slot text) RETURNS void", "hanzo_ha.ensure_slot(text)"),
+        ] {
+            let at = code.find(&format!("CREATE OR REPLACE FUNCTION {create}")).unwrap_or_else(|| panic!("{create} is not created"));
+            let head = &code[at..at + code[at..].find("AS $$").unwrap()];
+            assert!(head.contains("SECURITY DEFINER"), "{bare} acts as its owner");
+            assert!(head.contains("SET search_path = pg_catalog"), "{bare}: a definer's search_path is fixed");
+            assert!(code.contains(&format!("ALTER FUNCTION {bare} OWNER TO CURRENT_USER")), "{bare}: owner");
+            assert!(code.contains(&format!("REVOKE ALL ON FUNCTION {bare} FROM PUBLIC")), "{bare}: PUBLIC executes a function until revoked");
+        }
         assert!(code.contains("REVOKE ALL ON SCHEMA hanzo_ha FROM PUBLIC"));
-        // The grants are the schema's USAGE and this function's EXECUTE, to the role named at run time.
+        // The role is made, or found, with no superuser, replication or role-creating right, and is a member of nothing
+        // but the one role it is granted.
+        let attributes = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT";
+        assert!(code.contains(&format!("CREATE ROLE :\"hook_role\" {attributes} CONNECTION LIMIT 8;")));
+        assert!(code.contains(&format!("ALTER ROLE :\"hook_role\" {attributes};")));
+        assert!(code.contains("pg_auth_members") && code.contains("g.rolname <> 'pg_read_all_settings'"), "a role that is a member of another is refused");
+        assert!(code.contains("hook = CURRENT_USER OR EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = hook AND rolsuper)"), "a superuser is no hook role");
+        assert!(code.contains("IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER)"), "a superuser runs the file");
+        // The grants are the whole of what the role holds: three parameters, three functions of the engine, the
+        // settings it reads, and the schema's functions.
         let grants: Vec<&str> = code.lines().map(str::trim).filter(|l| l.starts_with("GRANT")).collect();
         assert_eq!(
             grants,
             [
+                "GRANT ALTER SYSTEM ON PARAMETER default_transaction_read_only, synchronous_standby_names, primary_conninfo TO :\"hook_role\";",
+                "GRANT EXECUTE ON FUNCTION pg_catalog.pg_promote(boolean, integer), pg_catalog.pg_reload_conf(), pg_catalog.pg_ls_waldir() TO :\"hook_role\";",
+                "GRANT pg_read_all_settings TO :\"hook_role\";",
                 "GRANT USAGE ON SCHEMA hanzo_ha TO :\"hook_role\";",
-                "GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline() TO :\"hook_role\";"
+                "GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline(), hanzo_ha.drop_writers(), hanzo_ha.ensure_slot(text) TO :\"hook_role\";",
             ]
         );
-        // The one read is of the one file, and only the timeline leaves the function.
-        assert_eq!(code.matches("pg_read_file").count(), 1);
-        assert!(code.contains("pg_catalog.pg_read_file('backup_label.old', 0, 4096, true)"));
-        assert!(code.contains("'START TIMELINE: ([0-9]+)'"));
-        assert!(code.contains("rolsuper"), "run as a superuser or not at all");
+        for never in ["pg_monitor", "pg_signal_backend", "pg_read_server_files", "pg_write_server_files", "pg_execute_server_program", "pg_read_all_data", "pg_write_all_data"] {
+            assert!(!code.contains(never), "provision.sql names {never}");
+        }
+        assert_eq!(code.matches("REPLICATION").count(), code.matches("NOREPLICATION").count(), "the role is given no REPLICATION");
+        assert_eq!(code.matches("SUPERUSER").count(), code.matches("NOSUPERUSER").count(), "the role is made no SUPERUSER");
+        // One transaction or nothing, and a schema that is created here or already the superuser's: no step between
+        // looking for it and creating it that another session could take.
+        assert!(code.contains("\\gset") && code.contains("pg_sleep") && code.contains("psql -1"), "the file checks it runs in one transaction");
+        assert!(code.contains("CREATE SCHEMA hanzo_ha AUTHORIZATION CURRENT_USER;"));
+        assert!(!code.contains("CREATE SCHEMA IF NOT EXISTS"));
+        assert!(code.contains("n.nspowner <> (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER)"), "a schema another role owns is refused");
+    }
+
+    #[test]
+    fn the_hook_drops_the_sessions_of_roles_that_are_not_superusers_and_asks_for_no_right_to_end_one() {
+        let code = provisioned();
+        let at = code.find("CREATE OR REPLACE FUNCTION hanzo_ha.drop_writers()").unwrap();
+        let body = &code[at..at + code[at..].find("$$;").unwrap()];
+        for want in ["backend_type = 'client backend'", "pid <> pg_catalog.pg_backend_pid()", "NOT r.rolsuper", "r.rolname <> session_user"] {
+            assert!(body.contains(want), "drop_writers does not hold to {want}");
+        }
+        // Nothing the hook sends names pg_terminate_backend: its role holds no right to it, only to this function.
+        assert_eq!(DROP_WRITERS, "SELECT hanzo_ha.drop_writers()");
+        assert!(!DROP_WRITERS.contains("pg_terminate_backend"));
+        assert!(!BACKUP_TIMELINE.contains("pg_terminate_backend") && !IN_RECOVERY.contains("pg_terminate_backend"));
+        assert!(code.contains("hanzo_ha.ensure_slot(slot text)"));
+        assert!(code.contains("slot !~ '^[a-z0-9_]{1,63}$'"), "a slot name is checked where the right is held");
+    }
+
+    #[tokio::test]
+    async fn a_hook_whose_role_is_a_superuser_does_nothing_at_all() {
+        let call = Call {
+            service: "pg".into(),
+            epoch: 2,
+            holder: "evo".into(),
+            key: "/hanzo/ha/pg/writer".into(),
+            follow: Some("10.0.0.57:5432".into()),
+            ttl_ms: Some(30_000),
+        };
+        for recovery in [false, true] {
+            let f = fake(recovery, 100);
+            f.0.lock().unwrap().superuser = true;
+            let b = PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow())).with_replication_slots(vec!["sql_0".into()]);
+            let mut errors = vec![b.role_position().await.map(|_| ()), b.restored_from().await.map(|_| ())];
+            errors.push(b.fence_writes().await);
+            errors.push(b.make_writable(&call).await);
+            errors.push(b.follow("10.0.0.57:5432").await);
+            for (i, e) in errors.into_iter().enumerate() {
+                let e = e.unwrap_err();
+                assert_eq!(e.status(), 502, "operation {i}");
+                assert!(e.message().contains("must not be a superuser"), "operation {i}: {}", e.message());
+            }
+            let log = f.0.lock().unwrap().log.clone();
+            assert!(log.is_empty(), "a superuser's hook changed the engine: {log:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_does_not_say_it_is_no_superuser_is_refused() {
+        assert!(unprivileged(Some("off")).is_ok());
+        for other in [None, Some("on"), Some(""), Some("OFF"), Some("false")] {
+            assert!(unprivileged(other).is_err(), "{other:?}");
+        }
     }
 
     #[test]
@@ -604,7 +720,7 @@ pub(crate) mod tests {
         let log = f.0.lock().unwrap().log.clone();
         for slot in ["sql_0", "sql_1", "sql_2"] {
             assert!(
-                log.iter().any(|q| q.contains(&format!("pg_create_physical_replication_slot('{slot}')"))),
+                log.iter().any(|q| q == &format!("SELECT hanzo_ha.ensure_slot('{slot}')")),
                 "missing slot creation for {slot}: {log:?}"
             );
         }
