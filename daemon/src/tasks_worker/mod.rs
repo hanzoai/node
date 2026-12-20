@@ -42,7 +42,7 @@ pub(super) const FLEET_NS: &str = "fleet";
 pub(super) const JOBS_NS: &str = "gpu-jobs";
 const HEARTBEAT_SECS: u64 = 30;
 pub(super) const JOB_HEARTBEAT_SECS: u64 = 15;
-pub(super) const CLAIM_LEASE_SECS: u64 = 30;
+pub(super) const CLAIM_LEASE_SECS: u64 = 180;
 
 fn now_secs() -> u64 {
     SystemTime::now()

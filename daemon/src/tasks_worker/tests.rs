@@ -1251,3 +1251,12 @@ async fn echo_runs_anywhere_with_no_opt_in() {
     assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
     assert_eq!(srv.releases.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn claim_lease_provides_180s_tolerance_over_15s_heartbeat() {
+    assert_eq!(CLAIM_LEASE_SECS, 180);
+    assert!(
+        CLAIM_LEASE_SECS >= JOB_HEARTBEAT_SECS * 8,
+        "claim lease ({CLAIM_LEASE_SECS}s) must give >=8x margin over heartbeat ({JOB_HEARTBEAT_SECS}s)"
+    );
+}

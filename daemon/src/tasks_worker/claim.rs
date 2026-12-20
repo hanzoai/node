@@ -315,7 +315,10 @@ impl TasksWorker {
                 st.last_heartbeat = Some(ts);
                 Ok(())
             }
-            Err(e) => self.register_and_heartbeat(token).await.or(Err(e)),
+            Err(e) => {
+                let fresh = self.active_token().unwrap_or_else(|| token.to_string());
+                self.register_and_heartbeat(&fresh).await.or(Err(e))
+            }
         }
     }
 
@@ -410,7 +413,7 @@ impl TasksWorker {
                     "activityId": wf_id,
                     "activityType": { "name": mapped_act },
                     "taskQueue": tq,
-                    "heartbeatTimeout": "60s",
+                    "heartbeatTimeout": "180s",
                     "input": wf_input,
                     "requestId": run_id,
                 });
