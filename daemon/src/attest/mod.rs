@@ -30,7 +30,7 @@
 //!
 //! The ledger line says `recorded`, not `attested`: it records what the engine measured and the
 //! host declared, it does not vouch for either. `eval.run` returns the line signed with the
-//! device key, with the generated token ids and the completion bound in (`sign`).
+//! device key, with the engine's output-ids digest and the completion's digest bound in (`sign`).
 //!
 //! An answer that cannot be recorded is still answered, with the reason in the reply header and
 //! a line in the ledger: an unmeasured model, a reply without a run record, image/audio/video

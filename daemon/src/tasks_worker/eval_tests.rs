@@ -18,24 +18,6 @@ fn public() -> Vec<u8> {
     Ed25519KeyPair::from_seed_unchecked(SEED).unwrap().public_key().as_ref().to_vec()
 }
 
-/// The ids the stub engine generates for its `n`th reply.
-fn ids_of(n: usize) -> Vec<u32> {
-    vec![n as u32, 1000 + n as u32, 70_000, u32::MAX]
-}
-
-/// What a reply's `run` says of the generated ids.
-#[derive(Clone, Copy)]
-enum Reported {
-    /// The ids, and the digest and count the engine measured of them.
-    Honest,
-    /// No ids at all: the engine only measures.
-    Missing,
-    /// Ids that are not the ones the engine measured.
-    Forged,
-    /// Ids that are fewer than the engine counted.
-    Short,
-}
-
 fn hex32(byte: u8) -> String {
     hex::encode([byte; 32])
 }
@@ -91,7 +73,6 @@ struct Stub {
     /// What the replies state as `served_identity`: None is the engine's own,
     /// Some(None) is none at all, Some(Some(v)) is `v`.
     served: Mutex<Option<Option<Value>>>,
-    reported: Mutex<Reported>,
     /// The device key, or why there is none.
     signer: Mutex<Result<Arc<Signer>, String>>,
     _dir: tempfile::TempDir,
@@ -110,7 +91,6 @@ impl Stub {
             swap_after: Mutex::new(None),
             delay: Mutex::new(None),
             served: Mutex::new(None),
-            reported: Mutex::new(Reported::Honest),
             signer: Mutex::new(Ok(test_signer())),
             _dir: dir,
         }
@@ -162,21 +142,12 @@ impl Local for Stub {
             if *self.swap_after.lock().unwrap() == Some(n) {
                 self.identity.lock().unwrap()["artifacts"][0]["sha256"] = json!(hex32(77));
             }
-            let usage = json!({"prompt_tokens": 12, "completion_tokens": 4});
-            let ids = ids_of(n);
-            let mut run = json!({
-                "input_ids_sha256": hex32(1), "output_ids_sha256": hex::encode(engine_output_ids_sha256(&ids)),
-                "sampling_sha256": hex32(7), "prompt_tokens": 12, "output_tokens": ids.len(),
-                "rounds": 1, "unhashed_input": false, "output_ids": ids,
+            let usage = json!({"prompt_tokens": 12, "completion_tokens": 3});
+            let run = json!({
+                "input_ids_sha256": hex32(1), "output_ids_sha256": hex32(n as u8),
+                "sampling_sha256": hex32(7), "prompt_tokens": 12, "output_tokens": 3,
+                "rounds": 1, "unhashed_input": false,
             });
-            match *self.reported.lock().unwrap() {
-                Reported::Honest => {}
-                Reported::Missing => {
-                    run.as_object_mut().unwrap().remove("output_ids");
-                }
-                Reported::Forged => run["output_ids"] = json!(ids_of(n + 50)),
-                Reported::Short => run["output_tokens"] = json!(ids.len() + 1),
-            }
             let reply = self
                 .stating(
                     json!({
@@ -299,7 +270,7 @@ async fn the_nonce_header_and_the_exact_body_reach_the_engine_and_the_ledger_lin
     }
     let s = &out["samples"][0];
     assert_eq!((s["item"].as_str(), s["completion"].as_str(), s["finish"].as_str()), (Some("h1"), Some("answer 1"), Some("stop")));
-    assert_eq!(s["usage"], json!({"prompt_tokens": 12, "completion_tokens": 4}));
+    assert_eq!(s["usage"], json!({"prompt_tokens": 12, "completion_tokens": 3}));
     assert_eq!(s["error"], "");
     let line = &s["attest"];
     assert_eq!(line["nonce"], hex32(101), "the line holds the nonce the job carried");
@@ -584,13 +555,12 @@ async fn nothing_but_a_signed_line_is_returned_as_an_attest() {
         assert_eq!(sig.len(), 64);
         assert!(!a["sig"].as_str().unwrap().contains('='), "unpadded base64url");
 
-        let mut want = Sha256::new();
-        want.update(b"hanzo/attest/output/v1\0");
-        for id in ids_of(i + 1) {
-            want.update(id.to_le_bytes());
+        assert_eq!(a["output_ids_sha256"], hex32(i as u8 + 1).as_str(), "the engine's own digest, as the line wrote it");
+        let mut bare = a.clone();
+        for added in ["completion_sha256", "signer", "alg", "signed", "sig"] {
+            bare.as_object_mut().unwrap().remove(added);
         }
-        assert_eq!(a["output_ids_sha256"], hex::encode(want.finalize()).as_str(), "the ids the engine generated, not the text's");
-        assert_eq!(a["engine_output_ids_sha256"], hex::encode(engine_output_ids_sha256(&ids_of(i + 1))).as_str());
+        assert_eq!(Some(bare), m.line(a["record"].as_str().unwrap()), "the ledger line verbatim, and five fields beside it");
         assert_eq!(a["completion_sha256"], hex::encode(Sha256::digest(format!("answer {}", i + 1).as_bytes())).as_str());
     }
 }
@@ -640,7 +610,10 @@ async fn a_host_with_no_key_signs_nothing_and_generates_nothing() {
 
 #[tokio::test]
 async fn a_line_that_cannot_be_signed_is_an_error_sample_with_no_attest() {
-    let cases: [(&str, fn(&mut Value)); 4] = [
+    let cases: [(&str, fn(&mut Value)); 5] = [
+        ("output_ids_sha256", |l| {
+            l.as_object_mut().unwrap().remove("output_ids_sha256");
+        }),
         ("prompt_hash", |l| {
             l.as_object_mut().unwrap().remove("prompt_hash");
         }),
@@ -659,35 +632,4 @@ async fn a_line_that_cannot_be_signed_is_an_error_sample_with_no_attest() {
         assert!(s["error"].as_str().unwrap().contains(field), "{field}: {s}");
         assert_eq!(s["completion"], "answer 1", "the completion is still returned, unattested");
     }
-}
-
-#[tokio::test]
-async fn ids_the_engine_did_not_report_or_did_not_measure_are_not_signed() {
-    for (reported, why) in [
-        (Reported::Missing, "the engine did not report the generated token ids"),
-        (Reported::Forged, "the reported token ids are not the ones the ledger line measured"),
-        (Reported::Short, "the reported token ids are not as many as the ledger line counts"),
-    ] {
-        let m = Stub::new().await;
-        *m.reported.lock().unwrap() = reported;
-
-        let out = run(&m, &engine_job(vec![item(1)]), QUICK).await.unwrap();
-
-        let s = &out["samples"][0];
-        assert!(s["attest"].is_null(), "{why}: {s}");
-        assert_eq!(s["error"], why);
-        assert_eq!(s["completion"], "answer 1");
-    }
-}
-
-#[tokio::test]
-async fn ids_that_do_not_fit_a_u32_are_not_ids() {
-    for bad in [json!([1, 4_294_967_296u64]), json!([1, -1]), json!([1, 1.5]), json!(["1"]), json!("1,2"), json!({"0": 1})] {
-        let reply = json!({"timings": {"run": {"output_ids": bad}}}).to_string();
-        assert_eq!(generated_ids(reply.as_bytes()), None, "{bad}");
-    }
-    let reply = json!({"usage": {"run": {"output_ids": [0u32, u32::MAX]}}}).to_string();
-    assert_eq!(generated_ids(reply.as_bytes()), Some(vec![0, u32::MAX]));
-    let long = json!({"timings": {"run": {"output_ids": vec![1u32; MAX_IDS + 1]}}}).to_string();
-    assert_eq!(generated_ids(long.as_bytes()), None, "a reply cannot make this worker hold an unbounded list");
 }

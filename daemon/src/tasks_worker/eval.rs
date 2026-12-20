@@ -22,19 +22,18 @@
 //! verbatim: `{"engine": {...}}`. A reply with no valid one is an error sample with no
 //! completion: an identity is never inferred from `model`.
 //!
-//! A sample's `attest` is the ledger line verbatim plus `output_ids_sha256`,
-//! `completion_sha256` and the device key's signature over them (`attest::sign`). The output
-//! ids are the token ids the engine reports it generated in the reply's `run`, and they must
-//! hash to the digest the engine measured and the ledger line holds; the completion hashed is
-//! the completion returned. A sample that cannot be signed has `error` set and no `attest`:
-//! nothing unsigned is returned as an attestation.
+//! A sample's `attest` is the ledger line verbatim plus `completion_sha256`, the signer's id and
+//! the device key's signature (`attest::sign`). The line's `output_ids_sha256`, the engine's own
+//! digest of the token ids it generated, is among the signed digests; the completion hashed is the
+//! completion returned. A sample that cannot be signed has `error` set and no `attest`: nothing
+//! unsigned is returned as an attestation.
 //!
 //! A job runs only from this machine's own pinned lane (`gpu:<worker id>`): cloud names the
 //! device that may see the prompts, and another lane's job is released for its own device.
 
 use super::TasksWorker;
-use crate::attest::sign::{engine_output_ids_sha256, Signer};
-use crate::attest::{run_of, Measured, NONCE_HEADER, RECORD_HEADER, REFUSED_HEADER};
+use crate::attest::sign::Signer;
+use crate::attest::{Measured, NONCE_HEADER, RECORD_HEADER, REFUSED_HEADER};
 use crate::table::{Fut, Reply};
 use crate::zap::{Request, Response};
 use serde_json::{json, Map, Value};
@@ -49,8 +48,6 @@ pub(super) const MAX_ITEMS: usize = 25;
 const MAX_BODY: usize = 256 * 1024;
 /// The largest completion returned for one item; a longer one is an error, not a cut.
 const MAX_COMPLETION: usize = 256 * 1024;
-/// The most generated token ids one reply may report.
-const MAX_IDS: usize = 1 << 20;
 /// How long one item may take before it is reported as timed out.
 pub(super) const ITEM_TIMEOUT: Duration = Duration::from_secs(900);
 /// The identity attest lines carry for a generation this worker asked for.
@@ -273,30 +270,6 @@ fn served_identity(reply: &Value) -> Option<Value> {
     (known && fields.contains_key("checkpoint_sha256") && fields.values().all(hex)).then(|| served.clone())
 }
 
-/// The token ids the engine reports it generated, from the `run` of the reply: at most
-/// [`MAX_IDS`] integers that fit a u32.
-fn generated_ids(body: &[u8]) -> Option<Vec<u32>> {
-    let ids = run_of(body)?.get("output_ids")?.as_array()?.clone();
-    if ids.len() > MAX_IDS {
-        return None;
-    }
-    ids.iter().map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect()
-}
-
-/// `line` signed over the ids the engine reported and the `completion` this sample returns. The
-/// ids must be the ones the engine measured: they hash to the ledger line's own digest and are
-/// as many as it counted.
-fn signed(signer: &Signer, line: &Value, body: &[u8], completion: &str) -> Result<Value, String> {
-    let ids = generated_ids(body).ok_or("the engine did not report the generated token ids")?;
-    if line["output_tokens"].as_u64() != Some(ids.len() as u64) {
-        return Err("the reported token ids are not as many as the ledger line counts".into());
-    }
-    if line["output_ids_sha256"] != hex::encode(engine_output_ids_sha256(&ids)).as_str() {
-        return Err("the reported token ids are not the ones the ledger line measured".into());
-    }
-    signer.sign(line, &ids, completion).map_err(|e| format!("not signed: {e}"))
-}
-
 /// One item's answer from the reply the engine gave.
 fn answer(l: &impl Local, checkpoint: &str, item: &Item, resp: &Response, pinned: &Measured, signer: &Signer) -> Result<Value, String> {
     if resp.status >= 400 {
@@ -340,9 +313,9 @@ fn answer(l: &impl Local, checkpoint: &str, item: &Item, resp: &Response, pinned
                 if line["base_model_sha256"] != pinned.base_model_sha256.as_str() {
                     return Err("IdentityMismatch: a generation ran on a different checkpoint than the job pins".into());
                 }
-                match signed(signer, &line, &resp.body, completion) {
+                match signer.sign(&line, completion) {
                     Ok(attest) => out["attest"] = attest,
-                    Err(why) => out["error"] = why.into(),
+                    Err(why) => out["error"] = format!("not signed: {why}").into(),
                 }
             }
         }
