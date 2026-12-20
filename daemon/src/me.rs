@@ -142,7 +142,7 @@ pub fn effective_identity() -> Option<Identity> {
 }
 
 /// Check whether a JWT is a fleet worker `client_credentials` token (`*/hanzo-grid`),
-/// which is scoped to `/v1/workflow` + `/v1/mcp` and rejected by `/v1/responses` (`401 audience`).
+/// which is scoped to `/v1/flow` + `/v1/mcp` and rejected by `/v1/responses` (`401 audience`).
 pub fn is_worker_only_jwt(token: &str) -> bool {
     let Some(v) = payload(token) else {
         return false;

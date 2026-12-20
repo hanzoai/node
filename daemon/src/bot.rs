@@ -797,7 +797,7 @@ fn sync_bot_schedule(cloud_api: &str, token: &str, bot: &BotRecord) -> Result<()
         },
         "state": { "paused": !bot.enabled }
     });
-    let _ = ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu-jobs/schedules"))
+    let _ = ureq::post(&format!("{cloud_api}/v1/flow/namespaces/gpu-jobs/schedules"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
@@ -830,7 +830,7 @@ fn enqueue_bot_activity(
         },
         "requestId": act_id,
     });
-    ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu-jobs/activities"))
+    ureq::post(&format!("{cloud_api}/v1/flow/namespaces/gpu-jobs/activities"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")

@@ -3,9 +3,9 @@
 
 //! Outbound `hanzoai/tasks` linked-machine worker embedded inside `hanzod`.
 //!
-//! Registers machine presence in `/v1/workflow/namespaces/fleet/activities` and
-//! claims queued work from `/v1/workflow/namespaces/gpu-jobs/activities/claim`
-//! reactively via outbound SSE (`/v1/workflow/events`) and in-process `Notify`
+//! Registers machine presence in `/v1/flow/namespaces/fleet/activities` and
+//! claims queued work from `/v1/flow/namespaces/gpu-jobs/activities/claim`
+//! reactively via outbound SSE (`/v1/flow/events`) and in-process `Notify`
 //! busy-to-idle transitions — with zero fragile polling timers.
 
 mod claim;
@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
 pub(super) const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
-pub(super) const ENGINE_API: &str = "/v1/workflow";
+pub(super) const ENGINE_API: &str = "/v1/flow";
 pub(super) const FLEET_NS: &str = "fleet";
 pub(super) const JOBS_NS: &str = "gpu-jobs";
 const HEARTBEAT_SECS: u64 = 30;
