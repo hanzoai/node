@@ -49,6 +49,28 @@ fn corrupt(why: &str) -> io::Error {
     )
 }
 
+/// True when a failed write is a storage fault: the disk refused it. Running
+/// short of descriptors or memory, an interrupted call, and a store that has
+/// been closed say nothing about the disk; the write is refused and may be
+/// tried again, and the member does not give up its place over them.
+pub(crate) fn is_storage_fault(e: &io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::OutOfMemory
+            | io::ErrorKind::BrokenPipe
+    ) {
+        return false;
+    }
+    !matches!(
+        e.raw_os_error(),
+        Some(code) if code == libc::EMFILE || code == libc::ENFILE || code == libc::ENOMEM
+            || code == libc::EINTR || code == libc::EAGAIN
+    )
+}
+
 /// Reads `dir/quasar.state`. `None` means the file does not exist: a data
 /// directory written before terms were persisted. A file that exists but does
 /// not verify is an error; it is never read as an older state.
@@ -69,6 +91,9 @@ pub fn load(dir: &Path) -> io::Result<Option<HardState>> {
         return Err(corrupt("magic"));
     }
     let term = u64::from_be_bytes(body[4..12].try_into().unwrap());
+    if term > MAX_TERM {
+        return Err(corrupt("term"));
+    }
     let n = u16::from_be_bytes(body[12..14].try_into().unwrap()) as usize;
     if body.len() != 14 + n {
         return Err(corrupt("length"));
@@ -157,6 +182,32 @@ mod tests {
     }
 
     #[test]
+    fn a_term_past_the_ceiling_is_a_damaged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        save(
+            dir.path(),
+            &HardState {
+                term: MAX_TERM + 1,
+                voted_for: "n0".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load(dir.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        save(
+            dir.path(),
+            &HardState {
+                term: MAX_TERM,
+                voted_for: "n0".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(load(dir.path()).unwrap().unwrap().term, MAX_TERM);
+    }
+
+    #[test]
     fn an_interrupted_save_leaves_the_previous_record() {
         let dir = tempfile::tempdir().unwrap();
         let a = HardState {
@@ -167,5 +218,14 @@ mod tests {
         // A crash after the temporary file is written and before the rename.
         fs::write(dir.path().join(TMP_FILE), b"half a record").unwrap();
         assert_eq!(load(dir.path()).unwrap(), Some(a));
+    }
+
+    #[test]
+    fn running_out_of_descriptors_is_not_a_storage_fault() {
+        assert!(!is_storage_fault(&io::Error::from_raw_os_error(libc::EMFILE)));
+        assert!(!is_storage_fault(&io::Error::from_raw_os_error(libc::ENFILE)));
+        assert!(!is_storage_fault(&io::Error::new(io::ErrorKind::BrokenPipe, "closed")));
+        assert!(is_storage_fault(&io::Error::from_raw_os_error(libc::ENOSPC)));
+        assert!(is_storage_fault(&io::Error::from_raw_os_error(libc::EIO)));
     }
 }

@@ -9,6 +9,7 @@
 use super::*;
 use crate::ha::backend::StorageBackend;
 use crate::ha::zap::SnapshotData;
+use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
 
 fn peer(id: &str, addr: &str) -> PeerInfo {
@@ -240,7 +241,12 @@ async fn an_append_is_not_acknowledged_when_the_promise_cannot_be_written() {
     assert_eq!(b.status().term, 0, "the term moved without being written");
     assert_eq!(b.store.current_revision(), 0, "records were applied without a promise");
 
+    // The member that could not write its promise does not carry on as if it
+    // had: only a restart brings it back.
     std::fs::remove_dir(dir.path().join(hardstate::TMP_FILE)).unwrap();
+    let r = append(&b, "n1", 12, vec![rec.clone()]).await;
+    assert!(!r.ok, "a halted member acknowledged an append: {r:?}");
+    let b = restart(b, dir.path(), "n2").await;
     let r = append(&b, "n1", 12, vec![rec]).await;
     assert!(r.ok, "{r:?}");
     assert_eq!(promised(dir.path()), (12, "n1".to_string()));
@@ -483,4 +489,940 @@ async fn a_connection_the_peer_closed_is_not_reused() {
         t.call_once(&addr, MSG_HEARTBEAT_REQ, heartbeat_payload(), timeout).await.is_ok(),
         "a request was written into a connection the peer had already closed"
     );
+}
+
+// ── What a frame may claim ───────────────────────────────────────────────────
+
+fn frame_req(
+    writer: &str,
+    term: u64,
+    prev_rev: i64,
+    prev_term: u64,
+    records: Vec<WalRecord>,
+) -> Vec<u8> {
+    encode_append_req(&AppendReq {
+        writer_id: writer.to_string(),
+        term,
+        prev_rev,
+        prev_term,
+        records,
+    })
+}
+
+async fn send(b: &Arc<QuasarBackend>, payload: Vec<u8>) -> AppendResp {
+    decode_append_resp(&b.handle_append(&payload).await.payload).unwrap()
+}
+
+fn value_of(b: &QuasarBackend, key: &str) -> Option<Vec<u8>> {
+    b.store.get(key, 0, false).unwrap().1.map(|kv| kv.value)
+}
+
+fn hello(id: &str, addr: &str) -> HeartbeatMsg {
+    HeartbeatMsg {
+        node_id: id.into(),
+        addr: addr.into(),
+        term: 1,
+        revision: 0,
+        last_entry_term: 0,
+        compact_revision: 0,
+        writer_id: id.into(),
+        alive_count: 3,
+    }
+}
+
+/// A member `id` whose configured peer n1 is at `n1_addr`.
+async fn open_beside(dir: &Path, id: &str, n1_addr: &str) -> Arc<QuasarBackend> {
+    let mut c = cfg(dir, id);
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", n1_addr), peer("n2", "127.0.0.1:1")];
+    QuasarBackend::open(c).await.unwrap()
+}
+
+/// n0 and n1 report one tail (revision, last entry term): a majority holds it.
+async fn majority_holds(b: &Arc<QuasarBackend>, n1_addr: &str, revision: i64, last_entry_term: u64) {
+    for (id, addr) in [("n0", "127.0.0.1:1"), ("n1", n1_addr)] {
+        b.ingest_heartbeat(HeartbeatMsg {
+            node_id: id.into(),
+            addr: addr.into(),
+            term: last_entry_term,
+            revision,
+            last_entry_term,
+            compact_revision: 0,
+            writer_id: "n0".into(),
+            alive_count: 3,
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_record_from_a_later_term_than_its_frame_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    for poison in [MAX_TERM + 7, u64::MAX] {
+        let evil = entry(&b, poison, "/poison", "p");
+        let r = send(&b, frame_req("n1", 1, 0, 0, vec![evil])).await;
+        assert!(!r.ok && !r.stale_term, "{r:?}");
+        assert_eq!(b.store.current_revision(), 0, "the record was applied");
+        assert_eq!(b.store.meta().0, 0, "the store took the record's term");
+    }
+    // One record at the frame's own term, one from before it: both are fine.
+    let ok = entry(&b, 1, "/a", "1");
+    assert!(send(&b, frame_req("n1", 3, 0, 0, vec![ok])).await.ok);
+    let b = restart(b, dir.path(), "n2").await;
+    assert_eq!(b.status().term, 3);
+    let claim = b.claim_term(b.next_term(3)).await;
+    assert!(claim.is_ok(), "{claim:?}");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_record_term_past_the_ceiling_never_reaches_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    let evil = entry(&b, MAX_TERM + 1, "/poison", "p");
+    assert!(b.store.commit_records_async(vec![evil.clone()]).await.is_err());
+    let snap = SnapshotData {
+        term: 1,
+        current_revision: 1,
+        last_entry_term: MAX_TERM + 1,
+        log_entries: vec![evil],
+        ..Default::default()
+    };
+    assert!(b.store.install_snapshot(&snap).is_err());
+    assert_eq!((b.store.current_revision(), b.store.meta().0), (0, 0));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_term_past_the_ceiling_in_an_old_log_is_not_carried_into_the_member() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let b = open_node(dir.path(), "n0").await;
+        let ok = entry(&b, 4, "/a", "1");
+        b.store.commit_records_async(vec![ok]).await.unwrap();
+        StorageBackend::stop(&b).await;
+    }
+    std::fs::remove_file(dir.path().join(hardstate::STATE_FILE)).unwrap();
+    // A log written by a version that did not bound record terms.
+    let wal = ZapdbWal::open(dir.path(), true).unwrap();
+    let evil = WalRecord {
+        rec_type: crate::ha::zap::MSG_LOG_ENTRY,
+        term: MAX_TERM + 7,
+        revision: 2,
+        create_revision: 2,
+        version: 1,
+        created: true,
+        key: "/poison".into(),
+        value: Some(b"p".to_vec()),
+        ..Default::default()
+    };
+    wal.append_records(std::slice::from_ref(&evil), MAX_TERM + 7, 2, MAX_TERM + 7)
+        .unwrap();
+    wal.close().unwrap();
+    drop(wal);
+
+    let b = open_node(dir.path(), "n0").await;
+    assert_eq!(b.status().term, 4, "the member started at a term nobody held");
+    let t = b.next_term(b.status().term);
+    assert_eq!(b.claim_term(t).await.unwrap(), t);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn the_next_term_never_overflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n1").await;
+    for seen in [MAX_TERM, u64::MAX - 1, u64::MAX] {
+        let t = b.next_term(seen);
+        assert!(t > MAX_TERM, "{seen} -> {t}");
+        assert!(
+            b.claim_term(t).await.is_err(),
+            "a term past the ceiling was claimed"
+        );
+    }
+    let t = b.next_term(10);
+    assert!(t > 10 && t <= 10 + 3);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_frame_from_a_stranger_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n1").await;
+    let before = promised(dir.path());
+    let rec = entry(&b, 2, "/k", "v");
+    for who in ["mallory", "n1", ""] {
+        let r = send(&b, frame_req(who, 2, 0, 0, vec![rec.clone()])).await;
+        assert!(!r.ok && !r.stale_term && !r.need_sync, "{who:?}: {r:?}");
+    }
+    assert_eq!(b.store.current_revision(), 0);
+    assert_eq!(promised(dir.path()), before);
+    assert!(
+        b.state.read().unwrap().alive.keys().all(|id| id == "n1"),
+        "a stranger was counted alive"
+    );
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_forged_heartbeat_cannot_take_the_writer_or_forge_a_quorum() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n1").await;
+    let (quorum_before, ..) = b.cluster_role();
+    for id in ["!evil", "!evil2", ""] {
+        b.handle_heartbeat(&encode_heartbeat(&hello(id, "198.51.100.9:2380")))
+            .await;
+    }
+    let (quorum, writer, _, _, alive) = b.cluster_role();
+    assert_eq!(quorum, quorum_before, "fake members counted toward a quorum");
+    assert_eq!(writer, "n1");
+    assert_eq!(alive, vec!["n1".to_string()]);
+}
+
+#[tokio::test]
+async fn a_configured_member_is_found_at_its_configured_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n1").await;
+    b.handle_heartbeat(&encode_heartbeat(&hello("n0", "198.51.100.9:2380")))
+        .await;
+    let st = b.state.read().unwrap();
+    let addr = st.alive.get("n0").map(|p| p.addr.clone());
+    assert_eq!(addr.as_deref(), Some("127.0.0.1:1"), "a frame moved a member");
+}
+
+#[tokio::test]
+async fn an_answer_from_another_member_than_the_one_dialed_is_not_counted() {
+    // A peer that answers every heartbeat as n2.
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let liar = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    let out = ZapFrame {
+                        msg_type: MSG_HEARTBEAT_RESP,
+                        flags: 0,
+                        req_id: req.req_id,
+                        payload: encode_heartbeat(&hello("n2", "127.0.0.1:1")),
+                    };
+                    if write_frame_async(br.get_mut(), &out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &liar), peer("n2", "127.0.0.1:1")];
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.probe_peers().await;
+    let (_, _, _, _, alive) = b.cluster_role();
+    assert_eq!(alive, vec!["n0".to_string()], "n1 answered as n2 and was believed");
+    StorageBackend::stop(&b).await;
+}
+
+// ── A write that failed is not written again under the same term ─────────────
+
+#[tokio::test]
+async fn a_failed_write_makes_the_next_one_claim_a_new_term() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
+    c.rpc_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(hello("n1", &s1)).await;
+
+    // Both replicas take the records and never answer: the write is unknown.
+    let first = b.create_inner("/k", b"x".to_vec(), 0, false).await;
+    assert!(matches!(first, Err(BackendError::OutcomeUnknown(_))), "{first:?}");
+    let t1 = b.status().term;
+    assert!(t1 > 0);
+    assert_eq!(
+        b.state.read().unwrap().writer_synced_term,
+        0,
+        "the writer kept a term in which a revision may already hold a different entry"
+    );
+
+    // The retry is a new write: it claims a term above the first and names it.
+    let second = b.create_inner("/k", b"y".to_vec(), 0, false).await;
+    assert!(matches!(second, Err(BackendError::OutcomeUnknown(_))), "{second:?}");
+    assert!(b.status().term > t1, "the retry reused term {t1}");
+    assert_eq!(promised(dir.path()).0, b.status().term);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_fork_is_not_extended_once_the_writer_moves_to_a_new_term() {
+    let (db, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let b = open_node(db.path(), "n2").await;
+    let c = open_node(dc.path(), "n1").await;
+
+    // n0 at term 3 wrote r1=X to b and never heard back.
+    let x = entry(&b, 3, "/k", "X");
+    assert!(send(&b, frame_req("n0", 3, 0, 0, vec![x])).await.ok);
+    // Its next write claims term 6 and writes r1=Y, then r2, to c.
+    let y = entry(&c, 6, "/k", "Y");
+    assert!(send(&c, frame_req("n0", 6, 0, 0, vec![y.clone()])).await.ok);
+    let z = entry(&c, 6, "/z", "Z");
+    assert!(send(&c, frame_req("n0", 6, 1, 6, vec![z.clone()])).await.ok);
+
+    // b refuses r1=Y, and the tail it holds does not match r2's predecessor.
+    assert!(!send(&b, frame_req("n0", 6, 0, 0, vec![y])).await.ok);
+    let r = send(&b, frame_req("n0", 6, 1, 6, vec![z])).await;
+    assert!(!r.ok && r.need_sync, "{r:?}");
+    assert_eq!(b.store.current_revision(), 1);
+    assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"X"[..]));
+    StorageBackend::stop(&b).await;
+    StorageBackend::stop(&c).await;
+}
+
+// ── Pulls ────────────────────────────────────────────────────────────────────
+
+/// Answers sync requests from `of`'s own log, as a member does. Nothing else
+/// is answered: the member that dials it learns nothing of its term.
+async fn log_peer(of: Arc<QuasarBackend>) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let of = Arc::clone(&of);
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    if req.msg_type != MSG_SYNC_REQ {
+                        continue;
+                    }
+                    let out = of.handle_frame(req.clone()).await;
+                    let out = ZapFrame { req_id: req.req_id, ..out };
+                    if write_frame_async(br.get_mut(), &out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_pull_does_not_extend_a_fork() {
+    let (db, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let c = open_node(dc.path(), "n1").await;
+    let y = entry(&c, 6, "/k", "Y");
+    assert!(send(&c, frame_req("n0", 6, 0, 0, vec![y])).await.ok);
+    let z = entry(&c, 6, "/z", "Z");
+    assert!(send(&c, frame_req("n0", 6, 1, 6, vec![z])).await.ok);
+    let addr = log_peer(Arc::clone(&c)).await;
+    let b = open_beside(db.path(), "n2", &addr).await;
+    let x = entry(&b, 3, "/k", "X");
+    assert!(send(&b, frame_req("n0", 3, 0, 0, vec![x])).await.ok);
+
+    // c is ahead, its first entry is not the one b holds, and a majority holds
+    // c's tail.
+    majority_holds(&b, &addr, 2, 6).await;
+    b.catch_up_from(&addr, 2, false).await.unwrap();
+    assert_eq!(b.store.current_revision(), 2);
+    assert_eq!(
+        value_of(&b, "/k").as_deref(),
+        Some(&b"Y"[..]),
+        "the pull stacked c's entries on a fork of its own"
+    );
+    assert_eq!(value_of(&b, "/z").as_deref(), Some(&b"Z"[..]));
+    StorageBackend::stop(&b).await;
+    StorageBackend::stop(&c).await;
+}
+
+#[tokio::test]
+async fn a_pull_that_agrees_with_the_log_extends_it() {
+    let (db, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let b = open_node(db.path(), "n2").await;
+    let c = open_node(dc.path(), "n1").await;
+    for (k, v) in [("/a", "1"), ("/b", "2"), ("/c", "3")] {
+        let rec = entry(&c, 4, k, v);
+        c.store.commit_records_async(vec![rec.clone()]).await.unwrap();
+        if k != "/c" {
+            b.store.commit_records_async(vec![rec]).await.unwrap();
+        }
+    }
+    let addr = log_peer(Arc::clone(&c)).await;
+    b.catch_up_from(&addr, 3, false).await.unwrap();
+    assert_eq!(b.store.current_revision(), 3);
+    assert_eq!(value_of(&b, "/c").as_deref(), Some(&b"3"[..]));
+    StorageBackend::stop(&b).await;
+    StorageBackend::stop(&c).await;
+}
+
+#[tokio::test]
+async fn a_peer_log_with_a_term_out_of_range_is_not_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    let evil = WalRecord {
+        rec_type: crate::ha::zap::MSG_LOG_ENTRY,
+        term: MAX_TERM,
+        revision: 1,
+        create_revision: 1,
+        version: 1,
+        created: true,
+        key: "/poison".into(),
+        value: Some(b"p".to_vec()),
+        ..Default::default()
+    };
+    let addr = sync_peer(SyncResp {
+        term: MAX_TERM,
+        current_revision: 1,
+        entries: vec![evil],
+        ..Default::default()
+    })
+    .await;
+    assert!(b.catch_up_from(&addr, 1, false).await.is_err());
+    assert_eq!((b.store.current_revision(), b.status().term), (0, 0));
+    StorageBackend::stop(&b).await;
+}
+
+/// A peer that, before it answers, lets `land` reach `b`: an append that `b`
+/// acknowledges while the pull is in flight.
+async fn racing_peer(b: Arc<QuasarBackend>, land: Vec<u8>, resp: SyncResp) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let (b, land, resp) = (Arc::clone(&b), land.clone(), resp.clone());
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    let landed = send(&b, land.clone()).await;
+                    assert!(landed.ok, "the racing append was refused: {landed:?}");
+                    let out = ZapFrame {
+                        msg_type: MSG_SYNC_RESP,
+                        flags: 0,
+                        req_id: req.req_id,
+                        payload: encode_sync_resp(&resp),
+                    };
+                    if write_frame_async(br.get_mut(), &out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn tail(term: u64, revision: i64, key: &str, value: &str) -> WalRecord {
+    WalRecord {
+        rec_type: crate::ha::zap::MSG_LOG_ENTRY,
+        term,
+        revision,
+        create_revision: revision,
+        version: 1,
+        created: true,
+        key: key.into(),
+        value: Some(value.as_bytes().to_vec()),
+        ..Default::default()
+    }
+}
+
+fn snapshot_of(term: u64, log: Vec<WalRecord>) -> SnapshotData {
+    SnapshotData {
+        term,
+        compact_revision: 0,
+        current_revision: log.len() as i64,
+        last_entry_term: log.last().map_or(0, |r| r.term),
+        floor_entries: vec![],
+        log_entries: log,
+    }
+}
+
+#[tokio::test]
+async fn a_forced_snapshot_never_erases_an_append_acknowledged_during_the_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    let x = entry(&b, 3, "/k", "X");
+    assert!(send(&b, frame_req("n0", 3, 0, 0, vec![x])).await.ok);
+
+    // The peer is at revision 2 with a different tail; while the pull waits on
+    // it, n0 appends revision 2 here and b acknowledges it.
+    let acked = tail(3, 2, "/z", "mine");
+    let theirs = snapshot_of(6, vec![tail(6, 1, "/k", "Y"), tail(6, 2, "/z", "theirs")]);
+    let addr = racing_peer(
+        Arc::clone(&b),
+        frame_req("n0", 3, 1, 3, vec![acked]),
+        SyncResp {
+            term: 6,
+            current_revision: 2,
+            is_snapshot: true,
+            snapshot: Some(theirs),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert!(b.catch_up_from(&addr, 2, true).await.is_err());
+    assert_eq!(b.store.current_revision(), 2);
+    assert_eq!(
+        value_of(&b, "/z").as_deref(),
+        Some(&b"mine"[..]),
+        "an acknowledged append was erased by a snapshot decided before it"
+    );
+    assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"X"[..]));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_forced_snapshot_at_the_same_revision_replaces_a_tail_that_has_not_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = snapshot_of(6, vec![tail(6, 1, "/k", "Y")]);
+    let addr = sync_peer(SyncResp {
+        term: 6,
+        current_revision: 1,
+        is_snapshot: true,
+        snapshot: Some(theirs),
+        ..Default::default()
+    })
+    .await;
+    let b = open_beside(dir.path(), "n2", &addr).await;
+    let x = entry(&b, 3, "/k", "X");
+    assert!(send(&b, frame_req("n0", 3, 0, 0, vec![x])).await.ok);
+
+    majority_holds(&b, &addr, 1, 6).await;
+    b.catch_up_from(&addr, 1, true).await.unwrap();
+    assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"Y"[..]));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_tail_that_no_majority_holds_never_replaces_this_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = snapshot_of(6, vec![tail(6, 1, "/k", "Y")]);
+    let addr = sync_peer(SyncResp {
+        term: 6,
+        current_revision: 1,
+        is_snapshot: true,
+        snapshot: Some(theirs),
+        ..Default::default()
+    })
+    .await;
+    let b = open_beside(dir.path(), "n2", &addr).await;
+    let x = entry(&b, 3, "/k", "X");
+    assert!(send(&b, frame_req("n0", 3, 0, 0, vec![x])).await.ok);
+
+    // Only the peer itself reports that tail: a rival writer's entry that no
+    // majority accepted carries a higher term too.
+    b.ingest_heartbeat(HeartbeatMsg {
+        node_id: "n1".into(),
+        addr: addr.clone(),
+        term: 6,
+        revision: 1,
+        last_entry_term: 6,
+        compact_revision: 0,
+        writer_id: "n1".into(),
+        alive_count: 3,
+    })
+    .await;
+    assert!(b.catch_up_from(&addr, 1, true).await.is_err());
+    assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"X"[..]), "a minority's tail replaced an entry");
+    // And the same peer's heartbeat does not make it the one to follow.
+    let st = b.state.read().unwrap();
+    let ps = st.alive.get("n1").unwrap();
+    assert!(!b.tail_supported(&st, ps, Instant::now()));
+    drop(st);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_fork_in_the_pull_is_not_replaced_by_a_tail_only_the_peer_holds() {
+    let (db, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let c = open_node(dc.path(), "n1").await;
+    let y = entry(&c, 6, "/k", "Y");
+    assert!(send(&c, frame_req("n0", 6, 0, 0, vec![y])).await.ok);
+    let z = entry(&c, 6, "/z", "Z");
+    assert!(send(&c, frame_req("n0", 6, 1, 6, vec![z])).await.ok);
+    let addr = log_peer(Arc::clone(&c)).await;
+    let b = open_beside(db.path(), "n2", &addr).await;
+    let x = entry(&b, 3, "/k", "X");
+    assert!(send(&b, frame_req("n0", 3, 0, 0, vec![x])).await.ok);
+
+    // Only c reports revision 2: no majority holds its tail.
+    b.ingest_heartbeat(HeartbeatMsg {
+        node_id: "n1".into(),
+        addr: addr.clone(),
+        term: 6,
+        revision: 2,
+        last_entry_term: 6,
+        compact_revision: 0,
+        writer_id: "n1".into(),
+        alive_count: 3,
+    })
+    .await;
+    assert!(b.catch_up_from(&addr, 2, false).await.is_err());
+    assert_eq!(b.store.current_revision(), 1);
+    assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"X"[..]));
+    StorageBackend::stop(&b).await;
+    StorageBackend::stop(&c).await;
+}
+
+// ── A member whose storage failed ────────────────────────────────────────────
+
+async fn counting_peer() -> (String, Arc<AtomicU32>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let seen = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            held.push(s);
+        }
+    });
+    (addr, seen)
+}
+
+#[tokio::test]
+async fn a_member_whose_storage_failed_stops_heartbeating_and_steps_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let (watcher, dials) = counting_peer().await;
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &watcher), peer("n2", "127.0.0.1:1")];
+    c.rpc_timeout = Duration::from_millis(200);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.probe_peers().await;
+    assert!(dials.load(Ordering::SeqCst) > 0, "a healthy member probes its peers");
+
+    // Its term cannot be written.
+    std::fs::create_dir(dir.path().join(hardstate::TMP_FILE)).unwrap();
+    let r = append(&b, "n1", 5, vec![]).await;
+    assert!(!r.ok, "{r:?}");
+    assert!(b.halted());
+
+    // Probes already on their way finish; none starts after.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let before = dials.load(Ordering::SeqCst);
+    b.probe_peers().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(dials.load(Ordering::SeqCst), before, "a halted member kept heartbeating");
+
+    let (quorum, writer, _, _, _) = b.cluster_role();
+    assert!(!quorum && writer.is_empty(), "a halted member kept its role: {writer:?}");
+    assert!(!b.status().has_quorum);
+    assert!(matches!(
+        b.create("/k", b"v".to_vec(), 0).await,
+        Err(BackendError::NoLeader)
+    ));
+    assert!(matches!(b.get("/k", 0, false).await, Err(BackendError::NoLeader)));
+
+    // It answers no peer as a member: not a heartbeat, not an acknowledgement.
+    let hb = ZapFrame {
+        msg_type: MSG_HEARTBEAT_REQ,
+        flags: 0,
+        req_id: 1,
+        payload: encode_heartbeat(&hello("n1", "127.0.0.1:1")),
+    };
+    assert_ne!(b.handle_frame(hb).await.msg_type, MSG_HEARTBEAT_RESP);
+    // A write forwarded to it is handed back unapplied.
+    let fw = ZapFrame {
+        msg_type: MSG_FORWARD_WRITE_REQ,
+        flags: 0,
+        req_id: 2,
+        payload: encode_forward_write_req(&ForwardWriteReq {
+            op: WRITE_OP_CREATE,
+            key: "/k".into(),
+            value: Some(b"v".to_vec()),
+            revision: 0,
+            lease: 0,
+        }),
+    };
+    let reply = b.handle_frame(fw).await;
+    assert_eq!(reply.msg_type, MSG_FORWARD_WRITE_RESP);
+    assert_eq!(decode_forward_write_resp(&reply.payload).unwrap().err_code, ERR_CODE_NO_LEADER);
+    assert_eq!(b.store.current_revision(), 0);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_member_whose_log_cannot_be_written_halts() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    assert!(!b.halted());
+    // A write the disk refuses.
+    b.store.log_failed(&std::io::Error::from_raw_os_error(libc::EIO));
+    assert!(b.store.failed());
+    assert!(b.halted(), "a member that cannot write its log kept serving");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_write_refused_for_want_of_descriptors_or_a_closed_store_does_not_halt() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    b.store.log_failed(&std::io::Error::from_raw_os_error(libc::EMFILE));
+    assert!(!b.halted(), "running out of descriptors halted the member");
+    // The store was closed under the member: its writes fail, and that says
+    // nothing about the disk.
+    b.store.close().unwrap();
+    let rec = entry(&b, 1, "/a", "1");
+    assert!(b.store.commit_records_async(vec![rec]).await.is_err());
+    assert!(!b.store.failed());
+    assert!(!b.halted());
+    StorageBackend::stop(&b).await;
+}
+
+// ── A batch another writer's entries got in front of ─────────────────────────
+
+#[tokio::test]
+async fn a_batch_whose_revisions_another_writer_took_is_not_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    let mine = entry(&b, 3, "/mine", "a");
+    let theirs = entry(&b, 5, "/theirs", "b");
+    // The rival's append lands first, under the sync lock, as an append does.
+    b.store.commit_records(&[theirs]).unwrap();
+    let r = b.commit_own(0, vec![mine]).await;
+    assert_eq!(r, Err(BackendError::NoLeader), "a batch at a taken revision was committed");
+    assert_eq!(value_of(&b, "/mine"), None);
+    assert_eq!(value_of(&b, "/theirs").as_deref(), Some(&b"b"[..]));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_batch_at_the_revision_it_was_prepared_on_is_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    let mine = entry(&b, 3, "/mine", "a");
+    b.commit_own(0, vec![mine]).await.unwrap();
+    assert_eq!(b.store.current_revision(), 1);
+    StorageBackend::stop(&b).await;
+}
+
+/// A peer that acknowledges every append, and on the first lets `rival` into
+/// the writer's store first: an append from another writer that passed its
+/// claim check before this writer's claim was set.
+async fn racing_ack_peer(
+    target: Arc<StdMutex<Option<Arc<QuasarBackend>>>>,
+    rival: WalRecord,
+) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let landed = Arc::new(AtomicBool::new(false));
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let (target, rival, landed) = (Arc::clone(&target), rival.clone(), Arc::clone(&landed));
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    if req.msg_type != MSG_APPEND_REQ {
+                        continue;
+                    }
+                    let Ok(areq) = decode_append_req(&req.payload) else { continue };
+                    if !landed.swap(true, Ordering::SeqCst) {
+                        let b = target.lock().unwrap().clone().unwrap();
+                        b.store.commit_records(&[rival.clone()]).unwrap();
+                    }
+                    let out = ZapFrame {
+                        msg_type: MSG_APPEND_RESP,
+                        flags: 0,
+                        req_id: req.req_id,
+                        payload: encode_append_resp(&AppendResp {
+                            ok: true,
+                            term: areq.term,
+                            revision: areq.records.last().map_or(areq.prev_rev, |r| r.revision),
+                            ..Default::default()
+                        }),
+                    };
+                    if write_frame_async(br.get_mut(), &out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_write_is_never_acknowledged_at_a_revision_another_writer_took() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = Arc::new(StdMutex::new(None));
+    let (rival, s2) = (tail(5, 1, "/theirs", "b"), silent_peer().await);
+    let n1 = racing_ack_peer(Arc::clone(&target), rival).await;
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &n1), peer("n2", &s2)];
+    c.rpc_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    *target.lock().unwrap() = Some(Arc::clone(&b));
+    b.ingest_heartbeat(hello("n1", &n1)).await;
+
+    // The first attempt finds revision 1 taken and is not acknowledged; the
+    // retry is a new write at revision 2.
+    let rev = b.create("/mine", b"a".to_vec(), 0).await.unwrap();
+    let held = b.store.get("/mine", 0, false).unwrap().1.expect("the acknowledged write is not stored");
+    assert_eq!(held.mod_revision, rev, "the acknowledged revision holds another entry");
+    assert_eq!(rev, 2);
+    assert_eq!(value_of(&b, "/theirs").as_deref(), Some(&b"b"[..]));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_write_whose_caller_goes_away_before_its_batch_is_never_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
+    c.rpc_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(hello("n1", &s1)).await;
+
+    let held = b.write_mu.lock().await;
+    let write = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move { b.create("/gone", b"v".to_vec(), 0).await })
+    };
+    for _ in 0..100 {
+        if !b.group.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(b.group.lock().unwrap().len(), 1, "the write never queued");
+    write.abort();
+    let _ = write.await;
+    assert!(b.group.lock().unwrap().is_empty(), "a write nobody waits for stayed queued");
+    drop(held);
+    assert_eq!(b.store.current_revision(), 0);
+    StorageBackend::stop(&b).await;
+}
+
+// ── Who the group elects ─────────────────────────────────────────────────────
+
+fn beat(id: &str, revision: i64) -> HeartbeatMsg {
+    HeartbeatMsg {
+        node_id: id.into(),
+        addr: "127.0.0.1:1".into(),
+        term: 1,
+        revision,
+        last_entry_term: 1,
+        compact_revision: 0,
+        writer_id: String::new(),
+        alive_count: 3,
+    }
+}
+
+#[tokio::test]
+async fn a_member_that_stays_behind_is_passed_over_for_the_writer_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n1");
+    c.lease_timeout = Duration::from_millis(400);
+    let b = QuasarBackend::open(c).await.unwrap();
+    for (i, k) in ["/a", "/b", "/c"].iter().enumerate() {
+        let rec = tail(1, i as i64 + 1, k, "v");
+        b.store.commit_records(&[rec]).unwrap();
+    }
+    b.ingest_heartbeat(beat("n0", 1)).await;
+    b.ingest_heartbeat(beat("n2", 3)).await;
+    assert_eq!(b.cluster_role().1, "n0", "the lowest id leads while it is fresh");
+
+    // n0 stays alive and stays at revision 1 while the others hold 3.
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        b.ingest_heartbeat(beat("n0", 1)).await;
+        b.ingest_heartbeat(beat("n2", 3)).await;
+    }
+    assert_eq!(b.cluster_role().1, "n1", "a member that cannot serve what it has not applied held the role");
+
+    b.ingest_heartbeat(beat("n0", 3)).await;
+    assert_eq!(b.cluster_role().1, "n0", "it did not get the role back once it caught up");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_member_whose_heartbeat_has_not_yet_reported_a_commit_keeps_the_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n1");
+    c.lease_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(beat("n0", 0)).await;
+    assert_eq!(b.cluster_role().1, "n0");
+    // The group is quiet for longer than a lease timeout, then n0 commits and
+    // this member applies it before n0's next heartbeat arrives.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    b.ingest_heartbeat(beat("n0", 0)).await;
+    b.store.commit_records(&[tail(1, 1, "/a", "v")]).unwrap();
+    assert_eq!(
+        b.cluster_role().1,
+        "n0",
+        "a member whose last heartbeat predates its own commit was passed over"
+    );
+    b.ingest_heartbeat(beat("n0", 1)).await;
+    assert_eq!(b.cluster_role().1, "n0");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_writer_whose_writes_keep_failing_is_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n1");
+    c.lease_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(beat("n0", 0)).await;
+    assert_eq!(b.cluster_role().1, "n0");
+    // A run of failures shorter than a lease timeout is a change of writer.
+    b.depose("n0");
+    b.depose("n0");
+    assert_eq!(b.cluster_role().1, "n0", "a short run of failed writes passed the writer over");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    b.ingest_heartbeat(beat("n0", 0)).await;
+    b.depose("n0");
+    assert_eq!(b.cluster_role().1, "n1", "failures for a lease timeout did not");
+    b.served("n0");
+    assert_eq!(b.cluster_role().1, "n0", "a write that committed did not restore the member");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_write_the_writer_does_not_take_counts_against_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n1");
+    c.lease_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(beat("n0", 0)).await;
+    for pause in [0u64, 350] {
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        b.ingest_heartbeat(beat("n0", 0)).await;
+        let req = ForwardWriteReq {
+            op: WRITE_OP_CREATE,
+            key: "/k".into(),
+            value: Some(b"v".to_vec()),
+            revision: 0,
+            lease: 0,
+        };
+        // n0's configured address refuses connections.
+        assert!(matches!(b.forward_write("127.0.0.1:1", req).await, Ok(None)));
+    }
+    assert_eq!(b.cluster_role().1, "n1", "a writer that takes no write kept the role");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_tail_is_supported_only_when_a_majority_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    let mut lone = beat("n1", 4);
+    lone.last_entry_term = 9;
+    b.ingest_heartbeat(lone).await;
+    {
+        let st = b.state.read().unwrap();
+        let ps = st.alive.get("n1").unwrap();
+        assert!(!b.tail_supported(&st, ps, Instant::now()), "one member is not a majority");
+    }
+    let mut also = beat("n0", 4);
+    also.last_entry_term = 9;
+    b.ingest_heartbeat(also).await;
+    let st = b.state.read().unwrap();
+    let ps = st.alive.get("n1").unwrap();
+    assert!(b.tail_supported(&st, ps, Instant::now()));
+    drop(st);
+    StorageBackend::stop(&b).await;
 }

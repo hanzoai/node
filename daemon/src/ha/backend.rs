@@ -105,6 +105,10 @@ pub struct BackendStatus {
     pub compact_revision: i64,
     pub alive_peers: Vec<String>,
     pub db_size: i64,
+    /// Why this node last could not take the writer role (empty when it could).
+    pub last_sync_error: String,
+    /// How many times it failed since start.
+    pub sync_failures: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

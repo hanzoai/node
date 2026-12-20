@@ -12,7 +12,7 @@ use crate::ha::quasar_bft::{
     QuasarBftEngine, MIN_BFT_COMMITTEE,
 };
 use crate::ha::hardstate::{self, HardState, MAX_TERM};
-use crate::ha::store::MvccStore;
+use crate::ha::store::{GroupOp, GroupOut, GroupResult, MvccStore};
 use crate::ha::zap::{
     code_to_error, decode_append_req, decode_append_resp, decode_batch_ops,
     decode_bft_commit_req, decode_bft_sync_req, decode_bft_sync_resp, decode_bft_vote_req,
@@ -24,8 +24,8 @@ use crate::ha::zap::{
     encode_position_bytes, encode_read_index_resp, encode_records_bundle, encode_snapshot_payload,
     encode_sync_req, encode_sync_resp, error_to_code, read_frame_async, write_frame_async,
     AppendReq, AppendResp, BftCommitReq, BftSyncReq, BftSyncResp, BftVoteReq, BftVoteResp,
-    ForwardWriteReq, ForwardWriteResp, HeartbeatMsg, ReadIndexResp, SyncReq, SyncResp, WalRecord,
-    ZapFrame, ERR_CODE_NONE, ERR_CODE_NO_LEADER, MSG_APPEND_REQ, MSG_APPEND_RESP,
+    ForwardWriteReq, ForwardWriteResp, HeartbeatMsg, ReadIndexResp, SnapshotData, SyncReq,
+    SyncResp, WalRecord, ZapFrame, ERR_CODE_NONE, ERR_CODE_NO_LEADER, MSG_APPEND_REQ, MSG_APPEND_RESP,
     MSG_BFT_COMMIT_REQ, MSG_BFT_COMMIT_RESP, MSG_BFT_SYNC_REQ, MSG_BFT_SYNC_RESP,
     MSG_BFT_VOTE_REQ, MSG_BFT_VOTE_RESP, MSG_COMPACT, MSG_FORWARD_WRITE_REQ,
     MSG_FORWARD_WRITE_RESP, MSG_HEARTBEAT_REQ, MSG_HEARTBEAT_RESP, MSG_READ_INDEX_REQ,
@@ -37,16 +37,48 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 pub const HEALTH_KEY: &str = "/registry/health";
 pub const HEALTH_VAL: &[u8] = br#"{"health":"true"}"#;
+
+/// Most writes one group commit takes; the rest wait for the next.
+const GROUP_MAX: usize = 256;
+
+struct GroupSlot {
+    id: u64,
+    op: GroupOp,
+    tx: oneshot::Sender<GroupResult>,
+}
+
+/// A member's run of writes that did not commit: how many, since when, and
+/// until when it is passed over for the role.
+struct Serving {
+    failures: u32,
+    since: Instant,
+    until: Option<Instant>,
+}
+
+/// Takes a write back out of the queue if its caller goes away before a batch
+/// has taken it: a write nobody waits for is never applied.
+struct Queued<'a> {
+    queue: &'a StdMutex<Vec<GroupSlot>>,
+    id: u64,
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.retain(|s| s.id != self.id);
+        }
+    }
+}
 
 const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_POOL_IDLE: Duration = Duration::from_secs(20);
@@ -587,6 +619,31 @@ impl ZapTransport {
 
 // ── Quasar Cluster State & Backend ───────────────────────────────────────────
 
+/// A term the member can have joined: one at or below the ceiling. A term above
+/// it came from a damaged or forged record and is not carried into the member's
+/// own term.
+fn in_range(term: u64) -> u64 {
+    if term <= MAX_TERM {
+        term
+    } else {
+        0
+    }
+}
+
+/// Every record carries the term it was written in or an earlier one, never a
+/// later one than the frame that delivers it. Catch-up batches replay history,
+/// so earlier terms are expected.
+fn records_within(term: u64, records: &[WalRecord]) -> bool {
+    records.iter().all(|r| r.term <= term)
+}
+
+/// A snapshot's entries and its tail term never exceed its own term.
+fn snapshot_within(snap: &SnapshotData) -> bool {
+    snap.last_entry_term <= snap.term
+        && records_within(snap.term, &snap.floor_entries)
+        && records_within(snap.term, &snap.log_entries)
+}
+
 /// Reads the persisted promises and reconciles them with the log. The result is
 /// on disk when this returns.
 fn open_hard_state(dir: &std::path::Path, seen_in_log: u64) -> io::Result<HardState> {
@@ -617,6 +674,19 @@ impl<'a> InflightClaim<'a> {
 impl Drop for InflightClaim<'_> {
     fn drop(&mut self) {
         *self.0.lock().unwrap() = None;
+    }
+}
+
+/// A peer-facing refusal: not acknowledged, not stale, nothing applied.
+fn refusal(why: &str) -> ZapFrame {
+    ZapFrame {
+        msg_type: MSG_APPEND_RESP,
+        flags: 0,
+        req_id: 0,
+        payload: encode_append_resp(&AppendResp {
+            err_msg: why.to_string(),
+            ..Default::default()
+        }),
     }
 }
 
@@ -674,6 +744,19 @@ pub struct QuasarBackend {
     write_mu: AsyncMutex<()>,
     /// Revisions this node has proposed and not yet committed locally.
     inflight: StdMutex<Option<(i64, i64)>>,
+    /// Writes waiting for the next group commit.
+    group: StdMutex<Vec<GroupSlot>>,
+    group_seq: AtomicU64,
+    group_max: std::sync::atomic::AtomicUsize,
+    /// Members that took a write and could not commit it, and until when each
+    /// is passed over for the role.
+    serving: StdMutex<HashMap<String, Serving>>,
+    /// Each member's last seen revision and since when it has been behind the
+    /// highest one without moving.
+    progress: StdMutex<HashMap<String, (i64, Option<Instant>)>>,
+    /// The last reason this node could not become a synced writer.
+    sync_error: StdMutex<String>,
+    sync_failures: AtomicU64,
     /// Serializes every read-decide-persist-install sequence over the term and
     /// the vote, so a promise is on disk before it is visible or acknowledged.
     promise_mu: AsyncMutex<()>,
@@ -687,6 +770,10 @@ pub struct QuasarBackend {
     probe_mu: AsyncMutex<()>,
     peer_rep_sem: HashMap<String, Arc<Semaphore>>,
     closed: AtomicBool,
+    /// Set when this member's own storage failed. A halted member sends no
+    /// heartbeat, answers no peer, claims no quorum and is nobody's writer;
+    /// only a restart clears it.
+    halted: AtomicBool,
     stop_notify: Notify,
     bg_tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
@@ -723,7 +810,7 @@ impl QuasarBackend {
             .map_err(|e| BackendError::Internal(format!("quasar open store join: {e}")))?
             .map_err(|e| BackendError::Internal(format!("quasar open store: {e}")))?;
         if let Some(ref bft_eng) = bft {
-            store.set_term(bft_eng.persisted_term());
+            store.set_term(in_range(bft_eng.persisted_term()));
         }
         let (log_term, rev, last_term, compact_rev) = store.meta();
         let now = Instant::now();
@@ -733,9 +820,9 @@ impl QuasarBackend {
         // the highest term its log has seen, and the file is written now.
         let hard = {
             let dir = cfg.data_dir.clone();
-            let seen = log_term
-                .max(last_term)
-                .max(bft.as_ref().map_or(0, |b| b.persisted_term()));
+            let seen = in_range(log_term)
+                .max(in_range(last_term))
+                .max(in_range(bft.as_ref().map_or(0, |b| b.persisted_term())));
             tokio::task::spawn_blocking(move || open_hard_state(&dir, seen))
                 .await
                 .map_err(|e| BackendError::Internal(format!("quasar open hard state join: {e}")))?
@@ -766,6 +853,11 @@ impl QuasarBackend {
         let transport = ZapTransport::new(cfg.rpc_timeout);
         let listen_addr = cfg.listen_addr.clone();
 
+        // A certified batch is voted once at its height: a different batch
+        // cannot take that height after a vote, so a retry must be the same
+        // batch. Under BFT every write is its own batch.
+        let group_max = if bft.is_some() { 1 } else { GROUP_MAX };
+
         // Placeholder before listener binds if port 0 was requested.
         let backend = Arc::new(Self {
             cfg: cfg.clone(),
@@ -785,12 +877,20 @@ impl QuasarBackend {
             }),
             write_mu: AsyncMutex::new(()),
             inflight: StdMutex::new(None),
+            group: StdMutex::new(Vec::new()),
+            group_seq: AtomicU64::new(0),
+            group_max: std::sync::atomic::AtomicUsize::new(group_max),
+            serving: StdMutex::new(HashMap::new()),
+            progress: StdMutex::new(HashMap::new()),
+            sync_error: StdMutex::new(String::new()),
+            sync_failures: AtomicU64::new(0),
             promise_mu: AsyncMutex::new(()),
             sync_mu: AsyncMutex::new(()),
             pull_mu: AsyncMutex::new(()),
             probe_mu: AsyncMutex::new(()),
             peer_rep_sem,
             closed: AtomicBool::new(false),
+            halted: AtomicBool::new(false),
             stop_notify: Notify::new(),
             bg_tasks: StdMutex::new(Vec::new()),
         });
@@ -843,6 +943,64 @@ impl QuasarBackend {
         *self.transport.bound_addr.lock().unwrap()
     }
 
+    /// True once this member's own storage has failed: its log, or the file
+    /// that holds its term. Sticky until restart.
+    fn halted(&self) -> bool {
+        if self.halted.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.store.failed() {
+            self.halt("the log could not be written");
+            return true;
+        }
+        false
+    }
+
+    fn halt(&self, why: &str) {
+        if !self.halted.swap(true, Ordering::AcqRel) {
+            crate::proc::rate_limited_eprintln(
+                "quasar.halted",
+                &format!(
+                    "quasar[{}]: storage failed, member halted: {why}",
+                    self.cfg.node_id
+                ),
+            );
+        }
+    }
+
+    /// What a halted member says to a peer: a refusal no peer counts as a
+    /// heartbeat, an acknowledgement or a read answer. A forwarded write is
+    /// handed back as "no leader" so its sender retries elsewhere.
+    fn halted_reply(&self, req: &ZapFrame) -> ZapFrame {
+        if req.msg_type == MSG_FORWARD_WRITE_REQ {
+            let (code, msg) = error_to_code(Some(&BackendError::NoLeader));
+            return ZapFrame {
+                msg_type: MSG_FORWARD_WRITE_RESP,
+                flags: 0,
+                req_id: req.req_id,
+                payload: encode_forward_write_resp(&ForwardWriteResp {
+                    err_code: code,
+                    err_msg: msg,
+                    ..Default::default()
+                }),
+            };
+        }
+        refusal("quasar: member halted")
+    }
+
+    /// A configured member. Only configured members are heard: a frame naming
+    /// anyone else is dropped before it can change liveness, the writer or a
+    /// term.
+    fn is_member(&self, id: &str) -> bool {
+        self.cfg.peers.iter().any(|p| p.id == id)
+    }
+
+    /// A configured member other than this node: the only kind that may write
+    /// to it.
+    fn is_remote_member(&self, id: &str) -> bool {
+        id != self.cfg.node_id && self.is_member(id)
+    }
+
     fn update_self_alive_locked(&self, st: &mut ClusterState) {
         let (term, rev, last_term, compact_rev) = self.store.meta();
         if term > st.term {
@@ -873,6 +1031,10 @@ impl QuasarBackend {
                 vec![self.cfg.node_id.clone()],
             );
         }
+        if self.halted() {
+            let term = self.state.read().unwrap().term;
+            return (false, String::new(), String::new(), term, Vec::new());
+        }
         let st = self.state.read().unwrap();
         let now = Instant::now();
         let mut ids: Vec<String> = st
@@ -887,7 +1049,7 @@ impl QuasarBackend {
             ids.push(self.cfg.node_id.clone());
         }
         ids.sort();
-        let writer_id = ids[0].clone();
+        let writer_id = self.electable(&st, &ids, now)[0].clone();
         let writer_addr = st
             .alive
             .get(&writer_id)
@@ -902,7 +1064,7 @@ impl QuasarBackend {
     /// Records that `writer` spoke at `term`, so reads and catch-up know where
     /// to find it. Liveness only; the promise is made by `follow`.
     fn note_writer(&self, writer: &str, term: u64) {
-        if writer.is_empty() || writer == self.cfg.node_id {
+        if !self.is_remote_member(writer) {
             return;
         }
         let mut st = self.state.write().unwrap();
@@ -956,8 +1118,16 @@ impl QuasarBackend {
         tokio::task::spawn_blocking(move || hardstate::save(&dir, &hs))
             .await
             .map_err(|e| BackendError::Internal(format!("quasar persist term join: {e}")))?
-            .map_err(|e| BackendError::Internal(format!("quasar persist term {term}: {e}")))?;
-        self.persist_bft_term_if_needed(term).await?;
+            .map_err(|e| {
+                if e.kind() != io::ErrorKind::InvalidInput && hardstate::is_storage_fault(&e) {
+                    self.halt(&format!("persist term {term}: {e}"));
+                }
+                BackendError::Internal(format!("quasar persist term {term}: {e}"))
+            })?;
+        if let Err(e) = self.persist_bft_term_if_needed(term).await {
+            self.halt(&format!("persist bft term {term}: {e}"));
+            return Err(e);
+        }
         if started.elapsed() > self.cfg.heartbeat_interval {
             crate::proc::rate_limited_eprintln(
                 "quasar.slow_promise",
@@ -986,6 +1156,9 @@ impl QuasarBackend {
     /// refuses a second entry for a revision it already holds.
     async fn follow(&self, term: u64, writer: Option<&str>) -> Result<Grant, BackendError> {
         let _promise = self.promise_mu.lock().await;
+        if self.halted() {
+            return Err(BackendError::Internal("quasar: member halted".into()));
+        }
         let (cur, voted) = {
             let st = self.state.read().unwrap();
             (st.term, st.voted_for.clone())
@@ -1010,6 +1183,9 @@ impl QuasarBackend {
     /// meantime the claim fails and the caller starts over.
     async fn claim_term(&self, term: u64) -> Result<u64, BackendError> {
         let _promise = self.promise_mu.lock().await;
+        if self.halted() {
+            return Err(BackendError::Internal("quasar: member halted".into()));
+        }
         if term <= self.state.read().unwrap().term {
             return Err(BackendError::NoLeader);
         }
@@ -1020,6 +1196,127 @@ impl QuasarBackend {
         }
         self.install_promise(term, &self.cfg.node_id).await?;
         Ok(term)
+    }
+
+    /// True when a majority of members report the same last entry as `ps`.
+    /// At one revision with differing tails, the tail a majority holds is the
+    /// committed one. A higher term alone proves nothing: a rival writer's
+    /// entry that no majority accepted carries a higher term too, and adopting
+    /// it would erase an entry that was acknowledged.
+    fn tail_supported(&self, st: &ClusterState, ps: &PeerState, now: Instant) -> bool {
+        st.alive
+            .values()
+            .filter(|q| {
+                q.revision == ps.revision
+                    && q.last_entry_term == ps.last_entry_term
+                    && (q.id == self.cfg.node_id
+                        || now.duration_since(q.last_seen) <= self.cfg.lease_timeout)
+            })
+            .count()
+            >= self.cfg.quorum
+    }
+
+    /// The members the group will elect writer from. A member is passed over
+    /// when it was handed writes and did not commit them (see `depose`), or
+    /// when it has stayed behind another member's revision, without its own
+    /// moving, for a lease timeout: it cannot serve what it has not applied,
+    /// and being alive and lowest-id must not hold the group. A heartbeat that
+    /// has not yet reported a commit does not count as staying behind. Both
+    /// end when the member moves again. If every member is passed over, all stay electable so the
+    /// group is never left leaderless.
+    fn electable(&self, st: &ClusterState, ids: &[String], now: Instant) -> Vec<String> {
+        let rev = |id: &String| {
+            if *id == self.cfg.node_id {
+                self.store.current_revision()
+            } else {
+                st.alive.get(id).map_or(0, |p| p.revision)
+            }
+        };
+        let top = ids.iter().map(rev).max().unwrap_or(0);
+        let serving = self.serving.lock().unwrap();
+        let mut moved = self.progress.lock().unwrap();
+        moved.retain(|id, _| ids.contains(id));
+        for id in ids {
+            let r = rev(id);
+            let e = moved.entry(id.clone()).or_insert((r, None));
+            if r >= top || e.0 != r {
+                e.1 = None;
+            }
+            if r < top && e.1.is_none() {
+                e.1 = Some(now);
+            }
+            e.0 = r;
+        }
+        let ok: Vec<String> = ids
+            .iter()
+            .filter(|id| serving.get(*id).and_then(|s| s.until).is_none_or(|u| now >= u))
+            .filter(|id| moved[*id].1.is_none_or(|t| now.duration_since(t) <= self.cfg.lease_timeout))
+            .cloned()
+            .collect();
+        if ok.is_empty() {
+            ids.to_vec()
+        } else {
+            ok
+        }
+    }
+
+    /// A write handed to `id` did not commit. A member whose writes keep
+    /// failing for a lease timeout is passed over for the role: one that can
+    /// be heard but cannot commit (a half-open link, a stalled disk) must not
+    /// hold the group by being alive and lowest-id. A shorter run is a change
+    /// of writer, which members see at different moments, and is left to
+    /// settle. The pause starts at a lease timeout and doubles with each
+    /// further failure up to eight, so a member that stays broken is tried
+    /// less often. Its next success restores it.
+    fn depose(&self, id: &str) {
+        let now = Instant::now();
+        let mut m = self.serving.lock().unwrap();
+        let e = m.entry(id.to_string()).or_insert(Serving {
+            failures: 0,
+            since: now,
+            until: None,
+        });
+        if e.failures == 0 {
+            e.since = now;
+        }
+        e.failures = e.failures.saturating_add(1);
+        if e.failures >= 2
+            && now.duration_since(e.since) >= self.cfg.lease_timeout
+            && e.until.is_none_or(|u| now >= u)
+        {
+            let pause = self.cfg.lease_timeout * (1 << (e.failures - 2).min(3));
+            e.until = Some(now + pause);
+            eprintln!(
+                "quasar {}: {id} passed over as writer for {:?}: {} writes in {:?} did not commit",
+                self.cfg.node_id,
+                pause,
+                e.failures,
+                now.duration_since(e.since)
+            );
+        }
+    }
+
+    fn served(&self, id: &str) {
+        self.serving.lock().unwrap().remove(id);
+    }
+
+    /// Records why this node could not become a synced writer, so the reason is
+    /// readable from the health endpoint and the metrics.
+    fn note_sync(&self, reason: Option<String>) {
+        match reason {
+            Some(r) => {
+                self.sync_failures.fetch_add(1, Ordering::Relaxed);
+                let mut cur = self.sync_error.lock().unwrap();
+                if *cur != r {
+                    crate::proc::rate_limited_eprintln(
+                        "quasar.sync_refused",
+                        &format!("quasar {}: {r}", self.cfg.node_id),
+                    );
+                }
+                *cur = r;
+            }
+            None => self.sync_error.lock().unwrap().clear(),
+        }
     }
 
     /// The next term this node may claim above `seen`. Terms are partitioned
@@ -1038,8 +1335,8 @@ impl QuasarBackend {
             .iter()
             .position(|i| *i == self.cfg.node_id)
             .unwrap_or(0) as u64;
-        let t = seen + 1;
-        t + (idx + n - t % n) % n
+        let t = seen.saturating_add(1);
+        t.checked_add((idx + n - t % n) % n).unwrap_or(u64::MAX)
     }
 
     fn is_peer_alive(&self, id: &str) -> bool {
@@ -1108,14 +1405,12 @@ impl QuasarBackend {
     }
 
     async fn ingest_heartbeat(&self, msg: HeartbeatMsg) {
-        if msg.node_id.is_empty() || msg.node_id == self.cfg.node_id {
+        if !self.is_remote_member(&msg.node_id) {
             return;
         }
-        let addr = if msg.addr.is_empty() {
-            self.cfg.peer_addr(&msg.node_id).unwrap_or_default()
-        } else {
-            msg.addr
-        };
+        // A member is found where the configuration puts it, never where a
+        // frame says it is.
+        let addr = self.cfg.peer_addr(&msg.node_id).unwrap_or_default();
         let raised_term = {
             let mut st = self.state.write().unwrap();
             // A term out of reach of ours is not believed: it is neither
@@ -1163,7 +1458,7 @@ impl QuasarBackend {
 
     pub async fn probe_peers(self: &Arc<Self>) {
         let _probe_guard = self.probe_mu.lock().await;
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || self.halted() {
             return;
         }
 
@@ -1262,7 +1557,8 @@ impl QuasarBackend {
                     let ahead = ps.revision > cur_rev
                         || (ps.revision == cur_rev
                             && ps.term > st.term
-                            && ps.last_entry_term != cur_last_term);
+                            && ps.last_entry_term != cur_last_term
+                            && self.tail_supported(&st, ps, now));
                     if ahead
                         && best.as_ref().is_none_or(|b| {
                             ps.revision > b.revision
@@ -1323,12 +1619,12 @@ impl QuasarBackend {
             .await
         {
             Ok(resp_frame) if resp_frame.msg_type == MSG_HEARTBEAT_RESP => {
-                if let Ok(mut resp) = decode_heartbeat(&resp_frame.payload) {
-                    if resp.addr.is_empty() {
-                        resp.addr = peer.addr.clone();
+                // The member dialed is the member that answers.
+                if let Ok(resp) = decode_heartbeat(&resp_frame.payload) {
+                    if resp.node_id == peer.id {
+                        self.ingest_heartbeat(resp).await;
+                        return;
                     }
-                    self.ingest_heartbeat(resp).await;
-                    return;
                 }
             }
             _ => {}
@@ -1353,12 +1649,29 @@ impl QuasarBackend {
             return self.catch_up_bft_from(bft, peer_addr, min_rev).await;
         }
         let _pull = self.pull_mu.lock().await;
-        let (_, local_rev, _, local_compact) = self.store.meta();
+        let (_, local_rev, local_last_term, local_compact) = self.store.meta();
         if !force_snapshot && min_rev > 0 && local_rev >= min_rev {
             return Ok(());
         }
+        // What the decision to pull was made on. A snapshot at this very
+        // revision is installed only while the log still ends this way.
+        let decided = (local_rev, local_last_term);
 
-        let resp = self.sync_rpc(peer_addr, local_rev, force_snapshot).await?;
+        // Ask from one revision back: the entry this node holds at its own tip
+        // comes back with the rest, so a peer whose log forked from this one is
+        // seen before anything is applied.
+        let resp = self
+            .sync_rpc(peer_addr, local_rev.saturating_sub(1), force_snapshot)
+            .await?;
+        let reach = hardstate::reach(self.state.read().unwrap().term);
+        let in_bounds = resp.term <= reach
+            && records_within(resp.term, &resp.entries)
+            && resp.snapshot.as_ref().is_none_or(snapshot_within);
+        if !in_bounds {
+            return Err(BackendError::Internal(
+                "quasar: a peer's log carries a term out of range".into(),
+            ));
+        }
         if resp.term > 0 {
             let mut st = self.state.write().unwrap();
             self.learn_locked(&mut st, resp.term);
@@ -1366,9 +1679,7 @@ impl QuasarBackend {
 
         if resp.is_snapshot {
             if let Some(snap) = resp.snapshot {
-                let _apply = self.sync_mu.lock().await;
-                // A peer behind this node has nothing to give it.
-                self.store.install_snapshot_async(snap).await?;
+                self.install_pulled_snapshot(snap, decided, peer_addr).await?;
                 return Ok(());
             }
         }
@@ -1376,9 +1687,20 @@ impl QuasarBackend {
         if !resp.entries.is_empty() {
             let committed = {
                 let _apply = self.sync_mu.lock().await;
-                self.store.commit_records_async(resp.entries).await
+                if self.store.conflicts_with_log(&resp.entries) {
+                    Err(BackendError::Internal(
+                        "quasar: a peer's log forks from this node's".into(),
+                    ))
+                } else {
+                    self.store.commit_records_async(resp.entries).await
+                }
             };
             if let Err(commit_err) = committed {
+                // Replacing the whole state with a peer's is only safe when a
+                // majority holds that peer's tail.
+                if !self.tail_backed(peer_addr) {
+                    return Err(commit_err);
+                }
                 // The entries do not extend this log: ask for the peer's
                 // snapshot instead.
                 let snap_resp = match self.sync_rpc(peer_addr, local_rev, true).await {
@@ -1386,14 +1708,13 @@ impl QuasarBackend {
                     Err(_) => return Err(commit_err),
                 };
                 return match snap_resp.snapshot {
-                    Some(snap) => {
-                        let _apply = self.sync_mu.lock().await;
-                        match self.store.install_snapshot_async(snap).await {
+                    Some(snap) if snapshot_within(&snap) && snap.term <= reach => {
+                        match self.install_pulled_snapshot(snap, decided, peer_addr).await {
                             Ok(true) => Ok(()),
                             Ok(false) | Err(_) => Err(commit_err),
                         }
                     }
-                    None => Err(commit_err),
+                    _ => Err(commit_err),
                 };
             }
         }
@@ -1413,6 +1734,50 @@ impl QuasarBackend {
                 .await;
         }
         Ok(())
+    }
+
+    /// True when a majority of members hold the same tail as the member at
+    /// `peer_addr`.
+    fn tail_backed(&self, peer_addr: &str) -> bool {
+        let st = self.state.read().unwrap();
+        st.alive
+            .values()
+            .find(|q| q.addr == peer_addr)
+            .is_some_and(|q| self.tail_supported(&st, q, Instant::now()))
+    }
+
+    /// Installs a snapshot pulled from a peer. A snapshot below this node's
+    /// height is refused by the store. One at exactly this node's height
+    /// replaces its tail, so it is installed only while the log still ends the
+    /// way it did when the pull was decided (an append acknowledged in between
+    /// is never erased) and only when a majority holds the peer's tail.
+    /// Returns whether the snapshot was installed.
+    async fn install_pulled_snapshot(
+        &self,
+        snap: SnapshotData,
+        decided: (i64, u64),
+        peer_addr: &str,
+    ) -> Result<bool, BackendError> {
+        let _apply = self.sync_mu.lock().await;
+        let (_, held_rev, held_term, _) = self.store.meta();
+        if snap.current_revision == held_rev {
+            // One term has one writer, so the same last entry at the same
+            // revision is the same state: nothing to replace.
+            if snap.last_entry_term == held_term {
+                return Ok(false);
+            }
+            if (held_rev, held_term) != decided {
+                return Err(BackendError::Internal(
+                    "quasar: the log moved while its replacement was pulled".into(),
+                ));
+            }
+            if !self.tail_backed(peer_addr) {
+                return Err(BackendError::Internal(
+                    "quasar: no majority holds the tail of the peer's snapshot".into(),
+                ));
+            }
+        }
+        self.store.install_snapshot_async(snap).await
     }
 
     async fn sync_rpc(
@@ -1472,7 +1837,8 @@ impl QuasarBackend {
                     let ahead = ps.revision > local_rev
                         || (ps.revision == local_rev
                             && ps.term > st.term
-                            && ps.last_entry_term != local_last_term);
+                            && ps.last_entry_term != local_last_term
+                            && self.tail_supported(&st, ps, now));
                     if ahead
                         && best.as_ref().is_none_or(|(b, _)| {
                             ps.revision > b.revision
@@ -1489,12 +1855,26 @@ impl QuasarBackend {
         };
 
         if alive_count < self.cfg.quorum {
+            self.note_sync(Some(format!(
+                "cannot become writer: {alive_count} of {} members seen alive, {} needed",
+                self.cfg.peers.len().max(self.cfg.quorum),
+                self.cfg.quorum
+            )));
             return Err(BackendError::NoLeader);
         }
 
         if let Some((bp, force_snap)) = best_peer {
-            self.catch_up_from(&bp.addr, bp.revision, force_snap).await?;
+            if let Err(e) = self.catch_up_from(&bp.addr, bp.revision, force_snap).await {
+                self.note_sync(Some(format!(
+                    "cannot become writer: catch-up from {} (revision {}, local {}) failed: {e}",
+                    bp.id,
+                    bp.revision,
+                    self.store.current_revision()
+                )));
+                return Err(e);
+            }
         }
+        self.note_sync(None);
 
         // Every term this node writes under is on disk before an append
         // carries it.
@@ -1565,6 +1945,21 @@ impl QuasarBackend {
         Ok(())
     }
 
+    /// Commits a batch this node proposed once a quorum holds it. A rival
+    /// writer's append can land between the batch being prepared and committed
+    /// here: one that passed its claim check before this node's claim was set
+    /// finishes under `sync_mu`. The batch is committed only while the store is
+    /// still where it was prepared. Otherwise its revisions hold another
+    /// writer's entries, and acknowledging the batch would acknowledge two
+    /// writers for one revision.
+    async fn commit_own(&self, prev_rev: i64, records: Vec<WalRecord>) -> Result<(), BackendError> {
+        let _apply = self.sync_mu.lock().await;
+        if self.store.current_revision() != prev_rev {
+            return Err(BackendError::NoLeader);
+        }
+        self.store.commit_records_async(records).await
+    }
+
     async fn replicate_batch_to_quorum(
         self: &Arc<Self>,
         term: u64,
@@ -1591,14 +1986,26 @@ impl QuasarBackend {
                 Some((lo, hi)) => Some((lo.min(r.revision), hi.max(r.revision))),
             });
         let _claim = InflightClaim::new(&self.inflight, range);
-        self.replicate_cft_records(term, prev_rev, prev_term, records.clone())
-            .await?;
-        // A quorum holds the records. Whatever happens to the local commit, they
-        // will be in the next leader's log.
-        self.store
-            .commit_records_async(records)
+        let written = match self
+            .replicate_cft_records(term, prev_rev, prev_term, records.clone())
             .await
-            .map_err(|e| BackendError::OutcomeUnknown(format!("local commit after quorum: {e}")))
+        {
+            // A quorum holds the records. Whatever happens to the local commit,
+            // they will be in the next leader's log.
+            Ok(()) => self.commit_own(prev_rev, records).await.map_err(|e| match e {
+                BackendError::NoLeader => e,
+                e => BackendError::OutcomeUnknown(format!("local commit after quorum: {e}")),
+            }),
+            Err(e) => Err(e),
+        };
+        if written.is_err() {
+            // Some replica may hold records this node does not. The next write
+            // claims a new term and catches up first, so a revision is never
+            // written again under a term that may already hold a different
+            // entry for it.
+            self.state.write().unwrap().writer_synced_term = 0;
+        }
+        written
     }
 
     async fn replicate_and_certify_bft(
@@ -1707,7 +2114,7 @@ impl QuasarBackend {
         .map_err(|e| BackendError::Internal(format!("quasar-bft admit cert join: {e}")))?
         .map_err(BackendError::from)?;
 
-        self.store.commit_records_async(records.clone()).await?;
+        self.commit_own(prev_rev, records.clone()).await?;
 
         // Replicate certified commit to peers and require >= quorum_count - 1 durable peer acks.
         let commit_payload = encode_bft_commit_req(&BftCommitReq {
@@ -1984,6 +2391,9 @@ impl QuasarBackend {
         if !self.cfg.is_clustered() {
             return Ok(());
         }
+        if self.halted() {
+            return Err(BackendError::NoLeader);
+        }
         let needed = self.cfg.quorum.saturating_sub(1);
         if needed == 0 {
             return Ok(());
@@ -2079,6 +2489,21 @@ impl QuasarBackend {
         writer_addr: &str,
         req: ForwardWriteReq,
     ) -> Result<Option<ForwardWriteResp>, BackendError> {
+        let handed = self.hand_to_writer(writer_addr, req).await;
+        if let Some(writer) = self.cfg.peers.iter().find(|p| p.addr == writer_addr) {
+            match &handed {
+                Ok(Some(_)) => self.served(&writer.id),
+                _ => self.depose(&writer.id),
+            }
+        }
+        handed
+    }
+
+    async fn hand_to_writer(
+        &self,
+        writer_addr: &str,
+        req: ForwardWriteReq,
+    ) -> Result<Option<ForwardWriteResp>, BackendError> {
         let frame = match self
             .transport
             .call_once(
@@ -2134,6 +2559,85 @@ impl QuasarBackend {
     }
 
     // ── Write Implementations (local or forwarded) ───────────────────────────
+
+    /// Writes that arrive while another batch is replicating wait on the write
+    /// lock; the first to get it takes every queued write and commits them
+    /// together, so a burst costs one quorum round and one fsync per member.
+    /// An idle writer commits at once: there is no batching delay. A write is
+    /// answered only by the batch that took it, and a caller that goes away
+    /// before then takes its write back.
+    async fn grouped(self: &Arc<Self>, op: GroupOp) -> GroupResult {
+        let (tx, mut rx) = oneshot::channel();
+        let id = self.group_seq.fetch_add(1, Ordering::Relaxed);
+        self.group.lock().unwrap().push(GroupSlot { id, op, tx });
+        let queued = Queued { queue: &self.group, id };
+        let _wg = self.write_mu.lock().await;
+        loop {
+            match rx.try_recv() {
+                Ok(done) => return done,
+                // The batch that took this write was abandoned part-way.
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    return Err(BackendError::OutcomeUnknown("group commit abandoned".into()))
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            let batch = {
+                let mut q = self.group.lock().unwrap();
+                let n = q.len().min(self.group_max.load(Ordering::Relaxed).max(1));
+                q.drain(..n).collect::<Vec<_>>()
+            };
+            if batch.is_empty() {
+                // This write is not queued and has no answer: it was never
+                // taken, so it was never applied.
+                drop(queued);
+                return Err(BackendError::NoLeader);
+            }
+            self.commit_group(batch).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_group_max(&self, n: usize) {
+        self.group_max.store(n, Ordering::Relaxed);
+    }
+
+    async fn commit_group(self: &Arc<Self>, batch: Vec<GroupSlot>) {
+        if batch.is_empty() {
+            return;
+        }
+        let fail_all = |batch: Vec<GroupSlot>, e: BackendError| {
+            for slot in batch {
+                let _ = slot.tx.send(Err(e.clone()));
+            }
+        };
+        let term = match self.ensure_writer_synced().await {
+            Ok(t) => t,
+            Err(e) => return fail_all(batch, e),
+        };
+        let ops: Vec<GroupOp> = batch.iter().map(|s| s.op.clone()).collect();
+        let (records, prev_rev, prev_term, results) = self.store.prepare_group(term, &ops);
+        let replicated = if records.is_empty() {
+            Ok(())
+        } else {
+            let sent = self
+                .replicate_batch_to_quorum(term, prev_rev, prev_term, records)
+                .await;
+            if sent.is_ok() {
+                self.served(&self.cfg.node_id);
+            }
+            sent
+        };
+        for (slot, result) in batch.into_iter().zip(results) {
+            let out = match (&replicated, result) {
+                // A write that changed nothing needs no quorum.
+                (_, Ok(GroupOut::Changed(rev, kv, false))) => Ok(GroupOut::Changed(rev, kv, false)),
+                (_, Err(e)) => Err(e),
+                (Ok(()), ok) => ok,
+                (Err(e), Ok(_)) => Err(e.clone()),
+            };
+            let _ = slot.tx.send(out);
+        }
+    }
 
     async fn create_inner(
         self: &Arc<Self>,
@@ -2197,28 +2701,17 @@ impl QuasarBackend {
                 }
             }
 
-            let _wg = self.write_mu.lock().await;
-            let term = match self.ensure_writer_synced().await {
-                Ok(t) => t,
-                Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
-                    self.wait_retry().await?;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let (rec, prev_rev, prev_term) = self
-                .store
-                .prepare_create(term, key, value.clone(), lease)
-                .map_err(|(_, e)| e)?;
-            let rev = rec.revision;
             match self
-                .replicate_batch_to_quorum(term, prev_rev, prev_term, vec![rec])
+                .grouped(GroupOp::Create {
+                    key: key.to_string(),
+                    value: value.clone(),
+                    lease,
+                })
                 .await
             {
-                Ok(()) => return Ok(rev),
+                Ok(GroupOut::Created(rev)) => return Ok(rev),
+                Ok(_) => return Err(BackendError::Internal("group commit: unexpected result".into())),
                 Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
                     self.wait_retry().await?;
                     continue;
                 }
@@ -2293,31 +2786,18 @@ impl QuasarBackend {
                 }
             }
 
-            let _wg = self.write_mu.lock().await;
-            let term = match self.ensure_writer_synced().await {
-                Ok(t) => t,
-                Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
-                    self.wait_retry().await?;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let (rec_opt, prev_rev, prev_term, kv, ok) =
-                self.store
-                    .prepare_update(term, key, value.clone(), revision, lease);
-            if !ok {
-                return Ok((prev_rev, kv, false));
-            }
-            let rec = rec_opt.unwrap();
-            let rev = rec.revision;
             match self
-                .replicate_batch_to_quorum(term, prev_rev, prev_term, vec![rec])
+                .grouped(GroupOp::Update {
+                    key: key.to_string(),
+                    value: value.clone(),
+                    revision,
+                    lease,
+                })
                 .await
             {
-                Ok(()) => return Ok((rev, kv, true)),
+                Ok(GroupOut::Changed(rev, kv, ok)) => return Ok((rev, kv, ok)),
+                Ok(_) => return Err(BackendError::Internal("group commit: unexpected result".into())),
                 Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
                     self.wait_retry().await?;
                     continue;
                 }
@@ -2389,30 +2869,16 @@ impl QuasarBackend {
                 }
             }
 
-            let _wg = self.write_mu.lock().await;
-            let term = match self.ensure_writer_synced().await {
-                Ok(t) => t,
-                Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
-                    self.wait_retry().await?;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let (rec_opt, prev_rev, prev_term, kv, ok) =
-                self.store.prepare_delete(term, key, revision);
-            if !ok {
-                return Ok((prev_rev, kv, false));
-            }
-            let rec = rec_opt.unwrap();
-            let rev = rec.revision;
             match self
-                .replicate_batch_to_quorum(term, prev_rev, prev_term, vec![rec])
+                .grouped(GroupOp::Delete {
+                    key: key.to_string(),
+                    revision,
+                })
                 .await
             {
-                Ok(()) => return Ok((rev, kv, true)),
+                Ok(GroupOut::Changed(rev, kv, ok)) => return Ok((rev, kv, ok)),
+                Ok(_) => return Err(BackendError::Internal("group commit: unexpected result".into())),
                 Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
                     self.wait_retry().await?;
                     continue;
                 }
@@ -2606,6 +3072,9 @@ impl QuasarBackend {
     // ── Inbound ZAP Peer RPC Handlers ────────────────────────────────────────
 
     async fn handle_frame(self: &Arc<Self>, req: ZapFrame) -> ZapFrame {
+        if self.halted() {
+            return self.halted_reply(&req);
+        }
         match req.msg_type {
             MSG_HEARTBEAT_REQ => self.handle_heartbeat(&req.payload).await,
             MSG_APPEND_REQ => self.handle_append(&req.payload).await,
@@ -2685,6 +3154,24 @@ impl QuasarBackend {
             Err(e) => return fail(false, false, 0, 0, e.to_string()),
         };
 
+        if !self.is_remote_member(&req.writer_id) {
+            return fail(
+                false,
+                false,
+                0,
+                0,
+                "quasar-bft: vote request from a writer that is not a configured member".into(),
+            );
+        }
+        if !records_within(req.term, &req.records) {
+            return fail(
+                false,
+                false,
+                0,
+                0,
+                "quasar-bft: vote request carries a record from a later term than its own".into(),
+            );
+        }
         self.note_writer(&req.writer_id, req.term);
         // The term is on disk before this member signs for it.
         let local_term = match self.follow(req.term, Some(&req.writer_id)).await {
@@ -2793,6 +3280,22 @@ impl QuasarBackend {
             Ok(r) => r,
             Err(e) => return resp_err(false, 0, 0, e.to_string()),
         };
+        if !self.is_remote_member(&req.writer_id) {
+            return resp_err(
+                false,
+                0,
+                0,
+                "quasar-bft: commit from a writer that is not a configured member".into(),
+            );
+        }
+        if !records_within(req.term, &req.records) {
+            return resp_err(
+                false,
+                0,
+                0,
+                "quasar-bft: commit carries a record from a later term than its own".into(),
+            );
+        }
         let local_term = match self.follow(req.term, Some(&req.writer_id)).await {
             Ok(Grant::Granted(t)) => t,
             Ok(Grant::Stale(t)) => {
@@ -2905,6 +3408,12 @@ impl QuasarBackend {
             }
         };
 
+        if !self.is_remote_member(&req.writer_id) {
+            return refusal("quasar: append from a writer that is not a configured member");
+        }
+        if !records_within(req.term, &req.records) {
+            return refusal("quasar: append carries a record from a later term than its own");
+        }
         self.note_writer(&req.writer_id, req.term);
         // The term and the writer are on disk before anything below can be
         // acknowledged.
@@ -3049,6 +3558,9 @@ impl QuasarBackend {
             }
         };
 
+        if !snapshot_within(&snap) {
+            return refusal("quasar: snapshot carries a record from a later term than its own");
+        }
         let local_term = match self.follow(snap.term, None).await {
             Ok(Grant::Granted(t)) => t,
             Ok(Grant::Stale(t)) => {
@@ -3624,6 +4136,8 @@ impl StorageBackend for Arc<QuasarBackend> {
             compact_revision,
             alive_peers,
             db_size: self.store.db_size(),
+            last_sync_error: self.sync_error.lock().unwrap().clone(),
+            sync_failures: self.sync_failures.load(Ordering::Relaxed),
         }
     }
 }
