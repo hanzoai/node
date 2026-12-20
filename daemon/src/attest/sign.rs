@@ -4,10 +4,12 @@
 //! signature covers nine 32-byte digests and the signer's id, so a verifier needs nothing but
 //! the registered key and the sample:
 //!
-//! - the seven digests of the ledger line: `record`, `nonce`, `item_sha256`, `request_sha256`,
-//!   `prompt_hash`, `input_ids_sha256`, `base_model_sha256`;
-//! - `output_ids_sha256 = SHA-256("hanzo/attest/output/v1" || 0x00 || the ids the engine
-//!   generated, each a u32 little-endian)`;
+//! - eight digests of the ledger line, as it wrote them: `record`, `nonce`, `item_sha256`,
+//!   `request_sha256`, `prompt_hash`, `input_ids_sha256`, `base_model_sha256` and
+//!   `output_ids_sha256`. The last is the engine's own digest of the token ids it generated:
+//!   `SHA-256("hanzo/run/output-ids/v1" || each id as u32 little-endian || the count of ids as
+//!   u64 little-endian)`, with no 0x00 after the tag, as the engine's `run_record.rs` measures
+//!   it for one pass of one choice. A verifier with the ids recomputes it;
 //! - `completion_sha256 = SHA-256(the completion, as UTF-8)`.
 //!
 //! `M = "hanzo/attest/line/v1" || 0x00 || the nine digests as their raw bytes, in that order ||
@@ -26,9 +28,6 @@ use std::path::Path;
 
 pub const ALG: &str = "ed25519";
 const LINE_TAG: &[u8] = b"hanzo/attest/line/v1";
-const OUTPUT_TAG: &[u8] = b"hanzo/attest/output/v1";
-/// The engine's own tag for the digest it measures over the same ids (`run_record.rs`).
-const ENGINE_OUTPUT_TAG: &[u8] = b"hanzo/run/output-ids/v1";
 
 /// The nine digests a signature covers, in the order `M` takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,9 +44,9 @@ pub struct Digests {
 }
 
 impl Digests {
-    /// The seven digests of `line`, each bare lowercase hex, and the two this worker computes
-    /// from the generated `ids` and the `completion` it returns.
-    pub fn of(line: &Value, ids: &[u32], completion: &str) -> Result<Self, String> {
+    /// The eight digests of `line`, each bare lowercase hex, and the one this worker computes
+    /// from the `completion` it returns.
+    pub fn of(line: &Value, completion: &str) -> Result<Self, String> {
         let field = |k: &str| -> Result<Hash, String> {
             let hex = line
                 .get(k)
@@ -63,34 +62,10 @@ impl Digests {
             prompt: field("prompt_hash")?,
             input_ids: field("input_ids_sha256")?,
             base_model: field("base_model_sha256")?,
-            output_ids: output_ids_sha256(ids),
+            output_ids: field("output_ids_sha256")?,
             completion: completion_sha256(completion),
         })
     }
-}
-
-/// `SHA-256("hanzo/attest/output/v1" || 0x00 || ids, each a u32 little-endian)`.
-pub fn output_ids_sha256(ids: &[u32]) -> Hash {
-    let mut h = Sha256::new();
-    h.update(OUTPUT_TAG);
-    h.update([0u8]);
-    for id in ids {
-        h.update(id.to_le_bytes());
-    }
-    h.finalize().into()
-}
-
-/// The digest the engine measures of one pass's generated `ids`: `SHA-256("hanzo/run/output-ids/v1"
-/// || ids as u32 little-endian || count as u64 little-endian)`. It is the ledger line's own
-/// `output_ids_sha256`, so ids that hash to it are the ids the engine measured.
-pub fn engine_output_ids_sha256(ids: &[u32]) -> Hash {
-    let mut h = Sha256::new();
-    h.update(ENGINE_OUTPUT_TAG);
-    for id in ids {
-        h.update(id.to_le_bytes());
-    }
-    h.update((ids.len() as u64).to_le_bytes());
-    h.finalize().into()
 }
 
 /// `SHA-256` of the completion's UTF-8 bytes.
@@ -171,23 +146,17 @@ impl Signer {
         self.key.public_key().as_ref()
     }
 
-    /// `line` as the ledger wrote it with the signature beside it. The line's own
-    /// `output_ids_sha256`, the engine's measure, moves to `engine_output_ids_sha256`; the
-    /// attest's is the digest the signature covers. A signature that does not verify under
-    /// the key's own public half is not returned.
-    pub fn sign(&self, line: &Value, ids: &[u32], completion: &str) -> Result<Value, String> {
-        let d = Digests::of(line, ids, completion)?;
+    /// `line` as the ledger wrote it with the completion's digest and the signature beside it.
+    /// A signature that does not verify under the key's own public half is not returned.
+    pub fn sign(&self, line: &Value, completion: &str) -> Result<Value, String> {
+        let d = Digests::of(line, completion)?;
         let m = message(&d, &self.id);
         let sig = self.key.sign(&m);
         UnparsedPublicKey::new(&ED25519, self.public())
             .verify(&m, sig.as_ref())
             .map_err(|_| "the signature does not verify under the device key".to_string())?;
         let mut out = line.as_object().ok_or("the ledger line is not an object")?.clone();
-        if let Some(engine) = out.remove("output_ids_sha256") {
-            out.insert("engine_output_ids_sha256".into(), engine);
-        }
         for (k, v) in [
-            ("output_ids_sha256", json!(hex::encode(d.output_ids))),
             ("completion_sha256", json!(hex::encode(d.completion))),
             ("signer", json!(self.id)),
             ("alg", json!(ALG)),
