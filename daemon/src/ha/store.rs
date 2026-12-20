@@ -1840,6 +1840,27 @@ mod fault_tests {
         assert_eq!(store.current_revision(), 1);
     }
 
+    #[tokio::test]
+    async fn a_panic_inside_a_commit_breaks_the_store_at_the_call_that_met_it() {
+        let (_dir, store) = open_with(1);
+        // The index lock is poisoned, so applying an entry the log already took
+        // panics inside the commit, under the commit lock.
+        let s = Arc::clone(&store);
+        let _ = std::thread::spawn(move || {
+            let _held = s.inner.write().unwrap();
+            panic!("a panic holding the index lock");
+        })
+        .join();
+        assert!(!store.failed(), "nothing has failed yet");
+        let r = store.commit_records_async(vec![entry(1, 2, "/k2", "v2")]).await;
+        assert!(r.is_err());
+        assert_eq!(
+            store.fault(),
+            Some(Fault::Broken),
+            "the member went on serving after a commit panicked"
+        );
+    }
+
     #[test]
     fn reopening_the_log_releases_it_and_loses_nothing() {
         let dir = tempfile::tempdir().unwrap();
