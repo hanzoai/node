@@ -111,8 +111,21 @@ pub(crate) fn parse_info(text: &str) -> Result<(Role, u64), HookError> {
 }
 
 impl Backend for KvBackend {
-    fn role_position(&self) -> BoxFut<'_, Result<(Role, u64), HookError>> {
-        Box::pin(self.info())
+    fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
+        Box::pin(async move {
+            let (role, offset) = self.info().await?;
+            Ok((role, offset, None))
+        })
+    }
+
+    /// A demoted master resyncs from the new one (`REPLICAOF`) and drops its tail.
+    fn reseed_on_demotion(&self) -> bool {
+        false
+    }
+
+    /// A master that resyncs is never marked, so no one asks.
+    fn restored_from(&self) -> BoxFut<'_, Result<Option<u64>, HookError>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>> {

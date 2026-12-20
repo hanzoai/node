@@ -917,8 +917,7 @@ pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcce
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
-/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsConnector` (used by tests & internal clients).
-#[allow(dead_code)]
+/// Builds a fail-closed Pure-PQ TLS 1.3 `TlsConnector`: the Quasar ZAP clients and the Postgres client (`pg_tls`).
 pub fn build_pure_pq_client_connector(
     cfg: &QuasarZapTlsConfig,
 ) -> Result<tokio_rustls::TlsConnector, String> {
@@ -2800,7 +2799,7 @@ async fn execute_single_read(
 // ── Comprehensive Unit & Integration Tests ──────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ha::backend::StorageBackend;
     use crate::ha::cluster::{PeerInfo, QuasarBackend, QuasarConfig};
@@ -2986,18 +2985,20 @@ mod tests {
         pem_encode("CERTIFICATE", &cert_der)
     }
 
-    struct EphemeralPurePqPki {
-        ca_cert_pem: String,
-        server_cert_pem: String,
-        server_key_pem: String,
-        client_cert_pem: String,
-        client_key_pem: String,
+    pub(crate) struct EphemeralPurePqPki {
+        pub(crate) ca_cert_pem: String,
+        pub(crate) server_cert_pem: String,
+        pub(crate) server_key_pem: String,
+        pub(crate) client_cert_pem: String,
+        pub(crate) client_key_pem: String,
     }
 
-    fn generate_ephemeral_pure_pq_pki() -> EphemeralPurePqPki {
-        let ca_seed: [u8; 32] = Sha256::digest(b"test-quasar-pq-ca-v1").into();
-        let srv_seed: [u8; 32] = Sha256::digest(b"test-quasar-pq-server-v1").into();
-        let cli_seed: [u8; 32] = Sha256::digest(b"test-quasar-pq-client-v1").into();
+    /// A CA and the server and client it issued, all ML-DSA-65; a different `tag` is a different CA.
+    pub(crate) fn generate_ephemeral_pure_pq_pki(tag: &str) -> EphemeralPurePqPki {
+        let ca_seed: [u8; 32] = Sha256::digest(format!("test-quasar-pq-ca-{tag}").as_bytes()).into();
+        let srv_seed: [u8; 32] = Sha256::digest(format!("test-quasar-pq-server-{tag}").as_bytes()).into();
+        let cli_seed: [u8; 32] = Sha256::digest(format!("test-quasar-pq-client-{tag}").as_bytes()).into();
+        let ca_cn = format!("hanzo-quasar-test-ca-{tag}");
 
         let ca_pub = SigningKey::<MlDsa65>::from_seed(&Seed::from(ca_seed))
             .expanded_key()
@@ -3020,8 +3021,8 @@ mod tests {
 
         let ca_cert_pem = mldsa65_x509_pem(
             1,
-            "hanzo-quasar-test-ca",
-            "hanzo-quasar-test-ca",
+            &ca_cn,
+            &ca_cn,
             &ca_pub,
             &ca_seed,
             true,
@@ -3029,7 +3030,7 @@ mod tests {
         );
         let server_cert_pem = mldsa65_x509_pem(
             2,
-            "hanzo-quasar-test-ca",
+            &ca_cn,
             "localhost",
             &srv_pub,
             &ca_seed,
@@ -3038,7 +3039,7 @@ mod tests {
         );
         let client_cert_pem = mldsa65_x509_pem(
             3,
-            "hanzo-quasar-test-ca",
+            &ca_cn,
             "datastore-quasar-client",
             &cli_pub,
             &ca_seed,
@@ -3459,7 +3460,7 @@ mod tests {
 
     #[tokio::test]
     async fn pure_pq_mtls_1_3_mlkem1024_mldsa65_and_fail_closed_p256_rejection() {
-        let pki = generate_ephemeral_pure_pq_pki();
+        let pki = generate_ephemeral_pure_pq_pki("v1");
 
         // Classical P-256 cert MUST be rejected fail-closed in pure_pq mode!
         let p256_rcgen = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();

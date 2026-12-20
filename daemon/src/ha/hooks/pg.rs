@@ -6,12 +6,22 @@
 //! session that turns read-only off still cannot get a commit acknowledged.
 
 use super::{Backend, BoxFut, Call, HookError, Role};
-use std::path::{Path, PathBuf};
+use crate::ha::pg_tls::{conninfo_of, pairs};
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
-use tokio::process::Command;
 
 /// A synchronous standby that never exists: a commit waits for it forever.
 const FENCED_SYNC: &str = "FIRST 1 (hanzo_fenced)";
+
+/// What the hook runs to read the timeline its volume's base backup began on. It calls the one function a
+/// superuser provisions (`provision.sql`) rather than `pg_read_file`, which reads any file of the data directory
+/// and which its role holds no `EXECUTE` on.
+const BACKUP_TIMELINE: &str = "SELECT hanzo_ha.backup_label_timeline()";
+
+/// The SQL a superuser runs to give the hook's role that function, and nothing else, on the engine.
+#[cfg(test)]
+pub(crate) const PROVISION: &str = include_str!("provision.sql");
 
 /// One connection's worth of SQL. Each call runs on a fresh session so a
 /// verification never reads a stale one.
@@ -20,66 +30,63 @@ pub trait Sql: Send + Sync {
     fn rows<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<Vec<Vec<String>>, HookError>>;
 }
 
-/// Configuration for automated `pg_rewind` when a demoted primary rejoins a new writer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PgRewindConfig {
-    /// Local PostgreSQL data directory (`PGDATA`). Must contain `PG_VERSION`.
-    pub pg_data_dir: PathBuf,
-    /// Path or binary name for `pg_rewind` (default `pg_rewind`).
-    pub pg_rewind_bin: PathBuf,
-    /// Path or binary name for `pg_ctl` (default `pg_ctl`).
-    pub pg_ctl_bin: PathBuf,
-    /// Optional libpq conninfo template (`{host}`, `{port}`) for `pg_rewind --source-server`.
-    /// Defaults to `PgBackend::follow_conninfo` when unset.
-    pub source_conninfo: Option<String>,
-    /// Maximum time allowed per `pg_ctl` / `pg_rewind` invocation.
-    pub timeout: Duration,
+/// The address a Postgres writer serves on, as a standby is told to dial it:
+/// an IP and a port, parsed whole. A name, a space, a scope or a key is no address.
+pub fn writer_addr(addr: &str) -> Result<SocketAddr, String> {
+    let sa: SocketAddr = addr.parse().map_err(|_| format!("{addr:?}: want ip:port"))?;
+    let scoped = matches!(sa, SocketAddr::V6(v6) if v6.scope_id() != 0);
+    if sa.port() == 0 || sa.ip().is_unspecified() || sa.ip().is_multicast() || scoped {
+        return Err(format!("{addr:?}: not an address a writer serves on"));
+    }
+    Ok(sa)
 }
 
-impl PgRewindConfig {
-    pub fn new(pg_data_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            pg_data_dir: pg_data_dir.into(),
-            pg_rewind_bin: PathBuf::from("pg_rewind"),
-            pg_ctl_bin: PathBuf::from("pg_ctl"),
-            source_conninfo: None,
-            timeout: Duration::from_secs(90),
+/// The `primary_conninfo` of a standby that follows a new writer, with the
+/// writer's address left to fill. The walreceiver must verify the writer, so the
+/// template must: `sslmode=verify-full` and an `sslrootcert`, `port={port}`, and
+/// the writer's IP as either `host={host}` (the certificate holds that IP) or
+/// `hostaddr={host}` beside a fixed `host=<name>` (the certificate holds that
+/// name). Nothing else in it is a placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowTemplate(Vec<(String, String)>);
+
+impl FollowTemplate {
+    pub fn parse(conninfo: &str) -> Result<Self, String> {
+        let pairs = pairs(conninfo).map_err(|e| format!("follow conninfo: {e}"))?;
+        let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        if let Some((_, (k, _))) = pairs.iter().enumerate().find(|(i, (k, _))| pairs[..*i].iter().any(|(n, _)| n == k)) {
+            return Err(format!("follow conninfo: {k} is set twice"));
         }
+        if get("sslmode") != Some("verify-full") {
+            return Err("follow conninfo: sslmode must be verify-full".into());
+        }
+        if get("sslrootcert").is_none_or(str::is_empty) {
+            return Err("follow conninfo: sslrootcert is required".into());
+        }
+        let named = |v: Option<&str>| v.is_some_and(|v| !v.is_empty() && !v.contains(['{', '}']));
+        match (get("host"), get("hostaddr")) {
+            (Some("{host}"), None) => {}
+            (host, Some("{host}")) if named(host) => {}
+            _ => return Err("follow conninfo: want host={host}, or a fixed host= with hostaddr={host}".into()),
+        }
+        if get("port") != Some("{port}") {
+            return Err("follow conninfo: want port={port}".into());
+        }
+        let stray = |(k, v): &&(String, String)| !matches!(k.as_str(), "host" | "hostaddr" | "port") && v.contains(['{', '}']);
+        if let Some((k, _)) = pairs.iter().find(stray) {
+            return Err(format!("follow conninfo: {k} holds a placeholder; only host, hostaddr and port may"));
+        }
+        Ok(FollowTemplate(pairs))
     }
 
-    pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
-        let Some(dir) = get("HANZO_HA_PG_DATA_DIR").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
-            return Ok(None);
-        };
-        let pg_rewind_bin = get("HANZO_HA_PG_REWIND_BIN")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "pg_rewind".into());
-        let pg_ctl_bin = get("HANZO_HA_PG_CTL_BIN")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "pg_ctl".into());
-        let source_conninfo = get("HANZO_HA_PG_REWIND_SOURCE_CONNINFO")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let timeout_secs = match get("HANZO_HA_PG_REWIND_TIMEOUT_SECS")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
-            Some(v) => v
-                .parse::<u64>()
-                .ok()
-                .filter(|&n| n > 0)
-                .ok_or_else(|| format!("HANZO_HA_PG_REWIND_TIMEOUT_SECS={v:?} must be a positive integer"))?,
-            None => 90,
-        };
-        Ok(Some(Self {
-            pg_data_dir: PathBuf::from(dir),
-            pg_rewind_bin: PathBuf::from(pg_rewind_bin),
-            pg_ctl_bin: PathBuf::from(pg_ctl_bin),
-            source_conninfo,
-            timeout: Duration::from_secs(timeout_secs),
-        }))
+    /// The conninfo for a standby to follow `addr`. Only an IP and a port go in:
+    /// a name, a space or a key in `addr` is no address at all.
+    fn render(&self, addr: &str) -> Result<String, String> {
+        let sa = writer_addr(addr).map_err(|e| format!("follow {e}"))?;
+        let (ip, port) = (sa.ip().to_string(), sa.port().to_string());
+        let filled: Vec<_> =
+            self.0.iter().map(|(k, v)| (k.clone(), v.replace("{host}", &ip).replace("{port}", &port))).collect();
+        Ok(conninfo_of(&filled))
     }
 }
 
@@ -87,10 +94,8 @@ pub struct PgBackend<S: Sql> {
     pub sql: S,
     /// synchronous_standby_names once writable; the engine's own durability floor.
     pub sync_names: String,
-    /// `primary_conninfo` for a standby following a new writer; `{host}` and `{port}` are filled.
-    pub follow_conninfo: Option<String>,
-    /// Optional `pg_rewind` configuration for demoted primaries rejoining a new writer.
-    pub rewind: Option<PgRewindConfig>,
+    /// `primary_conninfo` for a standby following a new writer.
+    pub follow_conninfo: Option<FollowTemplate>,
     /// Physical replication slots ensured on promotion (`HANZO_HA_PG_REPLICATION_SLOTS`).
     pub replication_slots: Vec<String>,
     pub settle: Duration,
@@ -117,20 +122,14 @@ pub fn parse_replication_slots(raw: Option<String>) -> Result<Vec<String>, Strin
 }
 
 impl<S: Sql> PgBackend<S> {
-    pub fn new(sql: S, sync_names: impl Into<String>, follow_conninfo: Option<String>) -> Self {
+    pub fn new(sql: S, sync_names: impl Into<String>, follow_conninfo: Option<FollowTemplate>) -> Self {
         PgBackend {
             sql,
             sync_names: sync_names.into(),
             follow_conninfo,
-            rewind: None,
             replication_slots: Vec::new(),
             settle: Duration::from_secs(10),
         }
-    }
-
-    pub fn with_rewind(mut self, rewind: Option<PgRewindConfig>) -> Self {
-        self.rewind = rewind;
-        self
     }
 
     pub fn with_replication_slots(mut self, slots: Vec<String>) -> Self {
@@ -162,178 +161,62 @@ impl<S: Sql> PgBackend<S> {
         let r = self.sql.rows("SELECT pg_is_in_recovery()::text").await?;
         Ok(r.first().and_then(|r| r.first()).map(String::as_str) == Some("true"))
     }
-
-    async fn wait_for_recovery(&self) -> Result<(), HookError> {
-        let deadline = tokio::time::Instant::now() + self.settle;
-        loop {
-            match self.in_recovery().await {
-                Ok(true) => return Ok(()),
-                Ok(false) => {
-                    // Fail closed immediately if PG restarted as a primary instead of standby.
-                    let _ = self.fence_writes().await;
-                    return Err(HookError::Engine(
-                        "post-rewind PostgreSQL started outside recovery; re-fenced".into(),
-                    ));
-                }
-                Err(e) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(e);
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    async fn rewind_and_follow(
-        &self,
-        rewind: &PgRewindConfig,
-        source_ci: &str,
-        follow_ci: &str,
-    ) -> Result<(), HookError> {
-        if !rewind.pg_data_dir.join("PG_VERSION").is_file() {
-            return Err(HookError::Engine(format!(
-                "pg_rewind refused: {} is not a PostgreSQL data directory (missing PG_VERSION)",
-                rewind.pg_data_dir.display()
-            )));
-        }
-
-        // Clean fast shutdown so PG writes its shutdown checkpoint before pg_rewind.
-        let stop_args = pg_ctl_stop_args(&rewind.pg_data_dir);
-        run_pg_cmd(&rewind.pg_ctl_bin, &stop_args, rewind.timeout, "pg_ctl stop").await?;
-
-        // Rewind diverged blocks from the winning primary.
-        let rewind_args = pg_rewind_args(&rewind.pg_data_dir, source_ci);
-        run_pg_cmd(&rewind.pg_rewind_bin, &rewind_args, rewind.timeout, "pg_rewind").await?;
-
-        // Mark as standby and point primary_conninfo at the winning primary.
-        write_standby_config(&rewind.pg_data_dir, follow_ci).await?;
-
-        // Restart PostgreSQL into streaming recovery.
-        let start_args = pg_ctl_start_args(&rewind.pg_data_dir);
-        run_pg_cmd(&rewind.pg_ctl_bin, &start_args, rewind.timeout, "pg_ctl start").await?;
-
-        // Verify PostgreSQL came back in recovery with the requested primary_conninfo.
-        self.wait_for_recovery().await?;
-        let want = follow_ci.to_string();
-        self.settled("primary_conninfo", move |v| v == want).await
-    }
 }
 
 pub(crate) fn quote_lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-pub(crate) fn quote_conf_lit(s: &str) -> String {
-    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
-}
-
-pub(crate) fn pg_ctl_stop_args(pg_data_dir: &Path) -> Vec<String> {
-    vec![
-        "-D".into(),
-        pg_data_dir.to_string_lossy().into_owned(),
-        "-m".into(),
-        "fast".into(),
-        "-w".into(),
-        "stop".into(),
-    ]
-}
-
-pub(crate) fn pg_ctl_start_args(pg_data_dir: &Path) -> Vec<String> {
-    vec![
-        "-D".into(),
-        pg_data_dir.to_string_lossy().into_owned(),
-        "-w".into(),
-        "start".into(),
-    ]
-}
-
-pub(crate) fn pg_rewind_args(pg_data_dir: &Path, source_server: &str) -> Vec<String> {
-    vec![
-        format!("--target-pgdata={}", pg_data_dir.to_string_lossy()),
-        format!("--source-server={source_server}"),
-    ]
-}
-
-async fn run_pg_cmd(bin: &Path, args: &[String], timeout: Duration, label: &str) -> Result<(), HookError> {
-    let fut = Command::new(bin).args(args).output();
-    let out = tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| HookError::Engine(format!("{label} timed out after {}s", timeout.as_secs())))?
-        .map_err(|e| HookError::Engine(format!("{label} exec ({}): {e}", bin.display())))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let detail = stderr.trim();
-        let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
-        return Err(HookError::Engine(if detail.is_empty() {
-            format!("{label} failed (exit {code})")
-        } else {
-            format!("{label} failed (exit {code}): {detail}")
-        }));
-    }
-    Ok(())
-}
-
-/// Write `standby.signal` and update `primary_conninfo` in `postgresql.auto.conf`,
-/// preserving all other settings (including `synchronous_standby_names`).
-pub(crate) async fn write_standby_config(pg_data_dir: &Path, primary_conninfo: &str) -> Result<(), HookError> {
-    if primary_conninfo.contains('\n') || primary_conninfo.contains('\r') {
-        return Err(HookError::Unsupported("primary_conninfo must not contain newlines".into()));
-    }
-    let signal_path = pg_data_dir.join("standby.signal");
-    tokio::fs::write(&signal_path, b"")
-        .await
-        .map_err(|e| HookError::Engine(format!("write standby.signal: {e}")))?;
-
-    let auto_conf = pg_data_dir.join("postgresql.auto.conf");
-    let existing = match tokio::fs::read_to_string(&auto_conf).await {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(HookError::Engine(format!("read postgresql.auto.conf: {e}"))),
-    };
-    let mut lines: Vec<String> = existing
-        .lines()
-        .filter(|l| {
-            let trimmed = l.trim_start();
-            !trimmed.starts_with("primary_conninfo")
-                || !trimmed["primary_conninfo".len()..]
-                    .trim_start()
-                    .starts_with('=')
-        })
-        .map(str::to_string)
-        .collect();
-    lines.push(format!("primary_conninfo = {}", quote_conf_lit(primary_conninfo)));
-    let mut body = lines.join("\n");
-    body.push('\n');
-
-    let tmp_path = pg_data_dir.join("postgresql.auto.conf.hanzo-tmp");
-    tokio::fs::write(&tmp_path, body.as_bytes())
-        .await
-        .map_err(|e| HookError::Engine(format!("write postgresql.auto.conf tmp: {e}")))?;
-    tokio::fs::rename(&tmp_path, &auto_conf)
-        .await
-        .map_err(|e| HookError::Engine(format!("rename postgresql.auto.conf: {e}")))?;
-    Ok(())
-}
-
 impl<S: Sql> Backend for PgBackend<S> {
-    fn role_position(&self) -> BoxFut<'_, Result<(Role, u64), HookError>> {
+    fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
         Box::pin(async move {
+            // The timeline is the newest one any WAL segment on disk carries: the
+            // segment name leads with it, in hex. A checkpoint's timeline lags on a standby.
             let r = self
                 .sql
                 .rows(
                     "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
-                     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text",
+                     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
+                     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$')",
                 )
                 .await?;
-            let row = r.first().ok_or_else(|| HookError::Engine("no position row".into()))?;
+            let row = r.first().filter(|r| r.len() == 3).ok_or_else(|| HookError::Engine("no position row".into()))?;
             let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
             let pos = row[1]
                 .split('.')
                 .next()
                 .and_then(|v| v.parse::<u64>().ok())
                 .ok_or_else(|| HookError::Engine(format!("bad lsn {:?}", row[1])))?;
-            Ok((role, pos))
+            let timeline = u64::from_str_radix(&row[2], 16)
+                .ok()
+                .filter(|t| *t > 0)
+                .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
+            Ok((role, pos, Some(timeline)))
+        })
+    }
+
+    /// A primary cannot follow another: it stays fenced until its volume is re-seeded.
+    fn reseed_on_demotion(&self) -> bool {
+        true
+    }
+
+    /// A volume restored from a base backup keeps the label of it beside the data
+    /// (`backup_label.old`), and the label names the timeline the backup began on. A
+    /// volume that was never restored has none; a role that cannot call the function that
+    /// reads it (`provision.sql`) gets an error.
+    fn restored_from(&self) -> BoxFut<'_, Result<Option<u64>, HookError>> {
+        Box::pin(async move {
+            let r = self.sql.rows(BACKUP_TIMELINE).await?;
+            let row = r.first().filter(|r| r.len() == 1).ok_or_else(|| HookError::Engine("no backup label row".into()))?;
+            if row[0].is_empty() {
+                return Ok(None);
+            }
+            row[0]
+                .parse::<u64>()
+                .ok()
+                .filter(|t| *t > 0)
+                .map(Some)
+                .ok_or_else(|| HookError::Engine(format!("bad backup timeline {:?}", row[0])))
         })
     }
 
@@ -393,20 +276,11 @@ impl<S: Sql> Backend for PgBackend<S> {
                 .follow_conninfo
                 .as_ref()
                 .ok_or_else(|| HookError::Unsupported("no follow conninfo configured".into()))?;
-            let (h, p) = addr
-                .rsplit_once(':')
-                .filter(|(h, p)| !h.is_empty() && p.parse::<u16>().map(|n| n > 0).unwrap_or(false))
-                .ok_or_else(|| HookError::Unsupported(format!("follow {addr:?}: want host:port")))?;
-            let ci = tpl.replace("{host}", h).replace("{port}", p);
+            let ci = tpl.render(addr).map_err(HookError::Unsupported)?;
             if !self.in_recovery().await? {
-                let Some(rewind) = &self.rewind else {
-                    return Err(HookError::Unsupported(
-                        "a demoted primary rejoins through pg_rewind, but HANZO_HA_PG_DATA_DIR is not configured".into(),
-                    ));
-                };
-                let source_tpl = rewind.source_conninfo.as_deref().unwrap_or(tpl.as_str());
-                let source_ci = source_tpl.replace("{host}", h).replace("{port}", p);
-                return self.rewind_and_follow(rewind, &source_ci, &ci).await;
+                return Err(HookError::Unsupported(
+                    "a demoted primary stays fenced until its volume is re-seeded from the new writer".into(),
+                ));
             }
             self.sql.exec(&format!("ALTER SYSTEM SET primary_conninfo = {}", quote_lit(&ci))).await?;
             self.sql.exec("SELECT pg_reload_conf()").await?;
@@ -415,7 +289,7 @@ impl<S: Sql> Backend for PgBackend<S> {
     }
 }
 
-/// Real sessions over tokio-postgres, conninfo read from a file at each call.
+/// Real sessions over `pg_tls`, conninfo read from a file at each call.
 pub struct PgSessions {
     pub conninfo_file: PathBuf,
     pub timeout: Duration,
@@ -426,13 +300,9 @@ impl PgSessions {
         let ci = tokio::fs::read_to_string(&self.conninfo_file)
             .await
             .map_err(|e| HookError::Engine(format!("conninfo: {e}")))?;
-        let mut cfg: tokio_postgres::Config =
-            ci.trim().parse().map_err(|e| HookError::Engine(format!("conninfo: {e}")))?;
-        cfg.connect_timeout(self.timeout);
-        let (client, conn) = cfg
-            .connect(tokio_postgres::NoTls)
+        let (client, conn) = crate::ha::pg_tls::connect(&ci, self.timeout)
             .await
-            .map_err(|e| HookError::Engine(format!("pg connect: {e}")))?;
+            .map_err(|e| HookError::Engine(e.to_string()))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -484,6 +354,14 @@ pub(crate) mod tests {
     pub struct FakePg {
         pub recovery: bool,
         pub lsn: u64,
+        /// The newest timeline in `pg_wal`; a promotion starts the next one.
+        pub timeline: u64,
+        /// The timeline the volume's base backup began on, if the volume was restored from one.
+        pub backup: Option<u64>,
+        /// The role may not read the data directory's files.
+        pub no_files: bool,
+        /// The server does not answer.
+        pub down: bool,
         pub pending: Vec<(String, Option<String>)>,
         pub live: std::collections::HashMap<String, String>,
         pub log: Vec<String>,
@@ -493,11 +371,19 @@ pub(crate) mod tests {
     pub struct Fake(pub Arc<Mutex<FakePg>>);
 
     pub fn fake(recovery: bool, lsn: u64) -> Fake {
-        let mut p = FakePg { recovery, lsn, ..Default::default() };
+        let mut p = FakePg { recovery, lsn, timeline: 1, ..Default::default() };
         p.live.insert("default_transaction_read_only".into(), if recovery { "on".into() } else { "off".into() });
         p.live.insert("synchronous_standby_names".into(), "ANY 1 (*)".into());
         p.live.insert("primary_conninfo".into(), "".into());
         Fake(Arc::new(Mutex::new(p)))
+    }
+
+    /// What a deployment sets in `HANZO_HA_PG_FOLLOW_CONNINFO`.
+    pub fn follow() -> FollowTemplate {
+        FollowTemplate::parse(
+            "host=sql.hanzo.svc hostaddr={host} port={port} user=repl sslmode=verify-full sslrootcert=/run/hanzo/pg-ca.crt",
+        )
+        .unwrap()
     }
 
     fn lit(sql: &str) -> String {
@@ -510,6 +396,9 @@ pub(crate) mod tests {
         fn exec<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<(), HookError>> {
             Box::pin(async move {
                 let mut p = self.0.lock().unwrap();
+                if p.down {
+                    return Err(HookError::Engine("fake: down".into()));
+                }
                 p.log.push(sql.to_string());
                 if let Some(rest) = sql.strip_prefix("ALTER SYSTEM SET ") {
                     let name = rest.split_whitespace().next().unwrap().to_string();
@@ -527,6 +416,7 @@ pub(crate) mod tests {
                     }
                 } else if sql.starts_with("SELECT pg_promote") {
                     p.recovery = false;
+                    p.timeline += 1;
                 }
                 Ok(())
             })
@@ -535,6 +425,9 @@ pub(crate) mod tests {
         fn rows<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<Vec<Vec<String>>, HookError>> {
             Box::pin(async move {
                 let p = self.0.lock().unwrap();
+                if p.down {
+                    return Err(HookError::Engine("fake: down".into()));
+                }
                 if sql.starts_with("SELECT current_setting('") {
                     let name = sql.split('\'').nth(1).unwrap();
                     let v = if name == "transaction_read_only" {
@@ -544,8 +437,14 @@ pub(crate) mod tests {
                     };
                     return Ok(vec![vec![v]]);
                 }
+                if sql == BACKUP_TIMELINE {
+                    if p.no_files {
+                        return Err(HookError::Engine("fake: permission denied for function backup_label_timeline".into()));
+                    }
+                    return Ok(vec![vec![p.backup.map(|t| t.to_string()).unwrap_or_default()]]);
+                }
                 if sql.starts_with("SELECT pg_is_in_recovery()::text,") {
-                    return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string()]]);
+                    return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline)]]);
                 }
                 if sql.starts_with("SELECT pg_is_in_recovery()::text") {
                     return Ok(vec![vec![p.recovery.to_string()]]);
@@ -556,209 +455,129 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn literals_are_quoted() {
-        assert_eq!(quote_lit("a'b"), "'a''b'");
-        assert_eq!(quote_conf_lit(r"a\b'c"), r"'a\\b''c'");
+    fn the_hook_reads_the_data_directory_through_one_function_and_holds_no_grant_on_pg_read_file() {
+        assert_eq!(BACKUP_TIMELINE, "SELECT hanzo_ha.backup_label_timeline()");
+        assert!(!BACKUP_TIMELINE.contains("pg_read_file"));
+        let code: String = PROVISION.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+        assert!(code.contains("CREATE OR REPLACE FUNCTION hanzo_ha.backup_label_timeline() RETURNS text"));
+        assert!(code.contains("SECURITY DEFINER"), "the function reads as its superuser owner");
+        assert!(code.contains("SET search_path = pg_catalog"), "a definer's search_path is fixed");
+        assert!(code.contains("ALTER FUNCTION hanzo_ha.backup_label_timeline() OWNER TO CURRENT_USER"));
+        assert!(code.contains("REVOKE ALL ON FUNCTION hanzo_ha.backup_label_timeline() FROM PUBLIC"), "a function is executable by PUBLIC until revoked");
+        assert!(code.contains("REVOKE ALL ON SCHEMA hanzo_ha FROM PUBLIC"));
+        // The grants are the schema's USAGE and this function's EXECUTE, to the role named at run time.
+        let grants: Vec<&str> = code.lines().map(str::trim).filter(|l| l.starts_with("GRANT")).collect();
+        assert_eq!(
+            grants,
+            [
+                "GRANT USAGE ON SCHEMA hanzo_ha TO :\"hook_role\";",
+                "GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline() TO :\"hook_role\";"
+            ]
+        );
+        // The one read is of the one file, and only the timeline leaves the function.
+        assert_eq!(code.matches("pg_read_file").count(), 1);
+        assert!(code.contains("pg_catalog.pg_read_file('backup_label.old', 0, 4096, true)"));
+        assert!(code.contains("'START TIMELINE: ([0-9]+)'"));
+        assert!(code.contains("rolsuper"), "run as a superuser or not at all");
     }
 
     #[test]
-    fn rewind_command_arguments_and_env_parsing() {
-        let dir = Path::new("/var/lib/postgresql/16/main");
-        assert_eq!(
-            pg_ctl_stop_args(dir),
-            vec!["-D", "/var/lib/postgresql/16/main", "-m", "fast", "-w", "stop"]
-        );
-        assert_eq!(
-            pg_ctl_start_args(dir),
-            vec!["-D", "/var/lib/postgresql/16/main", "-w", "start"]
-        );
-        assert_eq!(
-            pg_rewind_args(dir, "host=10.0.0.57 port=5432 user=rewind"),
-            vec![
-                "--target-pgdata=/var/lib/postgresql/16/main",
-                "--source-server=host=10.0.0.57 port=5432 user=rewind",
-            ]
-        );
-
-        let empty = |_: &str| None;
-        assert_eq!(PgRewindConfig::from_env(&empty).unwrap(), None);
-
-        let cfg = PgRewindConfig::from_env(&|k| match k {
-            "HANZO_HA_PG_DATA_DIR" => Some("/pgdata".into()),
-            "HANZO_HA_PG_REWIND_BIN" => Some("/usr/lib/postgresql/16/bin/pg_rewind".into()),
-            "HANZO_HA_PG_CTL_BIN" => Some("/usr/lib/postgresql/16/bin/pg_ctl".into()),
-            "HANZO_HA_PG_REWIND_SOURCE_CONNINFO" => Some("host={host} port={port} user=postgres".into()),
-            "HANZO_HA_PG_REWIND_TIMEOUT_SECS" => Some("45".into()),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(cfg.pg_data_dir, PathBuf::from("/pgdata"));
-        assert_eq!(cfg.pg_rewind_bin, PathBuf::from("/usr/lib/postgresql/16/bin/pg_rewind"));
-        assert_eq!(cfg.pg_ctl_bin, PathBuf::from("/usr/lib/postgresql/16/bin/pg_ctl"));
-        assert_eq!(cfg.source_conninfo.as_deref(), Some("host={host} port={port} user=postgres"));
-        assert_eq!(cfg.timeout, Duration::from_secs(45));
+    fn literals_are_quoted() {
+        assert_eq!(quote_lit("a'b"), "'a''b'");
     }
 
-    #[tokio::test]
-    async fn write_standby_config_preserves_sync_standby_names_and_updates_primary_conninfo() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(
-            d.path().join("postgresql.auto.conf"),
-            "# Do not edit\nsynchronous_standby_names = 'ANY 1 (evo_standby, van_standby)'\nprimary_conninfo = 'host=10.0.0.19 port=5432'\n",
-        )
-        .unwrap();
-
-        write_standby_config(d.path(), "host=10.0.0.57 port=5432 user=repl").await.unwrap();
-        assert!(d.path().join("standby.signal").is_file());
-        let conf = std::fs::read_to_string(d.path().join("postgresql.auto.conf")).unwrap();
-        assert!(conf.contains("synchronous_standby_names = 'ANY 1 (evo_standby, van_standby)'"));
-        assert!(!conf.contains("10.0.0.19"));
-        assert!(conf.contains("primary_conninfo = 'host=10.0.0.57 port=5432 user=repl'"));
-
-        assert!(write_standby_config(d.path(), "host=10.0.0.57\nport=5432").await.is_err());
-    }
+    const FOLLOWING: &str = "host='sql.hanzo.svc' hostaddr='10.0.0.57' port='5432' user='repl' sslmode='verify-full' sslrootcert='/run/hanzo/pg-ca.crt'";
 
     #[tokio::test]
-    async fn follow_refuses_cleanly_when_pg_data_dir_unconfigured_or_invalid() {
+    async fn a_demoted_primary_stays_fenced_and_a_standby_follows_by_conninfo() {
         let f = fake(false, 500);
-        let b = PgBackend::new(
-            f.clone(),
-            "ANY 1 (evo_standby, van_standby)",
-            Some("host={host} port={port} user=repl".into()),
-        );
+        let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(follow()));
         let err = b.follow("10.0.0.57:5432").await.unwrap_err();
         assert_eq!(err.status(), 501);
-        assert!(err.message().contains("HANZO_HA_PG_DATA_DIR"));
+        assert!(err.message().contains("re-seeded"));
+        assert!(f.0.lock().unwrap().log.is_empty(), "a primary is not reconfigured in place");
 
-        // Empty directory missing PG_VERSION must be refused without executing pg_ctl/pg_rewind.
-        let bad_dir = tempfile::tempdir().unwrap();
-        let b2 = PgBackend::new(
-            f,
-            "ANY 1 (evo_standby, van_standby)",
-            Some("host={host} port={port} user=repl".into()),
-        )
-        .with_rewind(Some(PgRewindConfig::new(bad_dir.path())));
-        let err2 = b2.follow("10.0.0.57:5432").await.unwrap_err();
-        assert_eq!(err2.status(), 502);
-        assert!(err2.message().contains("PG_VERSION"));
+        let f = fake(true, 500);
+        let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(follow()));
+        b.follow("10.0.0.57:5432").await.unwrap();
+        let log = f.0.lock().unwrap().log.clone();
+        assert_eq!(log[0], format!("ALTER SYSTEM SET primary_conninfo = '{}'", FOLLOWING.replace('\'', "''")), "{log:?}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn follow_executes_pg_rewind_writes_standby_config_and_restarts_into_recovery() {
-        use std::os::unix::fs::PermissionsExt;
-
-        /// SQL stub that inspects PGDATA files after a simulated `pg_ctl start`.
-        struct DiskBackedPg {
-            pgdata: PathBuf,
-            started_marker: PathBuf,
+    async fn the_follow_address_is_an_ip_and_a_port_and_nothing_else() {
+        let f = fake(true, 500);
+        let b = PgBackend::new(f.clone(), "ANY 1 (*)", Some(follow()));
+        for addr in [
+            "x sslmode=disable host=evil:5432",
+            "10.0.0.57:5432 sslmode=disable",
+            "10.0.0.57 sslmode=disable:5432",
+            "evil.example:5432",
+            "localhost:5432",
+            "10.0.0.57",
+            "10.0.0.57:0",
+            "10.0.0.57:5432:1",
+            "10.0.0.57:65536",
+            " 10.0.0.57:5432",
+            "10.0.0.57:5432 ",
+            "10.0.0.57:5432\n",
+            "'10.0.0.57':5432",
+            "10.0.0.57:5432'",
+            "[fe80::1%2]:5432",
+            "[2001:db8::1]",
+            "2001:db8::1:5432",
+            "0.0.0.0:5432",
+            "224.0.0.1:5432",
+            "",
+        ] {
+            let err = b.follow(addr).await.unwrap_err();
+            assert_eq!(err.status(), 501, "{addr:?}");
         }
-        impl Sql for DiskBackedPg {
-            fn exec<'a>(&'a self, _sql: &'a str) -> BoxFut<'a, Result<(), HookError>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn rows<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<Vec<Vec<String>>, HookError>> {
-                Box::pin(async move {
-                    let in_rec = self.started_marker.is_file() && self.pgdata.join("standby.signal").is_file();
-                    if sql.starts_with("SELECT pg_is_in_recovery()::text") {
-                        return Ok(vec![vec![in_rec.to_string()]]);
-                    }
-                    if sql == "SELECT current_setting('primary_conninfo')" {
-                        let conf = std::fs::read_to_string(self.pgdata.join("postgresql.auto.conf"))
-                            .unwrap_or_default();
-                        let val = conf
-                            .lines()
-                            .rev()
-                            .find_map(|l| l.trim().strip_prefix("primary_conninfo = "))
-                            .map(|v| v.trim_matches('\'').replace("''", "'"))
-                            .unwrap_or_default();
-                        return Ok(vec![vec![val]]);
-                    }
-                    Err(HookError::Engine(format!("unhandled {sql}")))
-                })
-            }
+        assert!(f.0.lock().unwrap().log.is_empty(), "nothing reached the engine");
+    }
+
+    #[tokio::test]
+    async fn an_ipv4_and_an_ipv6_writer_round_trip_into_the_conninfo() {
+        for (addr, ip) in [("10.0.0.57:5432", "10.0.0.57"), ("[2001:db8::1]:6432", "2001:db8::1")] {
+            let f = fake(true, 500);
+            let b = PgBackend::new(f.clone(), "ANY 1 (*)", Some(follow()));
+            b.follow(addr).await.unwrap();
+            let want = FOLLOWING.replace("10.0.0.57", ip).replace("'5432'", &format!("'{}'", addr.rsplit(':').next().unwrap()));
+            assert_eq!(f.0.lock().unwrap().live["primary_conninfo"], want);
+            let back = pairs(&want).unwrap();
+            assert!(back.contains(&("hostaddr".to_string(), ip.to_string())), "{back:?}");
+            assert!(ip.parse::<std::net::IpAddr>().is_ok());
         }
+    }
 
-        let d = tempfile::tempdir().unwrap();
-        let pgdata = d.path().join("pgdata");
-        std::fs::create_dir_all(&pgdata).unwrap();
-        std::fs::write(pgdata.join("PG_VERSION"), "16\n").unwrap();
-        std::fs::write(
-            pgdata.join("postgresql.auto.conf"),
-            "synchronous_standby_names = 'ANY 1 (evo_standby, van_standby)'\n",
-        )
-        .unwrap();
-
-        let log_file = d.path().join("cmd.log");
-        let started_marker = d.path().join("pg.started");
-        let pg_ctl_script = d.path().join("fake-pg_ctl");
-        let pg_rewind_script = d.path().join("fake-pg_rewind");
-
-        std::fs::write(
-            &pg_ctl_script,
-            format!(
-                "#!/bin/sh\necho \"pg_ctl $*\" >> \"{}\"\ncase \"$*\" in\n  *stop*) rm -f \"{}\" ;;\n  *start*) touch \"{}\" ;;\nesac\nexit 0\n",
-                log_file.display(),
-                started_marker.display(),
-                started_marker.display(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&pg_ctl_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        std::fs::write(
-            &pg_rewind_script,
-            format!("#!/bin/sh\necho \"pg_rewind $*\" >> \"{}\"\nexit 0\n", log_file.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&pg_rewind_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let rewind_cfg = PgRewindConfig {
-            pg_data_dir: pgdata.clone(),
-            pg_rewind_bin: pg_rewind_script.clone(),
-            pg_ctl_bin: pg_ctl_script.clone(),
-            source_conninfo: Some("host={host} port={port} user=rewind".into()),
-            timeout: Duration::from_secs(10),
-        };
-        let backend = PgBackend::new(
-            DiskBackedPg { pgdata: pgdata.clone(), started_marker: started_marker.clone() },
-            "ANY 1 (evo_standby, van_standby)",
-            Some("host={host} port={port} user=repl".into()),
-        )
-        .with_rewind(Some(rewind_cfg));
-
-        backend.follow("10.0.0.57:5432").await.unwrap();
-
-        let commands: Vec<String> = std::fs::read_to_string(&log_file)
-            .unwrap()
-            .lines()
-            .map(String::from)
-            .collect();
-        assert_eq!(commands.len(), 3);
-        assert_eq!(commands[0], format!("pg_ctl -D {} -m fast -w stop", pgdata.display()));
-        assert_eq!(
-            commands[1],
-            format!(
-                "pg_rewind --target-pgdata={} --source-server=host=10.0.0.57 port=5432 user=rewind",
-                pgdata.display()
-            )
-        );
-        assert_eq!(commands[2], format!("pg_ctl -D {} -w start", pgdata.display()));
-        assert!(pgdata.join("standby.signal").is_file());
-        let conf = std::fs::read_to_string(pgdata.join("postgresql.auto.conf")).unwrap();
-        assert!(conf.contains("synchronous_standby_names = 'ANY 1 (evo_standby, van_standby)'"));
-        assert!(conf.contains("primary_conninfo = 'host=10.0.0.57 port=5432 user=repl'"));
-
-        // Failure path: if pg_rewind fails, pg_ctl start must NOT run (server stays fenced/stopped).
-        std::fs::write(&log_file, "").unwrap();
-        std::fs::remove_file(&started_marker).unwrap();
-        std::fs::remove_file(pgdata.join("standby.signal")).unwrap();
-        std::fs::write(&pg_rewind_script, "#!/bin/sh\necho 'diverged too far' >&2\nexit 1\n").unwrap();
-        let err = backend.follow("10.0.0.57:5432").await.unwrap_err();
-        assert_eq!(err.status(), 502);
-        assert!(err.message().contains("pg_rewind failed"));
-        assert!(!started_marker.exists(), "must remain stopped/fenced after pg_rewind failure");
+    #[test]
+    fn a_follow_template_must_verify_the_writer_and_say_where_the_address_goes() {
+        let ca = "sslmode=verify-full sslrootcert=/run/hanzo/pg-ca.crt";
+        for ok in [
+            format!("host=sql.hanzo.svc hostaddr={{host}} port={{port}} {ca}"),
+            format!("host={{host}} port={{port}} user=repl {ca}"),
+            format!("host='sql.hanzo.svc' hostaddr='{{host}}' port='{{port}}' options='-c a=b' {ca}"),
+        ] {
+            assert!(FollowTemplate::parse(&ok).is_ok(), "{ok}");
+        }
+        for (bad, why) in [
+            ("host=sql hostaddr={host} port={port} sslrootcert=/ca", "no sslmode"),
+            ("host=sql hostaddr={host} port={port} sslmode=require sslrootcert=/ca", "sslmode=require"),
+            ("host=sql hostaddr={host} port={port} sslmode=verify-ca sslrootcert=/ca", "sslmode=verify-ca"),
+            ("host=sql hostaddr={host} port={port} sslmode=verify-full", "no sslrootcert"),
+            ("host=sql hostaddr={host} port={port} sslmode=verify-full sslrootcert=", "empty sslrootcert"),
+            ("host=sql port={port} sslmode=verify-full sslrootcert=/ca", "the address goes nowhere"),
+            ("host={host} hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca", "both"),
+            ("hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca", "no name to verify"),
+            ("host=x{host} hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca", "a half placeholder in the name"),
+            ("host=sql hostaddr={host} port=5432 sslmode=verify-full sslrootcert=/ca", "a fixed port"),
+            ("host=sql hostaddr={host} port={port} user={host} sslmode=verify-full sslrootcert=/ca", "a placeholder elsewhere"),
+            ("host=sql hostaddr={host} port={port} sslmode=verify-full sslmode=disable sslrootcert=/ca", "set twice"),
+            ("host=sql host=evil hostaddr={host} port={port} sslmode=verify-full sslrootcert=/ca", "host set twice"),
+            ("postgres://u@{host}:{port}/db?sslmode=verify-full", "a URI"),
+        ] {
+            assert!(FollowTemplate::parse(bad).is_err(), "{why}: {bad}");
+        }
     }
 
     #[tokio::test]

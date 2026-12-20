@@ -13,6 +13,12 @@ pub struct FenceRecord {
     pub epoch: u64,
     #[serde(default)]
     pub holder: String,
+    /// Set when a newer writer superseded this node's primary engine: the
+    /// engine's timeline then (`u64::MAX` when none was known). The engine counts as
+    /// re-seeded only once it is a standby on a later timeline restored from a base
+    /// backup taken on one; a promote clears the mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reseed_above: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,11 +74,20 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = Fence::new(d.path().join("fence"));
         assert_eq!(f.read().unwrap().epoch, 0);
-        f.persist(FenceRecord { epoch: 5, holder: "a".into() }).unwrap();
-        assert!(f.persist(FenceRecord { epoch: 4, holder: "b".into() }).is_err());
-        assert_eq!(f.read().unwrap(), FenceRecord { epoch: 5, holder: "a".into() });
-        f.persist(FenceRecord { epoch: 6, holder: "b".into() }).unwrap();
-        assert_eq!(Fence::new(d.path().join("fence")).read().unwrap().epoch, 6);
+        f.persist(FenceRecord { epoch: 5, holder: "a".into(), reseed_above: None }).unwrap();
+        assert!(f.persist(FenceRecord { epoch: 4, holder: "b".into(), reseed_above: None }).is_err());
+        assert_eq!(f.read().unwrap(), FenceRecord { epoch: 5, holder: "a".into(), reseed_above: None });
+        f.persist(FenceRecord { epoch: 6, holder: "b".into(), reseed_above: Some(1) }).unwrap();
+        let again = Fence::new(d.path().join("fence")).read().unwrap();
+        assert_eq!((again.epoch, again.reseed_above), (6, Some(1)));
+    }
+
+    #[test]
+    fn a_record_without_a_mark_reads_as_unmarked() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("fence");
+        std::fs::write(&p, br#"{"epoch":3,"holder":"a"}"#).unwrap();
+        assert_eq!(Fence::new(p).read().unwrap().reseed_above, None);
     }
 
     #[test]

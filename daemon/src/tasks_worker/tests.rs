@@ -567,6 +567,48 @@ async fn a_host_that_is_not_linked_serves_only_the_shared_lanes() {
     }
 }
 
+#[test]
+fn a_wildcard_grant_never_reaches_a_shared_lane() {
+    use super::claim::{foreign_refusal, queue_matches_pattern};
+    for shared in ["gpu-jobs", "gpu-jobs.high", "gpu-jobs.low", "queue:any.p1", "queue:any.p4"] {
+        for pattern in ["gpu*", "gpu-*", "gpu-jobs*", "queue:*", "queue:a*", "queue:any.*", "g*"] {
+            assert!(!queue_matches_pattern(pattern, shared), "{pattern} reached {shared}");
+        }
+    }
+    // A grant on a shared lane names it.
+    assert!(queue_matches_pattern("gpu-jobs", "gpu-jobs"));
+    assert!(queue_matches_pattern("queue:any.p2", "queue:any.p2"));
+    // The machine's own queues stay reachable by a wildcard that names its id.
+    assert!(queue_matches_pattern(&format!("queue:{DEVICE}.*"), &format!("queue:{DEVICE}.p3")));
+    assert!(queue_matches_pattern("gpu:dev_*", &format!("gpu:{DEVICE}")));
+    assert!(queue_matches_pattern("queue:*", &format!("queue:{DEVICE}.p1")));
+
+    // A scoped grant of `gpu*` runs nothing from the shared lane for its grantee.
+    let sub = "b474eaa5-e000-474d-b317-c37bbd9a6945";
+    let grant = vec![TrustedGrant {
+        sub: sub.into(),
+        queues: vec!["gpu*".into()],
+        act_types: vec![],
+        expires_at: None,
+        revoked: false,
+        label: None,
+        granted_by: None,
+        created_at: None,
+    }];
+    let job = json!({"command": "nvidia-smi", "memory_gb": 16});
+    for lane in ["gpu-jobs", "gpu-jobs.high"] {
+        assert_eq!(
+            foreign_refusal("hanzod.run", lane, &job, false, Some(sub), Some("sub-zach"), &[], &grant, false, 0),
+            Some("grant_scope_mismatch"),
+            "{lane}"
+        );
+    }
+    assert_eq!(
+        foreign_refusal("hanzod.run", &format!("gpu:{DEVICE}"), &job, false, Some(sub), Some("sub-zach"), &[], &grant, false, 0),
+        None
+    );
+}
+
 #[tokio::test]
 async fn a_worker_never_claims_another_machines_queue() {
     let srv = MockTasksServer::start();
@@ -652,6 +694,47 @@ async fn embedded_worker_claims_the_gpu_queue_of_its_device_id() {
     // Cloud holds a machine under a reservation by the id it claims under, not its name.
     let claimants = srv.claimants.lock().unwrap();
     assert!(!claimants.is_empty() && claimants.iter().all(|c| c == DEVICE), "{claimants:?}");
+}
+
+#[tokio::test]
+async fn a_linked_host_never_claims_under_its_name_and_an_unlinked_one_still_does() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.cfg.lock().unwrap().worker_id = "lab".into();
+    let job = || {
+        json!({
+            "execution": { "workflowId": "shared", "runId": "r-shared" },
+            "type": { "name": "echo" },
+            "taskQueue": "gpu-jobs",
+            "input": {},
+            "vouched": { "submitter": "sub-test-owner" }
+        })
+    };
+    srv.queued.lock().unwrap().push(("gpu-jobs".into(), job()));
+
+    // Linked, but the id the key on disk answers is no registry id: nothing is claimed, and
+    // the name is not offered in its place.
+    Arc::get_mut(&mut worker).unwrap().device = || Some("lab".to_string());
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert!(srv.claimants.lock().unwrap().is_empty(), "{:?}", srv.claimants.lock().unwrap());
+    assert!(srv.polled_queues.lock().unwrap().is_empty());
+
+    // Linked with a registry id: every claim, on the shared lane too, carries it.
+    Arc::get_mut(&mut worker).unwrap().device = || Some(DEVICE.to_string());
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    {
+        let claimants = srv.claimants.lock().unwrap();
+        assert!(!claimants.is_empty() && claimants.iter().all(|c| c == DEVICE), "{claimants:?}");
+    }
+
+    // Not linked: it has only its name, and the shared lanes.
+    srv.claimants.lock().unwrap().clear();
+    srv.queued.lock().unwrap().push(("gpu-jobs".into(), job()));
+    Arc::get_mut(&mut worker).unwrap().device = || None;
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    let claimants = srv.claimants.lock().unwrap();
+    assert!(!claimants.is_empty() && claimants.iter().all(|c| c == "lab"), "{claimants:?}");
 }
 
 #[tokio::test]

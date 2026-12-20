@@ -21,6 +21,10 @@ pub(crate) struct Eng {
     pub(crate) promoted_epoch: u64,
     pub(crate) ready: bool,
     pub(crate) fail_promote: bool,
+    /// The node's probe of this engine cannot establish trust in it.
+    pub(crate) misconfigured: bool,
+    /// The hook cannot read the engine: `/position` answers 503.
+    pub(crate) position_down: bool,
     pub(crate) promotes: Vec<u64>,
     pub(crate) demotes: Vec<u64>,
     pub(crate) demote_follows: Vec<Option<String>>,
@@ -78,7 +82,9 @@ pub(crate) async fn serve(eng: Shared) -> String {
                 let epoch = body["epoch"].as_u64().unwrap_or(0);
                 let (status, out) = {
                     let mut e = eng.lock().unwrap();
-                    if line.starts_with("GET /position") {
+                    if line.starts_with("GET /position") && e.position_down {
+                        (503, String::new())
+                    } else if line.starts_with("GET /position") {
                         (
                             200,
                             serde_json::json!({
@@ -86,6 +92,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                                 "position": e.position,
                                 "fenced_epoch": e.fenced_epoch,
                                 "ready": e.ready,
+                                "reseeded": true,
                             })
                             .to_string(),
                         )
@@ -138,6 +145,33 @@ struct Node {
     elector: Elector,
 }
 
+fn lease_config(id: &str, hook: Hook) -> LeaseCoordinatorConfig {
+    let mut hooks = BTreeMap::new();
+    hooks.insert("pg".to_string(), hook);
+    LeaseCoordinatorConfig {
+        node_id: id.into(),
+        services: vec![],
+        lease_ttl: Duration::from_secs(30),
+        renew_interval: Duration::from_secs(5),
+        probe_timeout: Duration::from_secs(10),
+        promotion: Promotion {
+            members: ["a", "b", "c"].iter().map(|s| s.to_string()).collect(),
+            hooks,
+        },
+    }
+}
+
+fn pg_service(id: &str) -> ServiceLease {
+    ServiceLease {
+        name: "pg",
+        key: CANONICAL_PG_WRITER_KEY,
+        addr: format!("192.0.2.{}:5432", id.as_bytes()[0] - b'a' + 1),
+        default_port: 5432,
+        probe: Probe::Pg { conninfo_file: PathBuf::from("/unused") },
+        takeover: true,
+    }
+}
+
 async fn node(id: &str, dir: &std::path::Path, primary: bool, position: u64, ready: bool) -> Node {
     let eng: Shared = Arc::new(StdMutexT::new(Eng {
         primary,
@@ -148,33 +182,18 @@ async fn node(id: &str, dir: &std::path::Path, primary: bool, position: u64, rea
     let base = serve(Arc::clone(&eng)).await;
     let token = dir.join(format!("token-{id}"));
     std::fs::write(&token, "t\n").unwrap();
-    let mut hooks = BTreeMap::new();
-    hooks.insert("pg".to_string(), Hook { base, token_file: token });
-    let cfg = LeaseCoordinatorConfig {
-        node_id: id.into(),
-        services: vec![],
-        lease_ttl: Duration::from_secs(30),
-        renew_interval: Duration::from_secs(5),
-        probe_timeout: Duration::from_secs(10),
-        promotion: Promotion {
-            members: ["a", "b", "c"].iter().map(|s| s.to_string()).collect(),
-            hooks,
-        },
-    };
+    let cfg = lease_config(id, Hook { base, token_file: token });
     let cell = Arc::clone(&eng);
     let verify: Verifier = Arc::new(move || {
-        let v = if cell.lock().unwrap().primary { Verdict::Primary } else { Verdict::NotPrimary };
+        let e = cell.lock().unwrap();
+        let v = match (e.misconfigured, e.primary) {
+            (true, _) => Verdict::Misconfigured,
+            (false, true) => Verdict::Primary,
+            (false, false) => Verdict::NotPrimary,
+        };
         Box::pin(async move { v })
     });
-    let service = ServiceLease {
-        name: "pg",
-        key: CANONICAL_PG_WRITER_KEY,
-        addr: format!("192.0.2.{}:5432", id.as_bytes()[0] - b'a' + 1),
-        default_port: 5432,
-        probe: Probe::Pg { conninfo_file: PathBuf::from("/unused") },
-        takeover: true,
-    };
-    Node { eng, elector: Elector::with_verifier(&cfg, service, verify) }
+    Node { eng, elector: Elector::with_verifier(&cfg, pg_service(id), verify) }
 }
 
 async fn seed_lease(b: &Arc<dyn StorageBackend>, holder: &str, epoch: u64, at: SystemTime) {
@@ -266,6 +285,30 @@ async fn failover_promotes_the_best_placed_member_exactly_once() {
         Some(Some("192.0.2.2:5432".to_string())),
         "follower demote must repoint to newly promoted primary"
     );
+}
+
+#[tokio::test]
+async fn a_misconfigured_probe_fences_no_engine_and_elects_no_one() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    // The holder cannot verify its own engine: the lease and the engine stay as they are.
+    assert!(t.a.elector.reconcile(&t.store, t0 + s(1)).await.authorized, "healthy first");
+    t.a.eng.lock().unwrap().misconfigured = true;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(2)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, true), "{d:?}");
+    {
+        let a = t.a.eng.lock().unwrap();
+        assert!(a.primary && a.demotes.is_empty(), "no fencing");
+        assert!(!a.keepalives.is_empty(), "the engine is kept alive on the lease it still holds");
+    }
+    // A replica that cannot verify its engine does not promote it, lease lapsed or not.
+    let late = t0 + s(40);
+    t.c.elector.reconcile(&t.store, late).await;
+    t.b.eng.lock().unwrap().misconfigured = true;
+    let d = t.b.elector.reconcile(&t.store, late).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, false), "{d:?}");
+    let b = t.b.eng.lock().unwrap().clone();
+    assert!(b.promotes.is_empty() && b.demotes.is_empty());
+    assert_eq!(lease_of(&t.store).await.epoch, 5, "no election");
 }
 
 #[tokio::test]
@@ -456,4 +499,222 @@ async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive
     assert!(d.authorized, "active holder should reopen via keepalive: {d:?}");
     assert!(matches!(d.outcome, Outcome::Held | Outcome::Renewed), "{d:?}");
     assert!(!eng.lock().unwrap().keepalives.is_empty(), "keepalive must have been called");
+}
+
+/// A node whose engine is a real hook over a fake Postgres, so the position it
+/// publishes and the promote it accepts are the hook's own.
+struct PgNode {
+    pg: crate::ha::hooks::fixture::Fake,
+    elector: Elector,
+}
+
+async fn pg_node(id: &str, dir: &std::path::Path, recovery: bool, lsn: u64) -> PgNode {
+    use crate::ha::hooks::{fixture, Api, Fence, Hook as Engine, HookConfig, PgBackend};
+    let pg = fixture::fake(recovery, lsn);
+    let token = dir.join(format!("token-{id}"));
+    std::fs::write(&token, "t\n").unwrap();
+    let hook = HookConfig {
+        service: "pg",
+        bind: "127.0.0.1:0".parse().unwrap(),
+        token_file: token.clone(),
+        node: id.into(),
+        fence_file: dir.join(format!("fence-{id}")),
+    };
+    let api: Arc<dyn Api> = Arc::new(Engine::new(id, Fence::new(&hook.fence_file), PgBackend::new(pg.clone(), "ANY 1 (*)", None)));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(fixture::serve_on(l, hook, api));
+    let cfg = lease_config(id, Hook { base, token_file: token });
+    let cell = pg.clone();
+    let verify: Verifier = Arc::new(move || {
+        let p = cell.0.lock().unwrap();
+        let writable = !p.recovery && p.live.get("default_transaction_read_only").map(String::as_str) == Some("off");
+        let v = if writable { Verdict::Primary } else { Verdict::NotPrimary };
+        Box::pin(async move { v })
+    });
+    PgNode { pg, elector: Elector::with_verifier(&cfg, pg_service(id), verify) }
+}
+
+struct Split {
+    _dir: tempfile::TempDir,
+    _qdir: tempfile::TempDir,
+    store: Arc<dyn StorageBackend>,
+    a: PgNode,
+    b: PgNode,
+    c: PgNode,
+    /// When a rejoined and met b's lease.
+    rejoined: SystemTime,
+}
+
+/// a holds epoch 5 and has written past what b and c ever saw; it is cut off,
+/// b takes over at epoch 6, and a rejoins to find the newer lease. Postgres
+/// keeps a demoted primary a primary, fenced and read-only, with its tail.
+async fn split() -> Split {
+    let dir = tempfile::tempdir().unwrap();
+    let qdir = tempfile::tempdir().unwrap();
+    let store = single(qdir.path()).await;
+    let a = pg_node("a", dir.path(), false, 120).await;
+    let b = pg_node("b", dir.path(), true, 100).await;
+    let c = pg_node("c", dir.path(), true, 100).await;
+    let t0 = SystemTime::now();
+    seed_lease(&store, "a", 5, t0).await;
+
+    let d = a.elector.reconcile(&store, t0 + s(1)).await;
+    assert!(d.authorized, "{d:?}");
+    // a is cut off. b and c see the lease lapse; b is best placed (ties go to the lowest id).
+    let late = t0 + s(40);
+    let d = c.elector.reconcile(&store, late).await;
+    assert_eq!(d.outcome, Outcome::Expired, "{d:?}");
+    let d = b.elector.reconcile(&store, late).await;
+    assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
+    assert_eq!(lease_of(&store).await.epoch, 6);
+    b.pg.0.lock().unwrap().lsn = 130;
+
+    let rejoined = late + s(1);
+    let d = a.elector.reconcile(&store, rejoined).await;
+    assert_eq!(d.outcome, Outcome::Follower, "{d:?}");
+    {
+        let p = a.pg.0.lock().unwrap();
+        assert!(!p.recovery, "a demoted primary is still a primary");
+        assert_eq!(p.live.get("default_transaction_read_only").map(String::as_str), Some("on"), "and fenced");
+    }
+    Split { _dir: dir, _qdir: qdir, store, a, b, c, rejoined }
+}
+
+#[tokio::test]
+async fn a_superseded_primary_never_wins_the_next_election() {
+    let t = split().await;
+    // b dies right after promoting and is never stepped again; its lease lapses.
+    let later = t.rejoined + s(100);
+    let d = t.c.elector.reconcile(&t.store, later).await;
+    assert_eq!(d.outcome, Outcome::Expired, "{d:?}");
+    // a is the only other member, ahead of c by raw position, on a tail b never saw.
+    let d = t.a.elector.reconcile(&t.store, later).await;
+    assert_eq!(d.outcome, Outcome::Expired, "a superseded primary must not take over: {d:?}");
+    assert_eq!(lease_of(&t.store).await.epoch, 6, "the lease is untouched");
+    let live = t.a.pg.0.lock().unwrap().live.clone();
+    assert_eq!(live.get("default_transaction_read_only").map(String::as_str), Some("on"), "a stays fenced");
+}
+
+#[tokio::test]
+async fn the_survivor_takes_over_when_the_superseded_primary_is_ahead_of_it() {
+    let t = split().await;
+    let later = t.rejoined + s(100);
+    t.c.elector.reconcile(&t.store, later).await;
+    let d = t.a.elector.reconcile(&t.store, later).await;
+    assert_eq!(d.outcome, Outcome::Expired, "{d:?}");
+    assert!(d.detail.contains("re-seeded"), "{d:?}");
+    // a's tail does not make it ahead: c, which holds only what was acknowledged, promotes.
+    let d = t.c.elector.reconcile(&t.store, later + s(1)).await;
+    assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
+    let lease = lease_of(&t.store).await;
+    assert_eq!((lease.node.as_str(), lease.epoch), ("c", 7));
+    assert!(!t.c.pg.0.lock().unwrap().recovery);
+    let live = t.a.pg.0.lock().unwrap().live.clone();
+    assert_eq!(live.get("default_transaction_read_only").map(String::as_str), Some("on"), "a stays fenced");
+}
+
+#[tokio::test]
+async fn a_reseeded_old_primary_is_eligible_again() {
+    let t = split().await;
+    // a's volume is rebuilt from b: a standby on b's timeline, with b's data.
+    {
+        let mut p = t.a.pg.0.lock().unwrap();
+        p.recovery = true;
+        p.timeline = t.b.pg.0.lock().unwrap().timeline;
+        p.backup = Some(p.timeline);
+        p.lsn = 130;
+    }
+    let later = t.rejoined + s(100);
+    t.c.elector.reconcile(&t.store, later).await;
+    let d = t.a.elector.reconcile(&t.store, later).await;
+    assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
+    assert_eq!(lease_of(&t.store).await.node, "a");
+    assert!(!t.a.pg.0.lock().unwrap().recovery, "promoted");
+    let pos = t.a.elector.hook().unwrap().position().await.unwrap();
+    assert_eq!((pos.role.as_str(), pos.reseeded), ("primary", Some(true)));
+}
+
+#[tokio::test]
+async fn a_primary_that_never_learned_of_the_new_lease_does_not_take_over() {
+    // a was down for b's whole tenure; it comes back still a primary at its old
+    // epoch, and meets a lease that already lapsed. It was never demoted.
+    let t = split().await;
+    let later = t.rejoined + s(100);
+    {
+        // Undo what the demote recorded: a starts from an empty fence record.
+        std::fs::remove_file(t._dir.path().join("fence-a")).unwrap();
+        let mut p = t.a.pg.0.lock().unwrap();
+        p.live.insert("default_transaction_read_only".into(), "on".into());
+    }
+    t.c.elector.reconcile(&t.store, later).await;
+    let d = t.a.elector.reconcile(&t.store, later).await;
+    assert_eq!(d.outcome, Outcome::Expired, "{d:?}");
+    assert!(d.detail.contains("below the lease epoch"), "{d:?}");
+}
+
+/// A holder whose probe is misconfigured, its engine promoted at the lease epoch.
+async fn blind_holder() -> (Trio, SystemTime) {
+    let (t, t0) = trio((100, 100, 100)).await;
+    assert!(t.a.elector.reconcile(&t.store, t0 + s(1)).await.authorized, "healthy first");
+    t.a.eng.lock().unwrap().misconfigured = true;
+    (t, t0)
+}
+
+#[tokio::test]
+async fn a_holder_whose_probe_is_misconfigured_keeps_the_lease_only_while_its_hook_reads_a_primary_at_the_epoch() {
+    // Something answers where the engine should, and the hook cannot read the engine through it.
+    let (t, t0) = blind_holder().await;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(2)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, true), "{d:?}");
+    t.a.eng.lock().unwrap().position_down = true;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(3)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert!(d.detail.contains("cannot confirm"), "{}", d.detail);
+    assert_eq!(t.a.eng.lock().unwrap().demotes, vec![5], "an engine that cannot be confirmed is fenced");
+
+    // The hook reads the engine, and it is no primary at this epoch.
+    let (t, t0) = blind_holder().await;
+    t.a.eng.lock().unwrap().fenced_epoch = 7;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(2)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert!(d.detail.contains("not a primary at epoch 5"), "{}", d.detail);
+
+    let (t, t0) = blind_holder().await;
+    t.a.eng.lock().unwrap().ready = false;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(2)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+}
+
+/// Steps the holder every `every` seconds over `from..to` (seconds after t0), each of which must hold.
+async fn hold(t: &Trio, t0: SystemTime, from: u64, to: u64, every: u64) {
+    let mut at = from;
+    while at < to {
+        let d = t.a.elector.reconcile(&t.store, t0 + s(at)).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, true), "at +{at}s: {d:?}");
+        at += every;
+    }
+}
+
+#[tokio::test]
+async fn the_hold_on_a_misconfigured_probe_ends_after_five_minutes_whatever_the_hook_says() {
+    let (t, t0) = blind_holder().await;
+    // The probe first fails at +2s; the hook confirms the engine at every step.
+    hold(&t, t0, 2, 300, 5).await;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(303)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert!(d.detail.contains("longer than the lease is held unverified"), "{}", d.detail);
+    assert_eq!(t.a.eng.lock().unwrap().demotes, vec![5]);
+}
+
+#[tokio::test]
+async fn a_probe_that_works_again_restarts_the_hold() {
+    let (t, t0) = blind_holder().await;
+    hold(&t, t0, 2, 250, 5).await;
+    t.a.eng.lock().unwrap().misconfigured = false;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(250)).await;
+    assert!(d.authorized && d.outcome != Outcome::Misconfigured, "{d:?}");
+    t.a.eng.lock().unwrap().misconfigured = true;
+    // 450s after the first failure, 200s after the latest one.
+    hold(&t, t0, 255, 455, 5).await;
 }

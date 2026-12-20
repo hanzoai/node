@@ -3,7 +3,7 @@
 
 //! Loopback HTTP surface for one hook: bearer-authenticated, JSON, bounded.
 
-use super::pg::{parse_replication_slots, PgRewindConfig, PgSessions};
+use super::pg::{parse_replication_slots, FollowTemplate, PgSessions};
 use super::{Api, Call, Fence, Hook, HookError, KvBackend, PgBackend};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -69,15 +69,15 @@ impl HookConfig {
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| "ANY 1 (*)".into());
-                let rewind = PgRewindConfig::from_env(get)?;
                 let slots = parse_replication_slots(get("HANZO_HA_PG_REPLICATION_SLOTS"))?;
+                let follow = get("HANZO_HA_PG_FOLLOW_CONNINFO")
+                    .map(|v| FollowTemplate::parse(&v).map_err(|e| format!("HANZO_HA_PG_FOLLOW_CONNINFO: {e}")))
+                    .transpose()?;
                 let sql = PgSessions { conninfo_file: PathBuf::from(file), timeout: Duration::from_secs(10) };
                 Ok(Arc::new(Hook::new(
                     &self.node,
                     fence,
-                    PgBackend::new(sql, sync, get("HANZO_HA_PG_FOLLOW_CONNINFO"))
-                        .with_rewind(rewind)
-                        .with_replication_slots(slots),
+                    PgBackend::new(sql, sync, follow).with_replication_slots(slots),
                 )))
             }
             s => Err(format!("no hook for service {s} (HANZO_HA_{svc}_HOOK_URL)")),
@@ -387,6 +387,7 @@ mod tests {
         assert_eq!(http(addr, "GET", "/position", Some("wrong!"), "").await.0, 401);
         let (c, p) = http(addr, "GET", "/position", Some("s3cret"), "").await;
         assert_eq!((c, p["role"].as_str(), p["position"].as_u64(), p["ready"].as_bool()), (200, Some("replica"), Some(99), Some(true)));
+        assert_eq!((p["reseeded"].as_bool(), p["timeline"].is_null()), (Some(true), true));
         let body = r#"{"service":"kv","epoch":5,"holder":"evo","key":"/hanzo/ha/kv/master"}"#;
         let (c, p) = http(addr, "POST", "/promote", Some("s3cret"), body).await;
         assert_eq!((c, p["role"].as_str(), p["fenced_epoch"].as_u64()), (200, Some("primary"), Some(5)));
@@ -397,6 +398,30 @@ mod tests {
         let wrong = r#"{"service":"pg","epoch":9,"holder":"evo","key":"k"}"#;
         assert_eq!(http(addr, "POST", "/promote", Some("s3cret"), wrong).await.0, 400);
         assert_eq!(http(addr, "GET", "/nope", Some("s3cret"), "").await.0, 404);
+    }
+
+    #[test]
+    fn the_pg_follow_conninfo_must_verify_the_writer_or_the_hook_does_not_build() {
+        let build = |follow: Option<&'static str>| {
+            let get = move |k: &str| match k {
+                "HANZO_HA_PG_CONNINFO_FILE" => Some("/run/hanzo/pg.conninfo".to_string()),
+                "HANZO_HA_PG_FOLLOW_CONNINFO" => follow.map(String::from),
+                _ => None,
+            };
+            let cfg = HookConfig {
+                service: "pg",
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token_file: "/t".into(),
+                node: "evo".into(),
+                fence_file: "/f".into(),
+            };
+            cfg.build(&get).map(|_| ())
+        };
+        assert!(build(None).is_ok(), "a node that never follows needs no template");
+        let good = "host=sql.hanzo.svc hostaddr={host} port={port} sslmode=verify-full sslrootcert=/etc/sql-tls/ca.crt";
+        assert!(build(Some(good)).is_ok());
+        let err = build(Some("host={host} port={port} sslmode=require")).unwrap_err();
+        assert!(err.contains("HANZO_HA_PG_FOLLOW_CONNINFO") && err.contains("verify-full"), "{err}");
     }
 
     #[test]

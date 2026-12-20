@@ -7,8 +7,10 @@
 //! `epoch`, strictly above every epoch ever seen. The engine on each node
 //! (Postgres, KV, ...) serves a loopback HTTP hook that this module calls:
 //!
-//! - `GET  /position`  -> `{role, position, fenced_epoch, ready}`; `position` is
-//!   a monotonic u64 (Postgres LSN, KV replication offset).
+//! - `GET  /position`  -> `{role, position, timeline, fenced_epoch, ready, reseeded}`;
+//!   `position` is a monotonic u64 (Postgres LSN, KV replication offset),
+//!   `timeline` the engine's history (Postgres), and `reseeded` false while the
+//!   engine holds writes a newer writer never saw.
 //! - `POST /promote`   -> make the engine writable at `epoch`; 409 when `epoch`
 //!   is below the engine's persisted fenced epoch.
 //! - `POST /demote`    -> make the engine refuse writes at `epoch` and return
@@ -49,9 +51,14 @@ pub struct Position {
     pub role: String,
     pub position: u64,
     #[serde(default)]
+    pub timeline: Option<u64>,
+    #[serde(default)]
     pub fenced_epoch: u64,
     #[serde(default)]
     pub ready: bool,
+    /// Absent from a hook that does not report it, which reads as unknown.
+    #[serde(default)]
+    pub reseeded: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,7 +204,14 @@ pub struct PositionRecord {
     pub node: String,
     pub role: String,
     pub position: u64,
+    #[serde(default)]
+    pub timeline: Option<u64>,
+    #[serde(default)]
+    pub fenced_epoch: u64,
     pub ready: bool,
+    /// `None` is unknown, never "re-seeded".
+    #[serde(default)]
+    pub reseeded: Option<bool>,
     pub updated_at: String,
 }
 
@@ -216,14 +230,33 @@ pub fn prefix_end(prefix: &str) -> String {
     String::from_utf8(b).unwrap_or_default()
 }
 
+/// Why a member's engine holds writes the lease's writer never saw, if it does:
+/// it was superseded and has not been re-seeded from the new writer, or it is a
+/// primary fenced below the lease epoch (it never learned a newer writer exists).
+fn unacknowledged(r: &PositionRecord, lease_epoch: u64) -> Option<String> {
+    if r.reseeded == Some(false) {
+        return Some("was superseded by a newer writer and has not been re-seeded from it".into());
+    }
+    if r.role == "primary" && r.fenced_epoch < lease_epoch {
+        return Some(format!("is a primary fenced at epoch {}, below the lease epoch {lease_epoch}", r.fenced_epoch));
+    }
+    None
+}
+
 /// May `me` promote? Yes only when every member other than the lapsed holder
-/// has a fresh, ready position record, and `me` holds the highest position
-/// among all fresh records (the lapsed holder's included), ties to the lowest
-/// id. A missing or stale member fails closed: it could hold a write the
-/// others never saw.
+/// has a fresh, ready position record, and `me` holds the furthest position
+/// among all fresh records (the lapsed holder's included), ordered by timeline
+/// then position, ties to the lowest id. A missing or stale member fails
+/// closed: it could hold a write the others never saw. So does a member that
+/// does not say whether it was re-seeded.
+///
+/// An engine that was superseded and not re-seeded, or is a primary below the
+/// lease epoch, holds writes the writer never acknowledged: it never promotes,
+/// and it does not count as ahead of those that can.
 pub fn eligible(
     me: &str,
     holder: &str,
+    lease_epoch: u64,
     members: &[String],
     records: &[(PositionRecord, bool)],
 ) -> Result<(), String> {
@@ -233,6 +266,12 @@ pub fn eligible(
     };
     if !mine.ready {
         return Err("local engine is not ready".into());
+    }
+    if mine.reseeded.is_none() {
+        return Err("local engine does not report whether it was re-seeded".into());
+    }
+    if let Some(why) = unacknowledged(mine, lease_epoch) {
+        return Err(format!("local engine {why}"));
     }
     for m in members {
         if m == holder || m == me {
@@ -244,11 +283,18 @@ pub fn eligible(
             Some(_) => {}
         }
     }
+    let rank = |r: &PositionRecord| (r.timeline, r.position);
     for (r, f) in records {
         if !*f || r.node == me || !members.contains(&r.node) {
             continue;
         }
-        if r.position > mine.position || (r.position == mine.position && r.node.as_str() < me) {
+        if r.reseeded.is_none() {
+            return Err(format!("member {} does not report whether it was re-seeded", r.node));
+        }
+        if unacknowledged(r, lease_epoch).is_some() {
+            continue;
+        }
+        if rank(r) > rank(mine) || (rank(r) == rank(mine) && r.node.as_str() < me) {
             return Err(format!("member {} is ahead ({} >= {})", r.node, r.position, mine.position));
         }
     }
@@ -261,9 +307,22 @@ mod tests {
 
     fn rec(node: &str, position: u64, ready: bool) -> (PositionRecord, bool) {
         (
-            PositionRecord { node: node.into(), role: "replica".into(), position, ready, updated_at: String::new() },
+            PositionRecord {
+                node: node.into(),
+                role: "replica".into(),
+                position,
+                timeline: Some(2),
+                fenced_epoch: LEASE_EPOCH,
+                ready,
+                reseeded: Some(true),
+                updated_at: String::new(),
+            },
             true,
         )
+    }
+    const LEASE_EPOCH: u64 = 5;
+    fn ok(me: &str, recs: &[(PositionRecord, bool)]) -> Result<(), String> {
+        eligible(me, "a", LEASE_EPOCH, &members(), recs)
     }
     fn members() -> Vec<String> {
         ["a", "b", "c"].iter().map(|s| s.to_string()).collect()
@@ -287,38 +346,93 @@ mod tests {
     #[test]
     fn highest_position_wins_and_ties_go_to_the_lowest_id() {
         let recs = vec![rec("a", 10, true), rec("b", 12, true), rec("c", 12, true)];
-        assert!(eligible("b", "a", &members(), &recs).is_ok());
-        assert!(eligible("c", "a", &members(), &recs).is_err());
+        assert!(ok("b", &recs).is_ok());
+        assert!(ok("c", &recs).is_err());
     }
 
     #[test]
     fn a_member_ahead_blocks_promotion() {
         let recs = vec![rec("b", 10, true), rec("c", 11, true)];
-        assert!(eligible("b", "a", &members(), &recs).is_err());
-        assert!(eligible("c", "a", &members(), &recs).is_ok());
+        assert!(ok("b", &recs).is_err());
+        assert!(ok("c", &recs).is_ok());
     }
 
     #[test]
     fn a_missing_or_stale_member_fails_closed() {
         let recs = vec![rec("b", 10, true)];
-        assert!(eligible("b", "a", &members(), &recs).is_err());
+        assert!(ok("b", &recs).is_err());
         let mut recs = vec![rec("b", 10, true), rec("c", 10, true)];
         recs[1].1 = false;
-        assert!(eligible("b", "a", &members(), &recs).is_err());
+        assert!(ok("b", &recs).is_err());
     }
 
     #[test]
     fn the_lapsed_holder_need_not_be_fresh_but_counts_when_it_is() {
         let recs = vec![rec("b", 10, true), rec("c", 10, true)];
-        assert!(eligible("b", "a", &members(), &recs).is_ok());
+        assert!(ok("b", &recs).is_ok());
         let recs = vec![rec("a", 11, true), rec("b", 10, true), rec("c", 10, true)];
-        assert!(eligible("b", "a", &members(), &recs).is_err());
+        assert!(ok("b", &recs).is_err());
     }
 
     #[test]
     fn a_node_whose_engine_is_not_ready_never_promotes() {
         let recs = vec![rec("b", 10, false), rec("c", 9, true)];
-        assert!(eligible("b", "a", &members(), &recs).is_err());
+        assert!(ok("b", &recs).is_err());
+    }
+
+    #[test]
+    fn a_superseded_member_is_never_eligible_until_it_is_reseeded() {
+        let mut recs = vec![rec("b", 12, true), rec("c", 10, true)];
+        recs[0].0.reseeded = Some(false);
+        let why = ok("b", &recs).unwrap_err();
+        assert!(why.contains("re-seeded"), "{why}");
+        recs[0].0.reseeded = Some(true);
+        assert!(ok("b", &recs).is_ok());
+    }
+
+    #[test]
+    fn a_superseded_member_does_not_block_those_that_can_promote() {
+        let mut recs = vec![rec("b", 99, true), rec("c", 10, true)];
+        recs[0].0.reseeded = Some(false);
+        assert!(ok("c", &recs).is_ok(), "its tail was never acknowledged");
+    }
+
+    #[test]
+    fn an_unknown_reseed_state_fails_closed() {
+        let mut recs = vec![rec("b", 10, true), rec("c", 10, true)];
+        recs[0].0.reseeded = None;
+        assert!(ok("b", &recs).is_err(), "this node");
+        assert!(ok("c", &recs).is_err(), "another member");
+        // The lapsed holder, when it is fresh, is read the same way.
+        let mut recs = vec![rec("a", 5, true), rec("b", 10, true), rec("c", 10, true)];
+        recs[0].0.reseeded = None;
+        assert!(ok("b", &recs).is_err());
+    }
+
+    #[test]
+    fn a_primary_below_the_lease_epoch_never_promotes_and_never_blocks() {
+        let mut recs = vec![rec("b", 12, true), rec("c", 10, true)];
+        recs[0].0.role = "primary".into();
+        recs[0].0.fenced_epoch = LEASE_EPOCH - 1;
+        let why = ok("b", &recs).unwrap_err();
+        assert!(why.contains("below the lease epoch"), "{why}");
+        assert!(ok("c", &recs).is_ok());
+        // The holder itself, promoted at the lease epoch, is a primary at that epoch.
+        let mut recs = vec![rec("a", 12, true), rec("b", 10, true), rec("c", 10, true)];
+        recs[0].0.role = "primary".into();
+        assert!(eligible("a", "a", LEASE_EPOCH, &members(), &recs).is_ok());
+    }
+
+    #[test]
+    fn a_later_timeline_outranks_a_higher_position() {
+        let mut recs = vec![rec("b", 500, true), rec("c", 10, true)];
+        recs[0].0.timeline = Some(2);
+        recs[1].0.timeline = Some(3);
+        assert!(ok("c", &recs).is_ok());
+        assert!(ok("b", &recs).is_err());
+        // A member that reports no timeline ranks below one that does.
+        recs[1].0.timeline = None;
+        assert!(ok("b", &recs).is_ok());
     }
 
     #[tokio::test]

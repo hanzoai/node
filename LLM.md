@@ -142,9 +142,11 @@ device id the cloud registry issued it when it linked (`dev_` + 32 hex, kept as 
 `hanzod.json`), never by what it is called: names are display only. The embedded worker serves
 `queue:<id>`, `queue:any`, `gpu:<id>`, `hanzod:<id>`, `gpu-jobs`; `hanzod worker` is the same
 `TasksWorker` in queue-only mode and serves only `queue:<id>` and `queue:any` (P1-P4), so the two
-never contend. A host that is not linked serves the shared lanes only. A claim is made under the
-device id (its name until the host is linked), which is how cloud holds a machine under an exclusive
-reservation off the shared lanes. Submit with
+never contend. A host that is not linked serves the shared lanes only. A linked host claims under its
+device id alone, never its worker id, which is how cloud holds a machine under an exclusive
+reservation off the shared lanes; cloud refuses any other identity from an owner who has a linked
+machine. A host that is not linked claims under its worker id. A grant ending in `*` never reaches a
+shared lane (`gpu-jobs*`, `queue:any.*`): a lane is granted by its exact name. Submit with
 `hanzod queue submit --target dev_... --class p1 --backend NVFP4
 --cpus N --memory-gb N --disk-gb N --timeout S -- CMD`; `hanzod queue ls|get|cancel`; `hanzod admit` exits 1
 when a caller must wait. A queue job must declare an integer `memory_gb`. NVFP4 is advertised only
@@ -244,3 +246,55 @@ otherwise `limited`. If the model list takes longer than 3 s the provider is `li
 A `ready` provider on a desktop that advertises a zap makes the host a dispatch target: its owner
 can send work to it, and so can teammates when the device's share scope is team or org. A fleet
 `node` (app token) advertises no zap and is never dispatched to.
+
+## HA Postgres sessions
+
+Every hanzod Postgres session (the writer probe and the hook's SQL) goes through `ha::pg_tls::connect`:
+TLS 1.3, ML-KEM-1024 as the only key exchange group, ML-DSA as the only server signature, the server
+verified against the CA the conninfo names and against the host it dials. The conninfo file
+(`HANZO_HA_PG_CONNINFO_FILE`) must carry `sslmode=verify-full` and `sslrootcert=<path>`, the path a
+KMS render writes. There is no plaintext or classical fallback.
+
+No session is one of two things (`pg_tls::Refusal`). A server that does not answer is `Down`, and the
+probe reads `Unreachable`. A conninfo, a missing CA file, a certificate the CA did not issue or that
+is expired, a name it does not hold, a server that refuses TLS or offers no ML-KEM-1024: that is
+`Misconfigured`, no evidence about the server, and the probe reads `Verdict::Misconfigured`. A
+`Misconfigured` probe never takes or grants a lease: a node without the lease does nothing. A
+holder keeps the lease it holds (renewing, outcome `misconfigured`, `authorized` true) because the
+probe cannot judge its writer, but only while its hook's `/position` reads the engine as a ready
+primary fenced at the lease epoch, and for no more than five minutes from the first failed probe
+(a working probe restarts the count). Past either, the renewal is withheld and the engine fenced,
+so a process that answers where the server should be, or a certificate left broken, pins nothing.
+The reason is in the hanzod log (`hanzod ha pg probe misconfigured`). Fix the certificate or the
+CA; the next probe recovers.
+
+`HANZO_HA_PG_ADDR` is the address standbys dial: an IP and a port (`10.0.0.57:5432`,
+`[2001:db8::1]:5432`), parsed whole; a name or anything else stops hanzod starting. The hook
+parses the follow address the same way before it puts it in `primary_conninfo`.
+
+`HANZO_HA_PG_FOLLOW_CONNINFO` is the walreceiver's `primary_conninfo` template and must verify the
+writer: `sslmode=verify-full`, `sslrootcert=<path>`, `port={port}`, and the writer's IP as either
+`host={host}` (the certificate holds that IP) or a fixed `host=<name>` beside `hostaddr={host}` (the
+certificate holds that name). No other placeholder, no repeated key. A template that does not meet
+this stops the hook building.
+
+A demoted primary does not rejoin by itself: `follow` answers 501 and the member stays fenced until
+its volume is re-seeded from the new writer; hanzod runs no `pg_ctl` or `pg_rewind` (the data
+directory is inside the sql pod). Such a member holds writes the new writer never saw, so it must not
+win the next election. Its demote by another node's lease marks the hook's fence file
+(`reseed_above`: the engine's timeline then, the last one the hook saw when the engine cannot be
+read, `u64::MAX` when it has seen none); `/position` reports `reseeded: false` until the engine is
+a standby on a later timeline whose volume was restored from a base backup that began on one, and
+the hook refuses `/promote` meanwhile. The timeline alone proves nothing, since an old primary that
+replays an archive reaches the new timeline with its tail in its files: the proof is the
+`START TIMELINE` of `backup_label.old` in the data directory, read through `hanzo_ha.backup_label_timeline()`:
+a SECURITY DEFINER function a superuser creates with `daemon/src/ha/hooks/provision.sql` (it reads that one
+file and returns that one number, and the hook's role holds `EXECUTE` on it and on nothing that reads a file:
+`pg_read_file` reaches `global/1260`, every role's SCRAM verifier, and `server.key`). A role that cannot call
+it, a volume with no label and a label of the old lineage all read `reseeded: false`. A mark of `u64::MAX` is never exceeded; the re-seed of
+that member ends with removing `reseed_above` from its fence file, hanzod stopped. `/position` also
+carries `timeline` (the newest timeline in `pg_wal`, read with `pg_ls_waldir()`, so the hook's role
+needs it) and `fenced_epoch`. A promote clears the mark. `ha::promoter::eligible` ranks members by
+timeline then position, and a member that is not `reseeded`, does not say, or is a primary fenced
+below the lease epoch never promotes and is not counted as ahead. A hook that does not report
+`reseeded` (an older hanzod) blocks every takeover until it is upgraded.

@@ -47,9 +47,16 @@ const FOREIGN_RETRY_SECS: u64 = 30;
 /// tools) or runs nothing and needs no isolation (`echo`).
 const COMMANDS: [&str; 4] = ["hanzod.run", "research.bench", "research.tick", "fn.run"];
 
+/// The lanes every machine of an owner serves: `queue:any.p1..p4`, `gpu-jobs` and its `.high` / `.low`.
+fn is_shared_lane(queue: &str) -> bool {
+    queue == "gpu-jobs" || queue.starts_with("gpu-jobs.") || queue.starts_with("queue:any.")
+}
+
 /// Matches a claimed `task_queue` against a scoped grant queue pattern.
-/// Supports exact match (e.g. `"gpu:dgx"`) or suffix wildcard with a non-empty prefix
-/// (e.g. `"queue:dgx.*"`). Empty patterns, bare `"*"`, or empty queue names fail closed.
+/// Supports exact match (e.g. `"gpu:dev_<id>"`) or suffix wildcard with a non-empty prefix
+/// (e.g. `"queue:dev_<id>.*"`). A wildcard never reaches a shared lane (`gpu*` is not
+/// `gpu-jobs`): a grant on one names it exactly. Empty patterns, bare `"*"`, or empty
+/// queue names fail closed.
 pub(super) fn queue_matches_pattern(pattern: &str, queue: &str) -> bool {
     let pat = pattern.trim();
     let q = queue.trim();
@@ -57,7 +64,7 @@ pub(super) fn queue_matches_pattern(pattern: &str, queue: &str) -> bool {
         return false;
     }
     if let Some(prefix) = pat.strip_suffix('*') {
-        !prefix.is_empty() && q.starts_with(prefix) && q.len() > prefix.len()
+        !prefix.is_empty() && q.starts_with(prefix) && q.len() > prefix.len() && !is_shared_lane(q)
     } else {
         pat == q
     }
@@ -652,11 +659,19 @@ impl TasksWorker {
         self.bridge_running_schedule_workflows(token).await;
 
         // A machine claims under the id the registry issued it, which cloud's
-        // reservation gate holds it by on the shared lane; until it is linked it has
-        // only its name.
-        let device = (self.device)().filter(|id| is_device_id(id));
-        let queues = self.claim_queues_for(device.as_deref());
-        let claimant = device.unwrap_or_else(|| cfg.worker_id.clone());
+        // reservation gate holds it by on the shared lane. Until it is linked it has
+        // only its name; once linked it never claims under its name, so a linked host
+        // whose id is no device id claims nothing.
+        let linked = (self.device)();
+        if linked.as_deref().is_some_and(|id| !is_device_id(id)) {
+            crate::proc::rate_limited_eprintln(
+                "tasks_worker.claim.linked_id",
+                "hanzod tasks_worker: claiming nothing: this host is linked under an id that is no registry device id",
+            );
+            return Ok(false);
+        }
+        let queues = self.claim_queues_for(linked.as_deref());
+        let claimant = linked.unwrap_or_else(|| cfg.worker_id.clone());
         let mut claimed: Option<ClaimedActivity> = None;
         let mut forbidden_count = 0usize;
         let mut last_forbidden: Option<String> = None;
