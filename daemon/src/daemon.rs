@@ -279,8 +279,8 @@ impl Daemon {
             match req.bearer() {
                 Some(b)
                     if via == Via::Http
-                        && (path == "/v1/ha/leases/create"
-                            || path == "/v1/ha/leases/cas"
+                        && (path == "/v1/ha/leases"
+                            || path.starts_with("/v1/ha/leases/")
                             || path == "/v1/ha/config"
                             || path.starts_with("/v1/ha/config/"))
                         && ha_lease_token_matches(b) =>
@@ -873,5 +873,45 @@ mod tests {
         assert_eq!(r.status, 200);
         let doc: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(doc["subsystem"], "cloud");
+    }
+
+    #[tokio::test]
+    async fn ha_lease_token_authenticates_get_leases_and_config_over_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("ha-lease.token");
+        let secret = "test-ha-lease-token-64hex-0123456789abcdef0123456789abcdef";
+        std::fs::write(&tok_path, format!("{secret}\n")).unwrap();
+        std::env::set_var("HANZO_HA_LEASE_TOKEN_FILE", &tok_path);
+
+        let d = test_daemon();
+        for (method, target) in [
+            ("GET", "/v1/ha/leases"),
+            ("GET", "/v1/ha/leases?key=/hanzo/ha/pubsub/leader"),
+            ("POST", "/v1/ha/leases/create"),
+            ("POST", "/v1/ha/leases/cas"),
+            ("GET", "/v1/ha/config"),
+            ("PUT", "/v1/ha/config/pubsub"),
+        ] {
+            let (Reply::Whole(r), _) = d
+                .handle(Via::Http, req_with_bearer(method, target, Some(secret)))
+                .await
+            else {
+                panic!("expected whole reply for {method} {target}")
+            };
+            assert_eq!(r.status, 200, "{method} {target} with valid HA lease token must return 200, got {}", r.status);
+            let doc: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(doc["who"], "ha/lease-client", "{method} {target} who mismatch");
+        }
+
+        // Wrong token must still be rejected with 401.
+        let (Reply::Whole(bad), _) = d
+            .handle(Via::Http, req_with_bearer("GET", "/v1/ha/leases", Some("wrong-token")))
+            .await
+        else {
+            panic!()
+        };
+        assert_eq!(bad.status, 401);
+
+        std::env::remove_var("HANZO_HA_LEASE_TOKEN_FILE");
     }
 }
