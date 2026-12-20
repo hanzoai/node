@@ -48,7 +48,10 @@ pub(crate) async fn serve(eng: Shared) -> String {
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
+            let Ok((mut s, _)) = l.accept().await else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            };
             let eng = Arc::clone(&eng);
             tokio::spawn(async move {
                 let mut buf = Vec::new();
@@ -717,4 +720,130 @@ async fn a_probe_that_works_again_restarts_the_hold() {
     t.a.eng.lock().unwrap().misconfigured = true;
     // 450s after the first failure, 200s after the latest one.
     hold(&t, t0, 255, 455, 5).await;
+}
+
+/// Reports the first write to the lease as unknown. It reaches the store first
+/// when `lands` is set (the reply was lost after the quorum had it) and never
+/// does otherwise.
+struct ForgetsTheReply {
+    inner: Arc<dyn StorageBackend>,
+    lands: bool,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+#[tonic::async_trait]
+impl StorageBackend for ForgetsTheReply {
+    async fn start(&self) -> Result<(), BackendError> {
+        self.inner.start().await
+    }
+    async fn stop(&self) {
+        self.inner.stop().await
+    }
+    async fn current_revision(&self) -> Result<i64, BackendError> {
+        self.inner.current_revision().await
+    }
+    async fn get(
+        &self,
+        key: &str,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Option<crate::ha::backend::KeyValue>), BackendError> {
+        self.inner.get(key, revision, keys_only).await
+    }
+    async fn list(
+        &self,
+        key: &str,
+        end: &str,
+        limit: i64,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Vec<crate::ha::backend::KeyValue>), BackendError> {
+        self.inner.list(key, end, limit, revision, keys_only).await
+    }
+    async fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
+        self.inner.count(key, end, revision).await
+    }
+    async fn create(&self, key: &str, value: Vec<u8>, lease: i64) -> Result<i64, BackendError> {
+        self.inner.create(key, value, lease).await
+    }
+    async fn update(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        revision: i64,
+        lease: i64,
+    ) -> Result<(i64, Option<crate::ha::backend::KeyValue>, bool), BackendError> {
+        if key == CANONICAL_PG_WRITER_KEY && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if self.lands {
+                self.inner.update(key, value, revision, lease).await?;
+            }
+            return Err(BackendError::OutcomeUnknown("reply lost".into()));
+        }
+        self.inner.update(key, value, revision, lease).await
+    }
+    async fn delete(
+        &self,
+        key: &str,
+        revision: i64,
+    ) -> Result<(i64, Option<crate::ha::backend::KeyValue>, bool), BackendError> {
+        self.inner.delete(key, revision).await
+    }
+    async fn compact(&self, revision: i64) -> Result<i64, BackendError> {
+        self.inner.compact(revision).await
+    }
+    async fn commit_batch(
+        &self,
+        ops: Vec<crate::ha::backend::BatchOp>,
+    ) -> Result<(i64, bool), BackendError> {
+        self.inner.commit_batch(ops).await
+    }
+    async fn watch(&self, revision: i64) -> crate::ha::backend::WatchResult {
+        self.inner.watch(revision).await
+    }
+    async fn db_size(&self) -> Result<i64, BackendError> {
+        self.inner.db_size().await
+    }
+    fn status(&self) -> crate::ha::backend::BackendStatus {
+        self.inner.status()
+    }
+}
+
+#[tokio::test]
+async fn a_takeover_whose_reply_was_lost_is_still_a_won_takeover() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    let late = t0 + s(40);
+    t.c.elector.reconcile(&t.store, late).await;
+    let lossy = Arc::new(ForgetsTheReply {
+        inner: Arc::clone(&t.store),
+        lands: true,
+        fired: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store: Arc<dyn StorageBackend> = lossy.clone();
+
+    let d = t.b.elector.reconcile(&store, late).await;
+    assert!(lossy.fired.load(std::sync::atomic::Ordering::SeqCst), "the lease write never lost its reply");
+    assert_eq!((d.outcome, d.authorized), (Outcome::TookOver, true), "{d:?}");
+    let lease = lease_of(&t.store).await;
+    assert_eq!((lease.node.as_str(), lease.epoch), ("b", 6));
+    let e = t.b.eng.lock().unwrap().clone();
+    assert!(e.primary && e.promotes == vec![6], "the lease was won and the engine never promoted: {e:?}");
+}
+
+#[tokio::test]
+async fn a_takeover_whose_write_did_not_land_is_not_claimed() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    let late = t0 + s(40);
+    t.c.elector.reconcile(&t.store, late).await;
+    let lossy = Arc::new(ForgetsTheReply {
+        inner: Arc::clone(&t.store),
+        lands: false,
+        fired: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store: Arc<dyn StorageBackend> = lossy.clone();
+
+    let d = t.b.elector.reconcile(&store, late).await;
+    assert!(lossy.fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!((d.outcome, d.authorized), (Outcome::QuorumLost, false), "{d:?}");
+    assert_eq!(lease_of(&t.store).await.epoch, 5, "the lease moved without the write");
+    assert!(t.b.eng.lock().unwrap().promotes.is_empty(), "an engine was promoted without the lease");
 }

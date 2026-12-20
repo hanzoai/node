@@ -977,6 +977,16 @@ impl Elector {
                 .await
                 .map(|(new_rev, _, ok)| if ok { Some(new_rev) } else { None }),
         };
+        // A write whose outcome is unknown may have committed. The record is
+        // read back before anything is decided: if it is the lease just
+        // written, the swap was won.
+        let result = match result {
+            Err(BackendError::OutcomeUnknown(why)) => match self.read(backend).await {
+                Ok(Read::Valid(landed, lease)) if lease == next => Ok(Some(landed)),
+                _ => Err(BackendError::OutcomeUnknown(why)),
+            },
+            settled => settled,
+        };
         match result {
             Ok(Some(committed_rev)) => {
                 state.high_water = state.high_water.max(next.epoch);
