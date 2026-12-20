@@ -829,7 +829,7 @@ pub fn combined_governance_snapshot() -> ResourceGovernanceSnapshot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The capacity cases below are written against a 20% floor.
@@ -837,7 +837,7 @@ mod tests {
         StoragePolicy { min_free_pct: 20.0, ..StoragePolicy::default() }
     }
 
-    fn healthy_metrics() -> StorageMetrics {
+    pub(crate) fn healthy_metrics() -> StorageMetrics {
         StorageMetrics {
             mount_path: "/".to_string(),
             device_id: 259,

@@ -897,7 +897,7 @@ impl TasksWorker {
 
         let mut slice_limit = None;
         if let Some(roster) = roster {
-            let idle = self.sample_gpu_util(cfg.probe_gpu_util).await
+            let idle = cfg.probe_gpu_util && self.probe_gpu_util().await
                 .is_some_and(|pct| (0.0..=5.0).contains(&pct));
             let decision = if !cfg.when_idle_only || !idle || self.gpu_withheld()
                 || cfg.min_free_memory_gb == 0 || cfg.p1_reserve_gb == 0

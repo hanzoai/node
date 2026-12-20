@@ -194,12 +194,14 @@ returns early (the command goes with it), and a `running` row older than the lon
 `max_compute_seconds` clamp allows plus an hour is turned the same way when a process first opens the
 database (`research.sweep` in the ledger). Nothing here limits a run's steps, time, cost or tokens.
 
-## Claim gates
+## Job admission
 
 The worker claims nothing while storage admission (I/O PSI or free space), a headroom floor, or an active dev
 or research run holds it; `GET /v1/node/worker` reports `busy_reason`. A claimed job that does not declare
 `required_backend: CPU` or `cpu_only` is GPU work: it is released and offered again while utilisation is above
 `max_gpu_util_pct` or the GPU lock is held, and it holds the lock while it runs. A CPU job does neither.
+For a resident memory evaluation, the worker samples all CUDA devices again before each item.
+A stale reading, a missing device reading or a generation change cannot establish an idle host.
 `hanzo-research jobs list|get` adds `waiting_on` to a scheduled job from its machine's `busy_reason`, status and
 backends (python-sdk `pkg/hanzo-research`).
 

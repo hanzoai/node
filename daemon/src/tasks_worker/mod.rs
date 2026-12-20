@@ -315,10 +315,24 @@ pub struct TasksWorker {
     /// The id the cloud registry issued this host when it linked, asked each time
     /// the queues are listed: the one address its work arrives at.
     device: fn() -> Option<String>,
+    storage: fn(&str, u64) -> Result<(), String>,
     cached_cli_token: Mutex<Option<(String, i64)>>,
     gpu_lock_path: PathBuf,
     gpu_util_cache: Mutex<Option<(Instant, Option<f64>)>>,
     pub(super) forbidden_queues: Mutex<HashSet<String>>,
+}
+
+/// One bad device reading makes the host load unknown.
+fn gpu_load(readings: &str) -> Option<f64> {
+    let mut peak = None;
+    for line in readings.lines() {
+        let load = line.trim().parse::<f64>().ok()?;
+        if !(0.0..=100.0).contains(&load) {
+            return None;
+        }
+        peak = Some(peak.map_or(load, |p: f64| p.max(load)));
+    }
+    peak
 }
 
 /// The sub of the identity this machine is signed in as, if any.
@@ -531,6 +545,7 @@ impl TasksWorker {
             token_override: Mutex::new(None),
             owner: signed_in,
             device: linked_device,
+            storage: crate::storage_admission::check_workload_admission,
             cached_cli_token: Mutex::new(None),
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
@@ -570,6 +585,7 @@ impl TasksWorker {
             token_override: Mutex::new(Some(token.to_string())),
             owner: || Some("sub-test-owner".to_string()),
             device: || Some(tests::DEVICE.to_string()),
+            storage: tests::storage,
             cached_cli_token: Mutex::new(None),
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
@@ -827,16 +843,21 @@ impl TasksWorker {
         if !enabled {
             return None;
         }
+        if let Some((at, cached)) = *self.gpu_util_cache.lock().unwrap() {
+            if at.elapsed() < Duration::from_secs(2) {
+                return cached;
+            }
+        }
+        self.probe_gpu_util().await
+    }
+
+    /// A resident evaluation needs a reading taken after the preceding request.
+    async fn probe_gpu_util(&self) -> Option<f64> {
         let has_cuda = self.hw.backends.iter().any(|b| b == "CUDA");
         let has_rocm = self.hw.backends.iter().any(|b| b == "ROCM");
         let has_metal = cfg!(target_os = "macos") && self.hw.backends.iter().any(|b| b == "METAL");
         if !has_cuda && !has_rocm && !has_metal {
             return None;
-        }
-        if let Some((at, cached)) = *self.gpu_util_cache.lock().unwrap() {
-            if at.elapsed() < Duration::from_secs(2) {
-                return cached;
-            }
         }
         let parsed = if has_cuda {
             let out = tokio::time::timeout(
@@ -852,10 +873,7 @@ impl TasksWorker {
             .filter(|o| o.status.success());
 
             out.and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter_map(|l| l.trim().parse::<f64>().ok())
-                    .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |m| m.max(v))))
+                gpu_load(&String::from_utf8_lossy(&o.stdout))
             })
         } else if has_rocm {
             hardware::read_rocm_gpu_busy_pct()
@@ -897,7 +915,7 @@ impl TasksWorker {
         }
         // A withheld GPU is someone else's: CPU work runs whatever it is doing.
         let watch_gpu = gpu && !self.gpu_withheld();
-        if let Err(reason) = crate::storage_admission::check_workload_admission("tasks_worker_claim", 0) {
+        if let Err(reason) = (self.storage)("tasks_worker_claim", 0) {
             return (Some(format!("storage_admission: {reason}")), None);
         }
         if cfg.min_free_memory_gb > 0 || cfg.min_free_disk_gb.is_some() {

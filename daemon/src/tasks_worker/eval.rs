@@ -341,7 +341,7 @@ impl Local for Live {
                 return None;
             }
             self.worker
-                .sample_gpu_util(true)
+                .probe_gpu_util()
                 .await
                 .filter(|u| (0.0..=cfg.max_gpu_util_pct.min(5.0)).contains(u))
         })

@@ -7,6 +7,41 @@ use crate::pins::Pins;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
+// A task worker in a fixture has the fixture's disk and pressure readings.
+pub(super) fn storage(id: &str, bytes: u64) -> Result<(), String> {
+    use crate::storage_admission::{evaluate_admission_with_hysteresis, tests, StoragePolicy};
+    evaluate_admission_with_hysteresis(
+        &tests::healthy_metrics(),
+        &[],
+        &StoragePolicy::default(),
+        id,
+        bytes,
+        1,
+        0,
+    )
+    .0
+}
+
+#[test]
+fn gpu_load_requires_every_device_reading() {
+    assert_eq!(gpu_load("0\n 4 \n1\n"), Some(4.0));
+    for invalid in ["", "0\nN/A", "0\n-1", "0\n101", "NaN", "4\n\n5"] {
+        assert_eq!(gpu_load(invalid), None);
+    }
+}
+
+#[tokio::test]
+async fn missing_storage_readings_block_even_cpu_claims() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    Arc::get_mut(&mut worker).unwrap().storage = |_, _| Err("missing PSI".into());
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.claims.load(Ordering::SeqCst), 0);
+    assert_eq!(worker.metrics.busy_skips.load(Ordering::SeqCst), 1);
+    assert_eq!(worker.status_json()["busy_reason"], "storage_admission: missing PSI");
+}
+
 macro_rules! device {
     () => {
         "dev_0123456789abcdef0123456789abcdef"
@@ -1990,8 +2025,7 @@ fn build_named_test_worker(
             ledger.clone(),
             notify.clone(),
         )
-        .allow_workspace_for_test()
-        .with_cloud_api_for_test(api),
+        .allow_workspace_for_test(),
     );
     let bot = Arc::new(Bot::with_db_path(
         dir.join("bot.sqlite"),
