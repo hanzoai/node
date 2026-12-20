@@ -244,3 +244,14 @@ otherwise `limited`. If the model list takes longer than 3 s the provider is `li
 A `ready` provider on a desktop that advertises a zap makes the host a dispatch target: its owner
 can send work to it, and so can teammates when the device's share scope is team or org. A fleet
 `node` (app token) advertises no zap and is never dispatched to.
+
+## HA Postgres sessions
+
+Every hanzod Postgres session (the writer probe and the hook's SQL) goes through `ha::pg_tls::connect`:
+TLS 1.3, ML-KEM-1024 as the only key exchange group, ML-DSA as the only server signature, the server
+verified against the CA the conninfo names and against the host it dials. The conninfo file
+(`HANZO_HA_PG_CONNINFO_FILE`) must carry `sslmode=verify-full` and `sslrootcert=<path>`, the path a
+KMS render writes; anything less, a URI, or a local-socket host is refused and the probe reads
+`Unreachable`. There is no plaintext or classical fallback. A demoted primary does not rejoin by
+itself: `follow` answers 501 and the member stays fenced until its volume is re-seeded from the new
+writer; hanzod runs no `pg_ctl` or `pg_rewind` (the data directory is inside the sql pod).

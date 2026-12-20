@@ -259,11 +259,7 @@ async fn verify_pg(conninfo_file: &std::path::Path, timeout: Duration) -> Verdic
     else {
         return Verdict::Unreachable;
     };
-    let Ok(mut config) = conninfo.trim().parse::<tokio_postgres::Config>() else {
-        return Verdict::Unreachable;
-    };
-    config.connect_timeout(timeout);
-    let Ok((client, conn)) = config.connect(tokio_postgres::NoTls).await else {
+    let Ok((client, conn)) = crate::ha::pg_tls::connect(&conninfo, timeout).await else {
         return Verdict::Unreachable;
     };
     // The connection is driven here rather than on a task of its own, so it
@@ -1894,37 +1890,20 @@ mod tests {
         addr
     }
 
-    /// A Postgres server that completes the startup handshake and then never
-    /// answers. The receiver fires when the client closes the connection.
-    async fn mute_pg() -> (String, tokio::sync::oneshot::Receiver<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (closed, seen) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
-            let len = s.read_i32().await.unwrap();
-            let mut startup = vec![0u8; len as usize - 4];
-            s.read_exact(&mut startup).await.unwrap();
-            // AuthenticationOk, then ReadyForQuery.
-            s.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await.unwrap();
-            let mut buf = [0u8; 256];
-            while s.read(&mut buf).await.unwrap_or(0) > 0 {}
-            let _ = closed.send(());
-        });
-        let dsn = "user=probe dbname=postgres sslmode=disable";
-        (format!("host=127.0.0.1 port={port} {dsn}"), seen)
-    }
-
     #[tokio::test]
     async fn a_cancelled_pg_probe_closes_its_connection() {
-        let (conninfo, closed) = mute_pg().await;
+        use crate::ha::pg_tls::tests::{acceptor, conninfo, serve};
+        use crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki;
         let dir = tempfile::tempdir().unwrap();
+        let pki = generate_ephemeral_pure_pq_pki("probe");
+        // A server that completes TLS and the startup handshake and then never answers.
+        let served = serve(Some(acceptor(&pki))).await;
         let file = dir.path().join("conninfo");
-        std::fs::write(&file, conninfo).unwrap();
+        std::fs::write(&file, conninfo(dir.path(), &pki, "127.0.0.1", served.port)).unwrap();
         let probe = Probe::Pg { conninfo_file: file };
         let waited = tokio::time::timeout(Duration::from_secs(1), probe.verify()).await;
         assert!(waited.is_err(), "the server never answers: {waited:?}");
-        let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
+        let closed = tokio::time::timeout(Duration::from_secs(5), served.closed).await;
         closed.expect("connection left open").unwrap();
     }
 
@@ -1960,18 +1939,12 @@ mod tests {
         let missing = Probe::Pg { conninfo_file: dir.path().join("absent") };
         assert_eq!(missing.verify().await, Verdict::Unreachable);
 
-        // A port that accepts and answers SSLRequest-style bytes is not a primary.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = listener.accept().await {
-                let mut buf = [0u8; 8];
-                let _ = s.read_exact(&mut buf).await;
-                let _ = s.write_all(b"N").await;
-            }
-        });
+        // A server that refuses TLS is not a primary, and is never spoken to in plaintext.
+        use crate::ha::pg_tls::tests::{conninfo, serve};
+        use crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki;
+        let served = serve(None).await;
         let file = dir.path().join("conninfo");
-        std::fs::write(&file, format!("host=127.0.0.1 port={port} user=probe dbname=postgres")).unwrap();
+        std::fs::write(&file, conninfo(dir.path(), &generate_ephemeral_pure_pq_pki("probe"), "127.0.0.1", served.port)).unwrap();
         let fake = Probe::Pg { conninfo_file: file };
         assert_eq!(fake.verify().await, Verdict::Unreachable);
     }

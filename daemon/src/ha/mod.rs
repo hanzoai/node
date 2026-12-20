@@ -17,6 +17,7 @@ pub mod keeper_adapter;
 pub mod keeper_server;
 pub mod kine;
 pub mod lease_coordinator;
+pub mod pg_tls;
 pub mod promoter;
 pub mod quasar_bft;
 pub mod quasar_zap;

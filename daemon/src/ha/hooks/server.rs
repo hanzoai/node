@@ -3,7 +3,7 @@
 
 //! Loopback HTTP surface for one hook: bearer-authenticated, JSON, bounded.
 
-use super::pg::{parse_replication_slots, PgRewindConfig, PgSessions};
+use super::pg::{parse_replication_slots, PgSessions};
 use super::{Api, Call, Fence, Hook, HookError, KvBackend, PgBackend};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -69,15 +69,12 @@ impl HookConfig {
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| "ANY 1 (*)".into());
-                let rewind = PgRewindConfig::from_env(get)?;
                 let slots = parse_replication_slots(get("HANZO_HA_PG_REPLICATION_SLOTS"))?;
                 let sql = PgSessions { conninfo_file: PathBuf::from(file), timeout: Duration::from_secs(10) };
                 Ok(Arc::new(Hook::new(
                     &self.node,
                     fence,
-                    PgBackend::new(sql, sync, get("HANZO_HA_PG_FOLLOW_CONNINFO"))
-                        .with_rewind(rewind)
-                        .with_replication_slots(slots),
+                    PgBackend::new(sql, sync, get("HANZO_HA_PG_FOLLOW_CONNINFO")).with_replication_slots(slots),
                 )))
             }
             s => Err(format!("no hook for service {s} (HANZO_HA_{svc}_HOOK_URL)")),

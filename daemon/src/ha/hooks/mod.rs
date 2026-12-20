@@ -22,7 +22,7 @@ mod server;
 
 pub use fence::{Fence, FenceRecord};
 pub use kv::KvBackend;
-pub use pg::{PgBackend, PgRewindConfig, Sql};
+pub use pg::{PgBackend, Sql};
 pub use server::{serve, spawn_from_env, HookConfig, HookHandle};
 
 use serde::{Deserialize, Serialize};
