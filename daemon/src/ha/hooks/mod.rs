@@ -69,7 +69,7 @@ impl HookError {
 /// What a hook is asked to do. `holder` is the lease holder's node name.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Call {
-    #[serde(default)]
+    #[serde(default, alias = "domain")]
     pub service: String,
     pub epoch: u64,
     pub holder: String,
