@@ -126,6 +126,12 @@ pub struct WorkerConfig {
     /// `tasks_worker.accept_others` in `hanzod.json`.
     #[serde(default)]
     pub accept_others: bool,
+    /// Additional IAM `sub`s whose cloud-vouched jobs are trusted on this host
+    /// alongside the signed-in owner (e.g. named org admins/co-founders on fleet
+    /// GPU machines). Empty by default: only the signed-in owner is trusted.
+    /// `tasks_worker.trusted_submitters` in `hanzod.json`.
+    #[serde(default)]
+    pub trusted_submitters: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -140,6 +146,7 @@ pub struct WorkerConfigPatch {
     pub when_idle_only: Option<bool>,
     pub targeted_only: Option<bool>,
     pub accept_others: Option<bool>,
+    pub trusted_submitters: Option<Vec<String>>,
     pub max_gpu_util_pct: Option<f64>,
     pub max_job_memory_gb: Option<Option<u64>>,
     pub min_free_memory_gb: Option<u64>,
@@ -208,7 +215,11 @@ pub(crate) fn sanitize_org_slug(raw: &str) -> Option<String> {
 }
 
 fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
-    let file_cfg: Value = std::fs::read(paths::data().join("hanzod.json"))
+    load_worker_config_at(&paths::data().join("hanzod.json"), hw)
+}
+
+fn load_worker_config_at(path: &std::path::Path, hw: &HardwareInventory) -> WorkerConfig {
+    let file_cfg: Value = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -301,7 +312,32 @@ fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
         force_busy_reason: None,
         owner_runs: tw.get("owner_runs").and_then(Value::as_bool).unwrap_or(true),
         accept_others: accepts_others(&tw),
+        trusted_submitters: parse_trusted_submitters(&tw),
     }
+}
+
+/// Trims, drops empty entries, and deduplicates trusted submitter IAM `sub`s while preserving order.
+pub(crate) fn normalize_trusted_submitters(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in raw {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Reads `tasks_worker.trusted_submitters` from config JSON; defaults to empty.
+pub(crate) fn parse_trusted_submitters(tw: &Value) -> Vec<String> {
+    tw.get("trusted_submitters")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            normalize_trusted_submitters(
+                arr.iter().filter_map(Value::as_str).map(str::to_owned),
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// Whether the machine takes only work addressed to it: unless the file says
@@ -748,6 +784,21 @@ impl TasksWorker {
     pub fn status_json(&self) -> Value {
         let cfg = self.cfg.lock().unwrap().clone();
         let st = self.state.lock().unwrap().clone();
+        let engine = json!({
+            "running": self.engine.port().is_some(),
+            "port": self.engine.port(),
+            "active_model": self.engine.active_model_id(),
+        });
+        let metrics = json!({
+            "polls": self.metrics.polls.load(Ordering::Relaxed),
+            "busy_skips": self.metrics.busy_skips.load(Ordering::Relaxed),
+            "jobs_claimed": self.metrics.jobs_claimed.load(Ordering::Relaxed),
+            "jobs_completed": self.metrics.jobs_completed.load(Ordering::Relaxed),
+            "jobs_failed": self.metrics.jobs_failed.load(Ordering::Relaxed),
+            "deferred_busy": self.metrics.deferred_busy.load(Ordering::Relaxed),
+            "heartbeats": self.metrics.heartbeats.load(Ordering::Relaxed),
+            "sse_events": self.metrics.sse_events.load(Ordering::Relaxed),
+        });
         json!({
             "ok": true,
             "enabled": cfg.enabled,
@@ -765,17 +816,14 @@ impl TasksWorker {
             "memory": self.hw.memory_bytes,
             "gpus": self.hw.gpus,
             "backends": self.hw.backends,
-            "engine": {
-                "running": self.engine.port().is_some(),
-                "port": self.engine.port(),
-                "active_model": self.engine.active_model_id(),
-            },
+            "engine": engine,
             "busy": st.busy,
             "busy_reason": st.busy_reason,
             "gpu_util_pct": st.gpu_util_pct,
             "when_idle_only": cfg.when_idle_only,
             "targeted_only": cfg.targeted_only,
             "accept_others": cfg.accept_others,
+            "trusted_submitters": cfg.trusted_submitters,
             "max_gpu_util_pct": cfg.max_gpu_util_pct,
             "max_job_memory_gb": cfg.max_job_memory_gb,
             "min_free_memory_gb": cfg.min_free_memory_gb,
@@ -785,16 +833,7 @@ impl TasksWorker {
             "active_research_runs": self.research.active_runs(),
             "last_heartbeat": st.last_heartbeat,
             "last_error": st.last_error,
-            "metrics": {
-                "polls": self.metrics.polls.load(Ordering::Relaxed),
-                "busy_skips": self.metrics.busy_skips.load(Ordering::Relaxed),
-                "jobs_claimed": self.metrics.jobs_claimed.load(Ordering::Relaxed),
-                "jobs_completed": self.metrics.jobs_completed.load(Ordering::Relaxed),
-                "jobs_failed": self.metrics.jobs_failed.load(Ordering::Relaxed),
-                "deferred_busy": self.metrics.deferred_busy.load(Ordering::Relaxed),
-                "heartbeats": self.metrics.heartbeats.load(Ordering::Relaxed),
-                "sse_events": self.metrics.sse_events.load(Ordering::Relaxed),
-            }
+            "metrics": metrics,
         })
     }
 
@@ -834,6 +873,9 @@ impl TasksWorker {
             }
             if let Some(others) = patch.accept_others {
                 cfg.accept_others = others;
+            }
+            if let Some(trusted) = patch.trusted_submitters {
+                cfg.trusted_submitters = normalize_trusted_submitters(trusted);
             }
             if let Some(m) = patch.p1_reserve_gb {
                 cfg.p1_reserve_gb = m;
@@ -1031,8 +1073,12 @@ impl TasksWorker {
 /// Keeps the worker's settings in `hanzod.json` `tasks_worker`, beside any other
 /// key there; `org` is null when none is set, which reads as unset.
 fn persist_worker_config(cfg: &WorkerConfig) -> std::io::Result<()> {
+    persist_worker_config_at(&crate::engine::config_path(), cfg)
+}
+
+fn persist_worker_config_at(path: &std::path::Path, cfg: &WorkerConfig) -> std::io::Result<()> {
     crate::engine::persist_at(
-        &crate::engine::config_path(),
+        path,
         "tasks_worker",
         &[
             ("enabled", json!(cfg.enabled)),
@@ -1041,6 +1087,7 @@ fn persist_worker_config(cfg: &WorkerConfig) -> std::io::Result<()> {
             ("when_idle_only", json!(cfg.when_idle_only)),
             ("targeted_only", json!(cfg.targeted_only)),
             ("accept_others", json!(cfg.accept_others)),
+            ("trusted_submitters", json!(cfg.trusted_submitters)),
             ("max_gpu_util_pct", json!(cfg.max_gpu_util_pct)),
             ("org", json!(cfg.org)),
         ],

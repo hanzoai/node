@@ -272,6 +272,7 @@ fn build_test_worker(
         // The fixture takes any job, so a test is about what it says; the tests of
         // whose jobs a machine runs turn this off.
         accept_others: true,
+        trusted_submitters: vec![],
     };
     let worker = TasksWorker::for_test(
         cfg,
@@ -1085,13 +1086,13 @@ fn cpu_only_jobs_do_not_wait_for_the_gpu() {
 #[test]
 fn only_the_owner_cloud_vouches_for_runs_on_the_host() {
     use super::claim::owner_submitted;
-    assert!(owner_submitted(Some("sub-zach"), Some("sub-zach")));
-    assert!(!owner_submitted(Some("sub-denis"), Some("sub-zach")));
+    assert!(owner_submitted(Some("sub-zach"), Some("sub-zach"), &[]));
+    assert!(!owner_submitted(Some("sub-denis"), Some("sub-zach"), &[]));
     // No voucher is nobody's job, whatever the job's own input says.
-    assert!(!owner_submitted(None, Some("sub-zach")));
+    assert!(!owner_submitted(None, Some("sub-zach"), &[]));
     // Nobody signed in here owns anything, not even an empty voucher.
-    assert!(!owner_submitted(Some("sub-zach"), None));
-    assert!(!owner_submitted(Some(""), Some("")));
+    assert!(!owner_submitted(Some("sub-zach"), None, &[]));
+    assert!(!owner_submitted(Some(""), Some(""), &[]));
 }
 
 #[test]
@@ -1101,6 +1102,13 @@ fn a_machine_takes_only_its_own_work_unless_told_otherwise() {
     assert!(!targeted_by_default(&json!({"targeted_only": false})));
     assert!(!accepts_others(&json!({})));
     assert!(accepts_others(&json!({"accept_others": true})));
+    assert!(parse_trusted_submitters(&json!({})).is_empty());
+    assert_eq!(
+        parse_trusted_submitters(&json!({
+            "trusted_submitters": [" sub-antje ", "", "   ", "sub-antje", "sub-zach", 42]
+        })),
+        vec!["sub-antje".to_string(), "sub-zach".to_string()]
+    );
 }
 
 #[test]
@@ -1109,13 +1117,13 @@ fn only_the_owners_jobs_and_echo_are_run_without_an_opt_in() {
     let job = json!({"command": "true"});
     let (mine, theirs, nobody, owner) = (Some("sub-zach"), Some("sub-denis"), None, Some("sub-zach"));
     for ty in ["hanzod.run", "research.bench", "research.tick", "fn.run", "coding.run", "gen.run", "bot.run", "team.task"] {
-        assert_eq!(foreign_refusal(ty, &job, false, mine, owner, false), None, "{ty}: the owner's own");
-        assert!(foreign_refusal(ty, &job, false, theirs, owner, false).is_some(), "{ty}: another person's");
-        assert!(foreign_refusal(ty, &job, false, nobody, owner, false).is_some(), "{ty}: nobody's");
-        assert!(foreign_refusal(ty, &job, false, mine, None, false).is_some(), "{ty}: no owner signed in");
+        assert_eq!(foreign_refusal(ty, &job, false, mine, owner, &[], false), None, "{ty}: the owner's own");
+        assert_eq!(foreign_refusal(ty, &job, false, theirs, owner, &[], false), Some("submitter_not_owner"), "{ty}: another person's");
+        assert_eq!(foreign_refusal(ty, &job, false, nobody, owner, &[], false), Some("submitter_not_owner"), "{ty}: nobody's");
+        assert_eq!(foreign_refusal(ty, &job, false, mine, None, &[], false), Some("submitter_not_owner"), "{ty}: no owner signed in");
     }
-    assert_eq!(foreign_refusal("echo", &job, false, theirs, owner, false), None);
-    assert_eq!(foreign_refusal("echo", &job, false, nobody, owner, false), None);
+    assert_eq!(foreign_refusal("echo", &job, false, theirs, owner, &[], false), None);
+    assert_eq!(foreign_refusal("echo", &job, false, nobody, owner, &[], false), None);
 }
 
 #[test]
@@ -1125,19 +1133,19 @@ fn another_persons_job_runs_after_an_opt_in_only_inside_the_vm() {
     let (theirs, nobody, owner) = (Some("sub-denis"), None, Some("sub-zach"));
     // A command off a queue runs in the VM whatever it asked for; so does anyone's.
     for ty in ["hanzod.run", "research.bench", "research.tick", "fn.run"] {
-        assert_eq!(foreign_refusal(ty, &job, false, theirs, owner, true), None, "{ty}");
-        assert_eq!(foreign_refusal(ty, &job, false, nobody, owner, true), None, "{ty}: unvouched");
+        assert_eq!(foreign_refusal(ty, &job, false, theirs, owner, &[], true), None, "{ty}");
+        assert_eq!(foreign_refusal(ty, &job, false, nobody, owner, &[], true), None, "{ty}: unvouched");
     }
     // What runs on the host (a coding turn's tools, a bot's, a team's) is the owner's alone.
     for ty in ["coding.run", "gen.run", "bot.run", "team.task", "unheard.of"] {
-        assert_eq!(foreign_refusal(ty, &job, false, theirs, owner, true), Some("foreign_job_needs_vm"), "{ty}");
+        assert_eq!(foreign_refusal(ty, &job, false, theirs, owner, &[], true), Some("foreign_job_needs_vm"), "{ty}");
     }
     // A queue job runs where the operator put it: the host, unless a CPU job asked for the VM.
-    assert_eq!(foreign_refusal("hanzod.run", &job, true, theirs, owner, true), Some("foreign_job_needs_vm"));
+    assert_eq!(foreign_refusal("hanzod.run", &job, true, theirs, owner, &[], true), Some("foreign_job_needs_vm"));
     let gpu = json!({"command": "true", "gpu_count": 1, "sandbox": "hanzo-vm"});
-    assert_eq!(foreign_refusal("hanzod.run", &gpu, true, theirs, owner, true), Some("foreign_job_needs_vm"));
+    assert_eq!(foreign_refusal("hanzod.run", &gpu, true, theirs, owner, &[], true), Some("foreign_job_needs_vm"));
     let cpu = json!({"command": "true", "gpu_count": 0, "sandbox": "hanzo-vm"});
-    assert_eq!(foreign_refusal("hanzod.run", &cpu, true, theirs, owner, true), None);
+    assert_eq!(foreign_refusal("hanzod.run", &cpu, true, theirs, owner, &[], true), None);
 }
 
 #[test]
@@ -1294,4 +1302,221 @@ fn claim_lease_provides_180s_tolerance_over_15s_heartbeat() {
         CLAIM_LEASE_SECS >= JOB_HEARTBEAT_SECS * 8,
         "claim lease ({CLAIM_LEASE_SECS}s) must give >=8x margin over heartbeat ({JOB_HEARTBEAT_SECS}s)"
     );
+}
+
+#[test]
+fn trusted_submitters_gate_authorizes_only_exact_vouched_entries() {
+    use super::claim::{foreign_refusal, owner_submitted};
+    let owner = Some("sub-owner");
+    let trusted = vec![" sub-antje ".to_string(), "".to_string(), "   ".to_string()];
+    let gpu_job = json!({"command": "nvidia-smi", "gpu_count": 1, "memory_gb": 16});
+
+    // Default empty trusted_submitters still refuses foreign submitters with submitter_not_owner.
+    assert!(!owner_submitted(Some("sub-antje"), owner, &[]));
+    assert_eq!(
+        foreign_refusal("hanzod.run", &gpu_job, true, Some("sub-antje"), owner, &[], false),
+        Some("submitter_not_owner")
+    );
+
+    // Listed trusted submitter (trimmed exact match) is authorized for both queued and host jobs.
+    assert!(owner_submitted(Some("sub-antje"), owner, &trusted));
+    assert!(owner_submitted(Some(" sub-antje "), owner, &trusted));
+    assert!(owner_submitted(Some("sub-antje"), None, &trusted));
+    assert_eq!(
+        foreign_refusal("hanzod.run", &gpu_job, true, Some("sub-antje"), owner, &trusted, false),
+        None
+    );
+    assert_eq!(
+        foreign_refusal("hanzod.run", &gpu_job, false, Some("sub-antje"), owner, &trusted, false),
+        None
+    );
+    assert_eq!(
+        foreign_refusal("coding.run", &json!({"prompt": "hi"}), false, Some("sub-antje"), owner, &trusted, false),
+        None
+    );
+
+    // Signed-in owner remains authorized.
+    assert!(owner_submitted(Some("sub-owner"), owner, &trusted));
+
+    // Unvouched / empty sender is ALWAYS refused even when trusted_submitters has blank entries.
+    assert!(!owner_submitted(None, owner, &trusted));
+    assert!(!owner_submitted(Some(""), owner, &trusted));
+    assert!(!owner_submitted(Some("   "), owner, &trusted));
+    assert_eq!(
+        foreign_refusal("hanzod.run", &gpu_job, true, None, owner, &trusted, false),
+        Some("submitter_not_owner")
+    );
+    assert_eq!(
+        foreign_refusal("hanzod.run", &gpu_job, false, Some(""), owner, &trusted, false),
+        Some("submitter_not_owner")
+    );
+
+    // Other non-listed subs (including superstrings/prefixes) are still refused.
+    for other in ["sub-denis", "sub-antje-2", "sub-antj"] {
+        assert!(!owner_submitted(Some(other), owner, &trusted), "{other}");
+        assert_eq!(
+            foreign_refusal("hanzod.run", &gpu_job, true, Some(other), owner, &trusted, false),
+            Some("submitter_not_owner"),
+            "{other}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn trusted_submitters_end_to_end_admits_listed_gpu_host_jobs_and_refuses_unvouched_or_unlisted() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.cfg.lock().unwrap().accept_others = false;
+
+    let make_job = |id: &str, tq: &str, input: Value, vouched: Value| {
+        (
+            tq.to_string(),
+            json!({
+                "execution": { "workflowId": id, "runId": format!("r-{id}") },
+                "type": { "name": "hanzod.run" },
+                "taskQueue": tq,
+                "input": input,
+                "vouched": vouched,
+            }),
+        )
+    };
+
+    // 1. Default empty trusted_submitters refuses foreign GPU/host job with submitter_not_owner.
+    srv.queued.lock().unwrap().push(make_job(
+        "default-foreign",
+        "queue:dgx.p1",
+        json!({"command": "true", "memory_gb": 0, "gpu_count": 1}),
+        json!({"submitter": "sub-antje"}),
+    ));
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+    {
+        let reports = srv.reports.lock().unwrap();
+        assert_eq!(reports.last().unwrap().1["reason"], "submitter_not_owner");
+    }
+
+    // 2. Opt-in via patch: trusted_submitters admits exact cloud-vouched sub for both
+    //    GPU queue jobs and direct host jobs even while accept_others remains false.
+    let patched = worker
+        .apply_patch(
+            WorkerConfigPatch {
+                trusted_submitters: Some(vec![" sub-antje ".into(), "".into(), "sub-antje".into()]),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(patched["trusted_submitters"], json!(["sub-antje"]));
+
+    srv.queued.lock().unwrap().push(make_job(
+        "trusted-gpu-queue",
+        "queue:dgx.p1",
+        json!({"command": "true", "memory_gb": 0, "gpu_count": 1, "sync_cloud": false}),
+        json!({"submitter": "sub-antje"}),
+    ));
+    srv.queued.lock().unwrap().push(make_job(
+        "trusted-host",
+        "gpu:dgx",
+        json!({"command": "true", "sync_cloud": false}),
+        json!({"submitter": "sub-antje"}),
+    ));
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 1);
+
+    // 3. Unvouched jobs (even with spoofed `_submitter` matching trusted sub or owner)
+    //    and unlisted subs are STILL refused with submitter_not_owner.
+    {
+        let mut q = srv.queued.lock().unwrap();
+        q.push(make_job(
+            "spoofed-trusted-unvouched",
+            "queue:dgx.p1",
+            json!({"command": "true", "memory_gb": 0, "_submitter": "sub-antje"}),
+            Value::Null,
+        ));
+        q.push(make_job(
+            "spoofed-owner-unvouched",
+            "gpu:dgx",
+            json!({"command": "true", "_submitter": "sub-test-owner"}),
+            json!({"submitter": ""}),
+        ));
+        q.push(make_job(
+            "unlisted-sub",
+            "queue:dgx.p1",
+            json!({"command": "true", "memory_gb": 0, "_submitter": "sub-antje"}),
+            json!({"submitter": "sub-stranger"}),
+        ));
+    }
+    let before_reports = srv.reports.lock().unwrap().len();
+    for _ in 0..3 {
+        assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    }
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 4);
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
+    let reports = srv.reports.lock().unwrap();
+    for (_, body) in &reports[before_reports..] {
+        assert_eq!(body["reason"], "submitter_not_owner");
+    }
+}
+
+#[test]
+fn trusted_submitters_config_load_and_persist_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("hanzod.json");
+    let hw = HardwareInventory {
+        hostname: "dgx".into(),
+        os: "linux".into(),
+        arch: "aarch64".into(),
+        cpus: 20,
+        cpu_model: "Cortex-X925".into(),
+        memory_bytes: 128 << 30,
+        cuda: "13.0".into(),
+        driver: "580.178".into(),
+        rocm: String::new(),
+        gpus: vec![],
+        backends: vec!["CPU".into(), "CUDA".into()],
+    };
+
+    // Missing file defaults trusted_submitters to empty.
+    let default_cfg = load_worker_config_at(&cfg_path, &hw);
+    assert!(default_cfg.trusted_submitters.is_empty());
+
+    // Serde deserialization of WorkerConfig without trusted_submitters defaults to empty.
+    let mut cfg_val = serde_json::to_value(&default_cfg).unwrap();
+    cfg_val.as_object_mut().unwrap().remove("trusted_submitters");
+    let deserialized: WorkerConfig = serde_json::from_value(cfg_val).unwrap();
+    assert!(deserialized.trusted_submitters.is_empty());
+
+    // Persist populated trusted_submitters and reload cleanly.
+    let mut to_save = default_cfg;
+    to_save.trusted_submitters = normalize_trusted_submitters(vec![
+        " sub-antje ".into(),
+        "".into(),
+        "sub-zach".into(),
+        "sub-antje".into(),
+    ]);
+    persist_worker_config_at(&cfg_path, &to_save).unwrap();
+
+    let raw: Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        raw["tasks_worker"]["trusted_submitters"],
+        json!(["sub-antje", "sub-zach"])
+    );
+
+    let reloaded = load_worker_config_at(&cfg_path, &hw);
+    assert_eq!(
+        reloaded.trusted_submitters,
+        vec!["sub-antje".to_string(), "sub-zach".to_string()]
+    );
+
+    // Clearing trusted_submitters persists empty [] and reloads empty.
+    let mut cleared = reloaded;
+    cleared.trusted_submitters.clear();
+    persist_worker_config_at(&cfg_path, &cleared).unwrap();
+    let reloaded_empty = load_worker_config_at(&cfg_path, &hw);
+    assert!(reloaded_empty.trusted_submitters.is_empty());
 }

@@ -49,19 +49,21 @@ const COMMANDS: [&str; 4] = ["hanzod.run", "research.bench", "research.tick", "f
 
 /// Why a claimed job is not this machine to run, or None when it is. `sender` is the
 /// person cloud vouches for as having sent it (the claim's `vouched.submitter`, which no
-/// client can write); no voucher means nobody. A job is the machine's when its sender is
-/// the person the machine is signed in as. Anyone else's runs here only when the owner
-/// opted in (`accept_others`), and then only a command that runs in the VM with no host
-/// exec: another person's job never reaches the host. `echo` runs nothing and is anyone's.
+/// client can write); no voucher means nobody. A job is authorized when its sender is
+/// the person the machine is signed in as OR an exact entry in `trusted_submitters`.
+/// Anyone else's runs here only when the owner opted in (`accept_others`), and then
+/// only a command that runs in the VM with no host exec: another person's job never
+/// reaches the host. `echo` runs nothing and is anyone's.
 pub(super) fn foreign_refusal(
     act_type: &str,
     input: &Value,
     queued: bool,
     sender: Option<&str>,
     owner: Option<&str>,
+    trusted_submitters: &[String],
     accept_others: bool,
 ) -> Option<&'static str> {
-    if act_type == "echo" || owner_submitted(sender, owner) {
+    if act_type == "echo" || owner_submitted(sender, owner, trusted_submitters) {
         return None;
     }
     if !accept_others {
@@ -602,16 +604,18 @@ impl TasksWorker {
             return Ok(false);
         }
 
-        // A job this machine's owner did not send is not the owner's to have run
-        // here unless the owner said so: another machine takes it.
+        // A job this machine's owner (or an explicitly configured trusted submitter) did
+        // not send is not the owner's to have run here unless the owner said so: another
+        // machine takes it.
         let owner = (self.owner)();
-        let by_owner = owner_submitted(act.sender(), owner.as_deref());
+        let by_owner = owner_submitted(act.sender(), owner.as_deref(), &cfg.trusted_submitters);
         if let Some(reason) = foreign_refusal(
             &act.r#type.name,
             &act.input,
             is_queue_job,
             act.sender(),
             owner.as_deref(),
+            &cfg.trusted_submitters,
             cfg.accept_others,
         ) {
             self.release_or_let_expire(
@@ -1554,11 +1558,27 @@ pub(super) fn needs_gpu(input: &Value) -> bool {
     !(cpu_backend || cpu_only)
 }
 
-/// Whether cloud vouches that `owner` (the vault's `sub`) sent this job. No owner signed
-/// in, or no voucher, is never a match.
-pub(super) fn owner_submitted(sender: Option<&str>, owner: Option<&str>) -> bool {
-    let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) else {
+/// Whether cloud vouches that `owner` (the vault's `sub`) or an explicitly configured
+/// `trusted_submitters` entry sent this job. No voucher (or an empty one) is never a
+/// match; when `trusted_submitters` is empty, only the signed-in owner matches.
+pub(super) fn owner_submitted(
+    sender: Option<&str>,
+    owner: Option<&str>,
+    trusted_submitters: &[String],
+) -> bool {
+    let Some(sender) = sender.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    sender.is_some_and(|s| s.trim() == owner)
+    if owner
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|o| o == sender)
+    {
+        return true;
+    }
+    trusted_submitters
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .any(|trusted| trusted == sender)
 }
