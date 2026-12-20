@@ -18,6 +18,7 @@ pub mod keeper_adapter;
 pub mod keeper_server;
 pub mod kine;
 pub mod lease_coordinator;
+mod mtls;
 pub mod promoter;
 pub mod quasar_bft;
 pub mod quasar_zap;
@@ -594,6 +595,19 @@ impl HaConfig {
             (node_id, quasar_listen, peers, quorum)
         };
 
+        // The peer mesh speaks only PQ mTLS, with the bundle the ZAP listener uses.
+        let mesh_members = peers.split(',').filter(|p| !p.trim().is_empty()).count();
+        if !disabled
+            && backend == BackendKind::Quasar
+            && (mesh_members > 1 || !quasar_listen.is_empty())
+            && mtls::bundle_gap(&quasar_zap_tls).is_some()
+        {
+            keeper_config_errors.push(
+                "the quasar peer mesh requires PQ mTLS: set HANZO_HA_QUASAR_ZAP_TLS_CERT, HANZO_HA_QUASAR_ZAP_TLS_KEY, and HANZO_HA_QUASAR_ZAP_TLS_CA"
+                    .into(),
+            );
+        }
+
         let mut config_error = retired_settings_error(root, env.keys().map(String::as_str));
         for ke in keeper_config_errors {
             config_error = Some(match config_error {
@@ -853,11 +867,13 @@ impl Ha {
         }
 
         let dsn = self.cfg.client_endpoint();
-        let qcfg = parse_quasar_dsn(&dsn).map_err(|e| {
+        let mut qcfg = parse_quasar_dsn(&dsn).map_err(|e| {
             *self.last_error.lock().unwrap() = Some(e.clone());
             *self.mode.lock().unwrap() = "error".into();
             io::Error::new(io::ErrorKind::InvalidInput, e)
         })?;
+
+        qcfg.tls = self.cfg.quasar_zap_tls.clone();
 
         // Run Quasar consensus + etcd v3 gRPC + metrics on a dedicated isolated Tokio
         // runtime so blocking I/O in other hanzod subsystems can never starve HA.
@@ -2171,6 +2187,13 @@ mod tests {
             .collect()
     }
 
+    /// The PQ mTLS bundle every unit with a peer mesh carries.
+    const MESH_BUNDLE_ENV: &[(&str, &str)] = &[
+        ("HANZO_HA_QUASAR_ZAP_TLS_CERT", "/run/hanzo/pq/tls.crt"),
+        ("HANZO_HA_QUASAR_ZAP_TLS_KEY", "/run/hanzo/pq/tls.key"),
+        ("HANZO_HA_QUASAR_ZAP_TLS_CA", "/run/hanzo/pq/ca.crt"),
+    ];
+
     /// The canonical settings the three production units carry, verbatim.
     const LIVE_UNIT_ENV: &[(&str, &str)] = &[
         ("HANZO_HA_ENABLED", "1"),
@@ -2182,7 +2205,39 @@ mod tests {
             "HANZO_HA_ENDPOINT",
             "quasar:///tmp/quasar-kine-data?node-id=b&listen=0.0.0.0:2380&advertise=192.0.2.2:2380&peers=a@192.0.2.1:2380,b@192.0.2.2:2380,c@192.0.2.3:2380&quorum=2&heartbeat-interval=500ms&lease-timeout=15s&rpc-timeout=15s&sync=false",
         ),
+        MESH_BUNDLE_ENV[0],
+        MESH_BUNDLE_ENV[1],
+        MESH_BUNDLE_ENV[2],
     ];
+
+    #[test]
+    fn a_peer_mesh_without_the_pq_bundle_refuses_ha() {
+        // The live units' own settings, less the bundle.
+        let mut env = env_of(LIVE_UNIT_ENV);
+        for (k, _) in MESH_BUNDLE_ENV {
+            env.remove(*k);
+        }
+        let err = HaConfig::from_sources(&Value::Null, &env)
+            .config_error
+            .expect("a peer mesh with no bundle must be refused");
+        assert!(err.contains("peer mesh requires PQ mTLS"), "{err}");
+
+        // One piece short is still short, and the ZAP listener's own flags
+        // (`require_client_cert=false`) do not relax it.
+        env.insert("HANZO_HA_QUASAR_ZAP_TLS_CERT".into(), "/c".into());
+        env.insert("HANZO_HA_QUASAR_ZAP_TLS_KEY".into(), "/k".into());
+        env.insert("HANZO_HA_QUASAR_ZAP_REQUIRE_CLIENT_CERT".into(), "false".into());
+        assert!(HaConfig::from_sources(&Value::Null, &env)
+            .config_error
+            .unwrap()
+            .contains("peer mesh requires PQ mTLS"));
+
+        env.insert("HANZO_HA_QUASAR_ZAP_TLS_CA".into(), "/ca".into());
+        assert_eq!(HaConfig::from_sources(&Value::Null, &env).config_error, None);
+
+        // A node with no peers has no mesh and needs no bundle.
+        assert_eq!(HaConfig::from_sources(&Value::Null, &HashMap::new()).config_error, None);
+    }
 
     #[test]
     fn live_unit_canonical_env_parses_unchanged() {
@@ -2203,6 +2258,9 @@ mod tests {
             ("HANZO_HA_NODE_ID", "b"),
             ("HANZO_HA_PEERS", "a@192.0.2.1:2380,b@192.0.2.2:2380,c@192.0.2.3:2380"),
             ("HANZO_HA_SYNC", "true"),
+            MESH_BUNDLE_ENV[0],
+            MESH_BUNDLE_ENV[1],
+            MESH_BUNDLE_ENV[2],
         ]);
         let cfg = HaConfig::from_sources(&Value::Null, &env);
         assert_eq!(cfg.config_error, None);
@@ -3025,6 +3083,7 @@ mod tests {
                     rpc_timeout: Duration::from_secs(2),
                     sync_writes: false,
                     bft: None,
+                    tls: Default::default(),
                 };
                 let b = QuasarBackend::open(cfg).await.expect("open quasar");
                 Arc::new(b)
@@ -3105,6 +3164,7 @@ mod tests {
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
             bft: None,
+            tls: crate::ha::mtls::fixture::tls(id),
         };
 
         let node_a = Arc::new(
@@ -3206,6 +3266,7 @@ mod tests {
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
             bft: None,
+            tls: Default::default(),
         };
         let quasar = Arc::new(QuasarBackend::open(cfg).await.unwrap());
         let backend: Arc<dyn StorageBackend> = quasar;
@@ -3495,7 +3556,7 @@ mod tests {
             keeper_require_auth: false,
             keeper_tls: KeeperTlsConfig::default(),
             quasar_zap_listen: None,
-            quasar_zap_tls: QuasarZapTlsConfig::default(),
+            quasar_zap_tls: crate::ha::mtls::fixture::tls("rebind-node"),
             quasar_zap_cluster_seed: None,
             quasar_zap_chain_id: HANZO_NETWORK_CHAIN_ID,
             data_dir: dir.path().to_path_buf(),
@@ -3585,6 +3646,7 @@ mod tests {
             rpc_timeout: Duration::from_millis(100),
             sync_writes: false,
             bft: None,
+            tls: crate::ha::mtls::fixture::tls(id),
         };
 
         let backend_a: Arc<dyn StorageBackend> = Arc::new(
@@ -3671,6 +3733,7 @@ mod tests {
                     rpc_timeout: Duration::from_secs(2),
                     sync_writes: false,
                     bft: None,
+                    tls: Default::default(),
                 };
                 let backend = QuasarBackend::open(cfg).await.unwrap();
                 let r1 = backend.create("/offload/k1", b"v1".to_vec(), 0).await.unwrap();
@@ -3712,7 +3775,7 @@ mod tests {
             keeper_require_auth: false,
             keeper_tls: KeeperTlsConfig::default(),
             quasar_zap_listen: None,
-            quasar_zap_tls: QuasarZapTlsConfig::default(),
+            quasar_zap_tls: crate::ha::mtls::fixture::tls("sigterm-cancel-node"),
             quasar_zap_cluster_seed: None,
             quasar_zap_chain_id: HANZO_NETWORK_CHAIN_ID,
             data_dir: d.to_path_buf(),

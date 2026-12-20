@@ -5377,6 +5377,7 @@ dependencies = [
  "rusqlite",
  "rustls 0.23.44",
  "rustls-pki-types",
+ "rustls-webpki 0.103.15",
  "serde",
  "serde_json",
  "serde_yaml",

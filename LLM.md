@@ -283,3 +283,50 @@ A member acknowledges nothing it has not first made durable.
   when its future is dropped.
 - **A batch through `quasar_zap` is not atomic.** Items before a failure are committed; the reply is
   `ok:false` with their results and the `OUTCOME_UNKNOWN` text.
+
+## Peer mesh authentication (`daemon/src/ha/mtls.rs`, `cluster.rs`)
+
+The `:2380` peer mesh (heartbeats, appends, sync, forwarded writes, read index, snapshots, BFT votes
+and commits) runs only over PQ mutual TLS. It is the Quasar ZAP listener's handshake
+(`quasar_zap`): TLS 1.3, ML-KEM-1024 key exchange, ML-DSA-65 certificates from the cluster CA, a client
+certificate required. There is no plaintext path, no flag or env that relaxes it, and no hybrid or
+classical suite.
+
+- **Bundle.** The same `quasar_zap_tls` settings as the ZAP listener: `HANZO_HA_QUASAR_ZAP_TLS_CERT`,
+  `_KEY`, `_CA` (paths, or inline PEM in `hanzod.json`), mounted from Secret `hanzo-pq-zap-tls` (KMS
+  synced). The mesh forces `enabled` and `require_client_cert` whatever
+  `HANZO_HA_QUASAR_ZAP_REQUIRE_CLIENT_CERT` says.
+- **Fail closed.** A node with a mesh (`is_clustered()`: more than one member, or a listen address)
+  and an incomplete or invalid bundle does not start HA. `HaConfig` reports it as `config_error`
+  (so preflight shows it), and `QuasarBackend::open` returns the error before it binds, reads or writes
+  anything: a missing part, a classical key, a certificate that does not chain to the CA, a certificate
+  that does not name this node, a peer id that is not a valid DNS name. A single node with no peers needs
+  no bundle.
+- **Who a peer is.** A certificate proves a key the CA signed. The member id is a DNS name in the
+  certificate SAN (the shape `GeneratePurePQClusterPKI` issues: CN and first SAN are the node id), so
+  each node needs its own certificate, and ids must be DNS names (not all digits). A dialer connects
+  with the peer id it has configured as the server name, so the handshake fails unless that member's
+  certificate names it, whatever address a heartbeat advertised. A listener takes the one configured
+  member the client certificate names; none, or more than one, is refused.
+- **Frames cannot speak for another member.** Heartbeat, append, BFT vote and BFT commit frames carry
+  their sender in the first field (`zap::frame_sender`). The frame loop drops the frame, logs
+  `quasar.spoofed_sender` (rate limited) and closes the connection if it differs from the
+  authenticated member. A heartbeat reply must carry the id of the member dialed, and a BFT vote
+  must come from the validator whose `peer_id` is that member. BFT quorum certificates are verified
+  as before, on top.
+- **Nothing is read before the handshake.** An accepted socket goes through `MeshTls::accept` (10 s,
+  at most 64 in flight) before the first frame read; a failed handshake closes the socket. Session
+  tickets and resumption are off, so every connection authenticates in full. Idle timeouts, the
+  per-peer pool (keyed by member id and address) and the semaphores are unchanged; the pool checks
+  liveness with `peek`, never `read`, since the bytes are TLS records.
+- **Tests.** `mtls::fixture` is the shared cluster CA and per-node bundles; `chaos_tests`, `bft_tests`
+  and `cluster/tests.rs` run over it. `cluster/tests.rs` covers replication over mTLS, a plaintext
+  client, a client from another CA, a classical client, a certificate that names no member, a spoofed
+  sender, a dial answered by the wrong member and a node without a bundle.
+- **Rollout.** Stage the bundle on every member first (Secret, env, cert naming the member). Then upgrade
+  all members in one window: an upgraded member refuses plaintext peers and a member on the old build
+  cannot complete a handshake with it, so a mixed mesh has no quorum until the last member is upgraded.
+  A member upgraded without its bundle does not start HA.
+- **Go side.** No Go component in `hanzoai/ha` dials or serves this mesh. `quasar` (ZAP opcodes
+  0x30-0x38 on each validator's `ZAPAddr`) is a different protocol with its own PQ TLS config;
+  `quasarkeeper` serves the ZooKeeper wire on `:9181`.

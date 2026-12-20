@@ -7,10 +7,12 @@
 use crate::ha::backend::{
     BackendError, BackendStatus, BatchOp, EventBatch, KeyValue, StorageBackend, WatchResult,
 };
+use crate::ha::mtls::MeshTls;
 use crate::ha::quasar_bft::{
     compute_records_digest, decode_quorum_cert, encode_quorum_cert, QuasarBftConfig,
     QuasarBftEngine, MIN_BFT_COMMITTEE,
 };
+use crate::ha::quasar_zap::QuasarZapTlsConfig;
 use crate::ha::hardstate::{self, HardState, MAX_TERM};
 use crate::ha::store::MvccStore;
 use crate::ha::zap::{
@@ -22,7 +24,8 @@ use crate::ha::zap::{
     encode_bft_commit_req, encode_bft_sync_req, encode_bft_sync_resp, encode_bft_vote_req,
     encode_bft_vote_resp, encode_forward_write_req, encode_forward_write_resp, encode_heartbeat,
     encode_position_bytes, encode_read_index_resp, encode_records_bundle, encode_snapshot_payload,
-    encode_sync_req, encode_sync_resp, error_to_code, read_frame_async, write_frame_async,
+    encode_sync_req, encode_sync_resp, error_to_code, frame_sender, read_frame_async,
+    write_frame_async,
     AppendReq, AppendResp, BftCommitReq, BftSyncReq, BftSyncResp, BftVoteReq, BftVoteResp,
     ForwardWriteReq, ForwardWriteResp, HeartbeatMsg, ReadIndexResp, SyncReq, SyncResp, WalRecord,
     ZapFrame, ERR_CODE_NONE, ERR_CODE_NO_LEADER, MSG_APPEND_REQ, MSG_APPEND_RESP,
@@ -39,10 +42,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
-use tokio::io::BufReader;
+use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify, Semaphore};
+use tokio_rustls::client::TlsStream;
 use tokio::task::JoinHandle;
 
 pub const HEALTH_KEY: &str = "/registry/health";
@@ -74,6 +79,10 @@ pub struct QuasarConfig {
     /// When `Some`, enforces `MIN_BFT_COMMITTEE = 4`, BLS `QuorumCert::verify_weighted`,
     /// `PersistMode::SyncAll` before signing, and `PersistMode::SyncData` before commit ack.
     pub bft: Option<QuasarBftConfig>,
+    /// The PQ mTLS bundle (`quasar_zap_tls`). A node that opens the peer mesh, or has
+    /// peers to dial, needs all of it: certificate and key for this node and the cluster
+    /// CA. A bundle that is missing or invalid is an error at `QuasarBackend::open`.
+    pub tls: QuasarZapTlsConfig,
 }
 
 impl QuasarConfig {
@@ -260,6 +269,7 @@ pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
         rpc_timeout,
         sync_writes,
         bft: None,
+        tls: QuasarZapTlsConfig::default(),
     })
 }
 
@@ -303,7 +313,7 @@ async fn bind_reuseaddr_listener(listen_addr: &str) -> io::Result<TcpListener> {
 }
 
 struct PooledConn {
-    stream: BufReader<TcpStream>,
+    stream: BufReader<TlsStream<TcpStream>>,
     last_used: Instant,
 }
 
@@ -329,15 +339,25 @@ fn pooled_conn_is_live(pc: &PooledConn) -> bool {
     if !pc.stream.buffer().is_empty() {
         return false;
     }
-    let mut probe = [0u8; 1];
-    matches!(
-        pc.stream.get_ref().try_read(&mut probe),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock
-    )
+    // Peek, never read: the bytes on the socket are TLS records, and consuming
+    // one would corrupt the session. A close_notify or a FIN shows as data or
+    // end of file; an idle open connection shows as nothing.
+    let tcp = &pc.stream.get_ref().get_ref().0;
+    let mut byte = [0u8; 1];
+    let mut probe = ReadBuf::new(&mut byte);
+    let mut cx = Context::from_waker(Waker::noop());
+    matches!(tcp.poll_peek(&mut cx, &mut probe), Poll::Pending)
+}
+
+fn pool_key(peer: &PeerInfo) -> String {
+    format!("{}@{}", peer.id, peer.addr)
 }
 
 struct ZapTransport {
     rpc_timeout: Duration,
+    /// `None` only on a node that is not clustered: it neither listens nor dials.
+    tls: Option<Arc<MeshTls>>,
+    /// Idle connections, per member and address.
     pools: StdMutex<HashMap<String, Vec<PooledConn>>>,
     req_seq: AtomicU32,
     closed: AtomicBool,
@@ -346,9 +366,10 @@ struct ZapTransport {
 }
 
 impl ZapTransport {
-    fn new(rpc_timeout: Duration) -> Arc<Self> {
+    fn new(rpc_timeout: Duration, tls: Option<Arc<MeshTls>>) -> Arc<Self> {
         Arc::new(Self {
             rpc_timeout,
+            tls,
             pools: StdMutex::new(HashMap::new()),
             req_seq: AtomicU32::new(1),
             closed: AtomicBool::new(false),
@@ -393,7 +414,26 @@ impl ZapTransport {
         Ok(local)
     }
 
-    async fn serve_conn(&self, stream: TcpStream, backend: Arc<QuasarBackend>) {
+    /// Authenticates the peer, then serves its frames. A peer that fails the
+    /// handshake is dropped before a byte of it is read as a frame.
+    async fn serve_conn(&self, tcp: TcpStream, backend: Arc<QuasarBackend>) {
+        let Some(tls) = self.tls.as_ref() else {
+            return;
+        };
+        let (stream, peer) = match tls.accept(tcp).await {
+            Ok(authenticated) => authenticated,
+            Err(_) => return,
+        };
+        self.serve_frames(stream, &peer, backend).await;
+    }
+
+    /// The frame loop, over any stream. `peer` is the member the stream
+    /// authenticated as; a frame that names a different sender ends the
+    /// connection unanswered.
+    async fn serve_frames<S>(&self, stream: S, peer: &str, backend: Arc<QuasarBackend>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let mut br = BufReader::with_capacity(64 * 1024, stream);
         loop {
             if self.closed.load(Ordering::Acquire) {
@@ -405,6 +445,21 @@ impl ZapTransport {
                 Ok(Ok(Some((f, _)))) => f,
                 _ => return,
             };
+            match frame_sender(req.msg_type, &req.payload) {
+                Ok(None) => {}
+                Ok(Some(from)) if from == peer => {}
+                other => {
+                    crate::proc::rate_limited_eprintln(
+                        "quasar.spoofed_sender",
+                        &format!(
+                            "quasar: dropped a frame (type 0x{:02x}) on the connection authenticated as {peer:?}: it names {:?}",
+                            req.msg_type,
+                            other.ok().flatten(),
+                        ),
+                    );
+                    return;
+                }
+            }
             let mut resp = backend.handle_frame(req.clone()).await;
             resp.req_id = req.req_id;
             let write_res = tokio::time::timeout(
@@ -418,9 +473,9 @@ impl ZapTransport {
         }
     }
 
-    fn take_pooled(&self, addr: &str) -> Option<PooledConn> {
+    fn take_pooled(&self, peer: &PeerInfo) -> Option<PooledConn> {
         let mut pools = self.pools.lock().unwrap();
-        let list = pools.get_mut(addr)?;
+        let list = pools.get_mut(&pool_key(peer))?;
         while let Some(pc) = list.pop() {
             if pc.last_used.elapsed() <= MAX_POOL_IDLE && pooled_conn_is_live(&pc) {
                 return Some(pc);
@@ -429,31 +484,38 @@ impl ZapTransport {
         None
     }
 
-    fn put_pooled(&self, addr: &str, mut pc: PooledConn) {
+    fn put_pooled(&self, peer: &PeerInfo, mut pc: PooledConn) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
         pc.last_used = Instant::now();
         let mut pools = self.pools.lock().unwrap();
-        let list = pools.entry(addr.to_string()).or_default();
+        let list = pools.entry(pool_key(peer)).or_default();
         if list.len() < PEER_POOL_SIZE {
             list.push(pc);
         }
     }
 
-    async fn dial(&self, addr: &str, timeout: Duration) -> io::Result<PooledConn> {
-        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => {
-                let _ = s.set_nodelay(true);
-                Ok(PooledConn {
-                    stream: BufReader::with_capacity(64 * 1024, s),
-                    last_used: Instant::now(),
-                })
-            }
+    /// Connects to `peer` and completes the handshake with it: the peer's
+    /// certificate must name `peer.id`.
+    async fn dial(&self, peer: &PeerInfo, timeout: Duration) -> io::Result<PooledConn> {
+        let tls = self.tls.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::PermissionDenied, "quasar: no mTLS bundle to dial with")
+        })?;
+        let connect = async {
+            let tcp = TcpStream::connect(&peer.addr).await?;
+            let _ = tcp.set_nodelay(true);
+            tls.connect(&peer.id, tcp).await
+        };
+        match tokio::time::timeout(timeout, connect).await {
+            Ok(Ok(s)) => Ok(PooledConn {
+                stream: BufReader::with_capacity(64 * 1024, s),
+                last_used: Instant::now(),
+            }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("quasar dial {addr} timed out"),
+                format!("quasar dial {} timed out", peer.addr),
             )),
         }
     }
@@ -463,12 +525,12 @@ impl ZapTransport {
     /// once more on a fresh connection.
     async fn call(
         &self,
-        addr: &str,
+        peer: &PeerInfo,
         msg_type: u8,
         payload: Vec<u8>,
         timeout: Duration,
     ) -> io::Result<ZapFrame> {
-        self.exchange(addr, msg_type, payload, timeout, 2)
+        self.exchange(peer, msg_type, payload, timeout, 2)
             .await
             .map_err(|f| f.err)
     }
@@ -477,17 +539,17 @@ impl ZapTransport {
     /// failure says whether the request may have reached the peer.
     async fn call_once(
         &self,
-        addr: &str,
+        peer: &PeerInfo,
         msg_type: u8,
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<ZapFrame, CallFail> {
-        self.exchange(addr, msg_type, payload, timeout, 1).await
+        self.exchange(peer, msg_type, payload, timeout, 1).await
     }
 
     async fn exchange(
         &self,
-        addr: &str,
+        peer: &PeerInfo,
         msg_type: u8,
         payload: Vec<u8>,
         timeout: Duration,
@@ -512,10 +574,10 @@ impl ZapTransport {
         let mut fate = Fate::NotSent;
         let mut last_err = None;
         for attempt in 0..attempts {
-            let pooled = if attempt == 0 { self.take_pooled(addr) } else { None };
+            let pooled = if attempt == 0 { self.take_pooled(peer) } else { None };
             let mut pc = match pooled {
                 Some(c) => c,
-                None => match self.dial(addr, timeout).await {
+                None => match self.dial(peer, timeout).await {
                     Ok(c) => c,
                     Err(err) => return Err(CallFail { fate, err }),
                 },
@@ -533,7 +595,7 @@ impl ZapTransport {
                 Err(_) => {
                     last_err = Some(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        format!("quasar rpc to {addr} timed out writing"),
+                        format!("quasar rpc to {} timed out writing", peer.addr),
                     ));
                     continue;
                 }
@@ -550,7 +612,7 @@ impl ZapTransport {
                         ));
                         continue;
                     }
-                    self.put_pooled(addr, pc);
+                    self.put_pooled(peer, pc);
                     return Ok(resp);
                 }
                 Ok(Ok(None)) => {
@@ -563,7 +625,7 @@ impl ZapTransport {
                 Err(_) => {
                     last_err = Some(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        format!("quasar rpc to {addr} timed out"),
+                        format!("quasar rpc to {} timed out", peer.addr),
                     ));
                 }
             }
@@ -652,6 +714,15 @@ struct PeerState {
     compact_revision: i64,
 }
 
+impl PeerState {
+    fn peer(&self) -> PeerInfo {
+        PeerInfo {
+            id: self.id.clone(),
+            addr: self.addr.clone(),
+        }
+    }
+}
+
 struct ClusterState {
     term: u64,
     /// The writer this member follows in `term`; empty until it follows one.
@@ -693,6 +764,16 @@ pub struct QuasarBackend {
 
 impl QuasarBackend {
     pub async fn open(mut cfg: QuasarConfig) -> Result<Arc<Self>, BackendError> {
+        // A node with a peer mesh to listen on or dial speaks to it only over PQ mTLS.
+        // A missing or invalid bundle stops the node here, before it binds or writes.
+        let tls = if cfg.is_clustered() {
+            Some(Arc::new(
+                MeshTls::open(&cfg.node_id, &cfg.remote_peers(), &cfg.tls)
+                    .map_err(BackendError::Internal)?,
+            ))
+        } else {
+            None
+        };
         // A member acknowledges a write only after it is on stable storage.
         if cfg.is_clustered() {
             cfg.sync_writes = true;
@@ -763,7 +844,7 @@ impl QuasarBackend {
             },
         );
 
-        let transport = ZapTransport::new(cfg.rpc_timeout);
+        let transport = ZapTransport::new(cfg.rpc_timeout, tls);
         let listen_addr = cfg.listen_addr.clone();
 
         // Placeholder before listener binds if port 0 was requested.
@@ -1311,7 +1392,7 @@ impl QuasarBackend {
 
         if let Some((bp, force_snap)) = best_peer {
             let _ = self
-                .catch_up_from(&bp.addr, bp.revision, force_snap)
+                .catch_up_from(&bp.peer(), bp.revision, force_snap)
                 .await;
         }
     }
@@ -1319,16 +1400,20 @@ impl QuasarBackend {
     async fn probe_one(&self, peer: &PeerInfo, payload: Vec<u8>, timeout: Duration) {
         match self
             .transport
-            .call(&peer.addr, MSG_HEARTBEAT_REQ, payload, timeout)
+            .call(peer, MSG_HEARTBEAT_REQ, payload, timeout)
             .await
         {
             Ok(resp_frame) if resp_frame.msg_type == MSG_HEARTBEAT_RESP => {
                 if let Ok(mut resp) = decode_heartbeat(&resp_frame.payload) {
-                    if resp.addr.is_empty() {
-                        resp.addr = peer.addr.clone();
+                    // The handshake proved who answered; a heartbeat for anyone
+                    // else is not believed.
+                    if resp.node_id == peer.id {
+                        if resp.addr.is_empty() {
+                            resp.addr = peer.addr.clone();
+                        }
+                        self.ingest_heartbeat(resp).await;
+                        return;
                     }
-                    self.ingest_heartbeat(resp).await;
-                    return;
                 }
             }
             _ => {}
@@ -1336,21 +1421,21 @@ impl QuasarBackend {
         self.mark_peer_failed(&peer.id);
     }
 
-    /// Pulls what this node lacks from `peer_addr`. The exchange with the peer
+    /// Pulls what this node lacks from `peer`. The exchange with the peer
     /// holds no lock that incoming appends need: only the apply step takes
     /// `sync_mu`, so a peer that stops answering stalls this pull and nothing
     /// else.
     async fn catch_up_from(
         &self,
-        peer_addr: &str,
+        peer: &PeerInfo,
         min_rev: i64,
         force_snapshot: bool,
     ) -> Result<(), BackendError> {
-        if peer_addr.is_empty() {
+        if peer.addr.is_empty() {
             return Ok(());
         }
         if let Some(ref bft) = self.bft {
-            return self.catch_up_bft_from(bft, peer_addr, min_rev).await;
+            return self.catch_up_bft_from(bft, peer, min_rev).await;
         }
         let _pull = self.pull_mu.lock().await;
         let (_, local_rev, _, local_compact) = self.store.meta();
@@ -1358,7 +1443,7 @@ impl QuasarBackend {
             return Ok(());
         }
 
-        let resp = self.sync_rpc(peer_addr, local_rev, force_snapshot).await?;
+        let resp = self.sync_rpc(peer, local_rev, force_snapshot).await?;
         if resp.term > 0 {
             let mut st = self.state.write().unwrap();
             self.learn_locked(&mut st, resp.term);
@@ -1381,7 +1466,7 @@ impl QuasarBackend {
             if let Err(commit_err) = committed {
                 // The entries do not extend this log: ask for the peer's
                 // snapshot instead.
-                let snap_resp = match self.sync_rpc(peer_addr, local_rev, true).await {
+                let snap_resp = match self.sync_rpc(peer, local_rev, true).await {
                     Ok(r) => r,
                     Err(_) => return Err(commit_err),
                 };
@@ -1417,14 +1502,14 @@ impl QuasarBackend {
 
     async fn sync_rpc(
         &self,
-        peer_addr: &str,
+        peer: &PeerInfo,
         from_rev: i64,
         force_snapshot: bool,
     ) -> Result<SyncResp, BackendError> {
         let resp_frame = self
             .transport
             .call(
-                peer_addr,
+                peer,
                 MSG_SYNC_REQ,
                 encode_sync_req(&SyncReq {
                     from_rev,
@@ -1493,7 +1578,7 @@ impl QuasarBackend {
         }
 
         if let Some((bp, force_snap)) = best_peer {
-            self.catch_up_from(&bp.addr, bp.revision, force_snap).await?;
+            self.catch_up_from(&bp.peer(), bp.revision, force_snap).await?;
         }
 
         // Every term this node writes under is on disk before an append
@@ -1506,7 +1591,7 @@ impl QuasarBackend {
     async fn catch_up_bft_from(
         &self,
         bft: &Arc<QuasarBftEngine>,
-        peer_addr: &str,
+        peer: &PeerInfo,
         min_rev: i64,
     ) -> Result<(), BackendError> {
         let _pull = self.pull_mu.lock().await;
@@ -1518,7 +1603,7 @@ impl QuasarBackend {
         let resp_frame = self
             .transport
             .call(
-                peer_addr,
+                peer,
                 MSG_BFT_SYNC_REQ,
                 encode_bft_sync_req(&BftSyncReq { from_height }),
                 self.cfg.rpc_timeout,
@@ -1727,7 +1812,7 @@ impl QuasarBackend {
                     let timeout = this.cfg.rpc_timeout.min(Duration::from_secs(2));
                     let ok = matches!(
                         this.transport
-                            .call(&peer.addr, MSG_BFT_COMMIT_REQ, pl, timeout)
+                            .call(&peer, MSG_BFT_COMMIT_REQ, pl, timeout)
                             .await,
                         Ok(f) if f.msg_type == MSG_BFT_COMMIT_RESP
                             && decode_append_resp(&f.payload).is_ok_and(|r| r.ok)
@@ -1764,7 +1849,7 @@ impl QuasarBackend {
     ) -> Result<SignedVote, (bool, u64)> {
         let resp_frame = match self
             .transport
-            .call(&peer.addr, MSG_BFT_VOTE_REQ, payload, timeout)
+            .call(peer, MSG_BFT_VOTE_REQ, payload, timeout)
             .await
         {
             Ok(f) if f.msg_type == MSG_BFT_VOTE_RESP => f,
@@ -1784,7 +1869,20 @@ impl QuasarBackend {
         if !resp.ok {
             return Err((false, 0));
         }
-        SignedVote::decode(&resp.vote_bytes).map_err(|_| (false, 0))
+        let vote = SignedVote::decode(&resp.vote_bytes).map_err(|_| (false, 0))?;
+        // The vote on this connection is the dialed member's own; a vote from
+        // another validator is not counted as this peer's.
+        let own = self.bft.as_ref().and_then(|bft| {
+            bft.config()
+                .validators
+                .iter()
+                .find(|v| v.peer_id == peer.id)
+                .map(|v| v.node_id)
+        });
+        if own != Some(vote.node) {
+            return Err((false, 0));
+        }
+        Ok(vote)
     }
 
     async fn replicate_cft_records(
@@ -1884,7 +1982,7 @@ impl QuasarBackend {
         };
         let resp = match self
             .transport
-            .exchange(&peer.addr, MSG_APPEND_REQ, encode_append_req(&req), timeout, 2)
+            .exchange(peer, MSG_APPEND_REQ, encode_append_req(&req), timeout, 2)
             .await
         {
             Ok(f) if f.msg_type == MSG_APPEND_RESP => match decode_append_resp(&f.payload) {
@@ -1926,7 +2024,7 @@ impl QuasarBackend {
             };
             let snap_resp = match self
                 .transport
-                .call(&peer.addr, MSG_SNAPSHOT, encode_snapshot_payload(&snap), timeout)
+                .call(peer, MSG_SNAPSHOT, encode_snapshot_payload(&snap), timeout)
                 .await
             {
                 Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
@@ -1956,7 +2054,7 @@ impl QuasarBackend {
         };
         match self
             .transport
-            .exchange(&peer.addr, MSG_APPEND_REQ, encode_append_req(&retry_req), timeout, 1)
+            .exchange(peer, MSG_APPEND_REQ, encode_append_req(&retry_req), timeout, 1)
             .await
         {
             Ok(f) if f.msg_type == MSG_APPEND_RESP => match decode_append_resp(&f.payload) {
@@ -1994,21 +2092,21 @@ impl QuasarBackend {
         }
         let timeout = self.cfg.rpc_timeout.min(Duration::from_secs(2));
         for _ in 0..4 {
-            let (tx, mut rx) = mpsc::channel::<Option<(String, i64, u64)>>(remotes.len());
+            let (tx, mut rx) = mpsc::channel::<Option<(PeerInfo, i64, u64)>>(remotes.len());
             for peer in remotes.iter().cloned() {
                 let this = Arc::clone(self);
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let r = this
                         .transport
-                        .call(&peer.addr, MSG_READ_INDEX_REQ, Vec::new(), timeout)
+                        .call(&peer, MSG_READ_INDEX_REQ, Vec::new(), timeout)
                         .await;
                     let ans = match r {
                         Ok(f) if f.msg_type == MSG_READ_INDEX_RESP => {
                             decode_read_index_resp(&f.payload)
                                 .ok()
                                 .filter(|resp| resp.ok)
-                                .map(|resp| (peer.addr.clone(), resp.revision, resp.term))
+                                .map(|resp| (peer.clone(), resp.revision, resp.term))
                         }
                         _ => None,
                     };
@@ -2017,14 +2115,14 @@ impl QuasarBackend {
             }
             drop(tx);
             let mut acks = 0usize;
-            let mut best: Option<(String, i64)> = None;
+            let mut best: Option<(PeerInfo, i64)> = None;
             let mut max_term = 0u64;
             while let Some(ans) = rx.recv().await {
-                if let Some((addr, rev, term)) = ans {
+                if let Some((peer, rev, term)) = ans {
                     acks += 1;
                     max_term = max_term.max(term);
                     if best.as_ref().is_none_or(|(_, r)| rev > *r) {
-                        best = Some((addr, rev));
+                        best = Some((peer, rev));
                     }
                     if acks >= needed {
                         break;
@@ -2045,9 +2143,9 @@ impl QuasarBackend {
                         let _ = self.persist_bft_term_if_needed(max_term).await;
                     }
                 }
-                if let Some((addr, rev)) = best {
+                if let Some((peer, rev)) = best {
                     if rev > self.store.current_revision() {
-                        self.catch_up_from(&addr, rev, false).await?;
+                        self.catch_up_from(&peer, rev, false).await?;
                     }
                 }
                 return Ok(());
@@ -2066,7 +2164,11 @@ impl QuasarBackend {
         if !has_quorum || writer_id == self.cfg.node_id || writer_addr.is_empty() {
             return Ok(());
         }
-        self.catch_up_from(&writer_addr, min_rev, false).await
+        let writer = PeerInfo {
+            id: writer_id,
+            addr: writer_addr,
+        };
+        self.catch_up_from(&writer, min_rev, false).await
     }
 
     /// Hands a client write to the writer, once. `Ok(None)` means the write
@@ -2076,13 +2178,18 @@ impl QuasarBackend {
     /// sending it again would apply it twice.
     async fn forward_write(
         &self,
+        writer_id: &str,
         writer_addr: &str,
         req: ForwardWriteReq,
     ) -> Result<Option<ForwardWriteResp>, BackendError> {
+        let writer = PeerInfo {
+            id: writer_id.to_string(),
+            addr: writer_addr.to_string(),
+        };
         let frame = match self
             .transport
             .call_once(
-                writer_addr,
+                &writer,
                 MSG_FORWARD_WRITE_REQ,
                 encode_forward_write_req(&req),
                 self.cfg.rpc_timeout,
@@ -2112,7 +2219,7 @@ impl QuasarBackend {
             return Ok(None);
         }
         if resp.err_code == ERR_CODE_NONE && resp.rev > self.store.current_revision() {
-            let _ = self.catch_up_from(writer_addr, resp.rev, false).await;
+            let _ = self.catch_up_from(&writer, resp.rev, false).await;
         }
         Ok(Some(resp))
     }
@@ -2173,6 +2280,7 @@ impl QuasarBackend {
                 }
                 match self
                     .forward_write(
+                        &writer_id,
                         &writer_addr,
                         ForwardWriteReq {
                             op: WRITE_OP_CREATE,
@@ -2269,6 +2377,7 @@ impl QuasarBackend {
                 }
                 match self
                     .forward_write(
+                        &writer_id,
                         &writer_addr,
                         ForwardWriteReq {
                             op: WRITE_OP_UPDATE,
@@ -2365,6 +2474,7 @@ impl QuasarBackend {
                 }
                 match self
                     .forward_write(
+                        &writer_id,
                         &writer_addr,
                         ForwardWriteReq {
                             op: WRITE_OP_DELETE,
@@ -2454,6 +2564,7 @@ impl QuasarBackend {
                 }
                 match self
                     .forward_write(
+                        &writer_id,
                         &writer_addr,
                         ForwardWriteReq {
                             op: WRITE_OP_COMPACT,
@@ -2545,6 +2656,7 @@ impl QuasarBackend {
                 }
                 match self
                     .forward_write(
+                        &writer_id,
                         &writer_addr,
                         ForwardWriteReq {
                             op: WRITE_OP_BATCH,

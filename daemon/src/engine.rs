@@ -4053,6 +4053,7 @@ mod tests {
                 rpc_timeout: Duration::from_secs(2),
                 sync_writes: false,
                 bft: None,
+                tls: Default::default(),
             })
             .await
             .unwrap(),

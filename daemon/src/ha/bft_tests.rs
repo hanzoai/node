@@ -11,6 +11,7 @@
 
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, PeerInfo, QuasarBackend, QuasarConfig};
+use crate::ha::mtls::fixture;
 use crate::ha::keeper_adapter::{
     Acl, CreateMode, KeeperAdapter, KeeperError, KeeperOp, KeeperOpResult, ManifestPartCommitment,
     WatchEventType,
@@ -91,6 +92,7 @@ fn make_bft_cluster_configs(
                 local_secret_key: kps[i].secret_key,
                 validators: validators.clone(),
             }),
+            tls: crate::ha::mtls::fixture::tls(name),
         })
         .collect()
 }
@@ -164,6 +166,7 @@ async fn min_bft_committee_four_enforced_and_under_four_fails_closed() {
             rpc_timeout: Duration::from_secs(1),
             sync_writes: false,
             bft: Some(cfg),
+            tls: crate::ha::mtls::fixture::tls(&names[0]),
         };
         assert!(
             QuasarBackend::open(qcfg).await.is_err(),
@@ -713,16 +716,15 @@ async fn four_voter_bft_cluster_quorum_loss_uncertified_append_and_crash_recover
     assert!(cert1.voter_count() >= 3);
 
     // 2. Uncertified AppendReq / Snapshot RPC directly against a BFT peer MUST fail closed.
-    let raw_stream = tokio::net::TcpStream::connect(&addrs[1]).await.unwrap();
-    drop(raw_stream);
     {
-        let mut s = tokio::net::TcpStream::connect(&addrs[1]).await.unwrap();
+        // A member with a valid certificate, speaking for itself.
+        let mut s = fixture::dial(&addrs[1], "n1", "n0").await;
         let frame = crate::ha::zap::ZapFrame {
             msg_type: MSG_APPEND_REQ,
             flags: 0,
             req_id: 99,
             payload: encode_append_req(&AppendReq {
-                writer_id: "rogue".into(),
+                writer_id: "n0".into(),
                 term: 999,
                 prev_rev: rev1,
                 prev_term: 1,
@@ -894,7 +896,7 @@ async fn asymmetric_partition_fences_stale_writer_and_prevents_split_brain() {
             records: vec![stale_rec],
         }),
     };
-    let mut s = tokio::net::TcpStream::connect(&addrs[1]).await.unwrap();
+    let mut s = fixture::dial(&addrs[1], "n1", "n0").await;
     crate::ha::zap::write_frame_async(&mut s, &stale_vote_req)
         .await
         .unwrap();

@@ -103,6 +103,8 @@ pub async fn write_frame_async<W: AsyncWrite + Unpin>(
 ) -> io::Result<usize> {
     let buf = encode_frame(f)?;
     w.write_all(&buf).await?;
+    // A TLS stream holds back encrypted bytes until it is flushed.
+    w.flush().await?;
     Ok(buf.len())
 }
 
@@ -508,6 +510,18 @@ pub fn decode_snapshot_payload(payload: &[u8]) -> io::Result<SnapshotData> {
 }
 
 // ── Peer RPC Payloads ────────────────────────────────────────────────────────
+
+/// The member a peer RPC says it comes from: the first field of a heartbeat,
+/// an append, a BFT vote request and a BFT commit. `None` for the frames that
+/// name no sender.
+pub fn frame_sender(msg_type: u8, payload: &[u8]) -> io::Result<Option<String>> {
+    match msg_type {
+        MSG_HEARTBEAT_REQ | MSG_APPEND_REQ | MSG_BFT_VOTE_REQ | MSG_BFT_COMMIT_REQ => {
+            BinReader::new(payload).str().map(Some)
+        }
+        _ => Ok(None),
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct HeartbeatMsg {

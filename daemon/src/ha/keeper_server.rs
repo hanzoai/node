@@ -2413,6 +2413,7 @@ mod tests {
                 local_secret_key: kps[i].secret_key,
                 validators: validators.clone(),
             }),
+            tls: crate::ha::mtls::fixture::tls(names[i]),
         };
 
         let mut backends = Vec::new();

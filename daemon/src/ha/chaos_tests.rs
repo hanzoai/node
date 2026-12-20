@@ -25,6 +25,7 @@
 
 use crate::ha::backend::{BatchOp, StorageBackend};
 use crate::ha::cluster::{PeerInfo, QuasarBackend, QuasarConfig};
+use crate::ha::mtls::fixture;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -43,7 +44,9 @@ const DROP_REPLY: u8 = 3;
 /// One directed link. Cutting it kills live connections and decides what new
 /// dials meet: an immediate close (REJECT), silence until the dialer gives
 /// up (BLACKHOLE), or requests that arrive while every reply is swallowed
-/// (DROP_REPLY).
+/// (DROP_REPLY). The mesh is mutual TLS, so a link passes bytes it cannot read;
+/// DROP_REPLY alone ends TLS on both legs, as the member that dials and the member
+/// dialed, so the handshake completes and the replies are swallowed after it.
 struct Link {
     addr: SocketAddr,
     mode: Arc<AtomicU8>,
@@ -51,7 +54,8 @@ struct Link {
 }
 
 impl Link {
-    async fn open(target: String) -> Link {
+    async fn open(from: &str, to: &str, target: String) -> Link {
+        let (from, to) = (from.to_string(), to.to_string());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mode = Arc::new(AtomicU8::new(PASS));
@@ -64,6 +68,7 @@ impl Link {
                 };
                 let m = Arc::clone(&m);
                 let target = target.clone();
+                let (from, to) = (from.clone(), to.clone());
                 let mut rx = rx.clone();
                 rx.borrow_and_update();
                 tokio::spawn(async move {
@@ -74,11 +79,16 @@ impl Link {
                             return;
                         }
                         DROP_REPLY => {
-                            let Ok(outbound) = TcpStream::connect(&target).await else {
+                            let Ok(inbound) = fixture::acceptor(&to).accept(inbound).await else {
                                 return;
                             };
-                            let (mut from_peer, mut to_peer) = outbound.into_split();
-                            let (mut from_dialer, _to_dialer) = inbound.into_split();
+                            let Ok(outbound) =
+                                fixture::dial_with(&target, &to, &fixture::tls(&from)).await
+                            else {
+                                return;
+                            };
+                            let (mut from_peer, mut to_peer) = tokio::io::split(outbound);
+                            let (mut from_dialer, _to_dialer) = tokio::io::split(inbound);
                             let mut discard = tokio::io::sink();
                             tokio::select! {
                                 _ = tokio::io::copy(&mut from_dialer, &mut to_peer) => {}
@@ -140,7 +150,7 @@ impl Cluster {
                 row.push(if i == j {
                     None
                 } else {
-                    Some(Link::open(listen[j].clone()).await)
+                    Some(Link::open(&ids[i], &ids[j], listen[j].clone()).await)
                 });
             }
             links.push(row);
@@ -184,6 +194,7 @@ impl Cluster {
             rpc_timeout: Duration::ZERO,
             sync_writes: true,
             bft: None,
+            tls: fixture::tls(&self.ids[i]),
         };
         timing(&mut cfg);
         cfg

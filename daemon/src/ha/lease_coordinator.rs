@@ -2051,6 +2051,7 @@ mod tests {
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
             bft: None,
+            tls: Default::default(),
         };
         Arc::new(QuasarBackend::open(qcfg).await.unwrap())
     }
@@ -2610,6 +2611,7 @@ mod tests {
                 rpc_timeout: Duration::from_millis(800),
                 sync_writes: false,
                 bft: None,
+                tls: crate::ha::mtls::fixture::tls(ids[i]),
             };
             nodes.push(Arc::new(QuasarBackend::open(cfg).await.unwrap()));
         }
@@ -2673,6 +2675,7 @@ mod tests {
             rpc_timeout: Duration::from_millis(800),
             sync_writes: true,
             bft: None,
+            tls: crate::ha::mtls::fixture::tls(ids[i]),
         };
 
         let mut nodes = Vec::new();
@@ -2762,6 +2765,7 @@ mod tests {
             rpc_timeout: Duration::from_secs(2),
             sync_writes: true,
             bft: None,
+            tls: Default::default(),
         };
 
         let expected_rev: i64;
@@ -2846,6 +2850,7 @@ mod tests {
             rpc_timeout: Duration::from_secs(2),
             sync_writes: true,
             bft: None,
+            tls: Default::default(),
         }
     }
 

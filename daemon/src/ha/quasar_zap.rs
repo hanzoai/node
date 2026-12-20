@@ -812,7 +812,7 @@ pub fn build_pure_pq_crypto_provider() -> Arc<CryptoProvider> {
     })
 }
 
-fn load_pem_bytes(
+pub(crate) fn load_pem_bytes(
     inline: &Option<String>,
     path: &Option<PathBuf>,
     label: &str,
@@ -828,7 +828,7 @@ fn load_pem_bytes(
     std::fs::read(p).map_err(|e| format!("quasar-zap TLS: read {label} {}: {e}", p.display()))
 }
 
-fn parse_certs_from_pem(pem_bytes: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+pub(crate) fn parse_certs_from_pem(pem_bytes: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, String> {
     let mut out = Vec::new();
     for item in CertificateDer::pem_slice_iter(pem_bytes) {
         let cert = item.map_err(|e| format!("quasar-zap TLS: parse {label} cert: {e}"))?;
@@ -866,6 +866,11 @@ fn verify_local_key_is_mldsa(provider: &CryptoProvider, key: &PrivateKeyDer<'_>)
 
 /// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65/87/44`).
 pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcceptor, String> {
+    build_pure_pq_server_config(cfg).map(|c| TlsAcceptor::from(Arc::new(c)))
+}
+
+/// The `ServerConfig` behind `build_pure_pq_server_acceptor`.
+pub(crate) fn build_pure_pq_server_config(cfg: &QuasarZapTlsConfig) -> Result<ServerConfig, String> {
     let provider = build_pure_pq_crypto_provider();
     let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "server certificate")?;
     let key_bytes = load_pem_bytes(&cfg.key_pem, &cfg.key_path, "server private key")?;
@@ -901,7 +906,7 @@ pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcce
             .map_err(|e| format!("quasar-zap TLS: server cert/key rejected: {e}"))?
     };
 
-    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+    Ok(server_cfg)
 }
 
 /// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsConnector` (used by tests & internal clients).
@@ -909,6 +914,13 @@ pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcce
 pub fn build_pure_pq_client_connector(
     cfg: &QuasarZapTlsConfig,
 ) -> Result<tokio_rustls::TlsConnector, String> {
+    build_pure_pq_client_config(cfg).map(|c| tokio_rustls::TlsConnector::from(Arc::new(c)))
+}
+
+/// The `ClientConfig` behind `build_pure_pq_client_connector`.
+pub(crate) fn build_pure_pq_client_config(
+    cfg: &QuasarZapTlsConfig,
+) -> Result<rustls::ClientConfig, String> {
     let provider = build_pure_pq_crypto_provider();
     let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "CA bundle")?;
     let ca_certs = parse_certs_from_pem(&ca_bytes, "CA")?;
@@ -937,10 +949,10 @@ pub fn build_pure_pq_client_connector(
         builder.with_no_client_auth()
     };
 
-    Ok(tokio_rustls::TlsConnector::from(Arc::new(client_cfg)))
+    Ok(client_cfg)
 }
 
-fn verify_negotiated_server_tls(
+pub(crate) fn verify_negotiated_server_tls(
     conn: &rustls::ServerConnection,
     cfg: &QuasarZapTlsConfig,
 ) -> Result<(), String> {
@@ -2790,7 +2802,7 @@ async fn execute_single_read(
 // ── Comprehensive Unit & Integration Tests ──────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ha::backend::StorageBackend;
     use crate::ha::cluster::{PeerInfo, QuasarBackend, QuasarConfig};
@@ -2899,7 +2911,7 @@ mod tests {
         out
     }
 
-    fn mldsa65_pkcs8_pem(seed: &[u8; 32]) -> String {
+    pub(crate) fn mldsa65_pkcs8_pem(seed: &[u8; 32]) -> String {
         // RFC 9881 ML-DSA PrivateKey seed choice: [0] IMPLICIT OCTET STRING (32 bytes)
         // wrapped in OneAsymmetricKey PrivateKeyInfo OCTET STRING.
         let seed_choice = der_tlv(0x80, seed);
@@ -2911,7 +2923,7 @@ mod tests {
         pem_encode("PRIVATE KEY", &pkcs8)
     }
 
-    fn mldsa65_x509_pem(
+    pub(crate) fn mldsa65_x509_pem(
         serial: u64,
         issuer_cn: &str,
         subject_cn: &str,
@@ -3258,6 +3270,7 @@ mod tests {
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
             bft: None,
+            tls: Default::default(),
         };
         let qb = QuasarBackend::open(qcfg).await.unwrap();
         let backend: Arc<dyn StorageBackend> = Arc::new(qb);
@@ -3899,6 +3912,7 @@ mod tests {
                 rpc_timeout: Duration::from_secs(2),
                 sync_writes: false,
                 bft: None,
+                tls: crate::ha::mtls::fixture::tls(&peers[i].id),
             };
             let qb = QuasarBackend::open(qcfg).await.unwrap();
             let backend: Arc<dyn StorageBackend> = Arc::new(qb);
