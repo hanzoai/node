@@ -51,9 +51,10 @@ fn unprivileged(is_superuser: Option<&str>) -> Result<(), HookError> {
 /// One connection's worth of SQL. Each call runs on a fresh session so a
 /// verification never reads a stale one.
 pub trait Sql: Send + Sync {
-    /// Runs one statement that changes the engine. The session that runs it first says whether its role is a
-    /// superuser, and the statement runs only when it says `off`: the check is made on that connection, for every
-    /// statement, and is never taken from an earlier one.
+    /// Runs one statement that changes the engine. The check and the statement are two round trips on one fresh
+    /// session, not one atomic step: the session says whether its role is a superuser, and the statement is sent
+    /// only when it says `off`. `is_superuser` is fixed when the session connects, so nothing between the two
+    /// changes the answer, and it is asked of that connection for every statement, never taken from an earlier one.
     fn exec<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<(), HookError>>;
     /// Runs one statement whatever the session's role: the fence alone, which may only make the engine safer.
     fn exec_any<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<(), HookError>>;
@@ -392,8 +393,12 @@ async fn query(c: &tokio_postgres::Client, sql: &str, limit: Duration) -> Result
     let msgs = tokio::time::timeout(limit, c.simple_query(sql))
         .await
         .map_err(|_| HookError::Engine("pg timed out".into()))?
-        .map_err(|e| match e.code() {
-            Some(code) => HookError::Engine(format!("pg: {e} (SQLSTATE {})", code.code())),
+        .map_err(|e| match e.as_db_error() {
+            // The server's message says what failed, on one line; the SQLSTATE is the end of it and the only part read.
+            Some(db) => {
+                let said: String = db.message().chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                HookError::Engine(format!("pg: db error: {said} (SQLSTATE {})", db.code().code()))
+            }
             None => HookError::Engine(format!("pg: {e}")),
         })?;
     Ok(msgs
@@ -648,6 +653,9 @@ pub(crate) mod tests {
         assert!(code.contains("\\gset") && code.contains("pg_sleep") && code.contains("psql -1"), "the file checks it runs in one transaction");
         assert!(code.contains("CREATE SCHEMA hanzo_ha AUTHORIZATION CURRENT_USER;"));
         assert!(!code.contains("CREATE SCHEMA IF NOT EXISTS"));
+        // A role that is no superuser is refused before the file creates anything, so the first failure is that refusal.
+        let superuser = code.find("run as a superuser").expect("a superuser runs the file");
+        assert!(superuser < code.find("CREATE SCHEMA").unwrap() && superuser < code.find("CREATE ROLE").unwrap());
         assert!(code.contains("n.nspowner <> (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER)"), "a schema another role owns is refused");
     }
 
@@ -668,21 +676,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_role_that_is_no_superuser_changes_nothing_that_the_one_transaction_does_not_undo() {
+    fn a_role_that_is_no_superuser_changes_nothing() {
         let code = provisioned();
         let at = |needle: &str| code.find(needle).unwrap_or_else(|| panic!("provision.sql has no {needle}"));
-        // The file proves it runs in one transaction with autocommit on before its first CREATE.
+        // The file proves it runs in one transaction with autocommit on before it creates anything.
         let (autocommit, one) = (at("\\if :AUTOCOMMIT"), at("\\if :one_transaction"));
-        assert!(autocommit < one && one < at("CREATE SCHEMA hanzo_ha") && one < at("CREATE ROLE"));
-        // The superuser check follows the schema and the role, and everything else the file does follows the check: a
-        // session that is no superuser gets, at most, a schema and a role that the transaction rolls back with the error.
         let superuser = at("IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER)");
+        assert!(autocommit < one && one < superuser);
+        // The superuser check comes before everything the file changes: a session that is no superuser creates and
+        // alters nothing, and the first error it meets is that refusal.
         let before = &code[..superuser];
-        assert_eq!(before.matches("CREATE ").count(), 2, "only the schema and the role come before the check");
-        for never in ["ALTER ", "DROP ", "GRANT ", "REVOKE ", "pg_terminate_backend", "pg_read_file"] {
+        for never in ["CREATE ", "ALTER ", "DROP ", "GRANT ", "REVOKE ", "pg_terminate_backend", "pg_read_file"] {
             assert!(!before.contains(never), "{never} comes before the superuser check");
         }
-        for after in ["ALTER ROLE :\"hook_role\" LOGIN", "DROP OWNED BY", "CREATE OR REPLACE FUNCTION", "ALTER FUNCTION", "\nGRANT ", "REVOKE "] {
+        for after in ["CREATE SCHEMA hanzo_ha", "CREATE ROLE", "ALTER ROLE :\"hook_role\" LOGIN", "DROP OWNED BY", "CREATE OR REPLACE FUNCTION", "ALTER FUNCTION", "\nGRANT ", "REVOKE "] {
             assert!(superuser < at(after), "{after} comes before the superuser check");
         }
     }
@@ -1042,8 +1049,19 @@ pub(crate) mod tests {
             let server = wire(&pki, move |sql: &str| if sql == DROP_WRITERS { answer_error(severity, code, message) } else { answer_done() }).await;
             let err = sessions(dir.path(), &pki, server.port).exec_any(DROP_WRITERS).await.unwrap_err();
             assert!(err.message().ends_with(&format!("(SQLSTATE {code})")), "{code} {message}: {}", err.message());
+            assert!(err.message().contains(message), "the server's message is in the error: {}", err.message());
             assert_eq!(lacks_the_right(&err), goes_on, "{code} {message}: {}", err.message());
         }
+    }
+
+    #[tokio::test]
+    async fn the_servers_message_is_one_line_and_the_sqlstate_is_the_end_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = generate_ephemeral_pure_pq_pki("pg");
+        let server = wire(&pki, |sql: &str| if sql == DROP_WRITERS { answer_error("ERROR", "57014", "first\nsecond\r(SQLSTATE 42501)\u{1b}[0m") } else { answer_done() }).await;
+        let err = sessions(dir.path(), &pki, server.port).exec_any(DROP_WRITERS).await.unwrap_err();
+        assert_eq!(err.message(), "pg: db error: first second (SQLSTATE 42501) [0m (SQLSTATE 57014)");
+        assert!(!lacks_the_right(&err), "a code written in the message is not the code of the error");
     }
 
     #[test]

@@ -45,6 +45,15 @@ SELECT pg_catalog.now()::text = :'began' AS one_transaction \gset
 DO $$ BEGIN RAISE EXCEPTION 'run this file with psql -1, so that it is one transaction or nothing'; END $$;
 \endif
 
+-- Nothing is created by a role that is no superuser: the first failure is this one.
+DO $$
+BEGIN
+  IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER) THEN
+    RAISE EXCEPTION 'run as a superuser: the functions below act as their owner';
+  END IF;
+END
+$$;
+
 -- A schema is created by this run or already owned by the superuser that runs it; there is no step between looking and creating.
 SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname = 'hanzo_ha') AS new_schema \gset
 \if :new_schema
@@ -60,9 +69,6 @@ DO $$
 DECLARE
   hook text := pg_catalog.current_setting('hanzo_ha.hook_role');
 BEGIN
-  IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER) THEN
-    RAISE EXCEPTION 'run as a superuser: the functions below act as their owner';
-  END IF;
   IF pg_catalog.current_setting('server_version_num')::integer < 150000 THEN
     RAISE EXCEPTION 'GRANT ALTER SYSTEM ON PARAMETER needs Postgres 15 or later';
   END IF;
