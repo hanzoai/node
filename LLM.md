@@ -403,3 +403,40 @@ Result: `{v:1, eval, arm, shard, samples:[{item, completion, finish, usage, wall
 `served_identity` is the reply's own value, verbatim, valid only as gen's `identity.rs` defines it (`engine` for an
 engine route, `provider` for a provider route); a reply without one is an error sample with an empty completion. The
 worker never grades, sees no gold and writes no job-level identity. A shard's items run in order, each bounded at 900 s.
+
+## Quorum member durability (`daemon/src/ha/cluster.rs`, `hardstate.rs`)
+
+A member acknowledges nothing it has not first made durable.
+
+- **Term and vote.** `quasar.state` in the data dir holds the highest term the member has joined and the
+  writer it follows in that term (magic, term, vote, CRC32). `hardstate::save` writes a temporary file,
+  fsyncs it, renames it over the old one and fsyncs the directory. `follow` (appends, pushed snapshots,
+  BFT votes and certified commits) and `claim_term` (a writer's own term) write it before the term or the
+  vote is visible and before any reply leaves. A write that fails is refused and changes nothing. Both
+  run under `promise_mu`, so read, decide, write and install are one step.
+- **The vote moves at an equal term.** Terms are partitioned by member (`next_term`), so two writers never
+  share one; a replica that kept the vote of the writer that lost would refuse the writer that won. What
+  keeps two writers from both committing a revision is the replica's log (`conflicts_with_log`) and the
+  `inflight` claim, not the vote.
+- **A term heard is a hint, a term followed is a promise.** Heartbeat and reply terms raise the in-memory
+  term (`learn_locked`) and are not written. A peer term more than `MAX_TERM_STEP` above the member's own
+  is neither followed, learned nor counted toward the next claim.
+- **Start.** The file is read back. No file (a data dir from before terms were persisted) means the term is
+  the highest the store has seen (store term, last entry term, BFT persisted term) with no vote; the file
+  is written then. A file behind the log yields to the log and drops the vote. A file that does not
+  verify stops the member opening; it is never read as an older state.
+- **Snapshots never lower a member.** `MvccStore::install_snapshot` refuses, under the commit lock, a
+  snapshot below its own revision (`Ok(false)`); pushed and pulled snapshots both go through it.
+- **Clustered members always fsync** (`sync_writes` is forced on when `is_clustered()`).
+- **A write is sent once.** `ZapTransport::call` repeats idempotent frames (heartbeat, append, sync,
+  read index). A forwarded client write uses `call_once`: a request that never left the node is retried by
+  the caller; one that was written is `BackendError::OutcomeUnknown` ("quasar: commit outcome unknown",
+  wire code 6, `ZCONNECTIONLOSS` for keeper clients). The writer returns `NoLeader` only when no replica
+  applied the records; once any replica answered or may have applied them, and after a quorum when the
+  local commit fails, it returns `OutcomeUnknown`. Callers treat it as neither applied nor rejected.
+- **No lock across a peer.** `sync_mu` guards applying to the store and is never held over a call to
+  another node; pulls coalesce on `pull_mu`. A silent peer stalls its own pull and nothing else.
+- **`inflight` is a guard** (`InflightClaim`): it clears when the write ends however it ends, including
+  when its future is dropped.
+- **A batch through `quasar_zap` is not atomic.** Items before a failure are committed; the reply is
+  `ok:false` with their results and the `OUTCOME_UNKNOWN` text.
