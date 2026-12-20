@@ -271,7 +271,9 @@ impl PgSessions {
         let ci = tokio::fs::read_to_string(&self.conninfo_file)
             .await
             .map_err(|e| HookError::Engine(format!("conninfo: {e}")))?;
-        let (client, conn) = crate::ha::pg_tls::connect(&ci, self.timeout).await.map_err(HookError::Engine)?;
+        let (client, conn) = crate::ha::pg_tls::connect(&ci, self.timeout)
+            .await
+            .map_err(|e| HookError::Engine(e.to_string()))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });

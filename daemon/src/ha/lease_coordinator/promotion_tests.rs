@@ -21,6 +21,8 @@ pub(crate) struct Eng {
     pub(crate) promoted_epoch: u64,
     pub(crate) ready: bool,
     pub(crate) fail_promote: bool,
+    /// The node's probe of this engine cannot establish trust in it.
+    pub(crate) misconfigured: bool,
     pub(crate) promotes: Vec<u64>,
     pub(crate) demotes: Vec<u64>,
     pub(crate) demote_follows: Vec<Option<String>>,
@@ -179,7 +181,12 @@ async fn node(id: &str, dir: &std::path::Path, primary: bool, position: u64, rea
     let cfg = lease_config(id, Hook { base, token_file: token });
     let cell = Arc::clone(&eng);
     let verify: Verifier = Arc::new(move || {
-        let v = if cell.lock().unwrap().primary { Verdict::Primary } else { Verdict::NotPrimary };
+        let e = cell.lock().unwrap();
+        let v = match (e.misconfigured, e.primary) {
+            (true, _) => Verdict::Misconfigured,
+            (false, true) => Verdict::Primary,
+            (false, false) => Verdict::NotPrimary,
+        };
         Box::pin(async move { v })
     });
     Node { eng, elector: Elector::with_verifier(&cfg, pg_service(id), verify) }
@@ -274,6 +281,29 @@ async fn failover_promotes_the_best_placed_member_exactly_once() {
         Some(Some("192.0.2.2:5432".to_string())),
         "follower demote must repoint to newly promoted primary"
     );
+}
+
+#[tokio::test]
+async fn a_misconfigured_probe_fences_no_engine_and_elects_no_one() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    // The holder cannot verify its own engine: the lease and the engine stay as they are.
+    t.a.eng.lock().unwrap().misconfigured = true;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(1)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, true), "{d:?}");
+    {
+        let a = t.a.eng.lock().unwrap();
+        assert!(a.primary && a.demotes.is_empty(), "no fencing");
+        assert!(!a.keepalives.is_empty(), "the engine is kept alive on the lease it still holds");
+    }
+    // A replica that cannot verify its engine does not promote it, lease lapsed or not.
+    let late = t0 + s(40);
+    t.c.elector.reconcile(&t.store, late).await;
+    t.b.eng.lock().unwrap().misconfigured = true;
+    let d = t.b.elector.reconcile(&t.store, late).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, false), "{d:?}");
+    let b = t.b.eng.lock().unwrap().clone();
+    assert!(b.promotes.is_empty() && b.demotes.is_empty());
+    assert_eq!(lease_of(&t.store).await.epoch, 5, "no election");
 }
 
 #[tokio::test]

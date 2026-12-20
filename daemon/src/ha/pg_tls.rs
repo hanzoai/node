@@ -10,6 +10,11 @@
 //! A conninfo that asks for anything less, or a server that cannot meet it, gets no
 //! session. tokio-postgres knows neither `verify-full` nor `sslrootcert`, so both are
 //! taken out of the conninfo here and enforced by this connector.
+//!
+//! No session is either a server that is down or a client and server that cannot
+//! trust each other. [`Refusal`] tells them apart: an expired certificate or a
+//! rotated CA says nothing about whether the server is up, so it must never be
+//! read as the server being gone.
 
 use crate::ha::quasar_zap::{build_pure_pq_client_connector, QuasarZapTlsConfig};
 use rustls_pki_types::ServerName;
@@ -26,18 +31,57 @@ use tokio_postgres::{Client, Config, Connection, Socket};
 
 pub(crate) type Link = Connection<Socket, Stream>;
 
+/// Why there is no session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// The conninfo, the CA, or the TLS the server offers is wrong. Another try
+    /// changes nothing, and it is no evidence about the server.
+    Misconfigured(String),
+    /// The server did not answer, or the connection broke.
+    Down(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::Misconfigured(m) | Refusal::Down(m) => f.write_str(m),
+        }
+    }
+}
+
 /// Open a session to the server `conninfo` names, or say why there is none.
-pub(crate) async fn connect(conninfo: &str, timeout: Duration) -> Result<(Client, Link), String> {
-    let (rest, ca) = take_tls(conninfo)?;
-    let mut config: Config = rest.parse().map_err(|e| format!("conninfo: {e}"))?;
+pub(crate) async fn connect(conninfo: &str, timeout: Duration) -> Result<(Client, Link), Refusal> {
+    let bad = Refusal::Misconfigured;
+    let (rest, ca) = take_tls(conninfo).map_err(bad)?;
+    let mut config: Config = rest.parse().map_err(|e| bad(format!("conninfo: {e}")))?;
     if config.get_hosts().is_empty() || config.get_hosts().iter().any(|h| !matches!(h, Host::Tcp(_))) {
-        return Err("conninfo: host must be a TCP address; a local socket carries no TLS".into());
+        return Err(bad("conninfo: host must be a TCP address; a local socket carries no TLS".into()));
     }
     config.ssl_mode(SslMode::Require).connect_timeout(timeout);
     let pem = tokio::fs::read_to_string(&ca)
         .await
-        .map_err(|e| format!("sslrootcert {}: {e}", ca.display()))?;
-    config.connect(Tls(connector(pem)?)).await.map_err(|e| format!("pg connect: {e}"))
+        .map_err(|e| bad(format!("sslrootcert {}: {e}", ca.display())))?;
+    let tls = Tls(connector(pem).map_err(bad)?);
+    config.connect(tls).await.map_err(|e| {
+        let why = format!("pg connect: {e}");
+        if distrusts(&e) { Refusal::Misconfigured(why) } else { Refusal::Down(why) }
+    })
+}
+
+/// Whether a failed connect is the TLS layer refusing to trust the peer (or the
+/// peer refusing the client's TLS) rather than the peer not answering: a rustls
+/// verdict on the certificate or the handshake, a name rustls cannot use, or a
+/// server that answers the SSL request with "no".
+fn distrusts(e: &tokio_postgres::Error) -> bool {
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        let tls = c.downcast_ref::<io::Error>().and_then(|io| io.get_ref()).is_some_and(|i| i.is::<rustls::Error>());
+        if tls || c.is::<rustls_pki_types::InvalidDnsNameError>() || c.to_string() == "server does not support TLS" {
+            return true;
+        }
+        cause = c.source();
+    }
+    false
 }
 
 /// The one TLS client: the pure-PQ provider (ML-KEM-1024 alone, ML-DSA signatures alone) that trusts `ca_pem`.
@@ -287,7 +331,7 @@ pub(crate) mod tests {
         let served = serve(Some(acceptor(&theirs))).await;
         let ci = conninfo(dir.path(), &ours, "127.0.0.1", served.port);
         let err = connect(&ci, WAIT).await.err().expect("an untrusted server is refused");
-        assert!(err.contains("pg connect"), "{err}");
+        assert!(err.to_string().contains("pg connect"), "{err}");
         assert!(served.group.await.unwrap().is_err(), "the client aborts the handshake");
 
         let served = serve(Some(acceptor(&ours))).await;
@@ -307,6 +351,59 @@ pub(crate) mod tests {
         let served = serve(None).await;
         let ci = conninfo(dir.path(), &pki, "127.0.0.1", served.port);
         assert!(connect(&ci, WAIT).await.is_err(), "a server that refuses TLS is not downgraded to");
+    }
+
+    /// A server that takes the connection and drops it after `say` (what a server
+    /// that is going down does mid-handshake).
+    async fn hang_up_after(say: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            if !say.is_empty() {
+                let mut ssl_request = [0u8; 8];
+                s.read_exact(&mut ssl_request).await.unwrap();
+                s.write_all(say).await.unwrap();
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_failure_to_trust_is_misconfigured_and_a_failure_to_answer_is_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = generate_ephemeral_pure_pq_pki("pg");
+        let theirs = generate_ephemeral_pure_pq_pki("untrusted");
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let nothing = format!("host=127.0.0.1 port={free} user=probe sslmode=verify-full sslrootcert={}/absent.pem", dir.path().display());
+
+        let mut cases: Vec<(&str, String, bool)> = Vec::new();
+        let served = serve(Some(acceptor(&theirs))).await;
+        cases.push(("a certificate the CA did not issue", conninfo(dir.path(), &ours, "127.0.0.1", served.port), true));
+        let served = serve(Some(acceptor(&ours))).await;
+        cases.push((
+            "a name the certificate does not hold",
+            conninfo(dir.path(), &ours, "wrong.example", served.port) + " hostaddr=127.0.0.1",
+            true,
+        ));
+        let served = serve(Some(hybrid_acceptor(&ours))).await;
+        cases.push(("a server without ML-KEM-1024", conninfo(dir.path(), &ours, "127.0.0.1", served.port), true));
+        let served = serve(None).await;
+        cases.push(("a server that refuses TLS", conninfo(dir.path(), &ours, "127.0.0.1", served.port), true));
+        cases.push(("a CA file that is not there", nothing, true));
+        cases.push(("a conninfo that asks for less", "host=127.0.0.1 sslmode=require sslrootcert=/x".into(), true));
+        cases.push(("a local socket", "host=/run/postgresql sslmode=verify-full sslrootcert=/x".into(), true));
+        cases.push(("a name no certificate can hold", "host=not_a_name! sslmode=verify-full sslrootcert=/x".into(), true));
+        cases.push(("a port nobody listens on", conninfo(dir.path(), &ours, "127.0.0.1", free), false));
+        let port = hang_up_after(b"").await;
+        cases.push(("a server that hangs up at once", conninfo(dir.path(), &ours, "127.0.0.1", port), false));
+        let port = hang_up_after(b"S").await;
+        cases.push(("a server that hangs up mid-handshake", conninfo(dir.path(), &ours, "127.0.0.1", port), false));
+
+        for (what, ci, misconfigured) in cases {
+            let refusal = connect(&ci, WAIT).await.err().unwrap_or_else(|| panic!("{what}: a session"));
+            assert_eq!(matches!(refusal, Refusal::Misconfigured(_)), misconfigured, "{what}: {refusal:?}");
+        }
     }
 
     #[tokio::test]

@@ -187,7 +187,12 @@ const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(250);
 pub enum Verdict {
     Primary,
     NotPrimary,
+    /// The server did not answer.
     Unreachable,
+    /// The probe cannot establish trust in the server (a certificate, a CA, a
+    /// conninfo): that says nothing about the server itself, so it is never
+    /// read as the server being gone.
+    Misconfigured,
 }
 
 /// How to verify that the local server is the primary.
@@ -254,14 +259,20 @@ async fn verify_http(url: &str, timeout: Duration) -> Verdict {
 }
 
 async fn verify_pg(conninfo_file: &std::path::Path, timeout: Duration) -> Verdict {
-    let conninfo_path = conninfo_file.to_path_buf();
-    let Ok(Ok(conninfo)) =
-        tokio::task::spawn_blocking(move || std::fs::read_to_string(&conninfo_path)).await
-    else {
-        return Verdict::Unreachable;
+    let misconfigured = |why: String| {
+        crate::proc::rate_limited_eprintln("ha.pg.probe", &format!("hanzod ha pg probe misconfigured: {why}"));
+        Verdict::Misconfigured
     };
-    let Ok((client, conn)) = crate::ha::pg_tls::connect(&conninfo, timeout).await else {
-        return Verdict::Unreachable;
+    let conninfo_path = conninfo_file.to_path_buf();
+    let conninfo = match tokio::task::spawn_blocking(move || std::fs::read_to_string(&conninfo_path)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return misconfigured(format!("conninfo file {}: {e}", conninfo_file.display())),
+        Err(_) => return Verdict::Unreachable,
+    };
+    let (client, conn) = match crate::ha::pg_tls::connect(&conninfo, timeout).await {
+        Ok(session) => session,
+        Err(crate::ha::pg_tls::Refusal::Misconfigured(why)) => return misconfigured(why),
+        Err(crate::ha::pg_tls::Refusal::Down(_)) => return Verdict::Unreachable,
     };
     // The connection is driven here rather than on a task of its own, so it
     // closes with the probe however the probe ends.
@@ -278,16 +289,23 @@ async fn ask_pg(client: &tokio_postgres::Client, timeout: Duration) -> Verdict {
     if client.batch_execute(&limit).await.is_err() {
         return Verdict::Unreachable;
     }
-    // A primary is out of recovery AND accepts writes: a primary forced
-    // read-only (default_transaction_read_only) is no writer either.
     let sql = "SELECT pg_is_in_recovery(), current_setting('transaction_read_only')";
     match client.query_one(sql, &[]).await {
         Ok(row) => match (row.try_get::<_, bool>(0), row.try_get::<_, String>(1)) {
-            (Ok(false), Ok(ro)) if ro == "off" => Verdict::Primary,
-            (Ok(_), Ok(_)) => Verdict::NotPrimary,
+            (Ok(in_recovery), Ok(read_only)) => pg_verdict(in_recovery, &read_only),
             _ => Verdict::Unreachable,
         },
         Err(_) => Verdict::Unreachable,
+    }
+}
+
+/// A primary is out of recovery AND accepts writes: a primary forced
+/// read-only (`default_transaction_read_only`) is no writer either.
+fn pg_verdict(in_recovery: bool, transaction_read_only: &str) -> Verdict {
+    if !in_recovery && transaction_read_only == "off" {
+        Verdict::Primary
+    } else {
+        Verdict::NotPrimary
     }
 }
 
@@ -668,6 +686,11 @@ pub enum Outcome {
     AwaitingGrant,
     /// The lease expired and the local writer is not a verified primary.
     Expired,
+    /// The probe of the local writer is misconfigured (a certificate, a CA, a
+    /// conninfo), so the writer is neither verified nor shown to have failed.
+    /// The step changes nothing: no engine is fenced, no lease is taken, and a
+    /// lease this node holds is kept as it is. Fix the probe.
+    Misconfigured,
     /// A concurrent writer changed the record first.
     Lost,
     /// Storage refused or failed; nothing authorized.
@@ -791,11 +814,13 @@ impl Elector {
 
     /// Verify the local service once, retrying once after 250ms on a transient
     /// `Verdict::Unreachable` (e.g. brief CPU/IO stall under load).
-    /// NEVER retries `Verdict::NotPrimary` — fails closed immediately.
+    /// NEVER retries `Verdict::NotPrimary` or `Verdict::Misconfigured`.
     async fn verify_local(&self) -> Verdict {
         match (self.verify)().await {
             Verdict::Primary => Verdict::Primary,
             Verdict::NotPrimary => Verdict::NotPrimary,
+            // Another look at the same certificate sees the same thing.
+            Verdict::Misconfigured => Verdict::Misconfigured,
             Verdict::Unreachable => {
                 tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
                 (self.verify)().await
@@ -1061,7 +1086,12 @@ impl Elector {
         let name = self.service.name;
         let key = self.service.key;
         match d.outcome {
-            Outcome::Renewed | Outcome::Held | Outcome::Reacquired | Outcome::TookOver | Outcome::Granted
+            Outcome::Renewed
+            | Outcome::Held
+            | Outcome::Reacquired
+            | Outcome::TookOver
+            | Outcome::Granted
+            | Outcome::Misconfigured
                 if d.authorized =>
             {
                 let ka = |h: &Hook| {
@@ -1227,6 +1257,19 @@ impl Elector {
                 }
             }
             let now = clock();
+            // A probe that cannot establish trust shows nothing against the
+            // writer. The lease is kept as it is, and the step says so.
+            let blind = verdict == Verdict::Misconfigured;
+            if blind {
+                verdict = Verdict::Primary;
+                crate::proc::rate_limited_eprintln(
+                    "ha.misconfigured",
+                    &format!(
+                        "hanzod ha {}: the local writer cannot be verified, its probe is misconfigured; holding the lease at epoch {}",
+                        self.service.name, lease.epoch
+                    ),
+                );
+            }
             if verdict != Verdict::Primary {
                 let detail = format!("local writer is {verdict:?}; letting the lease expire");
                 self.record_ledger_transition(
@@ -1279,24 +1322,37 @@ impl Elector {
                 || expires.duration_since(now).unwrap_or_default() <= policy.lease_ttl / 2
                 || lease.key.is_empty()
                 || lease.addr.trim().is_empty();
-            if !due {
-                return Decision {
+            let kept = if due {
+                let next = self.mint(lease.epoch, sent, policy.lease_ttl);
+                self.swap(backend, &mut st, now, Some(rev), next, Outcome::Renewed).await
+            } else {
+                Decision {
                     service: self.service.name,
                     outcome: Outcome::Held,
                     authorized: true,
                     lease: Some(lease),
                     detail: String::new(),
-                };
+                }
+            };
+            if blind && kept.authorized {
+                let detail = "the local writer's probe is misconfigured; the lease is kept unverified".to_string();
+                return Decision { outcome: Outcome::Misconfigured, detail, ..kept };
             }
-            let next = self.mint(lease.epoch, sent, policy.lease_ttl);
-            return self
-                .swap(backend, &mut st, now, Some(rev), next, Outcome::Renewed)
-                .await;
+            return kept;
         }
 
         let sent = clock();
         let verdict = self.verify_local().await;
         let now = clock();
+        if verdict == Verdict::Misconfigured {
+            // Not a primary, and not shown to be anything else: no lease is taken.
+            crate::proc::rate_limited_eprintln(
+                "ha.misconfigured",
+                &format!("hanzod ha {}: the local writer cannot be verified, its probe is misconfigured", self.service.name),
+            );
+            let detail = "the local writer's probe is misconfigured; nothing is taken or released".to_string();
+            return self.decide(Outcome::Misconfigured, Some(lease), detail);
+        }
         if verdict == Verdict::NotPrimary && policy.takeover {
             if let Some(hook) = self.hook() {
                 return self
@@ -1938,38 +1994,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pg_probe_without_a_verified_answer_is_unreachable() {
+    async fn a_pg_probe_that_cannot_trust_the_server_is_misconfigured_and_one_that_cannot_reach_it_is_unreachable() {
+        use crate::ha::pg_tls::tests::{acceptor, conninfo, serve};
+        use crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki;
         let dir = tempfile::tempdir().unwrap();
+        let probe = |ci: String| {
+            let file = dir.path().join("conninfo");
+            std::fs::write(&file, ci).unwrap();
+            Probe::Pg { conninfo_file: file }
+        };
+        let ours = generate_ephemeral_pure_pq_pki("probe");
+
         let missing = Probe::Pg { conninfo_file: dir.path().join("absent") };
-        assert_eq!(missing.verify().await, Verdict::Unreachable);
+        assert_eq!(missing.verify().await, Verdict::Misconfigured, "no conninfo to dial");
 
         // A server that refuses TLS is not a primary, and is never spoken to in plaintext.
-        use crate::ha::pg_tls::tests::{conninfo, serve};
-        use crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki;
         let served = serve(None).await;
-        let file = dir.path().join("conninfo");
-        std::fs::write(&file, conninfo(dir.path(), &generate_ephemeral_pure_pq_pki("probe"), "127.0.0.1", served.port)).unwrap();
-        let fake = Probe::Pg { conninfo_file: file };
-        assert_eq!(fake.verify().await, Verdict::Unreachable);
+        assert_eq!(probe(conninfo(dir.path(), &ours, "127.0.0.1", served.port)).verify().await, Verdict::Misconfigured);
+
+        // A server the CA did not issue, and a name its certificate does not hold.
+        let theirs = generate_ephemeral_pure_pq_pki("untrusted");
+        let served = serve(Some(acceptor(&theirs))).await;
+        assert_eq!(probe(conninfo(dir.path(), &ours, "127.0.0.1", served.port)).verify().await, Verdict::Misconfigured);
+        let served = serve(Some(acceptor(&ours))).await;
+        let wrong_name = conninfo(dir.path(), &ours, "wrong.example", served.port) + " hostaddr=127.0.0.1";
+        assert_eq!(probe(wrong_name).verify().await, Verdict::Misconfigured);
+
+        // A port nobody listens on says nothing about trust.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert_eq!(probe(conninfo(dir.path(), &ours, "127.0.0.1", closed)).verify().await, Verdict::Unreachable);
     }
 
-    /// Runs against a real server when `HANZO_HA_TEST_PG_CONNINFO` names one.
-    #[tokio::test]
-    #[ignore]
-    async fn pg_probe_against_real_server() {
-        let conninfo = std::env::var("HANZO_HA_TEST_PG_CONNINFO").expect("set HANZO_HA_TEST_PG_CONNINFO");
-        let expect = std::env::var("HANZO_HA_TEST_PG_EXPECT").unwrap_or_else(|_| "primary".into());
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("conninfo");
-        std::fs::write(&file, conninfo).unwrap();
-        let got = Probe::Pg { conninfo_file: file.clone() }.verify().await;
-        let want = if expect == "replica" { Verdict::NotPrimary } else { Verdict::Primary };
-        assert_eq!(got, want);
-
-        // The same server forced read-only is not a writer.
-        let ro = dir.path().join("ro");
-        std::fs::write(&ro, format!("{} options='-c default_transaction_read_only=on'", std::fs::read_to_string(&file).unwrap().trim())).unwrap();
-        assert_eq!(Probe::Pg { conninfo_file: ro }.verify().await, Verdict::NotPrimary);
+    #[test]
+    fn a_pg_server_is_the_primary_only_out_of_recovery_and_writable() {
+        assert_eq!(pg_verdict(false, "off"), Verdict::Primary);
+        assert_eq!(pg_verdict(true, "on"), Verdict::NotPrimary, "a replica");
+        assert_eq!(pg_verdict(true, "off"), Verdict::NotPrimary);
+        assert_eq!(pg_verdict(false, "on"), Verdict::NotPrimary, "a primary forced read-only is no writer");
     }
 
     // ---- state machine ----------------------------------------------------------
@@ -1992,6 +2053,7 @@ mod tests {
             let v = match cell.load(Ordering::SeqCst) {
                 0 => Verdict::Primary,
                 1 => Verdict::NotPrimary,
+                3 => Verdict::Misconfigured,
                 _ => Verdict::Unreachable,
             };
             Box::pin(async move { v })
@@ -2071,6 +2133,13 @@ mod tests {
             .await
             .unwrap();
         assert!(ok);
+    }
+
+    /// The stored lease, moved to `node` at `addr`, ending at `expires`.
+    async fn retarget(store: &Arc<dyn StorageBackend>, node: &str, addr: &str, expires: String) {
+        let (_, mut l) = stored(store).await.unwrap();
+        (l.node, l.addr, l.expires_at) = (node.into(), addr.into(), expires);
+        rewrite(store, &l).await;
     }
 
     fn probed(key: &'static str, addr: &str) -> ServiceLease {
@@ -2383,6 +2452,44 @@ mod tests {
         a.set(Verdict::Unreachable);
         assert_eq!(a.elector.reconcile(&store, SystemTime::now()).await.outcome, Outcome::Withheld);
         assert_eq!(stored(&store).await.unwrap().0, before.0);
+    }
+
+    #[tokio::test]
+    async fn a_misconfigured_probe_holds_the_lease_it_cannot_judge_and_never_takes_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+
+        // Holder, renewal due: the lease is kept, at its epoch, and the step says why.
+        seed(&store, "a", A_PG, 5, at(5)).await;
+        let a = local("a", A_PG, true, Verdict::Misconfigured);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, true), "{}", d.detail);
+        assert!(d.detail.contains("misconfigured"), "{}", d.detail);
+        let (_, l) = stored(&store).await.unwrap();
+        assert_eq!((l.node.as_str(), l.epoch), ("a", 5));
+        assert!(!l.is_expired(SystemTime::now() + Duration::from_secs(10)), "renewed");
+
+        // The same probe is no cover for another address: the lease is not rewritten to it.
+        retarget(&store, "a", "192.0.2.77:5432", at(5)).await;
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{}", d.detail);
+
+        // Not the holder, and the lease has lapsed: nothing is taken, and not for lack of a takeover policy.
+        retarget(&store, "b", B_PG, at(-60)).await;
+        let before = stored(&store).await.unwrap();
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, false), "{}", d.detail);
+        assert_eq!(stored(&store).await.unwrap().0, before.0);
+
+        // Nor is an operator grant made on a writer nobody could verify.
+        let d = a.elector.grant(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Refused, false));
+        assert_eq!(stored(&store).await.unwrap().0, before.0);
+
+        // An unreachable server is still just that.
+        a.set(Verdict::Unreachable);
+        let d = a.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Expired, false), "{}", d.detail);
     }
 
     #[test]
