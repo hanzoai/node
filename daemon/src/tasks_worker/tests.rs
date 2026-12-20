@@ -892,11 +892,11 @@ async fn cpu_queue_job_runs_while_the_gpu_lock_is_held() {
     assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
     let job = |backend: &str| {
         (
-            "queue:dgx.p3".to_string(),
+            P3.to_string(),
             json!({
                 "execution": { "workflowId": "c1", "runId": "c1" },
                 "type": { "name": "echo" },
-                "taskQueue": "queue:dgx.p3",
+                "taskQueue": P3,
                 "input": { "required_backend": backend }
             }),
         )
@@ -1445,7 +1445,7 @@ async fn trusted_submitters_end_to_end_admits_listed_gpu_host_jobs_and_refuses_u
     // 1. Default empty trusted_submitters refuses foreign GPU/host job with submitter_not_owner.
     srv.queued.lock().unwrap().push(make_job(
         "default-foreign",
-        "queue:dgx.p1",
+        P1,
         json!({"command": "true", "memory_gb": 0, "gpu_count": 1}),
         json!({"submitter": "sub-antje"}),
     ));
@@ -1472,13 +1472,13 @@ async fn trusted_submitters_end_to_end_admits_listed_gpu_host_jobs_and_refuses_u
 
     srv.queued.lock().unwrap().push(make_job(
         "trusted-gpu-queue",
-        "queue:dgx.p1",
+        P1,
         json!({"command": "true", "memory_gb": 0, "gpu_count": 1, "sync_cloud": false}),
         json!({"submitter": "sub-antje"}),
     ));
     srv.queued.lock().unwrap().push(make_job(
         "trusted-host",
-        "gpu:dgx",
+        GPU,
         json!({"command": "true", "sync_cloud": false}),
         json!({"submitter": "sub-antje"}),
     ));
@@ -1493,19 +1493,19 @@ async fn trusted_submitters_end_to_end_admits_listed_gpu_host_jobs_and_refuses_u
         let mut q = srv.queued.lock().unwrap();
         q.push(make_job(
             "spoofed-trusted-unvouched",
-            "queue:dgx.p1",
+            P1,
             json!({"command": "true", "memory_gb": 0, "_submitter": "sub-antje"}),
             Value::Null,
         ));
         q.push(make_job(
             "spoofed-owner-unvouched",
-            "gpu:dgx",
+            GPU,
             json!({"command": "true", "_submitter": "sub-test-owner"}),
             json!({"submitter": ""}),
         ));
         q.push(make_job(
             "unlisted-sub",
-            "queue:dgx.p1",
+            P1,
             json!({"command": "true", "memory_gb": 0, "_submitter": "sub-antje"}),
             json!({"submitter": "sub-stranger"}),
         ));
