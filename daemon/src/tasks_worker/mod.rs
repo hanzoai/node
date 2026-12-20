@@ -29,6 +29,7 @@ pub(crate) use claim::safe_id;
 pub(crate) use hardware::companion_hanzo_link_running;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -317,6 +318,7 @@ pub struct TasksWorker {
     cached_cli_token: Mutex<Option<(String, i64)>>,
     gpu_lock_path: PathBuf,
     gpu_util_cache: Mutex<Option<(Instant, Option<f64>)>>,
+    pub(super) forbidden_queues: Mutex<HashSet<String>>,
 }
 
 /// The sub of the identity this machine is signed in as, if any.
@@ -532,6 +534,7 @@ impl TasksWorker {
             cached_cli_token: Mutex::new(None),
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
+            forbidden_queues: Mutex::new(HashSet::new()),
         })
     }
 
@@ -569,6 +572,7 @@ impl TasksWorker {
             cached_cli_token: Mutex::new(None),
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
+            forbidden_queues: Mutex::new(HashSet::new()),
         })
     }
 

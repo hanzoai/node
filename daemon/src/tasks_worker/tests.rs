@@ -10,6 +10,10 @@ use std::net::TcpListener;
 struct MockTasksServer {
     addr: String,
     queued: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Optional per-queue HTTP status overrides for `/activities/claim`: `(queue_or_star, status, body)`.
+    claim_status_overrides: Arc<Mutex<Vec<(String, u16, String)>>>,
+    /// Ordered list of `taskQueue` names polled via `/activities/claim`.
+    polled_queues: Arc<Mutex<Vec<String>>>,
     claims: Arc<AtomicU64>,
     releases: Arc<AtomicU64>,
     fails: Arc<AtomicU64>,
@@ -29,6 +33,9 @@ impl MockTasksServer {
         listener.set_nonblocking(true).unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let queued: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let claim_status_overrides: Arc<Mutex<Vec<(String, u16, String)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let polled_queues: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let claims = Arc::new(AtomicU64::new(0));
         let releases = Arc::new(AtomicU64::new(0));
         let fails = Arc::new(AtomicU64::new(0));
@@ -41,6 +48,8 @@ impl MockTasksServer {
         let stop = Arc::new(AtomicBool::new(false));
 
         let q_c = Arc::clone(&queued);
+        let cso_c = Arc::clone(&claim_status_overrides);
+        let pq_c = Arc::clone(&polled_queues);
         let cl_c = Arc::clone(&claims);
         let rel_c = Arc::clone(&releases);
         let fl_c = Arc::clone(&fails);
@@ -116,20 +125,31 @@ impl MockTasksServer {
                         .get("taskQueue")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let mut q = q_c.lock().unwrap();
-                    if let Some(pos) = q.iter().position(|(tq, _)| tq == want_q) {
-                        let (_, mut act) = q.remove(pos);
-                        // What cloud's gate adds to a claim: the lease, and who sent the
-                        // job. A job states `vouched` itself (null for none) to be
-                        // someone else's; otherwise the machine's owner sent it.
-                        if let Some(o) = act.as_object_mut() {
-                            let id = o["execution"]["workflowId"].as_str().unwrap_or("").to_owned();
-                            o.entry("leaseToken").or_insert_with(|| json!(format!("lease-{id}")));
-                            o.entry("vouched").or_insert_with(|| json!({"submitter": "sub-test-owner"}));
-                        }
-                        (200, act.to_string())
+                    pq_c.lock().unwrap().push(want_q.to_owned());
+                    let override_resp = cso_c
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(q, _, _)| q == want_q || q == "*")
+                        .map(|(_, code, body)| (*code, body.clone()));
+                    if let Some((code, body)) = override_resp {
+                        (code, body)
                     } else {
-                        (204, String::new())
+                        let mut q = q_c.lock().unwrap();
+                        if let Some(pos) = q.iter().position(|(tq, _)| tq == want_q) {
+                            let (_, mut act) = q.remove(pos);
+                            // What cloud's gate adds to a claim: the lease, and who sent the
+                            // job. A job states `vouched` itself (null for none) to be
+                            // someone else's; otherwise the machine's owner sent it.
+                            if let Some(o) = act.as_object_mut() {
+                                let id = o["execution"]["workflowId"].as_str().unwrap_or("").to_owned();
+                                o.entry("leaseToken").or_insert_with(|| json!(format!("lease-{id}")));
+                                o.entry("vouched").or_insert_with(|| json!({"submitter": "sub-test-owner"}));
+                            }
+                            (200, act.to_string())
+                        } else {
+                            (204, String::new())
+                        }
                     }
                 } else if method == "POST" && path.ends_with("/release") {
                     rp_c.lock().unwrap().push((path.to_owned(), serde_json::from_str(body_str).unwrap_or_default()));
@@ -159,10 +179,15 @@ impl MockTasksServer {
                     (200, r#"{"ok":true}"#.to_string())
                 };
 
-                let status_text = if status == 204 {
-                    "204 No Content"
-                } else {
-                    "200 OK"
+                let status_text = match status {
+                    200 => "200 OK",
+                    204 => "204 No Content",
+                    401 => "401 Unauthorized",
+                    403 => "403 Forbidden",
+                    404 => "404 Not Found",
+                    500 => "500 Internal Server Error",
+                    503 => "503 Service Unavailable",
+                    _ => "500 Error",
                 };
                 let reply = format!(
                     "HTTP/1.1 {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -176,6 +201,8 @@ impl MockTasksServer {
         Self {
             addr,
             queued,
+            claim_status_overrides,
+            polled_queues,
             claims,
             releases,
             fails,
@@ -1901,4 +1928,261 @@ fn trusted_grants_config_load_and_persist_round_trip() {
 
     let reloaded = load_worker_config_at(&cfg_path, &hw);
     assert_eq!(reloaded.trusted_grants, vec![grant]);
+}
+
+fn build_named_test_worker(
+    dir: &std::path::Path,
+    api: &str,
+    worker_id: &str,
+    hostname: &str,
+    tiers: Vec<String>,
+) -> Arc<TasksWorker> {
+    let ledger = Arc::new(Ledger::open(dir.join("ledger")));
+    let pins = Arc::new(Pins::load(&dir.join("pins.json")));
+    let engine = Arc::new(Engine::new(pins));
+    let notify = Arc::new(Notify::new());
+    let dev = Arc::new(Dev::with_notify(
+        ledger.clone(),
+        Some(engine.clone()),
+        notify.clone(),
+    ));
+    let research = Arc::new(
+        Research::with_db_path_and_notify(
+            dir.join("research.sqlite"),
+            ledger.clone(),
+            notify.clone(),
+        )
+        .allow_workspace_for_test()
+        .with_cloud_api_for_test(api),
+    );
+    let bot = Arc::new(Bot::with_db_path(
+        dir.join("bot.sqlite"),
+        ledger.clone(),
+        engine.clone(),
+        Some(api.into()),
+    ));
+    let upstream = Arc::new(Mutex::new(None));
+    let team = Arc::new(Team::with_db_path(
+        dir.join("team.sqlite"),
+        ledger.clone(),
+        upstream.clone(),
+        Some(api.into()),
+    ));
+    let cluster = ClusterCore::new(ledger, upstream);
+
+    let hw = HardwareInventory {
+        hostname: hostname.into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        cpus: 16,
+        cpu_model: "EPYC".into(),
+        memory_bytes: 128 << 30,
+        cuda: "12.8".into(),
+        driver: "570.0".into(),
+        rocm: String::new(),
+        gpus: vec![],
+        backends: vec!["CPU".into(), "CUDA".into()],
+    };
+    let cfg = WorkerConfig {
+        enabled: true,
+        cloud_api: api.to_string(),
+        worker_id: worker_id.into(),
+        when_idle_only: false,
+        targeted_only: true,
+        max_gpu_util_pct: 75.0,
+        probe_gpu_util: false,
+        max_job_memory_gb: None,
+        min_free_memory_gb: 0,
+        min_free_disk_gb: None,
+        org: None,
+        queue_only: false,
+        p1_reserve_gb: 0,
+        gpu_lock_path: None,
+        tiers,
+        force_busy_reason: None,
+        owner_runs: true,
+        accept_others: false,
+        trusted_submitters: vec![],
+        trusted_grants: vec![],
+    };
+    TasksWorker::for_test(
+        cfg,
+        hw,
+        dev,
+        research,
+        bot,
+        team,
+        engine,
+        cluster,
+        notify,
+        "test-jwt-token",
+        dir.join("gpu.lock"),
+    )
+}
+
+#[tokio::test]
+async fn poll_skips_403_forbidden_queue_and_claims_subsequent_queue() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    // Reproduce the live isis/dbc fleet setup: worker_id differs from DHCP hostname,
+    // so claim_queues() includes both `queue:isis.p1` and `queue:dbc.p1` before `gpu:isis`.
+    let worker = build_named_test_worker(
+        dir.path(),
+        &srv.addr,
+        "isis",
+        "dbc",
+        vec!["p1".into(), "normal".into()],
+    );
+    let queues = worker.claim_queues();
+    assert_eq!(
+        queues,
+        vec![
+            "queue:isis.p1",
+            "queue:dbc.p1",
+            "gpu:isis",
+            "gpu:dbc",
+            "hanzod:dbc",
+        ]
+    );
+
+    // 1. Both queue #0 (`queue:isis.p1`) and alias queue (`queue:dbc.p1`) return HTTP 403,
+    // while `gpu:isis` has a valid activity. Polling must skip the 403s and execute `gpu:isis`.
+    {
+        let mut overrides = srv.claim_status_overrides.lock().unwrap();
+        overrides.push((
+            "queue:isis.p1".into(),
+            403,
+            r#"{"error":"queue owned by another user"}"#.into(),
+        ));
+        overrides.push((
+            "queue:dbc.p1".into(),
+            403,
+            r#"{"error":"queue owned by another user"}"#.into(),
+        ));
+    }
+    srv.queued.lock().unwrap().push((
+        "gpu:isis".into(),
+        json!({
+            "execution": { "workflowId": "isis-job-1", "runId": "run-1" },
+            "type": { "name": "echo" },
+            "taskQueue": "gpu:isis",
+            "input": { "msg": "hello-isis" }
+        }),
+    ));
+
+    let ran = worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .expect("403 on alias queue must not abort poll_and_execute_once");
+    assert!(ran, "must claim and execute valid activity on gpu:isis");
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *srv.polled_queues.lock().unwrap(),
+        vec!["queue:isis.p1", "queue:dbc.p1", "gpu:isis"]
+    );
+    assert!(
+        worker.status_json()["last_error"].is_null(),
+        "partial 403 must not pollute last_error when other queues are claimable"
+    );
+
+    // 2. When queue #0 is literally `queue:dbc.p1` (worker_id="dbc", hostname="isis") and
+    // returns 403 while `gpu:isis` has a valid activity, polling skips queue #0 and executes it.
+    let dir2 = tempfile::tempdir().unwrap();
+    let worker2 = build_named_test_worker(
+        dir2.path(),
+        &srv.addr,
+        "dbc",
+        "isis",
+        vec!["p1".into(), "normal".into()],
+    );
+    assert_eq!(worker2.claim_queues()[0], "queue:dbc.p1");
+    srv.polled_queues.lock().unwrap().clear();
+    srv.queued.lock().unwrap().push((
+        "gpu:isis".into(),
+        json!({
+            "execution": { "workflowId": "isis-job-2", "runId": "run-2" },
+            "type": { "name": "echo" },
+            "taskQueue": "gpu:isis",
+            "input": { "msg": "after-q0-403" }
+        }),
+    ));
+    let ran2 = worker2
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .expect("403 on queue #0 must be skipped");
+    assert!(ran2);
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *srv.polled_queues.lock().unwrap(),
+        vec!["queue:dbc.p1", "queue:isis.p1", "gpu:dbc", "gpu:isis"]
+    );
+
+    // 3. When EVERY queue returns 403, poll_and_execute_once returns Ok(false) (no tight spin)
+    // and records a clean last_error.
+    {
+        let mut overrides = srv.claim_status_overrides.lock().unwrap();
+        overrides.clear();
+        overrides.push((
+            "*".into(),
+            403,
+            r#"{"error":"all queues forbidden"}"#.into(),
+        ));
+    }
+    let ran_all_403 = worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .expect("all-403 must return Ok(false), not Err");
+    assert!(!ran_all_403);
+    let last_err = worker.status_json()["last_error"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        last_err.contains("HTTP 403"),
+        "expected HTTP 403 in last_error, got: {last_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn poll_propagates_401_unauthorized_error_fail_closed() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let worker = build_named_test_worker(
+        dir.path(),
+        &srv.addr,
+        "isis",
+        "dbc",
+        vec!["p1".into(), "normal".into()],
+    );
+
+    // Queue #0 returns 401 (expired/invalid credentials), while `gpu:isis` has a queued job.
+    srv.claim_status_overrides.lock().unwrap().push((
+        "queue:isis.p1".into(),
+        401,
+        r#"{"error":"token expired"}"#.into(),
+    ));
+    srv.queued.lock().unwrap().push((
+        "gpu:isis".into(),
+        json!({
+            "execution": { "workflowId": "should-not-run", "runId": "run-1" },
+            "type": { "name": "echo" },
+            "taskQueue": "gpu:isis",
+            "input": { "msg": "must-not-execute" }
+        }),
+    ));
+
+    let err = worker
+        .poll_and_execute_once("expired-jwt-token", 0)
+        .await
+        .expect_err("HTTP 401 must fail closed and propagate Err");
+    assert!(
+        err.contains("HTTP 401"),
+        "expected HTTP 401 in error, got: {err:?}"
+    );
+    assert_eq!(
+        *srv.polled_queues.lock().unwrap(),
+        vec!["queue:isis.p1"],
+        "must stop immediately on 401 without polling subsequent queues"
+    );
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
 }

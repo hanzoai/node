@@ -660,6 +660,8 @@ impl TasksWorker {
 
         let queues = self.claim_queues();
         let mut claimed: Option<ClaimedActivity> = None;
+        let mut forbidden_count = 0usize;
+        let mut last_forbidden: Option<String> = None;
         for (idx, q) in queues.iter().enumerate() {
             let wait = if idx + 1 == queues.len() {
                 long_poll_wait_secs
@@ -675,13 +677,31 @@ impl TasksWorker {
             })
             .await
             .map_err(|e| e.to_string())??;
-            if let Some(act) = got {
-                claimed = Some(act);
-                break;
+            match got {
+                ClaimOutcome::Claimed(act) => {
+                    self.forbidden_queues.lock().unwrap().remove(q);
+                    claimed = Some(act);
+                    break;
+                }
+                ClaimOutcome::Empty => {
+                    self.forbidden_queues.lock().unwrap().remove(q);
+                }
+                ClaimOutcome::Forbidden(detail) => {
+                    forbidden_count += 1;
+                    if self.forbidden_queues.lock().unwrap().insert(q.clone()) {
+                        eprintln!(
+                            "hanzod tasks_worker: skipping forbidden queue {q}: {detail}"
+                        );
+                    }
+                    last_forbidden = Some(detail);
+                }
             }
         }
 
         let Some(mut act) = claimed else {
+            if !queues.is_empty() && forbidden_count == queues.len() {
+                self.state.lock().unwrap().last_error = last_forbidden;
+            }
             return Ok(false);
         };
         let is_queue_job = cfg.queue_only || act.task_queue.starts_with("queue:");
@@ -1323,6 +1343,12 @@ pub(super) fn http_json_post(
     }
 }
 
+enum ClaimOutcome {
+    Claimed(ClaimedActivity),
+    Empty,
+    Forbidden(String),
+}
+
 fn claim_one(
     api: &str,
     token: &str,
@@ -1330,7 +1356,7 @@ fn claim_one(
     worker_id: &str,
     lease_secs: u64,
     wait_secs: u64,
-) -> Result<Option<ClaimedActivity>, String> {
+) -> Result<ClaimOutcome, String> {
     let url = format!("{api}{ENGINE_API}/namespaces/{JOBS_NS}/activities/claim");
     let body = json!({
         "taskQueue": queue,
@@ -1346,13 +1372,19 @@ fn claim_one(
     {
         Ok(resp) => {
             if resp.status() == 204 {
-                return Ok(None);
+                return Ok(ClaimOutcome::Empty);
             }
             let act: ClaimedActivity =
                 serde_json::from_reader(resp.into_reader()).map_err(|e| e.to_string())?;
-            Ok(Some(act))
+            Ok(ClaimOutcome::Claimed(act))
         }
-        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(ureq::Error::Status(404, _)) => Ok(ClaimOutcome::Empty),
+        Err(ureq::Error::Status(403, resp)) => {
+            let txt = resp.into_string().unwrap_or_default();
+            Ok(ClaimOutcome::Forbidden(format!(
+                "claim {queue} HTTP 403: {txt}"
+            )))
+        }
         Err(ureq::Error::Status(code, resp)) => {
             let txt = resp.into_string().unwrap_or_default();
             Err(format!("claim {queue} HTTP {code}: {txt}"))
