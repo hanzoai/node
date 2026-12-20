@@ -5391,6 +5391,7 @@ dependencies = [
  "tonic",
  "tree-sitter",
  "ureq",
+ "url",
  "wtransport",
  "zapdb",
  "zaphttp",
