@@ -304,10 +304,12 @@ mod tests {
         dialed.expect("a relay that offers MLKEM1024 is dialed").close(wtransport::VarInt::from_u32(0), b"");
         tokio::time::timeout(Duration::from_secs(20), served).await.unwrap().unwrap();
 
-        let (_server, url, roots) = relay(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
+        let (server, url, roots) = relay(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
+        let refused = tokio::spawn(async move { server.accept().await.await.is_err() });
         let config = ClientConfig::builder().with_bind_default().with_custom_tls(tls(roots).unwrap()).build();
         let dialed = tokio::time::timeout(Duration::from_secs(20), Endpoint::client(config).unwrap().connect(url.as_str())).await.unwrap();
         assert!(dialed.is_err(), "a relay that offers only the hybrid is refused");
+        assert!(tokio::time::timeout(Duration::from_secs(20), refused).await.unwrap().unwrap(), "the hybrid-only relay saw the handshake fail");
     }
 
     /// The cloud's end, as far as the desktop can tell: it takes the attach, pushes one
