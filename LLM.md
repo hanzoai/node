@@ -259,10 +259,14 @@ No session is one of two things (`pg_tls::Refusal`). A server that does not answ
 probe reads `Unreachable`. A conninfo, a missing CA file, a certificate the CA did not issue or that
 is expired, a name it does not hold, a server that refuses TLS or offers no ML-KEM-1024: that is
 `Misconfigured`, no evidence about the server, and the probe reads `Verdict::Misconfigured`. A
-`Misconfigured` probe never fences an engine and never takes or grants a lease: a holder keeps the
-lease it holds (renewing, outcome `misconfigured`, `authorized` true) because the probe cannot
-judge its writer; a node without the lease does nothing. The reason is in the hanzod log
-(`hanzod ha pg probe misconfigured`). Fix the certificate or the CA; the next probe recovers.
+`Misconfigured` probe never takes or grants a lease: a node without the lease does nothing. A
+holder keeps the lease it holds (renewing, outcome `misconfigured`, `authorized` true) because the
+probe cannot judge its writer, but only while its hook's `/position` reads the engine as a ready
+primary fenced at the lease epoch, and for no more than five minutes from the first failed probe
+(a working probe restarts the count). Past either, the renewal is withheld and the engine fenced,
+so a process that answers where the server should be, or a certificate left broken, pins nothing.
+The reason is in the hanzod log (`hanzod ha pg probe misconfigured`). Fix the certificate or the
+CA; the next probe recovers.
 
 `HANZO_HA_PG_ADDR` is the address standbys dial: an IP and a port (`10.0.0.57:5432`,
 `[2001:db8::1]:5432`), parsed whole; a name or anything else stops hanzod starting. The hook
@@ -278,8 +282,15 @@ A demoted primary does not rejoin by itself: `follow` answers 501 and the member
 its volume is re-seeded from the new writer; hanzod runs no `pg_ctl` or `pg_rewind` (the data
 directory is inside the sql pod). Such a member holds writes the new writer never saw, so it must not
 win the next election. Its demote by another node's lease marks the hook's fence file
-(`reseed_above`, the engine's timeline then); `/position` reports `reseeded: false` until the engine
-is a standby on a later timeline, and the hook refuses `/promote` meanwhile. `/position` also
+(`reseed_above`: the engine's timeline then, the last one the hook saw when the engine cannot be
+read, `u64::MAX` when it has seen none); `/position` reports `reseeded: false` until the engine is
+a standby on a later timeline whose volume was restored from a base backup that began on one, and
+the hook refuses `/promote` meanwhile. The timeline alone proves nothing, since an old primary that
+replays an archive reaches the new timeline with its tail in its files: the proof is the
+`START TIMELINE` of `backup_label.old` in the data directory, read with `pg_read_file`, which the
+hook's role needs `EXECUTE` on. A role that cannot read it, a volume with no label and a label of
+the old lineage all read `reseeded: false`. A mark of `u64::MAX` is never exceeded; the re-seed of
+that member ends with removing `reseed_above` from its fence file, hanzod stopped. `/position` also
 carries `timeline` (the newest timeline in `pg_wal`, read with `pg_ls_waldir()`, so the hook's role
 needs it) and `fenced_epoch`. A promote clears the mark. `ha::promoter::eligible` ranks members by
 timeline then position, and a member that is not `reseeded`, does not say, or is a primary fenced

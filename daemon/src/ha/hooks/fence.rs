@@ -14,8 +14,9 @@ pub struct FenceRecord {
     #[serde(default)]
     pub holder: String,
     /// Set when a newer writer superseded this node's primary engine: the
-    /// engine's timeline then. The engine counts as re-seeded only once it is a
-    /// standby on a later timeline; a promote clears the mark.
+    /// engine's timeline then (`u64::MAX` when none was known). The engine counts as
+    /// re-seeded only once it is a standby on a later timeline restored from a base
+    /// backup taken on one; a promote clears the mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reseed_above: Option<u64>,
 }

@@ -180,6 +180,10 @@ pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 10;
 /// Lease time kept back from a probe so the renewal can still commit.
 const COMMIT_MARGIN: Duration = Duration::from_secs(2);
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// How long a holder whose probe is misconfigured keeps its lease on that alone. Past it the
+/// lease is withheld and lapses: a server that cannot be verified for this long is not a
+/// writer to keep, and a process that answers where the server should is no way to pin it.
+const BLIND_HOLD: Duration = Duration::from_secs(300);
 
 /// What this node's local writer is, as verified just now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -720,6 +724,8 @@ pub(crate) type Verifier = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Verdict> 
 struct ElectorState {
     high_water: u64,
     last_recorded: Option<(Outcome, u64)>,
+    /// The epoch this node has held with a misconfigured probe, and since when.
+    blind_since: Option<(u64, SystemTime)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -777,6 +783,7 @@ impl Elector {
             state: AsyncMutex::new(ElectorState {
                 high_water: 0,
                 last_recorded: None,
+                blind_since: None,
             }),
         }
     }
@@ -1258,20 +1265,58 @@ impl Elector {
             }
             let now = clock();
             // A probe that cannot establish trust shows nothing against the
-            // writer. The lease is kept as it is, and the step says so.
+            // writer. The lease is kept as it is, and the step says so, for as
+            // long as BLIND_HOLD allows and while the hook, which reads the
+            // engine itself, still reports a primary at this epoch.
             let blind = verdict == Verdict::Misconfigured;
+            let mut refusal = None;
             if blind {
-                verdict = Verdict::Primary;
-                crate::proc::rate_limited_eprintln(
-                    "ha.misconfigured",
-                    &format!(
-                        "hanzod ha {}: the local writer cannot be verified, its probe is misconfigured; holding the lease at epoch {}",
-                        self.service.name, lease.epoch
-                    ),
-                );
+                let since = match st.blind_since {
+                    Some((epoch, since)) if epoch == lease.epoch => since,
+                    _ => {
+                        st.blind_since = Some((lease.epoch, now));
+                        now
+                    }
+                };
+                let held = now.duration_since(since).unwrap_or_default();
+                if held >= BLIND_HOLD {
+                    refusal = Some(format!(
+                        "the local writer's probe has been misconfigured for {}s, longer than the lease is held unverified; letting the lease expire",
+                        held.as_secs()
+                    ));
+                } else if let Some(hook) = self.hook() {
+                    refusal = match hook.position().await {
+                        Ok(p) if p.role == "primary" && p.ready && p.fenced_epoch == lease.epoch => None,
+                        Ok(p) => Some(format!(
+                            "the local writer's probe is misconfigured and its hook reports {} at epoch {}, not a primary at epoch {}; letting the lease expire",
+                            p.role, p.fenced_epoch, lease.epoch
+                        )),
+                        Err(e) => Some(format!(
+                            "the local writer's probe is misconfigured and its hook cannot confirm the engine ({e}); letting the lease expire"
+                        )),
+                    };
+                }
+                match &refusal {
+                    Some(why) => {
+                        verdict = Verdict::Unreachable;
+                        crate::proc::rate_limited_eprintln("ha.misconfigured", &format!("hanzod ha {}: {why}", self.service.name));
+                    }
+                    None => {
+                        verdict = Verdict::Primary;
+                        crate::proc::rate_limited_eprintln(
+                            "ha.misconfigured",
+                            &format!(
+                                "hanzod ha {}: the local writer cannot be verified, its probe is misconfigured; holding the lease at epoch {}",
+                                self.service.name, lease.epoch
+                            ),
+                        );
+                    }
+                }
+            } else {
+                st.blind_since = None;
             }
             if verdict != Verdict::Primary {
-                let detail = format!("local writer is {verdict:?}; letting the lease expire");
+                let detail = refusal.unwrap_or_else(|| format!("local writer is {verdict:?}; letting the lease expire"));
                 self.record_ledger_transition(
                     backend,
                     &mut st,
@@ -2452,6 +2497,22 @@ mod tests {
         a.set(Verdict::Unreachable);
         assert_eq!(a.elector.reconcile(&store, SystemTime::now()).await.outcome, Outcome::Withheld);
         assert_eq!(stored(&store).await.unwrap().0, before.0);
+    }
+
+    #[tokio::test]
+    async fn a_node_with_no_hook_holds_a_misconfigured_lease_for_five_minutes_and_no_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "a", A_PG, 5, at(5)).await;
+        let a = local("a", A_PG, true, Verdict::Misconfigured);
+        let t0 = SystemTime::now();
+        for k in 0..60 {
+            let d = a.elector.reconcile(&store, t0 + Duration::from_secs(k * 5)).await;
+            assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, true), "+{}s: {}", k * 5, d.detail);
+        }
+        let d = a.elector.reconcile(&store, t0 + Duration::from_secs(301)).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{}", d.detail);
+        assert!(d.detail.contains("longer than the lease is held unverified"), "{}", d.detail);
     }
 
     #[tokio::test]

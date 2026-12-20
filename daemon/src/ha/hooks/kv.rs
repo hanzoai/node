@@ -123,6 +123,11 @@ impl Backend for KvBackend {
         false
     }
 
+    /// A master that resyncs is never marked, so no one asks.
+    fn restored_from(&self) -> BoxFut<'_, Result<Option<u64>, HookError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>> {
         Box::pin(async move {
             self.ok(&["CONFIG", "SET", "min-replicas-to-write", REFUSE_ALL]).await?;

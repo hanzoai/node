@@ -23,6 +23,8 @@ pub(crate) struct Eng {
     pub(crate) fail_promote: bool,
     /// The node's probe of this engine cannot establish trust in it.
     pub(crate) misconfigured: bool,
+    /// The hook cannot read the engine: `/position` answers 503.
+    pub(crate) position_down: bool,
     pub(crate) promotes: Vec<u64>,
     pub(crate) demotes: Vec<u64>,
     pub(crate) demote_follows: Vec<Option<String>>,
@@ -80,7 +82,9 @@ pub(crate) async fn serve(eng: Shared) -> String {
                 let epoch = body["epoch"].as_u64().unwrap_or(0);
                 let (status, out) = {
                     let mut e = eng.lock().unwrap();
-                    if line.starts_with("GET /position") {
+                    if line.starts_with("GET /position") && e.position_down {
+                        (503, String::new())
+                    } else if line.starts_with("GET /position") {
                         (
                             200,
                             serde_json::json!({
@@ -287,8 +291,9 @@ async fn failover_promotes_the_best_placed_member_exactly_once() {
 async fn a_misconfigured_probe_fences_no_engine_and_elects_no_one() {
     let (t, t0) = trio((100, 100, 100)).await;
     // The holder cannot verify its own engine: the lease and the engine stay as they are.
+    assert!(t.a.elector.reconcile(&t.store, t0 + s(1)).await.authorized, "healthy first");
     t.a.eng.lock().unwrap().misconfigured = true;
-    let d = t.a.elector.reconcile(&t.store, t0 + s(1)).await;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(2)).await;
     assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, true), "{d:?}");
     {
         let a = t.a.eng.lock().unwrap();
@@ -617,6 +622,7 @@ async fn a_reseeded_old_primary_is_eligible_again() {
         let mut p = t.a.pg.0.lock().unwrap();
         p.recovery = true;
         p.timeline = t.b.pg.0.lock().unwrap().timeline;
+        p.backup = Some(p.timeline);
         p.lsn = 130;
     }
     let later = t.rejoined + s(100);
@@ -645,4 +651,70 @@ async fn a_primary_that_never_learned_of_the_new_lease_does_not_take_over() {
     let d = t.a.elector.reconcile(&t.store, later).await;
     assert_eq!(d.outcome, Outcome::Expired, "{d:?}");
     assert!(d.detail.contains("below the lease epoch"), "{d:?}");
+}
+
+/// A holder whose probe is misconfigured, its engine promoted at the lease epoch.
+async fn blind_holder() -> (Trio, SystemTime) {
+    let (t, t0) = trio((100, 100, 100)).await;
+    assert!(t.a.elector.reconcile(&t.store, t0 + s(1)).await.authorized, "healthy first");
+    t.a.eng.lock().unwrap().misconfigured = true;
+    (t, t0)
+}
+
+#[tokio::test]
+async fn a_holder_whose_probe_is_misconfigured_keeps_the_lease_only_while_its_hook_reads_a_primary_at_the_epoch() {
+    // Something answers where the engine should, and the hook cannot read the engine through it.
+    let (t, t0) = blind_holder().await;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(2)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, true), "{d:?}");
+    t.a.eng.lock().unwrap().position_down = true;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(3)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert!(d.detail.contains("cannot confirm"), "{}", d.detail);
+    assert_eq!(t.a.eng.lock().unwrap().demotes, vec![5], "an engine that cannot be confirmed is fenced");
+
+    // The hook reads the engine, and it is no primary at this epoch.
+    let (t, t0) = blind_holder().await;
+    t.a.eng.lock().unwrap().fenced_epoch = 7;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(2)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert!(d.detail.contains("not a primary at epoch 5"), "{}", d.detail);
+
+    let (t, t0) = blind_holder().await;
+    t.a.eng.lock().unwrap().ready = false;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(2)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+}
+
+/// Steps the holder every `every` seconds over `from..to` (seconds after t0), each of which must hold.
+async fn hold(t: &Trio, t0: SystemTime, from: u64, to: u64, every: u64) {
+    let mut at = from;
+    while at < to {
+        let d = t.a.elector.reconcile(&t.store, t0 + s(at)).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, true), "at +{at}s: {d:?}");
+        at += every;
+    }
+}
+
+#[tokio::test]
+async fn the_hold_on_a_misconfigured_probe_ends_after_five_minutes_whatever_the_hook_says() {
+    let (t, t0) = blind_holder().await;
+    // The probe first fails at +2s; the hook confirms the engine at every step.
+    hold(&t, t0, 2, 300, 5).await;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(303)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert!(d.detail.contains("longer than the lease is held unverified"), "{}", d.detail);
+    assert_eq!(t.a.eng.lock().unwrap().demotes, vec![5]);
+}
+
+#[tokio::test]
+async fn a_probe_that_works_again_restarts_the_hold() {
+    let (t, t0) = blind_holder().await;
+    hold(&t, t0, 2, 250, 5).await;
+    t.a.eng.lock().unwrap().misconfigured = false;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(250)).await;
+    assert!(d.authorized && d.outcome != Outcome::Misconfigured, "{d:?}");
+    t.a.eng.lock().unwrap().misconfigured = true;
+    // 450s after the first failure, 200s after the latest one.
+    hold(&t, t0, 255, 455, 5).await;
 }

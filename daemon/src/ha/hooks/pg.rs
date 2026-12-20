@@ -191,6 +191,29 @@ impl<S: Sql> Backend for PgBackend<S> {
         true
     }
 
+    /// A volume restored from a base backup keeps the label of it beside the data
+    /// (`backup_label.old`), and the label names the timeline the backup began on. A
+    /// volume that was never restored has none, and neither has one whose label the role
+    /// cannot read, which is an error.
+    fn restored_from(&self) -> BoxFut<'_, Result<Option<u64>, HookError>> {
+        Box::pin(async move {
+            let r = self
+                .sql
+                .rows("SELECT coalesce(substring(pg_read_file('backup_label.old', 0, 4096, true) from 'START TIMELINE: ([0-9]+)'), '')")
+                .await?;
+            let row = r.first().filter(|r| r.len() == 1).ok_or_else(|| HookError::Engine("no backup label row".into()))?;
+            if row[0].is_empty() {
+                return Ok(None);
+            }
+            row[0]
+                .parse::<u64>()
+                .ok()
+                .filter(|t| *t > 0)
+                .map(Some)
+                .ok_or_else(|| HookError::Engine(format!("bad backup timeline {:?}", row[0])))
+        })
+    }
+
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>> {
         Box::pin(async move {
             if self.in_recovery().await? {
@@ -327,6 +350,10 @@ pub(crate) mod tests {
         pub lsn: u64,
         /// The newest timeline in `pg_wal`; a promotion starts the next one.
         pub timeline: u64,
+        /// The timeline the volume's base backup began on, if the volume was restored from one.
+        pub backup: Option<u64>,
+        /// The role may not read the data directory's files.
+        pub no_files: bool,
         /// The server does not answer.
         pub down: bool,
         pub pending: Vec<(String, Option<String>)>,
@@ -403,6 +430,12 @@ pub(crate) mod tests {
                         p.live.get(name).cloned().unwrap_or_default()
                     };
                     return Ok(vec![vec![v]]);
+                }
+                if sql.contains("pg_read_file('backup_label.old'") {
+                    if p.no_files {
+                        return Err(HookError::Engine("fake: permission denied for function pg_read_file".into()));
+                    }
+                    return Ok(vec![vec![p.backup.map(|t| t.to_string()).unwrap_or_default()]]);
                 }
                 if sql.starts_with("SELECT pg_is_in_recovery()::text,") {
                     return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline)]]);
