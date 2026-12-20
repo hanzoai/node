@@ -314,6 +314,7 @@ impl TasksWorker {
         let is_busy = busy_reason.is_some();
         {
             let mut st = self.state.lock().unwrap();
+            st.idle_queue = None;
             st.busy = is_busy;
             st.busy_reason = busy_reason.clone();
             st.gpu_util_pct = gpu_util;
@@ -637,6 +638,7 @@ impl TasksWorker {
         long_poll_wait_secs: u64,
     ) -> Result<bool, String> {
         self.metrics.polls.fetch_add(1, Ordering::Relaxed);
+        self.state.lock().unwrap().idle_queue = None;
         let cfg = self.cfg.lock().unwrap().clone();
         if !cfg.enabled {
             return Ok(false);
@@ -673,6 +675,8 @@ impl TasksWorker {
         let queues = self.claim_queues_for(linked.as_deref());
         let claimant = linked.unwrap_or_else(|| cfg.worker_id.clone());
         let mut claimed: Option<ClaimedActivity> = None;
+        let gpu_queue = format!("gpu:{claimant}");
+        let mut idle_queue = None;
         let mut forbidden_count = 0usize;
         let mut last_forbidden: Option<String> = None;
         for (idx, q) in queues.iter().enumerate() {
@@ -698,7 +702,11 @@ impl TasksWorker {
                 }
                 ClaimOutcome::Empty => {
                     self.forbidden_queues.lock().unwrap().remove(q);
+                    if q == &gpu_queue {
+                        idle_queue = Some((q.clone(), std::time::Instant::now()));
+                    }
                 }
+                ClaimOutcome::Missing => continue,
                 ClaimOutcome::Forbidden(detail) => {
                     forbidden_count += 1;
                     if self.forbidden_queues.lock().unwrap().insert(q.clone()) {
@@ -712,9 +720,13 @@ impl TasksWorker {
         }
 
         let Some(mut act) = claimed else {
+            let mut state = self.state.lock().unwrap();
             if !queues.is_empty() && forbidden_count == queues.len() {
-                self.state.lock().unwrap().last_error = last_forbidden;
+                state.last_error = last_forbidden;
+            } else if idle_queue.is_some() {
+                state.last_error = None;
             }
+            state.idle_queue = idle_queue;
             return Ok(false);
         };
         let is_queue_job = cfg.queue_only || act.task_queue.starts_with("queue:");
@@ -1361,6 +1373,7 @@ pub(super) fn http_json_post(
 enum ClaimOutcome {
     Claimed(ClaimedActivity),
     Empty,
+    Missing,
     Forbidden(String),
 }
 
@@ -1393,7 +1406,7 @@ fn claim_one(
                 serde_json::from_reader(resp.into_reader()).map_err(|e| e.to_string())?;
             Ok(ClaimOutcome::Claimed(act))
         }
-        Err(ureq::Error::Status(404, _)) => Ok(ClaimOutcome::Empty),
+        Err(ureq::Error::Status(404, _)) => Ok(ClaimOutcome::Missing),
         Err(ureq::Error::Status(403, resp)) => {
             let txt = resp.into_string().unwrap_or_default();
             Ok(ClaimOutcome::Forbidden(format!(

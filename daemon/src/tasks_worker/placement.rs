@@ -44,7 +44,11 @@ fn measured(raw: &Value) -> Option<Value> {
     {
         return None;
     }
-    let mut identity = json!({});
+    let mut identity = json!({
+        "identity_sha256": raw["identity_sha256"],
+        "binary_sha256": raw["binary_sha256"],
+        "git_rev": raw["git_rev"],
+    });
     for name in PINS {
         if !raw[name].is_null() {
             if !digest(&raw[name]) {
@@ -88,7 +92,18 @@ impl TasksWorker {
             return Value::Null;
         };
         let queue = format!("gpu:{device}");
-        if !self.claim_queues_for(Some(&device)).contains(&queue) {
+        // Registration can succeed while Cloud rejects every claim. Advertise a
+        // device only after its exact queue answered 204 in a recent idle poll.
+        let ready = self
+            .state
+            .lock()
+            .unwrap()
+            .idle_queue
+            .as_ref()
+            .is_some_and(|(q, at)| {
+                q == &queue && at.elapsed().as_secs() < 2 * super::HEARTBEAT_SECS
+            });
+        if !cfg.enabled || !ready || !self.claim_queues_for(Some(&device)).contains(&queue) {
             return Value::Null;
         }
         let cap = self.effective();
@@ -152,6 +167,9 @@ mod tests {
         raw["active_projects"] = json!(["private"]);
         let clean = measured(&raw).unwrap();
         assert!(clean.get("active_projects").is_none());
+        for key in ["identity_sha256", "binary_sha256", "git_rev"] {
+            assert_eq!(clean[key], raw[key]);
+        }
         for (key, bad) in [
             ("identity_sha256", Value::Null),
             ("binary_sha256", json!("a".repeat(64))),

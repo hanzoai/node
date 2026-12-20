@@ -292,6 +292,7 @@ pub(super) struct WorkerLiveState {
     pub busy_reason: Option<String>,
     pub gpu_util_pct: Option<f64>,
     pub last_heartbeat: Option<String>,
+    pub idle_queue: Option<(String, Instant)>,
     pub last_error: Option<String>,
 }
 

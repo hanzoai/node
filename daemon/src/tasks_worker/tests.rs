@@ -2092,6 +2092,33 @@ fn build_named_test_worker(
 }
 
 #[tokio::test]
+async fn placement_requires_a_recent_idle_poll_of_the_registered_gpu_queue() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let worker = build_named_test_worker(dir.path(), &srv.addr, "dgx", "dgx", vec!["normal".into()]);
+    let cfg = worker.cfg.lock().unwrap().clone();
+    assert!(worker.placement(&cfg).await.is_null());
+    for code in [204, 403, 404, 500, 204] {
+        *srv.claim_status_overrides.lock().unwrap() = vec![(GPU.into(), code, String::new())];
+        let poll = worker.poll_and_execute_once("test-jwt-token", 0).await;
+        assert_eq!(poll.is_err(), code == 500);
+        let card = worker.placement(&cfg).await;
+        if code == 204 {
+            assert_eq!(card["queue"], GPU);
+        } else {
+            assert!(card.is_null(), "advertised after HTTP {code}");
+        }
+    }
+    worker.state.lock().unwrap().idle_queue = Some((GPU_HIGH.into(), Instant::now()));
+    assert!(worker.placement(&cfg).await.is_null());
+    worker.state.lock().unwrap().idle_queue = Some((
+        GPU.into(),
+        Instant::now() - Duration::from_secs(2 * HEARTBEAT_SECS),
+    ));
+    assert!(worker.placement(&cfg).await.is_null());
+}
+
+#[tokio::test]
 async fn poll_skips_403_forbidden_queue_and_claims_subsequent_queue() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();

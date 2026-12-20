@@ -200,6 +200,9 @@ The worker claims nothing while storage admission (I/O PSI or free space), a hea
 or research run holds it; `GET /v1/node/worker` reports `busy_reason`. A claimed job that does not declare
 `required_backend: CPU` or `cpu_only` is GPU work: it is released and offered again while utilisation is above
 `max_gpu_util_pct` or the GPU lock is held, and it holds the lock while it runs. A CPU job does neither.
+The fleet heartbeat advertises placement only after an idle poll gets HTTP 204 from the
+linked device's own `gpu:<id>` queue. The hint expires after two heartbeat periods.
+A rejected claim clears it, even when registration and other queues still work.
 For a resident memory evaluation, the worker samples all CUDA devices again before each item.
 A stale reading, a missing device reading or a generation change cannot establish an idle host.
 `hanzo-research jobs list|get` adds `waiting_on` to a scheduled job from its machine's `busy_reason`, status and
