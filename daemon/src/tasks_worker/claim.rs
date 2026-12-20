@@ -292,7 +292,7 @@ impl TasksWorker {
         crate::me::lease_token(claimed, super::now_secs() as i64, || self.active_token())
     }
 
-    async fn lease_credential(self: &Arc<Self>, claimed: &str) -> Option<String> {
+    pub(super) async fn lease_credential(self: &Arc<Self>, claimed: &str) -> Option<String> {
         let worker = Arc::clone(self);
         let original = claimed.to_owned();
         tokio::task::spawn_blocking(move || worker.credential_for_lease(&original))
@@ -746,7 +746,9 @@ impl TasksWorker {
                 &cfg.trusted_grants,
                 now,
             ) == GrantDecision::Authorized;
-        if let Some(reason) = foreign_refusal(
+        // Eval also needs a current, device-bound lane. Neither the job type
+        // nor a device name grants permission to run on this host.
+        let refusal = foreign_refusal(
             &act.r#type.name,
             &act.task_queue,
             &act.input,
@@ -757,7 +759,15 @@ impl TasksWorker {
             &cfg.trusted_grants,
             cfg.accept_others,
             now,
-        ) {
+        )
+        .or_else(|| {
+            if act.r#type.name == super::eval::TYPE {
+                super::eval::refusal(&act.task_queue, (self.device)().as_deref())
+            } else {
+                None
+            }
+        });
+        if let Some(reason) = refusal {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
@@ -1265,6 +1275,10 @@ impl TasksWorker {
                     let cause = run.error.unwrap_or_else(|| format!("command exited with {:?}", run.exit_code));
                     Err(format!("{} (attempt {attempt}): {cause}", run.id))
                 }
+            }
+            super::eval::TYPE => {
+                let live = super::eval::Live::new(Arc::clone(self), cfg.cloud_api.clone(), token.to_owned());
+                super::eval::run(&live, input, super::eval::ITEM_TIMEOUT).await
             }
             other => Err(format!("UnsupportedActivity: {other}")),
         }

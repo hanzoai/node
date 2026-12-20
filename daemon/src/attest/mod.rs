@@ -476,6 +476,17 @@ impl Attestor {
         measure(&identity)
     }
 
+    /// What the engine measures of the model that answers `o` now: the identity a job pins.
+    pub async fn identity(&self, o: &Origin<'_>) -> Result<Measured, Refusal> {
+        self.measured(o).await
+    }
+
+    /// The ledger line written for the generation whose record handle is `record` (64
+    /// lowercase hex digits), when it is among the newest lines of the file.
+    pub fn line(&self, record: &str) -> Option<Value> {
+        self.ledger.find_recent("record", record)
+    }
+
     async fn tier(&self, generation: u64) -> Result<String, Refusal> {
         if let Some((g, t)) = self.tier.lock().unwrap().as_ref() {
             if *g == generation {
