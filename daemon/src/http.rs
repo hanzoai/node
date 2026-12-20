@@ -337,12 +337,13 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
                     .into_iter()
                     .filter(|(k, _)| !crate::attest::is_nonce_header(k))
                     .collect();
+                let bound = d.engine.bind_run(port, auth.as_deref(), model_hint.as_deref()).await;
                 let (status, tail) = proxy(c, head.method, head.target, headers, out_body, port, auth.as_deref(), origin.as_deref(), &[]).await?;
                 if status < 400 {
                     let who = crate::engine::local_principal();
                     let _ = d
                         .engine
-                        .attest_generation(&who, model_hint.as_deref(), port, auth.as_deref(), &plan, &tail)
+                        .attest_generation(&who, model_hint.as_deref(), &bound, &plan, &tail)
                         .await;
                 }
                 Ok(())

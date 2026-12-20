@@ -1,11 +1,12 @@
 //! Compute attestation (HIP-1479): the facts hanzod binds to one generation.
 //!
-//! The engine measures and reports; it holds no key and signs nothing. After every
-//! generation hanzod reads what the engine measured of the loaded model
+//! The engine measures and reports; it holds no key and signs nothing. Before a generation is
+//! forwarded hanzod reads what the managed engine measured of the model
 //! (`GET /v1/learning/identity`: SHA-256 of every file the loader opened, the effective
-//! chat template, the in-situ quantization) and what it ran (`timings.run`:
-//! SHA-256 over the token ids prefilled and generated, the sampler, the tool rounds), and
-//! appends one record to the action ledger, a hash chain (`ledger.rs`) fsynced before the
+//! chat template, the in-situ quantization) and binds the run to it with the engine's stamp
+//! (port, spawn, epoch). After the reply it reads what the engine says it ran (`timings.run`:
+//! SHA-256 over the token ids prefilled and generated, the sampler, the tool rounds, and the
+//! `identity_sha256` it ran under), and appends one record to the action ledger, a hash chain (`ledger.rs`) fsynced before the
 //! record id is returned. The record holds exactly the fields the A-chain already takes:
 //!
 //! - `weights_root`, `tokenizer_root`, `config_root`, `quant_root`: the measured
@@ -33,9 +34,12 @@
 //!
 //! An answer that cannot be recorded is still answered, with the reason in the reply header and
 //! a line in the ledger: an unmeasured model, a reply without a run record, image/audio/video
-//! input the digests do not cover, an engine that did not answer the identity call, a nonce
-//! that is spent or has no message to bind, a ledger that cannot be written or whose chain is
-//! broken. Such an answer carries no record id.
+//! input the digests do not cover, an engine that did not answer the identity call or is not the
+//! one this daemon manages, a nonce that is spent or has no message to bind, a ledger that cannot
+//! be written or whose chain is broken, and a run that is not the one that was bound: the engine
+//! moved between dispatch and reply, or the run names another identity than the one read at
+//! dispatch (`voided`; no digest read after the reply is ever recorded for the run). Such an
+//! answer carries no record id.
 
 use crate::ledger::{self, Ledger};
 use crate::zap::Request;
@@ -87,6 +91,9 @@ pub enum Refusal {
     Reused,
     /// The line could not be made durable, or the file's chain is broken.
     Ledger(String),
+    /// The run is not the one that was bound at dispatch: the engine moved, or the run names
+    /// another identity than the one read before the request was forwarded.
+    Voided(String),
 }
 
 impl Refusal {
@@ -100,6 +107,7 @@ impl Refusal {
             Self::Engine(_) => "engine",
             Self::Reused => "reused-nonce",
             Self::Ledger(_) => "ledger",
+            Self::Voided(_) => "voided",
         }
     }
 
@@ -113,6 +121,7 @@ impl Refusal {
             Self::Engine(m) => format!("engine: {m}"),
             Self::Reused => "reused-nonce".into(),
             Self::Ledger(m) => format!("ledger: {m}"),
+            Self::Voided(m) => format!("voided: {m}"),
         }
     }
 }
@@ -309,6 +318,8 @@ pub fn measure(identity: &Value) -> Result<Measured, Refusal> {
 /// What the engine measured it ran, from the `run` object of a reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
+    /// `identity_sha256` the engine stamped on the run: the model it ran under.
+    pub identity: String,
     pub input_ids: Hash,
     pub output_ids: Hash,
     pub sampling: Hash,
@@ -325,7 +336,13 @@ pub fn parse_run(run: &Value) -> Result<Run, Refusal> {
         digest(run.get(k).and_then(Value::as_str).ok_or_else(|| Refusal::Malformed(format!("run without {k}")))?)
     };
     let count = |k: &str| run.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let identity = run
+        .get("identity_sha256")
+        .and_then(Value::as_str)
+        .filter(|i| !i.is_empty())
+        .ok_or_else(|| Refusal::Malformed("run without identity_sha256".into()))?;
     Ok(Run {
+        identity: identity.to_string(),
         input_ids: field("input_ids_sha256")?,
         output_ids: field("output_ids_sha256")?,
         sampling: field("sampling_sha256")?,
@@ -489,14 +506,39 @@ pub fn lane(method: &str, path: &str) -> bool {
         || (method == "POST" && path.contains("/train/clients/") && path.ends_with("/sample"))
 }
 
+/// The engine this daemon manages, as it stands: where it listens, which spawn it is, and which
+/// epoch of what it says of itself (`/v1/re_isq`, an adapter or a memory bank moves it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub port: Option<u16>,
+    pub generation: u64,
+    pub epoch: u64,
+}
+
+/// What one run is bound to: the identity the engine reported before the request was forwarded,
+/// and the engine's stamp when it reported it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bound {
+    pub stamp: Stamp,
+    pub identity: Value,
+}
+
+/// Binds a run to the identity the engine at `stamp.port` reports now, for `model` or for the
+/// loaded one. The stamp is taken before the read, so a move during the read shows at the reply.
+pub async fn bind(stamp: Stamp, auth: Option<&str>, model: Option<&str>) -> Result<Bound, Refusal> {
+    let port = stamp.port.ok_or_else(|| Refusal::Engine("no engine is loaded".into()))?;
+    let identity = engine_identity(port, auth, model).await?;
+    Ok(Bound { stamp, identity })
+}
+
 /// Where one generation ran.
 pub struct Origin<'a> {
     pub who: &'a str,
     pub model: Option<&'a str>,
-    pub port: u16,
-    pub auth: Option<&'a str>,
-    /// Bumped on every engine spawn: a new generation probes the hardware again.
-    pub generation: u64,
+    /// What the run was bound to at dispatch, or why it could not be.
+    pub bound: &'a Result<Bound, Refusal>,
+    /// The engine as it stands when the reply is recorded.
+    pub now: Stamp,
 }
 
 /// Appends one record per generation.
@@ -522,12 +564,6 @@ impl Attestor {
             .collect();
         let broken = ledger::verify(&path).err();
         Self { ledger: Ledger::open(path), tier: Mutex::new(None), used: Mutex::new(used), broken }
-    }
-
-    /// The engine's identity of the model that answered, read now: the digests are measured at
-    /// load, so the read is cheap, and `/v1/re_isq` moves the quantization without a respawn.
-    async fn measured(&self, o: &Origin<'_>) -> Result<Measured, Refusal> {
-        measure(&engine_identity(o.port, o.auth, o.model).await?)
     }
 
     async fn tier(&self, generation: u64) -> Result<String, Refusal> {
@@ -557,7 +593,7 @@ impl Attestor {
             Err(r) => Err(r),
         };
         if let Err(r) = &outcome {
-            let detail = json!({ "recorded": false, "reason": r.reason(), "generation": o.generation });
+            let detail = json!({ "recorded": false, "reason": r.reason(), "generation": o.now.generation });
             let _ = self.ledger.try_record_with(o.who, ACTION, o.model.unwrap_or("engine"), detail);
         }
         outcome
@@ -586,9 +622,23 @@ impl Attestor {
         if let Some(line) = self.broken {
             return Err(Refusal::Ledger(format!("the chain breaks at line {line}")));
         }
+        let bound = o.bound.as_ref().map_err(Clone::clone)?;
+        if o.now != bound.stamp {
+            return Err(Refusal::Voided(format!(
+                "the engine moved during the run: {:?} at dispatch, {:?} at the reply",
+                bound.stamp, o.now
+            )));
+        }
         let plan = plan.clone()?;
         let run = parse_run(&run_of(body).ok_or(Refusal::NoRun)?)?;
-        let m = self.measured(o).await?;
+        let dispatched = Identity::read(&bound.identity, bound.stamp.generation)?;
+        if run.identity != dispatched.identity_sha256 {
+            return Err(Refusal::Voided(format!(
+                "the run ran under identity {} and was dispatched under {}",
+                run.identity, dispatched.identity_sha256
+            )));
+        }
+        let m = measure(&bound.identity)?;
         let config = config_hash(&m, &run);
         let prompt = match plan.nonce {
             None => None,
@@ -599,12 +649,13 @@ impl Attestor {
                 Some(prompt_hash(&n, &run.input_ids, &item, &request))
             }
         };
-        let tier = self.tier(o.generation).await?;
+        let tier = self.tier(bound.stamp.generation).await?;
         let id = record_id(&m, &run, prompt.as_ref());
         let detail = json!({
             "recorded": true,
             "record": hex::encode(id),
             "model": m.model,
+            "identity_sha256": dispatched.identity_sha256,
             "base_model_sha256": m.base_model_sha256,
             "engine_version": m.engine_version,
             "git_rev": m.git_rev,
@@ -627,7 +678,7 @@ impl Attestor {
             "declared_tier": tier,
             "hardware_attested": false,
             "tee_quote": null,
-            "generation": o.generation,
+            "generation": bound.stamp.generation,
         });
         Ok((id, plan.nonce, detail))
     }

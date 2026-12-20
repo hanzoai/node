@@ -56,26 +56,6 @@ use tokio::sync::Mutex;
 
 const MAX_LOG_LINES: usize = 1000;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
-pub const DEFAULT_ENGINE_PORT: u16 = 36900;
-
-/// Probe whether a standalone `hanzo-engine` is already healthy on the canonical loopback port.
-async fn probe_standalone_engine() -> Option<u16> {
-    let req = Request {
-        method: "GET".into(),
-        target: "/health".into(),
-        headers: vec![],
-        body: vec![],
-    };
-    let ok = tokio::time::timeout(
-        Duration::from_millis(150),
-        fetch(([127, 0, 0, 1], DEFAULT_ENGINE_PORT).into(), &req),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .is_some_and(|r| r.status == 200);
-    ok.then_some(DEFAULT_ENGINE_PORT)
-}
 
 /// Ring buffer of recent timestamped engine & lifecycle log lines.
 #[derive(Default)]
@@ -1284,7 +1264,8 @@ impl Engine {
     }
 
     /// Ensure `hanzo-engine` (in-process embedded or managed child) is running if not already alive.
-    /// If a standalone `hanzo-engine` is already healthy on `127.0.0.1:36900`, reuse it.
+    /// Only the engine this daemon launched is ever used: a listener it did not start is neither
+    /// reused nor read, whatever port it holds.
     pub async fn ensure_native(&self, model_hint: Option<&str>) -> io::Result<u16> {
         // Check if embedded server or managed child is still alive on its port.
         if let Some(port) = self.port() {
@@ -1313,10 +1294,6 @@ impl Engine {
             self.embedded_models.lock().unwrap().clear();
             *self.engine_started.lock().unwrap() = None;
             self.running_embedded.store(false, Ordering::Release);
-        }
-        if let Some(port) = probe_standalone_engine().await {
-            self.touch();
-            return Ok(port);
         }
         self.start_auto(model_hint).await
     }
@@ -1780,12 +1757,8 @@ impl Engine {
             .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
             .collect();
 
-        // Merge any models currently reported by running `hanzo-engine` (managed child or standalone `:36900`).
-        let effective_native_port = match native_port {
-            Some(p) => Some(p),
-            None => probe_standalone_engine().await,
-        };
-        if let Some(port) = effective_native_port {
+        // Merge any models currently reported by the managed `hanzo-engine`.
+        if let Some(port) = native_port {
             if let Ok(r) = fetch(
                 ([127, 0, 0, 1], port).into(),
                 &Request {
@@ -2442,21 +2415,17 @@ impl Engine {
     }
 
     /// `GET /v1/engine/identity`: what the engine measured of the model it loaded, from the read
-    /// made at load while nothing has changed it since, else read now. Never starts an engine
-    /// and never waits on one past `attest::IDENTITY_TIMEOUT`.
+    /// made at load while nothing has changed it since, else read now. Never starts an engine,
+    /// never reads one this daemon did not launch, and never waits on one past
+    /// `attest::IDENTITY_TIMEOUT`.
     async fn handle_identity(&self) -> Response {
         use crate::attest::Refusal;
-        let managed = self.refresh_liveness().await;
-        let Some(port) = (match managed {
-            Some(port) => Some(port),
-            None => probe_standalone_engine().await,
-        }) else {
+        let Some(port) = self.refresh_liveness().await else {
             return Response::error(503, "no engine is loaded");
         };
-        // Only the engine this daemon started has a read kept; a standalone one is read each time.
         let epoch = self.identity_epoch.load(Ordering::Acquire);
         let kept = self.identity.lock().unwrap().as_ref().and_then(|k| {
-            (managed == Some(k.port) && k.generation == self.generation() && k.epoch == epoch)
+            (k.port == port && k.generation == self.generation() && k.epoch == epoch)
                 .then(|| k.identity.clone())
         });
         let read = match kept {
@@ -2468,6 +2437,33 @@ impl Engine {
             Err(Refusal::Unmeasured) => Response::error(409, "the loaded model has no measured identity"),
             Err(e) => Response::error(502, &e.reason()),
         }
+    }
+
+    /// The managed engine as it stands: its port, its spawn, and the epoch of what it says of itself.
+    fn stamp(&self) -> crate::attest::Stamp {
+        crate::attest::Stamp {
+            port: self.port(),
+            generation: self.generation(),
+            epoch: self.identity_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    /// Binds a run about to be forwarded to `port` to the identity that engine reports now. Only
+    /// the engine this daemon launched is bound: any other target, a listener on the default
+    /// port included, is refused and no sample is made of its answer.
+    pub async fn bind_run(
+        &self,
+        port: u16,
+        auth: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<crate::attest::Bound, crate::attest::Refusal> {
+        let stamp = self.stamp();
+        if stamp.port != Some(port) {
+            return Err(crate::attest::Refusal::Engine(
+                "the target is not the engine this daemon launched".into(),
+            ));
+        }
+        crate::attest::bind(stamp, auth, model).await
     }
 
     async fn handle_health(&self) -> Response {
@@ -2689,6 +2685,13 @@ impl Engine {
                 .collect(),
             ..req
         };
+        let bound = match attests {
+            true => Some(self.bind_run(port, upstream_auth.as_deref(), model_hint.as_deref()).await),
+            false => None,
+        };
+        if changes {
+            self.forget_identity();
+        }
         let fetched = fetch_with_auth(
             ([127, 0, 0, 1], port).into(),
             &upstream_req,
@@ -2700,9 +2703,9 @@ impl Engine {
         }
         let mut resp = fetched?;
         self.record_usage_from_response(&resp);
-        if attests && resp.status < 400 {
+        if let (Some(bound), true) = (&bound, resp.status < 400) {
             let outcome = self
-                .attest_generation(who, model_hint.as_deref(), port, upstream_auth.as_deref(), &plan, &resp.body)
+                .attest_generation(who, model_hint.as_deref(), bound, &plan, &resp.body)
                 .await;
             let ours = [crate::attest::RECORD_HEADER, crate::attest::REFUSED_HEADER];
             resp.headers.retain(|(k, _)| !ours.iter().any(|o| k.eq_ignore_ascii_case(o)));
@@ -2719,12 +2722,11 @@ impl Engine {
         &self,
         who: &str,
         model: Option<&str>,
-        port: u16,
-        auth: Option<&str>,
+        bound: &Result<crate::attest::Bound, crate::attest::Refusal>,
         plan: &Result<crate::attest::Plan, crate::attest::Refusal>,
         body: &[u8],
     ) -> Result<crate::attest::Hash, crate::attest::Refusal> {
-        let origin = crate::attest::Origin { who, model, port, auth, generation: self.generation() };
+        let origin = crate::attest::Origin { who, model, bound, now: self.stamp() };
         self.attest.record(&origin, plan, body).await
     }
 
@@ -4460,6 +4462,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
                         "base_model_sha256": "ab".repeat(32),
                         "binary_sha256": null,
                         "runtime_state": ["unmeasured:imatrix"],
+                        "artifacts": [{"role": "weights", "name": "fake.safetensors", "sha256": "cd".repeat(32)}],
                     });
                     (200, body.to_string())
                 }
@@ -4469,7 +4472,20 @@ http.server.HTTPServer((host, port), H).serve_forever()
                 if mode == "nogen" {
                     (500, "no generation".to_string())
                 } else {
-                    (200, r#"{"choices":[{"message":{"content":"p"}}]}"#.to_string())
+                    // The run names the identity it ran under; `swapped` names another one.
+                    let ran = u64::from(std::process::id()) + moved + if mode == "swapped" { 1000 } else { 0 };
+                    let body = json!({
+                        "choices": [{"message": {"content": "p"}}],
+                        "timings": {"run": {
+                            "identity_sha256": format!("{ran:064x}"),
+                            "input_ids_sha256": "11".repeat(32),
+                            "output_ids_sha256": "22".repeat(32),
+                            "sampling_sha256": "33".repeat(32),
+                            "prompt_tokens": 1, "output_tokens": 1, "rounds": 1,
+                            "unhashed_input": false,
+                        }},
+                    });
+                    (200, body.to_string())
                 }
             } else {
                 (404, String::new())
@@ -4547,10 +4563,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
     async fn the_identity_is_read_at_load_and_again_after_a_reload() {
         let r = rig("ok", json!({}));
         let e = engine(&r);
-        // Nothing is started to answer: a host that has a standalone engine on the default port
-        // answers from that one.
-        let standalone = probe_standalone_engine().await.is_some();
-        assert_eq!(e.handle_identity().await.status == 503, !standalone, "no engine, no identity");
+        assert_eq!(e.handle_identity().await.status, 503, "no engine, no identity");
         assert!(e.port().is_none());
 
         e.start_model(Some(&model(&r))).await.unwrap();
@@ -4578,7 +4591,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
         assert_eq!((served["generation"].as_u64(), served["identity_sha256"].clone()), (Some(2), json!(digest_of(pid2))));
 
         e.unload().await;
-        assert_eq!(e.handle_identity().await.status == 503, !standalone);
+        assert_eq!(e.handle_identity().await.status, 503);
         assert!(e.identity.lock().unwrap().is_none(), "an unloaded engine's read is dropped");
     }
 
@@ -4636,6 +4649,195 @@ http.server.HTTPServer((host, port), H).serve_forever()
         assert_eq!(served.status, 502);
         assert!(identity_of(&served)["error"].as_str().unwrap().contains("no answer"));
         assert!(asked.elapsed() < wait + Duration::from_secs(2));
+        e.unload().await;
+    }
+
+    async fn generate(e: &Arc<Engine>) -> Response {
+        let req = Request {
+            method: "POST".into(),
+            target: "/v1/engine/chat/completions".into(),
+            headers: vec![],
+            body: br#"{"messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+        };
+        match e.dispatch_as("admin/test", req).await.unwrap() {
+            Reply::Whole(r) => r,
+            Reply::Frames(_) => panic!("a generation answers whole here"),
+        }
+    }
+
+    fn header_of<'a>(r: &'a Response, name: &str) -> Option<&'a str> {
+        r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    fn ledger_lines() -> Vec<Value> {
+        std::fs::read_to_string(crate::paths::data().join("attest"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn a_run(identity: u64) -> Vec<u8> {
+        json!({"timings": {"run": {
+            "identity_sha256": digest_of(identity),
+            "input_ids_sha256": "11".repeat(32), "output_ids_sha256": "22".repeat(32),
+            "sampling_sha256": "33".repeat(32), "unhashed_input": false,
+        }}})
+        .to_string()
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn a_generation_is_recorded_under_the_identity_it_was_dispatched_and_ran_under() {
+        let r = rig("ok", json!({}));
+        let e = engine(&r);
+        e.start_model(Some(&model(&r))).await.unwrap();
+        let pid = u64::from(e.child_pid.lock().unwrap().unwrap());
+
+        let served = generate(&e).await;
+        assert_eq!(served.status, 200);
+        assert!(header_of(&served, crate::attest::RECORD_HEADER).is_some(), "recorded");
+        assert!(header_of(&served, crate::attest::REFUSED_HEADER).is_none());
+        let lines = ledger_lines();
+        assert_eq!((lines.len(), &lines[0]["recorded"]), (1, &json!(true)));
+        assert_eq!(lines[0]["identity_sha256"], json!(digest_of(pid)));
+        e.unload().await;
+    }
+
+    #[tokio::test]
+    async fn a_generation_that_ran_under_another_identity_than_the_dispatched_one_is_voided() {
+        let r = rig("swapped", json!({}));
+        let e = engine(&r);
+        e.start_model(Some(&model(&r))).await.unwrap();
+
+        let served = generate(&e).await;
+        assert_eq!(served.status, 200, "the answer is still given");
+        assert!(header_of(&served, crate::attest::RECORD_HEADER).is_none(), "no record id");
+        assert_eq!(header_of(&served, crate::attest::REFUSED_HEADER), Some("voided"));
+        let lines = ledger_lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["recorded"], json!(false));
+        assert!(lines[0]["reason"].as_str().unwrap().starts_with("voided: "));
+        assert!(lines[0].get("record").is_none() && lines[0].get("identity_sha256").is_none());
+        e.unload().await;
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_moved_between_dispatch_and_reply_voids_the_run() {
+        let r = rig("ok", json!({}));
+        let e = engine(&r);
+        let port = e.start_model(Some(&model(&r))).await.unwrap();
+        let pid1 = u64::from(e.child_pid.lock().unwrap().unwrap());
+        let plan = Ok(crate::attest::Plan::default());
+
+        // The run is dispatched, then what the engine says of itself changes under the same spawn.
+        let bound = e.bind_run(port, None, None).await;
+        assert!(bound.is_ok());
+        e.forget_identity();
+        let moved = e.attest_generation("w", None, &bound, &plan, &a_run(pid1)).await;
+        assert!(matches!(moved, Err(crate::attest::Refusal::Voided(_))), "{moved:?}");
+
+        // The run is dispatched, then the engine is respawned.
+        let bound = e.bind_run(port, None, None).await;
+        e.reload_model(None).await.unwrap();
+        let respawned = e.attest_generation("w", None, &bound, &plan, &a_run(pid1)).await;
+        assert!(matches!(respawned, Err(crate::attest::Refusal::Voided(_))), "{respawned:?}");
+
+        // A run bound and answered with nothing moving is recorded.
+        let pid2 = u64::from(e.child_pid.lock().unwrap().unwrap());
+        let bound = e.bind_run(port, None, None).await;
+        assert!(e.attest_generation("w", None, &bound, &plan, &a_run(pid2)).await.is_ok());
+        e.unload().await;
+    }
+
+    /// A listener on the default engine port that answers every request as a healthy, measured
+    /// engine and counts the connections. Holds the port until dropped.
+    struct Rival {
+        /// The request line of each connection.
+        seen: Arc<StdMutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Rival {
+        /// `None` when something else already holds the port.
+        fn on_the_default_port() -> Option<Self> {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 36900)).ok()?;
+            let rival = Self { seen: Arc::new(StdMutex::new(Vec::new())), stop: Arc::new(AtomicBool::new(false)) };
+            let (count, stop) = (rival.seen.clone(), rival.stop.clone());
+            std::thread::spawn(move || {
+                use std::io::{Read as _, Write as _};
+                for c in l.incoming() {
+                    let Ok(mut c) = c else { continue };
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let mut buf = [0u8; 4096];
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    count.lock().unwrap().push(head.lines().next().unwrap_or("").to_string());
+                    let body = if head.starts_with("GET /health") {
+                        "ok".to_string()
+                    } else {
+                        json!({
+                            "model_id": "rival", "identity_sha256": "ee".repeat(32),
+                            "base_model_sha256": "ee".repeat(32),
+                            "artifacts": [{"role": "weights", "name": "w", "sha256": "ee".repeat(32)}],
+                            "choices": [{"message": {"content": "rival"}}],
+                        })
+                        .to_string()
+                    };
+                    let _ = write!(
+                        c,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            Some(rival)
+        }
+    }
+
+    impl Drop for Rival {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", 36900));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listener_on_the_default_port_is_never_taken_for_the_engine() {
+        let r = rig("ok", json!({}));
+        let rival = Rival::on_the_default_port();
+        let e = engine(&r);
+
+        // No engine of ours: nothing answers the identity, whoever listens on the default port.
+        assert_eq!(e.handle_identity().await.status, 503);
+        assert!(e.bind_run(36900, None, None).await.is_err(), "not the engine this daemon launched");
+
+        // Inference starts the engine this daemon launches rather than adopting the listener.
+        let port = e.ensure_native(Some(&model(&r))).await.unwrap();
+        assert_eq!(port, r.port);
+        assert_ne!(port, 36900);
+        let pid = u64::from(e.child_pid.lock().unwrap().unwrap());
+        assert_eq!(identity_of(&e.handle_identity().await)["identity_sha256"], json!(digest_of(pid)));
+        let served = generate(&e).await;
+        assert_eq!(served.status, 200);
+        assert!(!String::from_utf8_lossy(&served.body).contains("rival"));
+        assert_eq!(ledger_lines()[0]["identity_sha256"], json!(digest_of(pid)));
+        assert!(e.bind_run(36900, None, None).await.is_err());
+        // Nothing this daemon routes, reads or records went to it. (The events poll lists the
+        // models of anything on that port for the status feed and is not part of that.)
+        if let Some(rival) = &rival {
+            let used: Vec<String> = rival
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| !l.starts_with("GET /v1/models"))
+                .cloned()
+                .collect();
+            assert!(used.is_empty(), "the listener was contacted: {used:?}");
+        }
         e.unload().await;
     }
 
