@@ -109,6 +109,35 @@ impl Ledger {
     }
 }
 
+impl Ledger {
+    /// The newest line whose field `key` is the string `value`, searched in the last
+    /// [`FIND_WINDOW`] bytes of the file only: a caller that just wrote the line it asks for
+    /// finds it there, and a file of any size is never read whole. The line is returned as it
+    /// is on disk, parsed.
+    pub fn find_recent(&self, key: &str, value: &str) -> Option<serde_json::Value> {
+        use std::io::{Read, Seek, SeekFrom};
+        let _head = self.head.lock().unwrap();
+        let mut f = std::fs::File::open(&self.path).ok()?;
+        let len = f.metadata().ok()?.len();
+        let start = len.saturating_sub(FIND_WINDOW);
+        f.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        f.take(FIND_WINDOW).read_to_end(&mut bytes).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines = text.lines();
+        if start > 0 {
+            lines.next(); // the cut at the start of the window is not a whole line
+        }
+        lines
+            .rev()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find(|v| v.get(key).and_then(|x| x.as_str()) == Some(value))
+    }
+}
+
+/// How much of the end of the file [`Ledger::find_recent`] reads.
+const FIND_WINDOW: u64 = 1 << 20;
+
 /// Walk the chain of the ledger at `path`: the number of lines it holds, or the 1-based
 /// number of the first line that does not link to the one before. Lines written before the
 /// ledger was chained (no `prev`, none after them chained) are the unverified start of the
@@ -163,6 +192,28 @@ mod tests {
         assert_eq!(line["who"], "hanzo/z");
         assert_eq!(line["id"], 1);
         assert_eq!(line["prev"], GENESIS);
+    }
+
+    #[test]
+    fn find_recent_returns_the_newest_match_and_reads_only_the_tail() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Ledger::open(d.path().join("ledger"));
+        l.record_with("hanzo/z", "engine.attest", "a", json!({ "record": "r1", "n": 1 }));
+        l.record_with("hanzo/z", "engine.attest", "a", json!({ "record": "r1", "n": 2 }));
+        assert_eq!(l.find_recent("record", "r1").unwrap()["n"], 2);
+        assert!(l.find_recent("record", "r2").is_none());
+        assert!(l.find_recent("record", "").is_none());
+
+        // Push the first line out of the window: a line older than the tail is not found, and
+        // the half line at the cut is not mistaken for one.
+        l.record_with("hanzo/z", "engine.attest", "a", json!({ "record": "old" }));
+        let filler = "x".repeat(4096);
+        for _ in 0..(FIND_WINDOW as usize / 4096 + 8) {
+            l.record_with("hanzo/z", "noise", "a", json!({ "pad": filler }));
+        }
+        l.record_with("hanzo/z", "engine.attest", "a", json!({ "record": "new" }));
+        assert!(l.find_recent("record", "old").is_none());
+        assert_eq!(l.find_recent("record", "new").unwrap()["action"], "engine.attest");
     }
 
     fn written(n: usize) -> (tempfile::TempDir, PathBuf) {

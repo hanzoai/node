@@ -174,7 +174,7 @@ impl TasksWorker {
         crate::me::lease_token(claimed, super::now_secs() as i64, || self.active_token())
     }
 
-    async fn lease_credential(self: &Arc<Self>, claimed: &str) -> Option<String> {
+    pub(super) async fn lease_credential(self: &Arc<Self>, claimed: &str) -> Option<String> {
         let worker = Arc::clone(self);
         let original = claimed.to_owned();
         tokio::task::spawn_blocking(move || worker.credential_for_lease(&original))
@@ -606,14 +606,25 @@ impl TasksWorker {
         // here unless the owner said so: another machine takes it.
         let owner = (self.owner)();
         let by_owner = owner_submitted(act.sender(), owner.as_deref());
-        if let Some(reason) = foreign_refusal(
-            &act.r#type.name,
-            &act.input,
-            is_queue_job,
-            act.sender(),
-            owner.as_deref(),
-            cfg.accept_others,
-        ) {
+        // An eval shard is cloud's own job for the device it names, not a person's: it
+        // runs from this machine's pinned lane and no other, whoever enqueued it.
+        let refused = if act.r#type.name == super::eval::TYPE {
+            if is_queue_job {
+                Some("eval_is_not_a_queue_job")
+            } else {
+                super::eval::refusal(&act.task_queue, &cfg.worker_id, &self.hw.hostname)
+            }
+        } else {
+            foreign_refusal(
+                &act.r#type.name,
+                &act.input,
+                is_queue_job,
+                act.sender(),
+                owner.as_deref(),
+                cfg.accept_others,
+            )
+        };
+        if let Some(reason) = refused {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
@@ -1100,6 +1111,10 @@ impl TasksWorker {
                     let cause = run.error.unwrap_or_else(|| format!("command exited with {:?}", run.exit_code));
                     Err(format!("{} (attempt {attempt}): {cause}", run.id))
                 }
+            }
+            super::eval::TYPE => {
+                let live = super::eval::Live::new(Arc::clone(self), cfg.cloud_api.clone(), token.to_owned());
+                super::eval::run(&live, input, super::eval::ITEM_TIMEOUT).await
             }
             other => Err(format!("UnsupportedActivity: {other}")),
         }

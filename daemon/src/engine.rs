@@ -2629,6 +2629,27 @@ impl Engine {
         self.attest.record(&origin, plan, body).await
     }
 
+    /// What this engine measured of the model that serves `model` now, as the attest ledger
+    /// would bind it to a generation.
+    pub async fn measured(
+        &self,
+        who: &str,
+        model: Option<&str>,
+    ) -> Result<crate::attest::Measured, crate::attest::Refusal> {
+        let (port, rt) = self
+            .resolve_inference_target(model)
+            .await
+            .map_err(|r| crate::attest::Refusal::Engine(format!("no engine answered: {}", r.status)))?;
+        let auth = runtimes::upstream_auth_header(&rt);
+        let origin = crate::attest::Origin { who, model, port, auth: auth.as_deref(), generation: self.generation() };
+        self.attest.identity(&origin).await
+    }
+
+    /// The attest ledger line written for the generation whose record handle is `record`.
+    pub fn attested_line(&self, record: &str) -> Option<Value> {
+        self.attest.line(record)
+    }
+
     /// Dispatch a top-level or internal inference frame (uses local operator identity when no
     /// HTTP principal was supplied).
     pub async fn dispatch(&self, req: Request) -> io::Result<Reply> {
