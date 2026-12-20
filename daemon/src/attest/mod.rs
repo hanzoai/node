@@ -11,12 +11,16 @@
 //! - `weights_root`, `tokenizer_root`, `config_root`, `quant_root`: the measured
 //!   preimage fields of `AIModelRegistry.computeModelSpecHash`.
 //! - `prompt_hash`: `PromptHash`, derived as gen's `spec/fixtures/preimage.json` defines it from
-//!   the request's nonce and the engine's digest of the token ids it read. The caller sends the
-//!   nonce and nothing else that enters the hash; a nonce is spent by the one record that carries
-//!   it. A request without a nonce has no prompt hash.
+//!   the request's nonce, the engine's digest of the token ids it read, and `item_sha256` and
+//!   `request_sha256`, which hanzod computes from the request body it received. The caller sends
+//!   the nonce and nothing else that enters the hash; a nonce is spent by the one record that
+//!   carries it. A request without a nonce has no prompt hash; a nonce on a request with no
+//!   message cannot be bound and is refused.
 //! - `input_ids_sha256`, `output_ids_sha256`, `sampling_sha256`: what the engine measured of the
 //!   token ids it prefilled and produced and of the sampler.
-//! - `config_hash`: what hanzod derives from the sampler digest and the four roots.
+//! - `item_sha256`, `request_sha256`: the digests of the request body as received, before the
+//!   model name is resolved to the served one.
+//! - `config_hash`: hanzod's own field, derived from the sampler digest and the four roots.
 //! - `declared_tier`: the hardware tier `tee` reports, the class `Attestation.Kind` takes. The
 //!   probe reads `nvidia-smi` and `/dev/sev-guest`, so the tier is what the host says of itself.
 //!   `hardware_attested` is true only for a TEE quote collected and verified; no code does that,
@@ -25,16 +29,13 @@
 //! Only hashes leave the host.
 //!
 //! The ledger line says `recorded`, not `attested`: it records what the engine measured and the
-//! host declared, it does not vouch for either. A caller that sends the item or config digest
-//! it expects (`x-hanzo-item-input-sha256`: the engine's digest of the ids it read;
-//! `x-hanzo-config-hash`: `config_hash` above) has the claim checked against the derived value,
-//! and a claim that differs is refused.
+//! host declared, it does not vouch for either.
 //!
 //! An answer that cannot be recorded is still answered, with the reason in the reply header and
 //! a line in the ledger: an unmeasured model, a reply without a run record, image/audio/video
-//! input the digests do not cover, an engine that did not answer the identity call, a claim or a
-//! nonce that does not hold, a ledger that cannot be written or whose chain is broken. Such an
-//! answer carries no record id.
+//! input the digests do not cover, an engine that did not answer the identity call, a nonce
+//! that is spent or has no message to bind, a ledger that cannot be written or whose chain is
+//! broken. Such an answer carries no record id.
 
 use crate::ledger::{self, Ledger};
 use crate::zap::Request;
@@ -50,6 +51,7 @@ pub type Hash = [u8; 32];
 const ROOT_DOMAIN: &[u8] = b"hanzo/attest/root/v1";
 /// The tag of gen's prompt-hash preimage (`spec/fixtures/preimage.json`).
 const PROMPT_TAG: &[u8] = b"hanzo/attest/prompt/v1";
+const REQUEST_TAG: &[u8] = b"hanzo/attest/request/v1";
 const CONFIG_TAG: &[u8] = b"hanzo/attest/config/v1";
 const ACTION: &str = "engine.attest";
 const RECORD_DOMAIN: &[u8] = b"hanzo/attest/record/v1";
@@ -60,11 +62,8 @@ const QUANTIZATION: &str = "quantization.in_situ";
 /// The last bytes of a streamed reply kept to find the final `timings` event.
 pub const TAIL: usize = 64 * 1024;
 
-/// What a request says of itself, 64 lowercase hex digits each: the nonce of its prompt hash
-/// (`X-Hanzo-Request-Nonce` of gen's spec) and, optionally, the item and config digests the
-/// caller expects hanzod to derive.
-pub const ITEM_HEADER: &str = "x-hanzo-item-input-sha256";
-pub const CONFIG_HEADER: &str = "x-hanzo-config-hash";
+/// The nonce of a planned request's prompt hash, 64 lowercase hex digits (`X-Hanzo-Request-Nonce`
+/// of gen's spec). It is the one value of the hash that the caller sends.
 pub const NONCE_HEADER: &str = "x-hanzo-request-nonce";
 pub const RECORD_HEADER: &str = "x-hanzo-run-record";
 pub const REFUSED_HEADER: &str = "x-hanzo-run-refused";
@@ -78,13 +77,11 @@ pub enum Refusal {
     NoRun,
     /// Image, audio or video bytes were input; the digests do not cover them.
     Unhashed,
-    /// A digest is not 64 lowercase hex digits, or the engine named a file this module does
-    /// not place.
+    /// A digest is not 64 lowercase hex digits, a nonce has no message to bind, or the engine
+    /// named a file this module does not place.
     Malformed(String),
     /// The engine did not answer the identity call.
     Engine(String),
-    /// A digest the caller sent is not the one hanzod derived.
-    Mismatch(String),
     /// The nonce is spent: an earlier record carries it.
     Reused,
     /// The line could not be made durable, or the file's chain is broken.
@@ -100,7 +97,6 @@ impl Refusal {
             Self::Unhashed => "unhashed-input",
             Self::Malformed(_) => "malformed",
             Self::Engine(_) => "engine",
-            Self::Mismatch(_) => "mismatch",
             Self::Reused => "reused-nonce",
             Self::Ledger(_) => "ledger",
         }
@@ -114,7 +110,6 @@ impl Refusal {
             Self::Unhashed => "unhashed-input".into(),
             Self::Malformed(m) => format!("malformed: {m}"),
             Self::Engine(m) => format!("engine: {m}"),
-            Self::Mismatch(m) => format!("mismatch: {m}"),
             Self::Reused => "reused-nonce".into(),
             Self::Ledger(m) => format!("ledger: {m}"),
         }
@@ -295,40 +290,107 @@ pub fn run_of(body: &[u8]) -> Option<Value> {
         .last()
 }
 
-/// What a request's headers say: the nonce that makes its prompt hash its own, and the item and
-/// config digests the caller expects, each absent when not sent.
+/// What a request says of itself: its nonce, from the header, and `item_sha256` and
+/// `request_sha256`, hanzod's digests of the body it received; each absent when the request has
+/// none (a body with no message has neither).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Plan {
     pub nonce: Option<Hash>,
     pub item: Option<Hash>,
-    pub config: Option<Hash>,
+    pub request: Option<Hash>,
 }
 
-/// The plan a request carries in its headers: a refusal when a header is not a digest.
-pub fn plan_of<'a>(header: impl Fn(&str) -> Option<&'a str>) -> Result<Plan, Refusal> {
-    let get = |k: &str| header(k).map(|v| digest(v.trim())).transpose();
-    Ok(Plan { nonce: get(NONCE_HEADER)?, item: get(ITEM_HEADER)?, config: get(CONFIG_HEADER)? })
+/// The plan of a request: a refusal when the nonce header is not a digest.
+pub fn plan_of<'a>(header: impl Fn(&str) -> Option<&'a str>, body: &[u8]) -> Result<Plan, Refusal> {
+    let nonce = header(NONCE_HEADER).map(|v| digest(v.trim())).transpose()?;
+    let (item, request) = request_digests(body).unzip();
+    Ok(Plan { nonce, item, request })
 }
 
-/// Whether a request header is one of the plan's three.
-pub fn is_plan_header(name: &str) -> bool {
-    [ITEM_HEADER, CONFIG_HEADER, NONCE_HEADER].iter().any(|h| name.eq_ignore_ascii_case(h))
+/// Whether a request header is the nonce, which is not forwarded to the engine.
+pub fn is_nonce_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case(NONCE_HEADER)
 }
 
-/// `PromptHash` of a request: `SHA-256("hanzo/attest/prompt/v1" || 0x00 || nonce ||
-/// run_prompt_sha256)`, each digest as its 32 bytes (gen `spec/fixtures/preimage.json`).
-/// `run_prompt_sha256` is the engine's digest of the ids it read, never a value the caller sends.
-pub fn prompt_hash(nonce: &Hash, run_prompt: &Hash) -> Hash {
+/// `canon`: JSON with keys sorted, no whitespace, strings as serde_json writes them (non-ASCII
+/// unescaped) and numbers as serde_json writes them, `-0.0` as `0.0`: gen's `canonical_json`.
+fn canon(v: &Value, out: &mut String) {
+    match v {
+        Value::Number(n) if n.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative()) => out.push_str("0.0"),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canon(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            out.push('{');
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(k.clone()).to_string());
+                out.push(':');
+                canon(v, out);
+            }
+            out.push('}');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// `item_sha256` and `request_sha256` of a request body (gen `spec/fixtures/preimage.json`,
+/// `request`). The item is the SHA-256 of the last message's content: a string's bytes, else its
+/// canonical JSON. The request is `SHA-256("hanzo/attest/request/v1" || 0x00 || canon(body))`
+/// of the body without that message and without `stream`, `stream_options` and `user`. None for
+/// a body with no message.
+pub fn request_digests(body: &[u8]) -> Option<(Hash, Hash)> {
+    let mut rest: Value = serde_json::from_slice(body).ok()?;
+    let fields = rest.as_object_mut()?;
+    for k in ["stream", "stream_options", "user"] {
+        fields.remove(k);
+    }
+    let last = fields.get_mut("messages")?.as_array_mut()?.pop()?;
+    let item = match last.get("content") {
+        Some(Value::String(s)) => Sha256::digest(s.as_bytes()),
+        other => {
+            let mut text = String::new();
+            canon(other.unwrap_or(&Value::Null), &mut text);
+            Sha256::digest(text.as_bytes())
+        }
+    };
+    let mut text = String::new();
+    canon(&rest, &mut text);
+    let mut h = Sha256::new();
+    h.update(REQUEST_TAG);
+    h.update([0u8]);
+    h.update(text.as_bytes());
+    Some((item.into(), h.finalize().into()))
+}
+
+/// `PromptHash` of a request: `SHA-256("hanzo/attest/prompt/v1" || 0x00 || nonce || input_ids ||
+/// item || request)`, each digest as its 32 bytes (gen `spec/fixtures/preimage.json`).
+/// `input_ids` is the engine's digest of the ids it read; `item` and `request` are hanzod's
+/// digests of the body; the caller sends only the nonce.
+pub fn prompt_hash(nonce: &Hash, input_ids: &Hash, item: &Hash, request: &Hash) -> Hash {
     let mut h = Sha256::new();
     h.update(PROMPT_TAG);
     h.update([0u8]);
-    h.update(nonce);
-    h.update(run_prompt);
+    for part in [nonce, input_ids, item, request] {
+        h.update(part);
+    }
     h.finalize().into()
 }
 
-/// The arm a generation ran under, as hanzod derives it: `SHA-256("hanzo/attest/config/v1" ||
-/// 0x00 || sampling_sha256 || weights_root || tokenizer_root || config_root || quant_root)`.
+/// The arm a generation ran under, as hanzod derives it for its own ledger line:
+/// `SHA-256("hanzo/attest/config/v1" || 0x00 || sampling_sha256 || weights_root ||
+/// tokenizer_root || config_root || quant_root)`. It is not part of the A-chain's `PromptHash`.
 pub fn config_hash(m: &Measured, run: &Run) -> Hash {
     let mut h = Sha256::new();
     h.update(CONFIG_TAG);
@@ -474,14 +536,16 @@ impl Attestor {
         let run = parse_run(&run_of(body).ok_or(Refusal::NoRun)?)?;
         let m = self.measured(o).await?;
         let config = config_hash(&m, &run);
-        if plan.item.is_some_and(|i| i != run.input_ids) {
-            return Err(Refusal::Mismatch("item_input_sha256".into()));
-        }
-        if plan.config.is_some_and(|c| c != config) {
-            return Err(Refusal::Mismatch("config_hash".into()));
-        }
+        let prompt = match plan.nonce {
+            None => None,
+            Some(n) => {
+                let (item, request) = plan.item.zip(plan.request).ok_or_else(|| {
+                    Refusal::Malformed("a nonce needs a request with a message".into())
+                })?;
+                Some(prompt_hash(&n, &run.input_ids, &item, &request))
+            }
+        };
         let tier = self.tier(o.generation).await?;
-        let prompt = plan.nonce.map(|n| prompt_hash(&n, &run.input_ids));
         let id = record_id(&m, &run, prompt.as_ref());
         let detail = json!({
             "recorded": true,
@@ -495,6 +559,8 @@ impl Attestor {
             "tokenizer_root": hex::encode(m.tokenizer),
             "config_root": hex::encode(m.config),
             "quant_root": hex::encode(m.quant),
+            "item_sha256": plan.item.map(hex::encode),
+            "request_sha256": plan.request.map(hex::encode),
             "config_hash": hex::encode(config),
             "nonce": plan.nonce.map(hex::encode),
             "prompt_hash": prompt.map(hex::encode),
