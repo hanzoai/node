@@ -667,6 +667,26 @@ pub(crate) mod tests {
         assert!(code.contains("slot !~ '^[a-z0-9_]{1,63}$'"), "a slot name is checked where the right is held");
     }
 
+    #[test]
+    fn a_role_that_is_no_superuser_changes_nothing_that_the_one_transaction_does_not_undo() {
+        let code = provisioned();
+        let at = |needle: &str| code.find(needle).unwrap_or_else(|| panic!("provision.sql has no {needle}"));
+        // The file proves it runs in one transaction with autocommit on before its first CREATE.
+        let (autocommit, one) = (at("\\if :AUTOCOMMIT"), at("\\if :one_transaction"));
+        assert!(autocommit < one && one < at("CREATE SCHEMA hanzo_ha") && one < at("CREATE ROLE"));
+        // The superuser check follows the schema and the role, and everything else the file does follows the check: a
+        // session that is no superuser gets, at most, a schema and a role that the transaction rolls back with the error.
+        let superuser = at("IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER)");
+        let before = &code[..superuser];
+        assert_eq!(before.matches("CREATE ").count(), 2, "only the schema and the role come before the check");
+        for never in ["ALTER ", "DROP ", "GRANT ", "REVOKE ", "pg_terminate_backend", "pg_read_file"] {
+            assert!(!before.contains(never), "{never} comes before the superuser check");
+        }
+        for after in ["ALTER ROLE :\"hook_role\" LOGIN", "DROP OWNED BY", "CREATE OR REPLACE FUNCTION", "ALTER FUNCTION", "\nGRANT ", "REVOKE "] {
+            assert!(superuser < at(after), "{after} comes before the superuser check");
+        }
+    }
+
     fn promotion() -> Call {
         Call {
             service: "pg".into(),
@@ -775,6 +795,254 @@ pub(crate) mod tests {
         assert!(unprivileged(Some("off")).is_ok());
         for other in [None, Some("on"), Some(""), Some("OFF"), Some("false")] {
             assert!(unprivileged(other).is_err(), "{other:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_role_that_turns_superuser_at_any_point_stops_every_widening_statement_after_it() {
+        // (operation, the statements of it that widen the engine, in order): promote runs pg_promote, RESET, SET
+        // synchronous_standby_names, reload and one slot; follow runs ALTER SYSTEM and the reload.
+        for (what, total) in [("promote", 5usize), ("follow", 2)] {
+            for flip in 1..=total + 1 {
+                let f = fake(true, 100);
+                f.0.lock().unwrap().su_after = Some(flip);
+                let b = PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow())).with_replication_slots(vec!["sql_0".into()]);
+                let r = if what == "promote" { b.make_writable(&promotion()).await } else { b.follow("10.0.0.57:5432").await };
+                let s = f.0.lock().unwrap();
+                if flip >= total {
+                    assert!(r.is_ok(), "{what}, role flips after {flip}: {r:?}");
+                    assert_eq!(s.log.len(), total, "{what}, role flips after {flip}: {:?}", s.log);
+                } else {
+                    let e = r.unwrap_err();
+                    assert_eq!(e.status(), 502, "{what}, role flips after {flip}");
+                    assert!(e.message().contains("must not be a superuser"), "{what}, role flips after {flip}: {}", e.message());
+                    assert_eq!(s.log.len(), flip, "{what}: nothing widened ran after the role flipped at {flip}: {:?}", s.log);
+                }
+                assert!(s.unchecked.is_empty(), "{what}, role flips after {flip}: {:?}", s.unchecked);
+            }
+        }
+    }
+
+    /// The top-level statements of `sql` as a server with standard_conforming_strings on (its default) reads it: a `;`
+    /// inside a single-quoted literal does not end one.
+    fn statements(sql: &str) -> usize {
+        let (mut count, mut open, mut in_literal) = (0, false, false);
+        let mut chars = sql.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, in_literal) {
+                ('\'', true) if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                }
+                ('\'', _) => {
+                    in_literal = !in_literal;
+                    open = true;
+                }
+                (';', false) => count += usize::from(std::mem::take(&mut open)),
+                (c, _) => open = open || !c.is_whitespace(),
+            }
+        }
+        count + usize::from(open)
+    }
+
+    #[test]
+    fn the_statement_counter_reads_literals_as_the_server_does() {
+        for (sql, want) in [
+            ("SELECT 1", 1),
+            ("SELECT 1;", 1),
+            ("SELECT 1; SELECT 2", 2),
+            ("SELECT 'a;b'", 1),
+            ("SELECT 'it''s; here'", 1),
+            ("ALTER SYSTEM SET x = 'a'';DROP TABLE t;--'", 1),
+            ("ALTER SYSTEM SET x = 'a';DROP TABLE t", 2),
+        ] {
+            assert_eq!(statements(sql), want, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_statement_the_hook_sends_is_one_statement_so_none_runs_in_an_implicit_transaction() {
+        // A template whose option holds a quote, a semicolon and a backslash: quoted twice (libpq's, then SQL's), it stays
+        // one literal.
+        let hostile = FollowTemplate::parse(
+            "host=sql.hanzo.svc hostaddr={host} port={port} user=repl options='-c a=it\\'s;DROP TABLE t;--\\\\' sslmode=verify-full sslrootcert=/run/hanzo/pg-ca.crt",
+        )
+        .unwrap();
+        let mut sent: Vec<String> = Vec::new();
+
+        let f = fake(false, 100);
+        PgBackend::new(f.clone(), "ANY 1 (sql_0)", None).fence_writes().await.unwrap();
+        sent.extend(f.0.lock().unwrap().log.clone());
+
+        let f = fake(true, 100);
+        let slots = vec!["sql_0".to_string(), "sql_1".to_string()];
+        PgBackend::new(f.clone(), "ANY 1 (sql_0, sql_1)", None).with_replication_slots(slots).make_writable(&promotion()).await.unwrap();
+        sent.extend(f.0.lock().unwrap().log.clone());
+
+        let f = fake(true, 100);
+        PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(hostile)).follow("10.0.0.57:5432").await.unwrap();
+        let log = f.0.lock().unwrap().log.clone();
+        assert!(log[0].contains("DROP TABLE t"), "the hostile option reached the statement: {log:?}");
+        sent.extend(log);
+
+        assert!(sent.len() >= 12, "{sent:?}");
+        for sql in [IN_RECOVERY, BACKUP_TIMELINE, DROP_WRITERS] {
+            sent.push(sql.to_string());
+        }
+        for sql in sent {
+            assert_eq!(statements(&sql), 1, "{sql}");
+        }
+    }
+
+    use crate::ha::quasar_zap::tests::{generate_ephemeral_pure_pq_pki, EphemeralPurePqPki};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const WHO: &str = "SELECT current_setting('is_superuser')";
+
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![tag];
+        m.extend_from_slice(&(body.len() as i32 + 4).to_be_bytes());
+        m.extend_from_slice(body);
+        m
+    }
+
+    /// The answer to a query that returns one row of text columns, and the one that returns none.
+    fn answer_row(columns: &[(&str, &str)]) -> Vec<u8> {
+        let mut description = (columns.len() as i16).to_be_bytes().to_vec();
+        let mut row = (columns.len() as i16).to_be_bytes().to_vec();
+        for (name, value) in columns {
+            description.extend_from_slice(name.as_bytes());
+            description.push(0);
+            // table, column number, type text, length, modifier, text format
+            description.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 25, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0]);
+            row.extend_from_slice(&(value.len() as i32).to_be_bytes());
+            row.extend_from_slice(value.as_bytes());
+        }
+        [frame(b'T', &description), frame(b'D', &row), frame(b'C', b"SELECT 1\0")].concat()
+    }
+
+    fn answer_done() -> Vec<u8> {
+        frame(b'C', b"SELECT 0\0")
+    }
+
+    /// An ErrorResponse: the severity and the message in the server's language, the SQLSTATE as it is on every server.
+    fn answer_error(severity: &str, code: &str, message: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (field, value) in [(b'S', severity), (b'V', "ERROR"), (b'C', code), (b'M', message)] {
+            body.push(field);
+            body.extend_from_slice(value.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
+        frame(b'E', &body)
+    }
+
+    /// A Postgres server over the TLS the hook requires. It answers each simple query with what `answer` says, and
+    /// records every query with the number of the connection it came on.
+    struct Wire {
+        port: u16,
+        seen: Arc<Mutex<Vec<(usize, String)>>>,
+    }
+
+    async fn wire(pki: &EphemeralPurePqPki, answer: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Wire {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tls, answer, log) = (crate::ha::pg_tls::tests::acceptor(pki), Arc::new(answer), seen.clone());
+        tokio::spawn(async move {
+            for number in 0usize.. {
+                let Ok((mut s, _)) = listener.accept().await else { return };
+                let (tls, answer, log) = (tls.clone(), answer.clone(), log.clone());
+                tokio::spawn(async move {
+                    let _: std::io::Result<()> = async {
+                        let mut ssl_request = [0u8; 8];
+                        s.read_exact(&mut ssl_request).await?;
+                        s.write_all(b"S").await?;
+                        let mut s = tls.accept(s).await?;
+                        let mut startup = vec![0u8; s.read_i32().await? as usize - 4];
+                        s.read_exact(&mut startup).await?;
+                        // AuthenticationOk, then ReadyForQuery.
+                        s.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await?;
+                        loop {
+                            let tag = s.read_u8().await?;
+                            let mut body = vec![0u8; s.read_i32().await? as usize - 4];
+                            s.read_exact(&mut body).await?;
+                            if tag != b'Q' {
+                                return Ok(());
+                            }
+                            let sql = String::from_utf8_lossy(&body[..body.len() - 1]).into_owned();
+                            log.lock().unwrap().push((number, sql.clone()));
+                            let mut reply = answer(&sql);
+                            reply.extend_from_slice(b"Z\0\0\0\x05I");
+                            s.write_all(&reply).await?;
+                        }
+                    }
+                    .await;
+                });
+            }
+        });
+        Wire { port, seen }
+    }
+
+    fn sessions(dir: &std::path::Path, pki: &EphemeralPurePqPki, port: u16) -> PgSessions {
+        let file = dir.join("conninfo");
+        std::fs::write(&file, crate::ha::pg_tls::tests::conninfo(dir, pki, "127.0.0.1", port)).unwrap();
+        PgSessions { conninfo_file: file, timeout: Duration::from_secs(10) }
+    }
+
+    #[tokio::test]
+    async fn a_checked_statement_goes_down_the_session_that_said_off_after_the_check_and_down_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = generate_ephemeral_pure_pq_pki("pg");
+        let statement = "SELECT pg_reload_conf()";
+        for (said, reply, runs) in [
+            ("off", answer_row(&[("current_setting", "off")]), true),
+            ("on", answer_row(&[("current_setting", "on")]), false),
+            ("OFF", answer_row(&[("current_setting", "OFF")]), false),
+            ("false", answer_row(&[("current_setting", "false")]), false),
+            ("an empty answer", answer_done(), false),
+            ("an empty value", answer_row(&[("current_setting", "")]), false),
+            ("an error", answer_error("ERROR", "57014", "canceling statement due to statement timeout"), false),
+        ] {
+            let server = wire(&pki, move |sql: &str| if sql == WHO { reply.clone() } else { answer_done() }).await;
+            let result = sessions(dir.path(), &pki, server.port).exec(statement).await;
+            assert_eq!(result.is_ok(), runs, "{said}: {result:?}");
+            let seen = server.seen.lock().unwrap().clone();
+            let want: Vec<(usize, String)> =
+                if runs { vec![(0, WHO.into()), (0, statement.into())] } else { vec![(0, WHO.into())] };
+            assert_eq!(seen, want, "{said}: the role is asked of the session that runs the statement, first, and the statement follows only `off`");
+        }
+
+        // The fence and the reads ask nothing: one query, whatever the role would have said.
+        let server = wire(&pki, |_: &str| answer_done()).await;
+        let s = sessions(dir.path(), &pki, server.port);
+        s.exec_any(statement).await.unwrap();
+        s.rows("SELECT current_setting('default_transaction_read_only')").await.unwrap();
+        let seen = server.seen.lock().unwrap().clone();
+        assert_eq!(seen, [(0, statement.to_string()), (1, "SELECT current_setting('default_transaction_read_only')".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn the_sqlstate_that_lets_a_fence_go_on_is_the_servers_code_whatever_language_it_speaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = generate_ephemeral_pure_pq_pki("pg");
+        for (severity, code, message, goes_on) in [
+            ("ERROR", "42501", "permission denied for function drop_writers", true),
+            ("FEHLER", "42501", "keine Berechtigung für Funktion drop_writers", true),
+            ("ERREUR", "42501", "droit refusé pour la fonction drop_writers", true),
+            ("エラー", "42501", "関数drop_writersの権限がありません", true),
+            ("ОШИБКА", "42883", "функция hanzo_ha.drop_writers() не существует", true),
+            ("ERROR", "42883", "la función hanzo_ha.drop_writers() no existe", true),
+            // The words of a refusal under another code are not a refusal, and neither is a code written in the message.
+            ("ERROR", "57014", "permission denied for function drop_writers", false),
+            ("ERROR", "57014", "canceling statement due to statement timeout (SQLSTATE 42501)", false),
+            ("FEHLER", "57014", "die Anweisung wurde abgebrochen (SQLSTATE 42883)", false),
+            ("ERROR", "42P01", "relation \"hanzo_ha.drop_writers\" does not exist", false),
+            ("ERROR", "XX000", "(SQLSTATE 42501)", false),
+        ] {
+            let server = wire(&pki, move |sql: &str| if sql == DROP_WRITERS { answer_error(severity, code, message) } else { answer_done() }).await;
+            let err = sessions(dir.path(), &pki, server.port).exec_any(DROP_WRITERS).await.unwrap_err();
+            assert!(err.message().ends_with(&format!("(SQLSTATE {code})")), "{code} {message}: {}", err.message());
+            assert_eq!(lacks_the_right(&err), goes_on, "{code} {message}: {}", err.message());
         }
     }
 
