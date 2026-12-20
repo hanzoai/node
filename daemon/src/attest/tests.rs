@@ -4,6 +4,37 @@ fn hex32(byte: u8) -> String {
     hex::encode([byte; 32])
 }
 
+#[test]
+fn only_development_records_three_bounded_decision_inputs() {
+    let mut s = json!({
+        "mode":"probe", "history_bytes":24, "first_token":1, "past_last_token":11,
+        "updates":0,"bank_rows":5,"steps":2,"reads":2,"skips":0,"changed":1,
+        "history_sha256":hex32(1), "controller_sha256":hex32(2),
+        "history_ids_sha256":hex32(3),"trace_sha256":hex32(4),
+        "probe_ppm":[0,120000,1000000], "hidden":"never recorded"
+    });
+    let result = session_evidence(&s).unwrap();
+    assert_eq!(result["probe_ppm"], s["probe_ppm"]);
+    assert!(result.get("hidden").is_none());
+    for mode in ["off", "fast", "hmem", "gate", "combined"] {
+        s["mode"] = json!(mode);
+        assert!(session_evidence(&s).is_none());
+    }
+    s["mode"] = json!("probe");
+    for bad in [
+        Value::Null,
+        json!([1]),
+        json!([1, 2, 3, 4]),
+        json!([1, 2, 1000001]),
+        json!([1, -1, 2]),
+        json!([0.5, 1, 2]),
+        json!([1, 2, "3"]),
+    ] {
+        s["probe_ppm"] = bad;
+        assert!(session_evidence(&s).is_none());
+    }
+}
+
 fn identity() -> Value {
     json!({
         "model_id": "zen7",

@@ -222,6 +222,10 @@ while the policy has `gpu: false`; memory admission (engine budget and job reser
 `memory_gib` as its ceiling. Running jobs finish when a window closes. The tray's Capacity menu
 toggles the base `gpu`.
 
+For development only, the `probe` arm can attest entropy, salience and interference
+before the first answer token. Only three integers in millionths pass the filter. All
+other arms reject the probe. No activation vectors enter the record.
+
 ## Node IAM
 
 `daemon/src/auth.rs` checks IAM discovery, the unique signing key named by the JWS,

@@ -363,14 +363,27 @@ pub fn run_of(body: &[u8]) -> Option<Value> {
         .last()
 }
 
-/// Preserve only measured counters and digests. In particular, never put a prompt,
+/// Preserve measured counters, digests and the development probe. Never put a prompt,
 /// an answer or an arbitrary nested engine object in the permanent record.
 fn session_evidence(s: &Value) -> Option<Value> {
     let mode = s["mode"].as_str()?;
-    if !matches!(mode, "off" | "fast" | "hmem" | "gate" | "combined") {
+    if !matches!(mode, "off" | "fast" | "hmem" | "gate" | "combined" | "probe") {
         return None;
     }
     let mut out = json!({"mode":mode});
+    if mode == "probe" {
+        let p = s["probe_ppm"].as_array()?;
+        if p.len() != 3
+            || !p.iter().all(|v| v.as_u64().is_some_and(|n| n <= 1_000_000))
+            || !s["fit_sha256"].is_null()
+            || !s["weights_sha256"].is_null()
+        {
+            return None;
+        }
+        out["probe_ppm"] = Value::Array(p.clone());
+    } else if !s["probe_ppm"].is_null() {
+        return None;
+    }
     for name in [
         "history_bytes",
         "first_token",

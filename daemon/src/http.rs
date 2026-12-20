@@ -869,23 +869,14 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let mock_mcp = dir.path().join("mock-hanzo-mcp.sh");
+        let gen = dir.path().join("hanzo-gen");
         std::fs::write(
-            &mock_mcp,
+            &gen,
             r#"#!/bin/sh
-OUT=""
-DRY=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --out) OUT="$2"; shift 2 ;;
-    --dry-run) DRY="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-printf '{"benchmark_id":"hanzo.mcp.ablation.1to19","pareto_winner":"T1","scrub_verified":true,"tiers":[]}\n' > "$OUT"
-if [ -n "$DRY" ]; then
-  printf '{"benchmark_id":"hanzo.mcp.ablation.1to19","report_sha256":"feedface"}\n' > "$DRY"
-fi
+set -eu
+[ "$1" = "--backend" ] && [ "$2" = "dev" ] || exit 1
+[ "$3" = "--cloud" ] && [ "$4" = "--model" ] || exit 1
+[ "$6" = "--no-link" ] || exit 1
 echo "ok"
 "#,
         )
@@ -893,9 +884,9 @@ echo "ok"
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&mock_mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&gen, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let _mcp_env = ScopedEnv::set("HANZO_MCP_BIN", &mock_mcp);
+        let _gen_env = ScopedEnv::set("HANZO_GEN_BIN", &gen);
 
         let oidc = MockOidc::start().await;
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
@@ -1016,8 +1007,8 @@ echo "ok"
         //    - HTTP with wrong bearer -> 401
         //    - HTTP with valid bearer -> 200
         //    - Unix socket without bearer -> 200
-        let policy_body = r#"{"enabled":true,"user_confirmed":true,"pools":["open-research"],"max_cpu_pct":50,"max_gpu_pct":50}"#;
-        let bench_body = r#"{"tiers":"T1","dry_run":true}"#;
+        let policy_body = r#"{"enabled":true,"user_confirmed":true,"pools":["open-research"],"harnesses":["hanzo-gen"],"max_cpu_pct":50,"max_gpu_pct":50}"#;
+        let bench_body = r#"{"tiers":"T1","harness":"hanzo-gen","task":"route check"}"#;
         let wrong_jwt = oidc.sign("wrong-org", "wrong-user");
 
         for (method, path, body) in [
