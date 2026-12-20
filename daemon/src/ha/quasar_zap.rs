@@ -640,12 +640,22 @@ impl std::fmt::Debug for QuasarValidatorSigner {
     }
 }
 
+/// The fewest bytes a cluster seed may carry.
+pub const MIN_CLUSTER_SEED: usize = 32;
+
 impl QuasarValidatorSigner {
     /// Deterministically derives a BLS12-381 + FIPS 204 ML-DSA-65 validator signer from
-    /// `(cluster_seed, node_id)` with domain separation.
+    /// `(cluster_seed, node_id)` with domain separation. The seed is the root of every
+    /// validator key in the cluster: it is supplied (from KMS), never defaulted, and
+    /// carries at least `MIN_CLUSTER_SEED` bytes.
     pub fn derive(cluster_seed: &[u8], node_id: &str) -> Result<Self, String> {
-        if cluster_seed.is_empty() || node_id.is_empty() {
-            return Err("quasar-zap: cluster_seed and node_id must be non-empty".into());
+        if cluster_seed.len() < MIN_CLUSTER_SEED {
+            return Err(format!(
+                "quasar-zap: cluster_seed must be at least {MIN_CLUSTER_SEED} bytes"
+            ));
+        }
+        if node_id.is_empty() {
+            return Err("quasar-zap: node_id must be non-empty".into());
         }
         let mut bls_h = Sha256::new();
         bls_h.update(b"hanzo/quasar/bls/v1:");
@@ -817,12 +827,7 @@ fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
             .iter()
             .copied()
             .filter(|(scheme, _)| {
-                matches!(
-                    *scheme,
-                    SignatureScheme::ML_DSA_44
-                        | SignatureScheme::ML_DSA_65
-                        | SignatureScheme::ML_DSA_87
-                )
+                matches!(*scheme, SignatureScheme::ML_DSA_65)
             })
             .collect();
         let mut pq_all = Vec::new();
@@ -898,21 +903,16 @@ fn verify_local_key_is_mldsa(provider: &CryptoProvider, key: &PrivateKeyDer<'_>)
         .key_provider
         .load_private_key(key.clone_key())
         .map_err(|e| format!("quasar-zap TLS: load private key: {e}"))?;
-    let pq_schemes = [
-        SignatureScheme::ML_DSA_65,
-        SignatureScheme::ML_DSA_87,
-        SignatureScheme::ML_DSA_44,
-    ];
-    if signing.choose_scheme(&pq_schemes).is_none() {
+    if signing.choose_scheme(&[SignatureScheme::ML_DSA_65]).is_none() {
         return Err(
-            "quasar-zap pure-PQ TLS requires a FIPS 204 ML-DSA-65/87/44 private key (classical P-256/RSA/Ed25519 keys are forbidden)"
+            "quasar-zap pure-PQ TLS requires a FIPS 204 ML-DSA-65 private key (classical keys and the other ML-DSA sizes are forbidden)"
                 .into(),
         );
     }
     Ok(())
 }
 
-/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65/87/44`).
+/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65`).
 pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcceptor, String> {
     let provider = build_pure_pq_crypto_provider();
     let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "server certificate")?;
@@ -1663,8 +1663,8 @@ pub struct QuasarZapServerConfig {
     pub node_id: String,
     pub chain_id: u32,
     pub tls: QuasarZapTlsConfig,
-    /// When `None`, derives a deterministic ML-DSA-65 + BLS12-381 signer from
-    /// `cluster_seed` (or `node_id` if unset).
+    /// When `signers` is empty, a deterministic ML-DSA-65 + BLS12-381 signer is derived from
+    /// `cluster_seed`; the server refuses to start with neither.
     pub cluster_seed: Option<Vec<u8>>,
     /// Optional explicit validator signers (e.g. for multi-validator quorum tests).
     pub signers: Vec<QuasarValidatorSigner>,
@@ -1688,7 +1688,6 @@ impl Default for QuasarZapServerConfig {
 
 pub struct QuasarZapServerHandle {
     pub listen_addr: SocketAddr,
-    pub tls_enabled: bool,
     pub chain_id: u32,
     pub validator_mldsa_pub_key_hex: String,
     adapter: Arc<KeeperAdapter>,
@@ -1758,21 +1757,17 @@ impl QuasarZapServer {
             .await
             .map_err(|e| format!("quasar-zap: seed /keeper system nodes: {e}"))?;
 
-        let tls_enabled = cfg.tls.is_enabled();
-        let tls_acceptor = if tls_enabled {
-            Some(build_pure_pq_server_acceptor(&cfg.tls)?)
-        } else {
-            None
-        };
+        // The listener has no plaintext mode: a missing bundle is an error here.
+        let tls_acceptor = build_pure_pq_server_acceptor(&cfg.tls)?;
 
         let signers = if !cfg.signers.is_empty() {
             cfg.signers.clone()
         } else {
             let seed = cfg
                 .cluster_seed
-                .clone()
-                .unwrap_or_else(|| format!("hanzo-hanzod-quasar-default-seed:{}", cfg.node_id).into_bytes());
-            vec![QuasarValidatorSigner::derive(&seed, &cfg.node_id)?]
+                .as_deref()
+                .ok_or("quasar-zap: validator signing needs a cluster seed")?;
+            vec![QuasarValidatorSigner::derive(seed, &cfg.node_id)?]
         };
         let validator_mldsa_pub_key_hex = signers
             .first()
@@ -1928,7 +1923,6 @@ impl QuasarZapServer {
 
         Ok(QuasarZapServerHandle {
             listen_addr: bound_addr,
-            tls_enabled,
             chain_id: cfg.chain_id,
             validator_mldsa_pub_key_hex,
             adapter,
@@ -1987,7 +1981,7 @@ fn broadcast_watch_event(
 #[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     listener: TcpListener,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls_acceptor: TlsAcceptor,
     tls_cfg: QuasarZapTlsConfig,
     server_node_id: String,
     adapter: Arc<KeeperAdapter>,
@@ -2041,29 +2035,22 @@ async fn accept_loop(
                 conns,
                 subs: Arc::clone(&subs),
             };
-            if let Some(acc) = acceptor {
-                let tls_stream = match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    acc.accept(stream),
-                )
-                .await
-                {
-                    Ok(Ok(s)) => s,
-                    _ => return,
-                };
-                if verify_negotiated_server_tls(tls_stream.get_ref().1, &tcfg).is_err() {
-                    return;
-                }
-                serve_connection(
-                    conn_id, tls_stream, &node_id, adapter, chain, subs, emitted, gate, shut,
-                )
-                .await;
-            } else {
-                serve_connection(
-                    conn_id, stream, &node_id, adapter, chain, subs, emitted, gate, shut,
-                )
-                .await;
+            let tls_stream = match tokio::time::timeout(
+                Duration::from_secs(10),
+                acceptor.accept(stream),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                _ => return,
+            };
+            if verify_negotiated_server_tls(tls_stream.get_ref().1, &tcfg).is_err() {
+                return;
             }
+            serve_connection(
+                conn_id, tls_stream, &node_id, adapter, chain, subs, emitted, gate, shut,
+            )
+            .await;
         });
     }
 }
@@ -3525,14 +3512,19 @@ pub(crate) mod tests {
     }
 
     fn mldsa65_pkcs8_pem(seed: &[u8; 32]) -> String {
+        mldsa_pkcs8_pem(seed, 0x12)
+    }
+
+    /// `oid_tail` is the last arc of 2.16.840.1.101.3.4.3.x: 0x11 ML-DSA-44, 0x12 -65, 0x13 -87.
+    fn mldsa_pkcs8_pem(seed: &[u8; 32], oid_tail: u8) -> String {
         // RFC 9881 ML-DSA PrivateKey seed choice: [0] IMPLICIT OCTET STRING (32 bytes)
         // wrapped in OneAsymmetricKey PrivateKeyInfo OCTET STRING.
         let seed_choice = der_tlv(0x80, seed);
-        let pkcs8 = der_seq(&[
-            der_int(0),
-            der_mldsa65_alg_id(),
-            der_tlv(0x04, &seed_choice),
-        ]);
+        let alg = der_seq(&[der_tlv(
+            0x06,
+            &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, oid_tail],
+        )]);
+        let pkcs8 = der_seq(&[der_int(0), alg, der_tlv(0x04, &seed_choice)]);
         pem_encode("PRIVATE KEY", &pkcs8)
     }
 
@@ -3869,6 +3861,49 @@ pub(crate) mod tests {
         }
     }
 
+    const TEST_SEED: &[u8] = b"hanzo-quasar-test-cluster-seed-0123456789";
+
+    fn server_tls(pki: &EphemeralPurePqPki) -> QuasarZapTlsConfig {
+        QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem.clone()),
+            key_pem: Some(pki.server_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn client_tls(pki: &EphemeralPurePqPki) -> QuasarZapTlsConfig {
+        QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.client_cert_pem.clone()),
+            key_pem: Some(pki.client_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        }
+    }
+
+    /// A server config that can start: the bundle and the seed a listener needs.
+    fn serving(pki: &EphemeralPurePqPki, node_id: &str) -> QuasarZapServerConfig {
+        QuasarZapServerConfig {
+            node_id: node_id.into(),
+            tls: server_tls(pki),
+            cluster_seed: Some(TEST_SEED.to_vec()),
+            ..Default::default()
+        }
+    }
+
+    async fn dial(addr: SocketAddr, pki: &EphemeralPurePqPki) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let connector = build_pure_pq_client_connector(&client_tls(pki)).unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .expect("Pure-PQ mTLS 1.3 handshake must succeed")
+    }
+
     async fn start_local_server(
         cfg: QuasarZapServerConfig,
     ) -> (TempDir, Arc<dyn StorageBackend>, QuasarZapServerHandle) {
@@ -4034,9 +4069,9 @@ pub(crate) mod tests {
 
     #[test]
     fn quasar_cert_mldsa65_quorum_verification_and_tamper_rejection() {
-        let s0 = QuasarValidatorSigner::derive(b"cluster-seed-1", "hanzod-0").unwrap();
-        let s1 = QuasarValidatorSigner::derive(b"cluster-seed-1", "hanzod-1").unwrap();
-        let s2 = QuasarValidatorSigner::derive(b"cluster-seed-1", "hanzod-2").unwrap();
+        let s0 = QuasarValidatorSigner::derive(TEST_SEED, "hanzod-0").unwrap();
+        let s1 = QuasarValidatorSigner::derive(TEST_SEED, "hanzod-1").unwrap();
+        let s2 = QuasarValidatorSigner::derive(TEST_SEED, "hanzod-2").unwrap();
         assert_eq!(s0.mldsa_public_key_raw().len(), 1952);
 
         let mut pubkeys = BTreeMap::new();
@@ -4096,8 +4131,8 @@ pub(crate) mod tests {
         );
 
         // Real Pure-PQ mTLS 1.3 server with 2 ML-DSA-65 validators.
-        let s0 = QuasarValidatorSigner::derive(b"pq-mtls-seed", "hanzod-0").unwrap();
-        let s1 = QuasarValidatorSigner::derive(b"pq-mtls-seed", "hanzod-1").unwrap();
+        let s0 = QuasarValidatorSigner::derive(TEST_SEED, "hanzod-0").unwrap();
+        let s1 = QuasarValidatorSigner::derive(TEST_SEED, "hanzod-1").unwrap();
         let mut pubkeys = BTreeMap::new();
         pubkeys.insert(s0.node_id.clone(), s0.mldsa_public_key_raw().to_vec());
         pubkeys.insert(s1.node_id.clone(), s1.mldsa_public_key_raw().to_vec());
@@ -4118,7 +4153,6 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let (_dir, backend, handle) = start_local_server(cfg).await;
-        assert!(handle.tls_enabled);
 
         // Dial with Pure-PQ mTLS 1.3 client (MLKEM1024 + ML-DSA-65 client cert).
         let cli_tls = QuasarZapTlsConfig {
@@ -4217,24 +4251,105 @@ pub(crate) mod tests {
         backend.stop().await;
     }
 
+    // ── What the listener refuses to start without ──
+
+    async fn serve_on_local_backend(cfg: QuasarZapServerConfig) -> Result<QuasarZapServerHandle, String> {
+        let (dir, backend, handle) = {
+            let dir = TempDir::new().unwrap();
+            let qb = QuasarBackend::open(QuasarConfig {
+                data_dir: dir.path().to_path_buf(),
+                node_id: "n".into(),
+                listen_addr: String::new(),
+                advertise_addr: String::new(),
+                peers: Vec::new(),
+                quorum: 1,
+                heartbeat_interval: Duration::from_millis(200),
+                lease_timeout: Duration::from_secs(5),
+                rpc_timeout: Duration::from_secs(2),
+                sync_writes: false,
+                bft: None,
+            })
+            .await
+            .unwrap();
+            let backend: Arc<dyn StorageBackend> = Arc::new(qb);
+            backend.start().await.unwrap();
+            let adapter = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+            (dir, Arc::clone(&backend), QuasarZapServer::serve(adapter, "127.0.0.1:0", cfg).await)
+        };
+        backend.stop().await;
+        drop(dir);
+        handle
+    }
+
+    #[tokio::test]
+    async fn a_listener_with_no_tls_bundle_does_not_start() {
+        let cfg = QuasarZapServerConfig {
+            cluster_seed: Some(TEST_SEED.to_vec()),
+            ..Default::default()
+        };
+        let err = serve_on_local_backend(cfg).await.err().expect("a plaintext listener started");
+        assert!(err.contains("TLS"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_listener_with_no_cluster_seed_does_not_start_and_derives_no_default_key() {
+        let pki = generate_ephemeral_pure_pq_pki("noseed");
+        let cfg = QuasarZapServerConfig {
+            cluster_seed: None,
+            ..serving(&pki, "hanzod-0")
+        };
+        let err = serve_on_local_backend(cfg).await.err().expect("a listener signed with a default key");
+        assert!(err.contains("cluster seed"), "{err}");
+    }
+
+    #[test]
+    fn a_validator_key_needs_a_seed_of_real_length() {
+        assert!(QuasarValidatorSigner::derive(b"", "n0").is_err());
+        assert!(QuasarValidatorSigner::derive(b"short", "n0").is_err());
+        assert!(QuasarValidatorSigner::derive(&[7u8; MIN_CLUSTER_SEED - 1], "n0").is_err());
+        assert!(QuasarValidatorSigner::derive(&[7u8; MIN_CLUSTER_SEED], "").is_err());
+        assert!(QuasarValidatorSigner::derive(&[7u8; MIN_CLUSTER_SEED], "n0").is_ok());
+    }
+
+    #[test]
+    fn only_ml_dsa_65_signs_or_is_verified() {
+        let algs = pure_pq_mldsa_sig_algs();
+        let schemes: Vec<_> = algs.mapping.iter().map(|(s, _)| *s).collect();
+        assert_eq!(schemes, vec![SignatureScheme::ML_DSA_65]);
+
+        let provider = build_pure_pq_crypto_provider();
+        let seed = [9u8; 32];
+        for (tail, name) in [(0x11u8, "ML-DSA-44"), (0x13u8, "ML-DSA-87")] {
+            let pem = mldsa_pkcs8_pem(&seed, tail);
+            let key = parse_key_from_pem(pem.as_bytes(), "test").unwrap();
+            let err = verify_local_key_is_mldsa(&provider, &key)
+                .err()
+                .unwrap_or_else(|| panic!("{name} key accepted"));
+            assert!(err.contains("ML-DSA"), "{name}: {err}");
+        }
+        let pem = mldsa65_pkcs8_pem(&seed);
+        let key = parse_key_from_pem(pem.as_bytes(), "test").unwrap();
+        verify_local_key_is_mldsa(&provider, &key).expect("an ML-DSA-65 key is the one accepted");
+    }
+
     // ── Test 4: Pipelined ApplyBatch, Atomic Multi, Watches, FilteredList & Ephemeral Expiry ──
 
     #[tokio::test]
     async fn pipelined_apply_atomic_multi_watches_and_ephemeral_expiry() {
+        let pki = generate_ephemeral_pure_pq_pki("pipelined");
         let cfg = QuasarZapServerConfig {
-            node_id: "hanzod-local".into(),
             session_reaper_interval: Duration::from_millis(60),
-            ..Default::default()
+            ..serving(&pki, "hanzod-local")
         };
         let (_dir, backend, handle) = start_local_server(cfg).await;
 
         let mut c1 = TestQuasarClient::handshake(
-            TcpStream::connect(handle.listen_addr).await.unwrap(),
+            dial(handle.listen_addr, &pki).await,
             "cli-writer",
         )
         .await;
         let mut c2 = TestQuasarClient::handshake(
-            TcpStream::connect(handle.listen_addr).await.unwrap(),
+            dial(handle.listen_addr, &pki).await,
             "cli-watcher",
         )
         .await;
@@ -4383,7 +4498,7 @@ pub(crate) mod tests {
         // 4. Short-lived session creates ephemeral znode -> expires -> reaper deletes it ->
         //    c2 receives 0x3C WatchEvent(OP_REMOVE, "/m/ephem-lock") AND Exists returns ZNONODE!
         let mut c3 = TestQuasarClient::handshake(
-            TcpStream::connect(handle.listen_addr).await.unwrap(),
+            dial(handle.listen_addr, &pki).await,
             "cli-ephem",
         )
         .await;
@@ -4498,6 +4613,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn three_node_quasar_quorum_and_failover() {
+        let pki = generate_ephemeral_pure_pq_pki("three");
         let mut ports = Vec::new();
         for _ in 0..3 {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4565,11 +4681,7 @@ pub(crate) mod tests {
             let adapter = KeeperAdapter::start(Arc::clone(&backends[i]))
                 .await
                 .unwrap();
-            let zcfg = QuasarZapServerConfig {
-                node_id: peers[i].id.clone(),
-                cluster_seed: Some(b"three-node-cluster-seed".to_vec()),
-                ..Default::default()
-            };
+            let zcfg = serving(&pki, &peers[i].id);
             let zh = QuasarZapServer::serve(adapter, "127.0.0.1:0", zcfg)
                 .await
                 .unwrap();
@@ -4579,7 +4691,7 @@ pub(crate) mod tests {
 
         // Write via leader's Quasar ZAP listener, read linearizably via follower!
         let mut cli_leader = TestQuasarClient::handshake(
-            TcpStream::connect(handles[lid].listen_addr).await.unwrap(),
+            dial(handles[lid].listen_addr, &pki).await,
             "ds-0",
         )
         .await;
@@ -4599,9 +4711,7 @@ pub(crate) mod tests {
         assert!(aresp.ok);
 
         let mut cli_follower = TestQuasarClient::handshake(
-            TcpStream::connect(handles[follower_idx].listen_addr)
-                .await
-                .unwrap(),
+            dial(handles[follower_idx].listen_addr, &pki).await,
             "ds-1",
         )
         .await;
@@ -4636,7 +4746,7 @@ pub(crate) mod tests {
         let nlid = new_leader.expect("surviving 2-node quorum must elect new leader");
 
         let mut cli_after = TestQuasarClient::handshake(
-            TcpStream::connect(handles[nlid].listen_addr).await.unwrap(),
+            dial(handles[nlid].listen_addr, &pki).await,
             "ds-2",
         )
         .await;

@@ -224,7 +224,6 @@ impl HaConfig {
                 "keeper_tls_mtls": cfg.keeper_tls.is_enabled(),
                 "keeper_require_auth": cfg.keeper_require_auth,
                 "quasar_zap_listen": cfg.quasar_zap_listen,
-                "quasar_zap_tls_mtls": cfg.quasar_zap_tls.is_enabled(),
                 "sync_writes": cfg.client_endpoint().contains("sync=true"),
                 "writer_services": services,
             }),
@@ -462,22 +461,8 @@ impl HaConfig {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true)
         });
-        let quasar_zap_require_tls = str_opt(
-            &[
-                "HANZO_HA_QUASAR_ZAP_REQUIRE_TLS",
-                "HANZO_QUASAR_ZAP_REQUIRE_TLS",
-            ],
-            "quasar_zap_require_tls",
-        )
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or_else(|| {
-            json_cfg
-                .get("quasar_zap_require_tls")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        });
         let quasar_zap_tls = QuasarZapTlsConfig {
-            enabled: quasar_zap_require_tls,
+            enabled: quasar_zap_listen.is_some(),
             require_client_cert: quasar_zap_require_client_cert,
             cert_path: str_opt(
                 &["HANZO_HA_QUASAR_ZAP_TLS_CERT", "HANZO_QUASAR_ZAP_TLS_CERT"],
@@ -496,7 +481,7 @@ impl HaConfig {
             .map(PathBuf::from),
             ..Default::default()
         };
-        if quasar_zap_listen.is_some() && quasar_zap_tls.is_enabled() {
+        if quasar_zap_listen.is_some() {
             let missing_cert_or_key =
                 quasar_zap_tls.cert_path.is_none() || quasar_zap_tls.key_path.is_none();
             let missing_ca =
@@ -515,6 +500,16 @@ impl HaConfig {
             ],
             "quasar_zap_cluster_seed",
         );
+        if quasar_zap_listen.is_some()
+            && quasar_zap_cluster_seed
+                .as_ref()
+                .is_none_or(|s| s.len() < crate::ha::quasar_zap::MIN_CLUSTER_SEED)
+        {
+            keeper_config_errors.push(format!(
+                "quasar-zap validator signing requires HANZO_HA_QUASAR_ZAP_CLUSTER_SEED of at least {} bytes",
+                crate::ha::quasar_zap::MIN_CLUSTER_SEED
+            ));
+        }
         let quasar_zap_chain_id = str_opt(
             &["HANZO_HA_QUASAR_ZAP_CHAIN_ID", "HANZO_QUASAR_ZAP_CHAIN_ID"],
             "quasar_zap_chain_id",
@@ -787,7 +782,6 @@ struct RunningHa {
 
 struct QuasarZapRef {
     listen_addr: SocketAddr,
-    tls_enabled: bool,
     chain_id: u32,
     validator_mldsa_pub_key_hex: String,
     adapter: Arc<KeeperAdapter>,
@@ -1130,7 +1124,6 @@ impl Ha {
             let m = qz.metrics_fn();
             QuasarZapRef {
                 listen_addr: qz.listen_addr,
-                tls_enabled: qz.tls_enabled,
                 chain_id: qz.chain_id,
                 validator_mldsa_pub_key_hex: qz.validator_mldsa_pub_key_hex.clone(),
                 adapter: Arc::clone(qz.adapter()),
@@ -1363,7 +1356,6 @@ impl Ha {
                         "protocol": "zap+pq",
                         "opcodes": "0x39-0x3D",
                         "consensus": "quasar",
-                        "tls_mtls": qz.tls_enabled,
                         "chain_id": qz.chain_id,
                         "validator_mldsa_pub_key_hex": qz.validator_mldsa_pub_key_hex,
                         "last_zxid": qz.adapter.last_committed_index(),
@@ -4378,17 +4370,50 @@ mod tests {
         assert!(cfg2.config_error.is_some());
     }
 
+    const TEST_SEED: &str = "hanzo-ha-test-cluster-seed-0123456789ab";
+
     #[tokio::test]
     async fn quasar_zap_runs_without_legacy_keeper_and_fails_closed_on_missing_mtls() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // 1. Missing Pure-PQ mTLS credentials fail closed in HaConfig & preflight.
         let mut missing_pq_tls = HashMap::new();
         missing_pq_tls.insert("HANZO_HA_QUASAR_ZAP_LISTEN".into(), "127.0.0.1:9182".into());
-        missing_pq_tls.insert("HANZO_HA_QUASAR_ZAP_REQUIRE_TLS".into(), "true".into());
+        missing_pq_tls.insert("HANZO_HA_QUASAR_ZAP_CLUSTER_SEED".into(), TEST_SEED.into());
         let bad_cfg = HaConfig::from_sources(&Value::Null, &missing_pq_tls);
-        assert!(bad_cfg.config_error.is_some());
-        let (ok, pf) = HaConfig::preflight(&Value::Null, &missing_pq_tls).await;
+        assert!(
+            bad_cfg.config_error.as_deref().is_some_and(|e| e.contains("mTLS")),
+            "a listener with no TLS bundle was accepted: {:?}",
+            bad_cfg.config_error
+        );
+        let (ok, _) = HaConfig::preflight(&Value::Null, &missing_pq_tls).await;
         assert!(!ok);
+
+        // The same listener with a bundle but no seed, and with a short one, is refused too.
+        let pki = crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki("ha-zap");
+        let pki_dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, pem: &str| {
+            let p = pki_dir.path().join(name);
+            std::fs::write(&p, pem).unwrap();
+            p.display().to_string()
+        };
+        let mut bundled = HashMap::new();
+        bundled.insert("HANZO_HA_QUASAR_ZAP_LISTEN".into(), "127.0.0.1:9182".into());
+        bundled.insert("HANZO_HA_QUASAR_ZAP_TLS_CERT".into(), write("server.pem", &pki.server_cert_pem));
+        bundled.insert("HANZO_HA_QUASAR_ZAP_TLS_KEY".into(), write("server.key", &pki.server_key_pem));
+        bundled.insert("HANZO_HA_QUASAR_ZAP_TLS_CA".into(), write("ca.pem", &pki.ca_cert_pem));
+        let no_seed = HaConfig::from_sources(&Value::Null, &bundled);
+        assert!(
+            no_seed.config_error.as_deref().is_some_and(|e| e.contains("CLUSTER_SEED")),
+            "{:?}",
+            no_seed.config_error
+        );
+        bundled.insert("HANZO_HA_QUASAR_ZAP_CLUSTER_SEED".into(), "short".into());
+        let short = HaConfig::from_sources(&Value::Null, &bundled);
+        assert!(
+            short.config_error.as_deref().is_some_and(|e| e.contains("CLUSTER_SEED")),
+            "{:?}",
+            short.config_error
+        );
 
         // 2. Native Quasar ZAP starts cleanly inside Ha with ZERO legacy :9181 Keeper listener.
         let dir = tempfile::tempdir().unwrap();
@@ -4404,7 +4429,9 @@ mod tests {
         env.insert("HANZO_HA_DATA_DIR".into(), dir.path().display().to_string());
         env.insert("HANZO_HA_SYNC".into(), "false".into());
         env.insert("HANZO_HA_QUASAR_ZAP_LISTEN".into(), qz_addr.clone());
-        env.insert("HANZO_HA_QUASAR_ZAP_CLUSTER_SEED".into(), "test-cluster-seed".into());
+        env.extend(bundled.into_iter());
+        env.insert("HANZO_HA_QUASAR_ZAP_LISTEN".into(), qz_addr.clone());
+        env.insert("HANZO_HA_QUASAR_ZAP_CLUSTER_SEED".into(), TEST_SEED.into());
 
         let cfg = HaConfig::from_sources(&Value::Null, &env);
         assert!(cfg.config_error.is_none());
@@ -4431,8 +4458,37 @@ mod tests {
             1952 * 2
         );
 
-        // Verify live ZAP v2 NodeID handshake directly on the embedded hanzod port.
-        let mut stream = tokio::net::TcpStream::connect(&qz_addr).await.unwrap();
+        // A plaintext client gets nothing: the listener speaks only Pure-PQ mTLS.
+        let mut plain = tokio::net::TcpStream::connect(&qz_addr).await.unwrap();
+        let plain_hs = crate::ha::quasar_zap::encode_zap_node_id_handshake("datastore-plain");
+        let _ = plain.write_all(&(plain_hs.len() as u32).to_le_bytes()).await;
+        let _ = plain.write_all(&plain_hs).await;
+        let mut sink = [0u8; 4];
+        let got = tokio::time::timeout(Duration::from_secs(5), plain.read(&mut sink))
+            .await
+            .expect("the listener left a plaintext client waiting");
+        // Closed, reset, or one TLS alert record (type 21); never a ZAP frame.
+        assert!(
+            matches!(got, Ok(0) | Err(_)) || sink[0] == 21,
+            "a plaintext client was answered: {got:?} {sink:?}"
+        );
+
+        // Verify live ZAP v2 NodeID handshake over Pure-PQ mTLS on the embedded hanzod port.
+        let connector = crate::ha::quasar_zap::build_pure_pq_client_connector(
+            &crate::ha::quasar_zap::QuasarZapTlsConfig {
+                enabled: true,
+                cert_pem: Some(pki.client_cert_pem.clone()),
+                key_pem: Some(pki.client_key_pem.clone()),
+                ca_pem: Some(pki.ca_cert_pem.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tcp = tokio::net::TcpStream::connect(&qz_addr).await.unwrap();
+        let mut stream = connector
+            .connect(rustls_pki_types::ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .expect("Pure-PQ mTLS 1.3 handshake must succeed");
         let cli_hs = crate::ha::quasar_zap::encode_zap_node_id_handshake("datastore-probe");
         stream.write_all(&(cli_hs.len() as u32).to_le_bytes()).await.unwrap();
         stream.write_all(&cli_hs).await.unwrap();
