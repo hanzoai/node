@@ -730,8 +730,10 @@ impl TasksWorker {
         }
         let hb_stop = Arc::new(AtomicBool::new(false));
         let canceled = Arc::new(Notify::new());
+        let paused = Arc::new(Notify::new());
         let hb_handle = {
             let canceled = Arc::clone(&canceled);
+            let paused = Arc::clone(&paused);
             let me = Arc::clone(self);
             let stop = Arc::clone(&hb_stop);
             let tok = token.to_string();
@@ -770,10 +772,12 @@ impl TasksWorker {
                         )
                     })
                     .await;
-                    // The engine refuses a heartbeat on a finished activity: that is
-                    // how a cancel (or an expired lease) reaches a running job.
+                    // The engine refuses a heartbeat on a finished or paused activity:
+                    // that is how a cancel, pause, or expired lease reaches a running job.
                     if let Ok(Err(e)) = &beat {
-                        if e.contains("activity terminal") {
+                        if e.contains("activity conflict: paused") || e.contains("activity paused") {
+                            paused.notify_one();
+                        } else if e.contains("activity terminal") {
                             canceled.notify_one();
                         }
                     }
@@ -784,13 +788,25 @@ impl TasksWorker {
 
         // Dropping the run kills the job's whole process group (SIGTERM, then
         // SIGKILL after a grace period so a checkpointing job can save).
+        let mut paused_by_operator = false;
         let outcome = tokio::select! {
             r = self.execute_claimed(&act.r#type.name, &wf_id, &run_id, act.attempt.max(1), &act.input, &cfg, token, is_queue_job, by_owner) => r,
+            _ = paused.notified() => {
+                paused_by_operator = true;
+                Err("paused".to_string())
+            }
             _ = canceled.notified() => Err("canceled".to_string()),
             _ = tokio::time::sleep(slice_limit.unwrap_or_default()), if slice_limit.is_some() => Err("research window ended".to_string()),
         };
         hb_stop.store(true, Ordering::Relaxed);
         hb_handle.abort();
+
+        // Operator paused this running activity: the subprocess has already been
+        // signaled cleanly to yield GPU resources, and the engine holds the job in
+        // PAUSED state until resumed — do NOT mark it failed.
+        if paused_by_operator {
+            return Ok(true);
+        }
 
         // Only the bridge above writes these; a submitter-supplied value would be
         // spliced into a URL carrying this worker's token. Queue jobs have
