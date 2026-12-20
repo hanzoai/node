@@ -214,16 +214,53 @@ pub(super) fn chosen_workspace(input: &Value, by_owner: bool) -> Option<String> 
         .map(str::to_owned)
 }
 
-/// The sandbox a job runs in. A queue job's is the operator's, except that an
-/// explicit CPU VM request is kept (see `execution_sandbox`). Off a queue it is the
-/// owner's own choice for the owner's own job, and the VM for anyone else's: what
-/// another person writes in `sandbox` never moves their command onto the host.
+/// A key as a reader that folds case reads it: ASCII case, the long s (U+017F) and the
+/// Kelvin sign (U+212A), which Go's `encoding/json` matches to `s` and `k`.
+fn folded(key: &str) -> String {
+    key.chars()
+        .map(|c| match c {
+            '\u{17f}' => 's',
+            '\u{212a}' => 'k',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// Whether the job declares the microVM class: `runtime_class` is exactly `"kvm"`. Cloud
+/// stamps it on every fleet job and a submitter cannot unset it. A job that declares
+/// anything else (another string, another type, or the key spelled with another case,
+/// which a reader that folds would take for this one) is `Err`: it is refused, never
+/// read as no class.
+pub(super) fn microvm_class(input: &Value) -> Result<bool, String> {
+    let refused = || "InvalidConfig: runtime_class must be exactly \"kvm\"".to_string();
+    let Some(fields) = input.as_object() else {
+        return Ok(false);
+    };
+    if fields.keys().any(|k| k != "runtime_class" && folded(k) == "runtime_class") {
+        return Err(refused());
+    }
+    match fields.get("runtime_class") {
+        None => Ok(false),
+        Some(Value::String(class)) if class == "kvm" => Ok(true),
+        Some(_) => Err(refused()),
+    }
+}
+
+/// The sandbox a job runs in. A job that declares a runtime class runs in the VM,
+/// whoever sent it and whatever else it asks for; the host is never its sandbox. A
+/// queue job's is the operator's, except that an explicit CPU VM request is kept (see
+/// `execution_sandbox`). Off a queue it is the owner's own choice for the owner's own
+/// job, and the VM for anyone else's: what another person writes in `sandbox` never
+/// moves their command onto the host.
 pub(super) fn job_sandbox(
     input: &Value,
     queued: bool,
     by_owner: bool,
     owner_host: bool,
 ) -> Option<String> {
+    if microvm_class(input) != Ok(false) {
+        return Some("hanzo-vm".to_string());
+    }
     if owner_host && input.get("sandbox").and_then(Value::as_str) != Some("hanzo-vm") {
         return Some("workspace".to_string());
     }
@@ -1094,6 +1131,12 @@ impl TasksWorker {
         by_owner: bool,
         by_grant: bool,
     ) -> Result<Value, String> {
+        // A job that declares the microVM class runs a command in it or does not run: a
+        // coding turn, a bot, a team task or an eval has no VM to run in.
+        let microvm = microvm_class(input)?;
+        if microvm && act_type != "echo" && !COMMANDS.contains(&act_type) {
+            return Err(format!("InvalidConfig: runtime_class kvm runs commands in the microVM, not {act_type}"));
+        }
         if is_queue_job {
             // A queue job runs a command and nothing else: no model-driven coding
             // turns, bot or team tasks, and no submitter-chosen workspace.
@@ -1209,7 +1252,10 @@ impl TasksWorker {
                 // `_submitter` is never read. Scoped grantees still cannot pick arbitrary host
                 // `workspace` or `project` paths.
                 let host_authorized = by_owner || by_grant;
-                let owner_host = !is_queue_job && cfg.owner_runs && host_authorized;
+                let owner_host = !is_queue_job && cfg.owner_runs && host_authorized && !microvm;
+                if microvm && self.research.vm_bin().is_none() {
+                    return Err("RuntimeUnavailable: runtime_class kvm needs the microVM runtime (hanzo-vm), which this machine does not have".to_string());
+                }
                 // A queue job learns who it is and where to checkpoint. The
                 // directory is stable across attempts, so a job requeued after a
                 // lost worker (P2/P3) resumes instead of restarting.

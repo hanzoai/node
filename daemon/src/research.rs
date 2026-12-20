@@ -1159,6 +1159,9 @@ pub struct Research {
     active: AtomicUsize,
     idle_notify: Arc<Notify>,
     allow_workspace: bool,
+    /// What a test says the machine's microVM runtime is: a binary, or none.
+    #[cfg(test)]
+    vm_for_test: Option<Option<PathBuf>>,
 }
 
 impl Research {
@@ -1218,6 +1221,8 @@ impl Research {
             active: AtomicUsize::new(0),
             idle_notify,
             allow_workspace: std::env::var("HANZO_RESEARCH_ALLOW_WORKSPACE").as_deref() == Ok("1"),
+            #[cfg(test)]
+            vm_for_test: None,
         }
     }
 
@@ -1225,6 +1230,21 @@ impl Research {
     pub fn allow_workspace_for_test(mut self) -> Self {
         self.allow_workspace = true;
         self
+    }
+
+    #[cfg(test)]
+    pub fn vm_for_test(mut self, vm: Option<PathBuf>) -> Self {
+        self.vm_for_test = Some(vm);
+        self
+    }
+
+    /// The microVM runtime this machine has, if any.
+    pub fn vm_bin(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(vm) = &self.vm_for_test {
+            return vm.clone();
+        }
+        discover_hanzo_vm()
     }
 
     pub fn load_share_policy(&self) -> io::Result<SharePolicy> {
@@ -1830,7 +1850,7 @@ impl Research {
     }
 
     pub fn health(&self) -> Value {
-        let vm_bin = discover_hanzo_vm();
+        let vm_bin = self.vm_bin();
         let runs = self.list_runs().unwrap_or_default();
         let running = runs.iter().filter(|r| r.status == "running").count();
         json!({
@@ -1865,7 +1885,7 @@ impl Research {
         let vm_bin = select_research_runtime(
             req.sandbox.as_deref(),
             self.allow_workspace || req.owner_host,
-            discover_hanzo_vm(),
+            self.vm_bin(),
         )?;
         // A disposable VM has no host mounts. Never treat a caller-provided
         // directory or files left on the host as outputs of this guest.

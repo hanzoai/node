@@ -361,6 +361,18 @@ generation. The ledger line holds the fields that commit and reveal take. The Ru
 (`vendor/lux-evm/src/poai`) credits only the ML-DSA-65 cert-set lane and refuses an envelope that
 carries the Corona lane; hanzod verifies no A-chain envelope and needs neither.
 
+## `runtime_class` (jobs that must not touch the host)
+
+`daemon/src/tasks_worker/claim.rs` (`microvm_class`). Cloud stamps `runtime_class: "kvm"` on every fleet job it
+dispatches. A job that declares it runs a command (`hanzod.run`, `research.bench`, `research.tick`, `fn.run`) in
+`hanzo-vm` and nowhere else, whoever sent it (owner, trusted submitter, grantee or another person) and on any lane:
+`job_sandbox` is `hanzo-vm`, `owner_host` is off. A machine with no `hanzo-vm` fails the job
+`RuntimeUnavailable`; it never falls back to the host or to runc. Any other declaration is `InvalidConfig`:
+another string, another JSON type, `null`, or the key spelled with another case (`Runtime_Class`, a long s), which a
+reader that folds case reads as the same key. A coding turn, bot, team task or eval has no VM, so it fails
+`InvalidConfig` when it declares the class. A job that declares none keeps its lane's policy (the owner's own CLI
+dispatch). The run record's `sandbox` is where it ran (`hanzo-vm`) and is the job's result field.
+
 ## `eval.run` (sealed evals)
 
 `daemon/src/tasks_worker/eval.rs`. Cloud's eval service enqueues one shard (1 to 25 items) on this machine's own
