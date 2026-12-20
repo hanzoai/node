@@ -23,6 +23,7 @@
 //! - `GET  /v1/engine/pulls`      live status/progress of all active & recent model pulls
 //! - `DELETE /v1/engine/pulls/{repo}` / `POST /v1/engine/pull/cancel`  cancel a specific pull
 //! - `GET  /v1/engine/health`     engine health (200 idle when no model loaded yet)
+//! - `GET  /v1/engine/identity`   the digests the engine measured of the loaded model (`identity_sha256`, `base_model_sha256`, `binary_sha256`, `runtime_state`), read from the engine at load and after any change, never waiting on it past `attest::IDENTITY_TIMEOUT`
 //!
 //! OpenAI + Anthropic/Claude inference endpoints (both `/v1/*` and `/v1/engine/*`):
 //! - `POST /v1/chat/completions`       & `/v1/engine/chat/completions`
@@ -343,6 +344,20 @@ pub struct Engine {
     last_exit_code: StdMutex<Option<i32>>,
     /// One record per generation (HIP-1479).
     attest: crate::attest::Attestor,
+    /// What the engine measured of the model it loaded, as `GET /v1/engine/identity` serves it.
+    identity: StdMutex<Option<Known>>,
+    /// Moves whenever the engine's state can have changed under the same generation (a
+    /// forwarded request that is not a generation or a read); a `Known` read under another
+    /// epoch is not served.
+    identity_epoch: AtomicU64,
+}
+
+/// The identity read from the engine on `port` at `generation`, under `epoch`.
+struct Known {
+    port: u16,
+    generation: u64,
+    epoch: u64,
+    identity: crate::attest::Identity,
 }
 
 impl Engine {
@@ -386,6 +401,8 @@ impl Engine {
             reload_count: AtomicU64::new(0),
             last_exit_code: StdMutex::new(None),
             attest: crate::attest::Attestor::new(crate::paths::data().join("attest")),
+            identity: StdMutex::new(None),
+            identity_epoch: AtomicU64::new(0),
         }
     }
 
@@ -661,8 +678,26 @@ impl Engine {
     }
 
     /// Internal serialized startup implementation supporting explicit binary/spec/timeout
-    /// injection for process-level lifecycle tests without environment switches.
+    /// injection for process-level lifecycle tests without environment switches. An engine that
+    /// came up has its identity read before the lock is released, so `GET /v1/engine/identity`
+    /// answers from what was measured at this load.
     async fn start_model_locked(
+        &self,
+        model_hint: Option<&str>,
+        bin_override: Option<PathBuf>,
+        spec_override: Option<ModelLaunchSpec>,
+        startup_timeout: Duration,
+    ) -> io::Result<u16> {
+        let port = self
+            .launch_locked(model_hint, bin_override, spec_override, startup_timeout)
+            .await?;
+        if let Err(why) = self.read_identity(port).await {
+            self.logs.push("WARN", format!("hanzo-engine identity not read at load: {}", why.reason()));
+        }
+        Ok(port)
+    }
+
+    async fn launch_locked(
         &self,
         model_hint: Option<&str>,
         bin_override: Option<PathBuf>,
@@ -1326,6 +1361,7 @@ impl Engine {
             self.maintenance_paused.store(true, Ordering::Release);
         }
         let was_running = self.port().is_some();
+        self.forget_identity();
         *self.port.lock().unwrap() = None;
         *self.child_pid.lock().unwrap() = None;
         *self.active_model.lock().unwrap() = None;
@@ -2381,6 +2417,59 @@ impl Engine {
         )
     }
 
+    /// The engine's identity can have changed: what was read is no longer served.
+    fn forget_identity(&self) {
+        self.identity_epoch.fetch_add(1, Ordering::AcqRel);
+        *self.identity.lock().unwrap() = None;
+    }
+
+    /// Read the loaded model's identity from the engine on `port`, bounded, and keep it when it
+    /// is the engine this daemon manages and nothing moved while the engine answered.
+    async fn read_identity(&self, port: u16) -> Result<crate::attest::Identity, crate::attest::Refusal> {
+        let epoch = self.identity_epoch.load(Ordering::Acquire);
+        let generation = self.generation();
+        let auth = runtimes::upstream_auth_header("hanzo-engine");
+        let reply = crate::attest::engine_identity(port, auth.as_deref(), None).await?;
+        let identity = crate::attest::Identity::read(&reply, generation)?;
+        let mut kept = self.identity.lock().unwrap();
+        if self.port() == Some(port)
+            && self.generation() == generation
+            && self.identity_epoch.load(Ordering::Acquire) == epoch
+        {
+            *kept = Some(Known { port, generation, epoch, identity: identity.clone() });
+        }
+        Ok(identity)
+    }
+
+    /// `GET /v1/engine/identity`: what the engine measured of the model it loaded, from the read
+    /// made at load while nothing has changed it since, else read now. Never starts an engine
+    /// and never waits on one past `attest::IDENTITY_TIMEOUT`.
+    async fn handle_identity(&self) -> Response {
+        use crate::attest::Refusal;
+        let managed = self.refresh_liveness().await;
+        let Some(port) = (match managed {
+            Some(port) => Some(port),
+            None => probe_standalone_engine().await,
+        }) else {
+            return Response::error(503, "no engine is loaded");
+        };
+        // Only the engine this daemon started has a read kept; a standalone one is read each time.
+        let epoch = self.identity_epoch.load(Ordering::Acquire);
+        let kept = self.identity.lock().unwrap().as_ref().and_then(|k| {
+            (managed == Some(k.port) && k.generation == self.generation() && k.epoch == epoch)
+                .then(|| k.identity.clone())
+        });
+        let read = match kept {
+            Some(identity) => Ok(identity),
+            None => self.read_identity(port).await,
+        };
+        match read {
+            Ok(identity) => Response::json(200, &serde_json::to_value(&identity).unwrap_or_default()),
+            Err(Refusal::Unmeasured) => Response::error(409, "the loaded model has no measured identity"),
+            Err(e) => Response::error(502, &e.reason()),
+        }
+    }
+
     async fn handle_health(&self) -> Response {
         if let Some(port) = self.port() {
             if let Ok(r) = fetch(
@@ -2567,11 +2656,17 @@ impl Engine {
             ("GET", _, Some("/health")) => {
                 return Ok(Reply::Whole(self.handle_health().await));
             }
+            ("GET", _, Some("/identity")) => {
+                return Ok(Reply::Whole(self.handle_identity().await));
+            }
             _ => {}
         }
 
         // Inference / passthrough routes.
         let attests = crate::attest::lane(&req.method, &path);
+        // A forwarded request that is neither a read nor a generation can change what the
+        // engine says of itself (`/v1/re_isq`, an adapter, a memory bank).
+        let changes = !attests && !matches!(method, "GET" | "HEAD");
         let plan = crate::attest::plan_of(|k| req.header(k), &req.body);
         let model_hint = extract_model_from_body(&req.body);
         let (port, rt) = match self.resolve_inference_target(model_hint.as_deref()).await {
@@ -2594,12 +2689,16 @@ impl Engine {
                 .collect(),
             ..req
         };
-        let mut resp = fetch_with_auth(
+        let fetched = fetch_with_auth(
             ([127, 0, 0, 1], port).into(),
             &upstream_req,
             upstream_auth.as_deref(),
         )
-        .await?;
+        .await;
+        if changes {
+            self.forget_identity();
+        }
+        let mut resp = fetched?;
         self.record_usage_from_response(&resp);
         if attests && resp.status < 400 {
             let outcome = self
@@ -4347,6 +4446,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
             _ => {}
         }
         let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let mut moved = 0u64;
         for c in l.incoming() {
             let Ok(mut c) = c else { continue };
             let mut buf = [0u8; 4096];
@@ -4356,8 +4456,34 @@ http.server.HTTPServer((host, port), H).serve_forever()
             let _ = c.set_read_timeout(Some(Duration::from_millis(30)));
             while matches!(c.read(&mut buf), Ok(k) if k > 0) {}
             let line = head.lines().next().unwrap_or("");
+            if mode == "silent" && line.starts_with("GET /v1/learning/identity") {
+                // Takes the request and never answers it.
+                std::thread::spawn(move || {
+                    let _held = c;
+                    std::thread::sleep(Duration::from_secs(60));
+                });
+                continue;
+            }
             let (status, body) = if line.starts_with("GET /health") {
                 (200, "ok".to_string())
+            } else if line.starts_with("POST /v1/re_isq") {
+                // Moves what the engine says of itself under the same generation.
+                moved += 1;
+                (200, "{}".to_string())
+            } else if line.starts_with("GET /v1/learning/identity") {
+                if mode == "unmeasured" {
+                    (409, r#"{"error":"unmeasured"}"#.to_string())
+                } else {
+                    let pid = u64::from(std::process::id()) + moved;
+                    let body = json!({
+                        "model_id": "fake",
+                        "identity_sha256": format!("{pid:064x}"),
+                        "base_model_sha256": "ab".repeat(32),
+                        "binary_sha256": null,
+                        "runtime_state": ["unmeasured:imatrix"],
+                    });
+                    (200, body.to_string())
+                }
             } else if line.starts_with("GET /v1/models") {
                 (200, r#"{"data":[{"id":"fake"}]}"#.to_string())
             } else if line.starts_with("POST /v1/chat/completions") {
@@ -4428,6 +4554,110 @@ http.server.HTTPServer((host, port), H).serve_forever()
         assert!(e.unload_with_pause(true).await);
         assert!(gone(pid2));
         assert!(e.is_maintenance_paused() && e.port().is_none());
+    }
+
+    fn identity_of(r: &Response) -> Value {
+        serde_json::from_slice(&r.body).unwrap()
+    }
+
+    fn digest_of(pid: u64) -> String {
+        format!("{pid:064x}")
+    }
+
+    #[tokio::test]
+    async fn the_identity_is_read_at_load_and_again_after_a_reload() {
+        let r = rig("ok", json!({}));
+        let e = engine(&r);
+        // Nothing is started to answer: a host that has a standalone engine on the default port
+        // answers from that one.
+        let standalone = probe_standalone_engine().await.is_some();
+        assert_eq!(e.handle_identity().await.status == 503, !standalone, "no engine, no identity");
+        assert!(e.port().is_none());
+
+        e.start_model(Some(&model(&r))).await.unwrap();
+        let pid1 = u64::from(e.child_pid.lock().unwrap().unwrap());
+        {
+            let kept = e.identity.lock().unwrap();
+            let kept = kept.as_ref().expect("read at load");
+            assert_eq!((kept.generation, &kept.identity.identity_sha256), (1, &digest_of(pid1)));
+        }
+        let served = e.handle_identity().await;
+        assert_eq!(served.status, 200);
+        assert_eq!(
+            identity_of(&served),
+            json!({
+                "model_id": "fake", "generation": 1, "identity_sha256": digest_of(pid1),
+                "base_model_sha256": "ab".repeat(32), "binary_sha256": null,
+                "runtime_state": ["unmeasured:imatrix"],
+            })
+        );
+
+        e.reload_model(None).await.unwrap();
+        let pid2 = u64::from(e.child_pid.lock().unwrap().unwrap());
+        assert_ne!(pid1, pid2);
+        let served = identity_of(&e.handle_identity().await);
+        assert_eq!((served["generation"].as_u64(), served["identity_sha256"].clone()), (Some(2), json!(digest_of(pid2))));
+
+        e.unload().await;
+        assert_eq!(e.handle_identity().await.status == 503, !standalone);
+        assert!(e.identity.lock().unwrap().is_none(), "an unloaded engine's read is dropped");
+    }
+
+    #[tokio::test]
+    async fn what_changes_the_engine_is_read_again_and_a_generation_is_not_such_a_change() {
+        let r = rig("ok", json!({}));
+        let e = engine(&r);
+        e.start_model(Some(&model(&r))).await.unwrap();
+        let pid = u64::from(e.child_pid.lock().unwrap().unwrap());
+        let call = |method: &str, target: &str| {
+            let req = Request { method: method.into(), target: target.into(), headers: vec![], body: b"{}".to_vec() };
+            let e = e.clone();
+            async move { e.dispatch_as("admin/test", req).await.unwrap() }
+        };
+        assert_eq!(identity_of(&e.handle_identity().await)["identity_sha256"], json!(digest_of(pid)));
+
+        // A read and a generation leave what was read in place.
+        call("GET", "/v1/engine/models").await;
+        call("POST", "/v1/engine/chat/completions").await;
+        assert!(e.identity.lock().unwrap().is_some());
+
+        // `/v1/re_isq` moves the engine's identity under the same generation.
+        call("POST", "/v1/engine/re_isq").await;
+        assert!(e.identity.lock().unwrap().is_none());
+        let served = identity_of(&e.handle_identity().await);
+        assert_eq!((served["generation"].as_u64(), served["identity_sha256"].clone()), (Some(1), json!(digest_of(pid + 1))));
+        assert!(e.identity.lock().unwrap().is_some(), "and the new read is kept");
+        e.unload().await;
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_measured_nothing_declares_no_identity() {
+        let r = rig("unmeasured", json!({}));
+        let e = engine(&r);
+        e.start_model(Some(&model(&r))).await.unwrap();
+        assert!(e.identity.lock().unwrap().is_none());
+        let served = e.handle_identity().await;
+        assert_eq!(served.status, 409);
+        assert!(identity_of(&served).get("identity_sha256").is_none());
+        e.unload().await;
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_does_not_answer_is_an_error_within_the_bound_not_a_hang() {
+        let r = rig("silent", json!({}));
+        let e = engine(&r);
+        let loaded = Instant::now();
+        e.start_model(Some(&model(&r))).await.unwrap();
+        let wait = crate::attest::IDENTITY_TIMEOUT;
+        assert!(loaded.elapsed() < wait + Duration::from_secs(4), "the load did not wait on it");
+        assert!(e.logs.tail(50).0.iter().any(|l| l.contains("identity not read at load")));
+
+        let asked = Instant::now();
+        let served = e.handle_identity().await;
+        assert_eq!(served.status, 502);
+        assert!(identity_of(&served)["error"].as_str().unwrap().contains("no answer"));
+        assert!(asked.elapsed() < wait + Duration::from_secs(2));
+        e.unload().await;
     }
 
     #[tokio::test]

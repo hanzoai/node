@@ -680,3 +680,117 @@ async fn an_answer_that_cannot_be_recorded_is_still_noted_with_the_reason() {
     assert_eq!(reasons, ["unmeasured-model", "no-run-record", "unhashed-input"]);
     assert!(lines.iter().all(|l| l["recorded"] == false && l.get("record").is_none()));
 }
+
+/// An engine that answers each connection with `status` and `body`.
+async fn engine_answering(status: u16, body: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let body = body.to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let r = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(r.as_bytes()).await;
+        }
+    });
+    port
+}
+
+fn served_identity() -> Value {
+    json!({
+        "model_id": "zen7",
+        "identity_sha256": hex32(1),
+        "base_model_sha256": hex32(2),
+        "binary_sha256": hex32(3),
+        "runtime_state": ["unmeasured:imatrix"],
+    })
+}
+
+#[test]
+fn the_served_identity_is_what_the_engine_measured_and_nothing_declared() {
+    let id = Identity::read(&served_identity(), 7).unwrap();
+    assert_eq!(
+        serde_json::to_value(&id).unwrap(),
+        json!({
+            "model_id": "zen7", "generation": 7, "identity_sha256": hex32(1),
+            "base_model_sha256": hex32(2), "binary_sha256": hex32(3),
+            "runtime_state": ["unmeasured:imatrix"],
+        })
+    );
+
+    // A binary the engine could not read, and an engine older than `runtime_state`.
+    let mut older = served_identity();
+    older["binary_sha256"] = Value::Null;
+    older.as_object_mut().unwrap().remove("runtime_state");
+    let id = Identity::read(&older, 1).unwrap();
+    assert_eq!((id.binary_sha256, id.runtime_state), (None, vec![]));
+
+    // No digest is filled in for one the engine did not give.
+    for field in ["identity_sha256", "base_model_sha256"] {
+        let mut v = served_identity();
+        v.as_object_mut().unwrap().remove(field);
+        assert!(matches!(Identity::read(&v, 1), Err(Refusal::Malformed(_))), "{field}");
+        v[field] = json!(null);
+        assert!(matches!(Identity::read(&v, 1), Err(Refusal::Malformed(_))), "{field}");
+    }
+    let (upper, short) = ("A".repeat(64), "a".repeat(63));
+    for bad in ["", "AB", upper.as_str(), short.as_str()] {
+        let mut v = served_identity();
+        v["identity_sha256"] = json!(bad);
+        assert!(matches!(Identity::read(&v, 1), Err(Refusal::Malformed(_))), "{bad}");
+        let mut v = served_identity();
+        v["binary_sha256"] = json!(bad);
+        assert!(matches!(Identity::read(&v, 1), Err(Refusal::Malformed(_))), "binary {bad}");
+    }
+    let mut v = served_identity();
+    v["runtime_state"] = json!("unmeasured:imatrix");
+    assert!(matches!(Identity::read(&v, 1), Err(Refusal::Malformed(_))));
+}
+
+#[tokio::test]
+async fn the_engine_identity_read_is_bounded_and_names_what_went_wrong() {
+    let ok = engine_answering(200, &served_identity().to_string()).await;
+    assert_eq!(engine_identity(ok, None, None).await.unwrap(), served_identity());
+
+    let unmeasured = engine_answering(409, r#"{"error":"unmeasured"}"#).await;
+    assert_eq!(engine_identity(unmeasured, None, Some("zen7")).await, Err(Refusal::Unmeasured));
+    let other = engine_answering(500, "{}").await;
+    assert_eq!(engine_identity(other, None, None).await, Err(Refusal::Engine("identity answered 500".into())));
+    let garbled = engine_answering(200, "not json").await;
+    assert!(matches!(engine_identity(garbled, None, None).await, Err(Refusal::Engine(_))));
+    assert!(matches!(engine_identity(1, None, None).await, Err(Refusal::Engine(_))));
+
+    // An engine that takes the request and never answers.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = l.local_addr().unwrap().port();
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            open.push(s);
+        }
+    });
+    let started = std::time::Instant::now();
+    let err = engine_identity(silent, None, None).await.unwrap_err();
+    assert!(matches!(&err, Refusal::Engine(m) if m.contains("no answer")), "{err:?}");
+    assert!(started.elapsed() < IDENTITY_TIMEOUT + Duration::from_secs(2));
+    held.abort();
+}
+
+#[tokio::test]
+async fn a_model_the_engine_did_not_measure_is_recorded_as_unmeasured() {
+    let port = engine_answering(409, r#"{"error":"unmeasured"}"#).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attest");
+    let a = Attestor::new(path.clone());
+    let body = json!({"timings": {"run": run_json(1, 2)}}).to_string();
+
+    let origin = Origin { who: "w", model: None, port, auth: None, generation: 1 };
+    assert_eq!(a.record(&origin, &Ok(Plan::default()), body.as_bytes()).await, Err(Refusal::Unmeasured));
+    assert_eq!(ledger_lines(&path)[0]["reason"], "unmeasured-model");
+}

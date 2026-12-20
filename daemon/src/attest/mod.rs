@@ -45,6 +45,7 @@ use sha3::{Digest, Keccak256};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 pub type Hash = [u8; 32];
 
@@ -132,6 +133,72 @@ fn digest(hex_str: &str) -> Result<Hash, Refusal> {
         return Err(Refusal::Malformed(format!("digest `{hex_str}`")));
     }
     Ok(out)
+}
+
+/// How long hanzod waits for the engine to answer an identity read.
+pub const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The engine's identity reply (`GET /v1/learning/identity`) for `model`, or for the loaded
+/// model when none is named. The one read both a record and `GET /v1/engine/identity` make, and
+/// bounded: an engine that does not answer in `IDENTITY_TIMEOUT` is a refusal, not a wait.
+pub async fn engine_identity(port: u16, auth: Option<&str>, model: Option<&str>) -> Result<Value, Refusal> {
+    let target = match model {
+        Some(m) => format!("/v1/learning/identity?model={}", query_escape(m)),
+        None => "/v1/learning/identity".to_string(),
+    };
+    let req = Request { method: "GET".into(), target, headers: vec![], body: vec![] };
+    let read = crate::engine::fetch_with_auth(([127, 0, 0, 1], port).into(), &req, auth);
+    let resp = tokio::time::timeout(IDENTITY_TIMEOUT, read)
+        .await
+        .map_err(|_| Refusal::Engine(format!("identity: no answer in {}s", IDENTITY_TIMEOUT.as_secs())))?
+        .map_err(|e| Refusal::Engine(e.to_string()))?;
+    match resp.status {
+        200 => serde_json::from_slice(&resp.body).map_err(|e| Refusal::Engine(format!("identity: {e}"))),
+        409 => Err(Refusal::Unmeasured),
+        status => Err(Refusal::Engine(format!("identity answered {status}"))),
+    }
+}
+
+/// What `GET /v1/engine/identity` serves: the digests the engine measured of the model it
+/// loaded, and the generation of the engine they were read under.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Identity {
+    pub model_id: String,
+    pub generation: u64,
+    pub identity_sha256: String,
+    pub base_model_sha256: String,
+    pub binary_sha256: Option<String>,
+    /// What serves beside the model and no digest covers (`unmeasured:<label>`).
+    pub runtime_state: Vec<String>,
+}
+
+impl Identity {
+    /// The fields of the engine's identity reply. A reply without `identity_sha256` or
+    /// `base_model_sha256` measured nothing, and no digest is declared in its place.
+    pub fn read(identity: &Value, generation: u64) -> Result<Self, Refusal> {
+        let text = |k: &str| identity.get(k).and_then(Value::as_str);
+        let pinned = |k: &str| -> Result<String, Refusal> {
+            let d = text(k).ok_or_else(|| Refusal::Malformed(format!("identity without {k}")))?;
+            digest(d).map(|_| d.to_string())
+        };
+        let binary_sha256 = match identity.get("binary_sha256") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(pinned("binary_sha256")?),
+        };
+        let runtime_state = match identity.get("runtime_state") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|_| Refusal::Malformed("runtime_state is not a list of strings".into()))?,
+        };
+        Ok(Self {
+            model_id: text("model_id").unwrap_or_default().to_string(),
+            generation,
+            identity_sha256: pinned("identity_sha256")?,
+            base_model_sha256: pinned("base_model_sha256")?,
+            binary_sha256,
+            runtime_state,
+        })
+    }
 }
 
 /// What the engine measured of the loaded model, as the roots the model registry folds.
@@ -460,20 +527,7 @@ impl Attestor {
     /// The engine's identity of the model that answered, read now: the digests are measured at
     /// load, so the read is cheap, and `/v1/re_isq` moves the quantization without a respawn.
     async fn measured(&self, o: &Origin<'_>) -> Result<Measured, Refusal> {
-        let target = match o.model {
-            Some(m) => format!("/v1/learning/identity?model={}", query_escape(m)),
-            None => "/v1/learning/identity".to_string(),
-        };
-        let req = Request { method: "GET".into(), target, headers: vec![], body: vec![] };
-        let resp = crate::engine::fetch_with_auth(([127, 0, 0, 1], o.port).into(), &req, o.auth)
-            .await
-            .map_err(|e| Refusal::Engine(e.to_string()))?;
-        if resp.status != 200 {
-            return Err(Refusal::Engine(format!("identity answered {}", resp.status)));
-        }
-        let identity: Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| Refusal::Engine(format!("identity: {e}")))?;
-        measure(&identity)
+        measure(&engine_identity(o.port, o.auth, o.model).await?)
     }
 
     /// What the engine measures of the model that answers `o` now: the identity a job pins.
