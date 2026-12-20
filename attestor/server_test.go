@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,8 +11,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"hanzo.ai/attestor/receipt"
 )
 
 const epoch0End = genesis0 + dayLen // the chain's clock past this closes epoch 0
@@ -86,7 +83,7 @@ func TestReplayAndDuplicatesAreRefused(t *testing.T) {
 	n2 := key("node2")
 	w2 := *w
 	w2.node = n2
-	s.Policy.Operators[receipt.NodeID(n2.Public().(ed25519.PublicKey))] = w.provider
+	s.Policy.Operators[nodeOf(n2)] = w.provider
 	if _, err := s.Accept(t.Context(), w2.evidence("r1", at, nil), at+1); Reason(err) != ReasonWorkload {
 		t.Fatalf("same workload, another node: %v", err)
 	}

@@ -23,6 +23,10 @@ import (
 	"hanzo.ai/attestor/receipt"
 )
 
+// maxEvidence bounds one submission: a node key and two signature sets, hex
+// encoded. 256 KiB holds the pair under the largest pinned set (31 issuers).
+const maxEvidence = 256 << 10
+
 // Service is the testnet and devnet attestor: it verifies evidence, keeps it,
 // and once the chain's clock has closed an epoch it commits the epoch, issues
 // its records, signs them as the pinned attester set, and settles the mints.
@@ -263,7 +267,7 @@ func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/poai/work", func(w http.ResponseWriter, r *http.Request) {
 		var ev Evidence
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&ev); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEvidence)).Decode(&ev); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}

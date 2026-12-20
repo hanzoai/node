@@ -4,7 +4,6 @@
 package main
 
 import (
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 
@@ -47,11 +46,13 @@ const (
 )
 
 // Policy is everything a verifier trusts, and nothing it is told by a
-// submitter: the network it serves, the one issuer key whose usage statements
-// count, the operators allowed to be paid and where, and the emission clock.
+// submitter: the network it serves, the pinned ML-DSA-65 issuer keys and how
+// many of them must sign a usage statement for it to count, the operators
+// allowed to be paid and where, and the emission clock.
 type Policy struct {
 	Network   uint32
-	Issuer    ed25519.PublicKey
+	Issuers   [][]byte                // pinned ML-DSA-65 public keys, in cert-set index order
+	Quorum    int                     // distinct issuers that must sign a usage statement
 	Operators map[receipt.ID][20]byte // node -> the address its provider share is paid to
 	Models    map[receipt.ID]bool     // approved model hashes; nil approves any non-zero hash
 	Params    poai.Params
@@ -100,7 +101,7 @@ func (p *Policy) Verify(sc receipt.SignedCompute, su receipt.SignedUsage, now ui
 	if err != nil {
 		return v, rejectOf(ReasonSignature, ReasonMalformed, err)
 	}
-	u, err := su.Open(p.Issuer)
+	u, err := su.Open(p.Issuers, p.Quorum)
 	if err != nil {
 		return v, rejectOf(ReasonSignature, ReasonMalformed, err)
 	}

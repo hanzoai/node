@@ -137,9 +137,24 @@ reached and the rule already says how many are enough.
 Receipts to settlement, off mainnet. Spec: HIP-1483; emission rules: HIP-0001
 and HIP-1479 (this adds none).
 
-- `attestor/receipt` is the wire: Compute (node-signed) and Usage (cloud-signed)
-  statements, fixed-width, Ed25519, domain-separated, plus the Merkle root and
-  proofs. Any signer in any language matches `receipt/testdata/vectors.json`.
+- `attestor/receipt` is the wire (version 3): Compute (node-signed) and Usage
+  (cloud-signed) statements, fixed-width, domain-separated, plus the Merkle root
+  and proofs. Signatures are ML-DSA-65 (FIPS 204) in the A-chain's cert-set lane
+  (the one `emit.go` and AIVM use): a set is entries of `[2]index | signature(3309)`,
+  indices strictly increasing into a pinned key list, signed over
+  `warp.MLDSASigningBytes(sha256(domain | 0 | body))`, deterministic, empty
+  context. A Compute carries the node's 1952-byte key and is a set at index 0 of
+  that one key (`NodeID` = hash of the key); a Usage is a set over the pinned
+  issuer keys (`ATTESTOR_USAGE_ISSUER`, comma-separated hex keys, and
+  `ATTESTOR_USAGE_QUORUM`, default 1). A trailing byte, a repeated pinned key or
+  a signer counted twice refuses the set. No classical signature is linked in
+  (`TestNoClassicalSignatures`). Any signer in any language matches
+  `receipt/testdata/vectors.json` (regenerate with `UPDATE_VECTORS=1`).
+- The one classical key left is `ATTESTOR_SUBMIT_KEY` (`submit.go`): a secp256k1
+  key that signs the chain transaction carrying a mint. It pays gas and carries
+  no authority (the record is signed by the pinned ML-DSA attesters), but the
+  chain here has no native ML-DSA transaction (0x50), so the transaction cannot
+  move yet.
 - A claim exists only where both statements verify and agree (`policy.go`). The
   verifier trusts its network, one pinned usage issuer key, and the operator
   registry; it trusts nothing the submitter adds. `claimId` is the node and the

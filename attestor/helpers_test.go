@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,14 +31,25 @@ const (
 	dayLen      = 86_400
 )
 
-func key(tag string) ed25519.PrivateKey {
-	s := sha256.Sum256([]byte(tag))
-	return ed25519.NewKeyFromSeed(s[:])
+func key(tag string) *mldsa65.PrivateKey {
+	seed := sha256.Sum256([]byte(tag))
+	_, sk := mldsa65.NewKeyFromSeed(&seed)
+	return sk
 }
+
+func pubOf(sk *mldsa65.PrivateKey) []byte {
+	b, err := sk.Public().(*mldsa65.PublicKey).MarshalBinary()
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func nodeOf(sk *mldsa65.PrivateKey) receipt.ID { return receipt.NodeID(pubOf(sk)) }
 
 // world is one node, one cloud issuer, and the policy that trusts them.
 type world struct {
-	node, issuer ed25519.PrivateKey
+	node, issuer *mldsa65.PrivateKey
 	provider     [20]byte
 	policy       *Policy
 	model        receipt.ID
@@ -47,15 +57,15 @@ type world struct {
 
 func newWorld() *world {
 	w := &world{node: key("node"), issuer: key("issuer"), provider: [20]byte{0x22}, model: receipt.ID(sha256.Sum256([]byte("zen7")))}
-	nid := receipt.NodeID(w.node.Public().(ed25519.PublicKey))
-	w.policy = &Policy{Network: testNetwork, Issuer: w.issuer.Public().(ed25519.PublicKey),
+	nid := nodeOf(w.node)
+	w.policy = &Policy{Network: testNetwork, Issuers: [][]byte{pubOf(w.issuer)}, Quorum: 1,
 		Operators: map[receipt.ID][20]byte{nid: w.provider}, Params: poai.Default(genesis0), MaxAge: 7 * dayLen, MaxSkew: 60}
 	return w
 }
 
 // evidence is a valid pair for request req, issued at time at. mut may break it.
 func (w *world) evidence(req string, at uint64, mut func(*receipt.Compute, *receipt.Usage)) Evidence {
-	nid := receipt.NodeID(w.node.Public().(ed25519.PublicKey))
+	nid := nodeOf(w.node)
 	wl := receipt.WorkloadID("hanzo", req)
 	var nonce [16]byte
 	rand.Read(nonce[:])
@@ -66,7 +76,14 @@ func (w *world) evidence(req string, at uint64, mut func(*receipt.Compute, *rece
 	if mut != nil {
 		mut(&c, &u)
 	}
-	sc, su := receipt.SignCompute(w.node, &c), receipt.SignUsage(w.issuer, &u)
+	sc, err := receipt.SignCompute(w.node, &c)
+	if err != nil {
+		panic(err)
+	}
+	su, err := receipt.SignUsage(&u, receipt.Signer{Index: 0, Key: w.issuer})
+	if err != nil {
+		panic(err)
+	}
 	return Evidence{Compute: sc.Body, Pub: Hex(sc.Pub), ComputeSig: sc.Sig, Usage: su.Body, UsageSig: su.Sig}
 }
 

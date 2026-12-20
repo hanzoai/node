@@ -14,30 +14,47 @@
 // the cloud cannot invent compute, so a claim exists only where both agree.
 //
 // Encodings are fixed-width and big-endian. A field never shifts another, so a
-// signature covers exactly one reading of its bytes. Signatures are Ed25519
-// over a domain-separated digest; the domain carries the version, so a v3 body
-// can never verify as a v2 one.
+// signature covers exactly one reading of its bytes.
+//
+// Signatures are ML-DSA-65 (FIPS 204) in the cert-set lane the A-chain's AIVM
+// and the attestor's own warp envelopes use: a set is entries of
+// [2]index | signature(3309), indices strictly increasing into a pinned key
+// list, and a set verifies when at least a quorum of distinct pinned keys signed
+// warp.MLDSASigningBytes(id). Here id is the statement's domain-separated
+// SHA-256 digest; the domain carries the version, so a v3 body can never verify
+// as a v2 one. A Compute is a set over the one key it carries; a Usage is a set
+// over the pinned issuer keys. No classical signature is accepted anywhere.
 package receipt
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	"github.com/luxfi/ids"
+	"github.com/luxfi/warp"
 )
 
 // Version is the wire version of both statements.
-const Version = 2
+const Version = 3
 
 const (
-	domainCompute = "hanzo/receipt/compute/v2"
-	domainUsage   = "hanzo/receipt/usage/v2"
-	domainWork    = "hanzo/workload/v2"
-	domainLeaf    = "hanzo/receipt/leaf/v2"
-	domainNode    = "hanzo/receipt/node/v2"
+	domainCompute = "hanzo/receipt/compute/v3"
+	domainUsage   = "hanzo/receipt/usage/v3"
+	domainWork    = "hanzo/workload/v3"
+	domainLeaf    = "hanzo/receipt/leaf/v3"
+	domainNode    = "hanzo/receipt/node/v3"
+)
+
+// PublicKeySize and EntrySize are the exact lengths of an ML-DSA-65 public key
+// and of one cert-set entry.
+const (
+	PublicKeySize = mldsa65.PublicKeySize
+	EntrySize     = 2 + mldsa65.SignatureSize
 )
 
 // ComputeSize and UsageSize are the exact encoded lengths.
@@ -87,8 +104,8 @@ type Usage struct {
 	IssuedAt     uint64
 }
 
-// NodeID names a node by its Ed25519 key.
-func NodeID(pub ed25519.PublicKey) ID {
+// NodeID names a node by its ML-DSA-65 public key.
+func NodeID(pub []byte) ID {
 	h := sha256.New()
 	h.Write([]byte(domainNode))
 	h.Write(pub)
@@ -204,45 +221,130 @@ func digest(domain string, body []byte) []byte {
 	return h.Sum(nil)
 }
 
-// SignedCompute is a Compute with the node's key and signature.
+// SignedCompute is a Compute with the node's key and its signature set. Sig is
+// a cert set over the single key Pub: one entry at index 0.
 type SignedCompute struct {
 	Body []byte
-	Pub  ed25519.PublicKey
+	Pub  []byte
 	Sig  []byte
 }
 
-// SignedUsage is a Usage with the issuer's signature. The issuer's key is not
-// carried: the verifier holds the one key it trusts.
+// SignedUsage is a Usage with the issuer's signature set. The issuer keys are
+// not carried: the verifier holds the keys it trusts.
 type SignedUsage struct {
 	Body []byte
 	Sig  []byte
 }
 
-// SignCompute signs c as the node holding sk.
-func SignCompute(sk ed25519.PrivateKey, c *Compute) SignedCompute {
-	body := c.Marshal()
-	return SignedCompute{Body: body, Pub: sk.Public().(ed25519.PublicKey), Sig: ed25519.Sign(sk, digest(domainCompute, body))}
+// Signer is a pinned key's private half and its index in the pinned list.
+type Signer struct {
+	Index int
+	Key   *mldsa65.PrivateKey
 }
 
-// SignUsage signs u as the cloud issuer holding sk.
-func SignUsage(sk ed25519.PrivateKey, u *Usage) SignedUsage {
+// signingBytes is what every signer of a statement signs.
+func signingBytes(domain string, body []byte) []byte {
+	var id ids.ID
+	copy(id[:], digest(domain, body))
+	return warp.MLDSASigningBytes(id)
+}
+
+// signSet signs body under domain with each signer, indices strictly increasing,
+// and returns the cert set. Signing is deterministic (FIPS 204 with an empty
+// context), so a statement has one set per signer and the vectors are stable.
+func signSet(domain string, body []byte, by []Signer) ([]byte, error) {
+	if len(by) == 0 {
+		return nil, errors.New("receipt: no signer")
+	}
+	msg := signingBytes(domain, body)
+	var set []byte
+	for k, s := range by {
+		if s.Index < 0 || s.Index > 0xffff || (k > 0 && s.Index <= by[k-1].Index) {
+			return nil, errors.New("receipt: signer indices must be strictly increasing")
+		}
+		sig := make([]byte, mldsa65.SignatureSize)
+		if err := mldsa65.SignTo(s.Key, msg, nil, false, sig); err != nil {
+			return nil, fmt.Errorf("receipt: signer %d: %w", s.Index, err)
+		}
+		set = binary.BigEndian.AppendUint16(set, uint16(s.Index))
+		set = append(set, sig...)
+	}
+	return set, nil
+}
+
+// openSet checks that at least quorum distinct keys of pinned signed body under
+// domain. The set is entries of [2]index | signature; an index at or below the
+// one before, an index outside pinned, a byte that is not part of a whole entry,
+// or a signature that does not verify refuses the set. A pinned list that
+// repeats a key is refused too, so one key cannot count twice.
+func openSet(domain string, body, set []byte, pinned [][]byte, quorum int) error {
+	if quorum < 1 || quorum > len(pinned) {
+		return fmt.Errorf("%w: quorum %d of %d keys", ErrKey, quorum, len(pinned))
+	}
+	seen := make(map[string]bool, len(pinned))
+	for _, k := range pinned {
+		if len(k) != PublicKeySize || seen[string(k)] {
+			return fmt.Errorf("%w: pinned key is not a distinct %d-byte ML-DSA-65 key", ErrKey, PublicKeySize)
+		}
+		seen[string(k)] = true
+	}
+	if len(set) == 0 || len(set)%EntrySize != 0 {
+		return fmt.Errorf("%w: signature set is not whole entries", ErrSignature)
+	}
+	msg := signingBytes(domain, body)
+	next, n := 0, 0
+	for off := 0; off < len(set); off += EntrySize {
+		i := int(binary.BigEndian.Uint16(set[off:]))
+		if i < next || i >= len(pinned) {
+			return fmt.Errorf("%w: bad signer index", ErrSignature)
+		}
+		next = i + 1
+		var pk mldsa65.PublicKey
+		if err := pk.UnmarshalBinary(pinned[i]); err != nil {
+			return fmt.Errorf("%w: %v", ErrKey, err)
+		}
+		if !mldsa65.Verify(&pk, msg, nil, set[off+2:off+EntrySize]) {
+			return ErrSignature
+		}
+		n++
+	}
+	if n < quorum {
+		return fmt.Errorf("%w: %d of %d required signers", ErrSignature, n, quorum)
+	}
+	return nil
+}
+
+// SignCompute signs c as the node holding sk.
+func SignCompute(sk *mldsa65.PrivateKey, c *Compute) (SignedCompute, error) {
+	pub, err := sk.Public().(*mldsa65.PublicKey).MarshalBinary()
+	if err != nil {
+		return SignedCompute{}, err
+	}
+	body := c.Marshal()
+	sig, err := signSet(domainCompute, body, []Signer{{0, sk}})
+	return SignedCompute{Body: body, Pub: pub, Sig: sig}, err
+}
+
+// SignUsage signs u as the cloud issuer keys in by.
+func SignUsage(u *Usage, by ...Signer) (SignedUsage, error) {
 	body := u.Marshal()
-	return SignedUsage{Body: body, Sig: ed25519.Sign(sk, digest(domainUsage, body))}
+	sig, err := signSet(domainUsage, body, by)
+	return SignedUsage{Body: body, Sig: sig}, err
 }
 
 // Open checks the node's signature and that the body names the signing key,
 // and returns the statement.
 func (s SignedCompute) Open() (Compute, error) {
 	var c Compute
-	if len(s.Pub) != ed25519.PublicKeySize {
+	if len(s.Pub) != PublicKeySize {
 		return c, ErrKey
 	}
 	c, err := UnmarshalCompute(s.Body)
 	if err != nil {
 		return c, err
 	}
-	if !ed25519.Verify(s.Pub, digest(domainCompute, s.Body), s.Sig) {
-		return c, ErrSignature
+	if err := openSet(domainCompute, s.Body, s.Sig, [][]byte{s.Pub}, 1); err != nil {
+		return c, err
 	}
 	if c.Node != NodeID(s.Pub) {
 		return c, fmt.Errorf("%w: node id is not the signing key", ErrSignature)
@@ -250,18 +352,15 @@ func (s SignedCompute) Open() (Compute, error) {
 	return c, nil
 }
 
-// Open checks the issuer's signature under the pinned key.
-func (s SignedUsage) Open(issuer ed25519.PublicKey) (Usage, error) {
+// Open checks that quorum of the pinned issuer keys signed the statement.
+func (s SignedUsage) Open(issuers [][]byte, quorum int) (Usage, error) {
 	var u Usage
-	if len(issuer) != ed25519.PublicKeySize {
-		return u, ErrKey
-	}
 	u, err := UnmarshalUsage(s.Body)
 	if err != nil {
 		return u, err
 	}
-	if !ed25519.Verify(issuer, digest(domainUsage, s.Body), s.Sig) {
-		return u, ErrSignature
+	if err := openSet(domainUsage, s.Body, s.Sig, issuers, quorum); err != nil {
+		return u, err
 	}
 	return u, nil
 }

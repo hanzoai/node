@@ -47,7 +47,10 @@ func TestVerifyRefusals(t *testing.T) {
 		{name: "stale", reason: ReasonStale, now: at + 8*dayLen},
 		{name: "future", reason: ReasonFuture, now: at - 1000},
 		{name: "a flipped body bit", reason: ReasonSignature, tamper: func(e *Evidence) { e.Compute = bytes.Clone(e.Compute); e.Compute[60] ^= 1 }},
-		{name: "a forged usage", reason: ReasonSignature, tamper: func(e *Evidence) { e.UsageSig = make(Hex, 64) }},
+		{name: "a forged usage", reason: ReasonSignature, tamper: func(e *Evidence) { e.UsageSig = make(Hex, receipt.EntrySize) }},
+		{name: "a signature set that is not whole entries", reason: ReasonSignature, tamper: func(e *Evidence) { e.UsageSig = make(Hex, 64) }},
+		{name: "a node key that is not ML-DSA-65", reason: ReasonSignature, tamper: func(e *Evidence) { e.Pub = make(Hex, 32) }},
+		{name: "a node key swapped for another", reason: ReasonSignature, tamper: func(e *Evidence) { e.Pub = Hex(pubOf(key("someone else"))) }},
 		{name: "a truncated body", reason: ReasonMalformed, tamper: func(e *Evidence) { e.Usage = e.Usage[:10] }},
 	}
 	for _, c := range cases {
@@ -87,5 +90,29 @@ func TestOnlyTheRegisteredNodeAndTheTrustedIssuerCount(t *testing.T) {
 	sc, su = ev.Signed()
 	if _, err := w.policy.Verify(sc, su, genesis0+10); Reason(err) != ReasonSignature {
 		t.Fatalf("rogue issuer: %v", err)
+	}
+}
+
+// With two pinned issuers and a quorum of two, one issuer's signature is not a
+// usage statement, and both together are.
+func TestUsageNeedsTheIssuerQuorum(t *testing.T) {
+	w := newWorld()
+	second := key("issuer2")
+	w.policy.Issuers = [][]byte{pubOf(w.issuer), pubOf(second)}
+	w.policy.Quorum = 2
+	sc, su := w.evidence("r", genesis0+5, nil).Signed()
+	if _, err := w.policy.Verify(sc, su, genesis0+10); Reason(err) != ReasonSignature {
+		t.Fatalf("one issuer of two: %v", err)
+	}
+	u, err := receipt.UnmarshalUsage(su.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	both, err := receipt.SignUsage(&u, receipt.Signer{Index: 0, Key: w.issuer}, receipt.Signer{Index: 1, Key: second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.policy.Verify(sc, both, genesis0+10); err != nil {
+		t.Fatalf("both issuers: %v", err)
 	}
 }

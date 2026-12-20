@@ -4,7 +4,6 @@
 package main
 
 import (
-	"crypto/ed25519"
 	"encoding/hex"
 
 	"hanzo.ai/attestor/receipt"
@@ -32,5 +31,5 @@ type Evidence struct {
 
 // Signed is the evidence as the two signed statements.
 func (e Evidence) Signed() (receipt.SignedCompute, receipt.SignedUsage) {
-	return receipt.SignedCompute{Body: e.Compute, Pub: ed25519.PublicKey(e.Pub), Sig: e.ComputeSig}, receipt.SignedUsage{Body: e.Usage, Sig: e.UsageSig}
+	return receipt.SignedCompute{Body: e.Compute, Pub: e.Pub, Sig: e.ComputeSig}, receipt.SignedUsage{Body: e.Usage, Sig: e.UsageSig}
 }

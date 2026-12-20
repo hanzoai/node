@@ -12,6 +12,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -230,9 +231,24 @@ func loadPolicy(network uint32, genesisStart uint64) (*Policy, error) {
 	if network == 36963 {
 		return nil, errors.New("this attestor does not settle mainnet: the A-chain does")
 	}
-	issuer, err := hex.DecodeString(strings.TrimSpace(env("ATTESTOR_USAGE_ISSUER", "")))
-	if err != nil || len(issuer) != 32 {
-		return nil, errors.New("ATTESTOR_USAGE_ISSUER is not a hex Ed25519 public key")
+	var issuers [][]byte
+	for _, h := range strings.Split(env("ATTESTOR_USAGE_ISSUER", ""), ",") {
+		k, err := hex.DecodeString(strings.TrimSpace(h))
+		if err != nil || len(k) != receipt.PublicKeySize {
+			return nil, fmt.Errorf("ATTESTOR_USAGE_ISSUER is a comma-separated list of hex ML-DSA-65 public keys (%d bytes each)", receipt.PublicKeySize)
+		}
+		issuers = append(issuers, k)
+	}
+	quorum, err := strconv.Atoi(env("ATTESTOR_USAGE_QUORUM", "1"))
+	if err != nil || quorum < 1 || quorum > len(issuers) {
+		return nil, fmt.Errorf("ATTESTOR_USAGE_QUORUM must be 1 to %d, the number of pinned issuers", len(issuers))
+	}
+	for i, a := range issuers {
+		for _, b := range issuers[:i] {
+			if bytes.Equal(a, b) {
+				return nil, errors.New("ATTESTOR_USAGE_ISSUER repeats a key")
+			}
+		}
 	}
 	raw, err := os.ReadFile(env("ATTESTOR_OPERATORS", ""))
 	if err != nil {
@@ -257,7 +273,7 @@ func loadPolicy(network uint32, genesisStart uint64) (*Policy, error) {
 	if len(reg) == 0 {
 		return nil, errors.New("operators: none registered")
 	}
-	return &Policy{Network: network, Issuer: issuer, Operators: reg, Params: poai.Default(genesisStart), MaxAge: 7 * 24 * 3600, MaxSkew: 60}, nil
+	return &Policy{Network: network, Issuers: issuers, Quorum: quorum, Operators: reg, Params: poai.Default(genesisStart), MaxAge: 7 * 24 * 3600, MaxSkew: 60}, nil
 }
 
 func addr20(s string) (a [20]byte, err error) {
