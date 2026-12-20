@@ -19,7 +19,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct HookConfig {
-    pub domain: &'static str,
+    pub service: &'static str,
     pub bind: SocketAddr,
     pub token_file: PathBuf,
     pub node: String,
@@ -27,33 +27,33 @@ pub struct HookConfig {
 }
 
 impl HookConfig {
-    /// `HANZO_HA_<DOM>_HOOK_URL` names the loopback address the hook binds
+    /// `HANZO_HA_<SVC>_HOOK_URL` names the loopback address the hook binds
     /// (`http://127.0.0.1:9732`); a hook is declared only when it is set.
-    pub fn from_env(domain: &'static str, get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
-        let dom = domain.to_uppercase();
-        let Some(url) = get(&format!("HANZO_HA_{dom}_HOOK_URL")).filter(|v| !v.trim().is_empty()) else {
+    pub fn from_env(service: &'static str, get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        let svc = service.to_uppercase();
+        let Some(url) = get(&format!("HANZO_HA_{svc}_HOOK_URL")).filter(|v| !v.trim().is_empty()) else {
             return Ok(None);
         };
         let hostport = url.trim().trim_start_matches("http://").trim_end_matches('/');
-        let bind: SocketAddr = hostport.parse().map_err(|e| format!("HANZO_HA_{dom}_HOOK_URL: {e}"))?;
+        let bind: SocketAddr = hostport.parse().map_err(|e| format!("HANZO_HA_{svc}_HOOK_URL: {e}"))?;
         if !bind.ip().is_loopback() {
-            return Err(format!("HANZO_HA_{dom}_HOOK_URL must be loopback, not {bind}"));
+            return Err(format!("HANZO_HA_{svc}_HOOK_URL must be loopback, not {bind}"));
         }
         let need = |k: String| get(&k).filter(|v| !v.trim().is_empty()).ok_or(format!("{k} is required"));
         Ok(Some(HookConfig {
-            domain,
+            service,
             bind,
-            token_file: PathBuf::from(need(format!("HANZO_HA_{dom}_HOOK_TOKEN_FILE"))?),
+            token_file: PathBuf::from(need(format!("HANZO_HA_{svc}_HOOK_TOKEN_FILE"))?),
             node: need("HANZO_HA_NODE_ID".to_string())?,
-            fence_file: PathBuf::from(need(format!("HANZO_HA_{dom}_FENCE_FILE"))?),
+            fence_file: PathBuf::from(need(format!("HANZO_HA_{svc}_FENCE_FILE"))?),
         }))
     }
 
     /// Build the engine hook this config names.
     pub fn build(&self, get: &dyn Fn(&str) -> Option<String>) -> Result<Arc<dyn Api>, String> {
-        let dom = self.domain.to_uppercase();
+        let svc = self.service.to_uppercase();
         let fence = Fence::new(&self.fence_file);
-        match self.domain {
+        match self.service {
             "kv" => {
                 let addr = get("HANZO_HA_KV_PROBE_ADDR").or_else(|| get("HANZO_HA_KV_ADDR")).ok_or("HANZO_HA_KV_ADDR is required")?;
                 let min = get("HANZO_HA_KV_MIN_REPLICAS").map(|v| v.parse::<u32>().map_err(|e| e.to_string())).transpose()?.unwrap_or(1);
@@ -80,7 +80,7 @@ impl HookConfig {
                         .with_replication_slots(slots),
                 )))
             }
-            d => Err(format!("no hook for domain {d} (HANZO_HA_{dom}_HOOK_URL)")),
+            s => Err(format!("no hook for service {s} (HANZO_HA_{svc}_HOOK_URL)")),
         }
     }
 }
@@ -88,7 +88,7 @@ impl HookConfig {
 /// Handle to a running loopback HA hook server + its dead-man watchdog.
 /// Dropping or calling [`Self::shutdown`] cleanly terminates both tasks.
 pub struct HookHandle {
-    domain: &'static str,
+    service: &'static str,
     addr: SocketAddr,
     stop: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
@@ -96,8 +96,8 @@ pub struct HookHandle {
 
 impl HookHandle {
     #[allow(dead_code)]
-    pub fn domain(&self) -> &'static str {
-        self.domain
+    pub fn service(&self) -> &'static str {
+        self.service
     }
 
     #[allow(dead_code)]
@@ -133,23 +133,23 @@ pub async fn serve(cfg: HookConfig, api: Arc<dyn Api>) -> std::io::Result<()> {
 /// once the engine comes up so boot never deadlocks.
 pub async fn spawn_from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<HookHandle>, String> {
     let mut out = Vec::new();
-    for dom in ["pg", "kv"] {
-        let Some(cfg) = HookConfig::from_env(dom, get)? else { continue };
+    for svc in ["pg", "kv"] {
+        let Some(cfg) = HookConfig::from_env(svc, get)? else { continue };
         let api = cfg.build(get)?;
-        let l = TcpListener::bind(cfg.bind).await.map_err(|e| format!("{dom} hook bind {}: {e}", cfg.bind))?;
-        let addr = l.local_addr().map_err(|e| format!("{dom} hook addr: {e}"))?;
+        let l = TcpListener::bind(cfg.bind).await.map_err(|e| format!("{svc} hook bind {}: {e}", cfg.bind))?;
+        let addr = l.local_addr().map_err(|e| format!("{svc} hook addr: {e}"))?;
         let initialized = match api.init().await {
             Ok(()) => true,
             Err(HookError::Engine(m)) => {
-                eprintln!("hanzod ha hook: {dom} deferred init (waiting for local engine): {m}");
+                eprintln!("hanzod ha hook: {svc} deferred init (waiting for local engine): {m}");
                 false
             }
-            Err(e) => return Err(format!("{dom} hook init: {}", e.message())),
+            Err(e) => return Err(format!("{svc} hook init: {}", e.message())),
         };
         let (stop, rx) = watch::channel(false);
-        eprintln!("hanzod ha hook: serving {dom} on {addr}");
+        eprintln!("hanzod ha hook: serving {svc} on {addr}");
         let task = tokio::spawn(serve_until_with_init(l, cfg, api, rx, Arc::new(AtomicBool::new(initialized))));
-        out.push(HookHandle { domain: dom, addr, stop, task: Some(task) });
+        out.push(HookHandle { service: svc, addr, stop, task: Some(task) });
     }
     Ok(out)
 }
@@ -180,7 +180,7 @@ async fn serve_until_with_init(
     // Also completes deferred init once a k3s-hosted engine comes online after boot.
     let wd = api.clone();
     let wd_init = initialized.clone();
-    let wd_dom = cfg.domain;
+    let wd_svc = cfg.service;
     let mut wd_stop = stop.clone();
     let wd_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -198,7 +198,7 @@ async fn serve_until_with_init(
                     if !wd_init.load(Ordering::Acquire) {
                         if wd.init().await.is_ok() {
                             wd_init.store(true, Ordering::Release);
-                            eprintln!("hanzod ha hook: {wd_dom} initialized after engine became reachable");
+                            eprintln!("hanzod ha hook: {wd_svc} initialized after engine became reachable");
                         }
                     } else {
                         let _ = wd.watchdog().await;
@@ -324,8 +324,8 @@ async fn route(
                 Ok(c) => c,
                 Err(e) => return (400, err(&format!("bad body: {e}"))),
             };
-            if !call.domain.is_empty() && call.domain != cfg.domain {
-                return (400, err("domain does not match this hook"));
+            if !call.service.is_empty() && call.service != cfg.service {
+                return (400, err("service does not match this hook"));
             }
             let res = match path {
                 "/demote" => api.demote(&call).await,
@@ -372,7 +372,7 @@ mod tests {
         std::fs::write(d.path().join("tok"), "s3cret\n").unwrap();
         let (kv, _st) = kvt::fake(false, 99).await;
         let cfg = HookConfig {
-            domain: "kv",
+            service: "kv",
             bind: "127.0.0.1:0".parse().unwrap(),
             token_file: d.path().join("tok"),
             node: "evo".into(),
@@ -387,14 +387,14 @@ mod tests {
         assert_eq!(http(addr, "GET", "/position", Some("wrong!"), "").await.0, 401);
         let (c, p) = http(addr, "GET", "/position", Some("s3cret"), "").await;
         assert_eq!((c, p["role"].as_str(), p["position"].as_u64(), p["ready"].as_bool()), (200, Some("replica"), Some(99), Some(true)));
-        let body = r#"{"domain":"kv","epoch":5,"holder":"evo","key":"/hanzo/ha/kv/master"}"#;
+        let body = r#"{"service":"kv","epoch":5,"holder":"evo","key":"/hanzo/ha/kv/master"}"#;
         let (c, p) = http(addr, "POST", "/promote", Some("s3cret"), body).await;
         assert_eq!((c, p["role"].as_str(), p["fenced_epoch"].as_u64()), (200, Some("primary"), Some(5)));
         assert_eq!(http(addr, "POST", "/promote", Some("s3cret"), body).await.0, 200); // idempotent
-        let stale = r#"{"domain":"kv","epoch":4,"holder":"evo","key":"k"}"#;
+        let stale = r#"{"service":"kv","epoch":4,"holder":"evo","key":"k"}"#;
         assert_eq!(http(addr, "POST", "/promote", Some("s3cret"), stale).await.0, 409);
         assert_eq!(http(addr, "POST", "/demote", Some("s3cret"), stale).await.0, 409);
-        let wrong = r#"{"domain":"pg","epoch":9,"holder":"evo","key":"k"}"#;
+        let wrong = r#"{"service":"pg","epoch":9,"holder":"evo","key":"k"}"#;
         assert_eq!(http(addr, "POST", "/promote", Some("s3cret"), wrong).await.0, 400);
         assert_eq!(http(addr, "GET", "/nope", Some("s3cret"), "").await.0, 404);
     }
@@ -449,7 +449,7 @@ mod tests {
         let mut handles = spawn_from_env(&get).await.unwrap();
         assert_eq!(handles.len(), 1);
         let h = handles.remove(0);
-        assert_eq!(h.domain(), "kv");
+        assert_eq!(h.service(), "kv");
         let addr = h.addr();
         assert!(addr.ip().is_loopback() && addr.port() > 0);
         // Init fenced the primary KV on startup.

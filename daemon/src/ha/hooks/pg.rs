@@ -774,7 +774,7 @@ pub(crate) mod tests {
         let b = PgBackend::new(f.clone(), "ANY 1 (sql_0, sql_1, sql_2)", None)
             .with_replication_slots(vec!["sql_0".into(), "sql_1".into(), "sql_2".into()]);
         let c = Call {
-            domain: "pg".into(),
+            service: "pg".into(),
             epoch: 2,
             holder: "evo".into(),
             key: "/hanzo/ha/pg/writer".into(),

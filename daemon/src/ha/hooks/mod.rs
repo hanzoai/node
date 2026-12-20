@@ -9,8 +9,8 @@
 //! answers 200 only after the effect is verified on the engine itself.
 //!
 //! - `GET  /position` -> `{role, position, fenced_epoch, ready}`
-//! - `POST /demote  {domain, epoch, holder, key[, follow]}`
-//! - `POST /promote {domain, epoch, holder, key}`
+//! - `POST /demote  {service, epoch, holder, key[, follow]}`
+//! - `POST /promote {service, epoch, holder, key}`
 //!
 //! The fenced epoch is persisted before the engine is touched, so a crash
 //! between the two leaves the engine fenced, never writable under a stale epoch.
@@ -70,7 +70,7 @@ impl HookError {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Call {
     #[serde(default)]
-    pub domain: String,
+    pub service: String,
     pub epoch: u64,
     pub holder: String,
     #[serde(default)]
@@ -279,7 +279,7 @@ mod tests {
     use super::*;
 
     fn call(epoch: u64, holder: &str) -> Call {
-        Call { domain: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000) }
+        Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000) }
     }
 
     async fn kv_hook(node: &str, master: bool, offset: u64) -> (Hook<KvBackend>, std::sync::Arc<std::sync::Mutex<kvt::FakeKv>>, tempfile::TempDir) {

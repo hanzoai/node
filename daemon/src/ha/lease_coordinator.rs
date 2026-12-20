@@ -14,9 +14,9 @@
 //!   nothing, and a lease too close to its end is left to expire;
 //! - a lease is dated from when its probe was sent, so it names a server for at
 //!   most one TTL after the last probe that found it primary was sent;
-//! - each domain runs on its own loop, so one slow server delays only itself;
+//! - each service runs on its own loop, so one slow server delays only itself;
 //! - an expired lease is reacquired by its former holder, or taken over by
-//!   another node only when that domain's takeover is enabled, always at an
+//!   another node only when that service's takeover is enabled, always at an
 //!   epoch above every epoch this node has seen, so ingress drains the old
 //!   writer's connections;
 //! - a missing lease is never created by the loop: an operator grants it
@@ -27,15 +27,18 @@
 //! - every write is a compare-and-swap on the record's mod revision, and any
 //!   storage error fails closed.
 //!
-//! Promotion stays an operator action: demote or stop the old primary (its
-//! hanzod stops renewing), promote the new one, let the lease expire, then
-//! grant on the new primary. Takeover is off by default for both domains.
+//! Promotion stays an operator action unless dynamic or static policy enables
+//! takeover: demote or stop the old primary (its hanzod stops renewing),
+//! promote the new one, let the lease expire, then grant on the new primary.
+//! Takeover is off by default.
 
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::promoter::{
     eligible, loopback_base, positions_prefix, prefix_end, Hook, PositionRecord, Promotion,
 };
-use crate::ha::state_ledger::{StateLedger, StateLedgerEntry};
+use crate::ha::state_ledger::{
+    canonical_service_name, is_reserved_ha_field, StateLedger, StateLedgerEntry,
+};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::PathBuf;
@@ -58,8 +61,119 @@ pub const CANONICAL_BASE_WRITER_KEY: &str = "/hanzo/ha/base/writer";
 pub const CANONICAL_CLOUD_LEADER_KEY: &str = "/hanzo/ha/cloud/leader";
 pub const CANONICAL_CHAIN_LEADER_KEY: &str = "/hanzo/ha/chain/leader";
 
+pub const HA_CONFIG_PREFIX: &str = "/hanzo/ha/config/";
+pub const HA_CONFIG_END: &str = "/hanzo/ha/config0";
+
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 30;
 pub const DEFAULT_RENEW_INTERVAL_SECS: u64 = 5;
+pub const MIN_POLICY_LEASE_TTL_MS: u64 = 2_000;
+pub const MAX_POLICY_LEASE_TTL_MS: u64 = 600_000;
+pub const MIN_POLICY_RENEW_INTERVAL_MS: u64 = 500;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_lease_ttl_ms() -> u64 {
+    DEFAULT_LEASE_TTL_SECS * 1_000
+}
+
+fn default_renew_interval_ms() -> u64 {
+    DEFAULT_RENEW_INTERVAL_SECS * 1_000
+}
+
+/// Canonical Quasar storage key for a service's dynamic HA policy.
+pub fn ha_config_key(service: &str) -> String {
+    format!("{HA_CONFIG_PREFIX}{service}")
+}
+
+/// Validate and normalize a logical HA service name (`sql`, `kv`, `s3`,
+/// `pubsub`, `datastore`, ...). Rejects empty strings, path characters, and
+/// reserved `ha` metadata keys so flattened `ha.<service>` keys can never
+/// collide with top-level metadata.
+pub fn validate_service_name(raw: &str) -> Result<String, String> {
+    let svc = canonical_service_name(raw);
+    if svc.is_empty() || svc.len() > 64 {
+        return Err("service name must be 1..=64 characters".into());
+    }
+    if !svc
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "invalid service name {raw:?}: only [a-z0-9_-] allowed"
+        ));
+    }
+    if is_reserved_ha_field(&svc) {
+        return Err(format!(
+            "service name {svc:?} collides with reserved HA metadata field"
+        ));
+    }
+    Ok(svc)
+}
+
+/// Dynamic per-service HA policy persisted in Quasar under
+/// `/hanzo/ha/config/<service>` and hot-applied to [`LeaseCoordinatorHandle`]
+/// with zero pod restarts or env var edits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceHaPolicy {
+    pub service: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub takeover: bool,
+    #[serde(default = "default_lease_ttl_ms")]
+    pub lease_ttl_ms: u64,
+    #[serde(default = "default_renew_interval_ms")]
+    pub renew_interval_ms: u64,
+    #[serde(default = "default_true")]
+    pub fencing: bool,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_by: String,
+}
+
+impl ServiceHaPolicy {
+    pub fn default_for(
+        service: &str,
+        takeover: bool,
+        lease_ttl: Duration,
+        renew_interval: Duration,
+    ) -> Self {
+        Self {
+            service: canonical_service_name(service),
+            enabled: true,
+            takeover,
+            lease_ttl_ms: lease_ttl.as_millis() as u64,
+            renew_interval_ms: renew_interval.as_millis() as u64,
+            fencing: true,
+            updated_at_ms: 0,
+            updated_by: String::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let _ = validate_service_name(&self.service)?;
+        if self.lease_ttl_ms < MIN_POLICY_LEASE_TTL_MS || self.lease_ttl_ms > MAX_POLICY_LEASE_TTL_MS {
+            return Err(format!(
+                "lease_ttl_ms ({}) must be between {} and {}",
+                self.lease_ttl_ms, MIN_POLICY_LEASE_TTL_MS, MAX_POLICY_LEASE_TTL_MS
+            ));
+        }
+        if self.renew_interval_ms < MIN_POLICY_RENEW_INTERVAL_MS
+            || self.renew_interval_ms >= self.lease_ttl_ms / 2
+        {
+            return Err(format!(
+                "renew_interval_ms ({}) must be >= {} and < lease_ttl_ms / 2 ({})",
+                self.renew_interval_ms,
+                MIN_POLICY_RENEW_INTERVAL_MS,
+                self.lease_ttl_ms / 2
+            ));
+        }
+        Ok(())
+    }
+}
 /// Long enough for a healthy server on a busy disk to answer.
 pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 10;
 /// Lease time kept back from a probe so the renewal can still commit.
@@ -245,11 +359,11 @@ async fn kv_role(
     }
 }
 
-/// One writer-authority domain this node may hold.
+/// One writer-authority service this node may hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Domain {
-    /// Canonical service domain (`pg`, `kv`, `s3`, `datastore`, `base`, `cloud`,
-    /// `chain`); the name `POST /v1/ha/grant` takes.
+pub struct ServiceLease {
+    /// Canonical service name (`pg`, `kv`, `s3`, `pubsub`, `datastore`, `base`,
+    /// `cloud`, `chain`); the name `POST /v1/ha/grant` takes.
     pub name: &'static str,
     pub key: &'static str,
     /// The address published in the lease: where ingress sends writers.
@@ -264,7 +378,7 @@ pub struct Domain {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseCoordinatorConfig {
     pub node_id: String,
-    pub domains: Vec<Domain>,
+    pub services: Vec<ServiceLease>,
     pub lease_ttl: Duration,
     pub renew_interval: Duration,
     pub probe_timeout: Duration,
@@ -313,7 +427,7 @@ fn parse_positive_secs(name: &str, raw: Option<String>, default: u64) -> Result<
     }
 }
 
-struct HttpDomainSpec {
+struct HttpServiceSpec {
     name: &'static str,
     key: &'static str,
     default_port: u16,
@@ -322,8 +436,8 @@ struct HttpDomainSpec {
     takeover_env: &'static str,
 }
 
-const HTTP_DOMAINS: &[HttpDomainSpec] = &[
-    HttpDomainSpec {
+const HTTP_SERVICES: &[HttpServiceSpec] = &[
+    HttpServiceSpec {
         name: "s3",
         key: CANONICAL_S3_MASTER_KEY,
         default_port: 9333,
@@ -331,7 +445,7 @@ const HTTP_DOMAINS: &[HttpDomainSpec] = &[
         health_env: "HANZO_HA_S3_HEALTH_URL",
         takeover_env: "HANZO_HA_S3_TAKEOVER",
     },
-    HttpDomainSpec {
+    HttpServiceSpec {
         name: "pubsub",
         key: CANONICAL_PUBSUB_LEADER_KEY,
         default_port: 4222,
@@ -339,7 +453,7 @@ const HTTP_DOMAINS: &[HttpDomainSpec] = &[
         health_env: "HANZO_HA_PUBSUB_HEALTH_URL",
         takeover_env: "HANZO_HA_PUBSUB_TAKEOVER",
     },
-    HttpDomainSpec {
+    HttpServiceSpec {
         name: "datastore",
         key: CANONICAL_DATASTORE_WRITER_KEY,
         default_port: 8123,
@@ -347,7 +461,7 @@ const HTTP_DOMAINS: &[HttpDomainSpec] = &[
         health_env: "HANZO_HA_DATASTORE_HEALTH_URL",
         takeover_env: "HANZO_HA_DATASTORE_TAKEOVER",
     },
-    HttpDomainSpec {
+    HttpServiceSpec {
         name: "base",
         key: CANONICAL_BASE_WRITER_KEY,
         default_port: 8090,
@@ -355,7 +469,7 @@ const HTTP_DOMAINS: &[HttpDomainSpec] = &[
         health_env: "HANZO_HA_BASE_HEALTH_URL",
         takeover_env: "HANZO_HA_BASE_TAKEOVER",
     },
-    HttpDomainSpec {
+    HttpServiceSpec {
         name: "cloud",
         key: CANONICAL_CLOUD_LEADER_KEY,
         default_port: 8000,
@@ -363,7 +477,7 @@ const HTTP_DOMAINS: &[HttpDomainSpec] = &[
         health_env: "HANZO_HA_CLOUD_HEALTH_URL",
         takeover_env: "HANZO_HA_CLOUD_TAKEOVER",
     },
-    HttpDomainSpec {
+    HttpServiceSpec {
         name: "chain",
         key: CANONICAL_CHAIN_LEADER_KEY,
         default_port: 9650,
@@ -387,7 +501,7 @@ impl LeaseCoordinatorConfig {
     ///
     /// Set `HANZO_HA_KV_USER` with `HANZO_HA_KV_PASSWORD_FILE` for a named
     /// ROLE probe. Unset preserves the single-argument AUTH protocol.
-    /// `Ok(None)` when no domain is configured.
+    /// `Ok(None)` when no service is configured.
     pub fn from_lookup(
         node_id: &str,
         members: &[String],
@@ -417,10 +531,10 @@ impl LeaseCoordinatorConfig {
             ));
         }
 
-        let mut domains = Vec::new();
+        let mut services = Vec::new();
 
         match (get("HANZO_HA_PG_ADDR"), get("HANZO_HA_PG_CONNINFO_FILE")) {
-            (Some(addr), Some(file)) => domains.push(Domain {
+            (Some(addr), Some(file)) => services.push(ServiceLease {
                 name: "pg",
                 key: CANONICAL_PG_WRITER_KEY,
                 addr: host_port("HANZO_HA_PG_ADDR", &addr)?,
@@ -444,7 +558,7 @@ impl LeaseCoordinatorConfig {
                 Some(a) => host_port("HANZO_HA_KV_PROBE_ADDR", &a)?,
                 None => addr.clone(),
             };
-            domains.push(Domain {
+            services.push(ServiceLease {
                 name: "kv",
                 key: CANONICAL_KV_MASTER_KEY,
                 addr,
@@ -467,9 +581,9 @@ impl LeaseCoordinatorConfig {
             });
         }
 
-        for spec in HTTP_DOMAINS {
+        for spec in HTTP_SERVICES {
             match (get(spec.addr_env), get(spec.health_env)) {
-                (Some(addr), Some(url)) => domains.push(Domain {
+                (Some(addr), Some(url)) => services.push(ServiceLease {
                     name: spec.name,
                     key: spec.key,
                     addr: host_port(spec.addr_env, &addr)?,
@@ -489,7 +603,7 @@ impl LeaseCoordinatorConfig {
             }
         }
 
-        if domains.is_empty() {
+        if services.is_empty() {
             return Ok(None);
         }
         if !members.is_empty() && !members.iter().any(|m| m == node_id) {
@@ -502,13 +616,13 @@ impl LeaseCoordinatorConfig {
             members: members.to_vec(),
             hooks: Default::default(),
         };
-        for d in &domains {
-            let up = d.name.to_ascii_uppercase();
+        for s in &services {
+            let up = s.name.to_ascii_uppercase();
             let (url_env, tok_env) = (format!("HANZO_HA_{up}_HOOK_URL"), format!("HANZO_HA_{up}_HOOK_TOKEN_FILE"));
             match (get(&url_env), get(&tok_env)) {
                 (Some(u), Some(t)) => {
                     promotion.hooks.insert(
-                        d.name.to_string(),
+                        s.name.to_string(),
                         Hook { base: loopback_base(&u)?, token_file: PathBuf::from(t) },
                     );
                 }
@@ -521,7 +635,7 @@ impl LeaseCoordinatorConfig {
         }
         Ok(Some(Self {
             node_id: node_id.to_string(),
-            domains,
+            services,
             lease_ttl: Duration::from_secs(lease_ttl_secs),
             renew_interval: Duration::from_secs(renew_interval_secs),
             probe_timeout: Duration::from_secs(probe_timeout_secs),
@@ -565,11 +679,13 @@ pub enum Outcome {
     Granted,
     /// An operator grant was refused.
     Refused,
+    /// Dynamic HA policy disabled coordination for this service.
+    Disabled,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Decision {
-    pub domain: &'static str,
+    pub service: &'static str,
     pub outcome: Outcome,
     /// This node holds a valid unexpired lease after the step.
     pub authorized: bool,
@@ -586,12 +702,20 @@ struct ElectorState {
     last_recorded: Option<(Outcome, u64)>,
 }
 
-/// The fenced writer-lease state machine for one domain on this node.
-pub struct Elector {
-    node_id: String,
-    domain: Domain,
+#[derive(Debug, Clone, Copy)]
+struct RuntimePolicy {
+    enabled: bool,
+    takeover: bool,
     lease_ttl: Duration,
     renew_interval: Duration,
+    fencing: bool,
+}
+
+/// The fenced writer-lease state machine for one service on this node.
+pub struct Elector {
+    node_id: String,
+    service: ServiceLease,
+    policy: StdMutex<RuntimePolicy>,
     verify: Verifier,
     promotion: Promotion,
     /// Highest epoch observed and last ledgered transition; held across a whole
@@ -606,22 +730,28 @@ enum Read {
 }
 
 impl Elector {
-    pub fn new(cfg: &LeaseCoordinatorConfig, domain: Domain) -> Self {
-        let probe = domain.probe.clone();
+    pub fn new(cfg: &LeaseCoordinatorConfig, service: ServiceLease) -> Self {
+        let probe = service.probe.clone();
         let probe_timeout = cfg.probe_timeout;
         let verify: Verifier = Arc::new(move || {
             let p = probe.clone();
             Box::pin(async move { p.verify_with_timeout(probe_timeout).await })
         });
-        Self::with_verifier(cfg, domain, verify)
+        Self::with_verifier(cfg, service, verify)
     }
 
-    pub(crate) fn with_verifier(cfg: &LeaseCoordinatorConfig, domain: Domain, verify: Verifier) -> Self {
-        Self {
-            node_id: cfg.node_id.clone(),
-            domain,
+    pub(crate) fn with_verifier(cfg: &LeaseCoordinatorConfig, service: ServiceLease, verify: Verifier) -> Self {
+        let runtime = RuntimePolicy {
+            enabled: true,
+            takeover: service.takeover,
             lease_ttl: cfg.lease_ttl,
             renew_interval: cfg.renew_interval,
+            fencing: true,
+        };
+        Self {
+            node_id: cfg.node_id.clone(),
+            service,
+            policy: StdMutex::new(runtime),
             verify,
             promotion: cfg.promotion.clone(),
             state: AsyncMutex::new(ElectorState {
@@ -631,8 +761,35 @@ impl Elector {
         }
     }
 
-    pub fn domain(&self) -> &Domain {
-        &self.domain
+    pub fn service(&self) -> &ServiceLease {
+        &self.service
+    }
+
+    fn runtime_policy(&self) -> RuntimePolicy {
+        *self.policy.lock().unwrap()
+    }
+
+    pub fn apply_policy(&self, policy: &ServiceHaPolicy) {
+        let mut guard = self.policy.lock().unwrap();
+        guard.enabled = policy.enabled;
+        guard.takeover = policy.takeover;
+        guard.lease_ttl = Duration::from_millis(policy.lease_ttl_ms);
+        guard.renew_interval = Duration::from_millis(policy.renew_interval_ms);
+        guard.fencing = policy.fencing;
+    }
+
+    pub fn current_policy(&self) -> ServiceHaPolicy {
+        let p = self.runtime_policy();
+        ServiceHaPolicy {
+            service: canonical_service_name(self.service.name),
+            enabled: p.enabled,
+            takeover: p.takeover,
+            lease_ttl_ms: p.lease_ttl.as_millis() as u64,
+            renew_interval_ms: p.renew_interval.as_millis() as u64,
+            fencing: p.fencing,
+            updated_at_ms: 0,
+            updated_by: String::new(),
+        }
     }
 
     /// Verify the local service once, retrying once after 250ms on a transient
@@ -692,12 +849,12 @@ impl Elector {
                 .unwrap_or_default()
                 .as_millis() as u64,
             node_id: self.node_id.clone(),
-            domain: self.domain.name.to_string(),
-            key: self.domain.key.to_string(),
+            service: self.service.name.to_string(),
+            key: self.service.key.to_string(),
             action: action.to_string(),
             epoch: lease.epoch,
             owner: lease.node.clone(),
-            addr: lease.effective_addr(self.domain.default_port),
+            addr: lease.effective_addr(self.service.default_port),
             quorum_term: bstat.term,
             quorum_revision: if quorum_revision > 0 {
                 quorum_revision
@@ -715,7 +872,7 @@ impl Elector {
                     "ha.state_ledger",
                     &format!(
                         "hanzod ha state ledger append failed ({}/{action} epoch={}): {e}",
-                        self.domain.name, lease.epoch
+                        self.service.name, lease.epoch
                     ),
                 );
             }
@@ -724,7 +881,7 @@ impl Elector {
 
     fn decide(&self, outcome: Outcome, lease: Option<HaWriterLease>, detail: String) -> Decision {
         Decision {
-            domain: self.domain.name,
+            service: self.service.name,
             outcome,
             authorized: false,
             lease,
@@ -733,7 +890,7 @@ impl Elector {
     }
 
     async fn read(&self, backend: &Arc<dyn StorageBackend>) -> Result<Read, BackendError> {
-        let (_, kv) = backend.get(self.domain.key, 0, false).await?;
+        let (_, kv) = backend.get(self.service.key, 0, false).await?;
         let Some(kv) = kv else {
             return Ok(Read::Absent);
         };
@@ -742,7 +899,7 @@ impl Elector {
             Ok(l) => l,
             Err(e) => return Ok(Read::Invalid(format!("unparseable lease: {e}"))),
         };
-        if !lease.key.is_empty() && lease.key != self.domain.key {
+        if !lease.key.is_empty() && lease.key != self.service.key {
             return Ok(Read::Invalid(format!("lease key {:?}", lease.key)));
         }
         if lease.node.trim().is_empty() || lease.epoch == 0 {
@@ -754,16 +911,16 @@ impl Elector {
         Ok(Read::Valid(rev, lease))
     }
 
-    fn mint(&self, epoch: u64, now: SystemTime) -> HaWriterLease {
+    fn mint(&self, epoch: u64, now: SystemTime, lease_ttl: Duration) -> HaWriterLease {
         HaWriterLease {
-            key: self.domain.key.to_string(),
+            key: self.service.key.to_string(),
             node: self.node_id.clone(),
-            addr: self.domain.addr.clone(),
+            addr: self.service.addr.clone(),
             ip: String::new(),
             epoch,
-            ttl_seconds: self.lease_ttl.as_secs(),
+            ttl_seconds: lease_ttl.as_secs(),
             updated_at: system_time_to_rfc3339(now),
-            expires_at: system_time_to_rfc3339(now + self.lease_ttl),
+            expires_at: system_time_to_rfc3339(now + lease_ttl),
         }
     }
 
@@ -781,13 +938,13 @@ impl Elector {
             Err(e) => return self.decide(Outcome::QuorumLost, None, format!("marshal: {e}")),
         };
         let result = match rev {
-            None => match backend.create(self.domain.key, payload, 0).await {
+            None => match backend.create(self.service.key, payload, 0).await {
                 Ok(new_rev) => Ok(Some(new_rev)),
                 Err(BackendError::KeyExists) => Ok(None),
                 Err(e) => Err(e),
             },
             Some(rev) => backend
-                .update(self.domain.key, payload, rev, 0)
+                .update(self.service.key, payload, rev, 0)
                 .await
                 .map(|(new_rev, _, ok)| if ok { Some(new_rev) } else { None }),
         };
@@ -797,7 +954,7 @@ impl Elector {
                 self.record_ledger_transition(backend, state, now, won, &next, committed_rev, "")
                     .await;
                 Decision {
-                    domain: self.domain.name,
+                    service: self.service.name,
                     outcome: won,
                     authorized: true,
                     lease: Some(next),
@@ -817,23 +974,33 @@ impl Elector {
     /// With an engine hook configured the step also publishes this node's
     /// position before deciding and fences or keeps alive the engine after.
     pub async fn reconcile(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
+        let policy = self.runtime_policy();
+        if !policy.enabled {
+            return self.decide(
+                Outcome::Disabled,
+                None,
+                "coordination disabled by dynamic HA policy".into(),
+            );
+        }
         let Some(hook) = self.hook() else {
-            return self.reconcile_core(backend, now).await;
+            return self.reconcile_core(backend, now, policy).await;
         };
         self.publish_position(backend, &hook, now).await;
-        let d = self.reconcile_core(backend, now).await;
-        self.fence(&hook, &d).await;
+        let d = self.reconcile_core(backend, now, policy).await;
+        if policy.fencing {
+            self.fence(&hook, &d, policy.lease_ttl).await;
+        }
         d
     }
 
     fn hook(&self) -> Option<Hook> {
-        self.promotion.hooks.get(self.domain.name).cloned()
+        self.promotion.hooks.get(self.service.name).cloned()
     }
 
     fn hook_failed(&self, what: &str, e: &crate::ha::promoter::HookError) {
         crate::proc::rate_limited_eprintln(
             "ha.hook",
-            &format!("hanzod ha {} hook {what}: {e}", self.domain.name),
+            &format!("hanzod ha {} hook {what}: {e}", self.service.name),
         );
     }
 
@@ -845,7 +1012,7 @@ impl Elector {
             Ok(p) => p,
             Err(e) => return self.hook_failed("position", &e),
         };
-        let key = format!("{}{}", positions_prefix(self.domain.key), self.node_id);
+        let key = format!("{}{}", positions_prefix(self.service.key), self.node_id);
         let rec = PositionRecord {
             node: self.node_id.clone(),
             role: p.role,
@@ -870,8 +1037,9 @@ impl Elector {
         &self,
         backend: &Arc<dyn StorageBackend>,
         now: SystemTime,
+        lease_ttl: Duration,
     ) -> Result<Vec<(PositionRecord, bool)>, BackendError> {
-        let prefix = positions_prefix(self.domain.key);
+        let prefix = positions_prefix(self.service.key);
         let (_, kvs) = backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await?;
         Ok(kvs
             .into_iter()
@@ -879,7 +1047,7 @@ impl Elector {
             .map(|r| {
                 let fresh = parse_rfc3339_utc(&r.updated_at)
                     .and_then(|t| now.duration_since(t).ok().or(Some(Duration::ZERO)))
-                    .is_some_and(|age| age <= self.lease_ttl);
+                    .is_some_and(|age| age <= lease_ttl);
                 (r, fresh)
             })
             .collect())
@@ -888,17 +1056,17 @@ impl Elector {
     /// What the engine is told after a step: kept alive while this node holds
     /// the lease, demoted the moment renewal is withheld, and demoted when a
     /// lease held elsewhere finds it still writable or fenced below that epoch.
-    async fn fence(&self, hook: &Hook, d: &Decision) {
+    async fn fence(&self, hook: &Hook, d: &Decision, lease_ttl: Duration) {
         let Some(lease) = d.lease.as_ref() else { return };
-        let name = self.domain.name;
-        let key = self.domain.key;
+        let name = self.service.name;
+        let key = self.service.key;
         match d.outcome {
             Outcome::Renewed | Outcome::Held | Outcome::Reacquired | Outcome::TookOver | Outcome::Granted
                 if d.authorized =>
             {
                 let ka = |h: &Hook| {
                     let h = h.clone();
-                    let (n, e, id, k, ttl) = (name, lease.epoch, self.node_id.clone(), key, self.lease_ttl);
+                    let (n, e, id, k, ttl) = (name, lease.epoch, self.node_id.clone(), key, lease_ttl);
                     async move { h.keepalive(n, e, &id, k, ttl).await }
                 };
                 match ka(hook).await {
@@ -927,7 +1095,7 @@ impl Elector {
             }
             Outcome::Follower => match hook.position().await {
                 Ok(p) if p.role == "primary" || p.fenced_epoch < lease.epoch => {
-                    let follow_addr = lease.effective_addr(self.domain.default_port);
+                    let follow_addr = lease.effective_addr(self.service.default_port);
                     let follow = (!follow_addr.is_empty() && lease.node != self.node_id)
                         .then_some(follow_addr.as_str());
                     if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key, follow).await {
@@ -947,6 +1115,7 @@ impl Elector {
     /// every one seen; only then is the engine told to promote, and a failed
     /// promotion is rolled back with a demote so no engine is writable without
     /// the lease that authorizes it.
+    #[allow(clippy::too_many_arguments)]
     async fn promote_step(
         &self,
         backend: &Arc<dyn StorageBackend>,
@@ -956,16 +1125,17 @@ impl Elector {
         rev: i64,
         sent: SystemTime,
         now: SystemTime,
+        policy: RuntimePolicy,
     ) -> Decision {
         let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
-        if now < expires + self.renew_interval {
+        if now < expires + policy.renew_interval {
             return self.decide(
                 Outcome::Expired,
                 Some(lease),
                 "waiting out the old holder's fencing grace".into(),
             );
         }
-        let records = match self.read_positions(backend, now).await {
+        let records = match self.read_positions(backend, now, policy.lease_ttl).await {
             Ok(r) => r,
             Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
         };
@@ -973,14 +1143,14 @@ impl Elector {
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
         let epoch = lease.epoch.max(st.high_water) + 1;
-        let next = self.mint(epoch, sent);
+        let next = self.mint(epoch, sent, policy.lease_ttl);
         let won = self
             .swap(backend, st, now, Some(rev), next, Outcome::TookOver)
             .await;
         if !won.authorized {
             return won;
         }
-        let (name, key) = (self.domain.name, self.domain.key);
+        let (name, key) = (self.service.name, self.service.key);
         let failure = match hook.promote(name, epoch, &self.node_id, key).await {
             Err(e) => Some(format!("promote failed: {e}")),
             Ok(()) if self.verify_local().await != Verdict::Primary => {
@@ -997,7 +1167,12 @@ impl Elector {
         won
     }
 
-    async fn reconcile_core(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
+    async fn reconcile_core(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        now: SystemTime,
+        policy: RuntimePolicy,
+    ) -> Decision {
         let began = Instant::now();
         let clock = || now + began.elapsed();
         let mut st = self.state.lock().await;
@@ -1022,12 +1197,12 @@ impl Elector {
             let sent = clock();
             let left = expires.duration_since(sent).unwrap_or_default();
             let mut verdict = self.verified(left.saturating_sub(COMMIT_MARGIN)).await;
-            let published = lease.effective_addr(self.domain.default_port);
+            let published = lease.effective_addr(self.service.default_port);
             // If this node's hook just restarted and fenced an active primary at this
             // exact unexpired lease epoch, verify the engine is still primary (not in
             // recovery) and reopen via keepalive before withholding renewal.
             if verdict == Verdict::NotPrimary
-                && published == self.domain.addr
+                && published == self.service.addr
                 && clock() + COMMIT_MARGIN < expires
             {
                 if let Some(hook) = self.hook() {
@@ -1035,11 +1210,11 @@ impl Elector {
                         if pos.role == "primary" && pos.fenced_epoch == lease.epoch {
                             if hook
                                 .keepalive(
-                                    self.domain.name,
+                                    self.service.name,
                                     lease.epoch,
                                     &self.node_id,
-                                    self.domain.key,
-                                    self.lease_ttl,
+                                    self.service.key,
+                                    policy.lease_ttl,
                                 )
                                 .await
                                 .is_ok()
@@ -1066,10 +1241,10 @@ impl Elector {
                 .await;
                 return self.decide(Outcome::Withheld, Some(lease), detail);
             }
-            if published != self.domain.addr {
+            if published != self.service.addr {
                 let detail = format!(
                     "lease names {published}, this node serves {}; a new address needs a new epoch",
-                    self.domain.addr
+                    self.service.addr
                 );
                 self.record_ledger_transition(
                     backend,
@@ -1100,20 +1275,20 @@ impl Elector {
                 return self.decide(Outcome::Withheld, Some(lease), detail);
             }
             let updated = parse_rfc3339_utc(&lease.updated_at).unwrap_or(UNIX_EPOCH);
-            let due = now.duration_since(updated).unwrap_or_default() >= self.renew_interval
-                || expires.duration_since(now).unwrap_or_default() <= self.lease_ttl / 2
+            let due = now.duration_since(updated).unwrap_or_default() >= policy.renew_interval
+                || expires.duration_since(now).unwrap_or_default() <= policy.lease_ttl / 2
                 || lease.key.is_empty()
                 || lease.addr.trim().is_empty();
             if !due {
                 return Decision {
-                    domain: self.domain.name,
+                    service: self.service.name,
                     outcome: Outcome::Held,
                     authorized: true,
                     lease: Some(lease),
                     detail: String::new(),
                 };
             }
-            let next = self.mint(lease.epoch, sent);
+            let next = self.mint(lease.epoch, sent, policy.lease_ttl);
             return self
                 .swap(backend, &mut st, now, Some(rev), next, Outcome::Renewed)
                 .await;
@@ -1122,9 +1297,11 @@ impl Elector {
         let sent = clock();
         let verdict = self.verify_local().await;
         let now = clock();
-        if verdict == Verdict::NotPrimary && self.domain.takeover {
+        if verdict == Verdict::NotPrimary && policy.takeover {
             if let Some(hook) = self.hook() {
-                return self.promote_step(backend, &mut st, &hook, lease, rev, sent, now).await;
+                return self
+                    .promote_step(backend, &mut st, &hook, lease, rev, sent, now, policy)
+                    .await;
             }
         }
         if verdict != Verdict::Primary {
@@ -1143,13 +1320,13 @@ impl Elector {
         }
         let epoch = lease.epoch.max(st.high_water) + 1;
         if mine {
-            let next = self.mint(epoch, sent);
+            let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
                 .swap(backend, &mut st, now, Some(rev), next, Outcome::Reacquired)
                 .await;
         }
-        if self.domain.takeover {
-            let next = self.mint(epoch, sent);
+        if policy.takeover {
+            let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
                 .swap(backend, &mut st, now, Some(rev), next, Outcome::TookOver)
                 .await;
@@ -1164,6 +1341,7 @@ impl Elector {
     /// Operator grant: creates the lease, or re-grants an expired one, to this
     /// node. Requires a verified primary; never preempts an unexpired lease.
     pub async fn grant(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
+        let policy = self.runtime_policy();
         let began = Instant::now();
         let clock = || now + began.elapsed();
         let mut st = self.state.lock().await;
@@ -1187,21 +1365,21 @@ impl Elector {
                     if lease.node != self.node_id {
                         let detail = format!("{} holds an unexpired lease; grants never preempt", lease.node);
                         return Decision {
-                            domain: self.domain.name,
+                            service: self.service.name,
                             outcome: Outcome::Refused,
                             authorized: false,
                             lease: Some(lease),
                             detail,
                         };
                     }
-                    let held_addr = lease.effective_addr(self.domain.default_port);
-                    if held_addr != self.domain.addr {
+                    let held_addr = lease.effective_addr(self.service.default_port);
+                    if held_addr != self.service.addr {
                         let detail = format!(
                             "held lease points at {held_addr} rather than local {}; cannot authorize address change via grant",
-                            self.domain.addr
+                            self.service.addr
                         );
                         return Decision {
-                            domain: self.domain.name,
+                            service: self.service.name,
                             outcome: Outcome::Refused,
                             authorized: false,
                             lease: Some(lease),
@@ -1216,7 +1394,7 @@ impl Elector {
                             "local writer is {verdict:?}; unexpired lease holder is no longer primary"
                         );
                         return Decision {
-                            domain: self.domain.name,
+                            service: self.service.name,
                             outcome: Outcome::Refused,
                             authorized: false,
                             lease: Some(lease),
@@ -1224,7 +1402,7 @@ impl Elector {
                         };
                     }
                     return Decision {
-                        domain: self.domain.name,
+                        service: self.service.name,
                         outcome: Outcome::Held,
                         authorized: true,
                         lease: Some(lease),
@@ -1241,7 +1419,7 @@ impl Elector {
             let detail = format!("local writer is {verdict:?}; only a verified primary is granted");
             return self.decide(Outcome::Refused, None, detail);
         }
-        let next = self.mint(floor.max(st.high_water) + 1, sent);
+        let next = self.mint(floor.max(st.high_water) + 1, sent, policy.lease_ttl);
         self.swap(backend, &mut st, now, rev, next, Outcome::Granted)
             .await
     }
@@ -1262,15 +1440,14 @@ impl LeaseCoordinatorHandle {
         ha_handle: &tokio::runtime::Handle,
     ) -> Self {
         let electors: Vec<Arc<Elector>> = cfg
-            .domains
+            .services
             .iter()
             .cloned()
-            .map(|d| Arc::new(Elector::new(&cfg, d)))
+            .map(|s| Arc::new(Elector::new(&cfg, s)))
             .collect();
         let shutdown = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
         let last = Arc::new(StdMutex::new(vec![None; electors.len()]));
-        let every = cfg.renew_interval;
         for (slot, elector) in electors.iter().cloned().enumerate() {
             let (s, n, b, l) = (
                 Arc::clone(&shutdown),
@@ -1281,6 +1458,7 @@ impl LeaseCoordinatorHandle {
             ha_handle.spawn(async move {
                 while !s.load(Ordering::Acquire) {
                     let began = Instant::now();
+                    let every = elector.runtime_policy().renew_interval;
                     let step = elector.reconcile(&b, SystemTime::now()).await;
                     l.lock().unwrap()[slot] = Some(step);
                     tokio::select! {
@@ -1299,14 +1477,59 @@ impl LeaseCoordinatorHandle {
         }
     }
 
+    /// Load persisted `/hanzo/ha/config/*` dynamic HA policies from Quasar at boot
+    /// and apply them to matching electors immediately.
+    pub async fn load_persisted_policies(&self) {
+        let Ok((_, kvs)) = self
+            .backend
+            .list(HA_CONFIG_PREFIX, HA_CONFIG_END, 0, 0, false)
+            .await
+        else {
+            return;
+        };
+        for kv in kvs {
+            if let Ok(policy) = serde_json::from_slice::<ServiceHaPolicy>(&kv.value) {
+                if policy.validate().is_ok() {
+                    self.apply_policy(&policy);
+                }
+            }
+        }
+    }
+
+    /// Hot-apply a dynamic per-service HA policy to the matching elector (if this
+    /// node coordinates that service) and wake its reconcile loop immediately.
+    pub fn apply_policy(&self, policy: &ServiceHaPolicy) -> bool {
+        let target = canonical_service_name(&policy.service);
+        let mut matched = false;
+        for elector in &self.electors {
+            if canonical_service_name(elector.service().name) == target {
+                elector.apply_policy(policy);
+                matched = true;
+            }
+        }
+        if matched {
+            self.notify.notify_waiters();
+        }
+        matched
+    }
+
+    /// Effective policies currently active on this node's electors.
+    pub fn active_policies(&self) -> Vec<ServiceHaPolicy> {
+        self.electors.iter().map(|e| e.current_policy()).collect()
+    }
+
     /// The decisions of the latest step, for `/v1/ha` status.
     pub fn decisions(&self) -> Vec<Decision> {
         self.last.lock().unwrap().iter().flatten().cloned().collect()
     }
 
-    /// `POST /v1/ha/grant`: `None` when this node does not serve `domain`.
-    pub async fn grant(&self, domain: &str) -> Option<Decision> {
-        let elector = self.electors.iter().find(|e| e.domain().name == domain)?;
+    /// `POST /v1/ha/grant`: `None` when this node does not serve `service`.
+    pub async fn grant(&self, service: &str) -> Option<Decision> {
+        let want = canonical_service_name(service);
+        let elector = self
+            .electors
+            .iter()
+            .find(|e| e.service().name == service || canonical_service_name(e.service().name) == want)?;
         Some(elector.grant(&self.backend, SystemTime::now()).await)
     }
 
@@ -1472,13 +1695,13 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_is_off_without_declared_domains() {
+    fn coordinator_is_off_without_declared_services() {
         let cfg = LeaseCoordinatorConfig::from_lookup("a", &members(&["a", "b"]), env_of(&[]));
         assert_eq!(cfg, Ok(None));
     }
 
     #[test]
-    fn declared_domains_parse_with_takeover_off_by_default() {
+    fn declared_services_parse_with_takeover_off_by_default() {
         let cfg = LeaseCoordinatorConfig::from_lookup(
             "a",
             &members(&["a", "b", "c"]),
@@ -1492,11 +1715,11 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(cfg.domains.len(), 2);
-        let pg = &cfg.domains[0];
+        assert_eq!(cfg.services.len(), 2);
+        let pg = &cfg.services[0];
         assert_eq!((pg.name, pg.key, pg.addr.as_str()), ("pg", CANONICAL_PG_WRITER_KEY, A_PG));
         assert!(!pg.takeover);
-        let kv = &cfg.domains[1];
+        let kv = &cfg.services[1];
         assert_eq!(kv.key, CANONICAL_KV_MASTER_KEY);
         assert!(kv.takeover);
         assert_eq!(
@@ -1521,7 +1744,7 @@ mod tests {
         assert!(parse("bad\nname", Some("/probe")).is_err());
         let cfg = parse("probe", Some("/probe")).unwrap().unwrap();
         assert_eq!(
-            cfg.domains[0].probe,
+            cfg.services[0].probe,
             Probe::KvAcl {
                 addr: "192.0.2.1:6380".into(),
                 user: "probe".into(),
@@ -1796,7 +2019,7 @@ mod tests {
             };
             Box::pin(async move { v })
         });
-        let domain = Domain {
+        let service = ServiceLease {
             name: "pg",
             key: CANONICAL_PG_WRITER_KEY,
             addr: addr.into(),
@@ -1806,13 +2029,13 @@ mod tests {
         };
         let cfg = LeaseCoordinatorConfig {
             node_id: node.into(),
-            domains: vec![domain.clone()],
+            services: vec![service.clone()],
             lease_ttl: Duration::from_secs(15),
             renew_interval: Duration::from_secs(4),
             probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
             promotion: Default::default(),
         };
-        Local { verdict, elector: Elector::with_verifier(&cfg, domain, verify) }
+        Local { verdict, elector: Elector::with_verifier(&cfg, service, verify) }
     }
 
     pub(super) async fn single(dir: &std::path::Path) -> Arc<dyn StorageBackend> {
@@ -1873,8 +2096,8 @@ mod tests {
         assert!(ok);
     }
 
-    fn probed(key: &'static str, addr: &str) -> Domain {
-        Domain {
+    fn probed(key: &'static str, addr: &str) -> ServiceLease {
+        ServiceLease {
             name: "pg",
             key,
             addr: addr.into(),
@@ -1884,10 +2107,10 @@ mod tests {
         }
     }
 
-    fn only(domains: Vec<Domain>) -> LeaseCoordinatorConfig {
+    fn only(services: Vec<ServiceLease>) -> LeaseCoordinatorConfig {
         LeaseCoordinatorConfig {
             node_id: "a".into(),
-            domains,
+            services,
             lease_ttl: Duration::from_secs(15),
             renew_interval: Duration::from_secs(1),
             probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
@@ -1903,8 +2126,8 @@ mod tests {
         let store = single(dir.path()).await;
         seed(&store, "a", server, 7, at(lasts)).await;
         let (before, _) = stored(&store).await.unwrap();
-        let domain = probed(CANONICAL_PG_WRITER_KEY, server);
-        let elector = Elector::new(&only(vec![domain.clone()]), domain);
+        let service = probed(CANONICAL_PG_WRITER_KEY, server);
+        let elector = Elector::new(&only(vec![service.clone()]), service);
         let began = Instant::now();
         let d = elector.reconcile(&store, SystemTime::now()).await;
         let took = began.elapsed();
@@ -1977,8 +2200,8 @@ mod tests {
                 Verdict::Primary
             })
         });
-        let domain = probed(CANONICAL_PG_WRITER_KEY, A_PG);
-        let elector = Elector::with_verifier(&only(vec![domain.clone()]), domain, verify);
+        let service = probed(CANONICAL_PG_WRITER_KEY, A_PG);
+        let elector = Elector::with_verifier(&only(vec![service.clone()]), service, verify);
         seed(&store, "a", A_PG, 7, at(4)).await;
         let (before, _) = stored(&store).await.unwrap();
 
@@ -1996,8 +2219,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
         let verify: Verifier = Arc::new(|| Box::pin(std::future::pending()));
-        let domain = probed(CANONICAL_PG_WRITER_KEY, A_PG);
-        let elector = Elector::with_verifier(&only(vec![domain.clone()]), domain, verify);
+        let service = probed(CANONICAL_PG_WRITER_KEY, A_PG);
+        let elector = Elector::with_verifier(&only(vec![service.clone()]), service, verify);
         seed(&store, "a", A_PG, 5, at(5)).await;
         let began = Instant::now();
         let d = elector.grant(&store, SystemTime::now()).await;
@@ -2039,7 +2262,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hung_domain_does_not_hold_back_another() {
+    async fn a_hung_service_does_not_hold_back_another() {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
         let hung = slow_kv("master", Duration::from_secs(60)).await;
@@ -2688,7 +2911,7 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_service_domains_parse_with_canonical_keys_and_defaults() {
+    fn all_eight_services_parse_with_canonical_keys_and_defaults() {
         let cfg = LeaseCoordinatorConfig::from_lookup(
             "a",
             &members(&["a", "b", "c"]),
@@ -2723,11 +2946,11 @@ mod tests {
         assert_eq!(cfg.probe_timeout, Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS));
         assert_eq!(cfg.probe_timeout, Duration::from_secs(10));
 
-        assert_eq!(cfg.domains.len(), 8);
+        assert_eq!(cfg.services.len(), 8);
         let summary: Vec<(&str, &str, bool)> = cfg
-            .domains
+            .services
             .iter()
-            .map(|d| (d.name, d.key, d.takeover))
+            .map(|s| (s.name, s.key, s.takeover))
             .collect();
         assert_eq!(
             summary,
@@ -2743,7 +2966,7 @@ mod tests {
             ]
         );
 
-        // Half-declared HTTP domain or invalid URL is refused fail-closed.
+        // Half-declared HTTP service or invalid URL is refused fail-closed.
         let half = LeaseCoordinatorConfig::from_lookup(
             "a",
             &members(&["a"]),
@@ -2850,7 +3073,7 @@ mod tests {
                 }
             })
         });
-        let domain = Domain {
+        let service = ServiceLease {
             name: "pg",
             key: CANONICAL_PG_WRITER_KEY,
             addr: A_PG.into(),
@@ -2860,13 +3083,13 @@ mod tests {
         };
         let cfg = LeaseCoordinatorConfig {
             node_id: "a".into(),
-            domains: vec![domain.clone()],
+            services: vec![service.clone()],
             lease_ttl: Duration::from_secs(DEFAULT_LEASE_TTL_SECS),
             renew_interval: Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS),
             probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
             promotion: Default::default(),
         };
-        let elector_ok = Elector::with_verifier(&cfg, domain.clone(), verify_transient);
+        let elector_ok = Elector::with_verifier(&cfg, service.clone(), verify_transient);
         let d = elector_ok.reconcile(&store, SystemTime::now()).await;
         assert_eq!((d.outcome, d.authorized), (Outcome::Renewed, true));
         assert_eq!(calls_transient.load(Ordering::SeqCst), 2, "must retry exactly once on Unreachable");
@@ -2884,7 +3107,7 @@ mod tests {
                 }
             })
         });
-        let elector_demoted = Elector::with_verifier(&cfg, domain, verify_not_primary);
+        let elector_demoted = Elector::with_verifier(&cfg, service, verify_not_primary);
         let d2 = elector_demoted.reconcile(&store, SystemTime::now()).await;
         assert_eq!((d2.outcome, d2.authorized), (Outcome::Withheld, false));
         assert_eq!(
@@ -2937,7 +3160,46 @@ mod tests {
 
         let snap = StateLedger::current_state(&store).await.unwrap();
         assert_eq!(snap.height, 5);
-        assert_eq!(snap.domains[CANONICAL_PG_WRITER_KEY].owner, "b");
-        assert_eq!(snap.domains[CANONICAL_PG_WRITER_KEY].epoch, 3);
+        assert_eq!(snap.services[CANONICAL_PG_WRITER_KEY].owner, "b");
+        assert_eq!(snap.services[CANONICAL_PG_WRITER_KEY].epoch, 3);
+    }
+
+    #[tokio::test]
+    async fn dynamic_policy_hot_applies_to_elector_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let b = local("b", B_PG, false, Verdict::Primary);
+        // Seed an expired lease held by node a.
+        seed(&store, "a", A_PG, 1, at(-10)).await;
+
+        // With takeover=false, b awaits operator grant.
+        let d1 = b.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!(d1.outcome, Outcome::AwaitingGrant);
+
+        // Hot-apply disabled policy -> Disabled.
+        let disabled = ServiceHaPolicy {
+            service: "sql".into(),
+            enabled: false,
+            takeover: true,
+            lease_ttl_ms: 20_000,
+            renew_interval_ms: 4_000,
+            fencing: true,
+            updated_at_ms: 1,
+            updated_by: "admin/z".into(),
+        };
+        assert!(disabled.validate().is_ok());
+        b.elector.apply_policy(&disabled);
+        let d2 = b.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d2.outcome, d2.authorized), (Outcome::Disabled, false));
+
+        // Hot-apply enabled + takeover=true + 20s TTL -> immediate takeover with 20s TTL.
+        let enabled = ServiceHaPolicy {
+            enabled: true,
+            ..disabled
+        };
+        b.elector.apply_policy(&enabled);
+        let d3 = b.elector.reconcile(&store, SystemTime::now()).await;
+        assert_eq!((d3.outcome, d3.authorized), (Outcome::TookOver, true));
+        assert_eq!(d3.lease.unwrap().ttl_seconds, 20);
     }
 }

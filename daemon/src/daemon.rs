@@ -279,7 +279,10 @@ impl Daemon {
             match req.bearer() {
                 Some(b)
                     if via == Via::Http
-                        && (path == "/v1/ha/leases/create" || path == "/v1/ha/leases/cas")
+                        && (path == "/v1/ha/leases/create"
+                            || path == "/v1/ha/leases/cas"
+                            || path == "/v1/ha/config"
+                            || path.starts_with("/v1/ha/config/"))
                         && ha_lease_token_matches(b) =>
                 {
                     "ha/lease-client".into()
@@ -328,6 +331,7 @@ impl Daemon {
                 || path.starts_with("/v1/models")
                 || path.starts_with("/v1/pulls")
                 || path.starts_with("/v1/mesh")
+                || path.starts_with("/v1/ha/config")
                 || path == "/v1/node/capacity");
         let (sub, busy) = match self.table.route(&path).await {
             Ok(r) => r,

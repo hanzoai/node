@@ -554,7 +554,7 @@ mod promotion {
     use super::*;
     use crate::ha::lease_coordinator::promotion_tests::{serve, Eng, Shared};
     use crate::ha::lease_coordinator::{
-        Domain, Elector, HaWriterLease, LeaseCoordinatorConfig, Probe, Verdict, Verifier,
+        Elector, HaWriterLease, LeaseCoordinatorConfig, Probe, ServiceLease, Verdict, Verifier,
         CANONICAL_PG_WRITER_KEY,
     };
     use crate::ha::promoter::{Hook, Promotion};
@@ -586,7 +586,7 @@ mod promotion {
         hooks.insert("pg".to_string(), Hook { base, token_file: token });
         let cfg = LeaseCoordinatorConfig {
             node_id: format!("n{i}"),
-            domains: vec![],
+            services: vec![],
             lease_ttl: TTL,
             renew_interval: Duration::from_secs(1),
             probe_timeout: Duration::from_secs(2),
@@ -597,7 +597,7 @@ mod promotion {
             let v = if cell.lock().unwrap().writable() { Verdict::Primary } else { Verdict::NotPrimary };
             Box::pin(async move { v })
         });
-        let domain = Domain {
+        let service = ServiceLease {
             name: "pg",
             key: CANONICAL_PG_WRITER_KEY,
             addr: format!("192.0.2.{}:5432", i + 1),
@@ -607,7 +607,7 @@ mod promotion {
         };
         Member {
             eng,
-            elector: Arc::new(Elector::with_verifier(&cfg, domain, verify)),
+            elector: Arc::new(Elector::with_verifier(&cfg, service, verify)),
             alive: Arc::new(AtomicBool::new(true)),
         }
     }

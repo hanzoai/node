@@ -152,7 +152,7 @@ async fn node(id: &str, dir: &std::path::Path, primary: bool, position: u64, rea
     hooks.insert("pg".to_string(), Hook { base, token_file: token });
     let cfg = LeaseCoordinatorConfig {
         node_id: id.into(),
-        domains: vec![],
+        services: vec![],
         lease_ttl: Duration::from_secs(30),
         renew_interval: Duration::from_secs(5),
         probe_timeout: Duration::from_secs(10),
@@ -166,7 +166,7 @@ async fn node(id: &str, dir: &std::path::Path, primary: bool, position: u64, rea
         let v = if cell.lock().unwrap().primary { Verdict::Primary } else { Verdict::NotPrimary };
         Box::pin(async move { v })
     });
-    let domain = Domain {
+    let service = ServiceLease {
         name: "pg",
         key: CANONICAL_PG_WRITER_KEY,
         addr: format!("192.0.2.{}:5432", id.as_bytes()[0] - b'a' + 1),
@@ -174,7 +174,7 @@ async fn node(id: &str, dir: &std::path::Path, primary: bool, position: u64, rea
         probe: Probe::Pg { conninfo_file: PathBuf::from("/unused") },
         takeover: true,
     };
-    Node { eng, elector: Elector::with_verifier(&cfg, domain, verify) }
+    Node { eng, elector: Elector::with_verifier(&cfg, service, verify) }
 }
 
 async fn seed_lease(b: &Arc<dyn StorageBackend>, holder: &str, epoch: u64, at: SystemTime) {
@@ -422,7 +422,7 @@ async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive
     hooks.insert("pg".to_string(), Hook { base, token_file: token });
     let cfg = LeaseCoordinatorConfig {
         node_id: "a".into(),
-        domains: vec![],
+        services: vec![],
         lease_ttl: Duration::from_secs(30),
         renew_interval: Duration::from_secs(5),
         probe_timeout: Duration::from_secs(10),
@@ -442,7 +442,7 @@ async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive
         };
         Box::pin(async move { v })
     });
-    let domain = Domain {
+    let service = ServiceLease {
         name: "pg",
         key: CANONICAL_PG_WRITER_KEY,
         addr: "192.0.2.1:5432".into(),
@@ -450,7 +450,7 @@ async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive
         probe: Probe::Pg { conninfo_file: PathBuf::from("/unused") },
         takeover: true,
     };
-    let elector = Elector::with_verifier(&cfg, domain, verify);
+    let elector = Elector::with_verifier(&cfg, service, verify);
 
     let d = elector.reconcile(&store, t0 + s(1)).await;
     assert!(d.authorized, "active holder should reopen via keepalive: {d:?}");
