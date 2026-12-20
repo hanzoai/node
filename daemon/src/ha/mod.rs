@@ -215,7 +215,6 @@ impl HaConfig {
                 "keeper_require_auth": cfg.keeper_require_auth,
                 "quasar_zap_listen": cfg.quasar_zap_listen,
                 "quasar_zap_tls_mtls": cfg.quasar_zap_tls.is_enabled(),
-                "quasar_zap_pure_pq": cfg.quasar_zap_tls.pure_pq,
                 "sync_writes": cfg.client_endpoint().contains("sync=true"),
                 "writer_services": services,
             }),
@@ -439,17 +438,6 @@ impl HaConfig {
         )
         .filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"));
 
-        let quasar_zap_pure_pq = str_opt(
-            &["HANZO_HA_QUASAR_ZAP_PURE_PQ", "HANZO_QUASAR_ZAP_PURE_PQ"],
-            "quasar_zap_pure_pq",
-        )
-        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or_else(|| {
-            json_cfg
-                .get("quasar_zap_pure_pq")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-        });
         let quasar_zap_require_client_cert = str_opt(
             &[
                 "HANZO_HA_QUASAR_ZAP_REQUIRE_CLIENT_CERT",
@@ -480,7 +468,6 @@ impl HaConfig {
         });
         let quasar_zap_tls = QuasarZapTlsConfig {
             enabled: quasar_zap_require_tls,
-            pure_pq: quasar_zap_pure_pq,
             require_client_cert: quasar_zap_require_client_cert,
             cert_path: str_opt(
                 &["HANZO_HA_QUASAR_ZAP_TLS_CERT", "HANZO_QUASAR_ZAP_TLS_CERT"],
@@ -758,7 +745,6 @@ struct RunningHa {
 struct QuasarZapRef {
     listen_addr: SocketAddr,
     tls_enabled: bool,
-    pure_pq: bool,
     chain_id: u32,
     validator_mldsa_pub_key_hex: String,
     adapter: Arc<KeeperAdapter>,
@@ -1027,7 +1013,6 @@ impl Ha {
             QuasarZapRef {
                 listen_addr: qz.listen_addr,
                 tls_enabled: qz.tls_enabled,
-                pure_pq: qz.pure_pq,
                 chain_id: qz.chain_id,
                 validator_mldsa_pub_key_hex: qz.validator_mldsa_pub_key_hex.clone(),
                 adapter: Arc::clone(qz.adapter()),
@@ -1249,7 +1234,6 @@ impl Ha {
                         "opcodes": "0x39-0x3D",
                         "consensus": "quasar",
                         "tls_mtls": qz.tls_enabled,
-                        "pure_pq": qz.pure_pq,
                         "chain_id": qz.chain_id,
                         "validator_mldsa_pub_key_hex": qz.validator_mldsa_pub_key_hex,
                         "last_zxid": qz.adapter.last_committed_index(),
@@ -3899,7 +3883,6 @@ mod tests {
         assert!(bad_cfg.config_error.is_some());
         let (ok, pf) = HaConfig::preflight(&Value::Null, &missing_pq_tls).await;
         assert!(!ok);
-        assert_eq!(pf["quasar_zap_pure_pq"], true);
 
         // 2. Native Quasar ZAP starts cleanly inside Ha with ZERO legacy :9181 Keeper listener.
         let dir = tempfile::tempdir().unwrap();

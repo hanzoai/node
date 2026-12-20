@@ -15,7 +15,12 @@
 //! A refused or dropped session is retried with backoff for as long as the worker
 //! lives; the address is the only thing the worker can change, and it can only name
 //! a Hanzo ZAP host, because the machine's bearer goes to it.
+//!
+//! The session's TLS 1.3 key exchange is ML-KEM-1024 alone: the relay listens with
+//! ML-KEM-1024 first (`zap-proto.io/go/transport` `PQTLSConfig`), and a relay that
+//! cannot do it is refused, not downgraded.
 
+use crate::ha::quasar_zap::mlkem1024_provider;
 use crate::me;
 use crate::worker::Mux;
 use std::collections::HashMap;
@@ -24,6 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
+use wtransport::tls::{build_native_cert_store, WEBTRANSPORT_ALPN};
 use wtransport::{ClientConfig, Endpoint};
 use zaphttp::{router_request, router_response_parts};
 
@@ -124,10 +130,22 @@ async fn once(url: &str, mux: &Arc<Mux>) -> io::Result<()> {
     }
     let config = ClientConfig::builder()
         .with_bind_default()
-        .with_native_certs()
+        .with_custom_tls(tls(build_native_cert_store())?)
         .keep_alive_interval(Some(Duration::from_secs(15)))
         .build();
     run(url, mux, config, &tokens.access_token).await
+}
+
+/// The relay's TLS 1.3 client: ML-KEM-1024 is the only key exchange it offers, and
+/// `roots` anchor the relay's certificate.
+fn tls(roots: rustls::RootCertStore) -> io::Result<rustls::ClientConfig> {
+    let mut conf = rustls::ClientConfig::builder_with_provider(Arc::new(mlkem1024_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    conf.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
+    Ok(conf)
 }
 
 fn now() -> i64 {
@@ -239,8 +257,58 @@ mod tests {
     }
 
     use crate::worker::{spawn, Spec};
+    use rustls::crypto::{CryptoProvider, SupportedKxGroup};
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use rustls::{NamedGroup, RootCertStore};
     use wtransport::{Identity, ServerConfig};
     use zaphttp::{router_request_parts, router_response};
+
+    /// A relay whose TLS offers exactly `groups`, and the roots that trust its certificate.
+    fn relay(groups: Vec<&'static dyn SupportedKxGroup>) -> (Endpoint<wtransport::endpoint::endpoint_side::Server>, String, RootCertStore) {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let cert = identity.certificate_chain().as_slice()[0].der().to_vec();
+        let key = PrivatePkcs8KeyDer::from(identity.private_key().secret_der().to_vec());
+        let provider = Arc::new(CryptoProvider { kx_groups: groups, ..rustls::crypto::aws_lc_rs::default_provider() });
+        let mut conf = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(cert.clone())], key.into())
+            .unwrap();
+        conf.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
+        let server = Endpoint::server(ServerConfig::builder().with_bind_default(0).with_custom_tls(conf).build()).unwrap();
+        let url = format!("https://localhost:{}/v1/dev/zap/src_t", server.local_addr().unwrap().port());
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(cert)).unwrap();
+        (server, url, roots)
+    }
+
+    #[test]
+    fn the_relay_session_offers_mlkem1024_and_nothing_else() {
+        let conf = tls(RootCertStore::empty()).unwrap();
+        let groups: Vec<NamedGroup> = conf.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, [NamedGroup::MLKEM1024]);
+    }
+
+    /// The relay's listener offers MLKEM1024 first, so a desktop offering only it is served;
+    /// a relay that offers only the X25519MLKEM768 hybrid is refused, never downgraded to.
+    #[tokio::test]
+    async fn the_desktop_dials_an_mlkem1024_relay_and_refuses_a_hybrid_only_one() {
+        let (server, url, roots) = relay(vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024, rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
+        let served = tokio::spawn(async move {
+            let conn = server.accept().await.await.unwrap().accept().await.unwrap();
+            conn.closed().await;
+        });
+        let config = ClientConfig::builder().with_bind_default().with_custom_tls(tls(roots).unwrap()).build();
+        let dialed = Endpoint::client(config).unwrap().connect(url.as_str()).await;
+        dialed.expect("a relay that offers MLKEM1024 is dialed").close(wtransport::VarInt::from_u32(0), b"");
+        tokio::time::timeout(Duration::from_secs(20), served).await.unwrap().unwrap();
+
+        let (_server, url, roots) = relay(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
+        let config = ClientConfig::builder().with_bind_default().with_custom_tls(tls(roots).unwrap()).build();
+        let dialed = tokio::time::timeout(Duration::from_secs(20), Endpoint::client(config).unwrap().connect(url.as_str())).await.unwrap();
+        assert!(dialed.is_err(), "a relay that offers only the hybrid is refused");
+    }
 
     /// The cloud's end, as far as the desktop can tell: it takes the attach, pushes one
     /// phone envelope on channel 7, and hands back what the desktop replies.

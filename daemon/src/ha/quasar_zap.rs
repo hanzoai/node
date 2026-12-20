@@ -719,10 +719,6 @@ pub fn verify_quasar_cert(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuasarZapTlsConfig {
     pub enabled: bool,
-    /// When true (default), strictly enforces Pure-PQ MLKEM1024 + ML-DSA-44/65/87.
-    /// When false (and enabled == true), permits MLKEM1024 + X25519MLKEM768 while
-    /// still forbidding all classical-only key exchange groups (P-256, X25519, etc.).
-    pub pure_pq: bool,
     /// Require and verify a client certificate (mTLS). Default: true.
     pub require_client_cert: bool,
     pub cert_path: Option<PathBuf>,
@@ -738,7 +734,6 @@ impl Default for QuasarZapTlsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            pure_pq: true,
             require_client_cert: true,
             cert_path: None,
             key_path: None,
@@ -795,31 +790,25 @@ fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
     })
 }
 
-pub fn build_pure_pq_crypto_provider(pure_pq: bool) -> Arc<CryptoProvider> {
-    let base = rustls::crypto::aws_lc_rs::default_provider();
-    let kx_groups = if pure_pq {
-        vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024]
-    } else {
-        vec![
-            rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
-            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
-        ]
-    };
-    let cipher_suites = vec![
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-    ];
-    let signature_verification_algorithms = if pure_pq {
-        pure_pq_mldsa_sig_algs()
-    } else {
-        base.signature_verification_algorithms
-    };
+/// The aws-lc-rs provider narrowed to the one key exchange group this daemon offers or
+/// accepts: ML-KEM-1024. No hybrid and no classical group is reachable through it.
+pub fn mlkem1024_provider() -> CryptoProvider {
+    CryptoProvider {
+        cipher_suites: vec![
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ],
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    }
+}
+
+/// ML-KEM-1024 key exchange and ML-DSA peer signatures only.
+pub fn build_pure_pq_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
-        cipher_suites,
-        kx_groups,
-        signature_verification_algorithms,
-        ..base
+        signature_verification_algorithms: pure_pq_mldsa_sig_algs(),
+        ..mlkem1024_provider()
     })
 }
 
@@ -877,15 +866,13 @@ fn verify_local_key_is_mldsa(provider: &CryptoProvider, key: &PrivateKeyDer<'_>)
 
 /// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65/87/44`).
 pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcceptor, String> {
-    let provider = build_pure_pq_crypto_provider(cfg.pure_pq);
+    let provider = build_pure_pq_crypto_provider();
     let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "server certificate")?;
     let key_bytes = load_pem_bytes(&cfg.key_pem, &cfg.key_path, "server private key")?;
     let certs = parse_certs_from_pem(&cert_bytes, "server")?;
     let key = parse_key_from_pem(&key_bytes, "server")?;
 
-    if cfg.pure_pq {
-        verify_local_key_is_mldsa(&provider, &key)?;
-    }
+    verify_local_key_is_mldsa(&provider, &key)?;
 
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -922,7 +909,7 @@ pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcce
 pub fn build_pure_pq_client_connector(
     cfg: &QuasarZapTlsConfig,
 ) -> Result<tokio_rustls::TlsConnector, String> {
-    let provider = build_pure_pq_crypto_provider(cfg.pure_pq);
+    let provider = build_pure_pq_crypto_provider();
     let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "CA bundle")?;
     let ca_certs = parse_certs_from_pem(&ca_bytes, "CA")?;
     let mut roots = RootCertStore::empty();
@@ -942,9 +929,7 @@ pub fn build_pure_pq_client_connector(
         let key_bytes = load_pem_bytes(&cfg.key_pem, &cfg.key_path, "client private key")?;
         let certs = parse_certs_from_pem(&cert_bytes, "client")?;
         let key = parse_key_from_pem(&key_bytes, "client")?;
-        if cfg.pure_pq {
-            verify_local_key_is_mldsa(&provider, &key)?;
-        }
+        verify_local_key_is_mldsa(&provider, &key)?;
         builder
             .with_client_auth_cert(certs, key)
             .map_err(|e| format!("quasar-zap client TLS: client cert/key rejected: {e}"))?
@@ -966,16 +951,8 @@ fn verify_negotiated_server_tls(
         .negotiated_key_exchange_group()
         .map(|g| g.name())
         .ok_or_else(|| "quasar-zap TLS: missing negotiated key exchange group".to_string())?;
-    let kx_ok = if cfg.pure_pq {
-        kx == NamedGroup::MLKEM1024
-    } else {
-        kx == NamedGroup::MLKEM1024 || kx == NamedGroup::X25519MLKEM768
-    };
-    if !kx_ok {
-        return Err(format!(
-            "quasar-zap TLS: forbidden key exchange group {kx:?} (pure_pq={})",
-            cfg.pure_pq
-        ));
+    if kx != NamedGroup::MLKEM1024 {
+        return Err(format!("quasar-zap TLS: forbidden key exchange group {kx:?}"));
     }
     if cfg.require_client_cert && conn.peer_certificates().is_none_or(|c| c.is_empty()) {
         return Err("quasar-zap TLS: missing verified client certificate".into());
@@ -1549,7 +1526,6 @@ impl Default for QuasarZapServerConfig {
 pub struct QuasarZapServerHandle {
     pub listen_addr: SocketAddr,
     pub tls_enabled: bool,
-    pub pure_pq: bool,
     pub chain_id: u32,
     pub validator_mldsa_pub_key_hex: String,
     adapter: Arc<KeeperAdapter>,
@@ -1792,7 +1768,6 @@ impl QuasarZapServer {
         Ok(QuasarZapServerHandle {
             listen_addr: bound_addr,
             tls_enabled,
-            pure_pq: cfg.tls.pure_pq,
             chain_id: cfg.chain_id,
             validator_mldsa_pub_key_hex,
             adapter,
@@ -3461,11 +3436,10 @@ mod tests {
     async fn pure_pq_mtls_1_3_mlkem1024_mldsa65_and_fail_closed_p256_rejection() {
         let pki = generate_ephemeral_pure_pq_pki();
 
-        // Classical P-256 cert MUST be rejected fail-closed in pure_pq mode!
+        // A classical P-256 cert MUST be rejected fail-closed.
         let p256_rcgen = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let bad_cfg = QuasarZapTlsConfig {
             enabled: true,
-            pure_pq: true,
             require_client_cert: false,
             cert_pem: Some(p256_rcgen.cert.pem()),
             key_pem: Some(p256_rcgen.key_pair.serialize_pem()),
@@ -3488,7 +3462,6 @@ mod tests {
 
         let srv_tls = QuasarZapTlsConfig {
             enabled: true,
-            pure_pq: true,
             require_client_cert: true,
             cert_pem: Some(pki.server_cert_pem.clone()),
             key_pem: Some(pki.server_key_pem.clone()),
@@ -3504,12 +3477,10 @@ mod tests {
         };
         let (_dir, backend, handle) = start_local_server(cfg).await;
         assert!(handle.tls_enabled);
-        assert!(handle.pure_pq);
 
         // Dial with Pure-PQ mTLS 1.3 client (MLKEM1024 + ML-DSA-65 client cert).
         let cli_tls = QuasarZapTlsConfig {
             enabled: true,
-            pure_pq: true,
             require_client_cert: true,
             cert_pem: Some(pki.client_cert_pem.clone()),
             key_pem: Some(pki.client_key_pem.clone()),
@@ -3570,29 +3541,35 @@ mod tests {
         assert_eq!(kr.Err, ZOK);
         assert_eq!(kr.PathCreated, "/pq-test");
 
-        // Negative: classical-only client (X25519/P-256 without MLKEM1024) MUST be rejected!
-        let mut roots = RootCertStore::empty();
-        for c in parse_certs_from_pem(pki.ca_cert_pem.as_bytes(), "ca").unwrap() {
-            roots.add(c).unwrap();
+        // Negative: a client that cannot offer MLKEM1024 (classical X25519, or the
+        // X25519MLKEM768 hybrid) MUST be rejected fail-closed.
+        for group in [
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        ] {
+            let mut roots = RootCertStore::empty();
+            for c in parse_certs_from_pem(pki.ca_cert_pem.as_bytes(), "ca").unwrap() {
+                roots.add(c).unwrap();
+            }
+            let provider = Arc::new(CryptoProvider {
+                kx_groups: vec![group],
+                ..rustls::crypto::aws_lc_rs::default_provider()
+            });
+            let cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let tcp = TcpStream::connect(handle.listen_addr).await.unwrap();
+            let res = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await;
+            assert!(
+                res.is_err(),
+                "a client offering only {:?} must be rejected fail-closed",
+                group.name()
+            );
         }
-        let classical_provider = Arc::new(CryptoProvider {
-            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
-            ..rustls::crypto::aws_lc_rs::default_provider()
-        });
-        let classical_cfg = rustls::ClientConfig::builder_with_provider(classical_provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let classical_conn = tokio_rustls::TlsConnector::from(Arc::new(classical_cfg));
-        let tcp2 = TcpStream::connect(handle.listen_addr).await.unwrap();
-        let res = classical_conn
-            .connect(ServerName::try_from("localhost").unwrap(), tcp2)
-            .await;
-        assert!(
-            res.is_err(),
-            "classical X25519 client without MLKEM1024 must be rejected fail-closed"
-        );
 
         handle.stop().await;
         backend.stop().await;
