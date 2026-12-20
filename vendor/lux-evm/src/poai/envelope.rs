@@ -9,8 +9,8 @@
 //! signed subject is `D = keccak256("LUX-WARP-ZAP-CORE-v1" || message)`, and
 //! each lane signs `lane-DST || D`.
 //!
-//! Two lanes may carry an A-chain attestation. The Corona Ringtail
-//! Module-LWE threshold lane is the O(1) one; this crate has no verifier for
+//! Two lanes may carry an A-chain attestation. The Corona
+//! Ring-LWE threshold lane is the O(1) one; this crate has no verifier for
 //! it and so refuses an envelope that carries it — it fails closed, it never
 //! falls through to the weaker lane. The ML-DSA-65 cert set is the O(n)
 //! lane: at least `threshold` distinct pinned attesters, indices strictly

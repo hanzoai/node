@@ -239,3 +239,33 @@ otherwise `limited`. If the model list takes longer than 3 s the provider is `li
 A `ready` provider on a desktop that advertises a zap makes the host a dispatch target: its owner
 can send work to it, and so can teammates when the device's share scope is team or org. A fleet
 `node` (app token) advertises no zap and is never dispatched to.
+
+## Compute attestation (`daemon/src/attest.rs`, HIP-1479)
+
+One path: the engine measures and reports; hanzod records; the A-chain takes the hashes. The engine
+holds no key, signs nothing and serves no log. After every generation (`attest::lane`: chat
+completions, completions, messages, responses, `train/clients/*/sample`; whole or streamed, over ZAP
+or the loopback view) hanzod reads `GET /v1/learning/identity` (each time: the quantization moves on `/v1/re_isq`; only the hardware tier is cached per `Engine.generation`) and the
+reply's `timings.run` (`usage.run`, or `run` for a sample; for a stream the last 64 KiB), and appends
+one `engine.attest` line to `<data>/attest` (the action ledger format, 0600):
+
+| A-chain field | What hanzod records |
+| --- | --- |
+| `ModelSpecHash` preimage: `weightsRoot`, `tokenizerRoot` (+ effective chat template), `configRoot`, `quantRoot` | `weights_root`, `tokenizer_root`, `config_root`, `quant_root`: `keccak("hanzo/attest/root/v1" \|\| group \|\| 0 \|\| (name \|\| 0 \|\| sha256)...)` over the engine's per-file SHA-256 (`artifacts`: every file its loader opened, by role), sorted by name; the effective chat template joins `tokenizer`, the in-situ quantization (`quantization`, hashed as reported; moves on `/v1/re_isq`) and `hf_quant_config.json` join `quant`. Register these four roots in `AIModelRegistry`; `architectureHash`, `tensorRoot`, `licenseHash`, `lineageRoot`, `engineCompat` are the registrant's. |
+| `PromptHash` | `SHA-256("hanzo-prompt-v1" \|\| 0x00 \|\| item_input_sha256 \|\| config_hash \|\| nonce)`, each digest as its 32 bytes: gen `spec/fixtures/preimage.json`, the one definition. The harness sends the three in the request headers `x-hanzo-item-input-sha256`, `x-hanzo-config-hash`, `x-hanzo-nonce` (64 lowercase hex each); a request with none has no `prompt_hash`, a partial or malformed plan is refused. |
+| `CanonicalOutputHash` | Not derived here: the spec names the sample's `completion_sha256`, whose preimage it does not yet define. The record carries what the engine measured instead: `input_ids_sha256`, `output_ids_sha256` (token ids prefilled after templating and every server-added context, and committed), and `sampling_sha256`. |
+| `Attestation.Kind` | `tier` from `tee.rs`. `tee_quote` is null: no code collects a quote yet. |
+
+A whole reply carries `x-hanzo-run-record` (the record id) or `x-hanzo-run-refused` (`unmeasured-model`,
+`no-run-record`, `unhashed-input`, `malformed`, `engine`); a refused generation is answered and recorded
+with `attested:false` and the reason.
+
+Unmeasured: tensor-level roots, the engine binary (no `engineRoot`), and the hardware quote. A model
+whose loader does not measure its files (embedding, speech, diffusion, jepa) answers identity with 409
+`unmeasured` and its generations are refused. `rounds > 1` is an agentic request: the digests chain its passes.
+
+Nothing is submitted to the A-chain from here. A task opens only from a committed C-chain intent and
+settles on N operator commits and reveals; the A-chain has no route that takes one hanzod-served
+generation. The ledger line holds the fields that commit and reveal take. The Rust EVM
+(`vendor/lux-evm/src/poai`) credits only the ML-DSA-65 cert-set lane and refuses an envelope that
+carries the Corona lane; hanzod verifies no A-chain envelope and needs neither.

@@ -13,7 +13,7 @@
 //! but the envelope.
 //!
 //! The attestation lane this crate verifies is the ML-DSA-65 cert set. The
-//! Corona Ringtail threshold lane has no verifier in Rust, so an envelope that
+//! Corona threshold lane has no verifier in Rust, so an envelope that
 //! carries it is refused: a chain served by this node pins attesters.
 
 pub mod envelope;
