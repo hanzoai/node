@@ -1014,15 +1014,16 @@ echo "ok"
         // 3. PUT /v1/node/share-policy & POST /v1/research/bench:
         //    - HTTP without bearer -> 401
         //    - HTTP with wrong bearer -> 401
-        //    - HTTP with valid bearer -> 200
-        //    - Unix socket without bearer -> 200
+        //    - HTTP with valid bearer -> the handler's own answer: 200 for the policy, and
+        //      for a bench that names no harness 400 (a bench has no default harness)
+        //    - Unix socket without bearer -> the same answer
         let policy_body = r#"{"enabled":true,"user_confirmed":true,"pools":["open-research"],"max_cpu_pct":50,"max_gpu_pct":50}"#;
         let bench_body = r#"{"tiers":"T1","dry_run":true}"#;
         let wrong_jwt = oidc.sign("wrong-org", "wrong-user");
 
-        for (method, path, body) in [
-            ("PUT", "/v1/node/share-policy", policy_body),
-            ("POST", "/v1/research/bench", bench_body),
+        for (method, path, body, handled) in [
+            ("PUT", "/v1/node/share-policy", policy_body, 200),
+            ("POST", "/v1/research/bench", bench_body, 400),
         ] {
             let (st_noauth, _) = http_send(
                 addr,
@@ -1051,7 +1052,7 @@ echo "ok"
                     ),
                 )
                 .await;
-                assert_eq!(st_ok, 200, "{method} {path} with valid bearer got {resp_body}");
+                assert_eq!(st_ok, handled, "{method} {path} with valid bearer got {resp_body}");
             }
 
             let sock_r = sock_call(
@@ -1064,7 +1065,7 @@ echo "ok"
                 },
             )
             .await;
-            assert_eq!(sock_r.status, 200, "Unix socket {method} {path}");
+            assert_eq!(sock_r.status, handled, "Unix socket {method} {path}");
         }
 
         // Canonical /v1/node/upstream and Wave-1 /v1/hanzod/upstream preserved on Unix socket.
