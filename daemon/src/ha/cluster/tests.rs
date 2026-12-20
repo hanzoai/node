@@ -610,7 +610,7 @@ async fn is_refused(addr: &str, server_id: &str, bundle: &QuasarZapTlsConfig, fr
 
 /// Nothing from the refused peer reached the member: no term joined, no vote
 /// cast, no record applied.
-fn untouched(b: &QuasarBackend, dir: &Path) {
+fn untouched(b: &Arc<QuasarBackend>, dir: &Path) {
     assert_eq!(b.status().term, 0, "a refused peer moved the term");
     assert_eq!(promised(dir), (0, String::new()), "a refused peer made the member promise");
     assert_eq!(b.store.current_revision(), 0, "a refused peer's records were applied");
