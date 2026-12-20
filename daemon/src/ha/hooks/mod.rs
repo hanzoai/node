@@ -518,7 +518,8 @@ mod tests {
         let s = f.0.lock().unwrap();
         assert_eq!(s.live["default_transaction_read_only"], "on");
         assert!(s.live["synchronous_standby_names"].contains("hanzo_fenced"));
-        assert!(s.log.iter().any(|l| l.contains("pg_terminate_backend")));
+        assert!(s.log.iter().any(|l| l == "SELECT hanzo_ha.drop_writers()"));
+        assert!(!s.log.iter().any(|l| l.contains("pg_terminate_backend")), "the hook ends sessions through the function alone");
     }
 
     #[tokio::test]
