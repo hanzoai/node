@@ -286,6 +286,51 @@ fn cpu_queue_preserves_required_vm_isolation() {
     }
 }
 
+// The class is read off the claim as cloud's gate wrote it. The gate reads an input into a Go
+// map (the last of two spellings of one key wins) and writes it back, so a key spelled in
+// another case, or with the long s, survives as a second key. Go's own decoder reads those as
+// the same key; this reader refuses them. Where Go's struct decoder and this one differ on a
+// class, this one is the stricter: a `null` after `"kvm"` is a refusal here and is `"kvm"` there.
+#[cfg(test)]
+#[test]
+fn a_claim_off_the_wire_reads_its_class_as_strictly_as_the_gate_wrote_it() {
+    let read = |input: &str| {
+        let wire = format!(
+            r#"{{"execution":{{"workflowId":"w","runId":"r"}},"type":{{"name":"hanzod.run"}},"input":{input}}}"#
+        );
+        let act: ClaimedActivity = serde_json::from_reader(wire.as_bytes()).unwrap();
+        microvm_class(&act.input)
+    };
+    let refused = Err("InvalidConfig: runtime_class must be exactly \"kvm\"".to_string());
+    for (input, class) in [
+        (r#"{"runtime_class":"kvm"}"#, Ok(true)),
+        (r#"{"runtime_class":"runc","runtime_class":"kvm"}"#, Ok(true)),
+        (r#"{"runtime_class":"kvm","runtime_class":"runc"}"#, refused.clone()),
+        (r#"{"runtime_class":"kvm","runtime_class":null}"#, refused.clone()),
+        (r#"{"runtime_class":"runc","runtime_class":null}"#, refused.clone()),
+        (r#"{"runtime_c\u006cass":"kvm"}"#, Ok(true)),
+        (r#"{"runtime_c\u006cass":"runc","runtime_class":"kvm"}"#, Ok(true)),
+        (r#"{"runtime_class":"kvm","runtime_c\u006cass":"runc"}"#, refused.clone()),
+        (r#"{"runtime_class":"k\u0076m"}"#, Ok(true)),
+        (r#"{"runtime_class":"kvm","Runtime_Class":"runc"}"#, refused.clone()),
+        (r#"{"Runtime_Class":"runc","runtime_class":"kvm"}"#, refused.clone()),
+        (r#"{"runtime_cla\u017f\u017f":"kvm"}"#, refused.clone()),
+        (r#"{"runtime_cla\u017f\u017f":"runc","runtime_class":"kvm"}"#, refused.clone()),
+        (r#"{"runtime_class":"kvm","runtime_cla\u017f\u017f":"runc"}"#, refused.clone()),
+        (r#"{"runtime_class":"\u212avm"}"#, refused.clone()),
+        // A key that is not the key, as Go's decoder also reads it, declares nothing.
+        (r#"{"runtime_class\u0000":"runc","runtime_class":"kvm"}"#, Ok(true)),
+        (r#"{"runtime_class":"kvm","x":{"runtime_class":"runc"}}"#, Ok(true)),
+        (r#"{"x":{"runtime_class":"kvm"}}"#, Ok(false)),
+    ] {
+        assert_eq!(read(input), class, "{input}");
+    }
+    // An input that does not parse is no claim at all: serde refuses a lone surrogate that Go's
+    // decoder takes, so such a job never reaches a class.
+    let wire = r#"{"execution":{"workflowId":"w","runId":"r"},"type":{"name":"hanzod.run"},"input":{"a":"\ud800"}}"#;
+    assert!(serde_json::from_reader::<_, ClaimedActivity>(wire.as_bytes()).is_err());
+}
+
 #[derive(Debug, Deserialize)]
 struct ClaimedActivity {
     execution: ExecutionRef,
