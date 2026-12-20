@@ -56,6 +56,8 @@ serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml = "0.9"
 libc = "0.2"
 sha2 = "0.10"
+# Keccak-256, the hash the A-chain commits with (HIP-1479 attestation records).
+sha3 = "0.10"
 base64 = "0.22"
 dirs = "5"
 # Randomness for the machine key's seed and the keeper wire's digests. The machine identity itself is ML-DSA-65 (ml-dsa, below).

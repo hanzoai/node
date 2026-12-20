@@ -14,6 +14,7 @@
 
 mod admit;
 mod app_services;
+mod attest;
 mod auth;
 mod bot;
 mod brand;
