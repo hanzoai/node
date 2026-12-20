@@ -12,6 +12,9 @@ fn identity() -> Value {
         "model_id": "zen7",
         "base_model_sha256": hex32(9),
         "engine_version": "0.9.9",
+        "identity_sha256": hex32(13),
+        "runtime_state": [],
+        "binary_sha256": hex32(14),
         "git_rev": "54067edc0",
         "git_dirty": false,
         "chat_template_sha256": hex32(5),
@@ -149,13 +152,17 @@ impl Local for Stub {
                     let run = json!({
                         "input_ids_sha256": hex32(1), "output_ids_sha256": hex32(n as u8),
                         "sampling_sha256": hex32(7), "prompt_tokens": 12, "output_tokens": 3,
-                        "rounds": 1, "unhashed_input": false,
+                        "rounds": 1, "unhashed_input": false, "identity_sha256": hex32(13),
                     });
                     let reply = self
                         .stating(
                             json!({
                                 "choices": [{"message": {"content": format!("answer {n}")}, "finish_reason": "stop"}],
-                                "usage": usage, "timings": {"run": run},
+                                "id":format!("req-{n}"),
+                                "usage": usage, "timings": {"run": run, "execution": {
+                                    "backend":"cuda", "first_token_us": 750, "token_span_us": 1200,
+                                    "passes_requested":1, "passes_executed":1, "fell_back_to_baseline":false,
+                                }},
                             }),
                             engine_identity(),
                         )
@@ -195,6 +202,22 @@ fn engine_job(items: Vec<Value>) -> Value {
     })
 }
 
+#[test]
+fn a_memory_item_requires_a_reservation_on_the_local_engine() {
+    let mut sample = item(1);
+    let mut body: Value = serde_json::from_str(sample["body"].as_str().unwrap()).unwrap();
+    body["session_memory"] = json!({"mode":"off"});
+    sample["body"] = body.to_string().into();
+    let mut job = engine_job(vec![sample.clone()]);
+    assert!(parse(&job).is_err());
+    job["required_backend"] = json!("CUDA");
+    job["memory_gb"] = json!(8);
+    assert!(parse(&job).is_ok());
+    job["memory_gb"] = json!(7);
+    assert!(parse(&job).is_err());
+    assert!(parse(&provider_job(vec![sample])).is_err());
+}
+
 fn provider_job(items: Vec<Value>) -> Value {
     json!({
         "v": 1, "eval": "ev_1", "arm": "b", "shard": 3,
@@ -216,25 +239,73 @@ async fn the_nonce_header_and_the_exact_body_reach_the_engine_and_the_ledger_lin
     assert_eq!(calls.len(), 2);
     for (i, (body, nonce)) in calls.iter().enumerate() {
         let want = &job["items"][i];
-        assert_eq!(body.as_slice(), want["body"].as_str().unwrap().as_bytes(), "the body is sent byte for byte");
+        assert_eq!(
+            body.as_slice(),
+            want["body"].as_str().unwrap().as_bytes(),
+            "the body is sent byte for byte"
+        );
         assert_eq!(nonce, want["nonce"].as_str().unwrap());
     }
     let s = &out["samples"][0];
-    assert_eq!((s["item"].as_str(), s["completion"].as_str(), s["finish"].as_str()), (Some("h1"), Some("answer 1"), Some("stop")));
-    assert_eq!(s["usage"], json!({"prompt_tokens": 12, "completion_tokens": 3}));
+    assert_eq!(
+        (
+            s["item"].as_str(),
+            s["completion"].as_str(),
+            s["finish"].as_str()
+        ),
+        (Some("h1"), Some("answer 1"), Some("stop"))
+    );
+    assert_eq!(
+        s["usage"],
+        json!({"prompt_tokens": 12, "completion_tokens": 3})
+    );
     assert_eq!(s["error"], "");
     let line = &s["attest"];
-    assert_eq!(line["nonce"], hex32(101), "the line holds the nonce the job carried");
+    assert_eq!(
+        line["nonce"],
+        hex32(101),
+        "the line holds the nonce the job carried"
+    );
     assert_eq!(line["record"].as_str().map(str::len), Some(64));
     assert!(line["prompt_hash"].is_string());
     let (item_digest, request_digest) = request_digests(calls[0].0.as_slice()).unwrap();
-    assert_eq!(line["item_sha256"], hex::encode(item_digest), "the digests are of the body the job built");
+    assert_eq!(
+        line["item_sha256"],
+        hex::encode(item_digest),
+        "the digests are of the body the job built"
+    );
     assert_eq!(line["request_sha256"], hex::encode(request_digest));
     assert_eq!(line["base_model_sha256"], hex32(9));
-    assert_eq!(s["served_identity"], engine_identity(), "the reply's identity, as the engine wrote it");
+    assert_eq!(line["runtime_measured"], true);
+    assert_eq!(line["execution"]["request_id"], "req-1");
+    assert_eq!(line["execution"]["first_token_us"], 750);
+    assert_eq!(line["execution"]["token_span_us"], 1200);
+    assert!(s["wall_us"].as_u64().is_some_and(|n| n > 0));
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        line["execution"]["completion_sha256"],
+        hex::encode(Sha256::digest(b"answer 1"))
+    );
+    assert!(!line.to_string().contains("answer 1"));
+    assert_eq!(
+        s["served_identity"],
+        engine_identity(),
+        "the reply's identity, as the engine wrote it"
+    );
     assert_eq!(out["samples"][1]["served_identity"], engine_identity());
-    assert!(out.get("served").is_none(), "who served is per sample, not per job");
-    assert_eq!((out["v"].clone(), out["eval"].clone(), out["arm"].clone(), out["shard"].clone()), (json!(1), json!("ev_1"), json!("a"), json!(0)));
+    assert!(
+        out.get("served").is_none(),
+        "who served is per sample, not per job"
+    );
+    assert_eq!(
+        (
+            out["v"].clone(),
+            out["eval"].clone(),
+            out["arm"].clone(),
+            out["shard"].clone()
+        ),
+        (json!(1), json!("ev_1"), json!("a"), json!(0))
+    );
 }
 
 #[tokio::test]
@@ -254,10 +325,17 @@ async fn an_engine_that_changes_model_mid_job_returns_no_sample() {
     let m = Stub::new().await;
     *m.swap_after.lock().unwrap() = Some(2);
 
-    let err = run(&m, &engine_job(vec![item(1), item(2), item(3)]), QUICK).await.unwrap_err();
+    let err = run(&m, &engine_job(vec![item(1), item(2), item(3)]), QUICK)
+        .await
+        .unwrap_err();
 
     assert!(err.starts_with("IdentityMismatch"), "{err}");
     assert!(err.contains("changed during the job"), "{err}");
+    assert_eq!(
+        m.calls(),
+        2,
+        "never send the third item to a changed engine"
+    );
 }
 
 #[tokio::test]
@@ -341,6 +419,13 @@ async fn a_job_the_contract_does_not_name_is_refused_without_running() {
     cases.push(("no v", c));
     cases.push(("26 items", engine_job((0..26).map(item).collect())));
     cases.push(("no items", engine_job(vec![])));
+    let mut c = base.clone();
+    c["memory_gb"] = json!(0);
+    c["required_backend"] = json!("CUDA");
+    cases.push(("zero reservation", c.clone()));
+    c["memory_gb"] = json!(8);
+    c["required_backend"] = json!(["CUDA"]);
+    cases.push(("bad backend", c));
     let mut c = engine_job(vec![item(1)]);
     c["items"][0]["body"] = json!("{not json");
     cases.push(("a body that is not JSON", c));
@@ -411,7 +496,7 @@ fn assert_raw_only(v: &Value, path: &str) {
     const ALLOWED: &[&str] = &[
         "v", "eval", "arm", "shard", "samples", "item", "completion", "finish", "usage", "prompt_tokens",
         "completion_tokens", "attest", "error", "served_identity", "engine", "checkpoint_sha256", "adapter_sha256",
-        "binary_sha256", "provider", "model", "fingerprint",
+        "binary_sha256", "provider", "model", "fingerprint", "wall_us",
     ];
     match v {
         Value::Object(map) => {

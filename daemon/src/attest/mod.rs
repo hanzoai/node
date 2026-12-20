@@ -209,6 +209,8 @@ pub struct Measured {
     pub config: Hash,
     pub quant: Hash,
     pub base_model_sha256: String,
+    pub identity_sha256: Option<String>,
+    pub binary_sha256: Option<String>,
     pub engine_version: String,
     /// The revision the engine was built from, and whether tracked files differed: null when
     /// the build knew neither.
@@ -299,6 +301,8 @@ pub fn measure(identity: &Value) -> Result<Measured, Refusal> {
         config: root("config", config),
         quant: root("quant", quant),
         base_model_sha256: text("base_model_sha256"),
+        identity_sha256: identity["identity_sha256"].as_str().map(str::to_owned),
+        binary_sha256: identity["binary_sha256"].as_str().map(str::to_owned),
         engine_version: text("engine_version"),
         git_rev: identity.get("git_rev").and_then(Value::as_str).map(str::to_owned),
         git_dirty: identity.get("git_dirty").and_then(Value::as_bool),
@@ -355,6 +359,73 @@ pub fn run_of(body: &[u8]) -> Option<Value> {
         .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
         .filter_map(|v| pick(&v))
         .last()
+}
+
+/// Preserve only measured counters and digests. In particular, never put a prompt,
+/// an answer or an arbitrary nested engine object in the permanent record.
+fn session_evidence(s: &Value) -> Option<Value> {
+    let mode = s["mode"].as_str()?;
+    if !matches!(mode, "off" | "fast" | "hmem" | "gate" | "combined") {
+        return None;
+    }
+    let mut out = json!({"mode":mode});
+    for name in [
+        "history_bytes",
+        "first_token",
+        "past_last_token",
+        "updates",
+        "bank_rows",
+        "steps",
+        "reads",
+        "skips",
+        "changed",
+    ] {
+        out[name] = s[name].as_u64()?.into();
+    }
+    for name in [
+        "history_sha256",
+        "controller_sha256",
+        "history_ids_sha256",
+        "trace_sha256",
+        "weights_sha256",
+        "fit_sha256",
+    ] {
+        if s[name].is_null() && matches!(name, "weights_sha256" | "fit_sha256") {
+            continue;
+        }
+        let hash = s[name].as_str()?;
+        digest(hash).ok()?;
+        out[name] = hash.into();
+    }
+    Some(out)
+}
+
+/// Derived from one non-streaming engine response. A stream has no complete answer here.
+fn generation_evidence(body: &[u8]) -> Value {
+    let Ok(reply) = serde_json::from_slice::<Value>(body) else {
+        return Value::Null;
+    };
+    let request = reply["id"].as_str().filter(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    });
+    let hash = reply
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .map(|content| hex::encode(Sha256::digest(content.as_bytes())));
+    let exec = &reply["timings"]["execution"];
+    json!({
+        "request_id": request,
+        "completion_sha256": hash,
+        "first_token_us": exec["first_token_us"].as_u64(),
+        "token_span_us": exec["token_span_us"].as_u64(),
+        "backend": exec["backend"].as_str().filter(|s| matches!(*s, "cuda" | "metal" | "rocm" | "cpu")),
+        "passes_requested": exec["passes_requested"].as_u64(),
+        "passes_executed": exec["passes_executed"].as_u64(),
+        "fell_back_to_baseline": exec["fell_back_to_baseline"].as_bool(),
+    })
 }
 
 /// What a request says of itself: its nonce, from the header, and `item_sha256` and
@@ -598,8 +669,19 @@ impl Attestor {
             return Err(Refusal::Ledger(format!("the chain breaks at line {line}")));
         }
         let plan = plan.clone()?;
-        let run = parse_run(&run_of(body).ok_or(Refusal::NoRun)?)?;
-        let m = self.measured(o).await?;
+        let evidence = run_of(body).ok_or(Refusal::NoRun)?;
+        let run = parse_run(&evidence)?;
+        let identity = engine_identity(o.port, o.auth, o.model).await?;
+        let m = measure(&identity)?;
+        let measured = identity["runtime_state"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+            && evidence
+                .get("runtime_state")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            && evidence["identity_sha256"]
+                .as_str()
+                .is_some_and(|id| digest(id).is_ok() && Some(id) == m.identity_sha256.as_deref());
         let config = config_hash(&m, &run);
         let prompt = match plan.nonce {
             None => None,
@@ -617,6 +699,12 @@ impl Attestor {
             "record": hex::encode(id),
             "model": m.model,
             "base_model_sha256": m.base_model_sha256,
+            "identity_sha256": m.identity_sha256,
+            "binary_sha256": m.binary_sha256,
+            "weights_sha256": identity["weights_sha256"].as_str().filter(|s| digest(s).is_ok()),
+            "runtime_measured": measured,
+            "session_memory": session_evidence(&evidence["session_memory"]),
+            "execution": generation_evidence(body),
             "engine_version": m.engine_version,
             "git_rev": m.git_rev,
             "git_dirty": m.git_dirty,

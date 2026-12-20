@@ -6,35 +6,41 @@
 
 use super::{canonical_arch, is_device_id, TasksWorker, WorkerConfig};
 use serde_json::{json, Value};
-use std::io::Read;
-use std::time::Duration;
 
-const PINS: [&str; 4] = ["base_model_sha256", "weights_sha256", "config_sha256", "adapter_sha256"];
+const PINS: [&str; 4] = [
+    "base_model_sha256",
+    "weights_sha256",
+    "config_sha256",
+    "adapter_sha256",
+];
 
 fn digest(v: &Value) -> bool {
     v.as_str().is_some_and(|s| {
-        s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.bytes().any(|b| b != b'0')
+        s.len() == 64
+            && s.bytes().all(|b| matches!(b,b'0'..=b'9' | b'a'..=b'f'))
+            && s.bytes().any(|b| b != s.as_bytes()[0])
     })
 }
 
-// No task-supplied addresses, redirects, credentials, model aliases or artifact paths.
-fn engine(port: u16) -> Option<Value> {
-    let client = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(2))
-        .build();
-    let response = client.get(&format!("http://127.0.0.1:{port}/v1/learning/identity")).call().ok()?;
-    if response.status() != 200 {
-        return None;
-    }
-    let raw: Value = serde_json::from_reader(response.into_reader().take(1 << 20)).ok()?;
-    measured(&raw)
-}
-
 fn measured(raw: &Value) -> Option<Value> {
-    if !digest(&raw["base_model_sha256"]) || !digest(&raw["weights_sha256"])
-        || !digest(&raw["binary_sha256"]) || raw["weights_scheme"].as_str()?.trim().is_empty()
-        || raw["loaded_models"].as_array()?.len() != 1
+    let loaded = raw["loaded_models"].as_array()?;
+    if ![
+        "base_model_sha256",
+        "weights_sha256",
+        "identity_sha256",
+        "binary_sha256",
+    ]
+    .iter()
+    .all(|k| digest(&raw[*k]))
+        || !matches!(raw["weights_scheme"].as_str()?, "file" | "sharded-manifest")
+        || raw["git_dirty"] != false
+        || !raw["git_rev"].as_str().is_some_and(|s| {
+            s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        || !raw["runtime_state"].as_array()?.is_empty()
+        || loaded.len() != 1
+        || raw["model_id"].as_str()?.trim().is_empty()
+        || loaded[0] != raw["model_id"]
     {
         return None;
     }
@@ -51,8 +57,10 @@ fn measured(raw: &Value) -> Option<Value> {
 }
 
 fn matches(expected: &Value, actual: &Value) -> bool {
-    let Some(fields) = expected.as_object() else { return false };
-    !fields.is_empty()
+    let Some(fields) = expected.as_object() else {
+        return false;
+    };
+    (fields.contains_key("base_model_sha256") || fields.contains_key("weights_sha256"))
         && fields.iter().all(|(key, want)| {
             PINS.contains(&key.as_str()) && digest(want) && want == &actual[key.as_str()]
         })
@@ -60,6 +68,21 @@ fn matches(expected: &Value, actual: &Value) -> bool {
 }
 
 impl TasksWorker {
+    // Placement is read-only. Do not start a model to discover where a job can run.
+    pub(super) async fn live_identity(&self) -> Option<Value> {
+        let generation = self.engine.generation();
+        let port = self.engine.port()?;
+        let auth = crate::runtimes::upstream_auth_header("hanzo-engine");
+        let raw = crate::attest::engine_identity(port, auth.as_deref(), None)
+            .await
+            .ok()?;
+        if self.engine.generation() != generation || self.engine.port() != Some(port) {
+            return None;
+        }
+        measured(&raw)?;
+        Some(raw)
+    }
+
     pub(super) async fn placement(&self, cfg: &WorkerConfig) -> Value {
         let Some(device) = (self.device)().filter(|id| is_device_id(id)) else {
             return Value::Null;
@@ -71,13 +94,18 @@ impl TasksWorker {
         let cap = self.effective();
         let hold = cfg.min_free_memory_gb.saturating_add(cfg.p1_reserve_gb);
         let limit = cfg.max_job_memory_gb.unwrap_or(u64::MAX);
-        let port = self.engine.port();
-        let (headroom, identity) = tokio::task::spawn_blocking(move || {
-            let free = crate::memory_admission::measured_available().ok().map(|bytes| {
-                ((bytes as u64).min(cap.memory_bytes) >> 30).saturating_sub(hold).min(limit)
-            });
-            (free, port.and_then(engine))
-        }).await.unwrap_or_default();
+        let headroom = tokio::task::spawn_blocking(move || {
+            crate::memory_admission::measured_available()
+                .ok()
+                .map(|bytes| {
+                    ((bytes as u64).min(cap.memory_bytes) >> 30)
+                        .saturating_sub(hold)
+                        .min(limit)
+                })
+        })
+        .await
+        .unwrap_or_default();
+        let identity = self.live_identity().await.as_ref().and_then(measured);
         json!({
             "device_id": device, "queue": queue, "arch": canonical_arch(&self.hw.arch),
             "backends": self.hw.backends, "gpu_count": cap.gpus, "available_gib": headroom,
@@ -87,13 +115,14 @@ impl TasksWorker {
 
     pub(super) async fn placement_mismatch(&self, input: &Value) -> Option<&'static str> {
         if let Some(arch) = input.get("required_arch") {
-            if arch.as_str().map(canonical_arch).filter(|s| !s.is_empty()) != Some(canonical_arch(&self.hw.arch)) {
+            if arch.as_str().map(canonical_arch).filter(|s| !s.is_empty())
+                != Some(canonical_arch(&self.hw.arch))
+            {
                 return Some("architecture_mismatch");
             }
         }
         let requested = input.get("required_identity")?;
-        let port = self.engine.port();
-        let now = tokio::task::spawn_blocking(move || port.and_then(engine)).await.ok().flatten();
+        let now = self.live_identity().await.as_ref().and_then(measured);
         match now {
             Some(identity) if matches(requested, &identity) => None,
             Some(_) => Some("checkpoint_mismatch"),
@@ -108,25 +137,51 @@ mod tests {
 
     #[test]
     fn identity_is_measured_and_exact() {
-        let sha = "a".repeat(64);
+        let sha = "0a".repeat(32);
         let mut raw = json!({"base_model_sha256": sha, "model_id":"zen7"});
         assert!(measured(&raw).is_none());
-        raw["weights_sha256"] = json!("b".repeat(64));
-        raw["binary_sha256"] = json!("c".repeat(64));
-        raw["weights_scheme"] = json!("manifest");
+        raw["weights_sha256"] = json!("0b".repeat(32));
+        raw["binary_sha256"] = json!("0c".repeat(32));
+        raw["weights_scheme"] = json!("sharded-manifest");
+        raw["identity_sha256"] = json!("ab".repeat(32));
+        raw["git_dirty"] = json!(false);
+        raw["git_rev"] = json!("fa".repeat(20));
+        raw["runtime_state"] = json!([]);
+        raw["config_sha256"] = json!("ef".repeat(32));
         raw["loaded_models"] = json!(["zen7"]);
         raw["active_projects"] = json!(["private"]);
         let clean = measured(&raw).unwrap();
         assert!(clean.get("active_projects").is_none());
+        for (key, bad) in [
+            ("identity_sha256", Value::Null),
+            ("binary_sha256", json!("a".repeat(64))),
+            ("runtime_state", json!(["unmeasured:weights"])),
+            ("runtime_state", Value::Null),
+            ("git_dirty", json!(true)),
+            ("git_dirty", Value::Null),
+            ("git_rev", json!("unknown")),
+            ("weights_scheme", json!("alias")),
+            ("model_id", json!("elsewhere")),
+        ] {
+            let mut changed = raw.clone();
+            changed[key] = bad;
+            assert!(measured(&changed).is_none());
+        }
+        assert!(!matches(&json!({"config_sha256":"ef".repeat(32)}), &clean));
         let pin = json!({"base_model_sha256":sha});
         assert!(matches(&pin, &clean));
-        for bad in [json!({}), json!(null), json!({"model_id":"zen7"}),
-                    json!({"weights_sha256":sha}), json!({"config_sha256":null})] {
+        for bad in [
+            json!({}),
+            json!(null),
+            json!({"model_id":"zen7"}),
+            json!({"weights_sha256":sha}),
+            json!({"config_sha256":null}),
+        ] {
             assert!(!matches(&bad, &clean));
         }
-        raw["adapter_sha256"] = json!("d".repeat(64));
+        raw["adapter_sha256"] = json!("0d".repeat(32));
         assert!(!matches(&pin, &measured(&raw).unwrap()));
-        raw["loaded_models"] = json!(["a","b"]);
+        raw["loaded_models"] = json!(["a", "b"]);
         assert!(measured(&raw).is_none());
     }
 }

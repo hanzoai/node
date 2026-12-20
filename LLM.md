@@ -334,9 +334,9 @@ carries the Corona lane; hanzod verifies no A-chain envelope and needs neither.
 ## `eval.run` (sealed evals)
 
 `daemon/src/tasks_worker/eval.rs`. Cloud's eval service enqueues one shard (1 to 25 items) on this machine's own
-lane (`gpu:<device id>` or `gpu:<hostname>`, at any tier); any other lane is released unfailed
-(`eval_needs_pinned_lane`), and a queue job is refused. It is not a foreign-job command: cloud, not a submitter,
-sends it. The idle gate and GPU admission still apply.
+lane (`gpu:<device id>`, at any tier); any other lane is released unfailed
+(`eval_needs_pinned_lane`), and a queue job is refused. Cloud submits for the filer. Owner authorization,
+a quiet host and memory admission still apply. A configured fleet token command must succeed.
 
 Job: `{v:1, eval, arm, shard, route, items:[{item, nonce, body}]}` (keys cloud stamps with a leading `_` are
 allowed, any other unknown key is refused so a gold answer cannot ride along). `route` is
@@ -346,14 +346,17 @@ has more than 25 items or carries an invalid body fails with `InvalidConfig` bef
 
 Engine route: the engine's measured `base_model_sha256` (`GET /v1/learning/identity`) must equal `checkpoint_sha256`
 before the first item, every reply's `served_identity.engine.checkpoint_sha256` and ledger line must name it, and the
-whole measured identity must be unchanged after the last item; any mismatch fails the job (`IdentityMismatch`) with no
-sample. Each `body` is posted byte for byte through `Engine::dispatch_as` with `X-Hanzo-Request-Nonce: <nonce>`, so
-the attest path records it; the sample carries the ledger line from `x-hanzo-run-record` verbatim under `attest`
+whole measured identity must be unchanged after every item. A mismatch discards the shard.
+The worker sends each body unchanged to the resident native engine via `Engine::generate_resident`
+with `X-Hanzo-Request-Nonce: <nonce>`. It never starts a model or falls back. A session memory shard
+reserves `memory_gb:8` with `required_backend:"CUDA"`. The local record binds the completion hash,
+execution timings and memory counters without persisting any text. A local record alone cannot
+establish hardware attestation. The sample carries the ledger line from `x-hanzo-run-record` verbatim under `attest`
 (`Attestor::line`, `Ledger::find_recent`, newest 1 MiB), or `attest: null` and an `error` when attest refused or
 recorded nothing. Provider route: `{api}/v1/chat/completions` with the worker's own lease credential, no redirects,
 `attest: null`.
 
-Result: `{v:1, eval, arm, shard, samples:[{item, completion, finish, usage, served_identity, attest, error}]}`.
+Result: `{v:1, eval, arm, shard, samples:[{item, completion, finish, usage, wall_us, served_identity, attest, error}]}`.
 `served_identity` is the reply's own value, verbatim, valid only as gen's `identity.rs` defines it (`engine` for an
 engine route, `provider` for a provider route); a reply without one is an error sample with an empty completion. The
 worker never grades, sees no gold and writes no job-level identity. A shard's items run in order, each bounded at 900 s.

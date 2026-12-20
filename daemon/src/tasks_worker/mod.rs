@@ -612,6 +612,11 @@ impl TasksWorker {
                 Some(trimmed.to_string())
             };
         }
+        // Claim as the same principal that linked this device. A configured
+        // fleet command failing must not turn this process into a desktop worker.
+        if let Some(cmd) = me::token_command() {
+            return me::command_token(&cmd);
+        }
         if let Ok(env_tok) = std::env::var("HANZOD_TASKS_TOKEN") {
             if !env_tok.trim().is_empty() {
                 return Some(env_tok.trim().to_string());

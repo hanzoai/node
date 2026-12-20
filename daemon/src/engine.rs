@@ -2662,19 +2662,49 @@ impl Engine {
             _ => {}
         }
 
-        // Inference / passthrough routes.
-        let attests = crate::attest::lane(&req.method, &path);
+        self.forward(who, req, None).await
+    }
+
+    /// A pinned generation cannot load a model, rewrite its name, or fall back to a provider.
+    pub(crate) async fn generate_resident(
+        &self,
+        who: &str,
+        req: Request,
+        port: u16,
+        generation: u64,
+    ) -> io::Result<Reply> {
+        let check = || {
+            if self.generation() == generation && self.port() == Some(port) {
+                Ok(())
+            } else {
+                Err(io::Error::other("resident engine changed"))
+            }
+        };
+        check()?;
+        let reply = self.forward(who, req, Some(port)).await?;
+        check()?;
+        Ok(reply)
+    }
+
+    async fn forward(&self, who: &str, req: Request, resident: Option<u16>) -> io::Result<Reply> {
+        let path = req.path();
+        let method = req.method.as_str();
+        let attests = crate::attest::lane(&req.method, path);
         // A forwarded request that is neither a read nor a generation can change what the
         // engine says of itself (`/v1/re_isq`, an adapter, a memory bank).
         let changes = !attests && !matches!(method, "GET" | "HEAD");
         let plan = crate::attest::plan_of(|k| req.header(k), &req.body);
         let model_hint = extract_model_from_body(&req.body);
-        let (port, rt) = match self.resolve_inference_target(model_hint.as_deref()).await {
-            Ok(target) => target,
-            Err(r) => return Ok(Reply::Whole(r)),
+        let (port, rt) = if let Some(port) = resident {
+            (port, "hanzo-engine".to_owned())
+        } else {
+            match self.resolve_inference_target(model_hint.as_deref()).await {
+                Ok(target) => target,
+                Err(r) => return Ok(Reply::Whole(r)),
+            }
         };
         let upstream_auth = runtimes::upstream_auth_header(&rt);
-        let body = if rt == "hanzo-engine" {
+        let body = if resident.is_none() && rt == "hanzo-engine" {
             self.normalize_body_for_active(req.body)
         } else {
             req.body

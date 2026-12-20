@@ -736,7 +736,9 @@ impl TasksWorker {
             return Ok(false);
         }
 
-        if let Some((reason, delay)) = self.post_claim_mismatch(&act.input, is_queue_job || act.input.get("placement_device").is_some()) {
+        let eval = act.r#type.name == super::eval::TYPE;
+        let reserved = is_queue_job || eval || act.input.get("placement_device").is_some();
+        if let Some((reason, delay)) = self.post_claim_mismatch(&act.input, reserved) {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
@@ -823,7 +825,7 @@ impl TasksWorker {
         let roster = std::env::var_os("HANZO_RESEARCH_P4_ROSTER").filter(|_| {
             is_queue_job && act.task_queue.ends_with(".p4") && act.r#type.name == "hanzod.run"
         });
-        let allow_busy = !placed && roster.is_none() && act
+        let allow_busy = !eval && !placed && roster.is_none() && act
             .input
             .get("allow_when_busy")
             .and_then(Value::as_bool)
@@ -847,7 +849,7 @@ impl TasksWorker {
 
         // Held until this function returns, so the job owns the GPU for its whole run.
         // A CPU-only job neither waits for the GPU's lock nor keeps a GPU job off it.
-        let Ok(_gpu_lock) = self.hold_gpu_lock_for((is_queue_job || placed) && needs_gpu(&act.input)) else {
+        let Ok(_gpu_lock) = self.hold_gpu_lock_for(reserved && needs_gpu(&act.input)) else {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
@@ -864,7 +866,7 @@ impl TasksWorker {
 
         // Reserve the declared memory in the shared ledger for the whole run, so an
         // engine start or another worker sees it and cannot be admitted into it.
-        let _reservation = if is_queue_job || placed {
+        let _reservation = if reserved {
             let need = act.input.get("memory_gb").and_then(Value::as_u64).unwrap_or(0);
             let p1 = act.input.get("class").and_then(Value::as_str) == Some("p1");
             let keep = cfg.min_free_memory_gb + if p1 { 0 } else { cfg.p1_reserve_gb };

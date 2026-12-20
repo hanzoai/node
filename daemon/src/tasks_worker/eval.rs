@@ -46,7 +46,16 @@ pub(super) const ITEM_TIMEOUT: Duration = Duration::from_secs(900);
 const WHO: &str = "tasks-worker/eval";
 /// The fields of a job. A key outside these that does not start with `_` is refused: cloud
 /// stamps `_`-prefixed keys itself, and nothing else may ride along.
-const JOB_KEYS: [&str; 6] = ["v", "eval", "arm", "shard", "route", "items"];
+const JOB_KEYS: [&str; 8] = [
+    "v",
+    "eval",
+    "arm",
+    "shard",
+    "route",
+    "items",
+    "memory_gb",
+    "required_backend",
+];
 
 /// Where a job's items run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,28 +160,51 @@ pub(super) fn parse(input: &Value) -> Result<Job, String> {
         Route::Engine { model, .. } | Route::Provider { model, .. } => model,
     };
 
-    let raw = field("items")?.as_array().ok_or_else(|| bad("items must be an array"))?;
+    if obj.contains_key("memory_gb") || obj.contains_key("required_backend") {
+        if !matches!(route, Route::Engine { .. })
+            || !matches!(
+                field("required_backend")?.as_str(),
+                Some("CUDA" | "ROCm" | "Metal" | "CPU")
+            )
+            || !matches!(field("memory_gb")?.as_u64(), Some(1..=1024))
+        {
+            return Err(bad("invalid engine reservation"));
+        }
+    }
+    let raw = field("items")?
+        .as_array()
+        .ok_or_else(|| bad("items must be an array"))?;
     if raw.is_empty() || raw.len() > MAX_ITEMS {
         return Err(bad(format!("a shard carries 1 to {MAX_ITEMS} items")));
     }
     let mut items: Vec<Item> = Vec::with_capacity(raw.len());
     for v in raw {
-        let o = v.as_object().ok_or_else(|| bad("an item must be an object"))?;
+        let o = v
+            .as_object()
+            .ok_or_else(|| bad("an item must be an object"))?;
         exact(o, &["item", "nonce", "body"], "item")?;
         let handle = token(&o["item"], "item", 64)?;
         let nonce = hex64(&o["nonce"], "nonce")?;
-        let body = o["body"].as_str().ok_or_else(|| bad("body must be a string"))?;
+        let body = o["body"]
+            .as_str()
+            .ok_or_else(|| bad("body must be a string"))?;
         if body.len() > MAX_BODY {
             return Err(bad("body is too large"));
         }
-        let parsed: Value = serde_json::from_str(body).map_err(|_| bad("body is not valid JSON"))?;
+        let parsed: Value =
+            serde_json::from_str(body).map_err(|_| bad("body is not valid JSON"))?;
         let Some(fields) = parsed.as_object() else {
             return Err(bad("body must be a JSON object"));
         };
         if fields.get("model").and_then(Value::as_str) != Some(model.as_str()) {
             return Err(bad("body names a model other than the route's"));
         }
-        if fields.get("stream").and_then(Value::as_bool) == Some(true) {
+        if fields.contains_key("session_memory")
+            && (input["required_backend"] != "CUDA" || input["memory_gb"] != 8)
+        {
+            return Err(bad("session memory needs the reserved CUDA lane"));
+        }
+        if fields.contains_key("stream") && fields["stream"] != false {
             return Err(bad("body must not stream"));
         }
         if items.iter().any(|i| i.handle == handle || i.nonce == nonce) {
@@ -208,22 +240,48 @@ pub(super) struct Live {
     worker: Arc<TasksWorker>,
     api: String,
     claimed: String,
+    port: Option<u16>,
+    generation: u64,
 }
 
 impl Live {
     pub(super) fn new(worker: Arc<TasksWorker>, api: String, claimed: String) -> Self {
-        Self { worker, api, claimed }
+        let generation = worker.engine.generation();
+        let port = worker.engine.port();
+        Self {
+            worker,
+            api,
+            claimed,
+            port,
+            generation,
+        }
     }
 }
 
 impl Local for Live {
     fn identity<'a>(&'a self, model: &'a str) -> Fut<'a, Result<Measured, String>> {
         Box::pin(async move {
-            self.worker.engine.measured(WHO, Some(model)).await.map_err(|r| r.reason())
+            let raw = self
+                .worker
+                .live_identity()
+                .await
+                .ok_or("no measured resident engine")?;
+            if raw["model_id"] != model
+                || self.worker.engine.generation() != self.generation
+                || self.worker.engine.port() != self.port
+            {
+                return Err("resident engine changed or serves a different model".into());
+            }
+            crate::attest::measure(&raw).map_err(|r| r.reason())
         })
     }
 
-    fn chat<'a>(&'a self, route: &'a Route, body: &'a [u8], nonce: &'a str) -> Fut<'a, Result<Response, String>> {
+    fn chat<'a>(
+        &'a self,
+        route: &'a Route,
+        body: &'a [u8],
+        nonce: &'a str,
+    ) -> Fut<'a, Result<Response, String>> {
         Box::pin(async move {
             match route {
                 Route::Engine { .. } => {
@@ -236,7 +294,13 @@ impl Local for Live {
                         ],
                         body: body.to_vec(),
                     };
-                    match self.worker.engine.dispatch_as(WHO, req).await {
+                    let port = self.port.ok_or("no resident engine")?;
+                    match self
+                        .worker
+                        .engine
+                        .generate_resident(WHO, req, port, self.generation)
+                        .await
+                    {
                         Ok(Reply::Whole(r)) => Ok(r),
                         Ok(Reply::Frames(_)) => Err("the engine streamed a reply".into()),
                         Err(e) => Err(e.to_string()),
@@ -389,19 +453,32 @@ pub(super) async fn run(l: &impl Local, input: &Value, per_item: Duration) -> Re
 
     let mut samples = Vec::with_capacity(job.items.len());
     for item in &job.items {
-        let got = tokio::time::timeout(per_item, l.chat(&job.route, item.body.as_bytes(), &item.nonce)).await;
-        samples.push(match got {
+        // The post-read of one generation is also the pre-read of the next.
+        let started = std::time::Instant::now();
+        let got = tokio::time::timeout(
+            per_item,
+            l.chat(&job.route, item.body.as_bytes(), &item.nonce),
+        )
+        .await;
+        let wall_us = started.elapsed().as_micros() as u64;
+        if let (Route::Engine { model, .. }, Some(start)) = (&job.route, &pinned) {
+            let end = l
+                .identity(model)
+                .await
+                .map_err(|e| format!("EngineIdentity: {e}"))?;
+            if end != *start {
+                return Err(
+                    "IdentityMismatch: the engine's measured model changed during the job".into(),
+                );
+            }
+        }
+        let mut sample = match got {
             Err(_) => failed(&item.handle, "timed out"),
             Ok(Err(e)) => failed(&item.handle, e),
             Ok(Ok(resp)) => answer(l, &job, item, &resp, pinned.as_ref())?,
-        });
-    }
-
-    if let (Route::Engine { model, .. }, Some(start)) = (&job.route, &pinned) {
-        let end = l.identity(model).await.map_err(|e| format!("EngineIdentity: {e}"))?;
-        if end != *start {
-            return Err("IdentityMismatch: the engine's measured model changed during the job".into());
-        }
+        };
+        sample["wall_us"] = wall_us.into();
+        samples.push(sample);
     }
     Ok(json!({ "v": 1, "eval": job.eval, "arm": job.arm, "shard": job.shard, "samples": samples }))
 }
