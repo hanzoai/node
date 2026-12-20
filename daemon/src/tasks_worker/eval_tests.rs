@@ -535,11 +535,26 @@ async fn a_generation_served_by_another_checkpoint_than_the_pin_fails_the_job() 
 
 #[test]
 fn only_a_machines_own_pinned_lane_may_carry_an_eval_job() {
-    for ok in ["gpu:dev_aaa", "gpu:dev_aaa.high", "gpu:dev_aaa.low", "gpu:dgx"] {
-        assert_eq!(refusal(ok, "dev_aaa", "dgx"), None, "{ok}");
+    let own = "dev_0123456789abcdef0123456789abcdef";
+    let other = "dev_ffffffffffffffffffffffffffffffff";
+    for ok in [format!("gpu:{own}"), format!("gpu:{own}.high"), format!("gpu:{own}.low")] {
+        assert_eq!(refusal(&ok, Some(own)), None, "{ok}");
     }
-    for no in ["gpu-jobs", "gpu:dev_bbb", "gpu:dev_aaa.normal", "queue:dgx.p4", "hanzod:dgx", "gpu:", "gpu:dev_aaa/x"] {
-        assert_eq!(refusal(no, "dev_aaa", "dgx"), Some("eval_needs_pinned_lane"), "{no}");
+    for no in [
+        "gpu-jobs".to_string(),
+        format!("gpu:{other}"),
+        format!("gpu:{own}.normal"),
+        format!("queue:{own}.p4"),
+        format!("hanzod:{own}"),
+        "gpu:dgx".to_string(),
+        "gpu:".to_string(),
+        format!("gpu:{own}/x"),
+    ] {
+        assert_eq!(refusal(&no, Some(own)), Some("eval_needs_pinned_lane"), "{no}");
+    }
+    for unlinked in [None, Some("dgx"), Some("dev_aaa"), Some("")] {
+        assert_eq!(refusal(&format!("gpu:{own}"), unlinked), Some("eval_needs_pinned_lane"), "{unlinked:?}");
+        assert_eq!(refusal("gpu:dgx", unlinked), Some("eval_needs_pinned_lane"), "{unlinked:?}");
     }
 }
 

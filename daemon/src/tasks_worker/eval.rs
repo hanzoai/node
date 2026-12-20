@@ -28,10 +28,10 @@
 //! completion returned. A sample that cannot be signed has `error` set and no `attest`: nothing
 //! unsigned is returned as an attestation.
 //!
-//! A job runs only from this machine's own pinned lane (`gpu:<worker id>`): cloud names the
+//! A job runs only from this machine's own pinned lane (`gpu:<device id>`): cloud names the
 //! device that may see the prompts, and another lane's job is released for its own device.
 
-use super::TasksWorker;
+use super::{is_device_id, TasksWorker};
 use crate::attest::sign::Signer;
 use crate::attest::{Measured, NONCE_HEADER, RECORD_HEADER, REFUSED_HEADER};
 use crate::table::{Fut, Reply};
@@ -185,10 +185,11 @@ pub(super) fn parse(input: &Value) -> Result<Job, String> {
 }
 
 /// Why this machine does not take an `eval.run` job from `queue`, or None: only its own
-/// pinned lane (`gpu:<worker id>` or `gpu:<hostname>`, at any tier), never a shared one.
-pub(super) fn refusal(queue: &str, worker_id: &str, hostname: &str) -> Option<&'static str> {
-    let own = [worker_id, hostname].iter().any(|b| {
-        ["", ".high", ".low"].iter().any(|t| queue == format!("gpu:{b}{t}"))
+/// pinned lane (`gpu:<device id>`, at any tier) under the id the registry issued for the key
+/// on disk, never a shared one and never one named by what the machine is called.
+pub(super) fn refusal(queue: &str, device: Option<&str>) -> Option<&'static str> {
+    let own = device.filter(|id| is_device_id(id)).is_some_and(|id| {
+        ["", ".high", ".low"].iter().any(|t| queue == format!("gpu:{id}{t}"))
     });
     (!own).then_some("eval_needs_pinned_lane")
 }

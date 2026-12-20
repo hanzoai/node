@@ -1907,8 +1907,7 @@ fn build_named_test_worker(
             ledger.clone(),
             notify.clone(),
         )
-        .allow_workspace_for_test()
-        .with_cloud_api_for_test(api),
+        .allow_workspace_for_test(),
     );
     let bot = Arc::new(Bot::with_db_path(
         dir.join("bot.sqlite"),
