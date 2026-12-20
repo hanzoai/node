@@ -315,6 +315,7 @@ impl TasksWorker {
         let reg = self.registration_payload(&cfg.worker_id);
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
+        let placement = self.placement(&cfg).await;
         let gpus_count = self.effective().gpus;
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
@@ -355,6 +356,7 @@ impl TasksWorker {
                     "active_dev_sessions": active_dev,
                     "active_research_runs": active_res,
                     "gpu_util": gpu_util,
+                    "placement": placement,
                 }
             });
             http_json_post(
@@ -397,6 +399,7 @@ impl TasksWorker {
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
         let tok = token.to_string();
+        let placement = self.placement(&cfg).await;
         let gpus_count = self.effective().gpus;
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
@@ -412,6 +415,7 @@ impl TasksWorker {
                     "active_dev_sessions": active_dev,
                     "active_research_runs": active_res,
                     "gpu_util": gpu_util,
+                    "placement": placement,
                 }
             });
             http_json_post(
@@ -717,7 +721,7 @@ impl TasksWorker {
             return Ok(false);
         }
 
-        if let Some((reason, delay)) = self.post_claim_mismatch(&act.input, is_queue_job) {
+        if let Some((reason, delay)) = self.post_claim_mismatch(&act.input, is_queue_job || act.input.get("placement_device").is_some()) {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
@@ -772,11 +776,29 @@ impl TasksWorker {
             return Ok(false);
         }
 
+        let placed = act.input.get("placement_device").is_some();
+        if placed && ((self.device)().as_deref() != act.input["placement_device"].as_str()
+            || act.task_queue != format!("gpu:{}", act.input["placement_device"].as_str().unwrap_or_default()))
+        {
+            self.release_or_let_expire(
+                &cfg.cloud_api, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token,
+                "device_mismatch", 30,
+            ).await;
+            return Ok(false);
+        }
+        if let Some(reason) = self.placement_mismatch(&act.input).await {
+            self.release_or_let_expire(
+                &cfg.cloud_api, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token,
+                reason, 30,
+            ).await;
+            return Ok(false);
+        }
+
         // Never trust a scheduled research job to override the host idle gate.
         let roster = std::env::var_os("HANZO_RESEARCH_P4_ROSTER").filter(|_| {
             is_queue_job && act.task_queue.ends_with(".p4") && act.r#type.name == "hanzod.run"
         });
-        let allow_busy = roster.is_none() && act
+        let allow_busy = !placed && roster.is_none() && act
             .input
             .get("allow_when_busy")
             .and_then(Value::as_bool)
@@ -800,7 +822,7 @@ impl TasksWorker {
 
         // Held until this function returns, so the job owns the GPU for its whole run.
         // A CPU-only job neither waits for the GPU's lock nor keeps a GPU job off it.
-        let Ok(_gpu_lock) = self.hold_gpu_lock_for(is_queue_job && needs_gpu(&act.input)) else {
+        let Ok(_gpu_lock) = self.hold_gpu_lock_for((is_queue_job || placed) && needs_gpu(&act.input)) else {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
@@ -817,7 +839,7 @@ impl TasksWorker {
 
         // Reserve the declared memory in the shared ledger for the whole run, so an
         // engine start or another worker sees it and cannot be admitted into it.
-        let _reservation = if is_queue_job {
+        let _reservation = if is_queue_job || placed {
             let need = act.input.get("memory_gb").and_then(Value::as_u64).unwrap_or(0);
             let p1 = act.input.get("class").and_then(Value::as_str) == Some("p1");
             let keep = cfg.min_free_memory_gb + if p1 { 0 } else { cfg.p1_reserve_gb };

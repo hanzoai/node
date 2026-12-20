@@ -10,6 +10,7 @@
 
 mod claim;
 mod hardware;
+mod placement;
 #[cfg(test)]
 mod tests;
 
