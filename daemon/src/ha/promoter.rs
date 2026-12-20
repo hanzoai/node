@@ -216,39 +216,79 @@ pub fn prefix_end(prefix: &str) -> String {
     String::from_utf8(b).unwrap_or_default()
 }
 
-/// May `me` promote? Yes only when every member other than the lapsed holder
-/// has a fresh, ready position record, and `me` holds the highest position
-/// among all fresh records (the lapsed holder's included), ties to the lowest
-/// id. A missing or stale member fails closed: it could hold a write the
-/// others never saw.
+/// May `me` promote? Yes when enough members have a fresh, ready position and
+/// `me` holds the highest of them, ties to the lowest id. A missing or stale
+/// member fails closed: it could hold a write the others never saw.
+///
+/// A write is acknowledged only once a replica holds it, so the replicas'
+/// positions cover everything acknowledged. "Enough" is `members - quorum + 1`
+/// fresh positions: the number that must meet every majority that could have
+/// acknowledged a write. When that many replicas answer, `holder`, the member
+/// whose lease lapsed, is left out of the comparison: its engine is fenced by
+/// now, and whatever it holds beyond its replicas was never acknowledged, so it
+/// cannot block a takeover. When fewer replicas answer, a fresh `holder` stands
+/// in for the missing ones and `me` must match or exceed its position. With too
+/// few positions even so, nobody promotes.
 pub fn eligible(
     me: &str,
     holder: &str,
     members: &[String],
     records: &[(PositionRecord, bool)],
 ) -> Result<(), String> {
-    let fresh = |id: &str| records.iter().find(|(r, f)| r.node == id && *f).map(|(r, _)| r);
-    let Some(mine) = fresh(me) else {
+    let usable = |id: &str| {
+        records
+            .iter()
+            .find(|(r, fresh)| *fresh && r.node == id)
+            .map(|(r, _)| r)
+    };
+    if !members.iter().any(|m| m == me) {
+        return Err("this node is not a quorum member".into());
+    }
+    let Some(mine) = usable(me) else {
         return Err("no fresh position of this node".into());
     };
     if !mine.ready {
         return Err("local engine is not ready".into());
     }
-    for m in members {
-        if m == holder || m == me {
+
+    let pool: Vec<&PositionRecord> = members
+        .iter()
+        .filter_map(|m| usable(m))
+        .filter(|r| r.ready)
+        .collect();
+    let replicas: Vec<&PositionRecord> = pool
+        .iter()
+        .copied()
+        .filter(|r| r.node != holder || r.node == me)
+        .collect();
+    let quorum = members.len() / 2 + 1;
+    let need = members.len() - quorum + 1;
+
+    let (compared, holder_stands_in) = if replicas.len() >= need {
+        (replicas, false)
+    } else if pool.len() >= need {
+        (pool, true)
+    } else {
+        let missing = members
+            .iter()
+            .find(|m| *m != holder && *m != me && usable(m).is_none_or(|r| !r.ready));
+        return Err(match missing {
+            Some(m) => format!(
+                "no fresh position of member {m}: {} of {need} needed",
+                pool.len()
+            ),
+            None => format!("{} of {need} fresh positions needed", pool.len()),
+        });
+    };
+
+    for r in compared {
+        if r.node == me {
             continue;
         }
-        match fresh(m) {
-            None => return Err(format!("no fresh position of member {m}")),
-            Some(r) if !r.ready => return Err(format!("member {m} is not ready")),
-            Some(_) => {}
-        }
-    }
-    for (r, f) in records {
-        if !*f || r.node == me || !members.contains(&r.node) {
-            continue;
-        }
-        if r.position > mine.position || (r.position == mine.position && r.node.as_str() < me) {
+        let standing_in = holder_stands_in && r.node == holder;
+        let ahead = r.position > mine.position
+            || (!standing_in && r.position == mine.position && r.node.as_str() < me);
+        if ahead {
             return Err(format!("member {} is ahead ({} >= {})", r.node, r.position, mine.position));
         }
     }
@@ -308,11 +348,44 @@ mod tests {
     }
 
     #[test]
-    fn the_lapsed_holder_need_not_be_fresh_but_counts_when_it_is() {
-        let recs = vec![rec("b", 10, true), rec("c", 10, true)];
-        assert!(eligible("b", "a", &members(), &recs).is_ok());
+    fn a_fenced_holder_that_is_ahead_does_not_block_the_replicas() {
+        // The old primary answers its hook with the highest position there is.
         let recs = vec![rec("a", 11, true), rec("b", 10, true), rec("c", 10, true)];
-        assert!(eligible("b", "a", &members(), &recs).is_err());
+        assert!(eligible("b", "a", &members(), &recs).is_ok());
+        assert!(eligible("c", "a", &members(), &recs).is_err(), "ties still go to the lowest id");
+    }
+
+    #[test]
+    fn a_fresh_holder_stands_in_for_one_silent_replica() {
+        // c is silent. a and b are two of three: a quorum of positions.
+        let recs = vec![rec("a", 10, true), rec("b", 10, true)];
+        assert!(eligible("b", "a", &members(), &recs).is_ok(), "b holds all a holds");
+        let recs = vec![rec("a", 11, true), rec("b", 10, true)];
+        let why = eligible("b", "a", &members(), &recs).unwrap_err();
+        assert!(why.contains("ahead"), "{why}");
+    }
+
+    #[test]
+    fn one_position_is_never_enough() {
+        for recs in [
+            vec![rec("b", 10, true)],
+            vec![rec("a", 10, true), rec("b", 10, false)],
+            vec![rec("b", 10, true), rec("c", 99, false)],
+        ] {
+            assert!(eligible("b", "a", &members(), &recs).is_err());
+        }
+        let five: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
+        // Three of five is the least that meets every majority.
+        let recs = vec![rec("b", 10, true), rec("c", 9, true), rec("d", 10, true)];
+        assert!(eligible("b", "a", &five, &recs).is_ok());
+        let recs = vec![rec("b", 10, true), rec("c", 9, true)];
+        assert!(eligible("b", "a", &five, &recs).is_err());
+    }
+
+    #[test]
+    fn a_stranger_never_promotes() {
+        let recs = vec![rec("x", 10, true), rec("b", 10, true), rec("c", 10, true)];
+        assert!(eligible("x", "a", &members(), &recs).is_err());
     }
 
     #[test]
