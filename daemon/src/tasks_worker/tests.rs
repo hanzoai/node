@@ -7,6 +7,23 @@ use crate::pins::Pins;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
+macro_rules! device {
+    () => {
+        "dev_0123456789abcdef0123456789abcdef"
+    };
+}
+
+/// The id the registry issued the host the tests stand on.
+pub(super) const DEVICE: &str = device!();
+const GPU: &str = concat!("gpu:", device!());
+const GPU_HIGH: &str = concat!("gpu:", device!(), ".high");
+const P1: &str = concat!("queue:", device!(), ".p1");
+const P2: &str = concat!("queue:", device!(), ".p2");
+const P3: &str = concat!("queue:", device!(), ".p3");
+const P4: &str = concat!("queue:", device!(), ".p4");
+/// Another machine's id, which this host's worker must never take work from.
+const OTHER_DEVICE: &str = "dev_fedcba9876543210fedcba9876543210";
+
 struct MockTasksServer {
     addr: String,
     queued: Arc<Mutex<Vec<(String, Value)>>>,
@@ -289,7 +306,6 @@ fn build_test_worker(
         max_job_memory_gb: None,
         min_free_memory_gb: 0,
         min_free_disk_gb: None,
-        org: None,
         queue_only: false,
         p1_reserve_gb: 0,
         gpu_lock_path: None,
@@ -347,11 +363,11 @@ async fn busy_research_run_skips_claim_then_idle_notify_completes_automatically(
     let (worker, research, _) = build_test_worker(dir.path(), &srv.addr);
 
     srv.queued.lock().unwrap().push((
-        "gpu:dgx-hanzod".into(),
+        GPU.into(),
         json!({
             "execution": { "workflowId": "bench-1", "runId": "run-1" },
             "type": { "name": "research.bench" },
-            "taskQueue": "gpu:dgx-hanzod",
+            "taskQueue": GPU,
             "input": {
                 "benchmark": "arc-mini",
                 "command": "printf '{\"measures\":[{\"metric\":\"score\",\"value\":1.0}]}\\n'",
@@ -400,11 +416,11 @@ async fn gpu_research_retry_keeps_the_original_fault_and_syncs_both_receipts() {
         let command = format!("if mkdir '{}' 2>/dev/null; then exit 7; fi; exit 0", marker.display());
         for attempt in [1, 2] {
             srv.queued.lock().unwrap().push((
-                "gpu:dgx".into(),
+                GPU.into(),
                 json!({
                     "execution": {"workflowId": "retry-wf", "runId": "retry-wf"},
                     "type": {"name": kind},
-                    "taskQueue": "gpu:dgx",
+                    "taskQueue": GPU,
                     "attempt": attempt,
                     "input": {"command": command, "sandbox": "workspace",
                               "sync_cloud": true, "_attempt": 99}
@@ -444,11 +460,11 @@ async fn backend_mismatch_releases_without_failing() {
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
 
     srv.queued.lock().unwrap().push((
-        "gpu:dgx-hanzod".into(),
+        GPU.into(),
         json!({
             "execution": { "workflowId": "metal-only-1", "runId": "r-metal" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "gpu:dgx-hanzod",
+            "taskQueue": GPU,
             "input": {
                 "required_backend": "METAL",
                 "command": "echo hi"
@@ -475,141 +491,147 @@ async fn claim_order_is_ordered_p1_to_p4_then_high_normal_low() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
-    let q = worker.claim_queues();
-    assert_eq!(
-        q,
-        vec![
-            "queue:dgx-hanzod.p1",
-            "queue:dgx.p1",
-            "queue:any.p1",
-            "queue:dgx-hanzod.p2",
-            "queue:dgx.p2",
-            "queue:any.p2",
-            "queue:dgx-hanzod.p3",
-            "queue:dgx.p3",
-            "queue:any.p3",
-            "queue:dgx-hanzod.p4",
-            "queue:dgx.p4",
-            "queue:any.p4",
-            "gpu:dgx-hanzod.high",
-            "gpu:dgx.high",
-            "hanzod:dgx.high",
-            "gpu-jobs.high",
-            "gpu:dgx-hanzod",
-            "gpu:dgx",
-            "hanzod:dgx",
-            "gpu-jobs",
-            "gpu:dgx-hanzod.low",
-            "gpu:dgx.low",
-            "hanzod:dgx.low",
-            "gpu-jobs.low",
-        ]
-    );
-    // When worker_id matches hostname, gpu:<hostname> is deduplicated.
-    worker.cfg.lock().unwrap().worker_id = "dgx".into();
+    let own = |tier: &str| format!("queue:{DEVICE}.{tier}");
+    let gpu = |tier: &str| format!("gpu:{DEVICE}{tier}");
+    let host = |tier: &str| format!("hanzod:{DEVICE}{tier}");
     assert_eq!(
         worker.claim_queues(),
         vec![
-            "queue:dgx.p1",
-            "queue:any.p1",
-            "queue:dgx.p2",
-            "queue:any.p2",
-            "queue:dgx.p3",
-            "queue:any.p3",
-            "queue:dgx.p4",
-            "queue:any.p4",
-            "gpu:dgx.high",
-            "hanzod:dgx.high",
-            "gpu-jobs.high",
-            "gpu:dgx",
-            "hanzod:dgx",
-            "gpu-jobs",
-            "gpu:dgx.low",
-            "hanzod:dgx.low",
-            "gpu-jobs.low",
+            own("p1"),
+            "queue:any.p1".into(),
+            own("p2"),
+            "queue:any.p2".into(),
+            own("p3"),
+            "queue:any.p3".into(),
+            own("p4"),
+            "queue:any.p4".into(),
+            gpu(".high"),
+            host(".high"),
+            "gpu-jobs.high".into(),
+            gpu(""),
+            host(""),
+            "gpu-jobs".into(),
+            gpu(".low"),
+            host(".low"),
+            "gpu-jobs.low".into(),
         ]
     );
 }
 
 #[tokio::test]
-async fn embedded_worker_claims_org_scoped_p1_to_p4_queues_when_configured() {
+async fn a_machines_name_is_no_queue() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
-    worker.cfg.lock().unwrap().org = Some("hanzo".into());
+    // Neither the worker id nor the hostname nor an org slug addresses a queue.
+    worker.cfg.lock().unwrap().worker_id = "lab".into();
     let q = worker.claim_queues();
-    assert_eq!(
-        &q[..20],
-        &[
-            "queue:hanzo.dgx-hanzod.p1",
-            "queue:dgx-hanzod.p1",
-            "queue:hanzo.dgx.p1",
-            "queue:dgx.p1",
-            "queue:any.p1",
-            "queue:hanzo.dgx-hanzod.p2",
-            "queue:dgx-hanzod.p2",
-            "queue:hanzo.dgx.p2",
-            "queue:dgx.p2",
-            "queue:any.p2",
-            "queue:hanzo.dgx-hanzod.p3",
-            "queue:dgx-hanzod.p3",
-            "queue:hanzo.dgx.p3",
-            "queue:dgx.p3",
-            "queue:any.p3",
-            "queue:hanzo.dgx-hanzod.p4",
-            "queue:dgx-hanzod.p4",
-            "queue:hanzo.dgx.p4",
-            "queue:dgx.p4",
-            "queue:any.p4",
-        ]
-    );
-    // Legacy queues still follow ordered P1-P4 queues.
-    assert_eq!(q[20], "gpu:dgx-hanzod.high");
+    for n in &q {
+        assert!(
+            !n.contains("dgx") && !n.contains("lab"),
+            "a name reached a queue: {n} in {q:?}"
+        );
+    }
+}
 
-    // Org-scoped P1 job is claimed before legacy normal jobs.
+#[tokio::test]
+async fn a_host_that_is_not_linked_serves_only_the_shared_lanes() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let q = worker.claim_queues_for(None);
+    assert!(q.iter().all(|n| n.starts_with("queue:any.") || n.starts_with("gpu-jobs")), "{q:?}");
+    assert_eq!(&q[..4], &["queue:any.p1", "queue:any.p2", "queue:any.p3", "queue:any.p4"]);
+    // Targeted-only and unlinked: nothing to take.
+    worker.cfg.lock().unwrap().targeted_only = true;
+    assert!(worker.claim_queues_for(None).is_empty());
+    // Anything that is not a registry id is not put in a queue name.
+    for bad in [
+        "dgx",
+        "dev_short",
+        "dev_0123456789ABCDEF0123456789abcdef",
+        "dev_0123456789abcdef0123456789abcdef.p1",
+        "queue:dev_0123456789abcdef0123456789abcdef",
+        "dev_0123456789abcdef0123456789abcdef\n",
+    ] {
+        assert!(worker.claim_queues_for(Some(bad)).is_empty(), "{bad:?} became a queue");
+    }
+}
+
+#[tokio::test]
+async fn a_worker_never_claims_another_machines_queue() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let other = worker.claim_queues_for(Some(OTHER_DEVICE));
+    let own = worker.claim_queues();
+    assert!(other.iter().all(|n| !own.contains(n) || n.starts_with("queue:any.") || n.starts_with("gpu-jobs")));
+    assert!(!own.iter().any(|n| n.contains(OTHER_DEVICE)));
     srv.queued.lock().unwrap().push((
-        "gpu:dgx-hanzod".into(),
+        format!("queue:{OTHER_DEVICE}.p3"),
+        json!({
+            "execution": { "workflowId": "not-mine", "runId": "r-other" },
+            "type": { "name": "echo" },
+            "taskQueue": format!("queue:{OTHER_DEVICE}.p3"),
+            "input": {}
+        }),
+    ));
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_job_on_this_machines_id_queue_runs_before_the_legacy_queues() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let own = format!("queue:{DEVICE}.p1");
+    let legacy = format!("gpu:{DEVICE}");
+    srv.queued.lock().unwrap().push((
+        legacy.clone(),
         json!({
             "execution": { "workflowId": "legacy-job", "runId": "r-leg" },
             "type": { "name": "echo" },
-            "taskQueue": "gpu:dgx-hanzod",
+            "taskQueue": legacy,
             "input": {}
         }),
     ));
     srv.queued.lock().unwrap().push((
-        "queue:hanzo.dgx.p1".into(),
+        own.clone(),
         json!({
-            "execution": { "workflowId": "org-p1-job", "runId": "r-p1" },
+            "execution": { "workflowId": "p1-job", "runId": "r-p1" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "queue:hanzo.dgx.p1",
+            "taskQueue": own,
             "input": {
                 "memory_gb": 0,
                 "command": "printf 'HANZO_MEASURES: [{\"category\":\"all\",\"metric\":\"acc\",\"value\":1.0}]\\n'",
                 "sync_cloud": true,
-                "benchmark": "org.p1.test"
+                "benchmark": "id.p1.test"
             }
         }),
     ));
     assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
     let left: Vec<String> = srv.queued.lock().unwrap().iter().map(|(tq, _)| tq.clone()).collect();
-    assert_eq!(left, vec!["gpu:dgx-hanzod".to_string()], "org P1 must drain before legacy");
+    assert_eq!(left, vec![legacy], "the P1 job must drain before legacy");
     assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
     assert_eq!(srv.research_runs.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn embedded_worker_claims_gpu_hostname_alias_when_worker_id_differs() {
+async fn embedded_worker_claims_the_gpu_queue_of_its_device_id() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    // A different name on the host or the worker changes nothing about where work arrives.
+    worker.cfg.lock().unwrap().worker_id = "lab".into();
 
     srv.queued.lock().unwrap().push((
-        "gpu:dgx".into(),
+        GPU.into(),
         json!({
-            "execution": { "workflowId": "host-alias-1", "runId": "r-alias" },
+            "execution": { "workflowId": "by-id-1", "runId": "r-id" },
             "type": { "name": "echo" },
-            "taskQueue": "gpu:dgx",
-            "input": { "target_machine": "dgx" }
+            "taskQueue": GPU,
+            "input": {}
         }),
     ));
     assert!(worker
@@ -635,12 +657,12 @@ async fn high_priority_job_is_claimed_before_an_older_normal_one() {
     };
     {
         let mut q = srv.queued.lock().unwrap();
-        q.push(("gpu:dgx-hanzod".into(), job("older-normal", "gpu:dgx-hanzod")));
-        q.push(("gpu:dgx-hanzod.high".into(), job("newer-high", "gpu:dgx-hanzod.high")));
+        q.push((GPU.into(), job("older-normal", GPU)));
+        q.push((GPU_HIGH.into(), job("newer-high", GPU_HIGH)));
     }
     assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
     let left: Vec<String> = srv.queued.lock().unwrap().iter().map(|(q, _)| q.clone()).collect();
-    assert_eq!(left, vec!["gpu:dgx-hanzod".to_string()], "high ran first");
+    assert_eq!(left, vec![GPU.to_string()], "high ran first");
 }
 
 #[tokio::test]
@@ -653,11 +675,11 @@ async fn job_that_cannot_fit_waits_unfailed() {
     assert_eq!(worker.cfg.lock().unwrap().min_free_memory_gb, 24);
     worker.cfg.lock().unwrap().min_free_memory_gb = 0;
     srv.queued.lock().unwrap().push((
-        "queue:dgx.p3".into(),
+        P3.into(),
         json!({
             "execution": { "workflowId": "huge", "runId": "r-huge" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "queue:dgx.p3",
+            "taskQueue": P3,
             "input": { "memory_gb": 1048576, "command": "echo never" }
         }),
     ));
@@ -677,11 +699,11 @@ async fn device_cap_releases_oversized_job() {
     worker.cfg.lock().unwrap().min_free_memory_gb = 0;
     worker.cfg.lock().unwrap().max_job_memory_gb = Some(8);
     srv.queued.lock().unwrap().push((
-        "queue:dgx.p3".into(),
+        P3.into(),
         json!({
             "execution": { "workflowId": "big", "runId": "r-big" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "queue:dgx.p3",
+            "taskQueue": P3,
             "input": { "memory_gb": 9, "command": "echo never" }
         }),
     ));
@@ -701,7 +723,7 @@ async fn queue_only_worker_serves_only_ordered_queue_tiers_while_embedded_includ
     let e = embedded.claim_queues();
     let q = queue.claim_queues();
     assert!(q.iter().all(|n| n.starts_with("queue:")), "{q:?}");
-    assert_eq!(q.first().unwrap(), "queue:dgx-queue.p1");
+    assert_eq!(q.first().unwrap(), P1);
     assert_eq!(q.last().unwrap(), "queue:any.p4");
     assert!(
         !q.iter().any(|n| n.starts_with("gpu:") || n.starts_with("hanzod:") || n.starts_with("gpu-jobs")),
@@ -709,8 +731,7 @@ async fn queue_only_worker_serves_only_ordered_queue_tiers_while_embedded_includ
     );
     // Unified 1-device-1-hanzod embedded worker claims all P1-P4 `queue:*` tiers first,
     // followed by legacy queues.
-    let ordered: Vec<_> = q.iter().map(|name| name.replace("dgx-queue.", "dgx-hanzod.")).collect();
-    assert_eq!(&e[..q.len()], &ordered[..]);
+    assert_eq!(&e[..q.len()], &q[..]);
     assert!(e.len() > q.len(), "embedded worker also serves legacy queues: {e:?}");
 }
 
@@ -721,14 +742,11 @@ async fn a_device_serves_only_its_configured_tiers() {
     let (w, _, _) = build_test_worker(dir.path(), &srv.addr);
     w.queue_only();
     w.cfg.lock().unwrap().tiers = vec!["p4".into()];
-    assert_eq!(
-        w.claim_queues(),
-        vec!["queue:dgx-queue.p4", "queue:dgx.p4", "queue:any.p4"]
-    );
+    assert_eq!(w.claim_queues(), vec![P4, "queue:any.p4"]);
 }
 
 #[tokio::test]
-async fn targeted_worker_includes_advertised_name_without_general_queue() {
+async fn targeted_worker_takes_its_own_id_queue_without_the_general_queue() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (w, _, _) = build_test_worker(dir.path(), &srv.addr);
@@ -738,7 +756,7 @@ async fn targeted_worker_includes_advertised_name_without_general_queue() {
         cfg.targeted_only = true;
         cfg.tiers = vec!["p4".into()];
     }
-    assert_eq!(w.claim_queues(), vec!["queue:lab.p4", "queue:dgx.p4"]);
+    assert_eq!(w.claim_queues(), vec![P4]);
 }
 
 #[test]
@@ -762,15 +780,15 @@ async fn queue_worker_runs_hanzod_run_only_and_requires_memory() {
         json!({
             "execution": { "workflowId": id, "runId": format!("r-{id}") },
             "type": { "name": ty },
-            "taskQueue": "queue:dgx.p3",
+            "taskQueue": P3,
             "input": input
         })
     };
     {
         let mut q = srv.queued.lock().unwrap();
-        q.push(("queue:dgx.p3".into(), job("coding", "coding.run", json!({"prompt": "rm -rf"}))));
-        q.push(("queue:dgx.p3".into(), job("nomem", "hanzod.run", json!({"command": "true"}))));
-        q.push(("queue:dgx.p3".into(), job("floatmem", "hanzod.run", json!({"command": "true", "memory_gb": 30.5}))));
+        q.push((P3.into(), job("coding", "coding.run", json!({"prompt": "rm -rf"}))));
+        q.push((P3.into(), job("nomem", "hanzod.run", json!({"command": "true"}))));
+        q.push((P3.into(), job("floatmem", "hanzod.run", json!({"command": "true", "memory_gb": 30.5}))));
     }
     for _ in 0..3 {
         worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap();
@@ -785,11 +803,11 @@ async fn unsafe_activity_ids_are_never_used_in_a_url() {
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     srv.queued.lock().unwrap().push((
-        "gpu:dgx-hanzod".into(),
+        GPU.into(),
         json!({
             "execution": { "workflowId": "x/../../../v1/iam/y", "runId": "r" },
             "type": { "name": "echo" },
-            "taskQueue": "gpu:dgx-hanzod",
+            "taskQueue": GPU,
             "input": {}
         }),
     ));
@@ -814,11 +832,11 @@ async fn queue_job_waits_while_the_gpu_lock_is_held_and_holds_it_while_running()
     let holder = std::fs::OpenOptions::new().create(true).write(true).open(&lock).unwrap();
     assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
     let job = (
-        "queue:dgx.p3".to_string(),
+        P3.to_string(),
         json!({
             "execution": { "workflowId": "j1", "runId": "r1" },
             "type": { "name": "echo" },
-            "taskQueue": "queue:dgx.p3",
+            "taskQueue": P3,
             "input": {}
         }),
     );
@@ -907,11 +925,11 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
 
     // 1. Default queue job: sync_cloud remains false, no upload to /v1/research/runs.
     srv.queued.lock().unwrap().push((
-        "queue:dgx.p3".into(),
+        P3.into(),
         json!({
             "execution": { "workflowId": "q-default", "runId": "q-default" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "queue:dgx.p3",
+            "taskQueue": P3,
             "input": { "memory_gb": 0, "command": cmd }
         }),
     ));
@@ -927,11 +945,11 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
     //    syncs receipt to /v1/research/runs while still ignoring submitter workspace/sandbox.
     wait_lock_free(&worker).await;
     srv.queued.lock().unwrap().push((
-        "queue:dgx.p1".into(),
+        P1.into(),
         json!({
             "execution": { "workflowId": "q-synced", "runId": "q-synced" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "queue:dgx.p1",
+            "taskQueue": P1,
             "input": {
                 "memory_gb": 0,
                 "command": cmd,
@@ -963,11 +981,11 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
     // 3. Opt-in implicitly via candidate_id (sync_cloud omitted).
     wait_lock_free(&worker).await;
     srv.queued.lock().unwrap().push((
-        "queue:dgx.p2".into(),
+        P2.into(),
         json!({
             "execution": { "workflowId": "q-cand-only", "runId": "q-cand-only" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "queue:dgx.p2",
+            "taskQueue": P2,
             "input": {
                 "memory_gb": 0,
                 "command": cmd,
@@ -984,11 +1002,11 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
     // 4. Explicit sync_cloud: false suppresses upload even when candidate_id is present.
     wait_lock_free(&worker).await;
     srv.queued.lock().unwrap().push((
-        "queue:dgx.p4".into(),
+        P4.into(),
         json!({
             "execution": { "workflowId": "q-opt-out", "runId": "r-out" },
             "type": { "name": "hanzod.run" },
-            "taskQueue": "queue:dgx.p4",
+            "taskQueue": P4,
             "input": {
                 "memory_gb": 0,
                 "command": cmd,
@@ -1029,9 +1047,9 @@ async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
 
     // A retry keeps the checkpoint key but reserves another immutable row.
     wait_lock_free(&worker).await;
-    srv.queued.lock().unwrap().push(("queue:dgx.p1".into(), json!({
+    srv.queued.lock().unwrap().push((P1.into(), json!({
         "execution":{"workflowId":"q-synced","runId":"q-synced"},
-        "attempt":2,"type":{"name":"hanzod.run"},"taskQueue":"queue:dgx.p1",
+        "attempt":2,"type":{"name":"hanzod.run"},"taskQueue":P1,
         "input":{"memory_gb":0,"command":cmd,"sync_cloud":true,
                  "scientist":{"model":"fable-5.2","harness":"claude-code","trial":"trial-7"},
                  "benchmark":"zen7-eval","system":"zen7","study_id":"study-7"}

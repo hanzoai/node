@@ -202,10 +202,6 @@ pub struct WorkerConfig {
     pub max_job_memory_gb: Option<u64>,
     /// Available physical memory that must remain after a job takes its share.
     pub min_free_memory_gb: u64,
-    /// Optional organization slug for org-scoped P1-P4 queues (`queue:<org>.<host>.p1..p4`).
-    /// Loaded from `tasks_worker.org` in `hanzod.json` or `HANZO_ORG`.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub org: Option<String>,
     /// Queue-only worker: claims just the `queue:` families, never the legacy
     /// `gpu:`/`hanzod:`/`gpu-jobs` queues the embedded worker drains.
     #[serde(default)]
@@ -271,7 +267,6 @@ pub struct WorkerConfigPatch {
     pub min_free_memory_gb: Option<u64>,
     pub min_free_disk_gb: Option<Option<u64>>,
     pub p1_reserve_gb: Option<u64>,
-    pub org: Option<Option<String>>,
     pub force_busy_reason: Option<Option<String>>,
 }
 
@@ -315,6 +310,9 @@ pub struct TasksWorker {
     token_override: Mutex<Option<String>>,
     /// Who this machine is signed in as, asked at each job: the person whose jobs it runs.
     owner: fn() -> Option<String>,
+    /// The id the cloud registry issued this host when it linked, asked each time
+    /// the queues are listed: the one address its work arrives at.
+    device: fn() -> Option<String>,
     cached_cli_token: Mutex<Option<(String, i64)>>,
     gpu_lock_path: PathBuf,
     gpu_util_cache: Mutex<Option<(Instant, Option<f64>)>>,
@@ -326,12 +324,19 @@ fn signed_in() -> Option<String> {
     crate::me::owner().map(|o| o.sub)
 }
 
-pub(crate) fn sanitize_org_slug(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
-        return None;
-    }
-    Some(sanitize_hostname(trimmed))
+/// The registry id of this host while the key on disk is the one that linked it.
+fn linked_device() -> Option<String> {
+    let key = crate::machine::key_path()?;
+    crate::machine::advertised(&crate::engine::config_path(), &key).map(|l| l.id)
+}
+
+/// A registry device id: `dev_` and 32 lowercase hex digits (`src_` for a record
+/// the registry minted under its former name). Nothing else is put in a queue name.
+pub(crate) fn is_device_id(id: &str) -> bool {
+    let Some(hex) = id.strip_prefix("dev_").or_else(|| id.strip_prefix("src_")) else {
+        return false;
+    };
+    hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
@@ -394,13 +399,6 @@ fn load_worker_config_at(path: &std::path::Path, hw: &HardwareInventory) -> Work
         .get("max_gpu_util_pct")
         .and_then(Value::as_f64)
         .unwrap_or(75.0);
-    let org = tw
-        .get("org")
-        .and_then(Value::as_str)
-        .or_else(|| file_cfg.get("org").and_then(Value::as_str))
-        .map(str::to_owned)
-        .or_else(|| std::env::var("HANZO_ORG").ok())
-        .and_then(|s| sanitize_org_slug(&s));
 
     WorkerConfig {
         enabled,
@@ -416,7 +414,6 @@ fn load_worker_config_at(path: &std::path::Path, hw: &HardwareInventory) -> Work
             .and_then(Value::as_u64)
             .unwrap_or(0),
         min_free_disk_gb: tw.get("min_free_disk_gb").and_then(Value::as_u64),
-        org,
         queue_only: false,
         p1_reserve_gb: tw.get("p1_reserve_gb").and_then(Value::as_u64).unwrap_or(0),
         gpu_lock_path: tw
@@ -531,6 +528,7 @@ impl TasksWorker {
             stopped: AtomicBool::new(false),
             token_override: Mutex::new(None),
             owner: signed_in,
+            device: linked_device,
             cached_cli_token: Mutex::new(None),
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
@@ -569,6 +567,7 @@ impl TasksWorker {
             stopped: AtomicBool::new(false),
             token_override: Mutex::new(Some(token.to_string())),
             owner: || Some("sub-test-owner".to_string()),
+            device: || Some(tests::DEVICE.to_string()),
             cached_cli_token: Mutex::new(None),
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
@@ -659,15 +658,6 @@ impl TasksWorker {
         caps
     }
 
-    /// Queues in claim order. Priority is the order itself: ordered P1-P4
-    /// `queue:*` tiers drain highest priority first (FIFO within a tier),
-    /// ahead of legacy `gpu:*` / `hanzod:*` / `gpu-jobs` queues (`high`,
-    /// normal, `low`).
-    ///
-    /// Under `1-device-1-hanzod`, `hanzod`'s embedded worker claims ordered
-    /// `queue:<host>.p1..p4` + `queue:any.p1..p4` (plus `queue:<org>.<host>.p1..p4`
-    /// when `tasks_worker.org` / `HANZO_ORG` is set) first, then legacy queues.
-    /// A standalone `queue_only` worker serves ONLY `queue:*` tiers.
     /// Switches this worker to queue-only mode (see [`Self::claim_queues`]).
     pub fn queue_only(&self) {
         let mut c = self.cfg.lock().unwrap();
@@ -680,23 +670,31 @@ impl TasksWorker {
         }
     }
 
+    /// Queues in claim order. Priority is the order itself: ordered P1-P4
+    /// `queue:*` tiers drain highest priority first (FIFO within a tier),
+    /// ahead of legacy `gpu:*` / `hanzod:*` / `gpu-jobs` queues (`high`,
+    /// normal, `low`).
+    ///
+    /// A machine is addressed by the device id the cloud registry issued it when
+    /// it linked (`dev_` and 32 hex digits), never by what it is called: its own
+    /// queues are `queue:<id>.p1..p4`, `gpu:<id>` and `hanzod:<id>` (each with
+    /// `.high` / `.low`). Until this host is linked it serves the shared lanes
+    /// only: `queue:any.p1..p4` and, unless it takes targeted work only,
+    /// `gpu-jobs`. A standalone `queue_only` worker serves ONLY `queue:*` tiers
+    /// (see [`Self::queue_only`]).
     pub fn claim_queues(&self) -> Vec<String> {
+        self.claim_queues_for((self.device)().as_deref())
+    }
+
+    pub(super) fn claim_queues_for(&self, device: Option<&str>) -> Vec<String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let org = cfg.org.as_deref().and_then(sanitize_org_slug);
+        let device = device.filter(|id| is_device_id(id));
 
         // 1. Ordered P1-P4 queues: P1 release qualification, P2 alignment
         // evaluation, P3 training, P4 research.
-        // Fleet advertises worker_id. DHCP hostnames can differ from the
-        // configured ID, so continue accepting jobs for the old host too.
-        let mut queue_bases = Vec::with_capacity(5);
-        for name in [&cfg.worker_id, &self.hw.hostname] {
-            if let Some(ref org_slug) = org {
-                queue_bases.push(format!("queue:{org_slug}.{name}"));
-            }
-            queue_bases.push(format!("queue:{name}"));
-            if cfg.worker_id == self.hw.hostname {
-                break;
-            }
+        let mut queue_bases = Vec::with_capacity(2);
+        if let Some(id) = device {
+            queue_bases.push(format!("queue:{id}"));
         }
         if cfg.queue_only || !cfg.targeted_only {
             queue_bases.push("queue:any".to_string());
@@ -717,14 +715,10 @@ impl TasksWorker {
         }
 
         // 2. Legacy embedded queues (`gpu:*`, `hanzod:*`, `gpu-jobs`), high -> normal -> low.
-        let mut legacy_bases = vec![format!("gpu:{}", cfg.worker_id)];
-        let host_gpu = format!("gpu:{}", self.hw.hostname);
-        if !legacy_bases.contains(&host_gpu) {
-            legacy_bases.push(host_gpu);
-        }
-        let host_q = format!("hanzod:{}", self.hw.hostname);
-        if !legacy_bases.contains(&host_q) {
-            legacy_bases.push(host_q);
+        let mut legacy_bases = Vec::with_capacity(3);
+        if let Some(id) = device {
+            legacy_bases.push(format!("gpu:{id}"));
+            legacy_bases.push(format!("hanzod:{id}"));
         }
         if !cfg.targeted_only {
             legacy_bases.push(JOBS_NS.to_string());
@@ -951,6 +945,7 @@ impl TasksWorker {
             "worker_id": cfg.worker_id,
             "hostname": self.hw.hostname,
             "cloud_api": cfg.cloud_api,
+            "device": (self.device)(),
             "queues": self.claim_queues(),
             "capabilities": self.capabilities(),
             "os": self.hw.os,
@@ -973,7 +968,6 @@ impl TasksWorker {
             "max_job_memory_gb": cfg.max_job_memory_gb,
             "min_free_memory_gb": cfg.min_free_memory_gb,
             "min_free_disk_gb": cfg.min_free_disk_gb,
-            "org": cfg.org,
             "active_dev_sessions": self.dev.active_sessions_count(),
             "active_research_runs": self.research.active_runs(),
             "last_heartbeat": st.last_heartbeat,
@@ -990,6 +984,7 @@ impl TasksWorker {
             "linked": st.linked,
             "sse_connected": st.sse_connected,
             "worker_id": cfg.worker_id,
+            "device": (self.device)(),
             "queues": self.claim_queues(),
             "busy": st.busy,
             "busy_reason": st.busy_reason,
@@ -1039,9 +1034,6 @@ impl TasksWorker {
             }
             if let Some(max_u) = patch.max_gpu_util_pct {
                 cfg.max_gpu_util_pct = max_u.clamp(1.0, 100.0);
-            }
-            if let Some(org_opt) = patch.org {
-                cfg.org = org_opt.and_then(|s| sanitize_org_slug(&s));
             }
             if let Some(force) = patch.force_busy_reason {
                 cfg.force_busy_reason = force;
@@ -1316,7 +1308,7 @@ impl TasksWorker {
 }
 
 /// Keeps the worker's settings in `hanzod.json` `tasks_worker`, beside any other
-/// key there; `org` is null when none is set, which reads as unset.
+/// key there.
 fn persist_worker_config(cfg: &WorkerConfig) -> std::io::Result<()> {
     persist_worker_config_at(&crate::engine::config_path(), cfg)
 }
@@ -1335,7 +1327,6 @@ fn persist_worker_config_at(path: &std::path::Path, cfg: &WorkerConfig) -> std::
             ("trusted_submitters", json!(cfg.trusted_submitters)),
             ("trusted_grants", json!(cfg.trusted_grants)),
             ("max_gpu_util_pct", json!(cfg.max_gpu_util_pct)),
-            ("org", json!(cfg.org)),
         ],
     )
 }

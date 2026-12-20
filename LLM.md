@@ -137,10 +137,13 @@ Both clean, no warnings.
 
 ## GPU queue worker (`hanzod worker`)
 
-One queue: the `gpu-jobs` namespace of the cloud workflow engine. The embedded worker serves
-`gpu:<id>`, `hanzod:<host>`, `gpu-jobs`; `hanzod worker` is the same `TasksWorker` in queue-only
-mode and serves only `queue:<host>` and `queue:any` (each with `.high` / `.low` tiers), so the two
-never contend. Submit with `hanzod queue submit --target dgx --priority high --backend NVFP4
+One queue: the `gpu-jobs` namespace of the cloud workflow engine. A machine is addressed by the
+device id the cloud registry issued it when it linked (`dev_` + 32 hex, kept as `device.id` in
+`hanzod.json`), never by what it is called: names are display only. The embedded worker serves
+`queue:<id>`, `queue:any`, `gpu:<id>`, `hanzod:<id>`, `gpu-jobs`; `hanzod worker` is the same
+`TasksWorker` in queue-only mode and serves only `queue:<id>` and `queue:any` (P1-P4), so the two
+never contend. A host that is not linked serves the shared lanes only. Submit with
+`hanzod queue submit --target dev_... --class p1 --backend NVFP4
 --cpus N --memory-gb N --disk-gb N --timeout S -- CMD`; `hanzod queue ls|get|cancel`; `hanzod admit` exits 1
 when a caller must wait. A queue job must declare an integer `memory_gb`. NVFP4 is advertised only
 on sm_100+ devices. Starting it never restarts hanzod.

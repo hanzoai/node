@@ -4,10 +4,12 @@
 //! `hanzod queue` and `hanzod admit`: the one way to put GPU work on the fleet.
 //!
 //! A job is an activity on the `gpu-jobs` namespace of the cloud workflow engine.
-//! Jobs ride the `queue:<host>`, `queue:<org>.<host>`, and `queue:any` names,
-//! claimed highest priority first (P1-P4), FIFO within a priority (see
+//! Jobs ride the `queue:<device id>` and `queue:any` names, claimed highest
+//! priority first (P1-P4), FIFO within a priority (see
 //! `tasks_worker::claim_queues`), natively by `hanzod`'s unified embedded worker
-//! (and optionally by a standalone `hanzod worker` in `queue_only` mode).
+//! (and optionally by a standalone `hanzod worker` in `queue_only` mode). A
+//! machine is addressed by the id the cloud registry issued it (`GET /v1/devices`),
+//! never by its name.
 
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -23,7 +25,7 @@ fn api() -> String {
     format!("{}/v1/workflow/namespaces/gpu-jobs", host.trim_end_matches('/'))
 }
 const USAGE: &str = "usage:
-  hanzod queue submit [--name N] [--target HOST] [--org ORG] [--class p1|p2|p3|p4] [--attempts N]
+  hanzod queue submit [--name N] [--target DEVICE_ID] [--class p1|p2|p3|p4] [--attempts N]
         [--backend NVFP4|CUDA|ROCM|METAL|VULKAN|CPU] [--cpus N] [--memory-gb N] [--disk-gb N]
         [--timeout SECS] [--model PATH] [--out DIR]
         [--candidate ID] [--study ID] [--benchmark NAME] [--hypothesis ID] [--sync-cloud] -- COMMAND...
@@ -48,7 +50,7 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
     if cmd.is_empty() {
         return Err("a command is required after `--`".into());
     }
-    let (mut name, mut target, mut org, mut prio) = (String::new(), String::new(), String::new(), "p3".to_string());
+    let (mut name, mut target, mut prio) = (String::new(), String::new(), "p3".to_string());
     let mut attempts: u64 = 2;
     let mut input = json!({});
     let mut it = flags.iter();
@@ -56,10 +58,14 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
         let mut val = || it.next().cloned().ok_or(format!("{f} needs a value"));
         match f.as_str() {
             "--name" => name = crate::tasks_worker::sanitize_hostname(&val()?),
-            "--target" => target = crate::tasks_worker::sanitize_hostname(&val()?),
-            "--org" => {
-                org = crate::tasks_worker::sanitize_org_slug(&val()?)
-                    .ok_or_else(|| "--org cannot be empty".to_string())?;
+            "--target" => {
+                let id = val()?;
+                if !crate::tasks_worker::is_device_id(&id) {
+                    return Err(format!(
+                        "--target is a device id (dev_ and 32 hex digits, from `GET /v1/devices`), not {id}"
+                    ));
+                }
+                target = id;
             }
             "--class" => prio = val()?.to_ascii_lowercase(),
             "--attempts" => attempts = val()?.parse().map_err(|_| "--attempts must be a whole number".to_string())?,
@@ -102,12 +108,7 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
     // name only narrows who looks.
     let base = if target.is_empty() {
         "queue:any".to_string()
-    } else if !org.is_empty() {
-        input["org"] = json!(org);
-        input["target_machine"] = json!(target);
-        format!("queue:{org}.{target}")
     } else {
-        input["target_machine"] = json!(target);
         format!("queue:{target}")
     };
     if name.is_empty() {
@@ -515,10 +516,13 @@ mod tests {
         s.split_whitespace().map(String::from).collect()
     }
 
+    const DGX: &str = "dev_0123456789abcdef0123456789abcdef";
+
     #[test]
-    fn nvfp4_job_targets_dgx_at_p1() {
-        let s = build(&a("--name rel --target dgx --class p1 --backend nvfp4 --memory-gb 30 --timeout 900 -- ./check.sh"), 7).unwrap();
-        assert_eq!(s.queue, "queue:dgx.p1");
+    fn nvfp4_job_targets_a_device_at_p1() {
+        let s = build(&a(&format!("--name rel --target {DGX} --class p1 --backend nvfp4 --memory-gb 30 --timeout 900 -- ./check.sh")), 7).unwrap();
+        assert_eq!(s.queue, format!("queue:{DGX}.p1"));
+        assert!(s.input.get("target_machine").is_none());
         assert!(s.id.starts_with("rel-7-"));
         assert_eq!(s.input["required_backend"], "NVFP4");
         assert_eq!(s.input["memory_gb"], 30);
@@ -526,8 +530,19 @@ mod tests {
         assert_eq!(s.input["command"], "./check.sh");
         let q = build(&["--".into(), "echo".into(), "a b".into(), "it's".into()], 1).unwrap();
         assert_eq!(q.input["command"], "'echo' 'a b' 'it'\\''s'");
-        let t = build(&a("--target dgx.local -- x"), 1).unwrap();
-        assert_eq!(t.queue, "queue:dgx.p3");
+        let t = build(&a(&format!("--target {DGX} -- x")), 1).unwrap();
+        assert_eq!(t.queue, format!("queue:{DGX}.p3"));
+    }
+
+    #[test]
+    fn a_machine_is_targeted_by_its_id_never_its_name() {
+        for name in ["dgx", "dgx.local", "dev_short", "queue:any", "dev_0123456789ABCDEF0123456789abcdef"] {
+            assert!(
+                build(&["--target".into(), name.into(), "--".into(), "x".into()], 1).is_err(),
+                "{name} was taken for a machine"
+            );
+        }
+        assert!(build(&a("--org acme -- x"), 1).is_err(), "an org no longer names a queue");
     }
 
     #[test]
@@ -549,7 +564,7 @@ mod tests {
     fn refuses_bad_input() {
         assert!(build(&a("--class urgent -- x"), 1).is_err());
         assert!(build(&a("--memory-gb lots -- x"), 1).is_err());
-        assert!(build(&a("--target dgx"), 1).is_err());
+        assert!(build(&a(&format!("--target {DGX}")), 1).is_err());
         assert!(build(&a("--bogus -- x"), 1).is_err());
         assert!(build(
             &["--candidate".into(), " ".into(), "--".into(), "x".into()],
@@ -572,11 +587,11 @@ mod tests {
     #[test]
     fn submit_binds_optional_research_receipt_fields() {
         let s = build(
-            &a("--name eval --target dgx --class p2 --memory-gb 16 --candidate cand-42 --study study-7 --benchmark arc-agi-2 --hypothesis hyp-9 --sync-cloud -- ./eval.sh"),
+            &a(&format!("--name eval --target {DGX} --class p2 --memory-gb 16 --candidate cand-42 --study study-7 --benchmark arc-agi-2 --hypothesis hyp-9 --sync-cloud -- ./eval.sh")),
             99,
         )
         .unwrap();
-        assert_eq!(s.queue, "queue:dgx.p2");
+        assert_eq!(s.queue, format!("queue:{DGX}.p2"));
         assert_eq!(s.input["candidate_id"], "cand-42");
         assert_eq!(s.input["study_id"], "study-7");
         assert_eq!(s.input["benchmark"], "arc-agi-2");

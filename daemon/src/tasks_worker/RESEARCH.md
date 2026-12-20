@@ -5,7 +5,7 @@ list of unique scientist.agent_id values. Set it on every worker that claims
 the same dedicated P4 queue. Rotate the list between hosts to stagger turns.
 Changing a roster mid-cycle can change which scientist owns a slot.
 
-For hanzod.run on queue:<host>.p4 the owner is the UTC Unix hour modulo
+For hanzod.run on queue:<id>.p4 the owner is the UTC Unix hour modulo
 roster length. Each hour reserves at most the first 180 seconds across the
 roster, including 25 seconds reserved for cancellation and cleanup. Submit
 checkpointable jobs with a positive max_compute_seconds of at most 155 and

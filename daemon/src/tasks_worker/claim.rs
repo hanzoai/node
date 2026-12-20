@@ -4,8 +4,8 @@
 //! Fleet heartbeat, activity claim, busy deferral, and execution dispatch for `TasksWorker`.
 
 use super::{
-    parse_rfc3339_utc_secs, rfc3339_now, sanitize_hostname, TasksWorker, TrustedGrant,
-    WorkerConfig, CLAIM_LEASE_SECS, ENGINE_API, FLEET_NS, JOBS_NS, JOB_HEARTBEAT_SECS,
+    parse_rfc3339_utc_secs, rfc3339_now, TasksWorker, TrustedGrant, WorkerConfig,
+    CLAIM_LEASE_SECS, ENGINE_API, FLEET_NS, JOBS_NS, JOB_HEARTBEAT_SECS,
 };
 use crate::capacity::Capacity;
 use crate::dev_native::{CreateSessionReq, RunTurnReq};
@@ -546,21 +546,10 @@ impl TasksWorker {
         .await;
     }
 
-    fn post_claim_mismatch(
-        &self,
-        input: &Value,
-        worker_id: &str,
-        is_queue_job: bool,
-    ) -> Option<(String, u64)> {
+    fn post_claim_mismatch(&self, input: &Value, is_queue_job: bool) -> Option<(String, u64)> {
         let Some(obj) = input.as_object() else {
             return None;
         };
-        if let Some(target) = obj.get("target_machine").and_then(Value::as_str) {
-            let t = sanitize_hostname(target);
-            if !t.is_empty() && t != worker_id && t != self.hw.hostname {
-                return Some((format!("target_machine_mismatch:{t}"), 0));
-            }
-        }
         let physical = self.physical();
         if let Some(m) = capacity_mismatch(obj, physical, crate::capacity::effective(physical)) {
             return Some(m);
@@ -630,7 +619,7 @@ impl TasksWorker {
     }
 
     /// Runs one reactive claim-and-execute pass: skips claiming when busy, otherwise
-    /// drains ready work across `gpu:<worker_id>`, `gpu:<hostname>`, `hanzod:<hostname>`, and `gpu-jobs`.
+    /// drains ready work across this machine's `queue:<device id>`, `gpu:<device id>`, `hanzod:<device id>`, the shared lanes, and `gpu-jobs`.
     pub async fn poll_and_execute_once(
         self: &Arc<Self>,
         token: &str,
@@ -707,7 +696,7 @@ impl TasksWorker {
         let is_queue_job = cfg.queue_only || act.task_queue.starts_with("queue:");
         if is_queue_job {
             // The class is the queue the job was claimed from, not a field the
-            // submitter can set: `queue:<host>.p2` is P2.
+            // submitter can set: `queue:<id>.p2` is P2.
             let class = act.task_queue.rsplit_once('.').map(|(_, c)| c).unwrap_or("p4");
             let class = if matches!(class, "p1" | "p2" | "p3" | "p4") { class } else { "p4" };
             if let Some(o) = act.input.as_object_mut() {
@@ -723,9 +712,7 @@ impl TasksWorker {
             return Ok(false);
         }
 
-        if let Some((reason, delay)) =
-            self.post_claim_mismatch(&act.input, &cfg.worker_id, is_queue_job)
-        {
+        if let Some((reason, delay)) = self.post_claim_mismatch(&act.input, is_queue_job) {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
