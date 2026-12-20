@@ -1145,6 +1145,18 @@ struct WireKeeperResp {
     MultiFailed: bool,
 }
 
+/// The text a client matches to tell a batch that was not applied from one that
+/// may have been (`quasar.ErrOutcomeUnknown`).
+pub const OUTCOME_UNKNOWN: &str = "quasar: commit outcome unknown";
+
+fn batch_failure(applied: usize, total: usize, err: &str) -> String {
+    if applied > 0 || err.contains(OUTCOME_UNKNOWN) {
+        format!("{OUTCOME_UNKNOWN}: batch applied {applied} of {total} items: {err}")
+    } else {
+        err.to_string()
+    }
+}
+
 fn keeper_err_to_zk(err: &KeeperError) -> i32 {
     match err {
         KeeperError::NoNode(_) => ZNONODE,
@@ -1157,7 +1169,7 @@ fn keeper_err_to_zk(err: &KeeperError) -> i32 {
         KeeperError::InvalidAcl(_) => ZINVALIDACL,
         KeeperError::AuthFailed(_) => ZAUTHFAILED,
         KeeperError::BadArguments(_) => ZBADARGUMENTS,
-        KeeperError::Backend(BackendError::NoLeader) => ZCONNECTIONLOSS,
+        KeeperError::Backend(BackendError::NoLeader | BackendError::OutcomeUnknown(_)) => ZCONNECTIONLOSS,
         KeeperError::Backend(_) => ZSYSTEMERROR,
     }
 }
@@ -2087,14 +2099,17 @@ async fn serve_connection<S>(
                     }
 
                     let reply = if let Some(err) = batch_err {
+                        // Items before the failure are already committed. The
+                        // reply carries their results and says so; a bare
+                        // failure would read as "nothing applied".
                         QuasarApplyResponse {
                             req_id,
                             ok: false,
-                            err,
+                            err: batch_failure(results.len(), items.len(), &err),
                             epoch: 0,
                             height: 0,
                             state_hash: [0u8; 32],
-                            results: Vec::new(),
+                            results,
                             cert: None,
                         }
                     } else {
@@ -3804,6 +3819,56 @@ pub(crate) mod tests {
     }
 
     // ── Test 5: 3-Node Quasar Cluster Quorum, Replication & Leader Failover ──
+
+    /// A batch that fails after some of its items committed must say so: the
+    /// reply carries the results of the items that were applied and marks the
+    /// failure as one the client cannot retry as a fresh write.
+    #[tokio::test]
+    async fn a_batch_that_fails_midway_reports_what_was_applied() {
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-local".into(),
+            ..Default::default()
+        };
+        let (_dir, _backend, handle) = start_local_server(cfg).await;
+        let mut c = TestQuasarClient::handshake(
+            TcpStream::connect(handle.listen_addr).await.unwrap(),
+            "cli-writer",
+        )
+        .await;
+
+        let create = serde_json::json!({
+            "kind": 2,
+            "session_id": 777,
+            "timeout_ms": 30_000,
+            "password": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],
+        })
+        .to_string()
+        .into_bytes();
+        let reply = c.apply_batch(vec![create, b"not json".to_vec()], false).await;
+        assert!(!reply.ok);
+        assert_eq!(reply.results.len(), 1, "the committed item's result is returned");
+        assert!(
+            reply.err.contains(OUTCOME_UNKNOWN),
+            "a partly applied batch is not a clean failure: {}",
+            reply.err
+        );
+
+        let nothing = c.apply_batch(vec![b"not json".to_vec()], false).await;
+        assert!(!nothing.ok);
+        assert!(nothing.results.is_empty());
+        assert!(
+            !nothing.err.contains(OUTCOME_UNKNOWN),
+            "a batch that applied nothing is a clean failure: {}",
+            nothing.err
+        );
+
+        assert_eq!(
+            keeper_err_to_zk(&KeeperError::Backend(BackendError::OutcomeUnknown(
+                "x".into()
+            ))),
+            ZCONNECTIONLOSS
+        );
+    }
 
     #[tokio::test]
     async fn three_node_quasar_quorum_and_failover() {

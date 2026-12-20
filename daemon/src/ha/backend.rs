@@ -112,7 +112,12 @@ pub enum BackendError {
     KeyExists,
     Compacted { compact_rev: i64 },
     FutureRev,
+    /// Nothing was applied anywhere; the caller may retry.
     NoLeader,
+    /// The write was sent to replicas and no quorum answer arrived: it may still
+    /// commit. The caller must treat it as neither applied nor rejected and must
+    /// not retry it as a new write.
+    OutcomeUnknown(String),
     Unsupported(String),
     Internal(String),
 }
@@ -128,6 +133,7 @@ impl fmt::Display for BackendError {
                 write!(f, "etcdserver: mvcc: required revision is a future revision")
             }
             Self::NoLeader => write!(f, "etcdserver: no leader"),
+            Self::OutcomeUnknown(m) => write!(f, "quasar: commit outcome unknown: {m}"),
             Self::Unsupported(m) => write!(f, "etcdserver: unsupported: {m}"),
             Self::Internal(m) => write!(f, "{m}"),
         }
@@ -143,6 +149,7 @@ impl BackendError {
             Self::Compacted { .. } => tonic::Status::out_of_range(self.to_string()),
             Self::FutureRev => tonic::Status::out_of_range(self.to_string()),
             Self::NoLeader => tonic::Status::unavailable(self.to_string()),
+            Self::OutcomeUnknown(_) => tonic::Status::unavailable(self.to_string()),
             Self::Unsupported(_) => tonic::Status::invalid_argument(self.to_string()),
             Self::Internal(_) => tonic::Status::internal(self.to_string()),
         }

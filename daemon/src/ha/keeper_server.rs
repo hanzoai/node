@@ -123,7 +123,7 @@ fn keeper_err_to_zk(err: &KeeperError) -> i32 {
         KeeperError::InvalidAcl(_) => ZINVALIDACL,
         KeeperError::AuthFailed(_) => ZAUTHFAILED,
         KeeperError::BadArguments(_) => ZBADARGUMENTS,
-        KeeperError::Backend(BackendError::NoLeader) => ZCONNECTIONLOSS,
+        KeeperError::Backend(BackendError::NoLeader | BackendError::OutcomeUnknown(_)) => ZCONNECTIONLOSS,
         KeeperError::Backend(_) => ZSYSTEMERROR,
     }
 }

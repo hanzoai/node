@@ -666,8 +666,15 @@ impl MvccStore {
             .map_err(|e| BackendError::Internal(format!("quasar commit join: {e}")))?
     }
 
-    pub fn install_snapshot(&self, snap: &SnapshotData) -> Result<(), BackendError> {
+    /// Replaces the whole store with `snap`. A snapshot below this store's own
+    /// height is refused and leaves the store as it was (`Ok(false)`): installing
+    /// it would erase committed entries this replica holds. The check runs under
+    /// the commit lock, so a commit that lands first is never overwritten.
+    pub fn install_snapshot(&self, snap: &SnapshotData) -> Result<bool, BackendError> {
         let _cguard = self.commit_mu.lock().unwrap();
+        if snap.current_revision < self.current_revision.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         self.wal
             .install_snapshot(snap)
             .map_err(|e| BackendError::Internal(format!("quasar zapdb install_snapshot: {e}")))?;
@@ -687,7 +694,7 @@ impl MvccStore {
         };
         drop(_cguard);
         let _ = self.notify_tx.send(cur_rev);
-        Ok(())
+        Ok(true)
     }
 
     /// Offload synchronous `zapdb_store` snapshot installation (`SyncAll`) onto
@@ -695,11 +702,16 @@ impl MvccStore {
     pub async fn install_snapshot_async(
         self: &Arc<Self>,
         snap: SnapshotData,
-    ) -> Result<(), BackendError> {
+    ) -> Result<bool, BackendError> {
         let store = Arc::clone(self);
         tokio::task::spawn_blocking(move || store.install_snapshot(&snap))
             .await
             .map_err(|e| BackendError::Internal(format!("quasar install_snapshot join: {e}")))?
+    }
+
+    /// True when every committed write is fsynced before it is acknowledged.
+    pub fn durable(&self) -> bool {
+        self.wal.sync_writes()
     }
 
     fn build_snapshot_locked(&self, inner: &StoreInner) -> SnapshotData {

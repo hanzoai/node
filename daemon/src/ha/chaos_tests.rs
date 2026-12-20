@@ -19,9 +19,11 @@
 //! - reads are linearizable: a read begun after an acknowledgement completed
 //!   never observes a smaller value (a deposed writer must not serve it);
 //! - after healing, every node converges on the same value and revision;
-//! - the persisted term never decreases across restart and rejoin.
+//! - the persisted term never decreases across restart and rejoin;
+//! - a write whose reply is lost is applied at most once and is reported as
+//!   unknown, never as retryable.
 
-use crate::ha::backend::StorageBackend;
+use crate::ha::backend::{BatchOp, StorageBackend};
 use crate::ha::cluster::{PeerInfo, QuasarBackend, QuasarConfig};
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -36,10 +38,12 @@ use tokio::time::Instant;
 const PASS: u8 = 0;
 const REJECT: u8 = 1;
 const BLACKHOLE: u8 = 2;
+const DROP_REPLY: u8 = 3;
 
 /// One directed link. Cutting it kills live connections and decides what new
-/// dials meet: an immediate close (REJECT) or silence until the dialer gives
-/// up (BLACKHOLE).
+/// dials meet: an immediate close (REJECT), silence until the dialer gives
+/// up (BLACKHOLE), or requests that arrive while every reply is swallowed
+/// (DROP_REPLY).
 struct Link {
     addr: SocketAddr,
     mode: Arc<AtomicU8>,
@@ -67,6 +71,20 @@ impl Link {
                         REJECT => return,
                         BLACKHOLE => {
                             let _ = rx.changed().await;
+                            return;
+                        }
+                        DROP_REPLY => {
+                            let Ok(outbound) = TcpStream::connect(&target).await else {
+                                return;
+                            };
+                            let (mut from_peer, mut to_peer) = outbound.into_split();
+                            let (mut from_dialer, _to_dialer) = inbound.into_split();
+                            let mut discard = tokio::io::sink();
+                            tokio::select! {
+                                _ = tokio::io::copy(&mut from_dialer, &mut to_peer) => {}
+                                _ = tokio::io::copy(&mut from_peer, &mut discard) => {}
+                                _ = rx.changed() => {}
+                            }
                             return;
                         }
                         _ => {}
@@ -474,11 +492,16 @@ async fn process_death_restart_and_rejoin_keep_acknowledged_writes() {
     let mut last_term = 0;
     for victim in [0usize, 1, 0] {
         tokio::time::sleep(Duration::from_millis(800)).await;
+        let promised = crate::ha::hardstate::load(cluster.dirs[victim].path())
+            .unwrap()
+            .map_or(0, |hs| hs.term);
         cluster.restart(victim).await;
         let t = cluster.nodes[victim].as_ref().unwrap().status().term;
-        assert!(t >= last_term.min(t), "term regressed on restart");
-        let _ = t;
-        last_term = last_term.max(cluster.nodes[2].as_ref().unwrap().status().term);
+        assert!(
+            t >= promised,
+            "node {victim} restarted at term {t}, below the {promised} it had promised"
+        );
+        last_term = last_term.max(t);
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     stop.store(true, Ordering::Release);
@@ -545,6 +568,80 @@ async fn without_a_majority_nothing_is_acknowledged() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(ok, "no recovery after the partition healed");
+    cluster.stop().await;
+}
+
+/// A follower hands a client write to the writer, the writer applies it, and the
+/// reply is lost. The follower may not send it again: an unconditional write
+/// applied twice bumps the key's version twice. The client is told the outcome
+/// is unknown, which is not the retryable "no leader".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_write_whose_reply_is_lost_is_applied_once_and_reported_unknown() {
+    let mut cluster = Cluster::new(3).await;
+    let key = "/dup/k";
+    cluster.backend(0).create(key, b"a".to_vec(), 0).await.unwrap();
+    let before = cluster.backend(0).get(key, 0, false).await.unwrap().1.unwrap();
+    assert_eq!(before.version, 1);
+
+    cluster.cut(1, 0, DROP_REPLY);
+    // Let the cut take down connections already open, so the write travels a
+    // new one.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let put = vec![BatchOp::PutOrUpdate {
+        key: key.to_string(),
+        value: b"b".to_vec(),
+        expected_rev: None,
+        lease: 0,
+    }];
+    let r = cluster.backend(1).commit_batch(put).await;
+    cluster.heal();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let after = cluster.backend(0).get(key, 0, false).await.unwrap().1.unwrap();
+    assert_eq!(after.value, b"b", "the forwarded write never reached the writer");
+    assert_eq!(
+        after.version, 2,
+        "the forwarded write was applied {} times",
+        after.version - 1
+    );
+    let err = r.expect_err("the reply never arrived, so the write cannot be acknowledged");
+    assert!(
+        err.to_string().contains("outcome unknown"),
+        "a lost reply is an unknown outcome, not a retryable failure: {err}"
+    );
+    cluster.stop().await;
+}
+
+/// The writer sends a write to its followers, they apply it, and every
+/// acknowledgement is lost. The write may still become the next leader's
+/// history, so the client is told the outcome is unknown and not that no leader
+/// was available.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_that_loses_every_acknowledgement_reports_unknown() {
+    let mut cluster = Cluster::new(3).await;
+    cluster.backend(0).create("/lost/seed", b"s".to_vec(), 0).await.unwrap();
+
+    cluster.cut(0, 1, DROP_REPLY);
+    cluster.cut(0, 2, DROP_REPLY);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let r = cluster.backend(0).create("/lost/k", b"v".to_vec(), 0).await;
+    cluster.heal();
+
+    let err = r.expect_err("no acknowledgement arrived, so the write cannot be acknowledged");
+    assert!(
+        err.to_string().contains("outcome unknown"),
+        "followers applied the write; the failure must not read as retryable: {err}"
+    );
+    let mut seen = false;
+    for _ in 0..50 {
+        if let Ok((_, Some(kv))) = cluster.backend(0).get("/lost/k", 0, false).await {
+            assert_eq!(kv.value, b"v");
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(seen, "the write the followers applied never became visible");
     cluster.stop().await;
 }
 
