@@ -768,8 +768,9 @@ async fn a_valid_certificate_cannot_speak_for_another_member() {
     assert!(!matches!(reply, Ok(Some(_))), "a spoofed append was answered: {reply:?}");
     untouched(&b, dir.path());
 
-    // So is a heartbeat claiming to be n0, and one claiming nobody.
-    for from in ["n0", ""] {
+    // So is a heartbeat claiming to be n0, one claiming nobody, and one inventing a
+    // member that is not configured.
+    for from in ["n0", "", "!evil"] {
         let hb = ZapFrame {
             msg_type: MSG_HEARTBEAT_REQ,
             flags: 0,
@@ -785,7 +786,14 @@ async fn a_valid_certificate_cannot_speak_for_another_member() {
         let reply = exchange_over(tls, &hb).await;
         assert!(!matches!(reply, Ok(Some(_))), "a spoofed heartbeat was answered: {reply:?}");
     }
-    assert!(!b.state.read().unwrap().alive.contains_key("n0"), "a spoofed heartbeat was believed");
+    {
+        let st = b.state.read().unwrap();
+        assert_eq!(
+            st.alive.keys().cloned().collect::<Vec<_>>(),
+            vec!["n2".to_string()],
+            "a spoofed heartbeat added a member"
+        );
+    }
     untouched(&b, dir.path());
 
     // The same member, speaking for itself, is answered and followed.
