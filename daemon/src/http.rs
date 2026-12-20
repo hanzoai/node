@@ -326,16 +326,16 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
         return match d.engine.resolve_inference_target(model_hint.as_deref()).await {
             Ok((port, runtime)) => {
                 let auth = runtimes::upstream_auth_header(&runtime);
+                let plan = crate::attest::plan_of(|k| header(&head.headers, k), &body);
                 let out_body = if runtime == "hanzo-engine" {
                     d.engine.normalize_body_for_active(body)
                 } else {
                     body
                 };
-                let plan = crate::attest::plan_of(|k| header(&head.headers, k));
                 let headers: Vec<_> = head
                     .headers
                     .into_iter()
-                    .filter(|(k, _)| !crate::attest::is_plan_header(k))
+                    .filter(|(k, _)| !crate::attest::is_nonce_header(k))
                     .collect();
                 let (status, tail) = proxy(c, head.method, head.target, headers, out_body, port, auth.as_deref(), origin.as_deref(), &[]).await?;
                 if status < 400 {

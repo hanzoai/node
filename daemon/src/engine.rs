@@ -2572,7 +2572,7 @@ impl Engine {
 
         // Inference / passthrough routes.
         let attests = crate::attest::lane(&req.method, &path);
-        let plan = crate::attest::plan_of(|k| req.header(k));
+        let plan = crate::attest::plan_of(|k| req.header(k), &req.body);
         let model_hint = extract_model_from_body(&req.body);
         let (port, rt) = match self.resolve_inference_target(model_hint.as_deref()).await {
             Ok(target) => target,
@@ -2590,7 +2590,7 @@ impl Engine {
             headers: req
                 .headers
                 .into_iter()
-                .filter(|(k, _)| !crate::attest::is_plan_header(k))
+                .filter(|(k, _)| !crate::attest::is_nonce_header(k))
                 .collect(),
             ..req
         };

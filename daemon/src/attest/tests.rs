@@ -133,87 +133,232 @@ fn media_input_is_refused_and_a_missing_flag_is_not_trusted() {
     assert_eq!(parse_run(&r), Err(Refusal::Unhashed));
 }
 
-/// The `prompt_hash.cases` of gen `spec/fixtures/preimage.json`: nonce, run prompt digest,
+/// The `prompt_hash.cases` of gen `spec/fixtures/preimage.json`: nonce, input ids, item, request,
 /// prompt hash (none where a digest is not 64 lowercase hex).
-const PROMPT_CASES: [(&str, &str, Option<&str>); 8] = [
+const PROMPT_CASES: [(&str, &str, &str, &str, Option<&str>); 12] = [
     (
         "78377b525757b494427f89014f97d79928f3938d14eb51e20fb5dec9834eb304",
-        "72e90b12862b50c128997e1e01ade553ad9b68d2f3dff258a6605cd69437d59f",
-        Some("9af8bb23a545b38deabc6c1dd3d6508f9d027414e63aaffe9629b1e2d638dc68"),
+        "aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889",
+        "d80e7b6510b5552b5bbfe320b544c1b366d83b948016a017964e3c0d05044885",
+        "3e6ed88b4f03618219346853a05c2cef39377a57e2fd1830520e681c80471e44",
+        Some("a77486763164a5027ea8e4ec406fee1cc64148ef853b970a2aeb74a9e96ce658"),
     ),
     (
         "e889d30b85421e8cc830d15f3b5008c1896600e9a9129e09bd301483cefe8981",
-        "72e90b12862b50c128997e1e01ade553ad9b68d2f3dff258a6605cd69437d59f",
-        Some("503f3093e2978c0923dd3aa387e6d3339aa38c34a3a8e344f8397faedb17c72d"),
+        "aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889",
+        "d80e7b6510b5552b5bbfe320b544c1b366d83b948016a017964e3c0d05044885",
+        "3e6ed88b4f03618219346853a05c2cef39377a57e2fd1830520e681c80471e44",
+        Some("0f17044a1e5df88dbe22b3c1c5385610ef27321a20a011369d66abd70506ddca"),
     ),
     (
         "78377b525757b494427f89014f97d79928f3938d14eb51e20fb5dec9834eb304",
-        "6bfd1ce7c922fc52fb68feca20591a43900eb40711747f020eca11a801e1178a",
-        Some("167a47b41a8fcf2a1160f5401eb6dd9dbd51fc8df69630fe3eae0eccf6b6b2c5"),
+        "b0af7b7be52d485eb8aae14ccdee784bf967196a5ae129c9e24c05ae88762033",
+        "d80e7b6510b5552b5bbfe320b544c1b366d83b948016a017964e3c0d05044885",
+        "3e6ed88b4f03618219346853a05c2cef39377a57e2fd1830520e681c80471e44",
+        Some("363348244543e4d932dd467b3be89b2eb42aaef7ba094d7952facb5ba784a013"),
+    ),
+    (
+        "78377b525757b494427f89014f97d79928f3938d14eb51e20fb5dec9834eb304",
+        "aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889",
+        "563fdc26ad431ede606743e1bdb3d76a27f65a81bd50ba9bde9cfe1f1b8b9426",
+        "3e6ed88b4f03618219346853a05c2cef39377a57e2fd1830520e681c80471e44",
+        Some("676fd6309e3efd8c4aee988817f249344734983e317c3229c7d21bb86f1ee137"),
+    ),
+    (
+        "78377b525757b494427f89014f97d79928f3938d14eb51e20fb5dec9834eb304",
+        "aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889",
+        "d80e7b6510b5552b5bbfe320b544c1b366d83b948016a017964e3c0d05044885",
+        "f88a646453e22bf527aa97f7c92d19a504dabd6edc7593b5ee406605d3da42d9",
+        Some("ec0d468b039bc5fc34bb89b0541fec752007cf6dcf8c4dcf08d3c834f6e09505"),
     ),
     (
         "78377B525757B494427F89014F97D79928F3938D14EB51E20FB5DEC9834EB304",
-        "72e90b12862b50c128997e1e01ade553ad9b68d2f3dff258a6605cd69437d59f",
+        "aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889",
+        "d80e7b6510b5552b5bbfe320b544c1b366d83b948016a017964e3c0d05044885",
+        "3e6ed88b4f03618219346853a05c2cef39377a57e2fd1830520e681c80471e44",
         None,
     ),
     (
         "78377b525757b494427f89014f97d79928f3938d14eb51e20fb5dec9834eb3",
-        "72e90b12862b50c128997e1e01ade553ad9b68d2f3dff258a6605cd69437d59f",
+        "aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889",
+        "d80e7b6510b5552b5bbfe320b544c1b366d83b948016a017964e3c0d05044885",
+        "3e6ed88b4f03618219346853a05c2cef39377a57e2fd1830520e681c80471e44",
         None,
     ),
     (
         "0x377b525757b494427f89014f97d79928f3938d14eb51e20fb5dec9834eb304",
-        "72e90b12862b50c128997e1e01ade553ad9b68d2f3dff258a6605cd69437d59f",
+        "aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889",
+        "d80e7b6510b5552b5bbfe320b544c1b366d83b948016a017964e3c0d05044885",
+        "3e6ed88b4f03618219346853a05c2cef39377a57e2fd1830520e681c80471e44",
         None,
     ),
-    ("78377b525757b494427f89014f97d79928f3938d14eb51e20fb5dec9834eb304", "", None),
-    ("", "72e90b12862b50c128997e1e01ade553ad9b68d2f3dff258a6605cd69437d59f", None),
+    (
+        "78377b525757b494427f89014f97d79928f3938d14eb51e20fb5dec9834eb304",
+        "",
+        "d80e7b6510b5552b5bbfe320b544c1b366d83b948016a017964e3c0d05044885",
+        "3e6ed88b4f03618219346853a05c2cef39377a57e2fd1830520e681c80471e44",
+        None,
+    ),
+    (
+        "78377b525757b494427f89014f97d79928f3938d14eb51e20fb5dec9834eb304",
+        "aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889",
+        "",
+        "3e6ed88b4f03618219346853a05c2cef39377a57e2fd1830520e681c80471e44",
+        None,
+    ),
+    (
+        "78377b525757b494427f89014f97d79928f3938d14eb51e20fb5dec9834eb304",
+        "aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889",
+        "d80e7b6510b5552b5bbfe320b544c1b366d83b948016a017964e3c0d05044885",
+        "",
+        None,
+    ),
+    (
+        "",
+        "aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889",
+        "d80e7b6510b5552b5bbfe320b544c1b366d83b948016a017964e3c0d05044885",
+        "3e6ed88b4f03618219346853a05c2cef39377a57e2fd1830520e681c80471e44",
+        None,
+    ),
+];
+/// The `request.cases` of the same file: body, `item_sha256`, `request_sha256`.
+const REQUEST_CASES: [(&str, Option<&str>, Option<&str>); 9] = [
+    (
+        r#"{"model":"zen7","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Name a prime."}],"temperature":0,"max_tokens":16}"#,
+        Some("814d88d692fa55003b05016a07056890906c6ef2254c18952a0c2d16057b6d45"),
+        Some("afd995fa2c33a455daf8cae7aefa28a1a11cf3975e57e8598aace90978b78f1e"),
+    ),
+    (
+        r#"{"model":"zen7","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Name a prime."}],"temperature":0,"max_tokens":16,"stream":true,"stream_options":{"include_usage":true},"user":"someone"}"#,
+        Some("814d88d692fa55003b05016a07056890906c6ef2254c18952a0c2d16057b6d45"),
+        Some("afd995fa2c33a455daf8cae7aefa28a1a11cf3975e57e8598aace90978b78f1e"),
+    ),
+    (
+        r#"{"model":"zen7","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Name a prime."}],"temperature":0,"max_tokens":17}"#,
+        Some("814d88d692fa55003b05016a07056890906c6ef2254c18952a0c2d16057b6d45"),
+        Some("58eee0bb3e4dcd528fee4db0c7b0d9a762de181ecf6b0f985334274658b01e1b"),
+    ),
+    (
+        r#"{"model":"zen7","messages":[{"role":"system","content":"Be terse."},{"role":"user","content":"Name a prime."}],"temperature":0,"max_tokens":16}"#,
+        Some("814d88d692fa55003b05016a07056890906c6ef2254c18952a0c2d16057b6d45"),
+        Some("d601537016a81e64e6c7c6d7201286bd39ecdcfa8e4794664217e6190e7c3756"),
+    ),
+    (
+        r#"{"model":"zen7","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Name a prime!"}],"temperature":0,"max_tokens":16}"#,
+        Some("26b64da9728828638a0b7d916f6bdcf8f982ff4f773a1ea5470388e33f12e362"),
+        Some("afd995fa2c33a455daf8cae7aefa28a1a11cf3975e57e8598aace90978b78f1e"),
+    ),
+    (
+        r#"{"model":"zen7","messages":[{"role":"user","content":[{"type":"text","text":"caf\u00e9 \"quoted\"\n"}]}],"seed":7}"#,
+        Some("5f365e5d3dcc2a9bfc05d4349f5457538d1aaf53077576f139575c4bd5e9fd7a"),
+        Some("04286905bb5a59f16205985a044bd45f151bfaafe66bcf1e2e7a76c07010bea0"),
+    ),
+    (
+        r#"{"model":"zen7","messages":[{"role":"user","content":"caf\u00e9 \"quoted\"\n\u0001"}],"seed":7}"#,
+        Some("753f89b2637ab02adaedb8200ca381d1b10a8151dee99a93b481640dc824a9b4"),
+        Some("04286905bb5a59f16205985a044bd45f151bfaafe66bcf1e2e7a76c07010bea0"),
+    ),
+    (
+        r#"{"model":"zen7","messages":[]}"#,
+        None,
+        None,
+    ),
+    (
+        r#"{"model":"zen7"}"#,
+        None,
+        None,
+    ),
 ];
 const NONCE: &str = PROMPT_CASES[0].0;
-/// The engine digest of case 0: the ids `[1, 2, 3]`.
-const PROMPT_DIGEST: &str = PROMPT_CASES[0].1;
+/// The engine's `input_ids_sha256` of the end-to-end run: the digest of the ids `[1, 2, 3]`.
+const IDS: &str = PROMPT_CASES[0].1;
+/// The first request case: item `814d88d6...`, request `afd995fa...`.
+const BODY: &str = REQUEST_CASES[0].0;
+/// `SHA-256("hanzo/attest/prompt/v1" || 0x00 || NONCE || IDS || item || request)` of `BODY`,
+/// computed outside this crate.
+const BODY_PROMPT_HASH: &str = "c55b874bbf709986ca389332515ca5482a698e885644491148cbe3f9d4f4dc5f";
+
+fn hex_of(h: Option<Hash>) -> Option<String> {
+    h.map(hex::encode)
+}
 
 #[test]
 fn the_prompt_hash_is_the_one_gen_defines() {
-    for (nonce, run_prompt, want) in PROMPT_CASES {
-        let got = digest(nonce).ok().zip(digest(run_prompt).ok()).map(|(n, r)| hex::encode(prompt_hash(&n, &r)));
-        assert_eq!(got.as_deref(), want, "{nonce} {run_prompt}");
-    }
-}
-
-fn plan_headers<'a>(
-    item: Option<&'a str>,
-    config: Option<&'a str>,
-    nonce: Option<&'a str>,
-) -> impl Fn(&str) -> Option<&'a str> {
-    move |k| match k {
-        ITEM_HEADER => item,
-        CONFIG_HEADER => config,
-        NONCE_HEADER => nonce,
-        _ => None,
+    for (nonce, ids, item, request, want) in PROMPT_CASES {
+        let [n, i, it, r] = [nonce, ids, item, request].map(|d| digest(d).ok());
+        let got = n.zip(i).zip(it).zip(r).map(|(((n, i), it), r)| hex::encode(prompt_hash(&n, &i, &it, &r)));
+        assert_eq!(got.as_deref(), want, "{nonce} {ids} {item} {request}");
     }
 }
 
 #[test]
-fn a_plan_is_the_headers_that_are_digests_and_nothing_else_enters_the_hash() {
-    assert_eq!(plan_of(|_| None), Ok(Plan::default()));
-    let p = plan_of(plan_headers(None, None, Some(&format!(" {NONCE} ")))).unwrap();
-    assert_eq!(p.nonce, Some(digest(NONCE).unwrap()));
-    assert_eq!((p.item, p.config), (None, None));
+fn the_request_digests_are_the_ones_gen_defines() {
+    for (body, item, request) in REQUEST_CASES {
+        let (got_item, got_request) = request_digests(body.as_bytes()).unzip();
+        assert_eq!((hex_of(got_item).as_deref(), hex_of(got_request).as_deref()), (item, request), "{body}");
+    }
+    assert_eq!(request_digests(b"not json"), None);
+    assert_eq!(request_digests(b"[]"), None);
+    assert_eq!(request_digests(br#"{"model":"zen7","prompt":"x"}"#), None, "a completion has no message");
+}
+
+fn headers<'a>(pairs: Vec<(&'static str, &'a str)>) -> impl Fn(&str) -> Option<&'a str> {
+    move |k| pairs.iter().find(|(name, _)| *name == k).map(|(_, v)| *v)
+}
+
+fn with_nonce(nonce: &str) -> Result<Plan, Refusal> {
+    plan_of(headers(vec![(NONCE_HEADER, nonce)]), BODY.as_bytes())
+}
+
+#[test]
+fn a_plan_is_the_nonce_header_and_the_digests_of_the_body() {
+    let none = plan_of(|_| None, BODY.as_bytes()).unwrap();
+    assert_eq!(none.nonce, None);
+    assert_eq!(hex_of(none.item).as_deref(), REQUEST_CASES[0].1);
+    assert_eq!(hex_of(none.request).as_deref(), REQUEST_CASES[0].2);
+
+    let planned = with_nonce(&format!(" {NONCE} ")).unwrap();
+    assert_eq!(planned, Plan { nonce: Some(digest(NONCE).unwrap()), ..none });
+
+    let no_message = plan_of(headers(vec![(NONCE_HEADER, NONCE)]), br#"{"model":"zen7","prompt":"x"}"#).unwrap();
+    assert_eq!((no_message.item, no_message.request), (None, None));
+    assert!(no_message.nonce.is_some());
+
     let bad = ["".to_string(), "abc".to_string(), NONCE.to_uppercase(), format!("0x{}", &NONCE[2..])];
     for bad in &bad {
-        for h in [ITEM_HEADER, CONFIG_HEADER, NONCE_HEADER] {
-            let only = |k: &str| (k == h).then_some(bad.as_str());
-            assert!(matches!(plan_of(only), Err(Refusal::Malformed(_))), "{h} {bad}");
-        }
+        assert!(matches!(with_nonce(bad), Err(Refusal::Malformed(_))), "{bad}");
     }
 }
 
 #[test]
-fn the_nonce_and_the_ids_each_make_a_different_prompt() {
-    let (n, r) = (digest(NONCE).unwrap(), digest(PROMPT_DIGEST).unwrap());
-    assert_ne!(prompt_hash(&n, &r), prompt_hash(&[1u8; 32], &r));
-    assert_ne!(prompt_hash(&n, &r), prompt_hash(&n, &[2u8; 32]));
+fn a_caller_cannot_send_the_digests_that_enter_the_hash() {
+    let forged = hex32(0xee);
+    let claims = vec![
+        (NONCE_HEADER, NONCE),
+        ("x-hanzo-item-input-sha256", forged.as_str()),
+        ("x-hanzo-request-sha256", forged.as_str()),
+        ("x-hanzo-config-hash", forged.as_str()),
+        ("x-hanzo-input-ids-sha256", forged.as_str()),
+    ];
+    assert_eq!(plan_of(headers(claims), BODY.as_bytes()), with_nonce(NONCE));
+}
+
+#[test]
+fn a_request_that_is_not_the_planned_one_hashes_to_another_prompt() {
+    let hash = |body: &str| {
+        let p = plan_of(headers(vec![(NONCE_HEADER, NONCE)]), body.as_bytes()).unwrap();
+        prompt_hash(&p.nonce.unwrap(), &digest(IDS).unwrap(), &p.item.unwrap(), &p.request.unwrap())
+    };
+    let planned = hash(BODY);
+    assert_eq!(hex::encode(planned), BODY_PROMPT_HASH);
+    assert_eq!(planned, hash(REQUEST_CASES[1].0), "stream, stream_options and user are not the question");
+    for other in [2, 3, 4] {
+        assert_ne!(planned, hash(REQUEST_CASES[other].0), "case {other}: sampling, system prompt, last message");
+    }
+    let p = plan_of(headers(vec![(NONCE_HEADER, NONCE)]), BODY.as_bytes()).unwrap();
+    let (n, i, it, r) = (p.nonce.unwrap(), digest(IDS).unwrap(), p.item.unwrap(), p.request.unwrap());
+    assert_ne!(planned, prompt_hash(&[1u8; 32], &i, &it, &r), "the nonce");
+    assert_ne!(planned, prompt_hash(&n, &[1u8; 32], &it, &r), "the ids the engine read");
 }
 
 #[test]
@@ -300,19 +445,15 @@ fn ledger_lines(path: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
-/// A run whose prompt digest is the engine digest of gen's case 0.
+/// A run whose input digest is `IDS`.
 fn run_of_case() -> Value {
     let mut r = run_json(1, 2);
-    r["input_ids_sha256"] = json!(PROMPT_DIGEST);
+    r["input_ids_sha256"] = json!(IDS);
     r
 }
 
 fn reply(run: &Value) -> Vec<u8> {
     json!({"choices": [{"message": {"content": "secret answer"}}], "timings": {"run": run}}).to_string().into_bytes()
-}
-
-fn with_nonce(nonce: &str) -> Result<Plan, Refusal> {
-    plan_of(plan_headers(None, None, Some(nonce)))
 }
 
 fn origin(port: u16) -> Origin<'static> {
@@ -339,8 +480,10 @@ async fn a_generation_is_recorded_with_hashes_and_no_text() {
     assert_eq!((e["git_rev"].as_str(), e["git_dirty"].as_bool()), (Some("54067edc0"), Some(false)));
     assert_eq!(e["record"], hex::encode(id));
     assert_eq!(e["nonce"], NONCE);
-    assert_eq!(e["prompt_hash"], PROMPT_CASES[0].2.unwrap(), "the spec's hash, from the engine's digest");
-    assert_eq!(e["input_ids_sha256"], PROMPT_DIGEST);
+    assert_eq!(e["prompt_hash"], BODY_PROMPT_HASH, "four digests: the nonce, the engine's ids, hanzod's item and request");
+    assert_eq!(e["item_sha256"], REQUEST_CASES[0].1.unwrap());
+    assert_eq!(e["request_sha256"], REQUEST_CASES[0].2.unwrap());
+    assert_eq!(e["input_ids_sha256"], IDS);
     assert_eq!(e["output_ids_sha256"], hex32(2));
     assert_eq!(e["sampling_sha256"], hex32(7));
     assert!(e["config_hash"].is_string());
@@ -370,35 +513,27 @@ async fn a_generation_without_a_nonce_is_recorded_with_no_prompt_hash() {
 }
 
 #[tokio::test]
-async fn a_forged_item_or_config_header_is_refused_and_a_true_one_is_not() {
+async fn a_nonce_on_a_request_with_no_message_is_refused_and_spends_nothing() {
     let port = engine_serving(identity().to_string()).await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("attest");
     let a = Attestor::new(path.clone());
     let body = reply(&run_of_case());
-    let forged = hex32(0xee);
-    let true_config = hex::encode(config_hash(
-        &measure(&identity()).unwrap(),
-        &parse_run(&run_of_case()).unwrap(),
-    ));
+    let completion = br#"{"model":"zen7","prompt":"x"}"#;
 
-    for (item, config, field) in [
-        (Some(forged.as_str()), None, "item_input_sha256"),
-        (None, Some(forged.as_str()), "config_hash"),
-        (Some(PROMPT_DIGEST), Some(forged.as_str()), "config_hash"),
-        (Some(forged.as_str()), Some(true_config.as_str()), "item_input_sha256"),
-    ] {
-        let plan = plan_of(plan_headers(item, config, Some(NONCE)));
-        assert_eq!(a.record(&origin(port), &plan, &body).await, Err(Refusal::Mismatch(field.into())));
-    }
+    let planned = plan_of(headers(vec![(NONCE_HEADER, NONCE)]), completion);
+    assert!(matches!(a.record(&origin(port), &planned, &body).await, Err(Refusal::Malformed(_))));
+    // No nonce, no message: recorded, with no digests to bind.
+    let unplanned = plan_of(|_| None, completion);
+    assert!(a.record(&origin(port), &unplanned, &body).await.is_ok());
+    // The nonce was not spent by the refusal: the request it was planned for takes it.
+    assert!(a.record(&origin(port), &with_nonce(NONCE), &body).await.is_ok());
+
     let lines = ledger_lines(&path);
-    assert_eq!(lines.len(), 4);
-    assert!(lines.iter().all(|l| l["recorded"] == false && l["reason"].as_str().unwrap().starts_with("mismatch: ")));
-    assert!(lines.iter().all(|l| l.get("record").is_none() && l.get("nonce").is_none()));
-
-    // What was refused spent no nonce: the true claims, same nonce, record.
-    let plan = plan_of(plan_headers(Some(PROMPT_DIGEST), Some(true_config.as_str()), Some(NONCE)));
-    assert!(a.record(&origin(port), &plan, &body).await.is_ok());
+    assert_eq!(lines[0]["recorded"], false);
+    assert!(lines[0].get("nonce").is_none());
+    assert!(lines[1]["item_sha256"].is_null() && lines[1]["request_sha256"].is_null() && lines[1]["prompt_hash"].is_null());
+    assert_eq!(lines[2]["nonce"], NONCE);
 }
 
 #[tokio::test]
