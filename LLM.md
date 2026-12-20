@@ -142,9 +142,11 @@ device id the cloud registry issued it when it linked (`dev_` + 32 hex, kept as 
 `hanzod.json`), never by what it is called: names are display only. The embedded worker serves
 `queue:<id>`, `queue:any`, `gpu:<id>`, `hanzod:<id>`, `gpu-jobs`; `hanzod worker` is the same
 `TasksWorker` in queue-only mode and serves only `queue:<id>` and `queue:any` (P1-P4), so the two
-never contend. A host that is not linked serves the shared lanes only. A claim is made under the
-device id (its name until the host is linked), which is how cloud holds a machine under an exclusive
-reservation off the shared lanes. Submit with
+never contend. A host that is not linked serves the shared lanes only. A linked host claims under its
+device id alone, never its worker id, which is how cloud holds a machine under an exclusive
+reservation off the shared lanes; cloud refuses any other identity from an owner who has a linked
+machine. A host that is not linked claims under its worker id. A grant ending in `*` never reaches a
+shared lane (`gpu-jobs*`, `queue:any.*`): a lane is granted by its exact name. Submit with
 `hanzod queue submit --target dev_... --class p1 --backend NVFP4
 --cpus N --memory-gb N --disk-gb N --timeout S -- CMD`; `hanzod queue ls|get|cancel`; `hanzod admit` exits 1
 when a caller must wait. A queue job must declare an integer `memory_gb`. NVFP4 is advertised only
