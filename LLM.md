@@ -363,15 +363,16 @@ carries the Corona lane; hanzod verifies no A-chain envelope and needs neither.
 
 ## `runtime_class` (jobs that must not touch the host)
 
-`daemon/src/tasks_worker/claim.rs` (`microvm_class`). Cloud stamps `runtime_class: "kvm"` on every fleet job it
-dispatches. A job that declares it runs a command (`hanzod.run`, `research.bench`, `research.tick`, `fn.run`) in
-`hanzo-vm` and nowhere else, whoever sent it (owner, trusted submitter, grantee or another person) and on any lane:
-`job_sandbox` is `hanzo-vm`, `owner_host` is off. A machine with no `hanzo-vm` fails the job
-`RuntimeUnavailable`; it never falls back to the host or to runc. Any other declaration is `InvalidConfig`:
-another string, another JSON type, `null`, or the key spelled with another case (`Runtime_Class`, a long s), which a
-reader that folds case reads as the same key. A coding turn, bot, team task or eval has no VM, so it fails
-`InvalidConfig` when it declares the class. A job that declares none keeps its lane's policy (the owner's own CLI
-dispatch). The run record's `sandbox` is where it ran (`hanzo-vm`) and is the job's result field.
+`daemon/src/tasks_worker/claim.rs` (`microvm_class`, `in_microvm`). A command (`hanzod.run`, `research.bench`,
+`research.tick`, `fn.run`) runs in `hanzo-vm` and nowhere else, whoever sent it (owner, trusted submitter, grantee or
+another person) and on any lane: `job_sandbox` is `hanzo-vm`, `owner_host` is off. It need not declare a class: cloud's
+science dispatch stamps `runtime_class: "kvm"`, other submitters and rows written around the gate do not, and absent is
+`kvm`. A machine with no `hanzo-vm` fails the job `RuntimeUnavailable`; it never falls back to the host or to runc. Any
+other declaration is `InvalidConfig`: another string, another JSON type, `null`, or the key spelled with another case
+(`Runtime_Class`, a long s), which a reader that folds case reads as the same key. A coding turn, bot, team task or eval
+has no VM, so it fails `InvalidConfig` when it declares the class and keeps its lane's policy when it declares none.
+The run record's `sandbox` is where it ran (`hanzo-vm`) and is the job's result field. A GPU job runs in the VM, which
+has no host GPU.
 
 ## `eval.run` (sealed evals)
 

@@ -288,7 +288,25 @@ fn build_test_worker(
     dir: &std::path::Path,
     api: &str,
 ) -> (Arc<TasksWorker>, Arc<Research>, Arc<Notify>) {
-    build_worker(dir, api, None)
+    build_worker(dir, api, Some(guest(dir)))
+}
+
+/// A `hanzo-vm` that runs the command it is given as the guest would, in a shell: a test
+/// that asks for a command's effects gets them, and the machine's real runtime is not
+/// booted. On a machine with none, a command has nowhere to run.
+#[cfg(unix)]
+fn guest(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("guest-vm");
+    // run -- /bin/sh -c <setup> hanzo-research <command>
+    std::fs::write(&bin, "#!/bin/sh\nshift 6\nexec /bin/sh -c \"$1\"\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Some(bin)
+}
+
+#[cfg(not(unix))]
+fn guest(_: &std::path::Path) -> Option<std::path::PathBuf> {
+    None
 }
 
 /// `vm` says what microVM runtime the machine has: `None` is whatever the host has,
@@ -1110,7 +1128,7 @@ async fn queue_only_worker_files_nothing_and_keeps_the_run_context_local() {
     assert_eq!(kept.hypothesis_id.as_deref(), Some("hyp-3"));
     assert_eq!(kept.benchmark, "zen7-eval");
     assert_ne!(kept.workspace, "/tmp/must-be-ignored");
-    assert_eq!(kept.sandbox, "workspace");
+    assert_eq!(kept.sandbox, "hanzo-vm");
     let record = serde_json::to_value(&kept).unwrap();
     assert!(record.get("measures").is_none() && record.get("cloud_synced").is_none(), "{record}");
 
@@ -1255,12 +1273,10 @@ fn another_persons_job_runs_after_an_opt_in_only_inside_the_vm() {
     for ty in ["coding.run", "gen.run", "bot.run", "team.task", "unheard.of"] {
         assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, theirs, owner, &[], &[], true, now), Some("foreign_job_needs_vm"), "{ty}");
     }
-    // A queue job runs where the operator put it: the host, unless a CPU job asked for the VM.
-    assert_eq!(foreign_refusal("hanzod.run", "queue:dgx.p1", &job, true, theirs, owner, &[], &[], true, now), Some("foreign_job_needs_vm"));
-    let gpu = json!({"command": "true", "gpu_count": 1, "sandbox": "hanzo-vm"});
-    assert_eq!(foreign_refusal("hanzod.run", "queue:dgx.p1", &gpu, true, theirs, owner, &[], &[], true, now), Some("foreign_job_needs_vm"));
-    let cpu = json!({"command": "true", "gpu_count": 0, "sandbox": "hanzo-vm"});
-    assert_eq!(foreign_refusal("hanzod.run", "queue:dgx.p1", &cpu, true, theirs, owner, &[], &[], true, now), None);
+    // A queue job's command runs in the VM too, GPU or not, whatever sandbox it named.
+    for queued in [&job, &json!({"command": "true", "gpu_count": 1, "sandbox": "hanzo-vm"}), &json!({"command": "true", "gpu_count": 0, "sandbox": "hanzo-vm"})] {
+        assert_eq!(foreign_refusal("hanzod.run", "queue:dgx.p1", queued, true, theirs, owner, &[], &[], true, now), None);
+    }
 }
 
 #[test]
@@ -1272,23 +1288,22 @@ fn nobody_but_the_owner_picks_a_folder_or_a_sandbox() {
     assert_eq!(chosen_workspace(&json!({"dir": "/srv"}), true).as_deref(), Some("/srv"));
     assert_eq!(chosen_workspace(&json!({"dir": "/srv"}), false), None);
 
-    // Off a queue, another person's job runs in the VM whatever it asks for.
-    for asked in [json!({}), asks.clone(), json!({"sandbox": "hanzo-vm"}), json!({"sandbox": "host"})] {
-        assert_eq!(job_sandbox(&asked, false, false, false).as_deref(), Some("hanzo-vm"));
+    // A command runs in the VM whoever sent it, on a queue or off it, whatever it asks for.
+    for ty in ["hanzod.run", "research.bench", "research.tick", "fn.run"] {
+        for asked in [json!({}), asks.clone(), json!({"sandbox": "hanzo-vm"}), json!({"sandbox": "host"}), json!({"gpu_count": 1})] {
+            for (queued, by_owner, owner_host) in [(false, false, false), (false, true, false), (false, true, true), (true, false, false), (true, true, false)] {
+                assert_eq!(job_sandbox(ty, &asked, queued, by_owner, owner_host).as_deref(), Some("hanzo-vm"), "{ty} {asked}");
+            }
+        }
     }
-    // The owner's own job keeps their choice, and runs on the host when theirs to run.
-    assert_eq!(job_sandbox(&json!({}), false, true, false), None);
-    assert_eq!(job_sandbox(&asks, false, true, true).as_deref(), Some("workspace"));
-    assert_eq!(
-        job_sandbox(&json!({"sandbox": "hanzo-vm"}), false, true, true).as_deref(),
-        Some("hanzo-vm")
-    );
-    // A queue job's sandbox is the operator's: the host, or a CPU VM it asked for.
-    assert_eq!(job_sandbox(&asks, true, false, false).as_deref(), Some("workspace"));
-    assert_eq!(
-        job_sandbox(&json!({"gpu_count": 0, "sandbox": "hanzo-vm"}), true, false, false).as_deref(),
-        Some("hanzo-vm")
-    );
+    // What is not a command keeps its lane's policy. Off a queue, another person's job runs in
+    // the VM whatever it asks for; the owner's keeps their choice; a queue job's is the operator's.
+    for asked in [json!({}), asks.clone(), json!({"sandbox": "hanzo-vm"}), json!({"sandbox": "host"})] {
+        assert_eq!(job_sandbox("coding.run", &asked, false, false, false).as_deref(), Some("hanzo-vm"));
+    }
+    assert_eq!(job_sandbox("coding.run", &json!({}), false, true, false), None);
+    assert_eq!(job_sandbox("coding.run", &asks, false, true, true).as_deref(), Some("workspace"));
+    assert_eq!(job_sandbox("coding.run", &asks, true, false, false).as_deref(), Some("workspace"));
 }
 
 #[tokio::test]
@@ -1867,7 +1882,7 @@ async fn trusted_grants_end_to_end_scoped_gpu_execution_and_live_revocation() {
     assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
     assert_eq!(srv.releases.load(Ordering::SeqCst), 0);
     let run = research.get_run("task_grant-gpu-dgx").unwrap().unwrap();
-    assert_eq!(run.sandbox, "workspace");
+    assert_eq!(run.sandbox, "hanzo-vm");
     assert_ne!(run.workspace, "/tmp/must-be-ignored-for-grantee");
 
     // 3. Out-of-scope queue (gpu-jobs), out-of-scope act_type (coding.run), and unvouched spoof are refused.
@@ -2474,7 +2489,7 @@ fn a_declared_class_puts_every_job_in_the_vm_on_every_lane() {
                 (true, true, true),
             ] {
                 assert_eq!(
-                    job_sandbox(&input, queued, by_owner, owner_host).as_deref(),
+                    job_sandbox("hanzod.run", &input, queued, by_owner, owner_host).as_deref(),
                     Some("hanzo-vm"),
                     "{input} queued={queued} by_owner={by_owner} owner_host={owner_host}"
                 );
@@ -2533,25 +2548,78 @@ async fn a_kvm_job_that_is_not_a_command_is_refused_before_anything_of_it_runs()
     }
 }
 
+#[test]
+fn a_command_is_in_the_vm_declared_or_not_and_nothing_else_is() {
+    use super::claim::in_microvm;
+    for ty in ["hanzod.run", "research.bench", "research.tick", "fn.run"] {
+        assert_eq!(in_microvm(ty, &json!({"command": "true"})), Ok(true), "{ty}: no class");
+        assert_eq!(in_microvm(ty, &json!({"command": "true", "runtime_class": "kvm"})), Ok(true), "{ty}: kvm");
+        assert_eq!(in_microvm(ty, &Value::Null), Ok(true), "{ty}: no input");
+        assert_eq!(in_microvm(ty, &json!("a string")), Ok(true), "{ty}: not an object");
+        assert!(in_microvm(ty, &json!({"runtime_class": "runc"})).is_err(), "{ty}: runc");
+    }
+    assert_eq!(in_microvm("echo", &json!({})), Ok(false));
+    assert_eq!(in_microvm("echo", &json!({"runtime_class": "kvm"})), Ok(false));
+    for ty in ["coding.run", "gen.run", "bot.run", "team.task", "eval.run"] {
+        assert_eq!(in_microvm(ty, &json!({})), Ok(false), "{ty}: no class");
+        assert!(in_microvm(ty, &json!({"runtime_class": "kvm"})).is_err(), "{ty}: kvm");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
-async fn a_job_with_no_class_keeps_the_owners_host_run() {
-    // The class is what moves a job off the host; a job that declares none (the owner's
-    // own dispatch from the CLI) runs as it always did.
-    let srv = MockTasksServer::start();
-    let dir = tempfile::tempdir().unwrap();
-    let (vm, seen) = fake_vm(dir.path());
-    let (worker, _, _) = build_worker(dir.path(), &srv.addr, Some(Some(vm)));
-    let marker = dir.path().join("owners-own-run");
-    srv.queued.lock().unwrap().push(declared_job(
-        "no-class",
-        "research.bench",
-        "gpu-jobs",
-        json!({"benchmark": "b", "command": format!("touch '{}'", marker.display())}),
-        None,
-    ));
-    worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap();
-    assert!(marker.exists());
-    assert!(!seen.exists());
-    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+async fn a_command_with_no_class_runs_in_the_vm_for_every_sender_on_every_lane() {
+    for (who, vouched) in senders() {
+        for ty in ["research.bench", "fn.run", "research.tick"] {
+            let srv = MockTasksServer::start();
+            let dir = tempfile::tempdir().unwrap();
+            let (vm, seen) = fake_vm(dir.path());
+            let (worker, research, _) = build_worker(dir.path(), &srv.addr, Some(Some(vm)));
+            admit_senders(&worker);
+            let marker = dir.path().join("ran-on-the-host");
+            let command = format!("touch '{}'", marker.display());
+            let input = json!({"benchmark": "b", "command": command});
+            srv.queued.lock().unwrap().push(declared_job("no-class", ty, "gpu-jobs", input, vouched));
+            worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap();
+            assert!(!marker.exists(), "{who} {ty}: a command with no class ran on the host");
+            assert_eq!(srv.completes.load(Ordering::SeqCst), 1, "{who} {ty}: {:?}", srv.failure_causes.lock().unwrap());
+            assert!(std::fs::read_to_string(&seen).unwrap().contains(&command), "{who} {ty}: the microVM was not asked");
+            assert_eq!(research.list_runs().unwrap()[0].sandbox, "hanzo-vm", "{who} {ty}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_with_no_class_on_a_machine_with_no_microvm_fails_typed_and_never_runs_on_the_host() {
+    for (who, vouched) in senders() {
+        for (queue, queue_only) in [("gpu-jobs", false), (P3, true)] {
+            // The grantee's grant is for `gpu-jobs`: another lane is not theirs to run.
+            if queue_only && who == "grantee" {
+                continue;
+            }
+            let srv = MockTasksServer::start();
+            let dir = tempfile::tempdir().unwrap();
+            let (worker, _, _) = build_worker(dir.path(), &srv.addr, Some(None));
+            admit_senders(&worker);
+            if queue_only {
+                worker.queue_only();
+                worker.cfg.lock().unwrap().min_free_memory_gb = 0;
+            }
+            let marker = dir.path().join("ran-on-the-host");
+            let command = format!("touch '{}'", marker.display());
+            let (ty, input) = if queue_only {
+                ("hanzod.run", json!({"memory_gb": 0, "command": command}))
+            } else {
+                ("research.bench", json!({"benchmark": "b", "command": command}))
+            };
+            srv.queued.lock().unwrap().push(declared_job("no-class-no-vm", ty, queue, input, vouched));
+            worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap();
+            assert!(!marker.exists(), "{who} {queue}: a command with no class ran on the host");
+            assert_eq!(srv.completes.load(Ordering::SeqCst), 0, "{who} {queue}");
+            assert_eq!(srv.fails.load(Ordering::SeqCst), 1, "{who} {queue}");
+            let causes = srv.failure_causes.lock().unwrap();
+            assert!(causes[0].contains("RuntimeUnavailable"), "{who} {queue}: {}", causes[0]);
+        }
+    }
 }

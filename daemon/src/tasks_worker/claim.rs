@@ -192,7 +192,7 @@ pub(super) fn foreign_refusal(
     if !accept_others {
         return Some("submitter_not_owner");
     }
-    let sandboxed = job_sandbox(input, queued, false, false).as_deref() == Some("hanzo-vm");
+    let sandboxed = job_sandbox(act_type, input, queued, false, false).as_deref() == Some("hanzo-vm");
     if COMMANDS.contains(&act_type) && sandboxed {
         None
     } else {
@@ -226,11 +226,10 @@ fn folded(key: &str) -> String {
         .collect()
 }
 
-/// Whether the job declares the microVM class: `runtime_class` is exactly `"kvm"`. Cloud
-/// stamps it on every fleet job and a submitter cannot unset it. A job that declares
-/// anything else (another string, another type, or the key spelled with another case,
-/// which a reader that folds would take for this one) is `Err`: it is refused, never
-/// read as no class.
+/// Whether the job declares the microVM class: `runtime_class` is exactly `"kvm"`. A job
+/// that declares anything else (another string, another type, or the key spelled with
+/// another case, which a reader that folds would take for this one) is `Err`: it is
+/// refused, never read as no class.
 pub(super) fn microvm_class(input: &Value) -> Result<bool, String> {
     let refused = || "InvalidConfig: runtime_class must be exactly \"kvm\"".to_string();
     let Some(fields) = input.as_object() else {
@@ -246,19 +245,34 @@ pub(super) fn microvm_class(input: &Value) -> Result<bool, String> {
     }
 }
 
-/// The sandbox a job runs in. A job that declares a runtime class runs in the VM,
-/// whoever sent it and whatever else it asks for; the host is never its sandbox. A
+/// Whether the job runs in the microVM. A job that runs a command always does: it declares
+/// `runtime_class: "kvm"` or declares nothing, and nothing is `kvm` too, because cloud's gate
+/// does not stamp every job and a row can reach the engine without passing it. A job that is
+/// not a command (a coding turn, a bot, a team task, an eval) has no VM to run in and
+/// declares no class.
+pub(super) fn in_microvm(act_type: &str, input: &Value) -> Result<bool, String> {
+    let declared = microvm_class(input)?;
+    let command = COMMANDS.contains(&act_type);
+    if declared && !command && act_type != "echo" {
+        return Err(format!("InvalidConfig: runtime_class kvm runs commands in the microVM, not {act_type}"));
+    }
+    Ok(command)
+}
+
+/// The sandbox a job runs in. A command runs in the VM, whoever sent it and whatever else it
+/// asks for; the host is never its sandbox. A
 /// queue job's is the operator's, except that an explicit CPU VM request is kept (see
 /// `execution_sandbox`). Off a queue it is the owner's own choice for the owner's own
 /// job, and the VM for anyone else's: what another person writes in `sandbox` never
 /// moves their command onto the host.
 pub(super) fn job_sandbox(
+    act_type: &str,
     input: &Value,
     queued: bool,
     by_owner: bool,
     owner_host: bool,
 ) -> Option<String> {
-    if microvm_class(input) != Ok(false) {
+    if in_microvm(act_type, input) != Ok(false) {
         return Some("hanzo-vm".to_string());
     }
     if owner_host && input.get("sandbox").and_then(Value::as_str) != Some("hanzo-vm") {
@@ -1176,12 +1190,8 @@ impl TasksWorker {
         by_owner: bool,
         by_grant: bool,
     ) -> Result<Value, String> {
-        // A job that declares the microVM class runs a command in it or does not run: a
-        // coding turn, a bot, a team task or an eval has no VM to run in.
-        let microvm = microvm_class(input)?;
-        if microvm && act_type != "echo" && !COMMANDS.contains(&act_type) {
-            return Err(format!("InvalidConfig: runtime_class kvm runs commands in the microVM, not {act_type}"));
-        }
+        // A command runs in the microVM or does not run, class declared or not.
+        let microvm = in_microvm(act_type, input)?;
         if is_queue_job {
             // A queue job runs a command and nothing else: no model-driven coding
             // turns, bot or team tasks, and no submitter-chosen workspace.
@@ -1369,7 +1379,7 @@ impl TasksWorker {
                     // job (while preserving explicit CPU VM isolation). The machine
                     // owner's own (or scoped-grant-authorized) non-queue jobs may run
                     // on the host unless they explicitly request hanzo-vm isolation.
-                    sandbox: job_sandbox(input, is_queue_job, host_authorized, owner_host),
+                    sandbox: job_sandbox(act_type, input, is_queue_job, host_authorized, owner_host),
                     owner_host,
                 };
                 let run = self

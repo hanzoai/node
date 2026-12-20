@@ -226,7 +226,8 @@ pub struct WorkerConfig {
     pub force_busy_reason: Option<String>,
     /// Run a claimed job on this host when cloud stamped it as submitted by the
     /// person this machine is signed in as (`_submitter` == the vault's `sub`).
-    /// Anyone else's job keeps the isolated runtime. `tasks_worker.owner_runs`
+    /// Anyone else's job keeps the isolated runtime. A command never runs on the host
+    /// (`runtime_class`), so this decides nothing for one. `tasks_worker.owner_runs`
     /// in `hanzod.json`; on unless set to false.
     #[serde(default = "default_true")]
     pub owner_runs: bool,
