@@ -262,12 +262,31 @@ A member acknowledges nothing it has not first made durable.
 - **A term heard is a hint, a term followed is a promise.** Heartbeat and reply terms raise the in-memory
   term (`learn_locked`) and are not written. A peer term more than `MAX_TERM_STEP` above the member's own
   is neither followed, learned nor counted toward the next claim.
+- **A record never outranks its frame.** An append, a pushed snapshot, a certified commit, a BFT vote request
+  and a pulled log are refused when any record carries a term above the frame's own (catch-up batches carry
+  earlier terms, never later ones). `MvccStore` refuses any record or snapshot above `MAX_TERM`, and a log
+  that already holds one starts the member at the highest in-range term it holds, not at the ceiling.
+  `hardstate::load` treats a state file above `MAX_TERM` as damaged. `next_term` saturates; `claim_term`
+  refuses what it returns when it is past the ceiling.
+- **Only configured members are heard.** Heartbeats, heartbeat answers, append and vote writers and commit
+  writers must name a member of `peers` other than this node; anything else is dropped before it changes
+  liveness, the writer, a term or the log. A member's address is the configured one, never the frame's. The
+  forwarded-write, sync, read-index and snapshot-push frames carry no sender: until the peer link
+  authenticates its endpoints (mTLS on `:2380`), reaching the port is what admits them.
 - **Start.** The file is read back. No file (a data dir from before terms were persisted) means the term is
   the highest the store has seen (store term, last entry term, BFT persisted term) with no vote; the file
   is written then. A file behind the log yields to the log and drops the vote. A file that does not
   verify stops the member opening; it is never read as an older state.
 - **Snapshots never lower a member.** `MvccStore::install_snapshot` refuses, under the commit lock, a
-  snapshot below its own revision (`Ok(false)`); pushed and pulled snapshots both go through it.
+  snapshot below its own revision (`Ok(false)`); pushed and pulled snapshots both go through it. A pulled
+  snapshot at exactly the member's revision replaces its tail, so it is installed only while the log still
+  ends the way it did when the pull was decided (`install_pulled_snapshot`).
+- **A snapshot install is one write.** `ZapdbWal::install_snapshot` removes the keys the snapshot does not
+  carry and writes the ones it does in a single journaled batch with the meta: a crash leaves the previous
+  store or the snapshot, never a mix.
+- **A pull asks from one revision back.** The entry the member holds at its own tip comes back with the
+  rest; a peer whose entry differs (`conflicts_with_log`) is not stacked on, the peer's snapshot is
+  requested instead.
 - **Clustered members always fsync** (`sync_writes` is forced on when `is_clustered()`).
 - **A write is sent once.** `ZapTransport::call` repeats idempotent frames (heartbeat, append, sync,
   read index). A forwarded client write uses `call_once`: a request that never left the node is retried by
@@ -279,5 +298,47 @@ A member acknowledges nothing it has not first made durable.
   another node; pulls coalesce on `pull_mu`. A silent peer stalls its own pull and nothing else.
 - **`inflight` is a guard** (`InflightClaim`): it clears when the write ends however it ends, including
   when its future is dropped.
+- **A failed write is not repeated under its term.** After any replicate that fails or is unknown the writer
+  forgets its synced term; the next write probes, catches up from the best peer and claims a new term, so a
+  revision is never written again under a term in which a replica may already hold a different entry.
+- **A member whose storage failed halts.** A failed write of the term file, the BFT term or the log
+  (`MvccStore::failed`) sets `halted` until restart. A halted member sends no heartbeat, answers no peer
+  frame as a member (a forwarded write is handed back as no leader), reports no quorum and no writer, and
+  refuses reads and writes; the lowest live id among the others becomes the writer.
+- **A batch is acknowledged only at the revision it was prepared on.** `commit_own` takes `sync_mu` and
+  commits the writer's own batch only while the store still ends at the revision the batch was prepared on.
+  A rival append that passed its claim check first finishes under `sync_mu`; the writer then holds that
+  entry at those revisions and answers `NoLeader` (nothing applied, retry) rather than acknowledging two
+  writers for one revision. This holds for the CFT and BFT paths.
+- **A tail is adopted only when a majority holds it.** At one revision with different tails the higher
+  term proves nothing (a rival's unacknowledged entry carries one too). `tail_supported` counts the fresh
+  members reporting the same revision and last entry term; the writer's best-peer choice, a pull's
+  snapshot fallback and an equal-revision pulled snapshot (`tail_backed`) all require a majority. A pulled
+  snapshot that is refused is an error, so the member does not go on as if it had caught up.
+- **Group commit.** `create`, `update` and `delete` on a CFT writer queue as `GroupSlot`s; whoever takes
+  `write_mu` takes every queued write (up to `GROUP_MAX`) and commits them together, so a burst costs one
+  quorum round and one fsync per member. An idle writer commits at once. `MvccStore::prepare_group` lets each
+  write see the ones before it and fail alone, without consuming a revision. A write is answered only by the
+  batch that took it; a caller that goes away before then takes its slot back (`Queued`), so a write nobody
+  waits for is never applied. A batch abandoned part-way answers `OutcomeUnknown`. Under BFT a batch holds one
+  write: a certified batch is voted once at its height and a retry at that height must be the same statement.
+- **A writer that takes no write is passed over.** A write handed to a member (`forward_write`) that it
+  does not commit counts against it; two in a row spanning a lease timeout and it is not elected for a
+  lease timeout (`depose`), and its next success restores it (`served`). A member that has stayed behind
+  another's revision, without its own moving, for a lease timeout is not elected either (`electable`);
+  a heartbeat that has not yet reported a commit is not staying behind. When every member is passed over
+  all stay electable. Members see these runs at different moments, so they can disagree for a lease
+  timeout about who leads; terms and the quorum decide what commits. `last_sync_error` and `sync_failures`
+  on the health and metrics ports say why a member could not take the role.
 - **A batch through `quasar_zap` is not atomic.** Items before a failure are committed; the reply is
   `ok:false` with their results and the `OUTCOME_UNKNOWN` text.
+
+## Promotion eligibility (`daemon/src/ha/promoter.rs`)
+
+`eligible(me, holder, members, records)` needs `members - quorum + 1` fresh, ready positions (two of three,
+three of five): the number that must meet every majority that could have acknowledged a write. The replica
+with the highest position wins, ties to the lowest id. When that many replicas answer, the lapsed `holder`
+is left out of the comparison: its engine is fenced after the grace and what it holds beyond its replicas
+was never acknowledged. When fewer answer, a fresh `holder` stands in for the missing ones and `me` must
+match or exceed it. A swap whose outcome is unknown (`BackendError::OutcomeUnknown`) reads the lease back and
+counts as won when the record is the one written (`Elector::swap`).

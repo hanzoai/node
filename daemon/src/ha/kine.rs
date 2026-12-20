@@ -222,6 +222,8 @@ async fn serve_metrics_http(ln: TcpListener, backend: Arc<dyn StorageBackend>) {
                         "compact_revision": st.compact_revision,
                         "alive_peers": st.alive_peers,
                         "db_size": st.db_size,
+                        "last_sync_error": st.last_sync_error,
+                        "sync_failures": st.sync_failures,
                     });
                     (code, "application/json", json.to_string())
                 }
@@ -238,13 +240,16 @@ hanzo_ha_quorum {}\n\
 # TYPE hanzo_ha_alive_peers gauge\n\
 hanzo_ha_alive_peers {}\n\
 # TYPE hanzo_ha_db_size_bytes gauge\n\
-hanzo_ha_db_size_bytes {}\n",
+hanzo_ha_db_size_bytes {}\n\
+# TYPE hanzo_ha_sync_failures_total counter\n\
+hanzo_ha_sync_failures_total {}\n",
                         st.current_revision,
                         st.compact_revision,
                         st.term,
                         if st.has_quorum { 1 } else { 0 },
                         st.alive_peers.len(),
                         st.db_size,
+                        st.sync_failures,
                     );
                     ("200 OK", "text/plain; version=0.0.4", body)
                 }

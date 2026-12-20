@@ -59,8 +59,11 @@ impl Link {
         let m = Arc::clone(&mode);
         tokio::spawn(async move {
             loop {
+                // A refused accept (out of descriptors, a connection reset in
+                // the backlog) is not the end of the link.
                 let Ok((mut inbound, _)) = listener.accept().await else {
-                    return;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
                 };
                 let m = Arc::clone(&m);
                 let target = target.clone();
@@ -69,8 +72,15 @@ impl Link {
                 tokio::spawn(async move {
                     match m.load(Ordering::Acquire) {
                         REJECT => return,
+                        // Nothing is answered, and the connection is let go
+                        // when the dialer gives up, so a long partition does
+                        // not pile up descriptors.
                         BLACKHOLE => {
-                            let _ = rx.changed().await;
+                            let mut discard = tokio::io::sink();
+                            tokio::select! {
+                                _ = tokio::io::copy(&mut inbound, &mut discard) => {}
+                                _ = rx.changed() => {}
+                            }
                             return;
                         }
                         DROP_REPLY => {
@@ -471,6 +481,133 @@ async fn isolating_each_node_fails_closed_and_recovers() {
     .await;
 }
 
+/// The writer is cut off, the peers elect another and advance, then the link
+/// heals. The old writer rejoins behind. The group must keep committing
+/// through every member (none may hold the role while unable to commit), and
+/// the rejoined node must converge to the peers' revision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_that_rejoins_behind_does_not_stall_the_group() {
+    rejoin_behind(|k| k.isolate(0, BLACKHOLE)).await;
+}
+
+/// A transmit-dead writer, as in a NIC whose TX hung: it hears everyone while
+/// nothing it sends arrives. Peers still reach it and forward writes it cannot
+/// commit; two failed writes in a row pass it over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_that_is_unheard_does_not_stall_the_group() {
+    rejoin_behind(|k| {
+        for j in 1..3 {
+            k.cut(0, j, BLACKHOLE);
+        }
+    })
+    .await;
+}
+
+async fn rejoin_behind(cut: impl FnOnce(&mut Cluster)) {
+    let c = Cluster::new(3).await;
+    seed(&c).await;
+    let c = Arc::new(Mutex::new(c));
+    with(&c, cut);
+    // Past the lease timeout so the peers drop n0 and elect n1.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut advanced = 0;
+    let t0 = Instant::now();
+    while advanced < 40 && t0.elapsed() < Duration::from_secs(20) {
+        let b = with(&c, |k| k.backend(1 + advanced % 2));
+        let key = format!("/chaos/behind/{advanced}");
+        if tokio::time::timeout(Duration::from_secs(3), b.create(&key, b"x".to_vec(), 0))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            advanced += 1;
+        }
+    }
+    assert!(advanced >= 40, "peers could not advance while n0 was cut off: {advanced}");
+    with(&c, |k| k.heal());
+    // Every member must commit within a bound, and n0 must catch up.
+    let healed = Instant::now();
+    for i in 0..3usize {
+        let mut ok = false;
+        let mut last = String::new();
+        let key = format!("/chaos/after/{i}");
+        while healed.elapsed() < Duration::from_secs(8) {
+            let b = with(&c, |k| k.backend(i));
+            let r = tokio::time::timeout(Duration::from_secs(3), b.create(&key, b"y".to_vec(), 0)).await;
+            // KeyExists: an earlier attempt committed and only its reply was lost.
+            if r.as_ref().is_ok_and(|r| r.is_ok() || matches!(r, Err(crate::ha::backend::BackendError::KeyExists))) {
+                ok = true;
+                break;
+            }
+            last = format!("{r:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !ok {
+            let st: Vec<_> = (0..3)
+                .map(|j| {
+                    let s = with(&c, |k| k.backend(j)).status();
+                    (s.node_id, s.writer_id, s.term, s.current_revision, s.has_quorum, s.last_sync_error)
+                })
+                .collect();
+            panic!("node {i} could not commit within 8s of the heal: {last} {st:?}");
+        }
+    }
+    let mut revs = Vec::new();
+    for _ in 0..50 {
+        revs = (0..3)
+            .map(|i| with(&c, |k| k.backend(i)).status().current_revision)
+            .collect::<Vec<_>>();
+        if revs.iter().all(|r| *r == revs[0]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(revs.iter().all(|r| *r == revs[0]), "members did not converge: {revs:?}");
+}
+
+/// Many writers at once share commits. Every write is answered once, at a
+/// revision of its own, and every member ends holding each at that revision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writes_share_a_commit_and_each_is_answered_once() {
+    let mut cluster = Cluster::new(3).await;
+    seed(&cluster).await;
+    let writer = cluster.backend(0);
+    let mut tasks = Vec::new();
+    for i in 0..96usize {
+        let w = Arc::clone(&writer);
+        tasks.push(tokio::spawn(async move {
+            let key = format!("/group/{i}");
+            let rev = w.create(&key, vec![i as u8], 0).await;
+            (key, rev)
+        }));
+    }
+    let mut acked = Vec::new();
+    for t in tasks {
+        let (key, rev) = t.await.unwrap();
+        acked.push((key, rev.expect("a write was refused")));
+    }
+    let mut revs: Vec<i64> = acked.iter().map(|(_, r)| *r).collect();
+    revs.sort_unstable();
+    revs.dedup();
+    assert_eq!(revs.len(), acked.len(), "two writes were answered with one revision");
+
+    let top = *revs.last().unwrap();
+    for i in 0..3usize {
+        let b = cluster.backend(i);
+        for _ in 0..100 {
+            if b.status().current_revision >= top {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for (key, rev) in &acked {
+            let (_, kv) = b.get(key, 0, false).await.unwrap();
+            let kv = kv.unwrap_or_else(|| panic!("node {i} lost {key}"));
+            assert_eq!(kv.mod_revision, *rev, "node {i} holds {key} at another revision");
+        }
+    }
+    cluster.stop().await;
+}
+
 /// Process death and rejoin under load: the writer and a follower in turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn process_death_restart_and_rejoin_keep_acknowledged_writes() {
@@ -647,6 +784,57 @@ async fn a_writer_that_loses_every_acknowledgement_reports_unknown() {
 
 // ---- promotion and fencing over the real quorum ---------------------------------
 
+/// The lowest id is the writer. When the disk under it stops taking its term it
+/// halts: it stops heartbeating and the next member takes the writes, instead of
+/// every forwarded write queueing behind a writer that cannot claim a term.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_whose_disk_fails_hands_the_cluster_to_the_next_member() {
+    let mut cluster = Cluster::new(3).await;
+    seed(&cluster).await;
+
+    // n0 comes back onto a disk where its term cannot be written.
+    if let Some(b) = cluster.nodes[0].take() {
+        b.stop().await;
+    }
+    std::fs::create_dir(cluster.dirs[0].path().join(crate::ha::hardstate::TMP_FILE)).unwrap();
+    cluster.boot(0).await;
+
+    let survivor = cluster.backend(1);
+    let mut wrote = false;
+    for i in 0..150 {
+        let key = format!("/halt/{i}");
+        let put = survivor.create(&key, b"v".to_vec(), 0);
+        if matches!(tokio::time::timeout(Duration::from_secs(3), put).await, Ok(Ok(_))) {
+            wrote = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(wrote, "the cluster never took a write again: a writer that cannot claim a term kept the role");
+
+    let broken = cluster.nodes[0].as_ref().unwrap().status();
+    assert!(
+        !broken.has_quorum && broken.writer_id.is_empty(),
+        "the member with the failed disk still reports a role: {broken:?}"
+    );
+    for _ in 0..100 {
+        let writers: Vec<String> = [1, 2]
+            .iter()
+            .map(|i| cluster.nodes[*i].as_ref().unwrap().status().writer_id)
+            .collect();
+        if writers.iter().all(|w| w == "n1") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for i in [1, 2] {
+        let st = cluster.nodes[i].as_ref().unwrap().status();
+        assert_eq!(st.writer_id, "n1", "{st:?}");
+        assert!(st.has_quorum);
+    }
+    cluster.stop().await;
+}
+
 mod promotion {
     use super::*;
     use crate::ha::lease_coordinator::promotion_tests::{serve, Eng, Shared};
@@ -738,18 +926,36 @@ mod promotion {
             .await
             .unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        // What each member decided and when, printed when the test fails.
+        let began = Instant::now();
+        let trace: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let note = {
+            let trace = Arc::clone(&trace);
+            move |m: String| trace.lock().unwrap().push(format!("{:>7}ms {m}", began.elapsed().as_millis()))
+        };
         let mut loops = Vec::new();
         for (i, m) in members.iter().enumerate() {
-            let (el, alive, stop, b) = (
+            let (el, alive, stop, b, note) = (
                 Arc::clone(&m.elector),
                 Arc::clone(&m.alive),
                 Arc::clone(&stop),
                 cluster.backend(i),
+                note.clone(),
             );
             loops.push(tokio::spawn(async move {
+                let mut last = String::new();
                 while !stop.load(Ordering::Acquire) {
                     if alive.load(Ordering::Acquire) {
-                        let _ = tokio::time::timeout(Duration::from_secs(8), el.reconcile(&b, SystemTime::now())).await;
+                        let step = Instant::now();
+                        let d = tokio::time::timeout(Duration::from_secs(8), el.reconcile(&b, SystemTime::now())).await;
+                        let line = match &d {
+                            Ok(d) => format!("{:?} auth={} {}", d.outcome, d.authorized, d.detail),
+                            Err(_) => "step timed out".to_string(),
+                        };
+                        if line != last || step.elapsed() > Duration::from_secs(1) {
+                            note(format!("n{i} step {:?}: {line}", step.elapsed()));
+                            last = line;
+                        }
                     }
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
@@ -759,11 +965,22 @@ mod promotion {
         let engines: Vec<Shared> = members.iter().map(|m| Arc::clone(&m.eng)).collect();
         let max_writable = Arc::new(AtomicU64::new(0));
         let sampler = {
-            let (engines, stop, max) = (engines.clone(), Arc::clone(&stop), Arc::clone(&max_writable));
+            let (engines, stop, max, note) =
+                (engines.clone(), Arc::clone(&stop), Arc::clone(&max_writable), note.clone());
             tokio::spawn(async move {
+                let mut last: Vec<usize> = Vec::new();
                 while !stop.load(Ordering::Acquire) {
-                    let n = engines.iter().filter(|e| e.lock().unwrap().writable()).count() as u64;
-                    max.fetch_max(n, Ordering::Relaxed);
+                    let w: Vec<usize> = engines
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.lock().unwrap().writable())
+                        .map(|(i, _)| i)
+                        .collect();
+                    max.fetch_max(w.len() as u64, Ordering::Relaxed);
+                    if w != last {
+                        note(format!("writable engines: {w:?}"));
+                        last = w;
+                    }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -773,6 +990,7 @@ mod promotion {
         };
         let wait_one = |not: Option<usize>| {
             let engines = engines.clone();
+            let trace = Arc::clone(&trace);
             async move {
                 for _ in 0..300 {
                     let w: Vec<usize> =
@@ -782,7 +1000,7 @@ mod promotion {
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                panic!("no single writable engine emerged");
+                panic!("no single writable engine emerged\n{}", trace.lock().unwrap().join("\n"));
             }
         };
 
@@ -796,7 +1014,12 @@ mod promotion {
         // Heal: n0 meets the newer lease and must be fenced, never promoted back.
         cluster.heal();
         tokio::time::sleep(Duration::from_secs(6)).await;
-        assert_eq!(writable(), vec![w1], "after heal only the new holder is writable");
+        assert_eq!(
+            writable(),
+            vec![w1],
+            "after heal only the new holder is writable\n{}",
+            trace.lock().unwrap().join("\n")
+        );
         assert!(!engines[0].lock().unwrap().primary, "the old primary was demoted");
 
         // 2. The new holder's process dies outright.
@@ -807,7 +1030,7 @@ mod promotion {
         cluster.heal();
         members[w1].alive.store(true, Ordering::Release);
         tokio::time::sleep(Duration::from_secs(7)).await;
-        assert_eq!(writable(), vec![w2]);
+        assert_eq!(writable(), vec![w2], "{}", trace.lock().unwrap().join("\n"));
 
         stop.store(true, Ordering::Release);
         for l in loops {
