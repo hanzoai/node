@@ -655,7 +655,8 @@ impl TasksWorker {
         }
 
         // Held until this function returns, so the job owns the GPU for its whole run.
-        let Ok(_gpu_lock) = self.hold_gpu_lock_for(is_queue_job) else {
+        // A CPU-only job neither waits for the GPU's lock nor keeps a GPU job off it.
+        let Ok(_gpu_lock) = self.hold_gpu_lock_for(is_queue_job && needs_gpu(&act.input)) else {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,

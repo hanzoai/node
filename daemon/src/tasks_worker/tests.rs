@@ -822,6 +822,41 @@ async fn queue_job_waits_while_the_gpu_lock_is_held_and_holds_it_while_running()
 }
 
 #[tokio::test]
+async fn cpu_queue_job_runs_while_the_gpu_lock_is_held() {
+    use std::os::unix::io::AsRawFd;
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.queue_only();
+    worker.cfg.lock().unwrap().min_free_memory_gb = 0;
+    let lock = dir.path().join("gpu.lock");
+    let holder = std::fs::OpenOptions::new().create(true).write(true).open(&lock).unwrap();
+    assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    let job = |backend: &str| {
+        (
+            "queue:dgx.p3".to_string(),
+            json!({
+                "execution": { "workflowId": "c1", "runId": "c1" },
+                "type": { "name": "echo" },
+                "taskQueue": "queue:dgx.p3",
+                "input": { "required_backend": backend }
+            }),
+        )
+    };
+    // The GPU's lock is someone else's: a CPU job is run, not released.
+    srv.queued.lock().unwrap().push(job("CPU"));
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 0);
+    // A job for the GPU backend still waits behind that lock.
+    srv.queued.lock().unwrap().push(job("CUDA"));
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    drop(holder);
+}
+
+#[tokio::test]
 async fn queue_only_worker_syncs_research_receipts_only_when_opted_in() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
