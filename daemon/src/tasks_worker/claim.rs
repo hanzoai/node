@@ -1245,7 +1245,7 @@ impl TasksWorker {
                 }
             }
             super::eval::TYPE => {
-                let live = super::eval::Live::new(Arc::clone(self), cfg.cloud_api.clone(), token.to_owned());
+                let live = super::eval::Live::new(Arc::clone(self));
                 super::eval::run(&live, input, super::eval::ITEM_TIMEOUT).await
             }
             other => Err(format!("UnsupportedActivity: {other}")),
