@@ -332,7 +332,9 @@ impl Daemon {
                 || path.starts_with("/v1/pulls")
                 || path.starts_with("/v1/mesh")
                 || path.starts_with("/v1/ha/config")
-                || path == "/v1/node/capacity");
+                || path == "/v1/node/capacity"
+                || path == "/v1/node/worker"
+                || path.starts_with("/v1/node/worker/"));
         let (sub, busy) = match self.table.route(&path).await {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return refuse(404, "no such route"),
@@ -747,6 +749,32 @@ mod tests {
             assert_eq!(
                 r.status, 401,
                 "unauthenticated HTTP POST {target} must require bearer auth"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_grants_endpoints_share_patch_worker_auth_guard() {
+        let d = test_daemon();
+        for (method, target) in [
+            ("PATCH", "/v1/node/worker"),
+            ("GET", "/v1/node/worker/grants"),
+            ("POST", "/v1/node/worker/grants"),
+            ("DELETE", "/v1/node/worker/grants/b474eaa5-e000-474d-b317-c37bbd9a6945"),
+        ] {
+            let (Reply::Whole(r_http), _) = d.handle(Via::Http, req(method, target)).await else {
+                panic!("expected whole reply for {method} {target}");
+            };
+            assert_eq!(
+                r_http.status, 401,
+                "unauthenticated HTTP {method} {target} must require bearer auth"
+            );
+            let (Reply::Whole(r_sock), _) = d.handle(Via::Socket, req(method, target)).await else {
+                panic!("expected whole reply over socket for {method} {target}");
+            };
+            assert_eq!(
+                r_sock.status, 200,
+                "local Unix socket {method} {target} must be permitted"
             );
         }
     }

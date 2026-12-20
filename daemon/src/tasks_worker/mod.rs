@@ -71,6 +71,118 @@ pub(super) fn rfc3339_now() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
+/// A scoped, time-bounded, immediately revocable GPU/compute-job permission grant
+/// for a cloud-vouched IAM subject (`sub`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustedGrant {
+    /// Exact trimmed cloud-vouched IAM subject (`sub`).
+    pub sub: String,
+    /// Scoped queue patterns: exact match like `"gpu:dgx"` or suffix wildcard
+    /// like `"queue:dgx.*"`. Empty list denies all queues (fail-closed).
+    #[serde(default)]
+    pub queues: Vec<String>,
+    /// Scoped activity types (e.g. `["hanzod.run", "research.bench", "fn.run"]`).
+    /// When empty, defaults to safe compute `COMMANDS` only (`hanzod.run`,
+    /// `research.bench`, `research.tick`, `fn.run`), never `gen.run`,
+    /// `coding.run`, `bot.run`, or `team.task` unless explicitly listed.
+    #[serde(default)]
+    pub act_types: Vec<String>,
+    /// Optional RFC3339 UTC timestamp; if set and `now >= expires_at`, the grant
+    /// is expired and refused with `"grant_expired"`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub expires_at: Option<String>,
+    /// Immediate kill-switch; when `true`, refused with `"grant_revoked"`
+    /// immediately without daemon restart.
+    #[serde(default)]
+    pub revoked: bool,
+    /// Optional human-readable audit label.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub label: Option<String>,
+    /// Optional operator identity that issued or updated the grant.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub granted_by: Option<String>,
+    /// Optional RFC3339 UTC creation timestamp.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub created_at: Option<String>,
+}
+
+/// Error returned by operator grant management operations (`upsert_grant` / `revoke_grant`).
+#[derive(Debug)]
+pub enum GrantOpError {
+    Invalid(String),
+    NotFound(String),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for GrantOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(msg) | Self::NotFound(msg) => f.write_str(msg),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// Parses a strict RFC3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`)
+/// into Unix epoch seconds. Returns `None` for non-RFC3339 or invalid dates.
+pub(crate) fn parse_rfc3339_utc_secs(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !(bytes[10] == b'T' || bytes[10] == b't')
+    {
+        return None;
+    }
+    let secs = crate::app_services::license::parse_timestamp_secs(s)?;
+    u64::try_from(secs).ok()
+}
+
+fn normalize_optional_str(opt: Option<String>) -> Option<String> {
+    opt.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+impl TrustedGrant {
+    /// Trims fields, drops empty/duplicate scope entries, and returns `None` if `sub` is empty.
+    pub(crate) fn normalized(self) -> Option<Self> {
+        let sub = self.sub.trim().to_owned();
+        if sub.is_empty() {
+            return None;
+        }
+        Some(Self {
+            sub,
+            queues: normalize_trusted_submitters(self.queues),
+            act_types: normalize_trusted_submitters(self.act_types),
+            expires_at: normalize_optional_str(self.expires_at),
+            revoked: self.revoked,
+            label: normalize_optional_str(self.label),
+            granted_by: normalize_optional_str(self.granted_by),
+            created_at: normalize_optional_str(self.created_at),
+        })
+    }
+
+    /// Validates a grant submitted by an operator before upserting and persisting.
+    pub(crate) fn validate_for_upsert(&self) -> Result<(), String> {
+        if self.sub.trim().is_empty() {
+            return Err("grant sub is required".to_string());
+        }
+        if let Some(ts) = self.expires_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if parse_rfc3339_utc_secs(ts).is_none() {
+                return Err(format!("invalid expires_at RFC3339 timestamp: {ts}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerConfig {
     pub enabled: bool,
@@ -132,6 +244,11 @@ pub struct WorkerConfig {
     /// `tasks_worker.trusted_submitters` in `hanzod.json`.
     #[serde(default)]
     pub trusted_submitters: Vec<String>,
+    /// Scoped, time-bounded, immediately revocable GPU/compute-job grants keyed
+    /// by exact cloud-vouched IAM `sub`. Empty by default.
+    /// `tasks_worker.trusted_grants` in `hanzod.json`.
+    #[serde(default)]
+    pub trusted_grants: Vec<TrustedGrant>,
 }
 
 fn default_true() -> bool {
@@ -147,6 +264,7 @@ pub struct WorkerConfigPatch {
     pub targeted_only: Option<bool>,
     pub accept_others: Option<bool>,
     pub trusted_submitters: Option<Vec<String>>,
+    pub trusted_grants: Option<Vec<TrustedGrant>>,
     pub max_gpu_util_pct: Option<f64>,
     pub max_job_memory_gb: Option<Option<u64>>,
     pub min_free_memory_gb: Option<u64>,
@@ -313,6 +431,7 @@ fn load_worker_config_at(path: &std::path::Path, hw: &HardwareInventory) -> Work
         owner_runs: tw.get("owner_runs").and_then(Value::as_bool).unwrap_or(true),
         accept_others: accepts_others(&tw),
         trusted_submitters: parse_trusted_submitters(&tw),
+        trusted_grants: parse_trusted_grants(&tw),
     }
 }
 
@@ -335,6 +454,27 @@ pub(crate) fn parse_trusted_submitters(tw: &Value) -> Vec<String> {
         .map(|arr| {
             normalize_trusted_submitters(
                 arr.iter().filter_map(Value::as_str).map(str::to_owned),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// Normalizes a list of scoped grants, dropping entries with blank `sub`.
+pub(crate) fn normalize_trusted_grants(
+    raw: impl IntoIterator<Item = TrustedGrant>,
+) -> Vec<TrustedGrant> {
+    raw.into_iter().filter_map(TrustedGrant::normalized).collect()
+}
+
+/// Reads `tasks_worker.trusted_grants` from config JSON; defaults to empty and
+/// skips malformed entries rather than dropping valid grants.
+pub(crate) fn parse_trusted_grants(tw: &Value) -> Vec<TrustedGrant> {
+    tw.get("trusted_grants")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            normalize_trusted_grants(
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<TrustedGrant>(v.clone()).ok()),
             )
         })
         .unwrap_or_default()
@@ -824,6 +964,7 @@ impl TasksWorker {
             "targeted_only": cfg.targeted_only,
             "accept_others": cfg.accept_others,
             "trusted_submitters": cfg.trusted_submitters,
+            "trusted_grants": cfg.trusted_grants,
             "max_gpu_util_pct": cfg.max_gpu_util_pct,
             "max_job_memory_gb": cfg.max_job_memory_gb,
             "min_free_memory_gb": cfg.min_free_memory_gb,
@@ -877,6 +1018,9 @@ impl TasksWorker {
             if let Some(trusted) = patch.trusted_submitters {
                 cfg.trusted_submitters = normalize_trusted_submitters(trusted);
             }
+            if let Some(grants) = patch.trusted_grants {
+                cfg.trusted_grants = normalize_trusted_grants(grants);
+            }
             if let Some(m) = patch.p1_reserve_gb {
                 cfg.p1_reserve_gb = m;
             }
@@ -904,6 +1048,103 @@ impl TasksWorker {
         }
         self.wake();
         Ok(self.status_json())
+    }
+
+    /// Returns a snapshot of all configured scoped `trusted_grants`.
+    pub fn list_grants(&self) -> Vec<TrustedGrant> {
+        self.cfg.lock().unwrap().trusted_grants.clone()
+    }
+
+    /// Adds or upserts a scoped grant keyed by exact trimmed `sub` and optionally persists
+    /// the updated config to `hanzod.json`. Takes effect immediately without daemon restart.
+    pub fn upsert_grant(
+        &self,
+        grant: TrustedGrant,
+        actor: &str,
+        persist: bool,
+    ) -> Result<(TrustedGrant, Vec<TrustedGrant>), GrantOpError> {
+        grant.validate_for_upsert().map_err(GrantOpError::Invalid)?;
+        let mut normalized = grant
+            .normalized()
+            .ok_or_else(|| GrantOpError::Invalid("grant sub is required".to_string()))?;
+        if normalized.granted_by.is_none() {
+            let trimmed_actor = actor.trim();
+            if !trimmed_actor.is_empty() {
+                normalized.granted_by = Some(trimmed_actor.to_owned());
+            }
+        }
+        let (saved, all) = {
+            let mut cfg = self.cfg.lock().unwrap();
+            let existing_pos = cfg
+                .trusted_grants
+                .iter()
+                .position(|g| g.sub == normalized.sub);
+            if let Some(pos) = existing_pos {
+                if normalized.created_at.is_none() {
+                    normalized.created_at = cfg.trusted_grants[pos]
+                        .created_at
+                        .clone()
+                        .or_else(|| Some(rfc3339_now()));
+                }
+                cfg.trusted_grants[pos] = normalized.clone();
+                // Remove any duplicate entries for the same sub so only the upserted grant remains.
+                let sub = normalized.sub.clone();
+                let mut idx = 0usize;
+                cfg.trusted_grants.retain(|g| {
+                    let keep = idx == pos || g.sub != sub;
+                    idx += 1;
+                    keep
+                });
+            } else {
+                if normalized.created_at.is_none() {
+                    normalized.created_at = Some(rfc3339_now());
+                }
+                cfg.trusted_grants.push(normalized.clone());
+            }
+            if persist {
+                persist_worker_config(&cfg).map_err(GrantOpError::Io)?;
+            }
+            (normalized, cfg.trusted_grants.clone())
+        };
+        self.wake();
+        Ok((saved, all))
+    }
+
+    /// Immediately revokes all grants for `sub` by setting `revoked: true` (preserving the
+    /// audit record so subsequent jobs from `sub` fail immediately with `"grant_revoked"`
+    /// without daemon restart) and optionally persists to `hanzod.json`.
+    pub fn revoke_grant(
+        &self,
+        sub: &str,
+        persist: bool,
+    ) -> Result<(TrustedGrant, Vec<TrustedGrant>), GrantOpError> {
+        let target = sub.trim();
+        if target.is_empty() {
+            return Err(GrantOpError::Invalid("grant sub is required".to_string()));
+        }
+        let (revoked_entry, all) = {
+            let mut cfg = self.cfg.lock().unwrap();
+            let mut found: Option<TrustedGrant> = None;
+            for g in &mut cfg.trusted_grants {
+                if g.sub.trim() == target {
+                    g.revoked = true;
+                    if found.is_none() {
+                        found = Some(g.clone());
+                    }
+                }
+            }
+            let Some(entry) = found else {
+                return Err(GrantOpError::NotFound(format!(
+                    "grant not found for sub: {target}"
+                )));
+            };
+            if persist {
+                persist_worker_config(&cfg).map_err(GrantOpError::Io)?;
+            }
+            (entry, cfg.trusted_grants.clone())
+        };
+        self.wake();
+        Ok((revoked_entry, all))
     }
 
     /// The fleet registration advertises what the capacity policy allows now;
@@ -1088,6 +1329,7 @@ fn persist_worker_config_at(path: &std::path::Path, cfg: &WorkerConfig) -> std::
             ("targeted_only", json!(cfg.targeted_only)),
             ("accept_others", json!(cfg.accept_others)),
             ("trusted_submitters", json!(cfg.trusted_submitters)),
+            ("trusted_grants", json!(cfg.trusted_grants)),
             ("max_gpu_util_pct", json!(cfg.max_gpu_util_pct)),
             ("org", json!(cfg.org)),
         ],

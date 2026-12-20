@@ -4,8 +4,8 @@
 //! Fleet heartbeat, activity claim, busy deferral, and execution dispatch for `TasksWorker`.
 
 use super::{
-    rfc3339_now, sanitize_hostname, TasksWorker, WorkerConfig, CLAIM_LEASE_SECS, ENGINE_API,
-    FLEET_NS, JOBS_NS, JOB_HEARTBEAT_SECS,
+    parse_rfc3339_utc_secs, rfc3339_now, sanitize_hostname, TasksWorker, TrustedGrant,
+    WorkerConfig, CLAIM_LEASE_SECS, ENGINE_API, FLEET_NS, JOBS_NS, JOB_HEARTBEAT_SECS,
 };
 use crate::capacity::Capacity;
 use crate::dev_native::{CreateSessionReq, RunTurnReq};
@@ -47,24 +47,140 @@ const FOREIGN_RETRY_SECS: u64 = 30;
 /// tools) or runs nothing and needs no isolation (`echo`).
 const COMMANDS: [&str; 4] = ["hanzod.run", "research.bench", "research.tick", "fn.run"];
 
+/// Matches a claimed `task_queue` against a scoped grant queue pattern.
+/// Supports exact match (e.g. `"gpu:dgx"`) or suffix wildcard with a non-empty prefix
+/// (e.g. `"queue:dgx.*"`). Empty patterns, bare `"*"`, or empty queue names fail closed.
+pub(super) fn queue_matches_pattern(pattern: &str, queue: &str) -> bool {
+    let pat = pattern.trim();
+    let q = queue.trim();
+    if pat.is_empty() || q.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = pat.strip_suffix('*') {
+        !prefix.is_empty() && q.starts_with(prefix) && q.len() > prefix.len()
+    } else {
+        pat == q
+    }
+}
+
+/// Whether `grant` permits `act_type`. When `grant.act_types` is empty, defaults strictly
+/// to safe compute `COMMANDS` (`hanzod.run`, `research.bench`, `research.tick`, `fn.run`),
+/// never `gen.run`, `coding.run`, `bot.run`, or `team.task` unless explicitly listed.
+pub(super) fn grant_allows_act_type(grant: &TrustedGrant, act_type: &str) -> bool {
+    let has_explicit = grant.act_types.iter().any(|t| !t.trim().is_empty());
+    if !has_explicit {
+        COMMANDS.contains(&act_type)
+    } else {
+        grant.act_types.iter().any(|t| t.trim() == act_type)
+    }
+}
+
+/// Whether `grant` is expired at `now_secs`. If `expires_at` is set and `now_secs >= expires_at`
+/// (or if `expires_at` cannot be parsed as RFC3339 — fail-closed), returns `true`.
+pub(super) fn grant_is_expired(grant: &TrustedGrant, now_secs: u64) -> bool {
+    match grant
+        .expires_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => false,
+        Some(raw) => match parse_rfc3339_utc_secs(raw) {
+            Some(exp) => now_secs >= exp,
+            None => true,
+        },
+    }
+}
+
+/// Result of evaluating scoped `trusted_grants` for a cloud-vouched sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GrantDecision {
+    NoMatch,
+    Authorized,
+    Revoked,
+    Expired,
+    ScopeMismatch,
+}
+
+/// Evaluates `trusted_grants` for `(sender, task_queue, act_type, now_secs)`.
+/// Unvouched/empty senders never match any grant (`NoMatch`).
+pub(super) fn evaluate_trusted_grants(
+    sender: Option<&str>,
+    task_queue: &str,
+    act_type: &str,
+    trusted_grants: &[TrustedGrant],
+    now_secs: u64,
+) -> GrantDecision {
+    let Some(sender) = sender.map(str::trim).filter(|s| !s.is_empty()) else {
+        return GrantDecision::NoMatch;
+    };
+    let mut matched_any = false;
+    let mut saw_active = false;
+    let mut saw_revoked = false;
+    for grant in trusted_grants {
+        let gsub = grant.sub.trim();
+        if gsub.is_empty() || gsub != sender {
+            continue;
+        }
+        matched_any = true;
+        if grant.revoked {
+            saw_revoked = true;
+            continue;
+        }
+        if grant_is_expired(grant, now_secs) {
+            continue;
+        }
+        saw_active = true;
+        let queue_ok = !grant.queues.is_empty()
+            && grant
+                .queues
+                .iter()
+                .any(|pat| queue_matches_pattern(pat, task_queue));
+        if queue_ok && grant_allows_act_type(grant, act_type) {
+            return GrantDecision::Authorized;
+        }
+    }
+    if !matched_any {
+        GrantDecision::NoMatch
+    } else if saw_active {
+        GrantDecision::ScopeMismatch
+    } else if saw_revoked {
+        GrantDecision::Revoked
+    } else {
+        GrantDecision::Expired
+    }
+}
+
 /// Why a claimed job is not this machine to run, or None when it is. `sender` is the
 /// person cloud vouches for as having sent it (the claim's `vouched.submitter`, which no
 /// client can write); no voucher means nobody. A job is authorized when its sender is
-/// the person the machine is signed in as OR an exact entry in `trusted_submitters`.
+/// the person the machine is signed in as, an exact entry in `trusted_submitters`, OR
+/// matched by an active, unexpired, in-scope `TrustedGrant` in `trusted_grants`.
 /// Anyone else's runs here only when the owner opted in (`accept_others`), and then
 /// only a command that runs in the VM with no host exec: another person's job never
 /// reaches the host. `echo` runs nothing and is anyone's.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn foreign_refusal(
     act_type: &str,
+    task_queue: &str,
     input: &Value,
     queued: bool,
     sender: Option<&str>,
     owner: Option<&str>,
     trusted_submitters: &[String],
+    trusted_grants: &[TrustedGrant],
     accept_others: bool,
+    now_secs: u64,
 ) -> Option<&'static str> {
     if act_type == "echo" || owner_submitted(sender, owner, trusted_submitters) {
         return None;
+    }
+    match evaluate_trusted_grants(sender, task_queue, act_type, trusted_grants, now_secs) {
+        GrantDecision::Authorized => return None,
+        GrantDecision::Revoked => return Some("grant_revoked"),
+        GrantDecision::Expired => return Some("grant_expired"),
+        GrantDecision::ScopeMismatch => return Some("grant_scope_mismatch"),
+        GrantDecision::NoMatch => {}
     }
     if !accept_others {
         return Some("submitter_not_owner");
@@ -604,19 +720,31 @@ impl TasksWorker {
             return Ok(false);
         }
 
-        // A job this machine's owner (or an explicitly configured trusted submitter) did
-        // not send is not the owner's to have run here unless the owner said so: another
-        // machine takes it.
+        // A job this machine's owner (or an explicitly configured trusted submitter or
+        // scoped active grant) did not send is not the owner's to have run here unless
+        // the owner said so: another machine takes it.
         let owner = (self.owner)();
+        let now = super::now_secs();
         let by_owner = owner_submitted(act.sender(), owner.as_deref(), &cfg.trusted_submitters);
+        let by_grant = !by_owner
+            && evaluate_trusted_grants(
+                act.sender(),
+                &act.task_queue,
+                &act.r#type.name,
+                &cfg.trusted_grants,
+                now,
+            ) == GrantDecision::Authorized;
         if let Some(reason) = foreign_refusal(
             &act.r#type.name,
+            &act.task_queue,
             &act.input,
             is_queue_job,
             act.sender(),
             owner.as_deref(),
             &cfg.trusted_submitters,
+            &cfg.trusted_grants,
             cfg.accept_others,
+            now,
         ) {
             self.release_or_let_expire(
                 &cfg.cloud_api,
@@ -790,7 +918,7 @@ impl TasksWorker {
         // SIGKILL after a grace period so a checkpointing job can save).
         let mut paused_by_operator = false;
         let outcome = tokio::select! {
-            r = self.execute_claimed(&act.r#type.name, &wf_id, &run_id, act.attempt.max(1), &act.input, &cfg, token, is_queue_job, by_owner) => r,
+            r = self.execute_claimed(&act.r#type.name, &wf_id, &run_id, act.attempt.max(1), &act.input, &cfg, token, is_queue_job, by_owner, by_grant) => r,
             _ = paused.notified() => {
                 paused_by_operator = true;
                 Err("paused".to_string())
@@ -879,6 +1007,7 @@ impl TasksWorker {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_claimed(
         self: &Arc<Self>,
         act_type: &str,
@@ -890,6 +1019,7 @@ impl TasksWorker {
         token: &str,
         is_queue_job: bool,
         by_owner: bool,
+        by_grant: bool,
     ) -> Result<Value, String> {
         if is_queue_job {
             // A queue job runs a command and nothing else: no model-driven coding
@@ -1000,10 +1130,11 @@ impl TasksWorker {
                 if command.trim().is_empty() {
                     return Err("InvalidConfig: command or script required".to_string());
                 }
-                // The owner's own job runs on the host. Cloud writes `_submitter`
-                // from the submitting token (a body's value is dropped there), and
-                // it must name the person this machine is signed in as.
-                let owner_host = !is_queue_job && cfg.owner_runs && by_owner;
+                // The owner's own job (or a job authorized by an active scoped TrustedGrant)
+                // runs on the host GPU for non-queue scoped lanes (e.g. `gpu:dgx`). Scoped
+                // grantees still cannot pick arbitrary host `workspace` or `project` paths.
+                let host_authorized = by_owner || by_grant;
+                let owner_host = !is_queue_job && cfg.owner_runs && host_authorized;
                 // A queue job learns who it is and where to checkpoint. The
                 // directory is stable across attempts, so a job requeued after a
                 // lost worker (P2/P3) resumes instead of restarting.
@@ -1085,9 +1216,9 @@ impl TasksWorker {
                     questions: input.get("questions").and_then(Value::as_i64),
                     // The operator, not the submitter, picks the sandbox on a queue
                     // job (while preserving explicit CPU VM isolation). The machine
-                    // owner's own non-queue jobs may run on the host unless they
-                    // explicitly request hanzo-vm isolation.
-                    sandbox: job_sandbox(input, is_queue_job, by_owner, owner_host),
+                    // owner's own (or scoped-grant-authorized) non-queue jobs may run
+                    // on the host unless they explicitly request hanzo-vm isolation.
+                    sandbox: job_sandbox(input, is_queue_job, host_authorized, owner_host),
                     owner_host,
                     cloud_api: Some(cfg.cloud_api.clone()),
                     project: input

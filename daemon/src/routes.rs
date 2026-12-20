@@ -1,6 +1,6 @@
 //! The canonical subsystems `hanzod` answers itself, with no process behind them:
 //! - `/v1/platform` (`/v1/platform/health`, `/v1/platform/capabilities`)
-//! - `/v1/node` (`/v1/node`, `/v1/node/health`, `/v1/node/inventory`, `/v1/node/capacity`, `/v1/node/worker`, `/v1/node/upstream`, `/v1/node/tee`, `/v1/node/share-policy`)
+//! - `/v1/node` (`/v1/node`, `/v1/node/health`, `/v1/node/inventory`, `/v1/node/capacity`, `/v1/node/worker`, `/v1/node/worker/grants`, `/v1/node/upstream`, `/v1/node/tee`, `/v1/node/share-policy`)
 //! - `/v1/iam` (`/v1/iam`, `/v1/iam/me`, `/v1/iam/list`, `/v1/iam/token`)
 
 use crate::me;
@@ -17,6 +17,27 @@ fn local_hostname() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "localhost".to_string())
+}
+
+fn percent_decode_segment(raw: &str) -> Result<String, &'static str> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent escape");
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16).ok_or("invalid hex")?;
+            let lo = (bytes[i + 2] as char).to_digit(16).ok_or("invalid hex")?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid utf-8")
 }
 
 fn active_placement() -> String {
@@ -320,6 +341,104 @@ impl Subsystem for Hanzod {
                         }
                     }
                     _ => Ok(Reply::Whole(Response::error(405, "GET or PUT /v1/node/worker"))),
+                };
+            }
+            if req.path() == "/v1/node/worker/grants" {
+                return match req.method.as_str() {
+                    "GET" => Ok(Reply::Whole(Response::json(
+                        200,
+                        &json!({
+                            "ok": true,
+                            "grants": self.tasks_worker.list_grants(),
+                        }),
+                    ))),
+                    "POST" => {
+                        let grant: crate::tasks_worker::TrustedGrant =
+                            match serde_json::from_slice(&req.body) {
+                                Ok(g) => g,
+                                Err(e) => {
+                                    return Ok(Reply::Whole(Response::error(
+                                        400,
+                                        &format!("invalid JSON: {e}"),
+                                    )))
+                                }
+                            };
+                        match self.tasks_worker.upsert_grant(grant, who, true) {
+                            Ok((saved, grants)) => {
+                                self.ledger.record(who, "worker.grant.upsert", &saved.sub);
+                                Ok(Reply::Whole(Response::json(
+                                    200,
+                                    &json!({
+                                        "ok": true,
+                                        "grant": saved,
+                                        "grants": grants,
+                                    }),
+                                )))
+                            }
+                            Err(crate::tasks_worker::GrantOpError::Invalid(msg)) => {
+                                Ok(Reply::Whole(Response::error(400, &msg)))
+                            }
+                            Err(crate::tasks_worker::GrantOpError::NotFound(msg)) => {
+                                Ok(Reply::Whole(Response::error(404, &msg)))
+                            }
+                            Err(crate::tasks_worker::GrantOpError::Io(e)) => {
+                                Ok(Reply::Whole(Response::error(500, &e.to_string())))
+                            }
+                        }
+                    }
+                    _ => Ok(Reply::Whole(Response::error(
+                        405,
+                        "GET or POST /v1/node/worker/grants",
+                    ))),
+                };
+            }
+            if let Some(raw_sub) = req.path().strip_prefix("/v1/node/worker/grants/") {
+                if raw_sub.is_empty() || raw_sub.contains('/') {
+                    return Ok(Reply::Whole(Response::error(
+                        400,
+                        "grant sub path segment is required",
+                    )));
+                }
+                let sub = match percent_decode_segment(raw_sub) {
+                    Ok(decoded) if !decoded.trim().is_empty() => decoded,
+                    _ => {
+                        return Ok(Reply::Whole(Response::error(
+                            400,
+                            "invalid grant sub path segment",
+                        )))
+                    }
+                };
+                return match req.method.as_str() {
+                    // Marks matching grant(s) `revoked: true` (audit-preserving immediate
+                    // revocation) and persists to `hanzod.json` without daemon restart.
+                    "DELETE" => match self.tasks_worker.revoke_grant(&sub, true) {
+                        Ok((revoked, grants)) => {
+                            self.ledger.record(who, "worker.grant.revoke", &revoked.sub);
+                            Ok(Reply::Whole(Response::json(
+                                200,
+                                &json!({
+                                    "ok": true,
+                                    "revoked": true,
+                                    "sub": revoked.sub,
+                                    "grant": revoked,
+                                    "grants": grants,
+                                }),
+                            )))
+                        }
+                        Err(crate::tasks_worker::GrantOpError::Invalid(msg)) => {
+                            Ok(Reply::Whole(Response::error(400, &msg)))
+                        }
+                        Err(crate::tasks_worker::GrantOpError::NotFound(msg)) => {
+                            Ok(Reply::Whole(Response::error(404, &msg)))
+                        }
+                        Err(crate::tasks_worker::GrantOpError::Io(e)) => {
+                            Ok(Reply::Whole(Response::error(500, &e.to_string())))
+                        }
+                    },
+                    _ => Ok(Reply::Whole(Response::error(
+                        405,
+                        "DELETE /v1/node/worker/grants/{sub}",
+                    ))),
                 };
             }
             if req.path() == "/v1/node/share-policy" {
@@ -801,6 +920,96 @@ mod tests {
 
         let w_405 = call_sub(node.as_ref(), "DELETE", "/v1/node/worker", vec![]).await;
         assert_eq!(w_405.status, 405);
+
+        // /v1/node/worker/grants: GET empty, POST invalid/malformed -> 400, POST valid upsert & persist,
+        // GET lists grant, DELETE revokes immediately & persists, DELETE unknown -> 404, wrong methods -> 405
+        let g_empty = call_sub(node.as_ref(), "GET", "/v1/node/worker/grants", vec![]).await;
+        assert_eq!(g_empty.status, 200);
+        let g0: serde_json::Value = serde_json::from_slice(&g_empty.body).unwrap();
+        assert_eq!(g0["ok"], true);
+        assert_eq!(g0["grants"], json!([]));
+
+        let g_bad_json = call_sub(node.as_ref(), "POST", "/v1/node/worker/grants", b"{bad".to_vec()).await;
+        assert_eq!(g_bad_json.status, 400);
+
+        let g_blank_sub = call_sub(
+            node.as_ref(),
+            "POST",
+            "/v1/node/worker/grants",
+            br#"{"sub":"   ","queues":["gpu:dgx"]}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(g_blank_sub.status, 400);
+
+        let g_bad_exp = call_sub(
+            node.as_ref(),
+            "POST",
+            "/v1/node/worker/grants",
+            br#"{"sub":"sub-a","queues":["gpu:dgx"],"expires_at":"not-rfc3339"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(g_bad_exp.status, 400);
+
+        let g_post = call_sub(
+            node.as_ref(),
+            "POST",
+            "/v1/node/worker/grants",
+            serde_json::to_vec(&json!({
+                "sub": "b474eaa5-e000-474d-b317-c37bbd9a6945",
+                "queues": ["gpu:dgx", "queue:dgx.*"],
+                "act_types": ["hanzod.run", "research.bench", "fn.run"],
+                "expires_at": "2099-12-31T23:59:59Z",
+                "label": "a@hanzo.ai DGX GPU grant"
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(g_post.status, 200);
+        let g1: serde_json::Value = serde_json::from_slice(&g_post.body).unwrap();
+        assert_eq!(g1["ok"], true);
+        assert_eq!(g1["grant"]["sub"], "b474eaa5-e000-474d-b317-c37bbd9a6945");
+        assert_eq!(g1["grant"]["queues"], json!(["gpu:dgx", "queue:dgx.*"]));
+        assert_eq!(g1["grant"]["act_types"], json!(["hanzod.run", "research.bench", "fn.run"]));
+        assert_eq!(g1["grant"]["revoked"], false);
+        assert_eq!(g1["grant"]["granted_by"], "alice");
+        assert!(g1["grant"]["created_at"].as_str().is_some());
+        let persisted_after_post: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("hanzod.json")).unwrap()).unwrap();
+        assert_eq!(
+            persisted_after_post["tasks_worker"]["trusted_grants"][0]["sub"],
+            "b474eaa5-e000-474d-b317-c37bbd9a6945"
+        );
+
+        let g_list = call_sub(node.as_ref(), "GET", "/v1/node/worker/grants", vec![]).await;
+        assert_eq!(g_list.status, 200);
+        let gl: serde_json::Value = serde_json::from_slice(&g_list.body).unwrap();
+        assert_eq!(gl["grants"].as_array().unwrap().len(), 1);
+        assert_eq!(gl["grants"][0]["revoked"], false);
+
+        // DELETE /v1/node/worker/grants/{sub} marks revoked: true immediately and persists.
+        let g_del = call_sub(
+            node.as_ref(),
+            "DELETE",
+            "/v1/node/worker/grants/b474eaa5-e000-474d-b317-c37bbd9a6945",
+            vec![],
+        )
+        .await;
+        assert_eq!(g_del.status, 200);
+        let gd: serde_json::Value = serde_json::from_slice(&g_del.body).unwrap();
+        assert_eq!(gd["ok"], true);
+        assert_eq!(gd["revoked"], true);
+        assert_eq!(gd["grant"]["revoked"], true);
+        let persisted_after_del: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("hanzod.json")).unwrap()).unwrap();
+        assert_eq!(
+            persisted_after_del["tasks_worker"]["trusted_grants"][0]["revoked"],
+            true
+        );
+
+        let g_missing = call_sub(node.as_ref(), "DELETE", "/v1/node/worker/grants/unknown-sub", vec![]).await;
+        assert_eq!(g_missing.status, 404);
+        assert_eq!(call_sub(node.as_ref(), "DELETE", "/v1/node/worker/grants", vec![]).await.status, 405);
+        assert_eq!(call_sub(node.as_ref(), "GET", "/v1/node/worker/grants/sub-a", vec![]).await.status, 405);
 
         // /v1/node/capacity: no policy means the machine as detected; PUT replaces
         // the policy, persists it under `node.capacity`, and GET reads it back.
