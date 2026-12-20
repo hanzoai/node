@@ -4,7 +4,7 @@
 //! Fleet heartbeat, activity claim, busy deferral, and execution dispatch for `TasksWorker`.
 
 use super::{
-    parse_rfc3339_utc_secs, rfc3339_now, TasksWorker, TrustedGrant, WorkerConfig,
+    is_device_id, parse_rfc3339_utc_secs, rfc3339_now, TasksWorker, TrustedGrant, WorkerConfig,
     CLAIM_LEASE_SECS, ENGINE_API, FLEET_NS, JOBS_NS, JOB_HEARTBEAT_SECS,
 };
 use crate::capacity::Capacity;
@@ -647,7 +647,12 @@ impl TasksWorker {
 
         self.bridge_running_schedule_workflows(token).await;
 
-        let queues = self.claim_queues();
+        // A machine claims under the id the registry issued it, which cloud's
+        // reservation gate holds it by on the shared lane; until it is linked it has
+        // only its name.
+        let device = (self.device)().filter(|id| is_device_id(id));
+        let queues = self.claim_queues_for(device.as_deref());
+        let claimant = device.unwrap_or_else(|| cfg.worker_id.clone());
         let mut claimed: Option<ClaimedActivity> = None;
         let mut forbidden_count = 0usize;
         let mut last_forbidden: Option<String> = None;
@@ -659,7 +664,7 @@ impl TasksWorker {
             };
             let api = cfg.cloud_api.clone();
             let tok = token.to_string();
-            let wid = cfg.worker_id.clone();
+            let wid = claimant.clone();
             let q_name = q.clone();
             let got = tokio::task::spawn_blocking(move || {
                 claim_one(&api, &tok, &q_name, &wid, CLAIM_LEASE_SECS, wait)
@@ -1137,9 +1142,11 @@ impl TasksWorker {
                 if command.trim().is_empty() {
                     return Err("InvalidConfig: command or script required".to_string());
                 }
-                // The owner's own job (or a job authorized by an active scoped TrustedGrant)
-                // runs on the host GPU for non-queue scoped lanes (e.g. `gpu:dgx`). Scoped
-                // grantees still cannot pick arbitrary host `workspace` or `project` paths.
+                // The owner's own job, a listed trusted submitter's, or one an active scoped
+                // TrustedGrant covers runs on the host GPU for non-queue scoped lanes (e.g.
+                // `gpu:<device id>`). Cloud vouches for who sent it on the claim; the job's own
+                // `_submitter` is never read. Scoped grantees still cannot pick arbitrary host
+                // `workspace` or `project` paths.
                 let host_authorized = by_owner || by_grant;
                 let owner_host = !is_queue_job && cfg.owner_runs && host_authorized;
                 // A queue job learns who it is and where to checkpoint. The

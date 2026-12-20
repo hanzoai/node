@@ -41,6 +41,8 @@ struct MockTasksServer {
     research_runs: Arc<Mutex<Vec<Value>>>,
     /// Every report a worker sent on a job: its path and body.
     reports: Arc<Mutex<Vec<(String, Value)>>>,
+    /// The identity every claim was made under.
+    claimants: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -62,6 +64,7 @@ impl MockTasksServer {
         let fleet_hbs = Arc::new(AtomicU64::new(0));
         let research_runs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let reports: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let claimants: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
         let q_c = Arc::clone(&queued);
@@ -76,6 +79,7 @@ impl MockTasksServer {
         let fh_c = Arc::clone(&fleet_hbs);
         let rr_c = Arc::clone(&research_runs);
         let rp_c = Arc::clone(&reports);
+        let cn_c = Arc::clone(&claimants);
         let st_c = Arc::clone(&stop);
 
         std::thread::spawn(move || {
@@ -138,6 +142,9 @@ impl MockTasksServer {
                 } else if method == "POST" && path.ends_with("/activities/claim") {
                     cl_c.fetch_add(1, Ordering::SeqCst);
                     let req_json: Value = serde_json::from_str(body_str).unwrap_or_default();
+                    cn_c.lock().unwrap().push(
+                        req_json.get("identity").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    );
                     let want_q = req_json
                         .get("taskQueue")
                         .and_then(Value::as_str)
@@ -229,6 +236,7 @@ impl MockTasksServer {
             fleet_hbs,
             research_runs,
             reports,
+            claimants,
             stop,
         }
     }
@@ -640,6 +648,9 @@ async fn embedded_worker_claims_the_gpu_queue_of_its_device_id() {
         .unwrap());
     assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
     assert_eq!(srv.releases.load(Ordering::SeqCst), 0);
+    // Cloud holds a machine under a reservation by the id it claims under, not its name.
+    let claimants = srv.claimants.lock().unwrap();
+    assert!(!claimants.is_empty() && claimants.iter().all(|c| c == DEVICE), "{claimants:?}");
 }
 
 #[tokio::test]
