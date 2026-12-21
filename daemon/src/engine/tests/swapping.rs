@@ -315,13 +315,29 @@ async fn swap_is_an_operator_route_that_answers_in_json() {
         Reply::Frames(_) => panic!("a whole reply"),
     };
 
+    let superadmin = crate::auth::Principal {
+        owner: "admin".into(),
+        name: "z".into(),
+        sub: "u-admin".into(),
+        aud: vec![],
+        azp: String::new(),
+        token_type: "access-token".into(),
+        class: String::new(),
+        scope: String::new(),
+        imp: false,
+        acted: false,
+        orgs: vec![],
+    };
+    let as_admin = |body: Value| e.dispatch_with_standing("admin/z", Standing::Token(&superadmin), post(body));
+
     assert_eq!(status(e.dispatch_as("nobody/x", post(json!({ "version": "2.0.0-abc-cuda" }))).await).0, 403);
-    assert_eq!(status(e.dispatch_as("admin/z", post(json!({}))).await).0, 400);
-    let (code, body) = status(e.dispatch_as("admin/z", post(json!({ "version": "2.0.0-abc-cuda" }))).await);
+    assert_eq!(status(e.dispatch_as("admin/z", post(json!({ "version": "2.0.0-abc-cuda" }))).await).0, 403);
+    assert_eq!(status(as_admin(json!({})).await).0, 400);
+    let (code, body) = status(as_admin(json!({ "version": "2.0.0-abc-cuda" })).await);
     assert_eq!((code, body["status"].as_str()), (200, Some("swapped")), "{body}");
-    let (code, body) = status(e.dispatch_as("admin/z", post(json!({ "version": "9.9.9-broken-cuda" }))).await);
+    let (code, body) = status(as_admin(json!({ "version": "9.9.9-broken-cuda" })).await);
     assert_eq!((code, body["status"].as_str(), body["restored"].as_bool()), (502, Some("rolled_back"), Some(true)));
-    let (code, _) = status(e.dispatch_as("admin/z", post(json!({ "version": "1.2.3-none" }))).await);
+    let (code, _) = status(as_admin(json!({ "version": "1.2.3-none" })).await);
     assert_eq!(code, 404);
 }
 

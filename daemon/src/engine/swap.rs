@@ -645,8 +645,8 @@ fn reroot(config: &Path, checkpoint: &Path) -> Result<PathBuf, SwapError> {
 
 impl Engine {
     /// `POST /v1/ai/swap`: `{ "version"?, "checkpoint"?, "sha256"?, "drain_secs"?, "admit_secs"? }`.
-    pub(super) async fn handle_swap(&self, who: &str, req: &Request) -> Response {
-        if let Err(resp) = authorize_lifecycle_caller(who) {
+    pub(super) async fn handle_swap(&self, who: &str, standing: Standing<'_>, req: &Request) -> Response {
+        if let Err(resp) = authorize_lifecycle_caller(standing) {
             self.logs.push("WARN", format!("rejected unauthorized engine swap by `{who}`"));
             return resp;
         }

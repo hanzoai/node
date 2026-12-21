@@ -44,7 +44,7 @@ use crate::paths;
 use crate::pins::Pins;
 use crate::proc;
 use crate::runtimes;
-use crate::table::{Fut, Reply, Subsystem};
+use crate::table::{Fut, Reply, Standing, Subsystem};
 use crate::zap::{Request, Response};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -2250,8 +2250,8 @@ impl Engine {
         )
     }
 
-    async fn handle_spec_put(&self, who: &str, req: &Request) -> Response {
-        if let Err(resp) = authorize_lifecycle_caller(who) {
+    async fn handle_spec_put(&self, who: &str, standing: Standing<'_>, req: &Request) -> Response {
+        if let Err(resp) = authorize_lifecycle_caller(standing) {
             self.logs.push(
                 "WARN",
                 format!("rejected unauthorized engine spec update by `{who}`"),
@@ -2289,8 +2289,8 @@ impl Engine {
         )
     }
 
-    async fn handle_load(&self, who: &str, req: &Request) -> Response {
-        if let Err(resp) = authorize_lifecycle_caller(who) {
+    async fn handle_load(&self, who: &str, standing: Standing<'_>, req: &Request) -> Response {
+        if let Err(resp) = authorize_lifecycle_caller(standing) {
             self.logs.push(
                 "WARN",
                 format!("rejected unauthorized engine load by `{who}`"),
@@ -2334,8 +2334,8 @@ impl Engine {
         }
     }
 
-    async fn handle_unload(&self, who: &str, req: &Request) -> Response {
-        if let Err(resp) = authorize_lifecycle_caller(who) {
+    async fn handle_unload(&self, who: &str, standing: Standing<'_>, req: &Request) -> Response {
+        if let Err(resp) = authorize_lifecycle_caller(standing) {
             self.logs.push(
                 "WARN",
                 format!("rejected unauthorized engine unload by `{who}`"),
@@ -2366,8 +2366,8 @@ impl Engine {
         )
     }
 
-    async fn handle_reload(&self, who: &str, req: &Request) -> Response {
-        if let Err(resp) = authorize_lifecycle_caller(who) {
+    async fn handle_reload(&self, who: &str, standing: Standing<'_>, req: &Request) -> Response {
+        if let Err(resp) = authorize_lifecycle_caller(standing) {
             self.logs.push(
                 "WARN",
                 format!("rejected unauthorized engine reload by `{who}`"),
@@ -2757,8 +2757,13 @@ impl Engine {
     }
 
     /// Dispatch any `/v1/ai/*`, `/v1/engine/*`, or aliased `/v1/{models,chat/completions,messages,...}` frame
-    /// using the authenticated principal `who` (`owner/name`) from `daemon.rs`.
-    pub async fn dispatch_as(&self, who: &str, req: Request) -> io::Result<Reply> {
+    /// using the verified caller standing (`Standing`) from `daemon.rs`.
+    pub async fn dispatch_with_standing(
+        &self,
+        who: &str,
+        standing: Standing<'_>,
+        req: Request,
+    ) -> io::Result<Reply> {
         let path = req.path().to_string();
         let method = req.method.as_str();
         let sub = path
@@ -2777,36 +2782,54 @@ impl Engine {
                 return Ok(Reply::Whole(self.handle_logs(&req.target)));
             }
             ("POST", _, Some("/load")) => {
-                return Ok(Reply::Whole(self.handle_load(who, &req).await));
+                return Ok(Reply::Whole(self.handle_load(who, standing, &req).await));
             }
             ("POST", _, Some("/unload")) => {
-                return Ok(Reply::Whole(self.handle_unload(who, &req).await));
+                return Ok(Reply::Whole(self.handle_unload(who, standing, &req).await));
             }
             ("POST", _, Some("/reload" | "/restart")) => {
-                return Ok(Reply::Whole(self.handle_reload(who, &req).await));
+                return Ok(Reply::Whole(self.handle_reload(who, standing, &req).await));
             }
             ("POST", _, Some("/swap")) => {
-                return Ok(Reply::Whole(self.handle_swap(who, &req).await));
+                return Ok(Reply::Whole(self.handle_swap(who, standing, &req).await));
             }
             ("POST", _, Some("/bench")) => {
+                if let Err(resp) = authorize_lifecycle_caller(standing) {
+                    return Ok(Reply::Whole(resp));
+                }
                 return Ok(Reply::Whole(self.handle_bench(&req).await));
             }
-            ("GET" | "POST" | "PUT", _, Some("/runtimes")) => {
+            ("GET", _, Some("/runtimes")) => {
+                return Ok(Reply::Whole(self.handle_runtimes(&req).await));
+            }
+            ("POST" | "PUT", _, Some("/runtimes")) => {
+                if let Err(resp) = authorize_lifecycle_caller(standing) {
+                    return Ok(Reply::Whole(resp));
+                }
                 return Ok(Reply::Whole(self.handle_runtimes(&req).await));
             }
             ("POST", _, Some("/pull" | "/pulls")) => {
+                if let Err(resp) = authorize_lifecycle_caller(standing) {
+                    return Ok(Reply::Whole(resp));
+                }
                 return Ok(Reply::Whole(self.handle_pull(&req)));
             }
             ("GET", _, Some("/pulls")) => {
                 return Ok(Reply::Whole(self.handle_pulls()));
             }
             ("POST", _, Some("/pull/cancel" | "/pulls/cancel")) => {
+                if let Err(resp) = authorize_lifecycle_caller(standing) {
+                    return Ok(Reply::Whole(resp));
+                }
                 return Ok(Reply::Whole(self.handle_pull_cancel(&req)));
             }
             ("GET", p, Some(s)) if s.starts_with("/pulls/") => {
                 return Ok(Reply::Whole(self.handle_pull_get(p)));
             }
             ("DELETE", p, Some(s)) if s.starts_with("/pulls/") => {
+                if let Err(resp) = authorize_lifecycle_caller(standing) {
+                    return Ok(Reply::Whole(resp));
+                }
                 return Ok(Reply::Whole(self.handle_pull_delete(p)));
             }
             ("GET", _, Some("/health")) => {
@@ -2819,7 +2842,7 @@ impl Engine {
                 return Ok(Reply::Whole(self.handle_spec_get().await));
             }
             ("PUT", _, Some("/spec")) => {
-                return Ok(Reply::Whole(self.handle_spec_put(who, &req).await));
+                return Ok(Reply::Whole(self.handle_spec_put(who, standing, &req).await));
             }
             _ => {}
         }
@@ -2953,10 +2976,18 @@ impl Engine {
         self.attest.line(record)
     }
 
-    /// Dispatch a top-level or internal inference frame (uses local operator identity when no
-    /// HTTP principal was supplied).
+    /// Dispatch a frame without a verified token/socket standing (fails closed on all
+    /// mutating management/lifecycle endpoints).
+    pub async fn dispatch_as(&self, who: &str, req: Request) -> io::Result<Reply> {
+        self.dispatch_with_standing(who, Standing::Open, req).await
+    }
+
+    /// Dispatch a top-level or internal inference/socket frame (local socket standing).
     pub async fn dispatch(&self, req: Request) -> io::Result<Reply> {
-        self.dispatch_as(&local_principal(), req).await
+        let who = crate::me::effective_identity()
+            .map(|id| crate::me::label(&id))
+            .unwrap_or_default();
+        self.dispatch_with_standing(&who, Standing::Socket, req).await
     }
 
     fn record_usage_from_response(&self, resp: &Response) {
@@ -3011,7 +3042,15 @@ impl Subsystem for Engine {
         Box::pin(async { Ok(()) })
     }
     fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
-        Box::pin(async move { self.dispatch_as(who, req).await })
+        Box::pin(async move { self.dispatch_with_standing(who, Standing::Open, req).await })
+    }
+    fn frame_for<'a>(
+        &'a self,
+        who: &'a str,
+        standing: Standing<'a>,
+        req: Request,
+    ) -> Fut<'a, io::Result<Reply>> {
+        Box::pin(async move { self.dispatch_with_standing(who, standing, req).await })
     }
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async move {
@@ -3064,7 +3103,15 @@ impl Subsystem for EngineAlias {
         Box::pin(async { Ok(()) })
     }
     fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
-        Box::pin(async move { self.engine.dispatch_as(who, req).await })
+        Box::pin(async move { self.engine.dispatch_with_standing(who, Standing::Open, req).await })
+    }
+    fn frame_for<'a>(
+        &'a self,
+        who: &'a str,
+        standing: Standing<'a>,
+        req: Request,
+    ) -> Fut<'a, io::Result<Reply>> {
+        Box::pin(async move { self.engine.dispatch_with_standing(who, standing, req).await })
     }
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async {})
@@ -3208,34 +3255,32 @@ async fn probe_generation_ready(port: u16, is_llm: bool, probe: bool) -> Option<
 }
 
 /// Enforce authenticated admin or matching-org operator authorization on mutating
-/// engine lifecycle endpoints (`/unload`, `/reload`, `/restart`).
+/// engine lifecycle/management endpoints (`/load`, `/unload`, `/reload`, `/restart`,
+/// mutating `/runtimes`, `/pull*`, `/bench`).
 /// SuperAdmin predicate matches Hanzo IAM canonical rule: `owner == "admin"`.
-fn authorize_lifecycle_caller(who: &str) -> Result<(), Response> {
-    let trimmed = who.trim();
-    let Some((owner, name)) = trimmed.split_once('/') else {
-        return Err(Response::error(
-            403,
-            "engine lifecycle requires an authenticated admin or matching-org operator",
-        ));
-    };
-    if owner.is_empty() || name.is_empty() {
-        return Err(Response::error(
-            403,
-            "engine lifecycle requires an authenticated admin or matching-org operator",
-        ));
-    }
-    if owner == "admin" || trimmed == "local/key" {
-        return Ok(());
-    }
-    if let Some(local_id) = crate::me::effective_identity() {
-        if !local_id.owner.is_empty() && local_id.owner == owner {
-            return Ok(());
+/// Never trusts unverified caller labels or magic strings like `"local/key"`.
+fn authorize_lifecycle_caller(standing: Standing<'_>) -> Result<(), Response> {
+    match standing {
+        Standing::Socket => Ok(()),
+        Standing::Token(p) => {
+            if p.owner == "admin" {
+                return Ok(());
+            }
+            if let Some(local_id) = crate::me::effective_identity() {
+                if !local_id.owner.is_empty() && local_id.owner == p.owner {
+                    return Ok(());
+                }
+            }
+            Err(Response::error(
+                403,
+                "engine lifecycle requires admin or matching node organization scope",
+            ))
         }
+        Standing::Open => Err(Response::error(
+            403,
+            "engine lifecycle requires an authenticated admin or matching-org operator",
+        )),
     }
-    Err(Response::error(
-        403,
-        "engine lifecycle requires admin or matching node organization scope",
-    ))
 }
 
 /// Whether `path` is a mutating admin engine-lifecycle route that must NEVER bypass
@@ -3256,6 +3301,27 @@ pub fn is_engine_lifecycle_admin_path(path: &str) -> bool {
             | "/v1/engine/spec"
             | "/v1/engine/swap"
     )
+}
+
+/// Whether `(method, path)` is a mutating engine management request that must require
+/// verified bearer authentication on `Via::Http` (never exempt as local inference).
+pub fn is_engine_mutating_admin_request(method: &str, path: &str) -> bool {
+    if is_engine_lifecycle_admin_path(path) {
+        return true;
+    }
+    if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    let Some(sub) = path
+        .strip_prefix("/v1/ai")
+        .or_else(|| path.strip_prefix("/v1/engine"))
+    else {
+        return false;
+    };
+    matches!(
+        sub,
+        "/runtimes" | "/pull" | "/pulls" | "/pull/cancel" | "/pulls/cancel" | "/bench"
+    ) || sub.starts_with("/pulls/")
 }
 
 /// Whether `path` is a local inference route exempt from bearer auth on loopback
@@ -3753,6 +3819,7 @@ mod tests {
         let unload = eng
             .handle_unload(
                 "admin/test",
+                Standing::Socket,
                 &Request {
                     method: "POST".into(),
                     target: "/v1/engine/unload".into(),
@@ -4187,8 +4254,8 @@ mod tests {
 
         let eng = Engine::new(Arc::new(Pins::of("{}", "{}")));
 
-        // Anonymous / malformed / cross-org principals are rejected with 403.
-        for caller in ["", "invalid", "foreign-org/attacker", "/noname", "noowner/"] {
+        // Anonymous / unverified string callers are always rejected with 403 (fail closed).
+        for caller in ["", "invalid", "foreign-org/attacker", "local/key", "admin/operator", "/noname", "noowner/"] {
             let r = eng
                 .dispatch_as(
                     caller,
@@ -4206,7 +4273,7 @@ mod tests {
             };
             assert_eq!(
                 resp.status, 403,
-                "caller `{caller}` must be rejected with 403 on /v1/ai/unload"
+                "unverified caller `{caller}` must be rejected with 403 on /v1/ai/unload"
             );
 
             let rr = eng
@@ -4226,14 +4293,63 @@ mod tests {
             };
             assert_eq!(
                 rresp.status, 403,
-                "caller `{caller}` must be rejected with 403 on /v1/ai/reload"
+                "unverified caller `{caller}` must be rejected with 403 on /v1/ai/reload"
             );
         }
 
-        // SuperAdmin (`owner == "admin"`) is authorized.
+        // Verified token for org="local", name="key" must NEVER bypass org ownership.
+        let spoofed_local_key = crate::auth::Principal {
+            owner: "local".into(),
+            name: "key".into(),
+            sub: "u-spoof".into(),
+            aud: vec![],
+            azp: String::new(),
+            token_type: "access-token".into(),
+            class: String::new(),
+            scope: String::new(),
+            imp: false,
+            acted: false,
+            orgs: vec![],
+        };
+        let Reply::Whole(spoof_resp) = eng
+            .dispatch_with_standing(
+                "local/key",
+                Standing::Token(&spoofed_local_key),
+                Request {
+                    method: "POST".into(),
+                    target: "/v1/ai/unload".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(
+            spoof_resp.status, 403,
+            "verified token with owner=local name=key must be rejected (no magic local/key bypass)"
+        );
+
+        // Verified SuperAdmin (`owner == "admin"`) is authorized.
+        let superadmin = crate::auth::Principal {
+            owner: "admin".into(),
+            name: "operator".into(),
+            sub: "u-admin".into(),
+            aud: vec![],
+            azp: String::new(),
+            token_type: "access-token".into(),
+            class: String::new(),
+            scope: String::new(),
+            imp: false,
+            acted: false,
+            orgs: vec![],
+        };
         let ok = eng
-            .dispatch_as(
+            .dispatch_with_standing(
                 "admin/operator",
+                Standing::Token(&superadmin),
                 Request {
                     method: "POST".into(),
                     target: "/v1/ai/unload".into(),
@@ -4247,6 +4363,42 @@ mod tests {
             panic!("expected whole reply");
         };
         assert_eq!(ok_resp.status, 200);
+
+        // Mutating management endpoints require auth over HTTP (never exempt as local inference).
+        for (method, path) in [
+            ("POST", "/v1/engine/pull"),
+            ("POST", "/v1/engine/pulls"),
+            ("POST", "/v1/engine/pull/cancel"),
+            ("DELETE", "/v1/engine/pulls/org%2Fmodel"),
+            ("POST", "/v1/engine/runtimes"),
+            ("PUT", "/v1/engine/runtimes"),
+            ("POST", "/v1/engine/bench"),
+        ] {
+            assert!(
+                is_engine_mutating_admin_request(method, path),
+                "{method} {path} must require auth on HTTP"
+            );
+            let Reply::Whole(unauth) = eng
+                .dispatch_with_standing(
+                    "local/key",
+                    Standing::Token(&spoofed_local_key),
+                    Request {
+                        method: method.into(),
+                        target: path.into(),
+                        headers: vec![],
+                        body: b"{}".to_vec(),
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected whole reply");
+            };
+            assert_eq!(unauth.status, 403, "{method} {path} must reject local/key with 403");
+        }
+        assert!(!is_engine_mutating_admin_request("GET", "/v1/engine/pulls"));
+        assert!(!is_engine_mutating_admin_request("GET", "/v1/engine/runtimes"));
+        assert!(!is_engine_mutating_admin_request("POST", "/v1/ai/chat/completions"));
     }
 
     #[tokio::test]
@@ -4934,12 +5086,16 @@ http.server.HTTPServer((host, port), H).serve_forever()
         let e = engine(&r);
         let t = Instant::now();
         let resp = e
-            .handle_reload("admin/root", &Request {
-                method: "POST".into(),
-                target: "/v1/engine/reload".into(),
-                headers: vec![],
-                body: serde_json::to_vec(&json!({ "model": model(&r) })).unwrap(),
-            })
+            .handle_reload(
+                "admin/root",
+                Standing::Socket,
+                &Request {
+                    method: "POST".into(),
+                    target: "/v1/engine/reload".into(),
+                    headers: vec![],
+                    body: serde_json::to_vec(&json!({ "model": model(&r) })).unwrap(),
+                },
+            )
             .await;
         assert_eq!(resp.status, 502);
         assert!(t.elapsed() < Duration::from_secs(10), "an early exit must fail fast");
