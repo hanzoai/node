@@ -45,6 +45,7 @@ mod memory_admission;
 mod mesh;
 mod mesh_cloud;
 mod mine;
+mod o11y;
 mod paths;
 mod pins;
 mod plugin;
@@ -512,6 +513,7 @@ async fn run() -> std::io::Result<()> {
             )
         })?;
     let _ha_handle = ha_sub.spawn_supervisor();
+    let o11y_handle = o11y::maybe_spawn(&config());
     let _worker_handle = tasks_worker.spawn();
     let target_runner = gen_runner::maybe_spawn_target_runner();
 
@@ -595,6 +597,9 @@ async fn run() -> std::io::Result<()> {
     }
     if let Some(tr) = target_runner {
         tr.shutdown();
+    }
+    if let Some(oh) = o11y_handle {
+        oh.shutdown().await;
     }
     if let Some(th) = tray_handle {
         th.shutdown().await;
