@@ -1,7 +1,7 @@
 //! The desktop's own outbound ZAP session (HIP-1350).
 //!
-//! The Dev worker tells hanzod the address its source reports to the cloud
-//! (`https://zap.<apex>/v1/dev/zap/<source id>`) with a control record on mux
+//! The Dev worker tells hanzod the address its machine reports to the cloud
+//! (`https://zap.<apex>/v1/machines/<machine id>/zap`) with a control record on mux
 //! session 0. hanzod dials it over WebTransport, registers as that source's
 //! server end with the machine's IAM bearer, and serves every phone session the
 //! cloud joins to it exactly as it serves a local one: each becomes a mux session
@@ -42,15 +42,17 @@ const MAX_FRAME: usize = 33 << 20;
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(60);
 
-/// The address a worker may ask hanzod to dial: https, a `zap.` host, the Dev path.
+/// The address a worker may ask hanzod to dial: https, a `zap.` host, the
+/// canonical `/v1/machines/<id>/zap` path.
 pub fn permitted(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
     let Some((host, path)) = rest.split_once('/') else { return false };
+    let Some(after_prefix) = path.strip_prefix("v1/machines/") else { return false };
+    let Some(id) = after_prefix.strip_suffix("/zap") else { return false };
     host.starts_with("zap.")
         && !host.contains(['@', ':', ' '])
-        && path.starts_with("v1/dev/zap/")
-        && path.len() > "v1/dev/zap/".len()
-        && !path["v1/dev/zap/".len()..].contains(['/', '?', '#'])
+        && !id.is_empty()
+        && !id.contains(['/', '?', '#'])
 }
 
 /// Keeps the session to whatever address the worker last announced, until the
@@ -240,17 +242,19 @@ mod tests {
 
     #[test]
     fn only_a_hanzo_zap_host_may_be_dialed() {
-        assert!(permitted("https://zap.hanzo.ai/v1/dev/zap/src_abc"));
-        assert!(permitted("https://zap.lux.network/v1/dev/zap/src_abc"));
+        assert!(permitted("https://zap.hanzo.ai/v1/machines/dev_abc/zap"));
+        assert!(permitted("https://zap.lux.network/v1/machines/mch_abc/zap"));
         for no in [
-            "http://zap.hanzo.ai/v1/dev/zap/src_abc",
-            "https://evil.example/v1/dev/zap/src_abc",
-            "https://zap.hanzo.ai@evil.example/v1/dev/zap/x",
-            "https://zap.hanzo.ai:8443/v1/dev/zap/src_abc",
+            "http://zap.hanzo.ai/v1/machines/dev_abc/zap",
+            "https://evil.example/v1/machines/dev_abc/zap",
+            "https://zap.hanzo.ai@evil.example/v1/machines/x/zap",
+            "https://zap.hanzo.ai:8443/v1/machines/dev_abc/zap",
+            "https://zap.hanzo.ai/v1/dev/zap/src_abc",
             "https://zap.hanzo.ai/v1/other/src_abc",
-            "https://zap.hanzo.ai/v1/dev/zap/",
-            "https://zap.hanzo.ai/v1/dev/zap/a/b",
-            "https://zap.hanzo.ai/v1/dev/zap/a?x=1",
+            "https://zap.hanzo.ai/v1/machines//zap",
+            "https://zap.hanzo.ai/v1/machines/a/b/zap",
+            "https://zap.hanzo.ai/v1/machines/a?x=1/zap",
+            "https://zap.hanzo.ai/v1/machines/a/zap?x=1",
         ] {
             assert!(!permitted(no), "{no}");
         }
@@ -277,7 +281,7 @@ mod tests {
             .unwrap();
         conf.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
         let server = Endpoint::server(ServerConfig::builder().with_bind_default(0).with_custom_tls(conf).build()).unwrap();
-        let url = format!("https://localhost:{}/v1/dev/zap/src_t", server.local_addr().unwrap().port());
+        let url = format!("https://localhost:{}/v1/machines/mch_t/zap", server.local_addr().unwrap().port());
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(cert)).unwrap();
         (server, url, roots)
@@ -344,7 +348,7 @@ mod tests {
         let spec = Spec { program: "/bin/sh".into(), args: vec!["-c".into(), "exec cat <&3 >&3".into()], cwd: None, env: vec![("PATH".into(), "/usr/bin:/bin".into())], stdin: None };
         let worker = spawn(&spec).unwrap();
         let config = ClientConfig::builder().with_bind_default().with_no_cert_validation().build();
-        let url = format!("https://127.0.0.1:{port}/v1/dev/zap/src_t");
+        let url = format!("https://127.0.0.1:{port}/v1/machines/mch_t/zap");
         let mux = worker.mux.clone();
         let session = tokio::spawn(async move { run(&url, &mux, config, "tok").await });
 

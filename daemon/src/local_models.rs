@@ -150,7 +150,7 @@ impl ModelStores {
 
 /// Default directory for user-managed Hanzo local models (`~/.hanzo/models`).
 pub fn hanzo_models_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".hanzo").join("models")
+    crate::paths::hanzo_home().join("models")
 }
 
 /// Discover all locally cached models across Hanzo, `/data/models`, LM Studio, Ollama, oMLX,

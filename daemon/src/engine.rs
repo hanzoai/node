@@ -3297,9 +3297,9 @@ pub fn is_streamed_inference(method: &str, path: &str) -> bool {
     )
 }
 
-/// `hanzod.json`, hanzod's own settings document.
+/// `hanzod.json`, hanzod's own settings document (`~/.hanzo/node/hanzod.json`).
 pub(crate) fn config_path() -> PathBuf {
-    paths::data().join("hanzod.json")
+    paths::config_file()
 }
 
 pub(crate) fn config() -> Value {

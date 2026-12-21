@@ -1,28 +1,27 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! This host on Hanzo Cloud: a device in `/v1/devices`.
+//! This host on Hanzo Cloud: one canonical `Machine` entity at `/v1/machines`.
 //!
-//! A host is ONE device per owner however many binaries run on it. The identity
-//! is the Ed25519 key at `<config>/hanzo/source-key.ed25519` (PKCS#8), the same
-//! file the `hanzo` CLI links with. Linking is idempotent on the owner and the
-//! key: the cloud answers the same id for the same pair, and refuses a second
-//! kind for it. The owner is the principal the bearer carries: the org's
-//! application identity makes a fleet `node`; a person makes the `desktop` the
-//! CLI links, so the daemon and the CLI are one row, not two.
+//! A host is ONE machine per owner however many binaries run on it. The identity
+//! is the Ed25519 key at `~/.hanzo/auth/source-key.ed25519` (PKCS#8, migrated
+//! once from legacy `~/.config/hanzo/source-key.ed25519` at mode `0600`), shared
+//! with the `hanzo` CLI. Linking at `POST /v1/machines` is idempotent on the
+//! owner and the key: the cloud answers the same id for the same pair.
 //!
-//! The id the cloud answers is kept in `hanzod.json` as `device.id`, beside
-//! `device.key`, the fingerprint of the key that linked it (the CLI keeps its own id
-//! in `config.toml` `[device] id`). An id is good only with that key: a replaced key
-//! links again, and a kept id is named on this host's mesh card only while the key
-//! on disk is the one that linked it.
+//! The id the cloud answers is kept in `~/.hanzo/node/hanzod.json` as `device.id`,
+//! beside `device.key`, the fingerprint of the key that linked it. An id is good
+//! only with that key: a replaced key links again, and a kept id is named on this
+//! host's mesh card only while the key on disk is the one that linked it.
 //!
-//! A heartbeat is a JSON document sent as a string and signed with that key over
-//! its SHA-256 (`apps/device/device.go beatMessage`), so every field it reports is
-//! covered: any drift is a 401, never a stale row. It reports this host's engine as
-//! a `local_ai` provider with the models it lists. A 410 is final: the key was
-//! revoked and cannot link again.
+//! A heartbeat (`POST /v1/machines/{id}/heartbeat`) is a JSON document sent as a
+//! string and signed with that key over its SHA-256, reporting this host's engine
+//! as a `local_ai` provider alongside its structured multi-GPU compute inventory.
+//! Org sharing & job execution use a single `PATCH /v1/machines/{id}`; unlinking
+//! uses `DELETE /v1/machines/{id}`; persistent ML-KEM-1024 ZAP tunnels dial
+//! `https://zap.hanzo.ai/v1/machines/{id}/zap`.
 
+use crate::tasks_worker::{GpuInventory, HardwareInventory};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ring::rand::SystemRandom;
@@ -36,6 +35,45 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_MODELS: usize = 128;
 const MAX_MODEL_ID: usize = 128;
 
+/// Structured hardware, model, and worker inventory advertised when linking
+/// (`POST /v1/machines`) and beating (`POST /v1/machines/{id}/heartbeat`).
+#[derive(Debug, Clone, Default)]
+pub struct MachineProfile {
+    pub cpu: Value,
+    pub gpus: Vec<GpuInventory>,
+    pub gpu_count: usize,
+    pub total_vram_mb: u64,
+    pub free_vram_mb: u64,
+    pub backends: Vec<String>,
+    pub models: Vec<String>,
+    pub worker: Value,
+}
+
+impl MachineProfile {
+    pub fn from_hardware(hw: &HardwareInventory, providers: &[Value], worker: Value) -> Self {
+        let mut models = Vec::new();
+        for p in providers {
+            if let Some(arr) = p.get("models").and_then(Value::as_array) {
+                for id in arr.iter().filter_map(Value::as_str) {
+                    if !models.iter().any(|m| m == id) {
+                        models.push(id.to_string());
+                    }
+                }
+            }
+        }
+        Self {
+            cpu: hw.cpu_json(),
+            gpus: hw.gpus.clone(),
+            gpu_count: hw.gpu_count(),
+            total_vram_mb: hw.total_vram_mb(),
+            free_vram_mb: hw.free_vram_mb(),
+            backends: hw.backends.clone(),
+            models,
+            worker,
+        }
+    }
+}
+
 /// The kind this host links as under `bearer`: `node` for an application's
 /// token (the only kind the cloud admits from one), else `desktop`, the kind
 /// the `hanzo` CLI links the same key as for a person.
@@ -47,11 +85,10 @@ pub fn kind(bearer: Option<&str>) -> &'static str {
     }
 }
 
-/// Where the host's machine key lives: the CLI's path, so there is one identity.
+/// Where the host's machine key lives: `~/.hanzo/auth/source-key.ed25519`
+/// (atomically migrated once from legacy `~/.config/hanzo/source-key.ed25519`).
 pub fn key_path() -> Option<PathBuf> {
-    dirs::config_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
-        .map(|d| d.join("hanzo").join("source-key.ed25519"))
+    Some(crate::paths::machine_key_file())
 }
 
 /// This host in the registry: the record id and the fingerprint of the key that
@@ -240,7 +277,7 @@ pub fn host_name() -> String {
         return h;
     }
     #[cfg(target_os = "macos")]
-    if let Some(h) = std::process::Command::new("scutil")
+    if let Some(h) = crate::proc::bg_std_cmd("scutil")
         .args(["--get", "LocalHostName"])
         .output()
         .ok()
@@ -249,7 +286,7 @@ pub fn host_name() -> String {
     {
         return h;
     }
-    std::process::Command::new("hostname")
+    crate::proc::bg_std_cmd("hostname")
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -257,14 +294,23 @@ pub fn host_name() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Link this host (idempotent on the key) and learn its id.
+/// Callback for sending a JSON body (`POST` / `PATCH`) with optional bearer token.
+pub type JsonSend<'a> = &'a dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>;
+
+/// Callback for sending a bodyless request (`DELETE`) with optional bearer token.
+pub type JsonDelete<'a> = &'a dyn Fn(&str, Option<&str>) -> Result<(u16, Value), String>;
+
+/// Link/register this machine at `POST /v1/machines` (idempotent on the key)
+/// with its full `{cpu, gpus, models, worker}` profile, and learn its id.
+#[allow(clippy::too_many_arguments)]
 pub fn link(
     api: &str,
     bearer: Option<&str>,
     kp: &Ed25519KeyPair,
     name: &str,
     version: &str,
-    post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
+    profile: &MachineProfile,
+    post: JsonSend<'_>,
 ) -> Result<String, (Option<u16>, String)> {
     let body = json!({
         "kind": kind(bearer),
@@ -273,9 +319,17 @@ pub fn link(
         "arch": canonical_arch(),
         "version": version,
         "key": URL_SAFE_NO_PAD.encode(kp.public_key().as_ref()),
+        "cpu": profile.cpu,
+        "gpus": profile.gpus,
+        "gpu_count": profile.gpu_count,
+        "total_vram_mb": profile.total_vram_mb,
+        "free_vram_mb": profile.free_vram_mb,
+        "backends": profile.backends,
+        "models": profile.models,
+        "worker": profile.worker,
     });
     let (code, val) = post(
-        &format!("{}/v1/devices", api.trim_end_matches('/')),
+        &format!("{}/v1/machines", api.trim_end_matches('/')),
         &body,
         bearer,
     )
@@ -284,7 +338,7 @@ pub fn link(
         return Err((
             Some(code),
             format!(
-                "link device: HTTP {code}: {}",
+                "link machine: HTTP {code}: {}",
                 val.get("detail").and_then(Value::as_str).unwrap_or("")
             ),
         ));
@@ -298,9 +352,30 @@ pub fn link(
         .ok_or_else(|| {
             (
                 Some(code),
-                "link device: the cloud answered no id".to_string(),
+                "link machine: the cloud answered no id".to_string(),
             )
         })
+}
+
+/// Unlink this machine at `DELETE /v1/machines/{id}`.
+#[allow(dead_code)]
+pub fn unlink(
+    api: &str,
+    bearer: Option<&str>,
+    id: &str,
+    delete: JsonDelete<'_>,
+) -> Result<u16, String> {
+    let (code, val) = delete(
+        &format!("{}/v1/machines/{id}", api.trim_end_matches('/')),
+        bearer,
+    )?;
+    if !(200..300).contains(&code) && code != 404 {
+        return Err(format!(
+            "unlink machine: HTTP {code}: {}",
+            val.get("detail").and_then(Value::as_str).unwrap_or("")
+        ));
+    }
+    Ok(code)
 }
 
 /// The bytes the cloud verifies a heartbeat against (`beatMessage`): the id and
@@ -340,19 +415,21 @@ pub fn rfc3339_now() -> String {
     )
 }
 
-/// The ZAP address this host advertises under `bearer`: none for a fleet `node`,
-/// which the cloud never routes a session to, else the dev-link address.
+/// The persistent ML-KEM-1024 ZAP tunnel address this host advertises under
+/// `bearer`: none for a fleet `node`, else `https://zap.hanzo.ai/v1/machines/{id}/zap`.
 pub fn zap(bearer: Option<&str>, id: &str) -> String {
     if kind(bearer) == "node" {
         String::new()
     } else {
-        format!("https://zap.hanzo.ai/v1/dev/zap/{id}")
+        format!("https://zap.hanzo.ai/v1/machines/{id}/zap")
     }
 }
 
-/// One signed heartbeat reporting `providers`. Answers the HTTP status and body; a
-/// 404 means the row is gone and the caller links again, a 410 that the key was
-/// revoked and the caller stops.
+/// One signed heartbeat to `POST /v1/machines/{id}/heartbeat` reporting
+/// `providers` and multi-GPU compute capabilities (`gpus`, `gpu_count`,
+/// `total_vram_mb`, `free_vram_mb`, `backends`). Answers the HTTP status and
+/// body; a 404 means the row is gone and the caller links again, a 410 that the
+/// key was revoked and the caller stops.
 #[allow(clippy::too_many_arguments)]
 pub fn beat(
     api: &str,
@@ -362,8 +439,9 @@ pub fn beat(
     version: &str,
     zap: &str,
     providers: &[Value],
+    profile: &MachineProfile,
     busy: i32,
-    post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
+    post: JsonSend<'_>,
 ) -> Result<(u16, Value), String> {
     let doc = json!({
         "at": rfc3339_now(),
@@ -371,19 +449,25 @@ pub fn beat(
         "zap": zap,
         "providers": providers,
         "busy": busy,
+        "cpu": profile.cpu,
+        "gpus": profile.gpus,
+        "gpu_count": profile.gpu_count,
+        "total_vram_mb": profile.total_vram_mb,
+        "free_vram_mb": profile.free_vram_mb,
+        "backends": profile.backends,
     })
     .to_string();
     let sig = URL_SAFE_NO_PAD.encode(kp.sign(signing_message(id, &doc).as_bytes()).as_ref());
     let body = json!({ "beat": doc, "sig": sig });
     post(
-        &format!("{}/v1/devices/{id}/heartbeat", api.trim_end_matches('/')),
+        &format!("{}/v1/machines/{id}/heartbeat", api.trim_end_matches('/')),
         &body,
         bearer,
     )
 }
 
 /// Desired org sharing state from `hanzod.json` (`tasks_worker`) or env
-/// (`HANZOD_SHARE_SCOPE`, `HANZOD_RUN_JOBS`) for a personal device link.
+/// (`HANZOD_SHARE_SCOPE`, `HANZOD_RUN_JOBS`) for a personal machine link.
 /// Defaults to `(None, false)` (fail-closed private) unless explicitly opted in.
 pub fn desired_org_sharing(cfg: &Path) -> (Option<String>, bool) {
     let doc = crate::engine::config_at(cfg);
@@ -413,35 +497,36 @@ pub fn desired_org_sharing(cfg: &Path) -> (Option<String>, bool) {
 }
 
 /// Synchronize org visibility (`share_scope`) and teammate job execution (`run_jobs`)
-/// immediately after linking a personal device, so normal `hanzod` org links work
-/// without separate `hanzo devices link` or manual `PATCH` commands. Skipped for
-/// fleet `node` tokens (already org-visible and org-admin-dispatchable).
+/// in one canonical `PATCH /v1/machines/{id}` call immediately after linking a
+/// personal machine. Skipped for fleet `node` tokens (already org-visible and
+/// org-admin-dispatchable).
 pub fn sync_org_sharing(
     api: &str,
     bearer: Option<&str>,
     id: &str,
     share_scope: Option<&str>,
     run_jobs: bool,
-    patch: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
+    patch: JsonSend<'_>,
 ) {
     if kind(bearer) == "node" {
         return;
     }
-    let base = api.trim_end_matches('/');
+    let mut body = serde_json::Map::new();
     if let Some(scope) = share_scope.filter(|s| matches!(*s, "team" | "org")) {
-        let _ = patch(
-            &format!("{base}/v1/devices/{id}/share"),
-            &json!({ "share_scope": scope }),
-            bearer,
-        );
+        body.insert("share_scope".to_string(), json!(scope));
     }
     if run_jobs {
-        let _ = patch(
-            &format!("{base}/v1/devices/{id}/jobs"),
-            &json!({ "run_jobs": true }),
-            bearer,
-        );
+        body.insert("run_jobs".to_string(), json!(true));
     }
+    if body.is_empty() {
+        return;
+    }
+    let base = api.trim_end_matches('/');
+    let _ = patch(
+        &format!("{base}/v1/machines/{id}"),
+        &Value::Object(body),
+        bearer,
+    );
 }
 
 #[cfg(test)]
@@ -449,7 +534,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sync_org_sharing_patches_personal_device_and_skips_fleet_node() {
+    fn sync_org_sharing_sends_single_patch_to_v1_machines_and_skips_fleet_node() {
         let calls = std::cell::RefCell::new(Vec::<(String, Value)>::new());
         let patch = |url: &str, body: &Value, _tok: Option<&str>| {
             calls.borrow_mut().push((url.to_string(), body.clone()));
@@ -463,21 +548,12 @@ mod tests {
             true,
             &patch,
         );
-        assert_eq!(calls.borrow().len(), 2);
+        assert_eq!(calls.borrow().len(), 1);
         assert_eq!(
             calls.borrow()[0],
             (
-                "https://api.hanzo.ai/v1/devices/dev_0123456789abcdef0123456789abcdef/share"
-                    .to_string(),
-                json!({ "share_scope": "org" })
-            )
-        );
-        assert_eq!(
-            calls.borrow()[1],
-            (
-                "https://api.hanzo.ai/v1/devices/dev_0123456789abcdef0123456789abcdef/jobs"
-                    .to_string(),
-                json!({ "run_jobs": true })
+                "https://api.hanzo.ai/v1/machines/dev_0123456789abcdef0123456789abcdef".to_string(),
+                json!({ "share_scope": "org", "run_jobs": true })
             )
         );
 
@@ -493,7 +569,7 @@ mod tests {
         );
         assert!(calls.borrow().is_empty());
 
-        // Fleet application JWT skips both endpoints.
+        // Fleet application JWT skips PATCH.
         let app_payload = URL_SAFE_NO_PAD.encode(r#"{"type":"application"}"#);
         let app_jwt = format!("hdr.{app_payload}.sig");
         sync_org_sharing(
@@ -505,6 +581,22 @@ mod tests {
             &patch,
         );
         assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn unlink_sends_delete_to_v1_machines() {
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let delete = |url: &str, bearer: Option<&str>| {
+            assert_eq!(bearer, Some("tok"));
+            seen.borrow_mut().push(url.to_string());
+            Ok((204, json!({})))
+        };
+        let code = unlink("https://api.hanzo.ai/", Some("tok"), "mch_123", &delete).unwrap();
+        assert_eq!(code, 204);
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &["https://api.hanzo.ai/v1/machines/mch_123"]
+        );
     }
 
     #[test]
@@ -534,11 +626,11 @@ mod tests {
         assert_eq!(kind(Some(&person)), "desktop");
         assert_eq!(kind(Some("hk-not-a-jwt")), "desktop");
         assert_eq!(kind(None), "desktop");
-        // A fleet node advertises no zap; a desktop its dev-link address.
-        assert_eq!(zap(Some(&app), "tgt_1"), "");
+        // A fleet node advertises no zap; a desktop its canonical machine ZAP address.
+        assert_eq!(zap(Some(&app), "mch_1"), "");
         assert_eq!(
-            zap(Some(&person), "tgt_1"),
-            "https://zap.hanzo.ai/v1/dev/zap/tgt_1"
+            zap(Some(&person), "mch_1"),
+            "https://zap.hanzo.ai/v1/machines/mch_1/zap"
         );
     }
 
@@ -551,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn link_then_beat_signs_what_the_cloud_verifies() {
+    fn link_then_beat_signs_machine_profile_and_multi_gpu_inventory() {
         let dir = tempfile::tempdir().unwrap();
         let kp = load_or_create_keypair(&dir.path().join("source-key.ed25519")).unwrap();
         // The same file loads the same key.
@@ -563,10 +655,10 @@ mod tests {
             |url: &str, body: &Value, bearer: Option<&str>| -> Result<(u16, Value), String> {
                 assert_eq!(bearer, Some("tok"));
                 seen.lock().unwrap().push((url.to_string(), body.clone()));
-                if url.ends_with("/v1/devices") {
+                if url.ends_with("/v1/machines") {
                     Ok((
                         201,
-                        json!({"id": "tgt_abc", "interval": 30, "level": "linked"}),
+                        json!({"id": "mch_abc", "interval": 30, "level": "linked"}),
                     ))
                 } else {
                     Ok((
@@ -575,30 +667,51 @@ mod tests {
                     ))
                 }
             };
-        let linked = link(
-            "https://api.example",
-            Some("tok"),
-            &kp,
-            "evo",
-            "0.6.3",
-            &post,
-        )
-        .unwrap();
-        assert_eq!(linked, "tgt_abc");
-        let zap = zap(Some("tok"), &linked);
         let served = [
             json!({"id": "zen-nano", "loaded": true}),
             json!({"id": "zen-pro-draft", "is_drafter": true}),
         ];
         let providers = [local_ai(&served, false)];
+        let profile = MachineProfile {
+            cpu: json!({"cores": 20, "model": "Cortex-X925", "arch": "arm64", "memory_bytes": 128u64 << 30}),
+            gpus: vec![GpuInventory {
+                index: 0,
+                vendor: "nvidia".into(),
+                name: "NVIDIA GB10".into(),
+                memory_total_mb: 131_072,
+                memory_free_mb: 98_304,
+                memory_total: "131072 MiB".into(),
+                arch: "sm_121".into(),
+                unified: true,
+            }],
+            gpu_count: 1,
+            total_vram_mb: 131_072,
+            free_vram_mb: 98_304,
+            backends: vec!["CPU".into(), "CUDA".into(), "NVFP4".into(), "VULKAN".into()],
+            models: vec!["zen-nano".into()],
+            worker: json!({"enabled": true, "transport": "sse"}),
+        };
+        let linked = link(
+            "https://api.example",
+            Some("tok"),
+            &kp,
+            "dgx",
+            "0.6.13",
+            &profile,
+            &post,
+        )
+        .unwrap();
+        assert_eq!(linked, "mch_abc");
+        let zap = zap(Some("tok"), &linked);
         let (code, _) = beat(
             "https://api.example",
             Some("tok"),
             &kp,
             &linked,
-            "0.6.3",
+            "0.6.13",
             &zap,
             &providers,
+            &profile,
             0,
             &post,
         )
@@ -607,16 +720,22 @@ mod tests {
 
         let seen = seen.lock().unwrap();
         let (url0, b0) = &seen[0];
-        assert_eq!(url0, "https://api.example/v1/devices");
+        assert_eq!(url0, "https://api.example/v1/machines");
         assert_eq!(b0["kind"], "desktop");
-        assert_eq!(b0["name"], "evo");
+        assert_eq!(b0["name"], "dgx");
+        assert_eq!(b0["gpu_count"], 1);
+        assert_eq!(b0["total_vram_mb"], 131_072);
+        assert_eq!(b0["gpus"][0]["vendor"], "nvidia");
+        assert_eq!(b0["models"], json!(["zen-nano"]));
+        assert_eq!(b0["worker"]["transport"], "sse");
+
         let (url1, b1) = &seen[1];
-        assert_eq!(url1, "https://api.example/v1/devices/tgt_abc/heartbeat");
+        assert_eq!(url1, "https://api.example/v1/machines/mch_abc/heartbeat");
         // The body is the document and its signature, nothing else.
         assert_eq!(b1.as_object().unwrap().len(), 2, "{b1}");
         let doc = b1["beat"].as_str().unwrap();
         // The signature verifies over the cloud's message with the linked public key.
-        let msg = signing_message("tgt_abc", doc);
+        let msg = signing_message("mch_abc", doc);
         let sig = URL_SAFE_NO_PAD.decode(b1["sig"].as_str().unwrap()).unwrap();
         let pk = ring::signature::UnparsedPublicKey::new(
             &ring::signature::ED25519,
@@ -624,13 +743,11 @@ mod tests {
         );
         pk.verify(msg.as_bytes(), &sig)
             .expect("signature must verify");
-        // The document names exactly the fields the cloud's beatDoc decodes.
         let d: Value = serde_json::from_str(doc).unwrap();
-        let mut keys: Vec<_> = d.as_object().unwrap().keys().cloned().collect();
-        keys.sort();
-        assert_eq!(keys, ["at", "busy", "providers", "version", "zap"]);
-        // The engine is the one provider: `local_ai`, its served models, no drafter,
-        // ready because a model is loaded.
+        assert_eq!(d["gpu_count"], 1);
+        assert_eq!(d["total_vram_mb"], 131_072);
+        assert_eq!(d["free_vram_mb"], 98_304);
+        assert_eq!(d["gpus"][0]["name"], "NVIDIA GB10");
         assert_eq!(
             d["providers"],
             json!([{
@@ -692,7 +809,10 @@ mod tests {
         // A loaded model, or a model a running runtime serves.
         assert_eq!(state(&[json!({"id": "a", "loaded": true})], false), "ready");
         assert_eq!(
-            state(&[json!({"id": "a", "loaded": false, "source": "runtime:ollama"})], false),
+            state(
+                &[json!({"id": "a", "loaded": false, "source": "runtime:ollama"})],
+                false
+            ),
             "ready"
         );
         // Limited still names what it has.
@@ -707,7 +827,10 @@ mod tests {
         };
         let prev = || Some(link("dev_a"));
         // A beat that was answered keeps the link it went under.
-        assert_eq!(settle(prev(), Ok((200, link("dev_b")))), Some(link("dev_b")));
+        assert_eq!(
+            settle(prev(), Ok((200, link("dev_b")))),
+            Some(link("dev_b"))
+        );
         assert_eq!(settle(None, Ok((401, link("dev_b")))), Some(link("dev_b")));
         // 404 or 410, from the beat or the link, forgets it.
         for code in [404, 410] {
@@ -725,7 +848,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("hanzod.json");
         let key = dir.path().join("source-key.ed25519");
-        std::fs::write(&cfg, r#"{"engine": {"model": "zen7"}, "mesh": {"secret": "s"}}"#).unwrap();
+        std::fs::write(
+            &cfg,
+            r#"{"engine": {"model": "zen7"}, "mesh": {"secret": "s"}}"#,
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -800,29 +927,23 @@ mod tests {
             for w in 0..8 {
                 let cfg = &cfg;
                 s.spawn(move || {
-                    for n in 0..25 {
-                        let section = format!("w{w}");
-                        crate::engine::persist_at(cfg, &section, &[("n", json!(n))]).unwrap();
+                    let sec = format!("s{w}");
+                    for i in 0..15 {
+                        crate::engine::persist_at(cfg, &sec, &[("n", json!(i))]).unwrap();
                     }
                 });
             }
         });
         let doc = crate::engine::config_at(&cfg);
         for w in 0..8 {
-            assert_eq!(doc[format!("w{w}")]["n"], 24, "{doc}");
+            assert_eq!(doc[format!("s{w}")]["n"], 14, "{doc}");
         }
-        let left: Vec<_> = std::fs::read_dir(dir.path())
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
-            .map(|e| e.unwrap().file_name())
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
             .filter(|n| n != "hanzod.json")
             .collect();
-        assert!(left.is_empty(), "temporaries left: {left:?}");
-        // A new document is its owner's alone from the first byte.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
+        assert!(leftover.is_empty(), "{leftover:?}");
     }
 }

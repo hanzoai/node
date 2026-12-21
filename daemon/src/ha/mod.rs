@@ -176,7 +176,7 @@ fn retired_settings_error<'a>(
 
 impl HaConfig {
     pub fn load() -> Self {
-        let raw = std::fs::read(paths::data().join("hanzod.json"))
+        let raw = std::fs::read(paths::config_file())
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or_default();

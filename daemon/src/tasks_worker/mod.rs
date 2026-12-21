@@ -15,9 +15,10 @@ mod placement;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub use hardware::GpuInventory;
-pub use hardware::{canonical_arch, canonical_os, detect_hardware, sanitize_hostname, uname_arch, HardwareInventory};
+pub use hardware::{
+    canonical_arch, canonical_os, detect_hardware, sanitize_hostname, uname_arch, GpuInventory,
+    HardwareInventory,
+};
 
 use crate::bot::Bot;
 use crate::cluster::ClusterCore;
@@ -421,17 +422,22 @@ fn linked_device() -> Option<String> {
     crate::machine::advertised(&crate::engine::config_path(), &key).map(|l| l.id)
 }
 
-/// A registry device id: `dev_` and 32 lowercase hex digits (`src_` for a record
-/// the registry minted under its former name). Nothing else is put in a queue name.
+/// A registry machine/device id: `mch_`, `mach_`, `dev_`, or `src_` followed by
+/// 32 lowercase hex digits. Nothing else is put in a queue name.
 pub(crate) fn is_device_id(id: &str) -> bool {
-    let Some(hex) = id.strip_prefix("dev_").or_else(|| id.strip_prefix("src_")) else {
+    let Some(hex) = id
+        .strip_prefix("mch_")
+        .or_else(|| id.strip_prefix("mach_"))
+        .or_else(|| id.strip_prefix("dev_"))
+        .or_else(|| id.strip_prefix("src_"))
+    else {
         return false;
     };
     hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
-    load_worker_config_at(&paths::data().join("hanzod.json"), hw)
+    load_worker_config_at(&paths::config_file(), hw)
 }
 
 fn load_worker_config_at(path: &std::path::Path, hw: &HardwareInventory) -> WorkerConfig {
@@ -601,9 +607,7 @@ impl TasksWorker {
         let slots = Slots::new(cfg.cpu_slots);
         let gpu_lock_path = match cfg.gpu_lock_path.as_deref() {
             Some(p) => PathBuf::from(p),
-            None => dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".hanzo")
+            None => paths::hanzo_home()
                 .join("research")
                 .join("controller")
                 .join("gpu.lock"),
@@ -1065,6 +1069,9 @@ impl TasksWorker {
             "cpu_model": self.hw.cpu_model,
             "memory": self.hw.memory_bytes,
             "gpus": self.hw.gpus,
+            "gpu_count": self.hw.gpu_count(),
+            "total_vram_mb": self.hw.total_vram_mb(),
+            "free_vram_mb": self.hw.free_vram_mb(),
             "backends": self.hw.backends,
             "engine": engine,
             "busy": st.busy,
@@ -1259,7 +1266,8 @@ impl TasksWorker {
     /// `physical` is the machine as detected.
     pub(super) fn registration_payload(&self, worker_id: &str) -> Value {
         let cap = self.effective();
-        let gpus: &[hardware::GpuInventory] = if cap.gpus == 0 { &[] } else { &self.hw.gpus };
+        let (gpus, gpu_count, total_vram_mb, free_vram_mb, backends) =
+            self.hw.effective_compute(cap.gpus);
         let mut reg = json!({
             "hostname": worker_id,
             "os": self.hw.os,
@@ -1271,6 +1279,10 @@ impl TasksWorker {
             "version": format!("hanzod/{}", env!("CARGO_PKG_VERSION")),
             "jobQueue": JOBS_NS,
             "gpus": gpus,
+            "gpu_count": gpu_count,
+            "total_vram_mb": total_vram_mb,
+            "free_vram_mb": free_vram_mb,
+            "backends": backends,
             "capabilities": self.capabilities(),
         });
         if !self.hw.cuda.is_empty() {
@@ -1282,8 +1294,8 @@ impl TasksWorker {
         if !self.hw.rocm.is_empty() {
             reg["rocm"] = json!(self.hw.rocm);
         }
-        // Why this host is or is not on `/v1/devices`, so the fleet can show a
-        // machine that dials in but never links (dgx, evo, isis, van on 0.6.8).
+        // Why this host is or is not on `/v1/machines`, so the fleet can show a
+        // machine that dials in but never links.
         if let Some(link) = crate::sync::device_link_summary() {
             reg["deviceLink"] = link;
         }

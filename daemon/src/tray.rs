@@ -277,7 +277,7 @@ impl ksni::Tray for HanzoTray {
                             let id = model_id.clone();
                             this.rt.spawn(async move {
                                 if let Err(e) = eng.start_model(Some(&id)).await {
-                                    eprintln!("hanzod tray: failed to load {id}: {e}");
+                                    tracing::warn!(model = %id, error = %e, "hanzod tray: failed to load model");
                                 }
                                 notify.notify_one();
                             });
@@ -354,7 +354,7 @@ impl ksni::Tray for HanzoTray {
                     label: label.into(),
                     activate: Box::new(|this: &mut Self| {
                         if let Err(e) = crate::capacity::toggle_gpu() {
-                            eprintln!("hanzod tray: capacity policy not changed: {e}");
+                            tracing::warn!(error = %e, "hanzod tray: capacity policy not changed");
                         }
                         this.refresh_notify.notify_one();
                     }),
@@ -546,19 +546,19 @@ pub fn maybe_spawn(
                 match tray.spawn().await {
                     Ok(h) => {
                         let b = crate::brand::current();
-                        eprintln!(
-                            "{}: system tray registered ({}, {} loaded models, {} on disk, {} peers — event-driven)",
-                            b.daemon_name(),
-                            b.service_id(),
-                            initial.loaded.len(),
-                            initial.disk_models.len(),
-                            initial.peers.len()
+                        tracing::info!(
+                            daemon = b.daemon_name(),
+                            service_id = b.service_id(),
+                            loaded = initial.loaded.len(),
+                            disk_models = initial.disk_models.len(),
+                            peers = initial.peers.len(),
+                            "system tray registered (event-driven)"
                         );
                         handle = Some(h);
                         break;
                     }
                     Err(e) => {
-                        eprintln!("hanzod: tray registration pending ({e}); retrying");
+                        tracing::debug!(error = %e, "hanzod: tray registration pending; retrying");
                     }
                 }
             }

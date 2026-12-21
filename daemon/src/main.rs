@@ -83,7 +83,7 @@ const SIGNIN_ORIGIN: &str = "https://hanzo.ai";
 const CHAIN_RELEASES: &str = "https://github.com/hanzoai/node/releases/download";
 
 fn config() -> serde_json::Value {
-    std::fs::read(paths::data().join("hanzod.json"))
+    std::fs::read(paths::config_file())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
@@ -179,7 +179,7 @@ fn main() -> ExitCode {
                     }
                 },
                 None => {
-                    let raw = std::fs::read(paths::data().join("hanzod.json"))
+                    let raw = std::fs::read(paths::config_file())
                         .ok()
                         .and_then(|b| serde_json::from_slice(&b).ok())
                         .unwrap_or_default();
@@ -278,7 +278,7 @@ async fn queue_worker() -> std::io::Result<()> {
             "HANZO_DATA_DIR must name a directory of its own, not hanzod's",
         ));
     }
-    let pins = Arc::new(pins::Pins::load(&paths::data().join("pins.json")));
+    let pins = Arc::new(pins::Pins::load(&paths::node_file("pins.json")));
     let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
     let upstream: cloud::Upstream = Arc::new(std::sync::Mutex::new(None));
     // The engine is built but never supervised: no reaper, no autostart, so this
@@ -308,7 +308,7 @@ async fn queue_worker() -> std::io::Result<()> {
     );
     worker.queue_only();
     let _handle = worker.spawn();
-    eprintln!("hanzod worker: serving {:?}", worker.claim_queues());
+    tracing::info!(queues = ?worker.claim_queues(), "hanzod worker serving");
     #[cfg(unix)]
     {
         let mut term = signal(SignalKind::terminate())?;
@@ -360,7 +360,7 @@ async fn ha_serve_only() -> std::io::Result<()> {
 }
 
 async fn run() -> std::io::Result<()> {
-    let pins = Arc::new(pins::Pins::load(&paths::data().join("pins.json")));
+    let pins = Arc::new(pins::Pins::load(&paths::node_file("pins.json")));
     let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
     let table_cell: Arc<OnceLock<Arc<table::Table>>> = Arc::new(OnceLock::new());
 
@@ -551,7 +551,7 @@ async fn run() -> std::io::Result<()> {
             }
             #[cfg(unix)]
             {
-                eprintln!("hanzod: {http}: {e}; serving the socket only");
+                tracing::warn!(http = %http, error = %e, "hanzod HTTP listener unavailable; serving socket only");
                 None
             }
         }

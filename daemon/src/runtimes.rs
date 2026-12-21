@@ -197,7 +197,7 @@ pub fn upstream_auth_header(runtime_id: &str) -> Option<String> {
 }
 
 fn read_config() -> Value {
-    std::fs::read(paths::data().join("hanzod.json"))
+    std::fs::read(paths::config_file())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()

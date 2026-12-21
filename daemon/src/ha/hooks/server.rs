@@ -141,13 +141,13 @@ pub async fn spawn_from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<
         let initialized = match api.init().await {
             Ok(()) => true,
             Err(HookError::Engine(m)) => {
-                eprintln!("hanzod ha hook: {svc} deferred init (waiting for local engine): {m}");
+                tracing::debug!(service = svc, reason = %m, "hanzod ha hook deferred init (waiting for local engine)");
                 false
             }
             Err(e) => return Err(format!("{svc} hook init: {}", e.message())),
         };
         let (stop, rx) = watch::channel(false);
-        eprintln!("hanzod ha hook: serving {svc} on {addr}");
+        tracing::info!(service = svc, addr = %addr, "hanzod ha hook serving");
         let task = tokio::spawn(serve_until_with_init(l, cfg, api, rx, Arc::new(AtomicBool::new(initialized))));
         out.push(HookHandle { service: svc, addr, stop, task: Some(task) });
     }
@@ -198,7 +198,7 @@ async fn serve_until_with_init(
                     if !wd_init.load(Ordering::Acquire) {
                         if wd.init().await.is_ok() {
                             wd_init.store(true, Ordering::Release);
-                            eprintln!("hanzod ha hook: {wd_svc} initialized after engine became reachable");
+                            tracing::info!(service = wd_svc, "hanzod ha hook initialized after engine became reachable");
                         }
                     } else {
                         let _ = wd.watchdog().await;

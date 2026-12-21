@@ -91,7 +91,7 @@ fn resolve_cloud_api() -> String {
             return env_url.trim().trim_end_matches('/').to_string();
         }
     }
-    let file_cfg: Value = std::fs::read(paths::data().join("hanzod.json"))
+    let file_cfg: Value = std::fs::read(paths::config_file())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -165,9 +165,11 @@ pub fn spawn_cloud_rendezvous(fabric: Arc<MeshFabric>) {
                     AnnounceOutcome::Unsupported(code) => {
                         if !unsupported_logged {
                             unsupported_logged = true;
-                            eprintln!(
-                                "hanzod mesh_cloud: {url} returned HTTP {code} (unsupported); backing off to {}s",
-                                UNSUPPORTED_BACKOFF.as_secs()
+                            tracing::debug!(
+                                url = %url,
+                                status = code,
+                                backoff_secs = UNSUPPORTED_BACKOFF.as_secs(),
+                                "hanzod mesh_cloud: endpoint unsupported; backing off"
                             );
                         }
                     }

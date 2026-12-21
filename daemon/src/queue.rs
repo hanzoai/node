@@ -8,7 +8,7 @@
 //! priority first (P1-P4), FIFO within a priority (see
 //! `tasks_worker::claim_queues`), natively by `hanzod`'s unified embedded worker
 //! (and optionally by a standalone `hanzod worker` in `queue_only` mode). A
-//! machine is addressed by the id the cloud registry issued it (`GET /v1/devices`),
+//! machine is addressed by the id the cloud registry issued it (`GET /v1/machines`),
 //! never by its name.
 
 use serde_json::{json, Value};
@@ -62,7 +62,7 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
                 let id = val()?;
                 if !crate::tasks_worker::is_device_id(&id) {
                     return Err(format!(
-                        "--target is a device id (dev_ and 32 hex digits, from `GET /v1/devices`), not {id}"
+                        "--target is a machine id (from `GET /v1/machines`), not {id}"
                     ));
                 }
                 target = id;
@@ -435,7 +435,7 @@ fn flag(args: &[String], name: &str) -> Option<u64> {
 
 /// `hanzod admit`: exit 0 when the host has the headroom, 1 when the caller must wait.
 pub fn admit(args: &[String]) -> i32 {
-    let cfg: Value = std::fs::read(crate::paths::data().join("hanzod.json"))
+    let cfg: Value = std::fs::read(crate::paths::config_file())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();

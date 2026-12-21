@@ -244,7 +244,7 @@ impl EmbeddedMultiChain {
             Ok(Some(c)) => c,
             Ok(None) => return None,
             Err(e) => {
-                eprintln!("{}: embedded multi-chain config error: {e}", brand.daemon_name());
+                tracing::warn!(daemon = brand.daemon_name(), error = %e, "embedded multi-chain config error");
                 return None;
             }
         };
@@ -281,16 +281,16 @@ impl EmbeddedMultiChain {
                 flags.pq_finality_heights = bg_cfg.pq_finality_heights.clone();
                 flags.strict_sealed = bg_cfg.strict_sealed;
 
-                eprintln!(
-                    "{}: starting embedded 9-chain validator (data={} rpc={} mesh={} peers={} strict_sealed={} pq_finality={:?}/{:?})",
-                    brand.daemon_name(),
-                    bg_cfg.data.display(),
-                    bg_cfg.rpc,
-                    bg_cfg.mesh,
-                    bg_cfg.peers.len(),
-                    bg_cfg.strict_sealed,
-                    bg_cfg.pq_finality_height,
-                    bg_cfg.pq_finality_heights.len()
+                tracing::info!(
+                    daemon = brand.daemon_name(),
+                    data = %bg_cfg.data.display(),
+                    rpc = %bg_cfg.rpc,
+                    mesh = %bg_cfg.mesh,
+                    peers = bg_cfg.peers.len(),
+                    strict_sealed = bg_cfg.strict_sealed,
+                    pq_finality = ?bg_cfg.pq_finality_height,
+                    pq_finality_overrides = bg_cfg.pq_finality_heights.len(),
+                    "starting embedded 9-chain validator"
                 );
 
                 match hanzo_chain::MultiNode::start(spec, flags) {
@@ -306,9 +306,10 @@ impl EmbeddedMultiChain {
                                 }
                             }
                             Err(e) => {
-                                eprintln!(
-                                    "{}: embedded 9-chain validator exited with error: {e}",
-                                    brand.daemon_name()
+                                tracing::warn!(
+                                    daemon = brand.daemon_name(),
+                                    error = %e,
+                                    "embedded 9-chain validator exited with error"
                                 );
                                 if let Ok(mut w) = bg_state.write() {
                                     *w = EmbeddedState::Error(e);
@@ -317,9 +318,10 @@ impl EmbeddedMultiChain {
                         }
                     }
                     Err(e) => {
-                        eprintln!(
-                            "{}: embedded 9-chain validator failed to start: {e}",
-                            brand.daemon_name()
+                        tracing::warn!(
+                            daemon = brand.daemon_name(),
+                            error = %e,
+                            "embedded 9-chain validator failed to start"
                         );
                         if let Ok(mut w) = bg_state.write() {
                             *w = EmbeddedState::Error(e);
@@ -331,9 +333,10 @@ impl EmbeddedMultiChain {
         let handle = match spawn_res {
             Ok(h) => h,
             Err(e) => {
-                eprintln!(
-                    "{}: failed to spawn embedded 9-chain thread: {e}",
-                    brand.daemon_name()
+                tracing::warn!(
+                    daemon = brand.daemon_name(),
+                    error = %e,
+                    "failed to spawn embedded 9-chain thread"
                 );
                 return None;
             }

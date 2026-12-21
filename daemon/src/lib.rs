@@ -82,7 +82,7 @@ fn handle_cell() -> &'static Mutex<Option<RuntimeHandle>> {
 }
 
 fn config() -> serde_json::Value {
-    std::fs::read(paths::data().join("hanzod.json"))
+    std::fs::read(paths::config_file())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()

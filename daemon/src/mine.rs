@@ -24,7 +24,7 @@ impl Mine {
     }
 
     pub fn local() -> Mine {
-        Mine::at(crate::paths::data().join("mine.json"))
+        Mine::at(crate::paths::node_file("mine.json"))
     }
 
     /// What is registered, or the idle answer.

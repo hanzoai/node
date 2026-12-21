@@ -615,7 +615,7 @@ impl StorePaths {
     pub fn system() -> Self {
         let data = paths::data();
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let hanzo_home = home.join(".hanzo");
+        let hanzo_home = paths::hanzo_home();
         Self {
             primary_file: data.join("lifecycle.json"),
             mirror_file: hanzo_home.join("lifecycle").join("state.json"),

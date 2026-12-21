@@ -175,7 +175,7 @@ impl Default for UniverseConfig {
 }
 
 impl UniverseConfig {
-    pub fn config_path() -> PathBuf { paths::data().join("universe.json") }
+    pub fn config_path() -> PathBuf { paths::node_file("universe.json") }
 
     pub fn from_env() -> Self {
         let auto_reconcile = std::env::var("HANZO_RECONCILE_AUTO").ok().is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));

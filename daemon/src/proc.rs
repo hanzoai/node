@@ -110,13 +110,13 @@ pub fn should_log_signature(signature: &str, min_interval: Duration) -> Option<u
     }
 }
 
-/// Emit an error line to stderr at most once per second per `signature`.
+/// Emit a rate-limited warning at most once per second per `signature` via tracing.
 pub fn rate_limited_eprintln(signature: &str, msg: &str) {
     if let Some(suppressed) = should_log_signature(signature, Duration::from_secs(1)) {
         if suppressed > 0 {
-            eprintln!("{msg} (suppressed {suppressed} repeated occurrences)");
+            tracing::warn!(signature, suppressed, "{msg}");
         } else {
-            eprintln!("{msg}");
+            tracing::warn!(signature, "{msg}");
         }
     }
 }

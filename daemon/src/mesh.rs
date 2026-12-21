@@ -372,7 +372,7 @@ pub fn detect_lan_ip() -> IpAddr {
 }
 
 fn load_or_init_node_id() -> String {
-    let path = paths::data().join("machine-id");
+    let path = paths::node_file("machine-id");
     if let Ok(existing) = std::fs::read_to_string(&path) {
         let clean = existing.trim();
         if clean.len() >= 12 {
@@ -443,7 +443,7 @@ pub struct S3NodeAdvertise {
 pub struct NodeCard {
     pub node_id: String,
     pub hostname: String,
-    /// This host's `/v1/devices` record id, once linked; absent from a peer that
+    /// This host's `/v1/machines` record id, once linked; absent from a peer that
     /// predates it or has not linked. Display only: the card's auth tag covers
     /// node_id, mesh_addr, seq and timestamp, not this field, so it is never a
     /// join or trust key.
@@ -565,7 +565,7 @@ pub struct MeshConfig {
 
 impl MeshConfig {
     pub fn from_env_and_disk() -> Self {
-        let file_cfg: Value = std::fs::read(paths::data().join("hanzod.json"))
+        let file_cfg: Value = std::fs::read(paths::config_file())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -715,7 +715,7 @@ impl MeshFabric {
         })
     }
 
-    /// Names the `/v1/devices` record this host is on its card; empty when unlinked.
+    /// Names the `/v1/machines` record this host is on its card; empty when unlinked.
     pub fn set_device_id(&self, id: &str) {
         *self.device_id.lock().unwrap() = id.to_string();
     }
@@ -997,7 +997,7 @@ impl MeshFabric {
         drop(seeds);
         if persist {
             if let Err(e) = crate::engine::persist_field("mesh", "peers", json!(all)) {
-                eprintln!("hanzod mesh: keeping seed peers in hanzod.json: {e}");
+                tracing::warn!(error = %e, "hanzod mesh: keeping seed peers in hanzod.json");
             }
         }
         self.wake.notify_waiters();

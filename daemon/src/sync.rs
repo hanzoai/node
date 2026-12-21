@@ -13,12 +13,13 @@
 //!    rollback backup), and trigger a clean reload/restart when `hanzod` itself
 //!    updates.
 //! 3. Keep this host live on the cloud: a signed heartbeat to
-//!    `{cloud_api}/v1/devices/{id}/heartbeat` under the host's one device key
-//!    (`crate::machine`, shared with the `hanzo` CLI), so its device row says
+//!    `{cloud_api}/v1/machines/{id}/heartbeat` under the host's one machine key
+//!    (`crate::machine`, shared with the `hanzo` CLI), so its machine row says
 //!    what is here now rather than what was last typed on it: its engine as a
-//!    `local_ai` provider with the models it serves. The id is kept in
-//!    `hanzod.json` beside the fingerprint of the key that linked it, and named
-//!    on the mesh card as `device_id` while that key is the one on disk.
+//!    `local_ai` provider with the models it serves and its full multi-GPU
+//!    compute inventory. The id is kept in `~/.hanzo/node/hanzod.json` beside
+//!    the fingerprint of the key that linked it, and named on the mesh card as
+//!    `device_id` while that key is the one on disk.
 
 use crate::engine::Engine;
 use crate::ledger::Ledger;
@@ -50,10 +51,10 @@ const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap per binary
 /// engine `limited` with none.
 const MODELS_WITHIN: Duration = Duration::from_secs(3);
 
-/// The last device link-and-beat outcome, as the fleet registration reports it:
-/// whether this host is on `/v1/devices`, the status the cloud answered and why
+/// The last machine link-and-beat outcome, as the fleet registration reports it:
+/// whether this host is on `/v1/machines`, the status the cloud answered and why
 /// not when it is not. Kept apart from [`SyncCore`] so the task worker, which
-/// registers this host on the fleet, can say why the device row is missing.
+/// registers this host on the fleet, can say why the machine row is missing.
 static DEVICE_LINK: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
 
 /// What [`DEVICE_LINK`] holds now, if a link has been tried since start.
@@ -99,7 +100,7 @@ fn resolve_cloud_api() -> String {
             return env_url.trim().trim_end_matches('/').to_string();
         }
     }
-    let file_cfg: Value = std::fs::read(paths::data().join("hanzod.json"))
+    let file_cfg: Value = std::fs::read(paths::config_file())
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -208,7 +209,7 @@ impl Default for SyncConfig {
 
 impl SyncConfig {
     pub fn config_path() -> PathBuf {
-        paths::data().join("sync.json")
+        paths::node_file("sync.json")
     }
 
     pub fn load() -> Self {
@@ -357,7 +358,7 @@ pub struct ComputeHeartbeatState {
     /// other key links again first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_key: Option<String>,
-    /// The status `POST /v1/devices` last refused the link with, if the last
+    /// The status `POST /v1/machines` last refused the link with, if the last
     /// heartbeat got no further than the link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_refused: Option<u16>,
@@ -689,11 +690,12 @@ impl SyncCore {
         }))
     }
 
-    /// Keep this host live on the cloud: link it unless an id is held for the key
-    /// on disk (linking is idempotent on the owner and the key) and send one signed heartbeat to
-    /// `/v1/devices/{id}/heartbeat` reporting the engine as a `local_ai` provider
-    /// with the models `GET /v1/ai/models` lists. After a 410 it does neither: the
-    /// key was revoked, and only a new key links again.
+    /// Keep this host live on the cloud: link it at `POST /v1/machines` unless an
+    /// id is held for the key on disk (linking is idempotent on the owner and the
+    /// key) and send one signed heartbeat to `/v1/machines/{id}/heartbeat`
+    /// reporting the engine as a `local_ai` provider with the models
+    /// `GET /v1/ai/models` lists alongside its multi-GPU compute inventory. After
+    /// a 410 it does neither: the key was revoked, and only a new key links again.
     /// The local hardware inventory still rides in the answer for `GET /v1/sync`.
     pub async fn heartbeat(self: &Arc<Self>) -> Result<Value, String> {
         if self.revoked() {
@@ -717,6 +719,13 @@ impl SyncCore {
         let api = cfg.cloud_api.trim_end_matches('/').to_string();
         let version = env!("CARGO_PKG_VERSION");
         let payload = build_compute_heartbeat_payload(&cfg, &card, &hw, mesh_peers);
+        let worker_meta = json!({
+            "transport": "sse",
+            "node_id": card.node_id,
+            "mesh_addr": card.mesh_addr,
+            "mesh_peers": mesh_peers,
+        });
+        let profile = crate::machine::MachineProfile::from_hardware(&hw, providers, worker_meta);
 
         let post = |u: &str, b: &Value, t: Option<&str>| post_heartbeat(u, b, t);
         let prev = self.state.lock().unwrap().compute.linked();
@@ -729,7 +738,7 @@ impl SyncCore {
             let path = self
                 .key
                 .as_deref()
-                .ok_or((None, "no config directory for the machine key".to_string()))?;
+                .ok_or((None, "no auth directory for the machine key".to_string()))?;
             let kp = crate::machine::load_or_create_keypair(path).map_err(|e| (None, e))?;
             let key = crate::machine::fingerprint(&kp);
             let beat = |id: &str| {
@@ -741,6 +750,7 @@ impl SyncCore {
                     version,
                     &crate::machine::zap(Some(token), id),
                     providers,
+                    &profile,
                     0,
                     &post,
                 )
@@ -762,6 +772,7 @@ impl SyncCore {
                 &kp,
                 &crate::machine::host_name(),
                 version,
+                &profile,
                 &post,
             )?;
             let (share_scope, run_jobs) = crate::machine::desired_org_sharing(&self.settings);
@@ -816,9 +827,10 @@ impl SyncCore {
         self.mesh.set_device_id(link.map_or("", |l| l.id.as_str()));
         if crate::machine::saved(&self.settings).as_ref() != link {
             if let Err(e) = crate::machine::save(&self.settings, link) {
-                eprintln!(
-                    "hanzod sync: keeping the device link in {}: {e}",
-                    self.settings.display()
+                tracing::warn!(
+                    path = %self.settings.display(),
+                    error = %e,
+                    "hanzod sync: keeping the machine link"
                 );
             }
         }
@@ -834,7 +846,7 @@ impl SyncCore {
         match outcome {
             Ok((code, body, link)) => {
                 let id = link.id;
-                st.endpoint = format!("{api}/v1/devices/{id}/heartbeat");
+                st.endpoint = format!("{api}/v1/machines/{id}/heartbeat");
                 st.registered = (200..300).contains(&code);
                 st.last_status_code = Some(code);
                 st.revoked = code == 410;
@@ -855,7 +867,7 @@ impl SyncCore {
                 }))
             }
             Err((code, e)) => {
-                st.endpoint = format!("{api}/v1/devices");
+                st.endpoint = format!("{api}/v1/machines");
                 st.registered = false;
                 st.last_status_code = code;
                 st.revoked = code == Some(410);
@@ -905,7 +917,7 @@ impl SyncCore {
                 if cfg.compute_mining {
                     let beaten = core_hb.heartbeat().await.is_ok();
                     if core_hb.revoked() {
-                        eprintln!("hanzod sync: {}", revoked_error());
+                        tracing::warn!(error = %revoked_error(), "hanzod sync: machine key revoked");
                         break;
                     }
                     // Only a cloud whose link route is missing backs off; a beat's
@@ -914,11 +926,11 @@ impl SyncCore {
                     if refused.is_some_and(is_unsupported_heartbeat_status) {
                         if !unsupported_logged {
                             unsupported_logged = true;
-                            eprintln!(
-                                "hanzod sync: {}/v1/devices link returned HTTP {} (unsupported); backing off to {}s",
-                                cfg.cloud_api.trim_end_matches('/'),
-                                refused.unwrap_or_default(),
-                                UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
+                            tracing::debug!(
+                                api = cfg.cloud_api.trim_end_matches('/'),
+                                status = refused.unwrap_or_default(),
+                                backoff_secs = UNSUPPORTED_HEARTBEAT_BACKOFF_SECS,
+                                "hanzod sync: /v1/machines link unsupported; backing off"
                             );
                         }
                     } else if beaten {
@@ -1246,6 +1258,9 @@ fn build_compute_heartbeat_payload(
     hw: &HardwareInventory,
     mesh_peers: usize,
 ) -> Value {
+    let gpu_count = hw.gpu_count();
+    let total_vram_mb = hw.total_vram_mb();
+    let free_vram_mb = hw.free_vram_mb();
     json!({
         "node_id": card.node_id,
         "hostname": hw.hostname,
@@ -1255,11 +1270,21 @@ fn build_compute_heartbeat_payload(
         "mesh_addr": card.mesh_addr,
         "mesh_peers": mesh_peers,
         "mining_enabled": cfg.compute_mining,
+        "gpu_count": gpu_count,
+        "total_vram_mb": total_vram_mb,
+        "free_vram_mb": free_vram_mb,
+        "gpus": hw.gpus,
+        "backends": hw.backends,
         "capabilities": {
             "inference": true,
             "tasks_worker": true,
             "s3_storage": true,
             "chain_validator": true,
+            "gpu_count": gpu_count,
+            "total_vram_mb": total_vram_mb,
+            "free_vram_mb": free_vram_mb,
+            "gpus": hw.gpus,
+            "backends": hw.backends,
         },
         "hardware": hw,
         "timestamp": now_unix(),
@@ -1616,15 +1641,15 @@ mod tests {
         let (out, sent) = beat(&core, vec![(201, r#"{"id":"dev_a"}"#), (200, "{}")]);
         assert!(out.unwrap()["registered"].as_bool().unwrap());
         assert_eq!(sent.len(), 2, "{sent:?}");
-        assert!(sent[0].starts_with("POST /v1/devices "), "{sent:?}");
-        assert!(sent[1].starts_with("POST /v1/devices/dev_a/heartbeat "), "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/machines "), "{sent:?}");
+        assert!(sent[1].starts_with("POST /v1/machines/dev_a/heartbeat "), "{sent:?}");
         assert_eq!(held(&core), linked("dev_a"));
 
         // The held id is beaten without linking.
         let (out, sent) = beat(&core, vec![(200, "{}")]);
         assert_eq!(out.unwrap()["status"], 200);
         assert_eq!(sent.len(), 1, "{sent:?}");
-        assert!(sent[0].starts_with("POST /v1/devices/dev_a/heartbeat "), "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/machines/dev_a/heartbeat "), "{sent:?}");
 
         // A restart names it from the start while the key is the one that linked it,
         // and never under another key.
@@ -1645,9 +1670,9 @@ mod tests {
         );
         assert!(out.unwrap()["registered"].as_bool().unwrap());
         assert_eq!(sent.len(), 3, "{sent:?}");
-        assert!(sent[0].starts_with("POST /v1/devices/dev_a/heartbeat "), "{sent:?}");
-        assert!(sent[1].starts_with("POST /v1/devices "), "{sent:?}");
-        assert!(sent[2].starts_with("POST /v1/devices/dev_c/heartbeat "), "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/machines/dev_a/heartbeat "), "{sent:?}");
+        assert!(sent[1].starts_with("POST /v1/machines "), "{sent:?}");
+        assert!(sent[2].starts_with("POST /v1/machines/dev_c/heartbeat "), "{sent:?}");
         assert_eq!(held(&core), linked("dev_c"));
         assert_eq!(waits(&core), 30);
 
@@ -1663,7 +1688,7 @@ mod tests {
         let (out, sent) = beat(&core, vec![(404, "{}")]);
         assert!(out.unwrap_err().contains("HTTP 404"));
         assert_eq!(sent.len(), 1, "{sent:?}");
-        assert!(sent[0].starts_with("POST /v1/devices "), "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/machines "), "{sent:?}");
         assert_eq!(held(&core), none);
         assert_eq!(waits(&core), UNSUPPORTED_HEARTBEAT_BACKOFF_SECS);
 
@@ -1675,8 +1700,8 @@ mod tests {
         std::fs::remove_file(&key).unwrap();
         let (_, sent) = beat(&core, vec![(201, r#"{"id":"dev_b"}"#), (200, "{}")]);
         assert_eq!(sent.len(), 2, "{sent:?}");
-        assert!(sent[0].starts_with("POST /v1/devices "), "{sent:?}");
-        assert!(sent[1].starts_with("POST /v1/devices/dev_b/heartbeat "), "{sent:?}");
+        assert!(sent[0].starts_with("POST /v1/machines "), "{sent:?}");
+        assert!(sent[1].starts_with("POST /v1/machines/dev_b/heartbeat "), "{sent:?}");
         assert_eq!(held(&core), linked("dev_b"));
 
         // A link answering 410 forgets the link everywhere and stops the host.

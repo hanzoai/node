@@ -331,11 +331,18 @@ fn build_test_worker(
         driver: "580.178".into(),
         rocm: String::new(),
         gpus: vec![GpuInventory {
+            index: 0,
+            vendor: "nvidia".into(),
             name: "NVIDIA GB10".into(),
+            memory_total_mb: 131_072,
+            memory_free_mb: 98_304,
             memory_total: "131072 MiB".into(),
             arch: "sm_121".into(),
             unified: true,
         }],
+        gpu_count: 1,
+        total_vram_mb: 131_072,
+        free_vram_mb: 98_304,
         backends: vec!["CPU".into(), "CUDA".into(), "VULKAN".into()],
     };
     let cfg = WorkerConfig {
@@ -1583,6 +1590,9 @@ fn trusted_submitters_config_load_and_persist_round_trip() {
         driver: "580.178".into(),
         rocm: String::new(),
         gpus: vec![],
+        gpu_count: 0,
+        total_vram_mb: 0,
+        free_vram_mb: 0,
         backends: vec!["CPU".into(), "CUDA".into()],
     };
 
@@ -1968,6 +1978,9 @@ fn trusted_grants_config_load_and_persist_round_trip() {
         driver: "580.178".into(),
         rocm: String::new(),
         gpus: vec![],
+        gpu_count: 0,
+        total_vram_mb: 0,
+        free_vram_mb: 0,
         backends: vec!["CPU".into(), "CUDA".into()],
     };
 
@@ -2054,6 +2067,9 @@ fn build_named_test_worker(
         driver: "570.0".into(),
         rocm: String::new(),
         gpus: vec![],
+        gpu_count: 0,
+        total_vram_mb: 0,
+        free_vram_mb: 0,
         backends: vec!["CPU".into(), "CUDA".into()],
     };
     let cfg = WorkerConfig {
@@ -2408,4 +2424,138 @@ async fn a_research_run_that_is_not_the_workers_still_stops_the_claim() {
 
     release(dir.path(), "long");
     until("the job to complete", || srv.completes.load(Ordering::SeqCst) == 1).await;
+}
+
+#[tokio::test]
+async fn zero_gpu_host_registers_cpu_only_and_rejects_gpu_jobs() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+    let pins = Arc::new(Pins::load(&dir.path().join("pins.json")));
+    let engine = Arc::new(Engine::new(pins));
+    let notify = Arc::new(Notify::new());
+    let dev = Arc::new(Dev::with_notify(ledger.clone(), Some(engine.clone()), notify.clone()));
+    let research = Arc::new(
+        Research::with_db_path_and_notify(
+            dir.path().join("research.sqlite"),
+            ledger.clone(),
+            notify.clone(),
+        )
+        .allow_workspace_for_test(),
+    );
+    let bot = Arc::new(Bot::with_db_path(
+        dir.path().join("bot.sqlite"),
+        ledger.clone(),
+        engine.clone(),
+        Some(srv.addr.clone()),
+    ));
+    let upstream = Arc::new(Mutex::new(None));
+    let team = Arc::new(Team::with_db_path(
+        dir.path().join("team.sqlite"),
+        ledger.clone(),
+        upstream.clone(),
+        Some(srv.addr.clone()),
+    ));
+    let cluster = ClusterCore::new(ledger, upstream);
+
+    // 0-GPU CPU-only host (e.g. `van` before installing a GPU).
+    let hw = HardwareInventory {
+        hostname: "van".into(),
+        os: "linux".into(),
+        arch: "amd64".into(),
+        cpus: 16,
+        cpu_model: "AMD EPYC".into(),
+        memory_bytes: 64 << 30,
+        cuda: String::new(),
+        driver: String::new(),
+        rocm: String::new(),
+        gpus: vec![],
+        gpu_count: 0,
+        total_vram_mb: 0,
+        free_vram_mb: 0,
+        backends: vec!["CPU".into()],
+    };
+    let cfg = WorkerConfig {
+        enabled: true,
+        cloud_api: srv.addr.clone(),
+        worker_id: "van".into(),
+        when_idle_only: true,
+        targeted_only: false,
+        max_gpu_util_pct: 75.0,
+        probe_gpu_util: false,
+        max_job_memory_gb: None,
+        min_free_memory_gb: 0,
+        min_free_disk_gb: None,
+        queue_only: false,
+        p1_reserve_gb: 0,
+        gpu_lock_path: None,
+        tiers: vec![],
+        force_busy_reason: None,
+        owner_runs: true,
+        cpu_slots: 4,
+        accept_others: true,
+        trusted_submitters: vec![],
+        trusted_grants: vec![],
+    };
+    let worker = TasksWorker::for_test(
+        cfg,
+        hw,
+        dev,
+        research,
+        bot,
+        team,
+        engine,
+        cluster,
+        notify,
+        "test-jwt-token",
+        dir.path().join("gpu.lock"),
+    );
+
+    // Registration & heartbeat succeed cleanly with 0 GPUs and CPU-only backend.
+    worker.register_and_heartbeat("test-jwt-token").await.unwrap();
+    let reg = worker.registration_payload("van");
+    assert_eq!(reg["gpus"], json!([]));
+    assert_eq!(reg["gpu_count"], 0);
+    assert_eq!(reg["total_vram_mb"], 0);
+    assert_eq!(reg["backends"], json!(["CPU"]));
+    assert_eq!(srv.fleet_regs.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.fleet_hbs.load(Ordering::SeqCst), 1);
+
+    // GPU-required jobs (`required_backend: "CUDA"` and `gpu_count: 1`) are deferred/rejected.
+    srv.queued.lock().unwrap().push((
+        GPU.into(),
+        json!({
+            "execution": { "workflowId": "wf-gpu-backend", "runId": "run-1" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": GPU,
+            "input": { "command": "echo should-not-run", "required_backend": "CUDA", "sync_cloud": false }
+        }),
+    ));
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+
+    srv.queued.lock().unwrap().push((
+        GPU.into(),
+        json!({
+            "execution": { "workflowId": "wf-gpu-count", "runId": "run-2" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": GPU,
+            "input": { "command": "echo should-not-run", "gpu_count": 1, "sync_cloud": false }
+        }),
+    ));
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+
+    // CPU-only job runs and completes cleanly on the 0-GPU host.
+    srv.queued.lock().unwrap().push((
+        GPU.into(),
+        json!({
+            "execution": { "workflowId": "wf-cpu-ok", "runId": "run-3" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": GPU,
+            "input": { "command": "echo cpu-ok", "required_backend": "CPU", "gpu_count": 0, "sync_cloud": false }
+        }),
+    ));
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
 }

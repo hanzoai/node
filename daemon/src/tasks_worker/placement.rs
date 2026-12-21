@@ -121,9 +121,18 @@ impl TasksWorker {
         .await
         .unwrap_or_default();
         let identity = self.live_identity().await.as_ref().and_then(measured);
+        let (gpus, gpu_count, total_vram_mb, free_vram_mb, backends) =
+            self.hw.effective_compute(cap.gpus);
         json!({
-            "device_id": device, "queue": queue, "arch": canonical_arch(&self.hw.arch),
-            "backends": self.hw.backends, "gpu_count": cap.gpus, "available_gib": headroom,
+            "device_id": device,
+            "queue": queue,
+            "arch": canonical_arch(&self.hw.arch),
+            "backends": backends,
+            "gpu_count": gpu_count,
+            "gpus": gpus,
+            "total_vram_mb": total_vram_mb,
+            "free_vram_mb": free_vram_mb,
+            "available_gib": headroom,
             "identity": identity,
         })
     }

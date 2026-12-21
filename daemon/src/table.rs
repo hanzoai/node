@@ -313,7 +313,7 @@ mod tests {
         let (a, b) = (fake("/v1"), fake("/v1/dev"));
         let t = Table::new(vec![a.clone(), b.clone()]);
         assert_eq!(t.route("/v1/dev/session").await.unwrap().0.prefix(), "/v1/dev");
-        assert_eq!(t.route("/v1/devices").await.unwrap().0.prefix(), "/v1");
+        assert_eq!(t.route("/v1/machines").await.unwrap().0.prefix(), "/v1");
         assert!(t.route("/healthz").await.is_err());
     }
 

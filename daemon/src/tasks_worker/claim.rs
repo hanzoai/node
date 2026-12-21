@@ -341,7 +341,10 @@ impl TasksWorker {
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
         let placement = self.placement(&cfg).await;
-        let gpus_count = self.effective().gpus;
+        let cap = self.effective();
+        let (gpu_slice, gpus_count, total_vram_mb, free_vram_mb, backends) =
+            self.hw.effective_compute(cap.gpus);
+        let gpu_devices = gpu_slice.to_vec();
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
         let tok = token.to_string();
@@ -375,6 +378,11 @@ impl TasksWorker {
             let hb_body = json!({
                 "details": {
                     "gpus": gpus_count,
+                    "gpu_count": gpus_count,
+                    "gpu_devices": gpu_devices,
+                    "total_vram_mb": total_vram_mb,
+                    "free_vram_mb": free_vram_mb,
+                    "backends": backends,
                     "ts": ts,
                     "busy": is_busy,
                     "busy_reason": busy_reason,
@@ -425,7 +433,10 @@ impl TasksWorker {
         let wid = cfg.worker_id.clone();
         let tok = token.to_string();
         let placement = self.placement(&cfg).await;
-        let gpus_count = self.effective().gpus;
+        let cap = self.effective();
+        let (gpu_slice, gpus_count, total_vram_mb, free_vram_mb, backends) =
+            self.hw.effective_compute(cap.gpus);
+        let gpu_devices = gpu_slice.to_vec();
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
 
@@ -434,6 +445,11 @@ impl TasksWorker {
             let hb_body = json!({
                 "details": {
                     "gpus": gpus_count,
+                    "gpu_count": gpus_count,
+                    "gpu_devices": gpu_devices,
+                    "total_vram_mb": total_vram_mb,
+                    "free_vram_mb": free_vram_mb,
+                    "backends": backends,
                     "ts": ts,
                     "busy": is_busy,
                     "busy_reason": busy_reason,
@@ -664,7 +680,7 @@ impl TasksWorker {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(e) = me.run_admitted(job).await {
-                eprintln!("hanzod tasks_worker: job did not finish cleanly: {e}");
+                tracing::warn!(error = %e, "hanzod tasks_worker: job did not finish cleanly");
             }
             me.idle_notify.notify_one();
         });
@@ -764,8 +780,10 @@ impl TasksWorker {
                 ClaimOutcome::Forbidden(detail) => {
                     forbidden_count += 1;
                     if self.forbidden_queues.lock().unwrap().insert(q.clone()) {
-                        eprintln!(
-                            "hanzod tasks_worker: skipping forbidden queue {q}: {detail}"
+                        tracing::debug!(
+                            queue = %q,
+                            detail = %detail,
+                            "hanzod tasks_worker: skipping forbidden queue"
                         );
                     }
                     last_forbidden = Some(detail);
@@ -1152,8 +1170,9 @@ impl TasksWorker {
         .await
         .map_err(|e| format!("terminal delivery task failed: {e}"))?;
         if let Err(e) = delivered {
-            eprintln!(
-                "hanzod tasks_worker: terminal result delivery failed (leaving lease recoverable): {e}"
+            tracing::warn!(
+                error = %e,
+                "hanzod tasks_worker: terminal result delivery failed (leaving lease recoverable)"
             );
             return Err(e);
         }
@@ -1176,8 +1195,11 @@ impl TasksWorker {
                     TERMINAL_DELIVERY_ATTEMPTS,
                     TERMINAL_DELIVERY_BASE_BACKOFF,
                 ) {
-                    eprintln!(
-                        "hanzod tasks_worker: failed to terminate bridged workflow {bwf}/{brun}: {e}"
+                    tracing::warn!(
+                        workflow = %bwf,
+                        run = %brun,
+                        error = %e,
+                        "hanzod tasks_worker: failed to terminate bridged workflow"
                     );
                 }
             })
@@ -1320,7 +1342,7 @@ impl TasksWorker {
                 // directory is stable across attempts, so a job requeued after a
                 // lost worker (P2/P3) resumes instead of restarting.
                 let command = if is_queue_job && act_type == "hanzod.run" {
-                    let dir = crate::paths::data().join("checkpoints").join(wf_id);
+                    let dir = crate::paths::checkpoints_dir().join(wf_id);
                     format!(
                         "export JOB_ID='{wf_id}' JOB_ATTEMPT={attempt} CHECKPOINT_DIR='{d}'; mkdir -p \"$CHECKPOINT_DIR\"; {command}",
                         d = dir.display()
@@ -1430,6 +1452,11 @@ pub(super) fn capacity_mismatch(
         .is_some_and(|b| !b.is_empty() && !b.eq_ignore_ascii_case("CPU"));
     if needs_gpu && physical.gpus > 0 && cap.gpus == 0 {
         return Some(("capacity:gpu_offline".to_string(), 60));
+    }
+    if let Some(n) = job.get("gpu_count").and_then(Value::as_u64) {
+        if n > cap.gpus as u64 {
+            return Some((format!("capacity:gpus:{n}>{}", cap.gpus), 30));
+        }
     }
     if let Some(n) = job.get("cpus").and_then(Value::as_u64) {
         if n > cap.cpus as u64 {
@@ -1656,7 +1683,12 @@ fn deliver_terminal_outcome(
         if let Err(e) =
             post_terminal_with_retry(api, auth, &term_path, &term_body, max_attempts, base_backoff)
         {
-            eprintln!("hanzod tasks_worker: failed to terminate bridged workflow {bwf}/{brun}: {e}");
+            tracing::warn!(
+                workflow = %bwf,
+                run = %brun,
+                error = %e,
+                "hanzod tasks_worker: failed to terminate bridged workflow"
+            );
         }
     }
     Ok(())
