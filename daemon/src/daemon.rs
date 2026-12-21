@@ -816,6 +816,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_cluster_read_needs_a_bearer_over_http_and_is_not_a_probe() {
+        let d = test_daemon();
+        for target in [
+            "/v1/cluster/resources?kind=configmaps&namespace=hanzo",
+            "/v1/k3s/resources?kind=secrets&namespace=hanzo",
+        ] {
+            let (Reply::Whole(r), _) = d.handle(Via::Http, req("GET", target)).await else {
+                panic!("expected whole reply for {target}");
+            };
+            assert_eq!(r.status, 401, "unauthenticated HTTP GET {target} must require a bearer");
+        }
+    }
+
+    #[tokio::test]
     async fn worker_grants_endpoints_share_patch_worker_auth_guard() {
         let d = test_daemon();
         for (method, target) in [

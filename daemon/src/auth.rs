@@ -101,6 +101,12 @@ impl Principal {
         format!("{}/{}", self.owner, self.name)
     }
 
+    /// SuperAdmin: the token's owner is the reserved `admin` org. One predicate, here, for
+    /// every route that is the platform's and not an org's; an org admin is not one.
+    pub fn is_superadmin(&self) -> bool {
+        self.owner == "admin"
+    }
+
     /// The person's home org: the first membership the token carries.
     pub fn home_org(&self) -> Option<&OrgRef> {
         self.orgs.first().filter(|o| !o.org.is_empty())

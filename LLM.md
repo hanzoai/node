@@ -381,7 +381,24 @@ stopped to make room. Reads of the engine (`GET` through `/v1/ai`, `/v1/learning
 `GET /v1/inventory`, `/v1/cloud/state` and `/v1/learning/identity` are answered by hanzod itself (`/v1/node/inventory`,
 `/v1/ha/public-state`, the engine's own); none waits on a local cloud host or its pin (`daemon::read_door`).
 
-CLI: `hanzo engine status|load|unload|swap --version V --checkpoint DIR --sha256 H --drain S --wait-memory S`.
+CLI: `hanzo model status|load|unload|swap --version V --checkpoint DIR --sha256 H --drain S --wait-memory S`.
+
+## Reading the cluster (`daemon/src/cluster/read.rs`)
+
+`GET /v1/cluster/resources?kind=K&namespace=N[&name=X]` (also under `/v1/k3s`) is `kubectl get K -o json
+--show-managed-fields` for a SuperAdmin and no one else: a verified token whose `owner` is `admin`
+(`Principal::is_superadmin`). The machine's socket without a bearer, an `sk-`/`hk-` key, an org admin or
+owner, and an open probe are refused 403.
+
+- Kinds: deployments, daemonsets, configmaps, networkpolicies, roles, rolebindings, events (namespaced:
+  `namespace=<name>` or `all`); clusterroles, clusterrolebindings, validatingadmissionpolicies,
+  validatingadmissionpolicybindings (cluster-scoped: no namespace). Anything else is 400.
+- Secrets are refused 403 before the list is consulted, in any spelling (any `kind` containing `secret`,
+  lists included); `kubectl` is not run.
+- Every read is a ledger line (`cluster.read`) written before `kubectl` runs; a read the ledger cannot hold
+  is not made (503). Refusals are `cluster.read.refused` with a `reason`.
+- Names are validated (no leading `-`, no spaces, commas, or `%`); argv is passed as separate entries.
+- Replies over 32 MiB are 413: narrow by namespace or name.
 
 ## Compute attestation (`daemon/src/attest/`, HIP-1479)
 

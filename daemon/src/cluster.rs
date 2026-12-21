@@ -8,7 +8,7 @@ use crate::cloud::Upstream;
 use crate::ledger::Ledger;
 use crate::paths;
 use crate::proc;
-use crate::table::{Fut, Reply, Subsystem};
+use crate::table::{Fut, Reply, Standing, Subsystem};
 use crate::zap::{Request, Response};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::process::Child;
 use tokio::sync::Mutex;
+
+mod read;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ClusterUpReq {
@@ -456,12 +458,17 @@ impl ClusterCore {
         }
     }
 
-    async fn handle(self: &Arc<Self>, base: &str, who: &str, req: Request) -> Response {
+    async fn handle(self: &Arc<Self>, base: &str, who: &str, standing: &Standing<'_>, req: Request) -> Response {
         let path = req.path().to_string();
         let sub = path.strip_prefix(base).unwrap_or("").trim_matches('/');
         match (req.method.as_str(), sub) {
             ("GET", "" | "health") => Response::json(200, &self.status().await),
             ("GET", "workloads") => self.workloads().await,
+            (_, "resources") => {
+                let kubeconfig = Self::kubeconfig_path();
+                let kubectl = Self::find_bin("kubectl");
+                self.read(who, standing, &req, kubectl.as_deref(), &kubeconfig).await
+            }
             ("POST", "up") => {
                 let up_req: ClusterUpReq = if req.body.is_empty() {
                     ClusterUpReq::default()
@@ -474,7 +481,10 @@ impl ClusterCore {
                 self.up(who, up_req).await
             }
             ("POST", "down") => self.down(who).await,
-            _ => Response::error(404, "use GET /health, GET /workloads, POST /up, or POST /down"),
+            _ => Response::error(
+                404,
+                "use GET /health, GET /workloads, GET /resources, POST /up, or POST /down",
+            ),
         }
     }
 }
@@ -499,7 +509,17 @@ impl Subsystem for ClusterSub {
         Box::pin(async { Ok(()) })
     }
     fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
-        Box::pin(async move { Ok(Reply::Whole(self.core.handle(self.prefix, who, req).await)) })
+        self.frame_for(who, Standing::Open, req)
+    }
+    fn frame_for<'a>(
+        &'a self,
+        who: &'a str,
+        standing: Standing<'a>,
+        req: Request,
+    ) -> Fut<'a, io::Result<Reply>> {
+        Box::pin(async move {
+            Ok(Reply::Whole(self.core.handle(self.prefix, who, &standing, req).await))
+        })
     }
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async move {
