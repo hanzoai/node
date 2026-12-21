@@ -239,7 +239,8 @@ impl Daemon {
         }
 
         let path = req.path().to_string();
-        let local_inference = crate::engine::is_local_inference_path(&path);
+        let local_inference = crate::engine::is_local_inference_path(&path)
+            && !crate::engine::is_engine_mutating_admin_request(&req.method, &path);
         // Desktop control is local by definition: the app needs it without a
         // cloud sign-in. Reads are open; act ops carry their own approval and
         // audit trail inside the subsystem, which is the same on either door.
@@ -316,7 +317,7 @@ impl Daemon {
                 Some(b) if via == Via::Socket && (b.starts_with("sk-") || b.starts_with("hk-")) => {
                     me::effective_identity()
                         .map(|id| me::label(&id))
-                        .unwrap_or_else(|| "local/key".into())
+                        .unwrap_or_default()
                 }
                 Some(b) => match self.who(b).await {
                     Ok(p) => {
@@ -989,5 +990,30 @@ mod tests {
         assert_eq!(bad.status, 401);
 
         std::env::remove_var("HANZO_HA_LEASE_TOKEN_FILE");
+    }
+
+    #[tokio::test]
+    async fn engine_mutating_management_routes_require_bearer_over_http() {
+        let d = test_daemon();
+        for (method, target) in [
+            ("POST", "/v1/engine/pull"),
+            ("POST", "/v1/engine/pulls"),
+            ("POST", "/v1/engine/pull/cancel"),
+            ("DELETE", "/v1/engine/pulls/org%2Fmodel"),
+            ("POST", "/v1/engine/runtimes"),
+            ("PUT", "/v1/engine/runtimes"),
+            ("POST", "/v1/engine/bench"),
+            ("POST", "/v1/ai/pull"),
+            ("POST", "/v1/ai/runtimes"),
+            ("POST", "/v1/ai/bench"),
+        ] {
+            let (Reply::Whole(r), _) = d.handle(Via::Http, req(method, target)).await else {
+                panic!("expected whole reply for {method} {target}");
+            };
+            assert_eq!(
+                r.status, 401,
+                "unauthenticated HTTP {method} {target} must be rejected with 401"
+            );
+        }
     }
 }
