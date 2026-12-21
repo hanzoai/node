@@ -4,8 +4,8 @@
 //! Fleet heartbeat, activity claim, busy deferral, and execution dispatch for `TasksWorker`.
 
 use super::{
-    is_device_id, parse_rfc3339_utc_secs, rfc3339_now, TasksWorker, TrustedGrant, WorkerConfig,
-    CLAIM_LEASE_SECS, ENGINE_API, FLEET_NS, JOBS_NS, JOB_HEARTBEAT_SECS,
+    is_device_id, parse_rfc3339_utc_secs, rfc3339_now, GpuLock, Own, TasksWorker, TrustedGrant,
+    WorkerConfig, CLAIM_LEASE_SECS, ENGINE_API, FLEET_NS, JOBS_NS, JOB_HEARTBEAT_SECS,
 };
 use crate::capacity::Capacity;
 use crate::dev_native::{CreateSessionReq, RunTurnReq};
@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 
 /// Explicit CPU jobs may require isolation. The research runtime will refuse
 /// these jobs if the VM is unavailable. Never fall through to host execution.
@@ -279,6 +279,23 @@ impl ClaimedActivity {
     fn sender(&self) -> Option<&str> {
         self.vouched.as_ref().map(|v| v.submitter.trim()).filter(|s| !s.is_empty())
     }
+}
+
+/// A claimed job and what it holds while it runs: its slot, the GPU lock, its
+/// memory in the shared ledger. All three go back when it is dropped.
+struct Admitted {
+    act: ClaimedActivity,
+    cfg: WorkerConfig,
+    token: String,
+    wf_id: String,
+    run_id: String,
+    is_queue_job: bool,
+    by_owner: bool,
+    by_grant: bool,
+    slice_limit: Option<Duration>,
+    _gpu_lock: Option<GpuLock>,
+    _reservation: Option<crate::memory_admission::JobReservation>,
+    _slot: OwnedSemaphorePermit,
 }
 
 #[derive(Debug, Deserialize)]
@@ -630,18 +647,55 @@ impl TasksWorker {
         .await;
     }
 
-    /// Runs one reactive claim-and-execute pass: skips claiming when busy, otherwise
-    /// drains ready work across this machine's `queue:<device id>`, `gpu:<device id>`, `hanzod:<device id>`, the shared lanes, and `gpu-jobs`.
+    /// Claims one job and starts it on its own task, so the next claim does not
+    /// wait for it: skips claiming when busy or when every slot is taken,
+    /// otherwise draws from this machine's `queue:<device id>`, `gpu:<device id>`,
+    /// `hanzod:<device id>`, the shared lanes, and `gpu-jobs`. True when a job
+    /// started. When it ends it gives its slot back and wakes the loop to claim
+    /// into it.
+    pub async fn poll_and_dispatch(
+        self: &Arc<Self>,
+        token: &str,
+        long_poll_wait_secs: u64,
+    ) -> Result<bool, String> {
+        let Some(job) = self.claim_and_admit(token, long_poll_wait_secs).await? else {
+            return Ok(false);
+        };
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = me.run_admitted(job).await {
+                eprintln!("hanzod tasks_worker: job did not finish cleanly: {e}");
+            }
+            me.idle_notify.notify_one();
+        });
+        Ok(true)
+    }
+
+    /// [`poll_and_dispatch`] that waits for the job to finish.
+    #[cfg(test)]
     pub async fn poll_and_execute_once(
         self: &Arc<Self>,
         token: &str,
         long_poll_wait_secs: u64,
     ) -> Result<bool, String> {
+        match self.claim_and_admit(token, long_poll_wait_secs).await? {
+            Some(job) => self.run_admitted(job).await,
+            None => Ok(false),
+        }
+    }
+
+    /// One claim pass. A job comes back holding everything it needs to run (its
+    /// slot, the GPU lock, its memory) or has been released unfailed.
+    async fn claim_and_admit(
+        self: &Arc<Self>,
+        token: &str,
+        long_poll_wait_secs: u64,
+    ) -> Result<Option<Admitted>, String> {
         self.metrics.polls.fetch_add(1, Ordering::Relaxed);
         self.state.lock().unwrap().idle_queue = None;
         let cfg = self.cfg.lock().unwrap().clone();
-        if !cfg.enabled {
-            return Ok(false);
+        if !cfg.enabled || !self.slots.any_free() {
+            return Ok(None);
         }
 
         let (busy_reason, gpu_util) = self.busy_status().await;
@@ -655,7 +709,7 @@ impl TasksWorker {
         // and a GPU job is released below by the same gate it would have met here.
         if busy_reason.is_some() && self.busy_status_for(false).await.0.is_some() {
             self.metrics.busy_skips.fetch_add(1, Ordering::Relaxed);
-            return Ok(false);
+            return Ok(None);
         }
 
         self.bridge_running_schedule_workflows(token).await;
@@ -670,7 +724,7 @@ impl TasksWorker {
                 "tasks_worker.claim.linked_id",
                 "hanzod tasks_worker: claiming nothing: this host is linked under an id that is no registry device id",
             );
-            return Ok(false);
+            return Ok(None);
         }
         let queues = self.claim_queues_for(linked.as_deref());
         let claimant = linked.unwrap_or_else(|| cfg.worker_id.clone());
@@ -727,7 +781,7 @@ impl TasksWorker {
                 state.last_error = None;
             }
             state.idle_queue = idle_queue;
-            return Ok(false);
+            return Ok(None);
         };
         let is_queue_job = cfg.queue_only || act.task_queue.starts_with("queue:");
         if is_queue_job {
@@ -745,7 +799,7 @@ impl TasksWorker {
         // These ids are spliced into token-carrying URLs below. A submitter picks
         // the activity id, so anything but a plain identifier is left to expire.
         if !safe_id(&wf_id) || !safe_id(&run_id) {
-            return Ok(false);
+            return Ok(None);
         }
 
         let eval = act.r#type.name == super::eval::TYPE;
@@ -762,7 +816,7 @@ impl TasksWorker {
                 delay,
             )
             .await;
-            return Ok(false);
+            return Ok(None);
         }
 
         // A job this machine's owner (or an explicitly configured trusted submitter or
@@ -812,7 +866,7 @@ impl TasksWorker {
                 FOREIGN_RETRY_SECS,
             )
             .await;
-            return Ok(false);
+            return Ok(None);
         }
 
         let placed = act.input.get("placement_device").is_some();
@@ -823,14 +877,14 @@ impl TasksWorker {
                 &cfg.cloud_api, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token,
                 "device_mismatch", 30,
             ).await;
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(reason) = self.placement_mismatch(&act.input).await {
             self.release_or_let_expire(
                 &cfg.cloud_api, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token,
                 reason, 30,
             ).await;
-            return Ok(false);
+            return Ok(None);
         }
 
         // Never trust a scheduled research job to override the host idle gate.
@@ -855,13 +909,31 @@ impl TasksWorker {
                     10,
                 )
                 .await;
-                return Ok(false);
+                return Ok(None);
             }
         }
 
-        // Held until this function returns, so the job owns the GPU for its whole run.
-        // A CPU-only job neither waits for the GPU's lock nor keeps a GPU job off it.
-        let Ok(_gpu_lock) = self.hold_gpu_lock_for(reserved && needs_gpu(&act.input)) else {
+        // The job's slot: a CPU job takes one of the CPU slots, a GPU job the one
+        // GPU lease. A job that cannot have its slot yet is released unfailed.
+        let gpu = needs_gpu(&act.input);
+        let Some(slot) = self.slots.take(gpu) else {
+            self.release_or_let_expire(
+                &cfg.cloud_api,
+                token,
+                &cfg.worker_id,
+                &wf_id,
+                &run_id,
+                &act.lease_token,
+                if gpu { "gpu_lease_held" } else { "cpu_slots_full" },
+                10,
+            )
+            .await;
+            return Ok(None);
+        };
+
+        // Held until the job ends, so a GPU job owns the GPU for its whole run. A
+        // CPU-only job neither waits for the GPU's lock nor keeps a GPU job off it.
+        let Ok(_gpu_lock) = self.hold_gpu_lock_for(reserved && gpu) else {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 token,
@@ -873,7 +945,7 @@ impl TasksWorker {
                 10,
             )
             .await;
-            return Ok(false);
+            return Ok(None);
         };
 
         // Reserve the declared memory in the shared ledger for the whole run, so an
@@ -900,7 +972,7 @@ impl TasksWorker {
                         30,
                     )
                     .await;
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         } else {
@@ -925,10 +997,44 @@ impl TasksWorker {
                     drop(_reservation);
                     drop(_gpu_lock);
                     self.release_or_let_expire(&cfg.cloud_api, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token, why, delay).await;
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
+        Ok(Some(Admitted {
+            act,
+            cfg,
+            token: token.to_string(),
+            wf_id,
+            run_id,
+            is_queue_job,
+            by_owner,
+            by_grant,
+            slice_limit,
+            _gpu_lock,
+            _reservation,
+            _slot: slot,
+        }))
+    }
+
+    /// Runs an admitted job to the end and delivers its result. Its slot, GPU
+    /// lock and memory are held until this returns.
+    async fn run_admitted(self: &Arc<Self>, job: Admitted) -> Result<bool, String> {
+        let Admitted {
+            act,
+            cfg,
+            token,
+            wf_id,
+            run_id,
+            is_queue_job,
+            by_owner,
+            by_grant,
+            slice_limit,
+            ..
+        } = &job;
+        let token = token.as_str();
+        let (is_queue_job, by_owner, by_grant, slice_limit) =
+            (*is_queue_job, *by_owner, *by_grant, *slice_limit);
         let hb_stop = Arc::new(AtomicBool::new(false));
         let canceled = Arc::new(Notify::new());
         let paused = Arc::new(Notify::new());
@@ -1281,6 +1387,7 @@ impl TasksWorker {
                     sandbox: job_sandbox(input, is_queue_job, host_authorized, owner_host),
                     owner_host,
                 };
+                let _own = Own::hold(&self.own_research);
                 let run = self
                     .research
                     .execute("tasks-worker", req)

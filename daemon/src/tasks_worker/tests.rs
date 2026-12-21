@@ -355,6 +355,7 @@ fn build_test_worker(
         tiers: vec![],
         force_busy_reason: None,
         owner_runs: true,
+        cpu_slots: 2,
         // The fixture takes any job, so a test is about what it says; the tests of
         // whose jobs a machine runs turn this off.
         accept_others: true,
@@ -2072,6 +2073,7 @@ fn build_named_test_worker(
         tiers,
         force_busy_reason: None,
         owner_runs: true,
+        cpu_slots: 4,
         accept_others: false,
         trusted_submitters: vec![],
         trusted_grants: vec![],
@@ -2231,4 +2233,179 @@ async fn poll_propagates_401_unauthorized_error_fail_closed() {
         "must stop immediately on 401 without polling subsequent queues"
     );
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+}
+
+/// A research job that runs until `release-<id>` exists, and says so by creating
+/// `started-<id>` first. `extra` is merged into its input.
+fn held_job(id: &str, dir: &std::path::Path, extra: Value) -> (String, Value) {
+    let d = dir.display();
+    let mut input = json!({
+        "benchmark": "slots",
+        "command": format!(
+            "touch {d}/started-{id}; while [ ! -e {d}/release-{id} ]; do sleep 0.05; done"
+        ),
+        "sandbox": "workspace",
+        "sync_cloud": false
+    });
+    input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    (
+        GPU.to_string(),
+        json!({
+            "execution": { "workflowId": id, "runId": format!("r-{id}") },
+            "type": { "name": "research.bench" },
+            "taskQueue": GPU,
+            "input": input
+        }),
+    )
+}
+
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ok() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn cpu() -> Value {
+    json!({ "required_backend": "CPU" })
+}
+
+fn release(dir: &std::path::Path, id: &str) {
+    std::fs::write(dir.join(format!("release-{id}")), "").unwrap();
+}
+
+fn started(dir: &std::path::Path, id: &str) -> bool {
+    dir.join(format!("started-{id}")).exists()
+}
+
+#[tokio::test]
+async fn a_cpu_job_runs_to_the_end_while_a_gpu_job_holds_the_lease() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+
+    srv.queued.lock().unwrap().push(held_job("tick", dir.path(), json!({})));
+    assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    until("the GPU job to start", || started(dir.path(), "tick")).await;
+
+    srv.queued.lock().unwrap().push(held_job("short", dir.path(), cpu()));
+    assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    until("the CPU job to start", || started(dir.path(), "short")).await;
+    release(dir.path(), "short");
+    until("the CPU job to complete", || srv.completes.load(Ordering::SeqCst) == 1).await;
+
+    assert!(!dir.path().join("release-tick").exists(), "the GPU job is still running");
+    release(dir.path(), "tick");
+    until("the GPU job to complete", || srv.completes.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_second_gpu_job_is_released_unfailed_while_the_lease_is_held_then_runs() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+
+    srv.queued.lock().unwrap().push(held_job("first", dir.path(), json!({})));
+    assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    until("the first GPU job to start", || started(dir.path(), "first")).await;
+
+    let second = held_job("second", dir.path(), json!({}));
+    srv.queued.lock().unwrap().push(second.clone());
+    assert!(!worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 1, "released, not failed");
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
+    assert!(!started(dir.path(), "second"), "it never ran");
+
+    release(dir.path(), "first");
+    until("the first GPU job to complete", || srv.completes.load(Ordering::SeqCst) == 1).await;
+    // The server re-offers the released job; the lease is free again.
+    srv.queued.lock().unwrap().push(second);
+    assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    until("the second GPU job to start", || started(dir.path(), "second")).await;
+    release(dir.path(), "second");
+    until("the second GPU job to complete", || srv.completes.load(Ordering::SeqCst) == 2).await;
+}
+
+#[tokio::test]
+async fn no_job_is_claimed_while_every_slot_is_taken() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+
+    // Two CPU slots and the GPU lease.
+    for id in ["c1", "c2"] {
+        srv.queued.lock().unwrap().push(held_job(id, dir.path(), cpu()));
+        assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+        until("a CPU job to start", || started(dir.path(), id)).await;
+    }
+    srv.queued.lock().unwrap().push(held_job("g1", dir.path(), json!({})));
+    assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    until("the GPU job to start", || started(dir.path(), "g1")).await;
+    assert_eq!(
+        worker.status_json()["slots"],
+        json!({ "cpu": { "limit": 2, "running": 2 }, "gpu": { "limit": 1, "running": 1 } })
+    );
+
+    let before = srv.claims.load(Ordering::SeqCst);
+    srv.queued.lock().unwrap().push(held_job("c3", dir.path(), cpu()));
+    assert!(!worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.claims.load(Ordering::SeqCst), before, "a full worker claims nothing");
+    assert_eq!(srv.queued.lock().unwrap().len(), 1, "the job waits on the server");
+
+    // A finished job gives its slot back.
+    release(dir.path(), "c1");
+    until("a slot to free", || srv.completes.load(Ordering::SeqCst) == 1).await;
+    until("the slot to be given back", || worker.slots.take(false).map(drop).is_some()).await;
+    assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    until("the third CPU job to start", || started(dir.path(), "c3")).await;
+    for id in ["c2", "c3", "g1"] {
+        release(dir.path(), id);
+    }
+    until("all jobs to complete", || srv.completes.load(Ordering::SeqCst) == 4).await;
+}
+
+#[tokio::test]
+async fn the_running_loop_claims_a_short_job_behind_a_long_one() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+
+    srv.queued.lock().unwrap().push(held_job("tick", dir.path(), json!({})));
+    let handle = worker.spawn();
+    until("the long job to start", || started(dir.path(), "tick")).await;
+
+    srv.queued.lock().unwrap().push(held_job("short", dir.path(), cpu()));
+    worker.wake();
+    until("the short job to start", || started(dir.path(), "short")).await;
+    release(dir.path(), "short");
+    until("the short job to complete", || srv.completes.load(Ordering::SeqCst) == 1).await;
+    assert!(!dir.path().join("release-tick").exists(), "the long job is still running");
+
+    release(dir.path(), "tick");
+    until("the long job to complete", || srv.completes.load(Ordering::SeqCst) == 2).await;
+    worker.shutdown();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn a_research_run_that_is_not_the_workers_still_stops_the_claim() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, research, _) = build_test_worker(dir.path(), &srv.addr);
+
+    srv.queued.lock().unwrap().push(held_job("long", dir.path(), json!({})));
+    assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    until("the job to start", || started(dir.path(), "long")).await;
+
+    let someone_else = research.hold_active_guard();
+    srv.queued.lock().unwrap().push(held_job("short", dir.path(), cpu()));
+    assert!(!worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    assert_eq!(worker.status_json()["busy_reason"], "active_research_run");
+    assert_eq!(srv.queued.lock().unwrap().len(), 1, "nothing was claimed");
+    drop(someone_else);
+
+    release(dir.path(), "long");
+    until("the job to complete", || srv.completes.load(Ordering::SeqCst) == 1).await;
 }

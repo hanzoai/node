@@ -34,10 +34,10 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 pub(super) const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
 pub(super) const ENGINE_API: &str = "/v1/workflow";
@@ -46,6 +46,68 @@ pub(super) const JOBS_NS: &str = "gpu-jobs";
 const HEARTBEAT_SECS: u64 = 30;
 pub(super) const JOB_HEARTBEAT_SECS: u64 = 15;
 pub(super) const CLAIM_LEASE_SECS: u64 = 180;
+/// CPU jobs a worker runs at once unless `tasks_worker.cpu_slots` says otherwise.
+const DEFAULT_CPU_SLOTS: usize = 4;
+const MAX_CPU_SLOTS: usize = 64;
+
+/// What a held GPU lock is: the open lock file on unix.
+#[cfg(unix)]
+pub(super) type GpuLock = std::fs::File;
+#[cfg(not(unix))]
+pub(super) type GpuLock = ();
+
+/// The jobs one worker runs at once: up to `cpu_slots` CPU jobs, and one GPU
+/// job, the GPU lease. A claimed job takes its slot before it starts and gives
+/// it back with its permit when its result is delivered, so a short CPU job
+/// never waits behind a long GPU one, and a second GPU job waits its turn.
+pub(super) struct Slots {
+    cpu: Arc<Semaphore>,
+    gpu: Arc<Semaphore>,
+    cpu_limit: usize,
+}
+
+impl Slots {
+    fn new(cpu_slots: usize) -> Self {
+        let cpu_limit = cpu_slots.clamp(1, MAX_CPU_SLOTS);
+        Self {
+            cpu: Arc::new(Semaphore::new(cpu_limit)),
+            gpu: Arc::new(Semaphore::new(1)),
+            cpu_limit,
+        }
+    }
+
+    pub(super) fn any_free(&self) -> bool {
+        self.cpu.available_permits() > 0 || self.gpu.available_permits() > 0
+    }
+
+    pub(super) fn take(&self, gpu: bool) -> Option<OwnedSemaphorePermit> {
+        let slot = if gpu { &self.gpu } else { &self.cpu };
+        Arc::clone(slot).try_acquire_owned().ok()
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "cpu": { "limit": self.cpu_limit, "running": self.cpu_limit - self.cpu.available_permits() },
+            "gpu": { "limit": 1, "running": 1 - self.gpu.available_permits() },
+        })
+    }
+}
+
+/// Counts one of this worker's own runs for as long as it is held.
+pub(super) struct Own<'a>(&'a AtomicUsize);
+
+impl<'a> Own<'a> {
+    pub(super) fn hold(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Own<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -230,6 +292,10 @@ pub struct WorkerConfig {
     /// in `hanzod.json`; on unless set to false.
     #[serde(default = "default_true")]
     pub owner_runs: bool,
+    /// CPU jobs run at once, beside the one GPU job. `tasks_worker.cpu_slots`;
+    /// read when hanzod starts.
+    #[serde(default = "default_cpu_slots")]
+    pub cpu_slots: usize,
     /// Run a claimed job that cloud did not stamp as submitted by the person this
     /// machine is signed in as. Off, such a job is released for another machine and
     /// never run here: a job for this machine is the owner's, or the owner said
@@ -248,6 +314,10 @@ pub struct WorkerConfig {
     /// `tasks_worker.trusted_grants` in `hanzod.json`.
     #[serde(default)]
     pub trusted_grants: Vec<TrustedGrant>,
+}
+
+fn default_cpu_slots() -> usize {
+    DEFAULT_CPU_SLOTS
 }
 
 fn default_true() -> bool {
@@ -321,6 +391,10 @@ pub struct TasksWorker {
     gpu_lock_path: PathBuf,
     gpu_util_cache: Mutex<Option<(Instant, Option<f64>)>>,
     pub(super) forbidden_queues: Mutex<HashSet<String>>,
+    pub(super) slots: Slots,
+    /// Research runs this worker started, so its own jobs do not read as
+    /// someone else's work on the host and stop it claiming the next one.
+    pub(super) own_research: AtomicUsize,
 }
 
 /// One bad device reading makes the host load unknown.
@@ -445,6 +519,10 @@ fn load_worker_config_at(path: &std::path::Path, hw: &HardwareInventory) -> Work
             .unwrap_or_default(),
         force_busy_reason: None,
         owner_runs: tw.get("owner_runs").and_then(Value::as_bool).unwrap_or(true),
+        cpu_slots: tw
+            .get("cpu_slots")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_CPU_SLOTS, |n| n as usize),
         accept_others: accepts_others(&tw),
         trusted_submitters: parse_trusted_submitters(&tw),
         trusted_grants: parse_trusted_grants(&tw),
@@ -520,6 +598,7 @@ impl TasksWorker {
     ) -> Arc<Self> {
         let hw = detect_hardware();
         let cfg = load_worker_config(&hw);
+        let slots = Slots::new(cfg.cpu_slots);
         let gpu_lock_path = match cfg.gpu_lock_path.as_deref() {
             Some(p) => PathBuf::from(p),
             None => dirs::home_dir()
@@ -551,6 +630,8 @@ impl TasksWorker {
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
             forbidden_queues: Mutex::new(HashSet::new()),
+            slots,
+            own_research: AtomicUsize::new(0),
         })
     }
 
@@ -569,6 +650,7 @@ impl TasksWorker {
         token: &str,
         gpu_lock_path: PathBuf,
     ) -> Arc<Self> {
+        let slots = Slots::new(cfg.cpu_slots);
         Arc::new(Self {
             cfg: Mutex::new(cfg),
             hw,
@@ -591,6 +673,8 @@ impl TasksWorker {
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
             forbidden_queues: Mutex::new(HashSet::new()),
+            slots,
+            own_research: AtomicUsize::new(0),
         })
     }
 
@@ -931,7 +1015,7 @@ impl TasksWorker {
         if self.dev.active_sessions_count() > 0 {
             return (Some("active_dev_session".into()), None);
         }
-        if self.research.active_runs() > 0 {
+        if self.research.active_runs() > self.own_research.load(Ordering::SeqCst) {
             return (Some("active_research_run".into()), None);
         }
         if watch_gpu && self.gpu_lock_held_externally() {
@@ -997,6 +1081,7 @@ impl TasksWorker {
             "min_free_disk_gb": cfg.min_free_disk_gb,
             "active_dev_sessions": self.dev.active_sessions_count(),
             "active_research_runs": self.research.active_runs(),
+            "slots": self.slots.json(),
             "last_heartbeat": st.last_heartbeat,
             "last_error": st.last_error,
             "metrics": metrics,
@@ -1311,7 +1396,7 @@ impl TasksWorker {
                 while !me.stopped.load(Ordering::Relaxed) {
                     let sse_up = me.state.lock().unwrap().sse_connected;
                     let wait_secs = if sse_up { 0 } else { 2 };
-                    match me.poll_and_execute_once(&tok, wait_secs).await {
+                    match me.poll_and_dispatch(&tok, wait_secs).await {
                         Ok(true) => match me.active_token() {
                             Some(next) => tok = next,
                             None => break,
