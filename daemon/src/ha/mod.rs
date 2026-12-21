@@ -765,8 +765,16 @@ pub struct Ha {
     keeper_ref: StdMutex<Option<(SocketAddr, bool, Arc<KeeperAdapter>)>>,
     quasar_zap_ref: StdMutex<Option<QuasarZapRef>>,
     coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
+    engine_ref: StdMutex<Option<Arc<crate::engine::Engine>>>,
     public_state_cache: Arc<StdMutex<Option<Value>>>,
     runtime: AsyncMutex<Option<RunningHa>>,
+}
+
+const HA_ENGINES_PREFIX: &str = "/hanzo/ha/engines/";
+const HA_ENGINES_END: &str = "/hanzo/ha/engines0";
+
+fn ha_engines_key(node: &str) -> String {
+    format!("{HA_ENGINES_PREFIX}{node}")
 }
 
 impl Ha {
@@ -798,9 +806,48 @@ impl Ha {
             keeper_ref: StdMutex::new(None),
             quasar_zap_ref: StdMutex::new(None),
             coord_ref: StdMutex::new(None),
+            engine_ref: StdMutex::new(None),
             public_state_cache: Arc::new(StdMutex::new(None)),
             runtime: AsyncMutex::new(None),
         })
+    }
+
+    /// Attach the local bare-metal [`crate::engine::Engine`] supervisor so signed
+    /// `PUT /v1/ha/config/engines/<node>` updates reconcile immediately on matching nodes.
+    pub fn attach_engine(&self, engine: Arc<crate::engine::Engine>) {
+        *self.engine_ref.lock().unwrap() = Some(engine);
+    }
+
+    /// Logical node identifier for this daemon's HA/Quasar identity.
+    pub fn local_node_id(&self) -> String {
+        if let Some(backend) = self.backend_ref.lock().unwrap().clone() {
+            let id = backend.status().node_id;
+            if !id.is_empty() {
+                return id;
+            }
+        }
+        self.cfg.node_id.clone()
+    }
+
+    /// Read the declarative [`crate::engine::NodeEngineSpec`] for `node` from Quasar
+    /// (falling back to wildcard `"*"` if present).
+    pub async fn node_engine_spec(&self, node: &str) -> Option<crate::engine::NodeEngineSpec> {
+        let backend = self.backend_ref.lock().unwrap().clone()?;
+        for candidate in [node, "*"] {
+            if candidate.is_empty() {
+                continue;
+            }
+            let key = ha_engines_key(candidate);
+            if let Ok((_, Some(kv))) = backend.get(&key, 0, false).await {
+                if let Ok(spec) = serde_json::from_slice::<crate::engine::NodeEngineSpec>(&kv.value)
+                {
+                    if spec.validate().is_ok() {
+                        return Some(spec);
+                    }
+                }
+            }
+        }
+        None
     }
 
     async fn probe_addr_open(addr: SocketAddr) -> bool {
@@ -1947,6 +1994,157 @@ impl Ha {
         );
         Response::json(200, &json!(next))
     }
+
+    async fn engines_config_list_response(&self) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        let mut nodes: std::collections::BTreeMap<String, crate::engine::NodeEngineSpec> =
+            std::collections::BTreeMap::new();
+        match backend.list(HA_ENGINES_PREFIX, HA_ENGINES_END, 0, 0, false).await {
+            Ok((_, kvs)) => {
+                for kv in kvs {
+                    if let Ok(spec) =
+                        serde_json::from_slice::<crate::engine::NodeEngineSpec>(&kv.value)
+                    {
+                        nodes.insert(spec.node.clone(), spec);
+                    }
+                }
+                Response::json(200, &json!({ "nodes": nodes }))
+            }
+            Err(e) => Response::error(503, &e.to_string()),
+        }
+    }
+
+    async fn engines_config_get_response(&self, raw_node: &str) -> Response {
+        let node = match crate::engine_spec::validate_node_name(raw_node) {
+            Ok(n) => n,
+            Err(e) => return Response::error(400, &e),
+        };
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        let key = ha_engines_key(&node);
+        match backend.get(&key, 0, false).await {
+            Ok((_, Some(kv))) => {
+                match serde_json::from_slice::<crate::engine::NodeEngineSpec>(&kv.value) {
+                    Ok(spec) => Response::json(200, &json!(spec)),
+                    Err(e) => Response::error(500, &format!("corrupt NodeEngineSpec: {e}")),
+                }
+            }
+            Ok((_, None)) => Response::error(404, &format!("no engine spec for node {node:?}")),
+            Err(e) => Response::error(503, &e.to_string()),
+        }
+    }
+
+    async fn engines_config_put_response(
+        &self,
+        who: &str,
+        raw_node: &str,
+        body: &[u8],
+    ) -> Response {
+        let node = match crate::engine_spec::validate_node_name(raw_node) {
+            Ok(n) => n,
+            Err(e) => return Response::error(400, &e),
+        };
+        let mut spec: crate::engine::NodeEngineSpec = match serde_json::from_slice(body) {
+            Ok(s) => s,
+            Err(e) => return Response::error(400, &format!("invalid NodeEngineSpec JSON: {e}")),
+        };
+        if spec.node.trim().is_empty() {
+            spec.node = node.clone();
+        } else if spec.node != node {
+            return Response::error(
+                400,
+                &format!("body node {:?} does not match path node {:?}", spec.node, node),
+            );
+        }
+        if let Err(e) = spec.validate() {
+            return Response::error(400, &e);
+        }
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        let key = ha_engines_key(&node);
+        let (existing_rev, prev_gen) = match backend.get(&key, 0, false).await {
+            Ok((_, Some(kv))) => {
+                let g = serde_json::from_slice::<crate::engine::NodeEngineSpec>(&kv.value)
+                    .map(|s| s.generation)
+                    .unwrap_or(0);
+                (Some(kv.mod_revision), g)
+            }
+            Ok((_, None)) => (None, 0),
+            Err(e) => return Response::error(503, &e.to_string()),
+        };
+        if spec.generation <= prev_gen {
+            spec.generation = prev_gen.saturating_add(1);
+        }
+
+        let payload = match serde_json::to_vec(&spec) {
+            Ok(p) => p,
+            Err(e) => return Response::error(500, &format!("marshal NodeEngineSpec: {e}")),
+        };
+        let save_res = match existing_rev {
+            None => match backend.create(&key, payload.clone(), 0).await {
+                Ok(_) => Ok(()),
+                Err(BackendError::KeyExists) => match backend.get(&key, 0, false).await {
+                    Ok((_, Some(kv))) => backend
+                        .update(&key, payload, kv.mod_revision, 0)
+                        .await
+                        .map(|_| ()),
+                    Ok((_, None)) => {
+                        Err(BackendError::Internal("engine spec key vanished".into()))
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            },
+            Some(rev) => backend.update(&key, payload, rev, 0).await.and_then(|(_, _, ok)| {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(BackendError::Internal(
+                        "concurrent NodeEngineSpec update; retry".into(),
+                    ))
+                }
+            }),
+        };
+        if let Err(e) = save_res {
+            return Response::error(503, &e.to_string());
+        }
+
+        let mut reconcile = Value::Null;
+        let local_id = self.local_node_id();
+        if node == local_id || node == "*" {
+            let engine = self.engine_ref.lock().unwrap().clone();
+            if let Some(engine) = engine {
+                match engine.reconcile_declarative_spec(spec.clone(), "ha-config").await {
+                    Ok(rep) => reconcile = serde_json::to_value(rep).unwrap_or(Value::Null),
+                    Err(e) => reconcile = json!({ "error": e }),
+                }
+            }
+        }
+
+        self.ledger.record(
+            who,
+            "ha.config.engines.put",
+            &format!(
+                "{node}: generation={} engines={}",
+                spec.generation,
+                spec.engines.len()
+            ),
+        );
+        Response::json(
+            200,
+            &json!({
+                "spec": spec,
+                "reconcile": reconcile,
+            }),
+        )
+    }
 }
 
 impl Subsystem for Ha {
@@ -2013,6 +2211,28 @@ impl Subsystem for Ha {
                         return Ok(Reply::Whole(resp));
                     }
                     Ok(Reply::Whole(self.config_list_response().await))
+                }
+                ("GET", "/v1/ha/config/engines") => {
+                    if let Err(resp) = Self::require_ha_admin(who, standing) {
+                        return Ok(Reply::Whole(resp));
+                    }
+                    Ok(Reply::Whole(self.engines_config_list_response().await))
+                }
+                ("GET", p) if p.starts_with("/v1/ha/config/engines/") => {
+                    if let Err(resp) = Self::require_ha_admin(who, standing) {
+                        return Ok(Reply::Whole(resp));
+                    }
+                    let node = p.strip_prefix("/v1/ha/config/engines/").unwrap_or("");
+                    Ok(Reply::Whole(self.engines_config_get_response(node).await))
+                }
+                ("PUT", p) if p.starts_with("/v1/ha/config/engines/") => {
+                    if let Err(resp) = Self::require_ha_admin(who, standing) {
+                        return Ok(Reply::Whole(resp));
+                    }
+                    let node = p.strip_prefix("/v1/ha/config/engines/").unwrap_or("");
+                    Ok(Reply::Whole(
+                        self.engines_config_put_response(who, node, &req.body).await,
+                    ))
                 }
                 ("GET", p) if p.starts_with("/v1/ha/config/") => {
                     if let Err(resp) = Self::require_ha_admin(who, standing) {
@@ -2922,6 +3142,184 @@ mod tests {
         assert_eq!(active2[0].takeover, true);
         assert_eq!(active2[0].lease_ttl_ms, 15000);
         assert_eq!(active2[0].renew_interval_ms, 4000);
+        ha2.stop_embedded().await;
+    }
+
+    #[tokio::test]
+    async fn ha_config_engines_persists_validates_and_reconciles_bare_metal_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let grpc_addr = l1.local_addr().unwrap().to_string();
+        drop(l1);
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let metrics_addr = l2.local_addr().unwrap().to_string();
+        drop(l2);
+        let l3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let quasar_addr = l3.local_addr().unwrap().to_string();
+        drop(l3);
+
+        let mut env = HashMap::new();
+        env.insert("HANZO_HA_NODE_ID".into(), "spark".into());
+        let mut cfg = HaConfig::from_sources(&Value::Null, &env);
+        cfg.listen_addr = grpc_addr;
+        cfg.metrics_addr = metrics_addr;
+        cfg.quasar_listen = quasar_addr;
+        cfg.data_dir = dir.path().join("quasar-engines");
+        cfg.sync_writes = Some(false);
+        let ha = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg.clone());
+        ha.ensure_running().await.unwrap();
+
+        let mk_req = |method: &str, target: &str, body: Option<Value>| Request {
+            method: method.into(),
+            target: target.into(),
+            headers: vec![],
+            body: body
+                .map(|v| serde_json::to_vec(&v).unwrap())
+                .unwrap_or_default(),
+        };
+        let admin = crate::auth::Principal {
+            owner: "admin".into(),
+            name: "ops".into(),
+            sub: "u-admin".into(),
+            aud: vec![],
+            azp: String::new(),
+            token_type: "access-token".into(),
+            class: String::new(),
+            scope: String::new(),
+            imp: false,
+            acted: false,
+            orgs: vec![],
+        };
+
+        // 1. Unauthenticated caller refused 401.
+        let Reply::Whole(r401) = ha
+            .frame_for("", Standing::Open, mk_req("GET", "/v1/ha/config/engines", None))
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(r401.status, 401);
+
+        // 2. Invalid spec (floating revision "main") rejected 400.
+        let bad_spec = json!({
+            "api_version": "hanzo.ai/v1alpha1",
+            "kind": "NodeEngineSpec",
+            "node": "spark",
+            "engines": [{
+                "id": "zen7",
+                "binary": { "name": "hanzo-engine", "sha256": "a".repeat(64) },
+                "backend": "cuda",
+                "models": [{
+                    "id": "zen7",
+                    "source": "hf://zenlm/zen7-35b-a3b-nvfp4",
+                    "revision": "main",
+                    "sha256": "b".repeat(64)
+                }],
+                "memory_budget_gb": 76,
+                "context_len": 262144,
+                "zt_service": "zen7.zt"
+            }]
+        });
+        let Reply::Whole(r400) = ha
+            .frame_for(
+                "admin/ops",
+                Standing::Token(&admin),
+                mk_req("PUT", "/v1/ha/config/engines/spark", Some(bad_spec)),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(r400.status, 400);
+
+        // 3. Valid spec persists to Quasar, bumps generation, and is readable via GET & list.
+        let valid_spec = json!({
+            "api_version": "hanzo.ai/v1alpha1",
+            "kind": "NodeEngineSpec",
+            "node": "spark",
+            "hardware": {
+                "class": "gpu-blackwell-gb10",
+                "arch": "arm64",
+                "memory_gb": 128,
+                "backends": ["cuda", "cpu"]
+            },
+            "engines": [{
+                "id": "zen7",
+                "enabled": false,
+                "binary": { "name": "hanzo-engine", "sha256": "a".repeat(64) },
+                "backend": "cuda",
+                "models": [{
+                    "id": "zen7",
+                    "source": "hf://zenlm/zen7-35b-a3b-nvfp4",
+                    "revision": "fc694b54fb0174e0913e6adf86691ef85a4ead47",
+                    "sha256": "b".repeat(64)
+                }],
+                "memory_budget_gb": 76,
+                "context_len": 262144,
+                "qsa": { "enabled": true, "kv_bits": 4, "block_size": 128 },
+                "args": ["serve", "--max-seqs", "4"],
+                "zt_service": "zen7.zt"
+            }]
+        });
+        let eng = Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}"))));
+        ha.attach_engine(eng.clone());
+
+        let Reply::Whole(put_ok) = ha
+            .frame_for(
+                "admin/ops",
+                Standing::Token(&admin),
+                mk_req("PUT", "/v1/ha/config/engines/spark", Some(valid_spec)),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(put_ok.status, 200);
+        let j_put: Value = serde_json::from_slice(&put_ok.body).unwrap();
+        assert_eq!(j_put["spec"]["node"], "spark");
+        assert_eq!(j_put["spec"]["generation"], 1);
+        assert_eq!(j_put["reconcile"]["source"], "ha-config");
+
+        let Reply::Whole(list_ok) = ha
+            .frame_for(
+                "ha/lease-client",
+                Standing::Open,
+                mk_req("GET", "/v1/ha/config/engines", None),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(list_ok.status, 200);
+        let j_list: Value = serde_json::from_slice(&list_ok.body).unwrap();
+        assert_eq!(j_list["nodes"]["spark"]["engines"][0]["zt_service"], "zen7.zt");
+
+        // Status endpoint on Engine now exposes the reconciled declarative spec + managed_engines.
+        let status_reply = eng
+            .dispatch(mk_req("GET", "/v1/engine/status", None))
+            .await
+            .unwrap();
+        let Reply::Whole(st_resp) = status_reply else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(st_resp.status, 200);
+        let st_json: Value = serde_json::from_slice(&st_resp.body).unwrap();
+        assert_eq!(st_json["engine_spec"]["node"], "spark");
+        assert_eq!(st_json["managed_engines"][0]["id"], "zen7");
+        assert_eq!(st_json["managed_engines"][0]["zt_service"], "zen7.zt");
+
+        ha.stop_embedded().await;
+
+        // 4. Persisted NodeEngineSpec survives Quasar restart.
+        let ha2 = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg);
+        ha2.ensure_running().await.unwrap();
+        let reloaded = ha2.node_engine_spec("spark").await.expect("reloaded spec");
+        assert_eq!(reloaded.generation, 1);
+        assert_eq!(reloaded.engines[0].zt_service, "zen7.zt");
         ha2.stop_embedded().await;
     }
 
