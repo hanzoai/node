@@ -329,6 +329,7 @@ impl Daemon {
                 None if via == Via::Http && !local_inference && !local_computer && !local_probe => {
                     return refuse(401, "a bearer is required")
                 }
+                None if via == Via::Http && local_probe => String::new(),
                 None => me::effective_identity().map(|id| me::label(&id)).unwrap_or_default(),
             }
         };
