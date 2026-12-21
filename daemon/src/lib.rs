@@ -20,6 +20,7 @@ mod daemon;
 mod dev;
 mod dev_native;
 mod engine;
+mod engine_spec;
 mod events;
 mod gen_runner;
 mod ha;

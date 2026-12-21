@@ -29,6 +29,7 @@ mod daemon;
 mod dev;
 mod dev_native;
 mod engine;
+mod engine_spec;
 mod events;
 mod gen_runner;
 mod ha;
@@ -399,6 +400,8 @@ async fn run() -> std::io::Result<()> {
     let team_sub = Arc::new(team::Team::new(ledger.clone(), upstream.clone()));
     let ha_sub = ha::Ha::new(ledger.clone());
     ha_sub.register_public_rpc_provider();
+    ha_sub.attach_engine(engine.clone());
+    engine.attach_ha(ha_sub.clone());
     let cluster_core = cluster::ClusterCore::new(ledger.clone(), upstream.clone());
     let coding_core = coding::CodingCore::new(dev_sub.clone(), ledger.clone());
     let lifecycle_sub = Arc::new(lifecycle::Lifecycle::new(

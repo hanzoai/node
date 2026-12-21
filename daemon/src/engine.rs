@@ -34,6 +34,11 @@
 //! - `POST /v1/messages/count_tokens`  & `/v1/engine/messages/count_tokens`
 
 use crate::catalog::{self, Entry};
+#[allow(unused_imports)]
+pub use crate::engine_spec::{
+    EngineBackend, ManagedEnginePool, ManagedEngineSpec, ManagedEngineStatus, NodeEngineSpec,
+    NodeHardwareSpec, PinnedBinary, PinnedModel, QsaConfig, ReconcileReport,
+};
 use crate::local_models::{self, LocalModel};
 use crate::paths;
 use crate::pins::Pins;
@@ -350,6 +355,10 @@ pub struct Engine {
     /// forwarded request that is not a generation or a read); a `Known` read under another
     /// epoch is not served.
     identity_epoch: AtomicU64,
+    /// Declarative bare-metal multi-engine supervisor (`NodeEngineSpec`).
+    managed_pool: Arc<ManagedEnginePool>,
+    /// Optional attached HA subsystem providing signed Quasar `/v1/ha/config/engines/<node>` specs.
+    ha_source: StdMutex<Option<Arc<crate::ha::Ha>>>,
 }
 
 /// The identity read from the engine on `port` at `generation`, under `epoch`.
@@ -374,6 +383,7 @@ impl Engine {
                 env!("CARGO_PKG_VERSION")
             ),
         );
+        let managed_pool = Arc::new(ManagedEnginePool::new(Arc::clone(&logs)));
         Engine {
             pins,
             child: Mutex::new(None),
@@ -403,6 +413,61 @@ impl Engine {
             attest: crate::attest::Attestor::new(crate::paths::data().join("attest")),
             identity: StdMutex::new(None),
             identity_epoch: AtomicU64::new(0),
+            managed_pool,
+            ha_source: StdMutex::new(None),
+        }
+    }
+
+    /// Attach the local HA subsystem so declarative `NodeEngineSpec`s stored via
+    /// Pure-PQ authenticated `/v1/ha/config/engines/<node>` reconcile automatically.
+    pub fn attach_ha(&self, ha: Arc<crate::ha::Ha>) {
+        *self.ha_source.lock().unwrap() = Some(ha);
+    }
+
+    /// Reconcile a validated declarative `NodeEngineSpec` against bare-metal managed processes.
+    pub async fn reconcile_declarative_spec(
+        &self,
+        spec: NodeEngineSpec,
+        source: &str,
+    ) -> Result<ReconcileReport, String> {
+        self.managed_pool.reconcile(spec, source).await
+    }
+
+    /// Pull the authoritative `NodeEngineSpec` from Quasar `/v1/ha/config/engines/<node>`
+    /// (when attached) or fall back to local `hanzod.json` (`engine_spec` / `engines[]`),
+    /// and reconcile without disturbing unrelated host processes.
+    pub async fn reconcile_from_configured_sources(&self) {
+        let ha = self.ha_source.lock().unwrap().clone();
+        if let Some(ha) = ha {
+            let node_id = ha.local_node_id();
+            if let Some(spec) = ha.node_engine_spec(&node_id).await {
+                if let Err(e) = self.managed_pool.reconcile(spec, "ha-config").await {
+                    self.logs.push(
+                        "WARN",
+                        format!("declarative engine spec reconcile from ha-config failed: {e}"),
+                    );
+                }
+                return;
+            }
+        }
+        let cfg = config();
+        if let Some(res) = NodeEngineSpec::from_hanzod_config(&cfg) {
+            match res {
+                Ok(spec) => {
+                    if let Err(e) = self.managed_pool.reconcile(spec, "hanzod.json").await {
+                        self.logs.push(
+                            "WARN",
+                            format!("declarative engine spec reconcile from hanzod.json failed: {e}"),
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.logs.push(
+                        "WARN",
+                        format!("ignored invalid declarative engine_spec in hanzod.json: {e}"),
+                    );
+                }
+            }
         }
     }
 
@@ -1478,6 +1543,7 @@ impl Engine {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = engine.managed_pool.reap_idle().await;
                 let Some(timeout) = Self::configured_idle_timeout() else {
                     continue;
                 };
@@ -1538,6 +1604,7 @@ impl Engine {
                         }
                     }
                 }
+                engine.reconcile_from_configured_sources().await;
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         });
@@ -2048,7 +2115,22 @@ impl Engine {
         let admission = crate::memory_admission::snapshot().ok();
         let storage_admission = crate::storage_admission::snapshot().ok();
         let resource_governance = crate::storage_admission::combined_governance_snapshot();
-        let status_label = if native_running || !active_models.is_empty() {
+        let managed_engines = self.managed_pool.status_snapshot().await;
+        let managed_running = managed_engines.iter().any(|e| e.state == "running");
+        let engine_spec_summary = self.managed_pool.active_spec().map(|(source, spec)| {
+            let last_reconciled_at = self.managed_pool.last_report().map(|r| r.reconciled_at);
+            json!({
+                "source": source,
+                "api_version": spec.api_version,
+                "kind": spec.kind,
+                "node": spec.node,
+                "generation": spec.generation,
+                "spec_digest": spec.canonical_digest(),
+                "declared_count": spec.engines.len(),
+                "reconciled_at": last_reconciled_at,
+            })
+        });
+        let status_label = if native_running || managed_running || !active_models.is_empty() {
             "running"
         } else {
             "idle"
@@ -2117,8 +2199,54 @@ impl Engine {
                 "versions": versions,
                 "endpoints": endpoints,
                 "runtimes": all_runtimes,
+                "engine_spec": engine_spec_summary,
+                "managed_engines": managed_engines,
             }),
         )
+    }
+
+    async fn handle_spec_get(&self) -> Response {
+        let managed_engines = self.managed_pool.status_snapshot().await;
+        let (source, spec) = match self.managed_pool.active_spec() {
+            Some((src, s)) => (Some(src), Some(s)),
+            None => match NodeEngineSpec::from_hanzod_config(&config()) {
+                Some(Ok(s)) => (Some("hanzod.json".to_string()), Some(s)),
+                _ => (None, None),
+            },
+        };
+        Response::json(
+            200,
+            &json!({
+                "source": source,
+                "spec": spec,
+                "last_report": self.managed_pool.last_report(),
+                "managed_engines": managed_engines,
+            }),
+        )
+    }
+
+    async fn handle_spec_put(&self, who: &str, req: &Request) -> Response {
+        if let Err(resp) = authorize_lifecycle_caller(who) {
+            self.logs.push(
+                "WARN",
+                format!("rejected unauthorized engine spec update by `{who}`"),
+            );
+            return resp;
+        }
+        let spec: NodeEngineSpec = match serde_json::from_slice(&req.body) {
+            Ok(s) => s,
+            Err(e) => return Response::error(400, &format!("invalid NodeEngineSpec JSON: {e}")),
+        };
+        if let Err(e) = spec.validate() {
+            return Response::error(400, &e);
+        }
+        if let Ok(val) = serde_json::to_value(&spec) {
+            let _ = persist_field("engine", "spec", val);
+        }
+        match self.reconcile_declarative_spec(spec, "api").await {
+            Ok(report) => Response::json(200, &json!(report)),
+            Err(e) => Response::error(400, &e),
+        }
     }
 
     fn handle_logs(&self, target: &str) -> Response {
@@ -2659,6 +2787,12 @@ impl Engine {
             ("GET", _, Some("/identity")) => {
                 return Ok(Reply::Whole(self.handle_identity().await));
             }
+            ("GET", _, Some("/spec")) => {
+                return Ok(Reply::Whole(self.handle_spec_get().await));
+            }
+            ("PUT", _, Some("/spec")) => {
+                return Ok(Reply::Whole(self.handle_spec_put(who, &req).await));
+            }
             _ => {}
         }
 
@@ -2841,6 +2975,7 @@ impl Subsystem for Engine {
     }
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async move {
+            self.managed_pool.stop_all().await;
             self.unload().await;
         })
     }
@@ -3072,10 +3207,12 @@ pub fn is_engine_lifecycle_admin_path(path: &str) -> bool {
             | "/v1/ai/unload"
             | "/v1/ai/reload"
             | "/v1/ai/restart"
+            | "/v1/ai/spec"
             | "/v1/engine/load"
             | "/v1/engine/unload"
             | "/v1/engine/reload"
             | "/v1/engine/restart"
+            | "/v1/engine/spec"
     )
 }
 
