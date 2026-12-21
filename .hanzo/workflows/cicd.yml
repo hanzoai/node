@@ -44,6 +44,7 @@ jobs:
           cargo test --release --locked -p hanzod --bin hanzod research::tests
           cargo test --release --locked -p hanzod --bin hanzod vm_manager::tests
           cargo test --release --locked -p hanzod --bin hanzod auth::tests
+          cargo test --release --locked -p hanzod --bin hanzod engine::tests
           cargo test --release --locked -p hanzod --lib ha::
 
   build:
