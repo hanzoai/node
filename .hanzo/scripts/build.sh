@@ -63,7 +63,7 @@ if git status --porcelain --untracked-files=all | grep -qv '^?? dist/'; then
   echo "::error::build dirtied the tree"; git status --short; exit 1
 fi
 
-bash "$here/provenance.sh" "$want" "$out"
+bash "$here/provenance.sh" "linux-$want" "$out"
 bash "$here/sign.sh" "$out"
 
 (cd "$out" && sha256sum -- * > SHA256SUMS.tmp && mv SHA256SUMS.tmp "SHA256SUMS-$want")

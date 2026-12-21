@@ -1,12 +1,13 @@
 name: CI/CD
 # The one pipeline for hanzod and hanzo-chain. It runs on our own runners against
-# git.hanzo.ai; there is no GitHub CI. Each architecture is built on a runner of
-# that architecture from the same commit, never emulated or cross-compiled.
+# git.hanzo.ai; there is no GitHub CI. Each Linux architecture is built on a runner
+# of that architecture from the same commit, never emulated; Apple silicon, which no
+# runner of ours is, is the one cross-build.
 #
-#   gate ─→ build (linux-amd64 | linux-arm64) ─→ release (tags only)
+#   gate ─→ build (linux-amd64 | linux-arm64 | darwin-arm64) ─→ release (tags only)
 #
 # A job must name a label a registered runner carries, or the forge fails it
-# unstarted. Every job names its architecture: linux-amd64 or linux-arm64.
+# unstarted. Every job names a Linux architecture: linux-amd64 or linux-arm64.
 on:
   push:
     branches: [main]
@@ -75,8 +76,58 @@ jobs:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: bash .hanzo/scripts/publish.sh dist/${{ matrix.arch }}
 
+  # Apple silicon (isis, ra). The one cross-build: a Linux runner cannot run a
+  # Mach-O, so Zig is the C toolchain and a pinned macOS SDK stands in for the
+  # frameworks Zig does not ship. The native legs above ran the tests.
+  build-darwin:
+    needs: gate
+    name: build darwin-arm64
+    runs-on: [linux-amd64]
+    timeout-minutes: 90
+    env:
+      ZIG_VERSION: '0.13.0'
+      ZIG_SHA256: 'd45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea'
+      ZIGBUILD_VERSION: '0.23.0'
+      ZIGBUILD_SHA256: 'c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373'
+      MACOS_SDK_URL: 'https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz'
+      MACOS_SDK_SHA256: 'cd4f08a75577145b8f05245a2975f7c81401d75e9535dcffbb879ee1deefcbf4'
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Tag matches the daemon crate
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v=$(grep -m1 '^version' daemon/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          [ "v$v" = "${{ github.ref_name }}" ] || { echo "::error::tag ${{ github.ref_name }} != daemon version v$v"; exit 1; }
+      - name: Zig, cargo-zigbuild and the macOS SDK, each by checksum
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          echo "${ZIG_SHA256}  zig.tar.xz" | sha256sum -c -
+          mkdir -p "$HOME/zig" && tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
+          curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${ZIGBUILD_VERSION}/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz" -o zigbuild.tar.xz
+          echo "${ZIGBUILD_SHA256}  zigbuild.tar.xz" | sha256sum -c -
+          mkdir -p "$HOME/zigbuild" && tar -xf zigbuild.tar.xz -C "$HOME/zigbuild" --strip-components=1 cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild
+          curl -fsSL "${MACOS_SDK_URL}" -o macsdk.tar.xz
+          echo "${MACOS_SDK_SHA256}  macsdk.tar.xz" | sha256sum -c -
+          tar -xf macsdk.tar.xz -C "$HOME"
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+          echo "$HOME/zigbuild" >> "$GITHUB_PATH"
+          echo "SDKROOT=$HOME/MacOSX11.3.sdk" >> "$GITHUB_ENV"
+          rm -f zig.tar.xz zigbuild.tar.xz macsdk.tar.xz
+      - name: Build, package, SBOM, provenance, sign
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: bash .hanzo/scripts/build-darwin.sh
+      - name: Publish to the draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: bash .hanzo/scripts/publish.sh dist/darwin-arm64
+
   release:
-    needs: build
+    needs: [build, build-darwin]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: [linux-amd64]
     steps:
