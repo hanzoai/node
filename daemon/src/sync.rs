@@ -733,6 +733,7 @@ impl SyncCore {
             let kp = crate::machine::load_or_create_keypair(path).map_err(|e| (None, e))?;
             let key = crate::machine::fingerprint(&kp);
             let beat = |id: &str| {
+                let gpus = crate::machine::gpu_descriptors(&hw, Some(id));
                 crate::machine::beat(
                     &api,
                     Some(token),
@@ -741,6 +742,7 @@ impl SyncCore {
                     version,
                     &crate::machine::zap(Some(token), id),
                     providers,
+                    &gpus,
                     0,
                     &post,
                 )
@@ -756,12 +758,14 @@ impl SyncCore {
                 // org. Link and beat again now, not a cycle later.
                 gone.set(true);
             }
+            let link_gpus = crate::machine::gpu_descriptors(&hw, None);
             let id = crate::machine::link(
                 &api,
                 Some(token),
                 &kp,
                 &crate::machine::host_name(),
                 version,
+                &link_gpus,
                 &post,
             )?;
             let (code, body) = beat(&id)?;

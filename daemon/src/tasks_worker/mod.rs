@@ -4,9 +4,10 @@
 //! Outbound `hanzoai/tasks` linked-machine worker embedded inside `hanzod`.
 //!
 //! Registers machine presence in `/v1/workflow/namespaces/fleet/activities` and
-//! claims queued work from `/v1/workflow/namespaces/gpu-jobs/activities/claim`
-//! reactively via outbound SSE (`/v1/workflow/events`) and in-process `Notify`
-//! busy-to-idle transitions — with zero fragile polling timers.
+//! claims queued work from `/v1/workflow/namespaces/gpu/activities/claim`
+//! (with rolling transition fallback to `gpu-jobs` when `compat_legacy_gpu_jobs`
+//! is enabled) reactively via outbound SSE (`/v1/workflow/events`) and
+//! in-process `Notify` busy-to-idle transitions — with zero fragile polling timers.
 
 mod claim;
 mod eval;
@@ -17,7 +18,10 @@ mod tests;
 
 #[cfg(test)]
 pub use hardware::GpuInventory;
-pub use hardware::{canonical_arch, canonical_os, detect_hardware, sanitize_hostname, uname_arch, HardwareInventory};
+pub use hardware::{
+    canonical_arch, canonical_os, detect_hardware, gpu_backend, parse_memory_gb,
+    sanitize_hostname, uname_arch, HardwareInventory,
+};
 
 use crate::bot::Bot;
 use crate::cluster::ClusterCore;
@@ -42,7 +46,8 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 pub(super) const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
 pub(super) const ENGINE_API: &str = "/v1/workflow";
 pub(super) const FLEET_NS: &str = "fleet";
-pub(super) const JOBS_NS: &str = "gpu-jobs";
+pub(super) const JOBS_NS: &str = "gpu";
+pub(super) const LEGACY_JOBS_NS: &str = "gpu-jobs";
 const HEARTBEAT_SECS: u64 = 30;
 pub(super) const JOB_HEARTBEAT_SECS: u64 = 15;
 pub(super) const CLAIM_LEASE_SECS: u64 = 180;
@@ -56,23 +61,27 @@ pub(super) type GpuLock = std::fs::File;
 #[cfg(not(unix))]
 pub(super) type GpuLock = ();
 
-/// The jobs one worker runs at once: up to `cpu_slots` CPU jobs, and one GPU
-/// job, the GPU lease. A claimed job takes its slot before it starts and gives
-/// it back with its permit when its result is delivered, so a short CPU job
-/// never waits behind a long GPU one, and a second GPU job waits its turn.
+/// The jobs one worker runs at once: up to `cpu_slots` CPU jobs, and up to
+/// `gpu_limit` GPU jobs (`1` on single-GPU/0-GPU hosts, `N` on N-GPU hosts).
+/// A claimed job takes its slot before it starts and gives it back with its
+/// permit when its result is delivered, so a short CPU job never waits behind
+/// a long GPU one, and distinct GPUs on a multi-GPU host run concurrently.
 pub(super) struct Slots {
     cpu: Arc<Semaphore>,
     gpu: Arc<Semaphore>,
     cpu_limit: usize,
+    gpu_limit: usize,
 }
 
 impl Slots {
-    fn new(cpu_slots: usize) -> Self {
+    fn new(cpu_slots: usize, gpu_count: usize) -> Self {
         let cpu_limit = cpu_slots.clamp(1, MAX_CPU_SLOTS);
+        let gpu_limit = gpu_count.max(1);
         Self {
             cpu: Arc::new(Semaphore::new(cpu_limit)),
-            gpu: Arc::new(Semaphore::new(1)),
+            gpu: Arc::new(Semaphore::new(gpu_limit)),
             cpu_limit,
+            gpu_limit,
         }
     }
 
@@ -88,7 +97,7 @@ impl Slots {
     fn json(&self) -> Value {
         json!({
             "cpu": { "limit": self.cpu_limit, "running": self.cpu_limit - self.cpu.available_permits() },
-            "gpu": { "limit": 1, "running": 1 - self.gpu.available_permits() },
+            "gpu": { "limit": self.gpu_limit, "running": self.gpu_limit - self.gpu.available_permits() },
         })
     }
 }
@@ -321,6 +330,11 @@ pub struct WorkerConfig {
     /// `tasks_worker.trusted_grants` in `hanzod.json`.
     #[serde(default)]
     pub trusted_grants: Vec<TrustedGrant>,
+    /// Rolling fleet migration compatibility: claim from canonical `"gpu"` first,
+    /// falling back to legacy `"gpu-jobs"` only when enabled (default `true` for
+    /// one transition release; zero env vars needed).
+    #[serde(default = "default_true")]
+    pub compat_legacy_gpu_jobs: bool,
 }
 
 fn default_cpu_slots() -> usize {
@@ -348,6 +362,7 @@ pub struct WorkerConfigPatch {
     pub min_free_disk_gb: Option<Option<u64>>,
     pub p1_reserve_gb: Option<u64>,
     pub force_busy_reason: Option<Option<String>>,
+    pub compat_legacy_gpu_jobs: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -444,6 +459,24 @@ pub(crate) fn is_device_id(id: &str) -> bool {
         return false;
     };
     hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Parses a per-GPU id `<device_id>-gpu<index>` into `(device_id, index)`.
+pub(crate) fn parse_gpu_id(id: &str) -> Option<(&str, usize)> {
+    let (dev, idx_str) = id.rsplit_once("-gpu")?;
+    if !is_device_id(dev)
+        || idx_str.is_empty()
+        || !idx_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let idx = idx_str.parse::<usize>().ok()?;
+    Some((dev, idx))
+}
+
+#[cfg(test)]
+pub(crate) fn is_gpu_id(id: &str) -> bool {
+    parse_gpu_id(id).is_some()
 }
 
 fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
@@ -543,6 +576,10 @@ fn load_worker_config_at(path: &std::path::Path, hw: &HardwareInventory) -> Work
         accept_others: accepts_others(&tw),
         trusted_submitters: parse_trusted_submitters(&tw),
         trusted_grants: parse_trusted_grants(&tw),
+        compat_legacy_gpu_jobs: tw
+            .get("compat_legacy_gpu_jobs")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
     }
 }
 
@@ -621,7 +658,7 @@ impl TasksWorker {
     ) -> Arc<Self> {
         let hw = detect_hardware();
         let cfg = load_worker_config(&hw);
-        let slots = Slots::new(cfg.cpu_slots);
+        let slots = Slots::new(cfg.cpu_slots, hw.gpus.len());
         let gpu_lock_path = match cfg.gpu_lock_path.as_deref() {
             Some(p) => PathBuf::from(p),
             None => dirs::home_dir()
@@ -674,7 +711,7 @@ impl TasksWorker {
         token: &str,
         gpu_lock_path: PathBuf,
     ) -> Arc<Self> {
-        let slots = Slots::new(cfg.cpu_slots);
+        let slots = Slots::new(cfg.cpu_slots, hw.gpus.len());
         Arc::new(Self {
             cfg: Mutex::new(cfg),
             hw,
@@ -804,23 +841,30 @@ impl TasksWorker {
         }
     }
 
-    /// Queues in claim order. Priority is the order itself: ordered P1-P4
-    /// `queue:*` tiers drain highest priority first (FIFO within a tier),
-    /// ahead of legacy `gpu:*` / `hanzod:*` / `gpu-jobs` queues (`high`,
-    /// normal, `low`).
+    /// Queues in claim order for the canonical `"gpu"` namespace. Priority is the
+    /// order itself: ordered P1-P4 `queue:*` tiers drain highest priority first
+    /// (FIFO within a tier), ahead of embedded `gpu:<gpu_id>` / `gpu:<device_id>` /
+    /// `hanzod:<device_id>` / `gpu:any` / `gpu` lanes (`high`, normal, `low`).
     ///
     /// A machine is addressed by the device id the cloud registry issued it when
-    /// it linked (`dev_` and 32 hex digits), never by what it is called: its own
-    /// queues are `queue:<id>.p1..p4`, `gpu:<id>` and `hanzod:<id>` (each with
-    /// `.high` / `.low`). Until this host is linked it serves the shared lanes
-    /// only: `queue:any.p1..p4` and, unless it takes targeted work only,
-    /// `gpu-jobs`. A standalone `queue_only` worker serves ONLY `queue:*` tiers
-    /// (see [`Self::queue_only`]).
+    /// it linked (`dev_` and 32 hex digits), never by what it is called. Each GPU
+    /// on the host (`0..N`) also exposes `gpu:<device_id>-gpu<index>`. Until this
+    /// host is linked it serves the shared lanes only: `queue:any.p1..p4` and,
+    /// unless it takes targeted work only, `gpu:any` and `gpu`. A standalone
+    /// `queue_only` worker serves ONLY `queue:*` tiers (see [`Self::queue_only`]).
     pub fn claim_queues(&self) -> Vec<String> {
         self.claim_queues_for((self.device)().as_deref())
     }
 
     pub(super) fn claim_queues_for(&self, device: Option<&str>) -> Vec<String> {
+        self.claim_queues_for_namespace(device, JOBS_NS)
+    }
+
+    pub(super) fn claim_queues_for_namespace(
+        &self,
+        device: Option<&str>,
+        namespace: &str,
+    ) -> Vec<String> {
         let cfg = self.cfg.lock().unwrap().clone();
         let device = device.filter(|id| is_device_id(id));
 
@@ -848,14 +892,24 @@ impl TasksWorker {
             return q;
         }
 
-        // 2. Legacy embedded queues (`gpu:*`, `hanzod:*`, `gpu-jobs`), high -> normal -> low.
-        let mut legacy_bases = Vec::with_capacity(3);
+        // 2. Embedded GPU / host queues (`gpu:<gpu_id>`, `gpu:<device_id>`,
+        // `hanzod:<device_id>`, `gpu:any`, and the namespace shared lane),
+        // high -> normal -> low.
+        let mut embedded_bases = Vec::with_capacity(4 + self.hw.gpus.len());
         if let Some(id) = device {
-            legacy_bases.push(format!("gpu:{id}"));
-            legacy_bases.push(format!("hanzod:{id}"));
+            if namespace == JOBS_NS {
+                for index in 0..self.hw.gpus.len() {
+                    embedded_bases.push(format!("gpu:{}", crate::machine::gpu_id(id, index)));
+                }
+            }
+            embedded_bases.push(format!("gpu:{id}"));
+            embedded_bases.push(format!("hanzod:{id}"));
         }
         if !cfg.targeted_only {
-            legacy_bases.push(JOBS_NS.to_string());
+            if namespace == JOBS_NS {
+                embedded_bases.push("gpu:any".to_string());
+            }
+            embedded_bases.push(namespace.to_string());
         }
 
         for tier in ["high", "", "low"] {
@@ -863,7 +917,7 @@ impl TasksWorker {
             if !cfg.tiers.is_empty() && !cfg.tiers.iter().any(|t| t == name) {
                 continue;
             }
-            for b in &legacy_bases {
+            for b in &embedded_bases {
                 q.push(if tier.is_empty() {
                     b.clone()
                 } else {
@@ -874,6 +928,15 @@ impl TasksWorker {
         q
     }
 
+    /// Lock file path for a GPU index.
+    ///
+    /// Single-GPU (and 0-GPU) hosts preserve `gpu.lock` so existing local tools
+    /// stay compatible. Multi-GPU hosts (`hw.gpus.len() > 1`) isolate each GPU
+    /// into a sibling `gpu-<index>.lock` file when a specific index is targeted.
+    pub(super) fn gpu_lock_path_for(&self, gpu_index: Option<usize>) -> PathBuf {
+        gpu_lock_path_for_count(&self.gpu_lock_path, self.hw.gpus.len(), gpu_index)
+    }
+
     /// Takes the shared GPU lock for the length of one queue job.
     /// `Ok(None)` when not needed, `Err` when someone else holds it: the embedded
     /// worker and `hanzo-research` already defer while it is held, so holding it
@@ -882,16 +945,37 @@ impl TasksWorker {
     #[allow(dead_code)]
     pub(super) fn hold_gpu_lock(&self) -> Result<Option<std::fs::File>, ()> {
         let require = self.cfg.lock().unwrap().queue_only;
-        self.hold_gpu_lock_for(require)
+        self.hold_gpu_lock_for_index(require, None)
     }
 
     #[cfg(unix)]
-    pub(super) fn hold_gpu_lock_for(&self, require: bool) -> Result<Option<std::fs::File>, ()> {
+    pub(super) fn hold_gpu_lock_for_index(
+        &self,
+        require: bool,
+        gpu_index: Option<usize>,
+    ) -> Result<Option<std::fs::File>, ()> {
         use std::os::unix::io::AsRawFd;
         if !require || self.gpu_withheld() {
             return Ok(None);
         }
-        if let Some(dir) = self.gpu_lock_path.parent() {
+        if self.hw.gpus.len() > 1 {
+            match gpu_index {
+                Some(_) => {
+                    if is_lock_file_held(&self.gpu_lock_path) {
+                        return Err(());
+                    }
+                }
+                None => {
+                    if (0..self.hw.gpus.len())
+                        .any(|i| is_lock_file_held(&self.gpu_lock_path_for(Some(i))))
+                    {
+                        return Err(());
+                    }
+                }
+            }
+        }
+        let lock_path = self.gpu_lock_path_for(gpu_index);
+        if let Some(dir) = lock_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let f = std::fs::OpenOptions::new()
@@ -899,7 +983,7 @@ impl TasksWorker {
             .truncate(false)
             .read(true)
             .write(true)
-            .open(&self.gpu_lock_path)
+            .open(&lock_path)
             .map_err(|_| ())?;
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             Ok(Some(f))
@@ -915,37 +999,36 @@ impl TasksWorker {
     }
 
     #[cfg(not(unix))]
-    pub(super) fn hold_gpu_lock_for(&self, _require: bool) -> Result<Option<()>, ()> {
+    pub(super) fn hold_gpu_lock_for_index(
+        &self,
+        _require: bool,
+        _gpu_index: Option<usize>,
+    ) -> Result<Option<()>, ()> {
         Ok(None)
     }
 
-    fn gpu_lock_held_externally(&self) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            if !self.gpu_lock_path.is_file() {
-                return false;
-            }
-            let Ok(f) = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.gpu_lock_path)
-            else {
-                return false;
-            };
-            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                unsafe {
-                    libc::flock(f.as_raw_fd(), libc::LOCK_UN);
-                }
-                false
-            } else {
-                true
-            }
+    fn gpu_lock_held_for_host_poll(&self) -> bool {
+        if is_lock_file_held(&self.gpu_lock_path) {
+            return true;
         }
-        #[cfg(not(unix))]
-        {
-            false
+        let count = self.hw.gpus.len();
+        if count > 1 {
+            return (0..count).all(|i| is_lock_file_held(&self.gpu_lock_path_for(Some(i))));
+        }
+        false
+    }
+
+    fn gpu_lock_held_externally_for(&self, gpu_index: Option<usize>) -> bool {
+        if is_lock_file_held(&self.gpu_lock_path) {
+            return true;
+        }
+        let count = self.hw.gpus.len();
+        if count <= 1 {
+            return false;
+        }
+        match gpu_index {
+            Some(idx) => is_lock_file_held(&self.gpu_lock_path_for(Some(idx))),
+            None => (0..count).any(|i| is_lock_file_held(&self.gpu_lock_path_for(Some(i)))),
         }
     }
 
@@ -1008,13 +1091,31 @@ impl TasksWorker {
     }
 
     pub async fn busy_status(&self) -> (Option<String>, Option<f64>) {
-        self.busy_status_for(true).await
+        self.busy_status_inner(true, None, true).await
     }
 
     /// [`busy_status`] for work that does (`gpu`) or does not use the GPU. A
     /// CPU-only job does not wait for the GPU to idle or for its lock: those
     /// gates are left out, every other one holds.
     pub async fn busy_status_for(&self, gpu: bool) -> (Option<String>, Option<f64>) {
+        self.busy_status_inner(gpu, None, false).await
+    }
+
+    /// [`busy_status_for`] scoped to a specific GPU index on a multi-GPU host.
+    pub async fn busy_status_for_gpu(
+        &self,
+        gpu: bool,
+        gpu_index: Option<usize>,
+    ) -> (Option<String>, Option<f64>) {
+        self.busy_status_inner(gpu, gpu_index, false).await
+    }
+
+    async fn busy_status_inner(
+        &self,
+        gpu: bool,
+        gpu_index: Option<usize>,
+        host_poll: bool,
+    ) -> (Option<String>, Option<f64>) {
         let cfg = self.cfg.lock().unwrap().clone();
         if let Some(forced) = cfg.force_busy_reason.clone().filter(|s| !s.trim().is_empty()) {
             return (Some(forced), None);
@@ -1043,8 +1144,15 @@ impl TasksWorker {
         if self.research.active_runs() > self.own_research.load(Ordering::SeqCst) {
             return (Some("active_research_run".into()), None);
         }
-        if watch_gpu && self.gpu_lock_held_externally() {
-            return (Some("local_gpu_lock_held".into()), None);
+        if watch_gpu {
+            let locked = if host_poll {
+                self.gpu_lock_held_for_host_poll()
+            } else {
+                self.gpu_lock_held_externally_for(gpu_index)
+            };
+            if locked {
+                return (Some("local_gpu_lock_held".into()), None);
+            }
         }
         let util = self.sample_gpu_util(cfg.probe_gpu_util && watch_gpu).await;
         if let Some(u) = util {
@@ -1081,6 +1189,8 @@ impl TasksWorker {
             "worker_id": cfg.worker_id,
             "hostname": self.hw.hostname,
             "cloud_api": cfg.cloud_api,
+            "namespace": JOBS_NS,
+            "compat_legacy_gpu_jobs": cfg.compat_legacy_gpu_jobs,
             "device": (self.device)(),
             "queues": self.claim_queues(),
             "capabilities": self.capabilities(),
@@ -1178,6 +1288,9 @@ impl TasksWorker {
             }
             if let Some(force) = patch.force_busy_reason {
                 cfg.force_busy_reason = force;
+            }
+            if let Some(compat) = patch.compat_legacy_gpu_jobs {
+                cfg.compat_legacy_gpu_jobs = compat;
             }
             if persist {
                 persist_worker_config(&cfg)?;
@@ -1469,8 +1582,70 @@ fn persist_worker_config_at(path: &std::path::Path, cfg: &WorkerConfig) -> std::
             ("trusted_submitters", json!(cfg.trusted_submitters)),
             ("trusted_grants", json!(cfg.trusted_grants)),
             ("max_gpu_util_pct", json!(cfg.max_gpu_util_pct)),
+            ("compat_legacy_gpu_jobs", json!(cfg.compat_legacy_gpu_jobs)),
         ],
     )
+}
+
+/// Computes the GPU lock file path for a given base lock path, host GPU count,
+/// and optional targeted GPU index. Single-GPU (and 0-GPU) hosts preserve
+/// `gpu.lock`; multi-GPU hosts use `gpu-<index>.lock` when an index is given.
+pub(super) fn gpu_lock_path_for_count(
+    base_lock_path: &std::path::Path,
+    gpu_count: usize,
+    gpu_index: Option<usize>,
+) -> PathBuf {
+    if gpu_count <= 1 {
+        return base_lock_path.to_path_buf();
+    }
+    let Some(idx) = gpu_index else {
+        return base_lock_path.to_path_buf();
+    };
+    let stem = base_lock_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gpu");
+    let ext = base_lock_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let file_name = if ext.is_empty() {
+        format!("{stem}-{idx}")
+    } else {
+        format!("{stem}-{idx}.{ext}")
+    };
+    match base_lock_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
+fn is_lock_file_held(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        if !path.is_file() {
+            return false;
+        }
+        let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(path) else {
+            return false;
+        };
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            unsafe {
+                libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+            }
+            false
+        } else {
+            true
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 pub(super) fn floors(cfg: &WorkerConfig) -> crate::admit::Floors {

@@ -620,8 +620,22 @@ fn only_a_machines_own_pinned_lane_may_carry_an_eval_job() {
         let q = format!("gpu:{id}{suffix}");
         assert_eq!(refusal(&q, Some(id)), None, "{q}");
         assert_eq!(refusal(&q, None), Some("eval_needs_pinned_lane"));
+        let per_gpu = format!("gpu:{id}-gpu0{suffix}");
+        assert_eq!(refusal(&per_gpu, Some(id)), None, "{per_gpu}");
+        assert_eq!(refusal(&per_gpu, None), Some("eval_needs_pinned_lane"));
     }
-    for no in ["gpu-jobs", "gpu:dev_bbb", "gpu:dgx", "queue:dgx.p4", "hanzod:dgx", "gpu:", "gpu:dev_aaa/x"] {
+    for no in [
+        "gpu",
+        "gpu:any",
+        "gpu-jobs",
+        "gpu:dev_bbb",
+        "gpu:dgx",
+        "queue:dgx.p4",
+        "hanzod:dgx",
+        "gpu:",
+        "gpu:dev_aaa/x",
+        "gpu:dev_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gpu",
+    ] {
         assert_eq!(refusal(no, Some(id)), Some("eval_needs_pinned_lane"), "{no}");
     }
 }

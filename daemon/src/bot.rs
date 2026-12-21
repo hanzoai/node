@@ -401,7 +401,7 @@ impl Bot {
                 .or_else(|| me::tokens().map(|(_, t)| t.access_token))
                 .unwrap_or_default();
             let api = self.cloud_api();
-            let queue = req.task_queue.unwrap_or_else(|| "gpu-jobs".to_string());
+            let queue = req.task_queue.unwrap_or_else(|| "gpu".to_string());
             let act_id = run_id.clone();
             let b_id = bot.id.clone();
             let p_clone = prompt.clone();
@@ -784,12 +784,12 @@ fn sync_bot_schedule(cloud_api: &str, token: &str, bot: &BotRecord) -> Result<()
     }
     let body = json!({
         "scheduleId": format!("bot-{}", bot.id),
-        "namespace": "gpu-jobs",
+        "namespace": "gpu",
         "spec": spec,
         "action": {
             "workflowType": { "name": "bot.run" },
             "activityType": { "name": "bot.run" },
-            "taskQueue": "gpu-jobs",
+            "taskQueue": "gpu",
             "input": {
                 "bot_id": bot.id,
                 "model": bot.model,
@@ -798,7 +798,7 @@ fn sync_bot_schedule(cloud_api: &str, token: &str, bot: &BotRecord) -> Result<()
         },
         "state": { "paused": !bot.enabled }
     });
-    let _ = ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu-jobs/schedules"))
+    let _ = ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/schedules"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
@@ -831,7 +831,7 @@ fn enqueue_bot_activity(
         },
         "requestId": act_id,
     });
-    ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu-jobs/activities"))
+    ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/activities"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
@@ -912,6 +912,94 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(run.status, "complete");
         assert!(run.output.unwrap_or_default().contains("subsystem table"));
+    }
+
+    #[tokio::test]
+    async fn bot_async_run_and_schedule_use_canonical_gpu_namespace() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first = raw.lines().next().unwrap_or("").to_string();
+                    let body_str = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                    let body_json: Value = serde_json::from_str(body_str).unwrap_or_default();
+                    seen_srv.lock().unwrap().push((first, body_json));
+                    let resp_body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let pins = Arc::new(Pins::load(&dir.path().join("pins.json")));
+        let eng = Arc::new(Engine::new(pins));
+        let bot = Bot::with_db_path(dir.path().join("bot.sqlite"), ledger, eng, Some(addr));
+
+        bot.upsert_bot(
+            "test/user",
+            None,
+            UpsertBotReq {
+                id: Some("sched-bot".into()),
+                name: Some("SchedBot".into()),
+                template: Some("hanzo".into()),
+                instructions: None,
+                model: None,
+                workspace: None,
+                channels: None,
+                schedule_cron: Some("0 * * * *".into()),
+                schedule_interval: None,
+                enabled: Some(true),
+            },
+            Some("mock-tok".into()),
+        )
+        .await
+        .unwrap();
+
+        let (code, run) = bot
+            .run_bot(
+                "test/user",
+                "sched-bot",
+                RunBotReq {
+                    prompt: "check fleet".into(),
+                    model: None,
+                    r#async: true,
+                    task_queue: None,
+                },
+                Some("mock-tok".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(code, 202);
+        assert_eq!(run.status, "queued");
+        srv.join().unwrap();
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[0].0.contains("/v1/workflow/namespaces/gpu/schedules"),
+            "{:?}",
+            reqs[0].0
+        );
+        assert_eq!(reqs[0].1["namespace"], "gpu");
+        assert_eq!(reqs[0].1["action"]["taskQueue"], "gpu");
+        assert!(
+            reqs[1].0.contains("/v1/workflow/namespaces/gpu/activities"),
+            "{:?}",
+            reqs[1].0
+        );
+        assert_eq!(reqs[1].1["taskQueue"], "gpu");
     }
 
     impl BotRecord {

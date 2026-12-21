@@ -1078,6 +1078,10 @@ pub struct ExecuteResearchReq {
     /// off for everyone else.
     #[serde(skip)]
     pub owner_host: bool,
+    /// Extra environment variables injected by the task worker (e.g. per-GPU
+    /// `CUDA_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES` scoping on multi-GPU hosts).
+    #[serde(skip)]
+    pub env: Vec<(String, String)>,
 }
 
 fn default_split() -> String {
@@ -1955,7 +1959,8 @@ impl Research {
         );
 
         let t0 = Instant::now();
-        let exec_outcome = run_command_bounded(&workspace, &command, vm_bin.as_deref(), max_secs).await;
+        let exec_outcome =
+            run_command_bounded(&workspace, &command, vm_bin.as_deref(), max_secs, &req.env).await;
         let duration_ms = t0.elapsed().as_millis() as u64;
         let ended_str = rfc3339_utc(now_secs());
 
@@ -2143,6 +2148,7 @@ async fn run_command_bounded(
     command: &str,
     vm_bin: Option<&Path>,
     max_secs: u64,
+    extra_env: &[(String, String)],
 ) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
     if let Some(vm) = vm_bin {
         let mut vm_cmd = proc::bg_tokio_cmd(vm);
@@ -2183,6 +2189,9 @@ async fn run_command_bounded(
         .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     crate::capacity::confine(&mut cmd);
     // A job is the first thing the kernel should kill under memory pressure, never
     // the served model or a validator: oom_score_adj 1000.
@@ -2458,7 +2467,7 @@ mod tests {
     async fn missing_vm_never_executes_on_host() {
         let dir = tempfile::tempdir().unwrap();
         let vm = dir.path().join("missing-hanzo-vm");
-        let result = run_command_bounded(dir.path(), "echo unsafe > host-executed", Some(&vm), 5).await;
+        let result = run_command_bounded(dir.path(), "echo unsafe > host-executed", Some(&vm), 5, &[]).await;
         assert!(result.is_err());
         assert!(!dir.path().join("host-executed").exists());
     }
@@ -2490,6 +2499,7 @@ mod tests {
                     questions: Some(50),
                     sandbox: Some("workspace".into()),
                     owner_host: false,
+                    env: Vec::new(),
                 },
             )
             .await
@@ -2528,6 +2538,7 @@ mod tests {
                 questions: Some(1),
                 sandbox: Some("workspace".into()),
                 owner_host: false,
+                env: Vec::new(),
             },
         ).await;
         assert!(matches!(duplicate, Err(ref e) if e.kind() == io::ErrorKind::AlreadyExists));
@@ -2553,6 +2564,7 @@ mod tests {
                     questions: Some(10),
                     sandbox: Some("workspace".into()),
                     owner_host: false,
+                    env: Vec::new(),
                 },
             )
             .await
@@ -3822,6 +3834,7 @@ mod tests {
                     questions: Some(2),
                     sandbox: Some("workspace".into()),
                     owner_host: false,
+                    env: Vec::new(),
                 },
             )
             .await
@@ -3857,19 +3870,19 @@ test "$7" = 'echo hi'
 echo vm-ran
 "#,
         );
-        let (code, so, _se, sb) = run_command_bounded(&ws, "echo hi", Some(&vm_ok), 5).await.unwrap();
+        let (code, so, _se, sb) = run_command_bounded(&ws, "echo hi", Some(&vm_ok), 5, &[]).await.unwrap();
         assert_eq!(code, 0);
         assert_eq!(sb, "hanzo-vm");
         assert!(String::from_utf8_lossy(&so).contains("vm-ran"));
 
         let vm_no_exec = make_vm("vm-exit2.sh", "#!/bin/sh\nexit 2\n");
-        let vm_refused = run_command_bounded(&ws, "echo fallback-ran", Some(&vm_no_exec), 5)
+        let vm_refused = run_command_bounded(&ws, "echo fallback-ran", Some(&vm_no_exec), 5, &[])
             .await
             .unwrap_err();
         assert!(vm_refused.contains("refused execution (exit 2)"), "got {vm_refused}");
 
         let vm_slow = make_vm("vm-slow.sh", "#!/bin/sh\nsleep 5\n");
-        let vm_err = run_command_bounded(&ws, "echo hi", Some(&vm_slow), 1).await.unwrap_err();
+        let vm_err = run_command_bounded(&ws, "echo hi", Some(&vm_slow), 1, &[]).await.unwrap_err();
         assert!(vm_err.contains("inside hanzo-vm"));
     }
 }
@@ -3882,7 +3895,7 @@ mod bounded_tests {
     async fn timeout_kills_descendants_not_just_the_shell() {
         let dir = tempfile::tempdir().unwrap();
         let cmd = "sleep 60 & echo $! > child.pid; wait";
-        let r = run_command_bounded(dir.path(), cmd, None, 1).await;
+        let r = run_command_bounded(dir.path(), cmd, None, 1, &[]).await;
         assert!(r.is_err(), "must time out");
         let pid: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
             .unwrap()
@@ -3897,7 +3910,7 @@ mod bounded_tests {
     async fn a_background_child_cannot_hold_the_worker_past_the_shell() {
         let dir = tempfile::tempdir().unwrap();
         let start = std::time::Instant::now();
-        let r = run_command_bounded(dir.path(), "sleep 60 & echo $! > child.pid; exit 0", None, 30).await;
+        let r = run_command_bounded(dir.path(), "sleep 60 & echo $! > child.pid; exit 0", None, 30, &[]).await;
         assert!(r.is_ok());
         assert!(start.elapsed() < Duration::from_secs(10), "returned promptly");
         let pid: i32 = std::fs::read_to_string(dir.path().join("child.pid")).unwrap().trim().parse().unwrap();
@@ -3909,7 +3922,7 @@ mod bounded_tests {
     async fn chatty_output_is_capped() {
         let dir = tempfile::tempdir().unwrap();
         let (code, so, _, _) =
-            run_command_bounded(dir.path(), "head -c 8000000 /dev/zero | tr '\\0' x", None, 30)
+            run_command_bounded(dir.path(), "head -c 8000000 /dev/zero | tr '\\0' x", None, 30, &[])
                 .await
                 .unwrap();
         assert_eq!(code, 0);
