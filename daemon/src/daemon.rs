@@ -96,6 +96,28 @@ pub fn rewrite_wave1_alias(target: &str) -> Option<(String, String)> {
     None
 }
 
+/// Reads the cloud API names that this daemon answers itself: the same read on the route that
+/// owns it, so none of them waits on a local cloud host or on the pin of its image.
+pub fn read_door(method: &str, target: &str) -> Option<String> {
+    if !method.eq_ignore_ascii_case("GET") {
+        return None;
+    }
+    const DOORS: &[(&str, &str)] = &[
+        ("/v1/inventory", "/v1/node/inventory"),
+        ("/v1/cloud/state", "/v1/ha/public-state"),
+        ("/v1/learning/identity", "/v1/ai/learning/identity"),
+    ];
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    let &(_, owner) = DOORS.iter().find(|(door, _)| *door == path)?;
+    Some(match query {
+        Some(q) => format!("{owner}?{q}"),
+        None => owner.to_string(),
+    })
+}
+
 fn attach_deprecation_headers(reply: &mut Reply, successor: &str) {
     if let Reply::Whole(resp) = reply {
         resp.headers.push(("Deprecation".into(), "true".into()));
@@ -211,6 +233,10 @@ impl Daemon {
         } else {
             None
         };
+
+        if let Some(owner) = read_door(&req.method, &req.target) {
+            req.target = owner;
+        }
 
         let path = req.path().to_string();
         let local_inference = crate::engine::is_local_inference_path(&path);
@@ -598,6 +624,7 @@ mod tests {
             Arc::new(StubSub::ok("iam", "/v1/iam")),
             Arc::new(StubSub::ok("ai", "/v1/ai")),
             Arc::new(StubSub::ok("ai-catalog", "/v1/ai/catalog")),
+            Arc::new(StubSub::ok("ha", "/v1/ha")),
             Arc::new(StubSub::ok("cloud", "/v1")),
         ]);
         Daemon {
@@ -628,9 +655,35 @@ mod tests {
                 );
                 let text = String::from_utf8(r.body).unwrap();
                 assert!(text.contains("hanzod_up 1"));
-                assert!(text.contains("hanzod_subsystems_total 6"));
+                assert!(text.contains("hanzod_subsystems_total 7"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_cloud_reads_this_daemon_answers_never_reach_the_cloud_host() {
+        let d = test_daemon();
+        for (asked, owner, served) in [
+            ("/v1/inventory", "node", "/v1/node/inventory"),
+            ("/v1/cloud/state", "ha", "/v1/ha/public-state"),
+            ("/v1/learning/identity", "ai", "/v1/ai/learning/identity"),
+            ("/v1/learning/identity?model=zen7", "ai", "/v1/ai/learning/identity"),
+        ] {
+            for via in [Via::Http, Via::Socket] {
+                let (Reply::Whole(r), _) = d.handle(via, req("GET", asked)).await else {
+                    panic!("expected a whole reply for {asked}");
+                };
+                assert_eq!(r.status, 200, "{asked} via {via:?}");
+                let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                assert_eq!((v["subsystem"].as_str(), v["path"].as_str()), (Some(owner), Some(served)), "{asked}");
+            }
+        }
+        // Only the read: a write to the same name is the cloud's.
+        let (Reply::Whole(r), _) = d.handle(Via::Socket, req("POST", "/v1/inventory")).await else {
+            panic!("expected a whole reply");
+        };
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["subsystem"], "cloud");
     }
 
     #[tokio::test]

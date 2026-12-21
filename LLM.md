@@ -342,6 +342,40 @@ timeline then position, and a member that is not `reseeded`, does not say, or is
 below the lease epoch never promotes and is not counted as ahead. A hook that does not report
 `reseeded` (an older hanzod) blocks every takeover until it is upgraded.
 
+## The engine: lease, drain, swap (`daemon/src/engine/swap.rs`)
+
+hanzod runs `hanzo-engine` as its own child process, one per GPU, and nothing else on a box starts
+one. `Engine::lifecycle` is the lease on the GPU: a load, reload, swap, unload or autostart waits
+its turn behind whoever holds it, in order (`GET /v1/ai/status` `lease`: the holder, its phase, how many
+wait, the requests being served, the last swap). Only `unload` cancels a start in progress; nothing else
+kills a running engine or a start that is under way.
+
+A request holds a `Flight` while the engine serves it (`resolve_inference_target` returns a `Target`
+with it; the streamed proxy holds it to the last byte; a resident generation and a bot completion take
+one too). A change that stops the engine shuts the gate and waits for the flights to end, up to
+`engine.drain_secs` (900). A request that comes meanwhile is a 503 with `Retry-After: 30`. When the drain
+outlasts its limit the gate opens and the change is refused (409 `busy`); the engine was not touched.
+Callers that dial the engine's own port bypass the gate: use `/v1/ai`.
+
+`POST /v1/ai/swap` (operator, bearer; also `/v1/engine/swap`) `{version?, checkpoint?, sha256?,
+drain_secs?, admit_secs?}`: drain, stop, start the new plan, verify, release. `version` names
+`hanzo-engine-<version>` beside the binary in use (`engine.bin`); `checkpoint` is a directory the
+primary model of `engine.config_file` is re-rooted onto (a copy under `<data>/engine`, the operator's file
+is not touched; without a config file it becomes the model to load). The new engine is accepted only if it
+says so itself (`GET /v1/learning/identity`): a `base_model_sha256` that is the one asked for (`sha256`), or,
+with no new checkpoint, the one that ran; an `engine_version` equal to the first dash-part of `version` (and
+a `binary_sha256` equal to the file's when it reports one); every model the old one served. Then, and only
+then, `engine.bin` / `engine.config_file` are saved. Anything else stops it and starts the previous plan
+again (502 `rolled_back`, `restored`); an unload during the swap cancels it and restores nothing (409).
+An engine hanzod did not start, on the engine port, is refused (409 `foreign`). `admit_secs` waits for
+unified-memory admission (`ERR_UNIFIED_MEMORY_ADMISSION_DENIED`) instead of refusing; nothing running is
+stopped to make room. Reads of the engine (`GET` through `/v1/ai`, `/v1/learning/identity`) never start one.
+
+`GET /v1/inventory`, `/v1/cloud/state` and `/v1/learning/identity` are answered by hanzod itself (`/v1/node/inventory`,
+`/v1/ha/public-state`, the engine's own); none waits on a local cloud host or its pin (`daemon::read_door`).
+
+CLI: `hanzo engine status|load|unload|swap --version V --checkpoint DIR --sha256 H --drain S --wait-memory S`.
+
 ## Compute attestation (`daemon/src/attest/`, HIP-1479)
 
 One path: the engine measures and reports; hanzod records; the A-chain takes the hashes. The engine

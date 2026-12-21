@@ -51,13 +51,16 @@ use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Child;
 use tokio::sync::Mutex;
+
+mod swap;
+pub use swap::Target;
 
 const MAX_LOG_LINES: usize = 1000;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
@@ -359,6 +362,16 @@ pub struct Engine {
     managed_pool: Arc<ManagedEnginePool>,
     /// Optional attached HA subsystem providing signed Quasar `/v1/ha/config/engines/<node>` specs.
     ha_source: StdMutex<Option<Arc<crate::ha::Ha>>>,
+    /// Admission to the engine: requests hold a flight while it serves them, and a lifecycle
+    /// change closes the gate and waits for them to end before it stops the engine.
+    gate: Arc<swap::Gate>,
+    /// What holds the lease on the GPU (the `lifecycle` lock) and what waits for it.
+    lease: StdMutex<Option<swap::Holder>>,
+    queued: AtomicUsize,
+    /// The plan a swap is bringing up, until it is verified and persisted: merged over
+    /// `engine` in `hanzod.json` wherever the engine is launched.
+    staged: StdMutex<Option<Value>>,
+    last_swap: StdMutex<Option<Value>>,
 }
 
 /// The identity read from the engine on `port` at `generation`, under `epoch`.
@@ -415,6 +428,11 @@ impl Engine {
             identity_epoch: AtomicU64::new(0),
             managed_pool,
             ha_source: StdMutex::new(None),
+            gate: Arc::new(swap::Gate::default()),
+            lease: StdMutex::new(None),
+            queued: AtomicUsize::new(0),
+            staged: StdMutex::new(None),
+            last_swap: StdMutex::new(None),
         }
     }
 
@@ -734,10 +752,10 @@ impl Engine {
 
     /// Start (or restart) `hanzo-engine` on the specified or default model.
     pub async fn start_model(&self, model_hint: Option<&str>) -> io::Result<u16> {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        let _guard = self.lifecycle.lock().await;
+        let _lease = self.lease("load", "operator").await;
         // An explicit operator start is the one thing that lifts a maintenance pause.
         self.maintenance_paused.store(false, Ordering::Release);
+        let _shut = self.drain_default().await?;
         self.start_model_locked(model_hint, None, None, Self::start_timeout())
             .await
     }
@@ -772,8 +790,7 @@ impl Engine {
         let my_epoch = self.epoch.load(Ordering::Acquire);
         self.unload_locked(false).await;
 
-        let full_cfg = config();
-        let ecfg = full_cfg.get("engine").cloned().unwrap_or_default();
+        let ecfg = self.engine_config();
 
         if self.should_use_embedded(&ecfg, bin_override.as_ref()) {
             return self
@@ -837,14 +854,7 @@ impl Engine {
                 self.logs.push("WARN", format!("refused hanzo-engine start: {why}"));
                 return Err(io::Error::other(why));
             }
-            if let Err(err) = crate::memory_admission::check_spawn_admission(
-                spec.id(),
-                spec.estimated_weights_bytes(),
-            ) {
-                self.logs
-                    .push("ERROR", format!("unified-memory admission denied: {err}"));
-                return Err(err);
-            }
+            self.admitted(&spec, &ecfg, my_epoch).await?;
         }
 
         let bind_host = if skip_pin_check {
@@ -1389,7 +1399,7 @@ impl Engine {
     /// Start on behalf of inference demand. Queues behind any operator transition and never
     /// lifts a maintenance pause.
     async fn start_auto(&self, model_hint: Option<&str>) -> io::Result<u16> {
-        let _guard = self.lifecycle.lock().await;
+        let _lease = self.lease("start", "demand").await;
         if self.is_maintenance_paused() {
             return Err(io::Error::other(
                 "hanzo-engine is paused for maintenance; POST /v1/engine/reload or /v1/engine/load resumes it",
@@ -1417,7 +1427,7 @@ impl Engine {
         }
         // Abort any in-progress start (bounded by one 250ms poll) before taking the lock.
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        let _guard = self.lifecycle.lock().await;
+        let _lease = self.lease("unload", "operator").await;
         self.unload_locked(pause_autostart).await
     }
 
@@ -1479,12 +1489,12 @@ impl Engine {
         spec_override: Option<ModelLaunchSpec>,
         startup_timeout: Duration,
     ) -> io::Result<u16> {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        let _guard = self.lifecycle.lock().await;
+        let _lease = self.lease("reload", "operator").await;
         let prev_model = model_hint
             .map(str::to_owned)
             .or_else(|| self.launch_hint.lock().unwrap().clone())
             .or_else(|| self.active_model_id());
+        let _shut = self.drain_default().await?;
         self.unload_locked(false).await;
         self.maintenance_paused.store(false, Ordering::Release);
         *self.cached_engine_version.lock().unwrap() = None;
@@ -1547,7 +1557,7 @@ impl Engine {
                 let Some(timeout) = Self::configured_idle_timeout() else {
                     continue;
                 };
-                if engine.port().is_some() {
+                if engine.port().is_some() && engine.gate.inflight() == 0 {
                     let idle = engine.last_used.lock().unwrap().elapsed();
                     if idle >= timeout {
                         engine
@@ -1585,7 +1595,7 @@ impl Engine {
                 } else if engine.autostart_should_run(autostart) {
                     // Serialize under lifecycle lock and re-check maintenance_paused to prevent
                     // TOCTOU respawn races with concurrent unload/reload operations.
-                    let _guard = engine.lifecycle.lock().await;
+                    let _lease = engine.lease("autostart", "hanzod").await;
                     if engine.autostart_should_run(autostart)
                         && engine.refresh_liveness().await.is_none()
                     {
@@ -1715,8 +1725,13 @@ impl Engine {
     pub async fn resolve_inference_target(
         &self,
         model_hint: Option<&str>,
-    ) -> Result<(u16, String), Response> {
+    ) -> Result<Target, Response> {
         let default_rt = runtimes::default_runtime_id();
+        let native = |port: u16| match self.gate.admit() {
+            Some(flight) => Ok(Target { port, runtime: "hanzo-engine".into(), flight: Some(flight) }),
+            None => Err(swap::changing()),
+        };
+        let external = |port: u16, runtime: String| Ok(Target { port, runtime, flight: None });
 
         // 0. Fast-path: if our native managed `hanzo-engine` is already running and serves
         //    `model_hint` (or its canonical Zen7/default alias), route straight to it with zero external probes!
@@ -1726,7 +1741,7 @@ impl Engine {
             {
                 if model_hint.map_or(true, |m| Self::matches_active_or_alias(&active, m)) {
                     self.touch();
-                    return Ok((port, "hanzo-engine".into()));
+                    return native(port);
                 }
             }
         }
@@ -1736,7 +1751,7 @@ impl Engine {
             if let Some((rt_id, port)) =
                 runtimes::find_running_upstream(model_hint, Some(&default_rt)).await
             {
-                return Ok((port, rt_id));
+                return external(port, rt_id);
             }
         }
 
@@ -1766,14 +1781,20 @@ impl Engine {
                         })
                     });
                 if let Some(rt) = picked {
-                    return Ok((rt.port, rt.id.clone()));
+                    return external(rt.port, rt.id.clone());
                 }
             }
         }
 
-        // 3. Default path: native `hanzo-engine` (Metal/CUDA/ROCm/Rust).
-        match self.ensure_native(model_hint).await {
-            Ok(port) => Ok((port, "hanzo-engine".into())),
+        // 3. Default path: native `hanzo-engine` (Metal/CUDA/ROCm/Rust). While it changes, a
+        //    request waits for no start: it is refused, or goes to a runtime that is up.
+        let started = if self.gate.is_shut() {
+            Err(io::Error::other("the engine is changing"))
+        } else {
+            self.ensure_native(model_hint).await
+        };
+        match started {
+            Ok(port) => native(port),
             Err(native_err) => {
                 // 4. Clean federation fallback: if any local runtime (oMLX / Ollama / LM Studio / llama.cpp)
                 //    is already online, route to it rather than failing with 502.
@@ -1783,7 +1804,10 @@ impl Engine {
                         "INFO",
                         format!("native hanzo-engine unavailable ({native_err}); routing to federated runtime `{rt_id}` on 127.0.0.1:{port}"),
                     );
-                    return Ok((port, rt_id));
+                    return external(port, rt_id);
+                }
+                if self.gate.is_shut() {
+                    return Err(swap::changing());
                 }
                 let status = if native_err.kind() == io::ErrorKind::PermissionDenied {
                     403
@@ -2165,6 +2189,7 @@ impl Engine {
                 "generation": self.generation(),
                 "reload_count": self.reload_count(),
                 "last_exit_code": self.last_exit_code(),
+                "lease": self.lease_json(),
                 "subsystem_isolation": "independent",
                 "active_runtime": active_runtime,
                 "default_runtime": default_rt,
@@ -2301,7 +2326,7 @@ impl Engine {
                 let code = match e.kind() {
                     io::ErrorKind::NotFound => 404,
                     io::ErrorKind::PermissionDenied => 403,
-                    io::ErrorKind::Interrupted => 409,
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => 409,
                     _ => 502,
                 };
                 Response::error(code, &e.to_string())
@@ -2383,7 +2408,7 @@ impl Engine {
                 let code = match e.kind() {
                     io::ErrorKind::NotFound => 404,
                     io::ErrorKind::PermissionDenied => 403,
-                    io::ErrorKind::Interrupted => 409,
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => 409,
                     _ => 502,
                 };
                 Response::error(code, &e.to_string())
@@ -2451,8 +2476,8 @@ impl Engine {
             .unwrap_or(64)
             .clamp(8, 2048);
 
-        let (port, runtime) = match self.resolve_inference_target(model_hint.as_deref()).await {
-            Ok(t) => t,
+        let (port, runtime, _flight) = match self.resolve_inference_target(model_hint.as_deref()).await {
+            Ok(Target { port, runtime, flight }) => (port, runtime, flight),
             Err(r) => return r,
         };
         let model = model_hint
@@ -2760,6 +2785,9 @@ impl Engine {
             ("POST", _, Some("/reload" | "/restart")) => {
                 return Ok(Reply::Whole(self.handle_reload(who, &req).await));
             }
+            ("POST", _, Some("/swap")) => {
+                return Ok(Reply::Whole(self.handle_swap(who, &req).await));
+            }
             ("POST", _, Some("/bench")) => {
                 return Ok(Reply::Whole(self.handle_bench(&req).await));
             }
@@ -2829,11 +2857,23 @@ impl Engine {
         let changes = !attests && !matches!(method, "GET" | "HEAD");
         let plan = crate::attest::plan_of(|k| req.header(k), &req.body);
         let model_hint = extract_model_from_body(&req.body);
-        let (port, rt) = if let Some(port) = resident {
-            (port, "hanzo-engine".to_owned())
+        // A read never starts an engine: with none loaded there is nothing to read.
+        if resident.is_none()
+            && matches!(method, "GET" | "HEAD")
+            && runtimes::default_runtime_id() == "hanzo-engine"
+            && self.refresh_liveness().await.is_none()
+            && probe_standalone_engine().await.is_none()
+        {
+            return Ok(Reply::Whole(Response::error(503, "no engine is loaded")));
+        }
+        let (port, rt, _flight) = if let Some(port) = resident {
+            match self.gate.admit() {
+                Some(flight) => (port, "hanzo-engine".to_owned(), Some(flight)),
+                None => return Ok(Reply::Whole(swap::changing())),
+            }
         } else {
             match self.resolve_inference_target(model_hint.as_deref()).await {
-                Ok(target) => target,
+                Ok(Target { port, runtime, flight }) => (port, runtime, flight),
                 Err(r) => return Ok(Reply::Whole(r)),
             }
         };
@@ -2899,7 +2939,7 @@ impl Engine {
         who: &str,
         model: Option<&str>,
     ) -> Result<crate::attest::Measured, crate::attest::Refusal> {
-        let (port, rt) = self
+        let Target { port, runtime: rt, flight: _flight } = self
             .resolve_inference_target(model)
             .await
             .map_err(|r| crate::attest::Refusal::Engine(format!("no engine answered: {}", r.status)))?;
@@ -3208,11 +3248,13 @@ pub fn is_engine_lifecycle_admin_path(path: &str) -> bool {
             | "/v1/ai/reload"
             | "/v1/ai/restart"
             | "/v1/ai/spec"
+            | "/v1/ai/swap"
             | "/v1/engine/load"
             | "/v1/engine/unload"
             | "/v1/engine/reload"
             | "/v1/engine/restart"
             | "/v1/engine/spec"
+            | "/v1/engine/swap"
     )
 }
 
@@ -4557,7 +4599,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
         std::fs::write(
             &shim,
             format!(
-                "#!/bin/sh\nexec \"{}\" --exact engine::tests::fake_engine_child --nocapture --test-threads=1\n",
+                "#!/bin/sh\nv=${{0##*/}}\ncase $v in hanzo-engine-*) FAKE_ENGINE_VERSION=${{v#hanzo-engine-}};; *) FAKE_ENGINE_VERSION=base;; esac\nexport FAKE_ENGINE_VERSION FAKE_ENGINE_ARGS=\"$*\"\nexec \"{}\" --exact engine::tests::fake_engine_child --nocapture --test-threads=1\n",
                 std::env::current_exe().unwrap().display()
             ),
         )
@@ -4604,6 +4646,37 @@ http.server.HTTPServer((host, port), H).serve_forever()
         use std::io::{Read as _, Write as _};
         let Ok(mode) = std::env::var("FAKE_ENGINE_MODE") else { return };
         let port: u16 = std::env::var("FAKE_ENGINE_PORT").unwrap().parse().unwrap();
+        // A binary named `hanzo-engine-<version>` is that version. What a version says of
+        // itself, and how it fails, is in its name.
+        let version = std::env::var("FAKE_ENGINE_VERSION").unwrap_or_default();
+        if version.contains("broken") {
+            std::process::exit(3);
+        }
+        if version.contains("hang") {
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+        // The checkpoint it loaded is the directory its config names; its digest is that
+        // name's.
+        let args = std::env::var("FAKE_ENGINE_ARGS").unwrap_or_default();
+        let checkpoint = args
+            .split_whitespace()
+            .skip_while(|a| *a != "--file")
+            .nth(1)
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|t| {
+                t.lines()
+                    .find_map(|l| l.trim().strip_prefix("model_id = \"").map(|r| r.trim_end_matches('"').to_string()))
+            });
+        let base_sha = if version.contains("wrongsha") {
+            "cd".repeat(32)
+        } else if let Some(dir) = &checkpoint {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(dir.as_bytes()))
+        } else {
+            "ab".repeat(32)
+        };
         match mode.as_str() {
             "exit" => std::process::exit(3),
             "hang" => loop {
@@ -4645,14 +4718,19 @@ http.server.HTTPServer((host, port), H).serve_forever()
                     let body = json!({
                         "model_id": "fake",
                         "identity_sha256": format!("{pid:064x}"),
-                        "base_model_sha256": "ab".repeat(32),
+                        "base_model_sha256": base_sha,
+                        "engine_version": version.split('-').next().unwrap_or(""),
                         "binary_sha256": null,
                         "runtime_state": ["unmeasured:imatrix"],
                     });
                     (200, body.to_string())
                 }
             } else if line.starts_with("GET /v1/models") {
-                (200, r#"{"data":[{"id":"fake"}]}"#.to_string())
+                if version.contains("fewer") {
+                    (200, r#"{"data":[{"id":"other"}]}"#.to_string())
+                } else {
+                    (200, r#"{"data":[{"id":"fake"}]}"#.to_string())
+                }
             } else if line.starts_with("POST /v1/chat/completions") {
                 if mode == "nogen" {
                     (500, "no generation".to_string())
@@ -4669,6 +4747,8 @@ http.server.HTTPServer((host, port), H).serve_forever()
             );
         }
     }
+
+    mod swapping;
 
     #[cfg(unix)]
     fn gone(pid: u32) -> bool {

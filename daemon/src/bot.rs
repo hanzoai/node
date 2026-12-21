@@ -537,7 +537,8 @@ impl Bot {
             { "role": "system", "content": instructions },
             { "role": "user", "content": prompt },
         ]);
-        if let Some(port) = self.engine.port() {
+        // The flight holds the engine for this request: a swap waits for it to end.
+        if let Some((port, _flight)) = self.engine.serving() {
             let body = serde_json::to_vec(&json!({
                 "model": model,
                 "messages": messages,

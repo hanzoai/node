@@ -324,7 +324,8 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
     if crate::engine::is_streamed_inference(&head.method, path) {
         let model_hint = crate::engine::extract_model_from_body(&body);
         return match d.engine.resolve_inference_target(model_hint.as_deref()).await {
-            Ok((port, runtime)) => {
+            // `_flight` is held until the reply, a stream included, has been sent.
+            Ok(crate::engine::Target { port, runtime, flight: _flight }) => {
                 let auth = runtimes::upstream_auth_header(&runtime);
                 let plan = crate::attest::plan_of(|k| header(&head.headers, k), &body);
                 let out_body = if runtime == "hanzo-engine" {
