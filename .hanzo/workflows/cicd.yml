@@ -48,6 +48,8 @@ jobs:
           cargo test --release --locked -p hanzod --bin hanzod engine::tests
           cargo test --release --locked -p hanzod --bin hanzod cluster::read
           cargo test --release --locked -p hanzod --lib ha::
+          cargo test --release --locked -p hanzod --lib vm_node::
+          cargo test --release --locked -p hanzod --lib cluster::
 
   build:
     needs: gate

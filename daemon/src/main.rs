@@ -69,6 +69,7 @@ mod team;
 mod tee;
 mod tray;
 mod vm_manager;
+mod vm_node;
 mod worker;
 mod zt;
 
@@ -517,6 +518,7 @@ async fn run() -> std::io::Result<()> {
     let o11y_handle = o11y::maybe_spawn(&config());
     let zt_handle = zt::maybe_spawn(&config());
     let _worker_handle = tasks_worker.spawn();
+    cluster_core.spawn_vm_node();
     let target_runner = gen_runner::maybe_spawn_target_runner();
 
     let origin = config()

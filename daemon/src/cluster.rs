@@ -662,15 +662,15 @@ mod tests {
 
         // hanzod exits: the subsystem's stop, and a down that names no mode.
         sub.stop().await;
-        let plain = core.handle("/v1/cluster", "t", post("/v1/cluster/down", "")).await;
+        let plain = core.handle("/v1/cluster", "t", &Standing::Socket, post("/v1/cluster/down", "")).await;
         assert_eq!(plain.status, 200);
         assert!(ran().is_empty(), "the node VM was touched: {:?}", ran());
 
         // An explicit down of the node VM stops the unit.
-        let down = core.handle("/v1/cluster", "t", post("/v1/cluster/down", r#"{"mode":"vm-node"}"#)).await;
+        let down = core.handle("/v1/cluster", "t", &Standing::Socket, post("/v1/cluster/down", r#"{"mode":"vm-node"}"#)).await;
         assert_eq!(down.status, 200);
         assert!(ran().contains(&"--user stop hanzo-node".to_string()), "{:?}", ran());
-        assert_eq!(core.handle("/v1/cluster", "t", post("/v1/cluster/down", "{")).await.status, 400);
+        assert_eq!(core.handle("/v1/cluster", "t", &Standing::Socket, post("/v1/cluster/down", "{")).await.status, 400);
     }
 
     #[tokio::test]
@@ -680,7 +680,7 @@ mod tests {
         let upstream: Upstream = Arc::new(StdMutex::new(None));
         let (vm, _) = crate::vm_node::tests::recorded(ledger.clone(), dir.path().join("node"), "inactive");
         let core = ClusterCore::with_vm(ledger, upstream, vm);
-        let up = core.handle("/v1/cluster", "t", post("/v1/cluster/up", r#"{"mode":"vm-node","restart":true}"#)).await;
+        let up = core.handle("/v1/cluster", "t", &Standing::Socket, post("/v1/cluster/up", r#"{"mode":"vm-node","restart":true}"#)).await;
         assert_eq!(up.status, 404);
         let st = core.status().await;
         assert_eq!(st["vm_node"], json!({"configured": false}));

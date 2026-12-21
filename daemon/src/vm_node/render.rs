@@ -559,11 +559,17 @@ pub(crate) mod tests {
             .arg(&file)
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("unshare:")
+                && (stderr.contains("Operation not permitted")
+                    || stderr.contains("Permission denied"))
+            {
+                eprintln!("skipping nft kernel check under restricted userns: {stderr}");
+                return;
+            }
+            panic!("{stderr}");
+        }
     }
 
     #[test]
