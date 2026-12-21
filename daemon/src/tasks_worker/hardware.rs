@@ -14,6 +14,8 @@ pub struct GpuInventory {
     pub arch: String,
     #[serde(default)]
     pub unified: bool,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub uuid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,7 +304,7 @@ pub fn detect_hardware() -> HardwareInventory {
 
     if let Ok(o) = silent_cmd("nvidia-smi")
         .args([
-            "--query-gpu=name,memory.total,compute_cap,driver_version",
+            "--query-gpu=name,memory.total,compute_cap,driver_version,uuid",
             "--format=csv,noheader",
         ])
         .output()
@@ -319,6 +321,12 @@ pub fn detect_hardware() -> HardwareInventory {
                 if let Some(drv) = cols.get(3).copied().filter(|s| !s.is_empty()) {
                     driver = drv.to_string();
                 }
+                let uuid = cols
+                    .get(4)
+                    .copied()
+                    .filter(|s| !s.is_empty() && !s.contains("N/A"))
+                    .unwrap_or("")
+                    .to_string();
                 let unified = raw_mem.contains("N/A") || raw_mem.is_empty();
                 let memory_total = if unified && memory_bytes > 0 {
                     format!("{} MiB", memory_bytes >> 20)
@@ -334,6 +342,7 @@ pub fn detect_hardware() -> HardwareInventory {
                         format!("sm_{}", cap.replace('.', ""))
                     },
                     unified,
+                    uuid,
                 });
             }
             if !gpus.is_empty() {
@@ -370,19 +379,30 @@ pub fn detect_hardware() -> HardwareInventory {
             },
             arch: "metal".to_string(),
             unified: true,
+            uuid: String::new(),
         });
         backends.push("METAL".to_string());
     }
 
     if gpus.is_empty() && cfg!(target_os = "linux") {
         if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let s = name.to_string_lossy();
-                if !s.starts_with("card") || s.contains('-') {
-                    continue;
-                }
-                let dev_dir = entry.path().join("device");
+            let mut cards: Vec<(u32, std::path::PathBuf)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    let rest = s.strip_prefix("card")?;
+                    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    let num = rest.parse::<u32>().ok()?;
+                    Some((num, entry.path()))
+                })
+                .collect();
+            cards.sort_by_key(|(num, _)| *num);
+            let mut rocm_info: Option<(Option<String>, Option<String>)> = None;
+            for (_, card_path) in cards {
+                let dev_dir = card_path.join("device");
                 let vendor = std::fs::read_to_string(dev_dir.join("vendor"))
                     .unwrap_or_default();
                 if vendor.trim() == "0x1002" {
@@ -407,7 +427,8 @@ pub fn detect_hardware() -> HardwareInventory {
                     } else {
                         String::new()
                     };
-                    let (rocm_name, rocm_arch) = probe_rocminfo_gpu();
+                    let (rocm_name, rocm_arch) =
+                        rocm_info.get_or_insert_with(probe_rocminfo_gpu).clone();
                     let gpu_name = if let Some(n) = rocm_name {
                         n
                     } else if unified && !cpu_model.is_empty() {
@@ -415,20 +436,27 @@ pub fn detect_hardware() -> HardwareInventory {
                     } else {
                         "AMD Radeon / Instinct GPU".to_string()
                     };
+                    let uuid = std::fs::read_to_string(dev_dir.join("unique_id"))
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_default();
                     gpus.push(GpuInventory {
                         name: gpu_name,
                         memory_total,
                         arch: rocm_arch.unwrap_or_else(|| "rocm".to_string()),
                         unified,
+                        uuid,
                     });
-                    rocm = std::fs::read_to_string("/opt/rocm/.info/version")
-                        .ok()
-                        .map(|v| v.trim().to_string())
-                        .unwrap_or_default();
-                    backends.push("ROCM".to_string());
-                    backends.push("VULKAN".to_string());
-                    break;
                 }
+            }
+            if !gpus.is_empty() {
+                rocm = std::fs::read_to_string("/opt/rocm/.info/version")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .unwrap_or_default();
+                backends.push("ROCM".to_string());
+                backends.push("VULKAN".to_string());
             }
         }
     }
@@ -463,6 +491,7 @@ pub fn detect_hardware() -> HardwareInventory {
                             memory_total,
                             arch: "vulkan".to_string(),
                             unified,
+                            uuid: String::new(),
                         });
                     }
                     name.clear();
@@ -620,6 +649,67 @@ pub(super) fn supports_nvfp4(arch: &str) -> bool {
     arch.strip_prefix("sm_")
         .and_then(|n| n.parse::<u32>().ok())
         .is_some_and(|n| n >= 100)
+}
+
+/// Parses a human-readable GPU memory string (e.g. `"81920 MiB"`, `"141 GiB"`,
+/// `"24564 MiB"`) into whole GiB. Falls back to host memory for unified GPUs
+/// when the string is empty or unparseable.
+pub fn parse_memory_gb(memory_total: &str, unified: bool, host_memory_bytes: u64) -> u64 {
+    let trimmed = memory_total.trim();
+    if !trimmed.is_empty() {
+        let mut parts = trimmed.split_whitespace();
+        if let Some(num_str) = parts.next() {
+            if let Ok(val) = num_str.parse::<u64>() {
+                let unit = parts.next().unwrap_or("MiB").to_ascii_lowercase();
+                return match unit.as_str() {
+                    "gib" | "gb" => val,
+                    "tib" | "tb" => val.saturating_mul(1024),
+                    "mib" | "mb" => {
+                        if val == 0 {
+                            0
+                        } else {
+                            ((val.saturating_add(512)) / 1024).max(1)
+                        }
+                    }
+                    "kib" | "kb" => val / (1024 * 1024),
+                    "b" | "bytes" => val >> 30,
+                    _ => val,
+                };
+            }
+        }
+    }
+    if unified && host_memory_bytes > 0 {
+        host_memory_bytes >> 30
+    } else {
+        0
+    }
+}
+
+/// Canonical compute backend name for a single detected GPU.
+pub fn gpu_backend(gpu: &GpuInventory, host_backends: &[String]) -> &'static str {
+    let arch = gpu.arch.trim().to_ascii_lowercase();
+    if arch.starts_with("sm_") {
+        return "CUDA";
+    }
+    if arch.starts_with("gfx") || arch == "rocm" {
+        return "ROCM";
+    }
+    if arch == "metal" {
+        return "METAL";
+    }
+    if arch == "vulkan" {
+        return "VULKAN";
+    }
+    for b in host_backends {
+        match b.as_str() {
+            "CUDA" => return "CUDA",
+            "ROCM" => return "ROCM",
+            "METAL" => return "METAL",
+            "VULKAN" => return "VULKAN",
+            _ => {}
+        }
+    }
+    "UNKNOWN"
 }
 
 #[cfg(test)]

@@ -63,10 +63,14 @@ const OTHER_DEVICE: &str = "dev_fedcba9876543210fedcba9876543210";
 struct MockTasksServer {
     addr: String,
     queued: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Activities queued strictly on the legacy `gpu-jobs` namespace (for rolling migration tests).
+    legacy_queued: Arc<Mutex<Vec<(String, Value)>>>,
     /// Optional per-queue HTTP status overrides for `/activities/claim`: `(queue_or_star, status, body)`.
     claim_status_overrides: Arc<Mutex<Vec<(String, u16, String)>>>,
     /// Ordered list of `taskQueue` names polled via `/activities/claim`.
     polled_queues: Arc<Mutex<Vec<String>>>,
+    /// Ordered list of `(namespace, taskQueue)` pairs polled via `/activities/claim`.
+    polled_claims: Arc<Mutex<Vec<(String, String)>>>,
     claims: Arc<AtomicU64>,
     releases: Arc<AtomicU64>,
     fails: Arc<AtomicU64>,
@@ -88,9 +92,11 @@ impl MockTasksServer {
         listener.set_nonblocking(true).unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let queued: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let legacy_queued: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let claim_status_overrides: Arc<Mutex<Vec<(String, u16, String)>>> =
             Arc::new(Mutex::new(Vec::new()));
         let polled_queues: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let polled_claims: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let claims = Arc::new(AtomicU64::new(0));
         let releases = Arc::new(AtomicU64::new(0));
         let fails = Arc::new(AtomicU64::new(0));
@@ -104,8 +110,10 @@ impl MockTasksServer {
         let stop = Arc::new(AtomicBool::new(false));
 
         let q_c = Arc::clone(&queued);
+        let lq_c = Arc::clone(&legacy_queued);
         let cso_c = Arc::clone(&claim_status_overrides);
         let pq_c = Arc::clone(&polled_queues);
+        let pc_c = Arc::clone(&polled_claims);
         let cl_c = Arc::clone(&claims);
         let rel_c = Arc::clone(&releases);
         let fl_c = Arc::clone(&fails);
@@ -177,6 +185,11 @@ impl MockTasksServer {
                     (200, r#"{"status":"ACTIVITY_TASK_STATE_SCHEDULED"}"#.to_string())
                 } else if method == "POST" && path.ends_with("/activities/claim") {
                     cl_c.fetch_add(1, Ordering::SeqCst);
+                    let ns = path
+                        .strip_prefix("/v1/workflow/namespaces/")
+                        .and_then(|rest| rest.split('/').next())
+                        .unwrap_or("")
+                        .to_owned();
                     let req_json: Value = serde_json::from_str(body_str).unwrap_or_default();
                     cn_c.lock().unwrap().push(
                         req_json.get("identity").and_then(Value::as_str).unwrap_or("").to_owned(),
@@ -186,6 +199,7 @@ impl MockTasksServer {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     pq_c.lock().unwrap().push(want_q.to_owned());
+                    pc_c.lock().unwrap().push((ns.clone(), want_q.to_owned()));
                     let override_resp = cso_c
                         .lock()
                         .unwrap()
@@ -195,9 +209,24 @@ impl MockTasksServer {
                     if let Some((code, body)) = override_resp {
                         (code, body)
                     } else {
-                        let mut q = q_c.lock().unwrap();
-                        if let Some(pos) = q.iter().position(|(tq, _)| tq == want_q) {
-                            let (_, mut act) = q.remove(pos);
+                        let popped = if ns == LEGACY_JOBS_NS {
+                            let mut lq = lq_c.lock().unwrap();
+                            if let Some(pos) = lq.iter().position(|(tq, _)| tq == want_q) {
+                                Some(lq.remove(pos).1)
+                            } else {
+                                drop(lq);
+                                let mut q = q_c.lock().unwrap();
+                                q.iter()
+                                    .position(|(tq, _)| tq == want_q)
+                                    .map(|pos| q.remove(pos).1)
+                            }
+                        } else {
+                            let mut q = q_c.lock().unwrap();
+                            q.iter()
+                                .position(|(tq, _)| tq == want_q)
+                                .map(|pos| q.remove(pos).1)
+                        };
+                        if let Some(mut act) = popped {
                             // What cloud's gate adds to a claim: the lease, and who sent the
                             // job. A job states `vouched` itself (null for none) to be
                             // someone else's; otherwise the machine's owner sent it.
@@ -261,8 +290,10 @@ impl MockTasksServer {
         Self {
             addr,
             queued,
+            legacy_queued,
             claim_status_overrides,
             polled_queues,
+            polled_claims,
             claims,
             releases,
             fails,
@@ -335,6 +366,7 @@ fn build_test_worker(
             memory_total: "131072 MiB".into(),
             arch: "sm_121".into(),
             unified: true,
+            uuid: "GPU-test-gb10-0".into(),
         }],
         backends: vec!["CPU".into(), "CUDA".into(), "VULKAN".into()],
     };
@@ -362,6 +394,7 @@ fn build_test_worker(
         accept_others: true,
         trusted_submitters: vec![],
         trusted_grants: vec![],
+        compat_legacy_gpu_jobs: true,
     };
     let worker = TasksWorker::for_test(
         cfg,
@@ -532,6 +565,7 @@ async fn claim_order_is_ordered_p1_to_p4_then_high_normal_low() {
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     let own = |tier: &str| format!("queue:{DEVICE}.{tier}");
+    let gpu0 = |tier: &str| format!("gpu:{DEVICE}-gpu0{tier}");
     let gpu = |tier: &str| format!("gpu:{DEVICE}{tier}");
     let host = |tier: &str| format!("hanzod:{DEVICE}{tier}");
     assert_eq!(
@@ -545,15 +579,21 @@ async fn claim_order_is_ordered_p1_to_p4_then_high_normal_low() {
             "queue:any.p3".into(),
             own("p4"),
             "queue:any.p4".into(),
+            gpu0(".high"),
             gpu(".high"),
             host(".high"),
-            "gpu-jobs.high".into(),
+            "gpu:any.high".into(),
+            "gpu.high".into(),
+            gpu0(""),
             gpu(""),
             host(""),
-            "gpu-jobs".into(),
+            "gpu:any".into(),
+            "gpu".into(),
+            gpu0(".low"),
             gpu(".low"),
             host(".low"),
-            "gpu-jobs.low".into(),
+            "gpu:any.low".into(),
+            "gpu.low".into(),
         ]
     );
 }
@@ -580,7 +620,11 @@ async fn a_host_that_is_not_linked_serves_only_the_shared_lanes() {
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     let q = worker.claim_queues_for(None);
-    assert!(q.iter().all(|n| n.starts_with("queue:any.") || n.starts_with("gpu-jobs")), "{q:?}");
+    assert!(
+        q.iter()
+            .all(|n| n.starts_with("queue:any.") || n.starts_with("gpu:any") || n == "gpu" || n.starts_with("gpu.")),
+        "{q:?}"
+    );
     assert_eq!(&q[..4], &["queue:any.p1", "queue:any.p2", "queue:any.p3", "queue:any.p4"]);
     // Targeted-only and unlinked: nothing to take.
     worker.cfg.lock().unwrap().targeted_only = true;
@@ -601,12 +645,35 @@ async fn a_host_that_is_not_linked_serves_only_the_shared_lanes() {
 #[test]
 fn a_wildcard_grant_never_reaches_a_shared_lane() {
     use super::claim::{foreign_refusal, queue_matches_pattern};
-    for shared in ["gpu-jobs", "gpu-jobs.high", "gpu-jobs.low", "queue:any.p1", "queue:any.p4"] {
-        for pattern in ["gpu*", "gpu-*", "gpu-jobs*", "queue:*", "queue:a*", "queue:any.*", "g*"] {
+    for shared in [
+        "gpu",
+        "gpu.high",
+        "gpu.low",
+        "gpu:any",
+        "gpu:any.high",
+        "gpu:any.low",
+        "gpu-jobs",
+        "gpu-jobs.high",
+        "gpu-jobs.low",
+        "queue:any.p1",
+        "queue:any.p4",
+    ] {
+        for pattern in [
+            "gpu*",
+            "gpu:*",
+            "gpu-*",
+            "gpu-jobs*",
+            "queue:*",
+            "queue:a*",
+            "queue:any.*",
+            "g*",
+        ] {
             assert!(!queue_matches_pattern(pattern, shared), "{pattern} reached {shared}");
         }
     }
     // A grant on a shared lane names it.
+    assert!(queue_matches_pattern("gpu", "gpu"));
+    assert!(queue_matches_pattern("gpu:any", "gpu:any"));
     assert!(queue_matches_pattern("gpu-jobs", "gpu-jobs"));
     assert!(queue_matches_pattern("queue:any.p2", "queue:any.p2"));
     // The machine's own queues stay reachable by a wildcard that names its id.
@@ -647,7 +714,11 @@ async fn a_worker_never_claims_another_machines_queue() {
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     let other = worker.claim_queues_for(Some(OTHER_DEVICE));
     let own = worker.claim_queues();
-    assert!(other.iter().all(|n| !own.contains(n) || n.starts_with("queue:any.") || n.starts_with("gpu-jobs")));
+    assert!(other.iter().all(|n| !own.contains(n)
+        || n.starts_with("queue:any.")
+        || n.starts_with("gpu:any")
+        || n == "gpu"
+        || n.starts_with("gpu.")));
     assert!(!own.iter().any(|n| n.contains(OTHER_DEVICE)));
     srv.queued.lock().unwrap().push((
         format!("queue:{OTHER_DEVICE}.p3"),
@@ -2082,6 +2153,7 @@ fn build_named_test_worker(
         accept_others: false,
         trusted_submitters: vec![],
         trusted_grants: vec![],
+        compat_legacy_gpu_jobs: true,
     };
     TasksWorker::for_test(
         cfg,
@@ -2655,4 +2727,425 @@ fn accept_org_members_config_defaults_true_and_round_trips_opt_out() {
     persist_worker_config_at(&cfg_path, &opt_in).unwrap();
     let reloaded_on = load_worker_config_at(&cfg_path, &hw);
     assert!(reloaded_on.accept_org_members);
+}
+
+fn build_multi_gpu_test_worker(
+    dir: &std::path::Path,
+    api: &str,
+    gpu_count: usize,
+    backend: &str,
+) -> (Arc<TasksWorker>, Arc<Research>) {
+    let ledger = Arc::new(Ledger::open(dir.join("ledger")));
+    let pins = Arc::new(Pins::load(&dir.join("pins.json")));
+    let engine = Arc::new(Engine::new(pins));
+    let notify = Arc::new(Notify::new());
+    let dev = Arc::new(Dev::with_notify(
+        ledger.clone(),
+        Some(engine.clone()),
+        notify.clone(),
+    ));
+    let research = Arc::new(
+        Research::with_db_path_and_notify(
+            dir.join("research.sqlite"),
+            ledger.clone(),
+            notify.clone(),
+        )
+        .allow_workspace_for_test(),
+    );
+    let bot = Arc::new(Bot::with_db_path(
+        dir.join("bot.sqlite"),
+        ledger.clone(),
+        engine.clone(),
+        Some(api.into()),
+    ));
+    let upstream = Arc::new(Mutex::new(None));
+    let team = Arc::new(Team::with_db_path(
+        dir.join("team.sqlite"),
+        ledger.clone(),
+        upstream.clone(),
+        Some(api.into()),
+    ));
+    let cluster = ClusterCore::new(ledger, upstream);
+
+    let (arch, name, mem) = if backend == "ROCM" {
+        ("gfx942", "AMD Instinct MI300X", "196608 MiB")
+    } else {
+        ("sm_90", "NVIDIA H200", "144384 MiB")
+    };
+    let gpus = (0..gpu_count)
+        .map(|i| GpuInventory {
+            name: name.into(),
+            memory_total: mem.into(),
+            arch: arch.into(),
+            unified: false,
+            uuid: format!("GPU-multi-{i}"),
+        })
+        .collect();
+    let hw = HardwareInventory {
+        hostname: "multi-gpu".into(),
+        os: "linux".into(),
+        arch: "amd64".into(),
+        cpus: 64,
+        cpu_model: "EPYC".into(),
+        memory_bytes: 512 << 30,
+        cuda: if backend == "CUDA" { "12.8".into() } else { String::new() },
+        driver: "570.124".into(),
+        rocm: if backend == "ROCM" { "6.3".into() } else { String::new() },
+        gpus,
+        backends: vec!["CPU".into(), backend.into()],
+    };
+    let cfg = WorkerConfig {
+        enabled: true,
+        cloud_api: api.to_string(),
+        worker_id: "multi-gpu".into(),
+        when_idle_only: true,
+        targeted_only: false,
+        max_gpu_util_pct: 75.0,
+        probe_gpu_util: false,
+        max_job_memory_gb: None,
+        min_free_memory_gb: 0,
+        min_free_disk_gb: None,
+        queue_only: false,
+        p1_reserve_gb: 0,
+        gpu_lock_path: None,
+        tiers: vec![],
+        force_busy_reason: None,
+        owner_runs: true,
+        cpu_slots: 4,
+        accept_org_members: true,
+        accept_others: true,
+        trusted_submitters: vec![],
+        trusted_grants: vec![],
+        compat_legacy_gpu_jobs: true,
+    };
+    let worker = TasksWorker::for_test(
+        cfg,
+        hw,
+        dev,
+        research.clone(),
+        bot,
+        team,
+        engine,
+        cluster,
+        notify,
+        "test-jwt-token",
+        dir.join("gpu.lock"),
+    );
+    (worker, research)
+}
+
+#[tokio::test]
+async fn canonical_gpu_namespace_is_default_with_rolling_gpu_jobs_fallback() {
+    assert_eq!(JOBS_NS, "gpu");
+    assert_eq!(LEGACY_JOBS_NS, "gpu-jobs");
+
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+
+    assert_eq!(worker.registration_payload("dgx")["jobQueue"], "gpu");
+    assert_eq!(worker.status_json()["namespace"], "gpu");
+    assert_eq!(worker.status_json()["compat_legacy_gpu_jobs"], true);
+
+    // 1. When jobs exist in BOTH canonical `gpu` and legacy `gpu-jobs`, canonical `gpu` wins first.
+    srv.legacy_queued.lock().unwrap().push((
+        "gpu-jobs".into(),
+        json!({
+            "execution": { "workflowId": "legacy-job-1", "runId": "r-leg-1" },
+            "type": { "name": "echo" },
+            "taskQueue": "gpu-jobs",
+            "input": { "origin": "legacy" }
+        }),
+    ));
+    srv.queued.lock().unwrap().push((
+        "gpu:any".into(),
+        json!({
+            "execution": { "workflowId": "canonical-job-1", "runId": "r-can-1" },
+            "type": { "name": "echo" },
+            "taskQueue": "gpu:any",
+            "input": { "origin": "canonical" }
+        }),
+    ));
+
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    {
+        let reports = srv.reports.lock().unwrap();
+        assert!(
+            reports[0].0.contains("/v1/workflow/namespaces/gpu/activities/canonical-job-1/r-can-1/complete"),
+            "canonical job must complete on canonical gpu namespace: {:?}",
+            reports[0].0
+        );
+    }
+
+    // 2. Next poll: canonical `gpu` is empty, so compat_legacy_gpu_jobs=true falls back to `gpu-jobs`
+    //    and reports completion back to `/v1/workflow/namespaces/gpu-jobs/...`.
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
+    {
+        let reports = srv.reports.lock().unwrap();
+        assert!(
+            reports[1].0.contains("/v1/workflow/namespaces/gpu-jobs/activities/legacy-job-1/r-leg-1/complete"),
+            "legacy job must complete on legacy gpu-jobs namespace: {:?}",
+            reports[1].0
+        );
+    }
+
+    // 3. Disabling compat_legacy_gpu_jobs stops polling `gpu-jobs` completely.
+    worker
+        .apply_patch(
+            WorkerConfigPatch {
+                compat_legacy_gpu_jobs: Some(false),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(worker.status_json()["compat_legacy_gpu_jobs"], false);
+    srv.polled_claims.lock().unwrap().clear();
+    srv.legacy_queued.lock().unwrap().push((
+        "gpu-jobs".into(),
+        json!({
+            "execution": { "workflowId": "legacy-ignored", "runId": "r-ign" },
+            "type": { "name": "echo" },
+            "taskQueue": "gpu-jobs",
+            "input": {}
+        }),
+    ));
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
+    assert!(
+        srv.polled_claims
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(ns, _)| ns == "gpu"),
+        "must never poll legacy gpu-jobs when compat_legacy_gpu_jobs is false: {:?}",
+        srv.polled_claims.lock().unwrap()
+    );
+}
+
+#[test]
+fn multi_gpu_queue_matching_and_per_gpu_grant_scoping() {
+    use super::claim::{foreign_refusal, queue_matches_pattern, resolve_target_gpu_index};
+
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _) = build_multi_gpu_test_worker(dir.path(), &srv.addr, 2, "CUDA");
+
+    let gpu0_id = crate::machine::gpu_id(DEVICE, 0);
+    let gpu1_id = crate::machine::gpu_id(DEVICE, 1);
+    assert!(is_gpu_id(&gpu0_id));
+    assert_eq!(parse_gpu_id(&gpu0_id), Some((DEVICE, 0)));
+    assert_eq!(parse_gpu_id(&gpu1_id), Some((DEVICE, 1)));
+    assert!(!is_gpu_id(DEVICE));
+
+    let queues = worker.claim_queues();
+    let g0_q = format!("gpu:{gpu0_id}");
+    let g1_q = format!("gpu:{gpu1_id}");
+    let dev_q = format!("gpu:{DEVICE}");
+    assert!(queues.contains(&g0_q), "missing {g0_q} in {queues:?}");
+    assert!(queues.contains(&g1_q), "missing {g1_q} in {queues:?}");
+    assert!(queues.contains(&dev_q), "missing {dev_q} in {queues:?}");
+    assert!(queues.contains(&"gpu:any".to_string()), "missing gpu:any in {queues:?}");
+    assert!(queues.contains(&"gpu".to_string()), "missing gpu in {queues:?}");
+
+    // Per-GPU queues drain ahead of device-level and shared `gpu:any`.
+    let pos_g0 = queues.iter().position(|q| q == &g0_q).unwrap();
+    let pos_g1 = queues.iter().position(|q| q == &g1_q).unwrap();
+    let pos_dev = queues.iter().position(|q| q == &dev_q).unwrap();
+    let pos_any = queues.iter().position(|q| q == "gpu:any").unwrap();
+    assert!(pos_g0 < pos_g1 && pos_g1 < pos_dev && pos_dev < pos_any);
+
+    // Target GPU resolution across per-GPU, device-level, shared, input, and error paths.
+    assert_eq!(resolve_target_gpu_index(&g0_q, &json!({}), Some(DEVICE), 2), Ok(Some(0)));
+    assert_eq!(resolve_target_gpu_index(&format!("{g1_q}.high"), &json!({}), Some(DEVICE), 2), Ok(Some(1)));
+    assert_eq!(resolve_target_gpu_index(&dev_q, &json!({}), Some(DEVICE), 2), Ok(None));
+    assert_eq!(resolve_target_gpu_index("gpu:any", &json!({}), Some(DEVICE), 2), Ok(None));
+    assert_eq!(resolve_target_gpu_index(&dev_q, &json!({"gpu_index": 1}), Some(DEVICE), 2), Ok(Some(1)));
+    assert_eq!(resolve_target_gpu_index(&dev_q, &json!({"gpu_index": 2}), Some(DEVICE), 2), Err("gpu_index_out_of_range"));
+    assert_eq!(
+        resolve_target_gpu_index(&format!("gpu:{OTHER_DEVICE}-gpu0"), &json!({}), Some(DEVICE), 2),
+        Err("device_mismatch")
+    );
+
+    // Scoped grant pinned to gpu0 admits gpu0 and refuses gpu1 and gpu:any.
+    assert!(queue_matches_pattern(&g0_q, &g0_q));
+    assert!(!queue_matches_pattern(&g0_q, &g1_q));
+    assert!(!queue_matches_pattern(&format!("gpu:{DEVICE}*"), "gpu:any"));
+    let grant = vec![TrustedGrant {
+        sub: "sub-gpu0-user".into(),
+        queues: vec![g0_q.clone()],
+        act_types: vec!["hanzod.run".into()],
+        expires_at: None,
+        revoked: false,
+        label: None,
+        granted_by: None,
+        created_at: None,
+    }];
+    let job = json!({"command": "nvidia-smi", "memory_gb": 16});
+    assert_eq!(
+        foreign_refusal("hanzod.run", &g0_q, &job, false, Some("sub-gpu0-user"), None, Some("sub-owner"), None, &[], &grant, true, false, 0),
+        None
+    );
+    assert_eq!(
+        foreign_refusal("hanzod.run", &g1_q, &job, false, Some("sub-gpu0-user"), None, Some("sub-owner"), None, &[], &grant, true, false, 0),
+        Some("grant_scope_mismatch")
+    );
+    assert_eq!(
+        foreign_refusal("hanzod.run", "gpu:any", &job, false, Some("sub-gpu0-user"), None, Some("sub-owner"), None, &[], &grant, true, false, 0),
+        Some("grant_scope_mismatch")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multi_gpu_lock_isolation_and_single_gpu_lock_compatibility() {
+    use std::os::unix::io::AsRawFd;
+
+    let base = std::path::Path::new("/tmp/hanzod-test/gpu.lock");
+    // Single-GPU and 0-GPU hosts preserve `gpu.lock` verbatim.
+    assert_eq!(gpu_lock_path_for_count(base, 0, Some(0)), base);
+    assert_eq!(gpu_lock_path_for_count(base, 1, Some(0)), base);
+    assert_eq!(gpu_lock_path_for_count(base, 1, None), base);
+    // Multi-GPU hosts isolate each GPU into `gpu-<index>.lock`, keeping `gpu.lock` for whole-host.
+    assert_eq!(
+        gpu_lock_path_for_count(base, 2, Some(0)),
+        std::path::PathBuf::from("/tmp/hanzod-test/gpu-0.lock")
+    );
+    assert_eq!(
+        gpu_lock_path_for_count(base, 2, Some(1)),
+        std::path::PathBuf::from("/tmp/hanzod-test/gpu-1.lock")
+    );
+    assert_eq!(gpu_lock_path_for_count(base, 2, None), base);
+
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _) = build_multi_gpu_test_worker(dir.path(), &srv.addr, 2, "CUDA");
+    assert_eq!(worker.status_json()["slots"]["gpu"]["limit"], 2);
+
+    let g0_q = format!("gpu:{}", crate::machine::gpu_id(DEVICE, 0));
+    let g1_q = format!("gpu:{}", crate::machine::gpu_id(DEVICE, 1));
+
+    // Hold gpu-0.lock externally: GPU 0 job is released, GPU 1 job still runs and completes!
+    let lock0_path = dir.path().join("gpu-0.lock");
+    let holder0 = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&lock0_path)
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(holder0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+
+    srv.queued.lock().unwrap().push((
+        g0_q.clone(),
+        json!({
+            "execution": { "workflowId": "on-gpu0", "runId": "r-g0" },
+            "type": { "name": "echo" },
+            "taskQueue": g0_q,
+            "input": {}
+        }),
+    ));
+    srv.queued.lock().unwrap().push((
+        g1_q.clone(),
+        json!({
+            "execution": { "workflowId": "on-gpu1", "runId": "r-g1" },
+            "type": { "name": "echo" },
+            "taskQueue": g1_q,
+            "input": {}
+        }),
+    ));
+
+    // First poll claims on-gpu0 -> gpu-0.lock is held -> released unfailed!
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+
+    // Second poll claims on-gpu1 -> gpu-1.lock is free -> executes and completes!
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    assert!(dir.path().join("gpu-1.lock").exists());
+
+    drop(holder0);
+
+    // Concurrent GPU 0 and GPU 1 jobs both run at once while a second GPU 0 job is held off!
+    let mk_held = |id: &str, tq: &str| {
+        let d = dir.path().display();
+        (
+            tq.to_string(),
+            json!({
+                "execution": { "workflowId": id, "runId": format!("r-{id}") },
+                "type": { "name": "research.bench" },
+                "taskQueue": tq,
+                "input": {
+                    "benchmark": "multi-gpu",
+                    "command": format!(
+                        "touch {d}/started-{id}; while [ ! -e {d}/release-{id} ]; do sleep 0.05; done"
+                    ),
+                    "sandbox": "workspace",
+                    "sync_cloud": false
+                }
+            }),
+        )
+    };
+    srv.queued.lock().unwrap().push(mk_held("mg0", &g0_q));
+    srv.queued.lock().unwrap().push(mk_held("mg1", &g1_q));
+    assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    until("gpu0 job starts", || started(dir.path(), "mg0")).await;
+    assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    until("gpu1 job starts concurrently", || started(dir.path(), "mg1")).await;
+    assert_eq!(worker.status_json()["slots"]["gpu"]["running"], 2);
+
+    release(dir.path(), "mg0");
+    release(dir.path(), "mg1");
+    until("both concurrent GPU jobs finish", || srv.completes.load(Ordering::SeqCst) == 3).await;
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn multi_gpu_visibility_scoping_sets_cuda_and_rocm_visible_devices() {
+    use super::claim::gpu_visibility_env;
+
+    let srv = MockTasksServer::start();
+    let dir_cuda = tempfile::tempdir().unwrap();
+    let (cuda_worker, _) = build_multi_gpu_test_worker(dir_cuda.path(), &srv.addr, 2, "CUDA");
+    let dir_rocm = tempfile::tempdir().unwrap();
+    let (rocm_worker, _) = build_multi_gpu_test_worker(dir_rocm.path(), &srv.addr, 2, "ROCM");
+    let dir_single = tempfile::tempdir().unwrap();
+    let (single_worker, _) = build_multi_gpu_test_worker(dir_single.path(), &srv.addr, 1, "CUDA");
+
+    // Unit checks for CUDA, ROCm, untargeted, and single-GPU hosts.
+    assert_eq!(
+        gpu_visibility_env(&cuda_worker.hw, Some(1)),
+        vec![("CUDA_VISIBLE_DEVICES".to_string(), "1".to_string())]
+    );
+    assert_eq!(
+        gpu_visibility_env(&rocm_worker.hw, Some(0)),
+        vec![("ROCR_VISIBLE_DEVICES".to_string(), "0".to_string())]
+    );
+    assert!(gpu_visibility_env(&cuda_worker.hw, None).is_empty());
+    assert!(gpu_visibility_env(&single_worker.hw, Some(0)).is_empty());
+
+    // End-to-end subprocess check: a job targeting gpu1 on a 2-GPU CUDA worker receives CUDA_VISIBLE_DEVICES=1.
+    let marker = dir_cuda.path().join("visible-gpu.txt");
+    let g1_q = format!("gpu:{}", crate::machine::gpu_id(DEVICE, 1));
+    srv.queued.lock().unwrap().push((
+        g1_q.clone(),
+        json!({
+            "execution": { "workflowId": "cuda-scope-1", "runId": "r-cs-1" },
+            "type": { "name": "research.bench" },
+            "taskQueue": g1_q,
+            "input": {
+                "benchmark": "cuda-scope",
+                "command": format!("printf '%s' \"$CUDA_VISIBLE_DEVICES\" > '{}'", marker.display()),
+                "sandbox": "workspace",
+                "sync_cloud": false
+            }
+        }),
+    ));
+    assert!(cuda_worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "1");
 }

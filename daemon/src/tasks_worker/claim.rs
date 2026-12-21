@@ -4,8 +4,9 @@
 //! Fleet heartbeat, activity claim, busy deferral, and execution dispatch for `TasksWorker`.
 
 use super::{
-    is_device_id, parse_rfc3339_utc_secs, rfc3339_now, GpuLock, Own, TasksWorker, TrustedGrant,
-    WorkerConfig, CLAIM_LEASE_SECS, ENGINE_API, FLEET_NS, JOBS_NS, JOB_HEARTBEAT_SECS,
+    gpu_backend, is_device_id, parse_gpu_id, parse_rfc3339_utc_secs, rfc3339_now, GpuLock,
+    HardwareInventory, Own, TasksWorker, TrustedGrant, WorkerConfig, CLAIM_LEASE_SECS, ENGINE_API,
+    FLEET_NS, JOBS_NS, JOB_HEARTBEAT_SECS, LEGACY_JOBS_NS,
 };
 use crate::capacity::Capacity;
 use crate::dev_native::{CreateSessionReq, RunTurnReq};
@@ -47,9 +48,107 @@ const FOREIGN_RETRY_SECS: u64 = 30;
 /// tools) or runs nothing and needs no isolation (`echo`).
 const COMMANDS: [&str; 4] = ["hanzod.run", "research.bench", "research.tick", "fn.run"];
 
-/// The lanes every machine of an owner serves: `queue:any.p1..p4`, `gpu-jobs` and its `.high` / `.low`.
+/// The lanes every machine of an owner serves: `queue:any.p1..p4`, `gpu:any`,
+/// `gpu`, and legacy `gpu-jobs` (each with optional `.high` / `.low`).
 fn is_shared_lane(queue: &str) -> bool {
-    queue == "gpu-jobs" || queue.starts_with("gpu-jobs.") || queue.starts_with("queue:any.")
+    queue == "gpu"
+        || queue.starts_with("gpu.")
+        || queue == "gpu:any"
+        || queue.starts_with("gpu:any.")
+        || queue == "gpu-jobs"
+        || queue.starts_with("gpu-jobs.")
+        || queue.starts_with("queue:any.")
+}
+
+/// Resolves an optional targeted GPU index (`0..gpu_count`) from a claimed
+/// activity's `taskQueue` (`gpu:<device_id>-gpu<index>[.high|.low]` or
+/// `queue:<device_id>-gpu<index>.p1..p4`) or its input (`gpu_id` / `gpu_index`).
+///
+/// Returns `Err("device_mismatch")` if a `gpu_id` names another device, or
+/// `Err("gpu_index_out_of_range")` if the requested index does not exist on
+/// this host.
+pub(super) fn resolve_target_gpu_index(
+    task_queue: &str,
+    input: &Value,
+    device_id: Option<&str>,
+    gpu_count: usize,
+) -> Result<Option<usize>, &'static str> {
+    fn strip_tier(q: &str) -> &str {
+        for suffix in [".high", ".low", ".p1", ".p2", ".p3", ".p4"] {
+            if let Some(base) = q.strip_suffix(suffix) {
+                return base;
+            }
+        }
+        q
+    }
+
+    let base = strip_tier(task_queue.trim());
+    if let Some(target) = base
+        .strip_prefix("gpu:")
+        .or_else(|| base.strip_prefix("queue:"))
+    {
+        if let Some((dev, idx)) = parse_gpu_id(target) {
+            if device_id.is_some_and(|d| d != dev) {
+                return Err("device_mismatch");
+            }
+            if idx >= gpu_count {
+                return Err("gpu_index_out_of_range");
+            }
+            return Ok(Some(idx));
+        }
+    }
+
+    if let Some(gid) = input.get("gpu_id").and_then(Value::as_str).map(str::trim) {
+        if let Some((dev, idx)) = parse_gpu_id(gid) {
+            if device_id.is_some_and(|d| d != dev) {
+                return Err("device_mismatch");
+            }
+            if idx >= gpu_count {
+                return Err("gpu_index_out_of_range");
+            }
+            return Ok(Some(idx));
+        }
+    }
+
+    if let Some(idx) = input.get("gpu_index").and_then(Value::as_u64) {
+        let idx = idx as usize;
+        if idx >= gpu_count {
+            return Err("gpu_index_out_of_range");
+        }
+        return Ok(Some(idx));
+    }
+
+    Ok(None)
+}
+
+/// Environment variables that pin a subprocess to a single GPU index on a
+/// multi-GPU host (`CUDA_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES`). Returns
+/// empty on single-GPU hosts or when no specific GPU index is targeted.
+pub(super) fn gpu_visibility_env(
+    hw: &HardwareInventory,
+    gpu_index: Option<usize>,
+) -> Vec<(String, String)> {
+    if hw.gpus.len() <= 1 {
+        return Vec::new();
+    }
+    let Some(idx) = gpu_index else {
+        return Vec::new();
+    };
+    let idx_str = idx.to_string();
+    let mut env = Vec::new();
+    match hw.gpus.get(idx).map(|g| gpu_backend(g, &hw.backends)) {
+        Some("CUDA") => env.push(("CUDA_VISIBLE_DEVICES".to_string(), idx_str)),
+        Some("ROCM") => env.push(("ROCR_VISIBLE_DEVICES".to_string(), idx_str)),
+        _ => {
+            if hw.backends.iter().any(|b| b == "CUDA" || b == "NVFP4") {
+                env.push(("CUDA_VISIBLE_DEVICES".to_string(), idx_str.clone()));
+            }
+            if hw.backends.iter().any(|b| b == "ROCM") {
+                env.push(("ROCR_VISIBLE_DEVICES".to_string(), idx_str));
+            }
+        }
+    }
+    env
 }
 
 /// Matches a claimed `task_queue` against a scoped grant queue pattern.
@@ -303,6 +402,8 @@ impl ClaimedActivity {
 /// memory in the shared ledger. All three go back when it is dropped.
 struct Admitted {
     act: ClaimedActivity,
+    namespace: String,
+    target_gpu_index: Option<usize>,
     cfg: WorkerConfig,
     token: String,
     wf_id: String,
@@ -489,106 +590,120 @@ impl TasksWorker {
     }
 
     /// Pre-v1.54 schedule workflow bridge: converts `RUNNING` schedule workflows in
-    /// `gpu-jobs` into idempotent pull-claimed standalone activities and closes the
-    /// parent workflow once the activity finishes. Zero-op on v1.54+ `ActivityType` schedules.
+    /// `gpu` (and legacy `gpu-jobs` while `compat_legacy_gpu_jobs` is active) into
+    /// idempotent pull-claimed standalone activities and closes the parent workflow
+    /// once the activity finishes. Zero-op on v1.54+ `ActivityType` schedules.
     async fn bridge_running_schedule_workflows(&self, token: &str) {
         let cfg = self.cfg.lock().unwrap().clone();
-        let queues = self.claim_queues();
+        let linked = (self.device)();
+        let namespaces: Vec<(&'static str, Vec<String>)> = if cfg.compat_legacy_gpu_jobs {
+            vec![
+                (JOBS_NS, self.claim_queues_for_namespace(linked.as_deref(), JOBS_NS)),
+                (
+                    LEGACY_JOBS_NS,
+                    self.claim_queues_for_namespace(linked.as_deref(), LEGACY_JOBS_NS),
+                ),
+            ]
+        } else {
+            vec![(JOBS_NS, self.claim_queues_for_namespace(linked.as_deref(), JOBS_NS))]
+        };
         let api = cfg.cloud_api.clone();
         let tok = token.to_string();
 
         let _ = tokio::task::spawn_blocking(move || {
             let auth = format!("Bearer {tok}");
-            let list_url = format!(
-                "{api}{ENGINE_API}/namespaces/{JOBS_NS}/workflows?query=ExecutionStatus%3D%27Running%27"
-            );
-            let Ok(resp) = ureq::get(&list_url)
-                .timeout(Duration::from_secs(8))
-                .set("Authorization", &auth)
-                .call()
-            else {
-                return;
-            };
-            let Ok(body) = serde_json::from_reader::<_, Value>(resp.into_reader()) else {
-                return;
-            };
-            let Some(execs) = body.get("executions").and_then(Value::as_array) else {
-                return;
-            };
-            for wf in execs {
-                let tq = wf.get("taskQueue").and_then(Value::as_str).unwrap_or("");
-                if !queues.iter().any(|q| q == tq) {
-                    continue;
-                }
-                let wf_type = wf
-                    .get("type")
-                    .and_then(|t| t.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let mapped_act = match wf_type {
-                    "research.bench" | "research.tick" | "hanzod.run" | "gen.run"
-                    | "coding.run" | "bot.run" | "team.task" | "fn.run" => wf_type,
-                    "ResearchCampaignTickWorkflow" => "research.tick",
-                    "FleetDispatchWorkflow" => "hanzod.run",
-                    _ => continue,
-                };
-                let wf_id = wf
-                    .get("execution")
-                    .and_then(|e| e.get("workflowId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let run_id = wf
-                    .get("execution")
-                    .and_then(|e| e.get("runId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if wf_id.is_empty() || run_id.is_empty() {
-                    continue;
-                }
-                let hist_url = format!(
-                    "{api}{ENGINE_API}/namespaces/{JOBS_NS}/workflows/{wf_id}/history?runId={run_id}&pageSize=5"
+            for (ns, queues) in namespaces {
+                let list_url = format!(
+                    "{api}{ENGINE_API}/namespaces/{ns}/workflows?query=ExecutionStatus%3D%27Running%27"
                 );
-                let mut wf_input = wf.get("input").cloned().unwrap_or_else(|| json!({}));
-                if let Ok(hresp) = ureq::get(&hist_url)
-                    .timeout(Duration::from_secs(6))
+                let Ok(resp) = ureq::get(&list_url)
+                    .timeout(Duration::from_secs(8))
                     .set("Authorization", &auth)
                     .call()
-                {
-                    if let Ok(hval) = serde_json::from_reader::<_, Value>(hresp.into_reader()) {
-                        if let Some(ev0) = hval
-                            .get("events")
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.first())
-                        {
-                            if let Some(inp) = ev0.get("attributes").and_then(|at| at.get("input"))
+                else {
+                    continue;
+                };
+                let Ok(body) = serde_json::from_reader::<_, Value>(resp.into_reader()) else {
+                    continue;
+                };
+                let Some(execs) = body.get("executions").and_then(Value::as_array) else {
+                    continue;
+                };
+                for wf in execs {
+                    let tq = wf.get("taskQueue").and_then(Value::as_str).unwrap_or("");
+                    if !queues.iter().any(|q| q == tq) {
+                        continue;
+                    }
+                    let wf_type = wf
+                        .get("type")
+                        .and_then(|t| t.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let mapped_act = match wf_type {
+                        "research.bench" | "research.tick" | "hanzod.run" | "gen.run"
+                        | "coding.run" | "bot.run" | "team.task" | "fn.run" => wf_type,
+                        "ResearchCampaignTickWorkflow" => "research.tick",
+                        "FleetDispatchWorkflow" => "hanzod.run",
+                        _ => continue,
+                    };
+                    let wf_id = wf
+                        .get("execution")
+                        .and_then(|e| e.get("workflowId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let run_id = wf
+                        .get("execution")
+                        .and_then(|e| e.get("runId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if wf_id.is_empty() || run_id.is_empty() {
+                        continue;
+                    }
+                    let hist_url = format!(
+                        "{api}{ENGINE_API}/namespaces/{ns}/workflows/{wf_id}/history?runId={run_id}&pageSize=5"
+                    );
+                    let mut wf_input = wf.get("input").cloned().unwrap_or_else(|| json!({}));
+                    if let Ok(hresp) = ureq::get(&hist_url)
+                        .timeout(Duration::from_secs(6))
+                        .set("Authorization", &auth)
+                        .call()
+                    {
+                        if let Ok(hval) = serde_json::from_reader::<_, Value>(hresp.into_reader()) {
+                            if let Some(ev0) = hval
+                                .get("events")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.first())
                             {
-                                if !inp.is_null() {
-                                    wf_input = inp.clone();
+                                if let Some(inp) = ev0.get("attributes").and_then(|at| at.get("input"))
+                                {
+                                    if !inp.is_null() {
+                                        wf_input = inp.clone();
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                if !wf_input.is_object() {
-                    wf_input = json!({ "payload": wf_input });
-                }
-                wf_input["_bridge_wf_id"] = json!(wf_id);
-                wf_input["_bridge_run_id"] = json!(run_id);
+                    if !wf_input.is_object() {
+                        wf_input = json!({ "payload": wf_input });
+                    }
+                    wf_input["_bridge_wf_id"] = json!(wf_id);
+                    wf_input["_bridge_run_id"] = json!(run_id);
 
-                let act_body = json!({
-                    "activityId": wf_id,
-                    "activityType": { "name": mapped_act },
-                    "taskQueue": tq,
-                    "heartbeatTimeout": "180s",
-                    "input": wf_input,
-                    "requestId": run_id,
-                });
-                let _ = http_json_post(
-                    &api,
-                    &auth,
-                    &format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities"),
-                    &act_body,
-                );
+                    let act_body = json!({
+                        "activityId": wf_id,
+                        "activityType": { "name": mapped_act },
+                        "taskQueue": tq,
+                        "heartbeatTimeout": "180s",
+                        "input": wf_input,
+                        "requestId": run_id,
+                    });
+                    let _ = http_json_post(
+                        &api,
+                        &auth,
+                        &format!("{ENGINE_API}/namespaces/{ns}/activities"),
+                        &act_body,
+                    );
+                }
             }
         })
         .await;
@@ -629,9 +744,11 @@ impl TasksWorker {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn release_or_let_expire(
         &self,
         api: &str,
+        namespace: &str,
         token: &str,
         worker_id: &str,
         wf_id: &str,
@@ -642,6 +759,7 @@ impl TasksWorker {
     ) {
         self.metrics.deferred_busy.fetch_add(1, Ordering::Relaxed);
         let api = api.to_string();
+        let ns = namespace.to_string();
         let auth = format!("Bearer {token}");
         let wid = worker_id.to_string();
         let wf = wf_id.to_string();
@@ -650,7 +768,7 @@ impl TasksWorker {
         let lease = lease_token.to_string();
         let _ = tokio::task::spawn_blocking(move || {
             let url =
-                format!("{api}{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf}/{run}/release");
+                format!("{api}{ENGINE_API}/namespaces/{ns}/activities/{wf}/{run}/release");
             let body = json!({
                 "reason": why,
                 "identity": wid,
@@ -745,56 +863,68 @@ impl TasksWorker {
             );
             return Ok(None);
         }
-        let queues = self.claim_queues_for(linked.as_deref());
-        let claimant = linked.unwrap_or_else(|| cfg.worker_id.clone());
-        let mut claimed: Option<ClaimedActivity> = None;
+        let namespaces: &[&str] = if cfg.compat_legacy_gpu_jobs {
+            &[JOBS_NS, LEGACY_JOBS_NS]
+        } else {
+            &[JOBS_NS]
+        };
+        let claimant = linked.clone().unwrap_or_else(|| cfg.worker_id.clone());
+        let mut claimed: Option<(String, ClaimedActivity)> = None;
         let gpu_queue = format!("gpu:{claimant}");
         let mut idle_queue = None;
+        let mut attempted_polls = 0usize;
         let mut forbidden_count = 0usize;
         let mut last_forbidden: Option<String> = None;
-        for (idx, q) in queues.iter().enumerate() {
-            let wait = if idx + 1 == queues.len() {
-                long_poll_wait_secs
-            } else {
-                0
-            };
-            let api = cfg.cloud_api.clone();
-            let tok = token.to_string();
-            let wid = claimant.clone();
-            let q_name = q.clone();
-            let got = tokio::task::spawn_blocking(move || {
-                claim_one(&api, &tok, &q_name, &wid, CLAIM_LEASE_SECS, wait)
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-            match got {
-                ClaimOutcome::Claimed(act) => {
-                    self.forbidden_queues.lock().unwrap().remove(q);
-                    claimed = Some(act);
-                    break;
-                }
-                ClaimOutcome::Empty => {
-                    self.forbidden_queues.lock().unwrap().remove(q);
-                    if q == &gpu_queue {
-                        idle_queue = Some((q.clone(), std::time::Instant::now()));
+
+        'poll_namespaces: for &ns in namespaces {
+            let queues = self.claim_queues_for_namespace(linked.as_deref(), ns);
+            for (idx, q) in queues.iter().enumerate() {
+                let wait = if ns == JOBS_NS && idx + 1 == queues.len() {
+                    long_poll_wait_secs
+                } else {
+                    0
+                };
+                let api = cfg.cloud_api.clone();
+                let tok = token.to_string();
+                let wid = claimant.clone();
+                let ns_name = ns.to_string();
+                let q_name = q.clone();
+                let got = tokio::task::spawn_blocking(move || {
+                    claim_one(&api, &tok, &ns_name, &q_name, &wid, CLAIM_LEASE_SECS, wait)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                match got {
+                    ClaimOutcome::Claimed(act) => {
+                        self.forbidden_queues.lock().unwrap().remove(q);
+                        claimed = Some((ns.to_string(), act));
+                        break 'poll_namespaces;
                     }
-                }
-                ClaimOutcome::Missing => continue,
-                ClaimOutcome::Forbidden(detail) => {
-                    forbidden_count += 1;
-                    if self.forbidden_queues.lock().unwrap().insert(q.clone()) {
-                        eprintln!(
-                            "hanzod tasks_worker: skipping forbidden queue {q}: {detail}"
-                        );
+                    ClaimOutcome::Empty => {
+                        attempted_polls += 1;
+                        self.forbidden_queues.lock().unwrap().remove(q);
+                        if ns == JOBS_NS && q == &gpu_queue {
+                            idle_queue = Some((q.clone(), std::time::Instant::now()));
+                        }
                     }
-                    last_forbidden = Some(detail);
+                    ClaimOutcome::Missing => continue,
+                    ClaimOutcome::Forbidden(detail) => {
+                        attempted_polls += 1;
+                        forbidden_count += 1;
+                        if self.forbidden_queues.lock().unwrap().insert(q.clone()) {
+                            eprintln!(
+                                "hanzod tasks_worker: skipping forbidden queue {q} in namespace {ns}: {detail}"
+                            );
+                        }
+                        last_forbidden = Some(detail);
+                    }
                 }
             }
         }
 
-        let Some(mut act) = claimed else {
+        let Some((namespace, mut act)) = claimed else {
             let mut state = self.state.lock().unwrap();
-            if !queues.is_empty() && forbidden_count == queues.len() {
+            if attempted_polls > 0 && forbidden_count == attempted_polls {
                 state.last_error = last_forbidden;
             } else if idle_queue.is_some() {
                 state.last_error = None;
@@ -826,6 +956,7 @@ impl TasksWorker {
         if let Some((reason, delay)) = self.post_claim_mismatch(&act.input, reserved) {
             self.release_or_let_expire(
                 &cfg.cloud_api,
+                &namespace,
                 token,
                 &cfg.worker_id,
                 &wf_id,
@@ -837,6 +968,35 @@ impl TasksWorker {
             .await;
             return Ok(None);
         }
+
+        let gpu = needs_gpu(&act.input);
+        let target_gpu_index = if gpu {
+            match resolve_target_gpu_index(
+                &act.task_queue,
+                &act.input,
+                linked.as_deref(),
+                self.hw.gpus.len(),
+            ) {
+                Ok(idx) => idx,
+                Err(reason) => {
+                    self.release_or_let_expire(
+                        &cfg.cloud_api,
+                        &namespace,
+                        token,
+                        &cfg.worker_id,
+                        &wf_id,
+                        &run_id,
+                        &act.lease_token,
+                        reason,
+                        30,
+                    )
+                    .await;
+                    return Ok(None);
+                }
+            }
+        } else {
+            None
+        };
 
         // A job this machine's owner (or an explicitly configured trusted submitter,
         // scoped active grant, or cloud-vouched member of the same org when
@@ -888,6 +1048,7 @@ impl TasksWorker {
         if let Some(reason) = refusal {
             self.release_or_let_expire(
                 &cfg.cloud_api,
+                &namespace,
                 token,
                 &cfg.worker_id,
                 &wf_id,
@@ -905,14 +1066,14 @@ impl TasksWorker {
             || act.task_queue != format!("gpu:{}", act.input["placement_device"].as_str().unwrap_or_default()))
         {
             self.release_or_let_expire(
-                &cfg.cloud_api, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token,
+                &cfg.cloud_api, &namespace, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token,
                 "device_mismatch", 30,
             ).await;
             return Ok(None);
         }
         if let Some(reason) = self.placement_mismatch(&act.input).await {
             self.release_or_let_expire(
-                &cfg.cloud_api, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token,
+                &cfg.cloud_api, &namespace, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token,
                 reason, 30,
             ).await;
             return Ok(None);
@@ -928,9 +1089,10 @@ impl TasksWorker {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !allow_busy {
-            if let (Some(reason), _) = self.busy_status_for(needs_gpu(&act.input)).await {
+            if let (Some(reason), _) = self.busy_status_for_gpu(gpu, target_gpu_index).await {
                 self.release_or_let_expire(
                     &cfg.cloud_api,
+                    &namespace,
                     token,
                     &cfg.worker_id,
                     &wf_id,
@@ -944,12 +1106,12 @@ impl TasksWorker {
             }
         }
 
-        // The job's slot: a CPU job takes one of the CPU slots, a GPU job the one
-        // GPU lease. A job that cannot have its slot yet is released unfailed.
-        let gpu = needs_gpu(&act.input);
+        // The job's slot: a CPU job takes one of the CPU slots, a GPU job takes a
+        // GPU slot (1 on single-GPU hosts, N on multi-GPU hosts).
         let Some(slot) = self.slots.take(gpu) else {
             self.release_or_let_expire(
                 &cfg.cloud_api,
+                &namespace,
                 token,
                 &cfg.worker_id,
                 &wf_id,
@@ -962,11 +1124,16 @@ impl TasksWorker {
             return Ok(None);
         };
 
-        // Held until the job ends, so a GPU job owns the GPU for its whole run. A
-        // CPU-only job neither waits for the GPU's lock nor keeps a GPU job off it.
-        let Ok(_gpu_lock) = self.hold_gpu_lock_for(reserved && gpu) else {
+        // Held until the job ends, so a GPU job owns its GPU for its whole run.
+        // Multi-GPU hosts always hold the per-GPU lock (`gpu-<index>.lock`) when
+        // targeting a specific GPU index so concurrent jobs on distinct GPUs stay
+        // isolated while competing jobs for the same GPU wait cleanly.
+        let require_gpu_lock =
+            gpu && (reserved || (self.hw.gpus.len() > 1 && target_gpu_index.is_some()));
+        let Ok(_gpu_lock) = self.hold_gpu_lock_for_index(require_gpu_lock, target_gpu_index) else {
             self.release_or_let_expire(
                 &cfg.cloud_api,
+                &namespace,
                 token,
                 &cfg.worker_id,
                 &wf_id,
@@ -994,6 +1161,7 @@ impl TasksWorker {
                 Err(e) => {
                     self.release_or_let_expire(
                         &cfg.cloud_api,
+                        &namespace,
                         token,
                         &cfg.worker_id,
                         &wf_id,
@@ -1027,13 +1195,15 @@ impl TasksWorker {
                 Err((why, delay)) => {
                     drop(_reservation);
                     drop(_gpu_lock);
-                    self.release_or_let_expire(&cfg.cloud_api, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token, why, delay).await;
+                    self.release_or_let_expire(&cfg.cloud_api, &namespace, token, &cfg.worker_id, &wf_id, &run_id, &act.lease_token, why, delay).await;
                     return Ok(None);
                 }
             }
         }
         Ok(Some(Admitted {
             act,
+            namespace,
+            target_gpu_index,
             cfg,
             token: token.to_string(),
             wf_id,
@@ -1054,6 +1224,8 @@ impl TasksWorker {
     async fn run_admitted(self: &Arc<Self>, job: Admitted) -> Result<bool, String> {
         let Admitted {
             act,
+            namespace,
+            target_gpu_index,
             cfg,
             token,
             wf_id,
@@ -1066,8 +1238,14 @@ impl TasksWorker {
             ..
         } = &job;
         let token = token.as_str();
-        let (is_queue_job, by_owner, by_org_member, by_grant, slice_limit) =
-            (*is_queue_job, *by_owner, *by_org_member, *by_grant, *slice_limit);
+        let (is_queue_job, by_owner, by_org_member, by_grant, slice_limit, target_gpu_index) = (
+            *is_queue_job,
+            *by_owner,
+            *by_org_member,
+            *by_grant,
+            *slice_limit,
+            *target_gpu_index,
+        );
         let hb_stop = Arc::new(AtomicBool::new(false));
         let canceled = Arc::new(Notify::new());
         let paused = Arc::new(Notify::new());
@@ -1078,6 +1256,7 @@ impl TasksWorker {
             let stop = Arc::clone(&hb_stop);
             let tok = token.to_string();
             let api = cfg.cloud_api.clone();
+            let ns = namespace.clone();
             let wid = cfg.worker_id.clone();
             let wf = wf_id.clone();
             let run = run_id.clone();
@@ -1096,6 +1275,7 @@ impl TasksWorker {
                         break;
                     };
                     let api_c = api.clone();
+                    let ns_c = ns.clone();
                     let auth = format!("Bearer {current}");
                     let wid_c = wid.clone();
                     let wf_c = wf.clone();
@@ -1106,7 +1286,7 @@ impl TasksWorker {
                             &api_c,
                             &auth,
                             &format!(
-                                "{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_c}/{run_c}/heartbeat"
+                                "{ENGINE_API}/namespaces/{ns_c}/activities/{wf_c}/{run_c}/heartbeat"
                             ),
                             &heartbeat_body(&wid_c, &lease_c),
                         )
@@ -1130,7 +1310,7 @@ impl TasksWorker {
         // SIGKILL after a grace period so a checkpointing job can save).
         let mut paused_by_operator = false;
         let outcome = tokio::select! {
-            r = self.execute_claimed(&act.r#type.name, &wf_id, &run_id, act.attempt.max(1), &act.input, &cfg, token, is_queue_job, by_owner, by_org_member, by_grant) => r,
+            r = self.execute_claimed(&act.r#type.name, wf_id, run_id, act.attempt.max(1), &act.input, cfg, token, is_queue_job, by_owner, by_org_member, by_grant, target_gpu_index) => r,
             _ = paused.notified() => {
                 paused_by_operator = true;
                 Err("paused".to_string())
@@ -1169,7 +1349,7 @@ impl TasksWorker {
             .ok_or_else(|| "no matching worker credential for result delivery".to_string())?;
         let auth = format!("Bearer {lease}");
         let (path, payload, bridge_reason, succeeded) =
-            terminal_report(&wf_id, &run_id, &wid, &act.lease_token, outcome);
+            terminal_report(namespace, wf_id, run_id, &wid, &act.lease_token, outcome);
         let api_term = api.clone();
         let auth_term = auth.clone();
         let delivered = tokio::task::spawn_blocking(move || {
@@ -1197,7 +1377,7 @@ impl TasksWorker {
         }
         if let (Some(bwf), Some(brun)) = (bridge_wf, bridge_run) {
             let term_path = format!(
-                "{ENGINE_API}/namespaces/{JOBS_NS}/workflows/{bwf}/terminate?runId={brun}"
+                "{ENGINE_API}/namespaces/{namespace}/workflows/{bwf}/terminate?runId={brun}"
             );
             let term_body = json!({ "reason": bridge_reason, "identity": wid });
             let _ = tokio::task::spawn_blocking(move || {
@@ -1233,6 +1413,7 @@ impl TasksWorker {
         by_owner: bool,
         by_org_member: bool,
         by_grant: bool,
+        target_gpu_index: Option<usize>,
     ) -> Result<Value, String> {
         if is_queue_job {
             // A queue job runs a command and nothing else: no model-driven coding
@@ -1422,6 +1603,7 @@ impl TasksWorker {
                     // on the host unless they explicitly request hanzo-vm isolation.
                     sandbox: job_sandbox(input, is_queue_job, host_authorized, owner_host),
                     owner_host,
+                    env: gpu_visibility_env(&self.hw, target_gpu_index),
                 };
                 let _own = Own::hold(&self.own_research);
                 let run = self
@@ -1523,12 +1705,13 @@ enum ClaimOutcome {
 fn claim_one(
     api: &str,
     token: &str,
+    namespace: &str,
     queue: &str,
     worker_id: &str,
     lease_secs: u64,
     wait_secs: u64,
 ) -> Result<ClaimOutcome, String> {
-    let url = format!("{api}{ENGINE_API}/namespaces/{JOBS_NS}/activities/claim");
+    let url = format!("{api}{ENGINE_API}/namespaces/{namespace}/activities/claim");
     let body = json!({
         "taskQueue": queue,
         "identity": worker_id,
@@ -1588,13 +1771,15 @@ pub(super) fn heartbeat_body(wid: &str, lease: &str) -> Value {
 /// the claim holds, which cloud checks), why a bridged workflow is closed, and whether it
 /// succeeded.
 fn terminal_report(
+    namespace: &str,
     wf_id: &str,
     run_id: &str,
     wid: &str,
     lease: &str,
     outcome: Result<Value, String>,
 ) -> (String, Value, String, bool) {
-    let verb = |v: &str| format!("{ENGINE_API}/namespaces/{JOBS_NS}/activities/{wf_id}/{run_id}/{v}");
+    let verb =
+        |v: &str| format!("{ENGINE_API}/namespaces/{namespace}/activities/{wf_id}/{run_id}/{v}");
     match outcome {
         Ok(result) => (
             verb("complete"),
@@ -1672,7 +1857,7 @@ fn deliver_terminal_outcome(
     base_backoff: Duration,
 ) -> Result<(), String> {
     let (path, payload, bridge_reason, succeeded) =
-        terminal_report(wf_id, run_id, wid, lease, outcome);
+        terminal_report(JOBS_NS, wf_id, run_id, wid, lease, outcome);
 
     // Persist the terminal activity result BEFORE counting completion or
     // terminating any bridged workflow. If persistence fails, leave metrics

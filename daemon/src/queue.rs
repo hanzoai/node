@@ -3,29 +3,37 @@
 
 //! `hanzod queue` and `hanzod admit`: the one way to put GPU work on the fleet.
 //!
-//! A job is an activity on the `gpu-jobs` namespace of the cloud workflow engine.
-//! Jobs ride the `queue:<device id>` and `queue:any` names, claimed highest
+//! A job is an activity on the `gpu` namespace of the cloud workflow engine.
+//! Jobs ride the `queue:<device id>`, `queue:any`, and `gpu:<gpu id>` names, claimed highest
 //! priority first (P1-P4), FIFO within a priority (see
 //! `tasks_worker::claim_queues`), natively by `hanzod`'s unified embedded worker
 //! (and optionally by a standalone `hanzod worker` in `queue_only` mode). A
 //! machine is addressed by the id the cloud registry issued it (`GET /v1/devices`),
-//! never by its name.
+//! or a specific GPU on it (`GET /v1/gpus`), never by its hostname.
 
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::Duration;
 
 const MAX_LIST_PAGES: usize = 50;
+pub const DEFAULT_NAMESPACE: &str = "gpu";
+
+pub(crate) fn api_for_host(host: &str) -> String {
+    format!(
+        "{}/v1/workflow/namespaces/{DEFAULT_NAMESPACE}",
+        host.trim_end_matches('/')
+    )
+}
 
 fn api() -> String {
     let host = std::env::var("HANZO_API_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://api.hanzo.ai".into());
-    format!("{}/v1/workflow/namespaces/gpu-jobs", host.trim_end_matches('/'))
+    api_for_host(&host)
 }
 const USAGE: &str = "usage:
-  hanzod queue submit [--name N] [--target DEVICE_ID] [--class p1|p2|p3|p4] [--attempts N]
+  hanzod queue submit [--name N] [--target DEVICE_ID|GPU_ID] [--class p1|p2|p3|p4] [--attempts N]
         [--backend NVFP4|CUDA|ROCM|METAL|VULKAN|CPU] [--cpus N] [--memory-gb N] [--disk-gb N]
         [--timeout SECS] [--model PATH] [--out DIR]
         [--candidate ID] [--study ID] [--benchmark NAME] [--hypothesis ID] -- COMMAND...
@@ -51,6 +59,7 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
         return Err("a command is required after `--`".into());
     }
     let (mut name, mut target, mut prio) = (String::new(), String::new(), "p3".to_string());
+    let mut target_gpu: Option<(String, usize)> = None;
     let mut attempts: u64 = 2;
     let mut input = json!({});
     let mut it = flags.iter();
@@ -60,12 +69,17 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
             "--name" => name = crate::tasks_worker::sanitize_hostname(&val()?),
             "--target" => {
                 let id = val()?;
-                if !crate::tasks_worker::is_device_id(&id) {
+                if crate::tasks_worker::is_device_id(&id) {
+                    target = id;
+                    target_gpu = None;
+                } else if let Some((_, gpu_idx)) = crate::tasks_worker::parse_gpu_id(&id) {
+                    target_gpu = Some((id, gpu_idx));
+                    target.clear();
+                } else {
                     return Err(format!(
-                        "--target is a device id (dev_ and 32 hex digits, from `GET /v1/devices`), not {id}"
+                        "--target is a device id (dev_ and 32 hex digits, from `GET /v1/devices`) or gpu id (<device_id>-gpu<index>, from `GET /v1/gpus`), not {id}"
                     ));
                 }
-                target = id;
             }
             "--class" => prio = val()?.to_ascii_lowercase(),
             "--attempts" => attempts = val()?.parse().map_err(|_| "--attempts must be a whole number".to_string())?,
@@ -105,10 +119,14 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
     };
     // NVFP4 is a Blackwell-only backend; the worker enforces it, the queue
     // name only narrows who looks.
-    let base = if target.is_empty() {
-        "queue:any".to_string()
+    let queue = if let Some((gpu_id, gpu_idx)) = target_gpu {
+        input["gpu_id"] = json!(gpu_id);
+        input["gpu_index"] = json!(gpu_idx);
+        format!("gpu:{gpu_id}")
+    } else if target.is_empty() {
+        format!("queue:any{tier}")
     } else {
-        format!("queue:{target}")
+        format!("queue:{target}{tier}")
     };
     if name.is_empty() {
         name = "job".into();
@@ -128,7 +146,7 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
     input["command"] = json!(command);
     Ok(Submission {
         id: format!("{name}-{stamp}-{:04x}", nonce()),
-        queue: format!("{base}{tier}"),
+        queue,
         input,
     })
 }
@@ -615,7 +633,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base_url = format!(
-            "http://{}/v1/workflow/namespaces/gpu-jobs",
+            "http://{}/v1/workflow/namespaces/gpu",
             listener.local_addr().unwrap()
         );
         let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -644,7 +662,7 @@ mod tests {
                 reqs_c.lock().unwrap().push(format!("{method} {path}"));
 
                 let (status, body) = match (method, path) {
-                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities") => (
+                    ("GET", "/v1/workflow/namespaces/gpu/activities") => (
                         "200 OK",
                         json!({
                             "activities": [
@@ -664,7 +682,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities/job-1/9f8e7d6c5b4a") => (
+                    ("GET", "/v1/workflow/namespaces/gpu/activities/job-1/9f8e7d6c5b4a") => (
                         "200 OK",
                         json!({
                             "execution": { "workflowId": "job-1", "runId": "9f8e7d6c5b4a" },
@@ -674,7 +692,7 @@ mod tests {
                     ),
                     (
                         "POST",
-                        "/v1/workflow/namespaces/gpu-jobs/activities/job-1/9f8e7d6c5b4a/cancel",
+                        "/v1/workflow/namespaces/gpu/activities/job-1/9f8e7d6c5b4a/cancel",
                     ) => (
                         "200 OK",
                         json!({
@@ -730,7 +748,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base_url = format!(
-            "http://{}/v1/workflow/namespaces/gpu-jobs",
+            "http://{}/v1/workflow/namespaces/gpu",
             listener.local_addr().unwrap()
         );
         let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -759,7 +777,7 @@ mod tests {
                 reqs_c.lock().unwrap().push(format!("{method} {path}"));
 
                 let (status, body) = match (method, path) {
-                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities") => (
+                    ("GET", "/v1/workflow/namespaces/gpu/activities") => (
                         "200 OK",
                         json!({
                             "activities": [
@@ -780,7 +798,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities?cursor=job-p1-b%7Crun-p1-b") => (
+                    ("GET", "/v1/workflow/namespaces/gpu/activities?cursor=job-p1-b%7Crun-p1-b") => (
                         "200 OK",
                         json!({
                             "activities": [
@@ -795,7 +813,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities?cursor=job-p2-a%7Crun-p2-a") => (
+                    ("GET", "/v1/workflow/namespaces/gpu/activities?cursor=job-p2-a%7Crun-p2-a") => (
                         "200 OK",
                         json!({
                             "activities": [
@@ -810,7 +828,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities?cursor=job-p3-target%7Crun-p3-999") => (
+                    ("GET", "/v1/workflow/namespaces/gpu/activities?cursor=job-p3-target%7Crun-p3-999") => (
                         "200 OK",
                         json!({
                             "activities": [
@@ -825,7 +843,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("GET", "/v1/workflow/namespaces/gpu-jobs/activities/job-p3-target/run-p3-999") => (
+                    ("GET", "/v1/workflow/namespaces/gpu/activities/job-p3-target/run-p3-999") => (
                         "200 OK",
                         json!({
                             "execution": { "workflowId": "job-p3-target", "runId": "run-p3-999" },
@@ -833,7 +851,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("POST", "/v1/workflow/namespaces/gpu-jobs/activities/job-p3-target/run-p3-999/cancel") => (
+                    ("POST", "/v1/workflow/namespaces/gpu/activities/job-p3-target/run-p3-999/cancel") => (
                         "200 OK",
                         json!({
                             "execution": { "workflowId": "job-p3-target", "runId": "run-p3-999" },
@@ -897,5 +915,38 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn default_namespace_is_canonical_gpu_and_supports_per_gpu_target() {
+        assert_eq!(DEFAULT_NAMESPACE, "gpu");
+        assert_eq!(
+            api_for_host("https://api.hanzo.ai/"),
+            "https://api.hanzo.ai/v1/workflow/namespaces/gpu"
+        );
+
+        let gpu_target = format!("{DGX}-gpu1");
+        let s = build(
+            &a(&format!("--name train --target {gpu_target} --memory-gb 48 -- ./train.sh")),
+            42,
+        )
+        .unwrap();
+        assert_eq!(s.queue, format!("gpu:{gpu_target}"));
+        assert_eq!(s.input["gpu_id"], gpu_target);
+        assert_eq!(s.input["gpu_index"], 1);
+        assert_eq!(s.input["memory_gb"], 48);
+
+        // Malformed GPU targets are still rejected.
+        for bad in [
+            format!("{DGX}-gpu"),
+            format!("{DGX}-gpu-1"),
+            format!("{DGX}-gpuabc"),
+            "dgx-gpu0".to_string(),
+        ] {
+            assert!(
+                build(&["--target".into(), bad.clone(), "--".into(), "x".into()], 1).is_err(),
+                "expected invalid target {bad} to fail"
+            );
+        }
     }
 }

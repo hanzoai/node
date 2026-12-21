@@ -6,7 +6,7 @@
 //! Priority 1: Proxies to a lazily started `hanzo-team` binary (`BASE_API_PREFIX=/v1/team`)
 //! or registered local `upstream` when `/v1/team/transactor` or external routes are used.
 //! Priority 2: Built-in WAL SQLite spaces, channels, human+bot threads, and Kanban board
-//! tasks with automatic `hanzoai/tasks` dispatch (`gpu-jobs`) and Cloud forwarding.
+//! tasks with automatic `hanzoai/tasks` dispatch (`gpu`) and Cloud forwarding.
 
 use crate::bot::Bot;
 use crate::cloud::Upstream;
@@ -379,7 +379,7 @@ impl Team {
             let tok = bearer.or_else(|| me::tokens().map(|(_, t)| t.access_token));
             if let Some(tok) = tok {
                 let api = self.cloud_api();
-                let queue = req.task_queue.unwrap_or_else(|| "gpu-jobs".into());
+                let queue = req.task_queue.unwrap_or_else(|| "gpu".into());
                 let t_clone = record.clone();
                 if let Ok(Ok(act_id)) = tokio::task::spawn_blocking(move || {
                     dispatch_board_task(&api, &tok, &queue, &t_clone)
@@ -786,7 +786,7 @@ fn dispatch_board_task(
         },
         "requestId": format!("{}-{}", task.id, task.updated_at),
     });
-    ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu-jobs/activities"))
+    ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/activities"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")

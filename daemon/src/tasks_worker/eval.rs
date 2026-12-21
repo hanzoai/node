@@ -278,9 +278,15 @@ pub(super) fn refusal(queue: &str, device: Option<&str>) -> Option<&'static str>
     let own = device
         .filter(|id| super::is_device_id(id))
         .is_some_and(|id| {
-            ["", ".high", ".low"]
-                .iter()
-                .any(|tier| queue == format!("gpu:{id}{tier}"))
+            let base = queue
+                .strip_suffix(".high")
+                .or_else(|| queue.strip_suffix(".low"))
+                .unwrap_or(queue);
+            base == format!("gpu:{id}")
+                || base
+                    .strip_prefix("gpu:")
+                    .and_then(super::parse_gpu_id)
+                    .is_some_and(|(dev, _)| dev == id)
         });
     (!own).then_some("eval_needs_pinned_lane")
 }
