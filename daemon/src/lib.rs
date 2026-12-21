@@ -36,6 +36,7 @@ mod memory_admission;
 mod mesh;
 mod mesh_cloud;
 mod mine;
+mod o11y;
 mod paths;
 mod pins;
 mod plugin;

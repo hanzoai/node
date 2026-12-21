@@ -5089,6 +5089,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hanzo-o11y"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "rustls 0.23.44",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tokio-rustls 0.26.6",
+]
+
+[[package]]
 name = "hanzo-paged-attn"
 version = "1.7.110"
 source = "git+https://github.com/hanzoai/engine?rev=ad41347e4b985716f717edfeb20e4fa5b14473b9#ad41347e4b985716f717edfeb20e4fa5b14473b9"
@@ -5350,7 +5366,7 @@ dependencies = [
 
 [[package]]
 name = "hanzod"
-version = "0.6.13"
+version = "0.6.14"
 dependencies = [
  "base64 0.22.1",
  "blst",
@@ -5365,6 +5381,7 @@ dependencies = [
  "hanzo-gen 0.2.3 (git+https://github.com/hanzoai/gen?rev=5ab99a30a2e6cc3e0394f6ce245b423cdc54f96a)",
  "hanzo-identity",
  "hanzo-mcp",
+ "hanzo-o11y",
  "hex",
  "ksni",
  "libc",

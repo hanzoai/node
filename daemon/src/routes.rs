@@ -261,6 +261,12 @@ impl Subsystem for Hanzod {
     }
     fn frame<'a>(&'a self, who: &'a str, req: Request) -> Fut<'a, io::Result<Reply>> {
         Box::pin(async move {
+            if req.path() == "/v1/node/o11y" {
+                return match req.method.as_str() {
+                    "GET" => Ok(Reply::Whole(Response::json(200, &crate::o11y::status_json()))),
+                    _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/o11y"))),
+                };
+            }
             if req.path() == "/v1/node/health" {
                 let b = crate::brand::current();
                 return match req.method.as_str() {

@@ -1,6 +1,6 @@
 [package]
 name = "hanzod"
-version = "0.6.13"
+version = "0.6.14"
 edition.workspace = true
 description = "The unified Hanzo daemon: sole Desktop/Bot/Team backend, decentralized P2P mesh fabric (/v1/mesh), redundant S3 storage (/v1/storage), unified hanzo-gen harness (/v1/dev + /v1/agent/coding), tasks worker, k3s/cloud, chain, and inference"
 authors.workspace = true
@@ -50,6 +50,8 @@ hanzo-chain = { path = "../chain" }
 hanzo-cli = { git = "https://github.com/hanzoai/engine", rev = "ad41347e4b985716f717edfeb20e4fa5b14473b9", optional = true }
 # ZAP-HTTP frames and the router envelope.
 zaphttp = { path = "../zap" }
+# Native Pure-PQ ZAP observability client and unprivileged node collector.
+hanzo-o11y = { path = "../o11y" }
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "process", "signal", "time", "sync", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
