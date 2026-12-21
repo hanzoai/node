@@ -236,6 +236,92 @@ For development only, the `probe` arm can attest entropy, salience and interfere
 before the first answer token. Only three integers in millionths pass the filter. All
 other arms reject the probe. No activation vectors enter the record.
 
+## VM node (production k3s)
+
+`node.vm` in `hanzod.json` (`daemon/src/vm_node.rs`) runs this box's k3s server inside one `hanzo-vm`
+guest that hanzod starts and leaves running. The guest's server joins the cluster the host's k3s
+belongs to: same datastore (the Quasar kine endpoints), same server token. No `node.vm`, nothing runs.
+
+**Why a node VM, not a pod per microVM.** arm64 hosts cannot converge kata-clh; services that use
+hostNetwork or hostPort are refused by the declared pod policy; the end state keeps the host kernel
+free of k3s. The node VM is the boundary for the system tier. Kata classes stay the boundary for
+tenant and untrusted lanes. Those cannot nest in the guest (no nested KVM), so the VM node is
+TRUSTED-INFRA: it never carries a microVM qualification label, and the mirror refuses to copy one.
+
+**Config** (strict: unknown fields, bad values and files the user does not own refuse the section;
+nothing starts on a bad one): `name`, `cpus`, `memory_mb`, `root_mb`, `data {path, size_gb}`,
+`net {tap, mac, ip "a.b.c.d/N", gw, dns?}`, `datastore [http://ip:port]`, `token` (a KMS path, never
+a value), `peers [ip]` (must hold the VM's ip and gw), `guard {lan?, extra}`, `tls_san`, `labels`,
+`taints`, `mounts [{host, guest, write}]`, `mirror {node, labels [keys], taints [keys]}`, `k3s`,
+`stop_timeout_s`, `autostart`.
+
+**Mounts.** `mounts[].guest` may be any path outside the guest's own (`/proc /sys /dev /run /etc/hanzo
+/etc/rancher /opt/host-bin /var/lib/rancher /var/lib/kubelet /var/log/pods`). Host directories live
+under `/srv/hanzo-host/<name>` in the guest; a cutover starts with guest path equal to host path so
+existing hostPath volumes resolve unchanged.
+
+**Mirror.** `mirror.labels` and `mirror.taints` name keys; the values are read once from the host node
+into `mirror.json`, which is never refreshed (the host node goes). A key that is absent on the host
+node refuses the start. Refused at load, whatever the host carries: any key with
+`node-restriction.kubernetes.io`, any under `kubernetes.io`, `k8s.io`, `k3s.io`, and `hanzo.ai/kata*`,
+`hanzo.ai/kvm*`, `hanzo.ai/microvm*`. hanzod never writes RuntimeClass, admission or approval objects.
+
+**Lifecycle.** The guest is the transient user unit `hanzo-node` (`systemd-run --user`, `Restart=always`,
+`KillMode=mixed`, `TimeoutStopSec = stop_timeout_s + 30`), so it survives hanzod restarts and
+self-updates; the user needs lingering. The unit's description carries `digest=<sha256 of the config>`.
+At start hanzod reads the unit: same digest, adopt; other digest, report `drift` and leave it; absent,
+start it when `autostart`; stopping, wait. Only `POST /v1/cluster/up {"mode":"vm-node","restart":true}`
+replaces a running guest (202 when it started one, 200 when there was nothing to do, 409 while it is
+stopping). `POST /v1/cluster/down {"mode":"vm-node"}` stops it; hanzod's own stop never does.
+`GET /v1/cluster` carries `vm_node {configured, unit, digest, drift, ip, ready_api, node_ready, joined}`
+and driver `vm-node` when the unit is active. Pods are not drained on stop: stop stateful work first.
+
+**State** `<data>/node/` (0700): `config/` (read-only in the guest: `config.yaml`, `registries.yaml`,
+`guard.nft`, `boot.sh`, `token` until joined), `out/` (read-write in the guest; k3s writes its
+kubeconfig there and hanzod never reads it: a consumer copies it and points `server` at the VM's ip),
+`k3s-seed.yaml` (allowlisted keys of the host k3s config, taken once: `kubelet-arg`,
+`kube-controller-manager-arg`, `kube-scheduler-arg`, `kube-cloud-controller-manager-arg`, `disable`,
+`tls-san`), `mirror.json`, `joined`.
+
+**Token.** Until the node has joined, hanzod reads it with `hanzo kms secrets get <path> --env prod --as
+hanzo --json`, writes it 0600 beside `config.yaml` (`token-file`), and removes both the file and the
+`token-file` line the moment the node object reports Ready, then writes `joined`. k3s keeps the token
+on the data disk, so a joined node never asks KMS again. The token is in no argv, env, log or error.
+
+**Data disk.** One preallocated file (`data.path`, ext4, label `hanzo-node`) the guest sees as
+`/dev/vdb` under `/var/lib/rancher`, with the kubelet state and pod logs bound from it. Made once,
+whole or not at all, and refused when the host would pass the storage admission rule (95% full, with
+the protected floor). An existing file is never touched.
+
+**Guest guard.** `guard.nft` loads before k3s; boot stops the VM if nft is absent or refuses it. The
+data ports (5432 6380 6381 8080 8888 9333 18080 18888 19333) answer `peers`, the pods (10.42.0.0/16)
+and loopback; the control ports (6443 10250) answer the LAN (the VM's own subnet unless `guard.lan`),
+`guard.extra`, the pods and loopback. A raw prerouting table at priority -300 drops pod traffic to the
+LAN on 22 2379 2380 3690 6443 36900, before DNAT, whatever network policy says.
+
+**Failures.**
+- hanzod restarts: the guest runs on; hanzod adopts it.
+- `hanzo-vm` exits: systemd restarts it in 5s; `boot.sh` mounts the disk and loads the guard again.
+- KMS down on a cold start of a node that has not joined: 503, nothing allocated, nothing started.
+- Datastore quorum lost: `ready_api` false; hanzod does nothing, k3s retries.
+- Data disk file missing: hanzod makes a new empty one, which is a new node identity; delete the old
+  node object and its node-password secret first.
+- Host disk full: a new disk is refused with 507; an existing disk is allocated, so the guest cannot
+  fill the host.
+- No overlay in `/proc/filesystems`, no bridge netfilter, no `nft`, or no mount of the disk: the
+  guest stops with the reason on its console.
+
+**What the host needs from root, once.** A routed TAP named `net.tap` holding the VM's gateway
+address, with forwarding and proxy ARP so the VM's address answers on the LAN; `loginctl
+enable-linger` for the user; a `hanzo-vm` that takes `--net tap=,mac=,ip=,gw=[,dns=]`, `--attach`,
+`--stop-timeout`, and mounts when its working directory is `/`; a guest image with `nft`, `ip`,
+`iptables`, `sh`, `curl` and a kernel with overlayfs, br_netfilter and nf_tables counters and sets
+(no modprobe, no python3, no mke2fs there). Cutover order and addresses are in `internal`.
+
+**Tests.** `cargo test -p hanzod --lib vm_node cluster::`, dispatched with `hanzo-research dispatch`.
+They run the real `mke2fs`, `posix_fallocate`, `sh -n` and `nft -c` (in a user and network namespace),
+a real TLS probe, and a runner function in place of `systemctl`, `systemd-run`, `kubectl` and `hanzo`.
+
 ## Node IAM
 
 `daemon/src/auth.rs` checks IAM discovery, the unique signing key named by the JWS,

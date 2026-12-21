@@ -58,6 +58,7 @@ mod tasks_worker;
 mod team;
 mod tee;
 mod vm_manager;
+mod vm_node;
 mod worker;
 #[allow(dead_code)]
 mod zt;
@@ -254,7 +255,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         name: "cluster",
                     }),
                     Arc::new(cluster::ClusterSub {
-                        core: cluster_core,
+                        core: cluster_core.clone(),
                         prefix: "/v1/k3s",
                         name: "k3s",
                     }),
@@ -275,6 +276,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 let _ = table_cell.set(table.clone());
                 let _ha_handle = ha_sub.spawn_supervisor();
                 let _worker_handle = tasks_worker.spawn();
+                cluster_core.spawn_vm_node();
                 let target_runner = gen_runner::maybe_spawn_target_runner();
 
                 let origin = config()

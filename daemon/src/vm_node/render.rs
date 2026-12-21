@@ -1,0 +1,705 @@
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! What hanzod writes for the guest, and the command lines that start it. Every function
+//! here is pure: the same configuration gives the same bytes.
+
+use super::config::{Cidr, Config, GUEST_BIN, GUEST_CONFIG, GUEST_OUT};
+use super::mirror::Copied;
+use serde_yaml::{Mapping, Value};
+use std::path::Path;
+
+/// Run by the guest as its one command.
+pub const BOOT: &str = include_str!("boot.sh");
+
+/// The keys taken from the host's own k3s config, once: kubelet and controller tuning, what
+/// k3s leaves off, and the names its certificate answers to. Not its addresses, its
+/// interface, or its load balancer: those belong to the host.
+const SEED_KEYS: [&str; 6] = [
+    "kubelet-arg",
+    "kube-controller-manager-arg",
+    "kube-scheduler-arg",
+    "kube-cloud-controller-manager-arg",
+    "disable",
+    "tls-san",
+];
+
+/// Ports only the peers and the pods may reach.
+const DATA_PORTS: &str = "5432, 6380, 6381, 8080, 8888, 9333, 18080, 18888, 19333";
+/// Ports only the LAN and the pods may reach.
+const CONTROL_PORTS: &str = "6443, 10250";
+/// Ports no pod may reach on the LAN: the declared control-plane guard.
+const PLANE_PORTS: &str = "22, 2379, 2380, 3690, 6443, 36900";
+/// k3s's pod network.
+const PODS: &str = "10.42.0.0/16";
+
+/// The seeded keys in order, each a list.
+pub type Seed = Vec<(String, Vec<String>)>;
+
+fn list(key: &str, v: &Value) -> Result<Vec<String>, String> {
+    let one = |v: &Value| match v {
+        Value::String(s) if !s.is_empty() && !s.chars().any(char::is_control) => Ok(s.clone()),
+        _ => Err(format!(
+            "{key}: expected non-empty text without control characters"
+        )),
+    };
+    match v {
+        Value::Sequence(items) => items.iter().map(one).collect(),
+        other => Ok(vec![one(other)?]),
+    }
+}
+
+fn pick(doc: &str) -> Result<Seed, String> {
+    let map = match serde_yaml::from_str::<Value>(doc).map_err(|e| e.to_string())? {
+        Value::Mapping(m) => m,
+        Value::Null => Mapping::new(),
+        _ => return Err("a k3s config is a mapping".into()),
+    };
+    let mut out = Seed::new();
+    for key in SEED_KEYS {
+        if let Some(v) = map.get(key) {
+            out.push((key.to_string(), list(key, v)?));
+        }
+    }
+    Ok(out)
+}
+
+/// The text of the seed file: the allowlisted keys of the host's k3s config `host`, nothing else.
+pub fn seed(host: &str) -> Result<String, String> {
+    let mut m = Mapping::new();
+    for (k, items) in pick(host)? {
+        m.insert(
+            k.into(),
+            Value::Sequence(items.into_iter().map(Value::String).collect()),
+        );
+    }
+    let body = serde_yaml::to_string(&Value::Mapping(m)).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "# Taken once from the host's k3s config. Only these keys are.\n{body}"
+    ))
+}
+
+/// The seed file's keys; any other key in it is ignored, so a seed edited by hand adds nothing new.
+pub fn read_seed(text: &str) -> Result<Seed, String> {
+    pick(text)
+}
+
+fn unique(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = Vec::new();
+    for i in items {
+        if !seen.contains(&i) {
+            seen.push(i);
+        }
+    }
+    seen
+}
+
+fn seq(items: Vec<String>) -> Value {
+    Value::Sequence(items.into_iter().map(Value::String).collect())
+}
+
+fn from_seed<'a>(seed: &'a Seed, key: &str) -> &'a [String] {
+    seed.iter()
+        .find(|(k, _)| k == key)
+        .map_or(&[][..], |(_, v)| v.as_slice())
+}
+
+/// The k3s config of the VM's server. `token` says whether the join token file is placed.
+pub fn k3s_config(
+    cfg: &Config,
+    seed: &Seed,
+    copied: &Copied,
+    token: bool,
+) -> Result<String, String> {
+    let ip = cfg.ip().to_string();
+    let mut m = Mapping::new();
+    let mut put = |k: &str, v: Value| {
+        m.insert(k.into(), v);
+    };
+    put("node-name", cfg.name.clone().into());
+    put("node-ip", ip.clone().into());
+    put("advertise-address", ip.clone().into());
+    let san = [ip.clone(), "127.0.0.1".into(), cfg.net.gw.to_string()]
+        .into_iter()
+        .chain(cfg.tls_san.iter().cloned())
+        .chain(from_seed(seed, "tls-san").iter().cloned());
+    put("tls-san", seq(unique(san)));
+    put("datastore-endpoint", cfg.datastore.join(",").into());
+    if token {
+        put("token-file", format!("{GUEST_CONFIG}/token").into());
+    }
+    put("write-kubeconfig", format!("{GUEST_OUT}/kubeconfig").into());
+    put("write-kubeconfig-mode", "0644".into());
+    put(
+        "disable",
+        seq(unique(
+            ["traefik".to_string()]
+                .into_iter()
+                .chain(from_seed(seed, "disable").iter().cloned()),
+        )),
+    );
+    put("flannel-iface", "eth0".into());
+    let mut labels = copied.labels.clone();
+    labels.extend(cfg.labels.clone());
+    if !labels.is_empty() {
+        put(
+            "node-label",
+            seq(labels.iter().map(|(k, v)| format!("{k}={v}")).collect()),
+        );
+    }
+    let taints = unique(
+        copied
+            .taints
+            .iter()
+            .chain(&cfg.taints)
+            .map(ToString::to_string),
+    );
+    if !taints.is_empty() {
+        put("node-taint", seq(taints));
+    }
+    for key in [
+        "kubelet-arg",
+        "kube-controller-manager-arg",
+        "kube-scheduler-arg",
+        "kube-cloud-controller-manager-arg",
+    ] {
+        let items = from_seed(seed, key);
+        if !items.is_empty() {
+            put(key, seq(items.to_vec()));
+        }
+    }
+    serde_yaml::to_string(&Value::Mapping(m)).map_err(|e| e.to_string())
+}
+
+/// `config.yaml` without its `token-file`: the node has joined, and the file is gone.
+pub fn without_token(config: &str) -> String {
+    let mut out: String = config
+        .lines()
+        .filter(|l| !l.starts_with("token-file:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push('\n');
+    out
+}
+
+fn set(cidrs: &[Cidr]) -> String {
+    format!(
+        "{{ {} }}",
+        cidrs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// The guest's own firewall, loaded before k3s starts. Traffic to the host's hostPort and
+/// hostNetwork services is routed through the host once the pods live in the VM, so the host's
+/// input rules no longer see it: the same intent is stated here.
+pub fn guard_rules(cfg: &Config) -> String {
+    let peers = cfg
+        .peers
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let lan = cfg.lan();
+    let mut control = format!(
+        "\t\tiifname \"lo\" accept\n\t\tip saddr {} accept\n\t\tip saddr {PODS} accept\n",
+        set(&lan)
+    );
+    if !cfg.guard.extra.is_empty() {
+        control.push_str(&format!("\t\tip saddr {} accept\n", set(&cfg.guard.extra)));
+    }
+    control.push_str("\t\tcounter drop\n");
+    format!(
+        "# hanzod renders this from node.vm; the guest loads it before k3s starts.\n\
+         # The data plane answers the peers and the pods only; the control ports answer the\n\
+         # LAN and the pods only.\n\
+         table inet hanzo_data\n\
+         delete table inet hanzo_data\n\
+         \n\
+         table inet hanzo_data {{\n\
+         \tset nodes {{\n\
+         \t\ttype ipv4_addr\n\
+         \t\telements = {{ {peers} }}\n\
+         \t}}\n\
+         \n\
+         \tchain input {{\n\
+         \t\ttype filter hook input priority -10; policy accept;\n\
+         \t\ttcp dport {{ {DATA_PORTS} }} jump guard\n\
+         \t\ttcp dport {{ {CONTROL_PORTS} }} jump control\n\
+         \t}}\n\
+         \n\
+         \tchain control {{\n\
+         {control}\
+         \t}}\n\
+         \n\
+         \tchain guard {{\n\
+         \t\tiifname \"lo\" accept\n\
+         \t\tip saddr @nodes accept\n\
+         \t\tip saddr {PODS} accept\n\
+         \t\tcounter drop\n\
+         \t}}\n\
+         }}\n\
+         \n\
+         # No pod reaches the control plane on the LAN, whatever policy says: dropped before DNAT.\n\
+         table inet hanzo_pod_cp_guard\n\
+         delete table inet hanzo_pod_cp_guard\n\
+         \n\
+         table inet hanzo_pod_cp_guard {{\n\
+         \tchain prerouting {{\n\
+         \t\ttype filter hook prerouting priority -300; policy accept;\n\
+         \t\tip saddr {PODS} ip daddr {} tcp dport {{ {PLANE_PORTS} }} counter drop\n\
+         \t}}\n\
+         }}\n",
+        set(&lan)
+    )
+}
+
+/// The arguments of `hanzo-vm`, the VM's whole command line after its name.
+pub fn vm_args(cfg: &Config, state: &Path) -> Vec<String> {
+    let n = &cfg.net;
+    let mut net = format!("tap={},mac={},ip={},gw={}", n.tap, n.mac, n.ip, n.gw);
+    if let Some(dns) = n.dns {
+        net.push_str(&format!(",dns={dns}"));
+    }
+    let mut a: Vec<String> = [
+        "run",
+        "--persist",
+        &cfg.name,
+        "--cpus",
+        &cfg.cpus.to_string(),
+        "--memory",
+        &cfg.memory_mb.to_string(),
+        "--disk-size",
+        &cfg.root_mb.to_string(),
+        "--net",
+        &net,
+        "--attach",
+        &cfg.data.path.display().to_string(),
+        "--allow-host-writes",
+        "--stop-timeout",
+        &cfg.stop_timeout_s.to_string(),
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut mount = |host: &Path, guest: &str, write: bool| {
+        a.push("--mount".into());
+        a.push(format!(
+            "{}:{guest}:{}",
+            host.display(),
+            if write { "rw" } else { "ro" }
+        ));
+    };
+    mount(&state.join("config"), GUEST_CONFIG, false);
+    mount(&state.join("out"), GUEST_OUT, true);
+    mount(cfg.k3s.parent().unwrap_or(Path::new("/")), GUEST_BIN, false);
+    for m in &cfg.mounts {
+        mount(&m.host, &m.guest.display().to_string(), m.write);
+    }
+    a.extend(["--", "/bin/sh", &format!("{GUEST_CONFIG}/boot.sh")].map(String::from));
+    a
+}
+
+/// The arguments of `systemd-run` that start `vm` as a transient user unit: it outlives hanzod,
+/// restarts when it dies, and is given time to stop its guest before it is killed.
+pub fn unit_args(cfg: &Config, digest: &str, vm: &Path, state: &Path) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "--user",
+        "--quiet",
+        "--unit=hanzo-node",
+        "--collect",
+        &format!("--description=hanzo-node digest={digest}"),
+        "--working-directory=/",
+        "--property=Restart=always",
+        "--property=RestartSec=5",
+        &format!("--property=TimeoutStopSec={}", cfg.stop_timeout_s + 30),
+        "--property=KillMode=mixed",
+    ]
+    .map(String::from)
+    .to_vec();
+    a.push(vm.display().to_string());
+    a.extend(vm_args(cfg, state));
+    a
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::super::config::tests::config;
+    use super::*;
+
+    pub const HOST: &str = include_str!("fixtures/host-config.yaml");
+
+    #[test]
+    fn the_seed_takes_the_allowlist_from_the_real_host_config() {
+        let text = seed(HOST).unwrap();
+        assert_eq!(
+            text,
+            "# Taken once from the host's k3s config. Only these keys are.\n\
+             kubelet-arg:\n\
+             - max-pods=250\n\
+             - eviction-hard=memory.available<4Gi,nodefs.available<20Gi,nodefs.inodesFree<5%,imagefs.available<20Gi\n\
+             - eviction-soft=memory.available<8Gi,nodefs.available<40Gi,imagefs.available<40Gi\n\
+             - eviction-soft-grace-period=memory.available=1m,nodefs.available=2m,imagefs.available=2m\n\
+             - eviction-max-pod-grace-period=60\n\
+             kube-controller-manager-arg:\n\
+             - leader-elect-lease-duration=60s\n\
+             - leader-elect-renew-deadline=45s\n\
+             - leader-elect-retry-period=5s\n\
+             kube-scheduler-arg:\n\
+             - leader-elect-lease-duration=60s\n\
+             - leader-elect-renew-deadline=45s\n\
+             - leader-elect-retry-period=5s\n\
+             kube-cloud-controller-manager-arg:\n\
+             - leader-elect-lease-duration=60s\n\
+             - leader-elect-renew-deadline=45s\n\
+             - leader-elect-retry-period=5s\n\
+             tls-san:\n\
+             - 198.51.100.2\n\
+             - 192.0.2.19\n\
+             - 192.0.2.242\n\
+             - box\n\
+             - box.local\n"
+        );
+        // The host's addresses, its interface and its balancer stay with the host.
+        for host_only in [
+            "node-ip",
+            "advertise-address",
+            "flannel-iface",
+            "lb-server-port",
+        ] {
+            assert!(!text.contains(host_only), "{host_only} was copied");
+        }
+        // What was seeded reads back the same, and seeding a seed is a fixed point.
+        assert_eq!(seed(&text).unwrap(), text);
+        assert_eq!(read_seed(&text).unwrap(), pick(HOST).unwrap());
+    }
+
+    #[test]
+    fn the_seed_refuses_what_is_not_a_list_of_text_and_ignores_the_rest() {
+        let more = format!("{HOST}lb-server-port: 6445\ntoken: not-seeded\ndisable: traefik\n");
+        let text = seed(&more).unwrap();
+        assert!(!text.contains("6445") && !text.contains("not-seeded"));
+        assert!(text.contains("disable:\n- traefik\n"));
+        assert!(seed("kubelet-arg: [[nested]]").is_err());
+        assert!(seed("tls-san:\n  - 5\n").is_err());
+        assert!(seed("- a list\n").is_err());
+        assert_eq!(
+            seed("# only a comment\n").unwrap(),
+            "# Taken once from the host's k3s config. Only these keys are.\n{}\n"
+        );
+    }
+
+    fn copied() -> Copied {
+        let mut c = Copied::default();
+        c.labels
+            .insert("hanzo.ai/storage-tier".into(), "archive".into());
+        c.taints
+            .push("hanzo.ai/dedicated=infra:NoSchedule".parse().unwrap());
+        c
+    }
+
+    #[test]
+    fn the_k3s_config_golden() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = config(d.path());
+        cfg.labels.insert("zone".into(), "lan".into());
+        cfg.taints
+            .push("hanzo.ai/dedicated=infra:NoSchedule".parse().unwrap());
+        let seed = read_seed(&seed(HOST).unwrap()).unwrap();
+        let got = k3s_config(&cfg, &seed, &copied(), true).unwrap();
+        assert_eq!(
+            got,
+            "node-name: box-vm\n\
+             node-ip: 192.0.2.60\n\
+             advertise-address: 192.0.2.60\n\
+             tls-san:\n\
+             - 192.0.2.60\n\
+             - 127.0.0.1\n\
+             - 192.0.2.19\n\
+             - 198.51.100.2\n\
+             - 192.0.2.242\n\
+             - box\n\
+             - box.local\n\
+             datastore-endpoint: http://192.0.2.19:2379,http://192.0.2.57:2379,http://192.0.2.235:2379\n\
+             token-file: /etc/hanzo/node/token\n\
+             write-kubeconfig: /run/hanzo-out/kubeconfig\n\
+             write-kubeconfig-mode: '0644'\n\
+             disable:\n\
+             - traefik\n\
+             flannel-iface: eth0\n\
+             node-label:\n\
+             - hanzo.ai/storage-tier=archive\n\
+             - zone=lan\n\
+             node-taint:\n\
+             - hanzo.ai/dedicated=infra:NoSchedule\n\
+             kubelet-arg:\n\
+             - max-pods=250\n\
+             - eviction-hard=memory.available<4Gi,nodefs.available<20Gi,nodefs.inodesFree<5%,imagefs.available<20Gi\n\
+             - eviction-soft=memory.available<8Gi,nodefs.available<40Gi,imagefs.available<40Gi\n\
+             - eviction-soft-grace-period=memory.available=1m,nodefs.available=2m,imagefs.available=2m\n\
+             - eviction-max-pod-grace-period=60\n\
+             kube-controller-manager-arg:\n\
+             - leader-elect-lease-duration=60s\n\
+             - leader-elect-renew-deadline=45s\n\
+             - leader-elect-retry-period=5s\n\
+             kube-scheduler-arg:\n\
+             - leader-elect-lease-duration=60s\n\
+             - leader-elect-renew-deadline=45s\n\
+             - leader-elect-retry-period=5s\n\
+             kube-cloud-controller-manager-arg:\n\
+             - leader-elect-lease-duration=60s\n\
+             - leader-elect-renew-deadline=45s\n\
+             - leader-elect-retry-period=5s\n"
+        );
+        // It is YAML k3s reads back to what was meant: the mode stays text.
+        let back: Value = serde_yaml::from_str(&got).unwrap();
+        assert_eq!(back["write-kubeconfig-mode"], Value::String("0644".into()));
+        // Joined: no token file, and stripping the line from the old text agrees.
+        let joined = k3s_config(&cfg, &seed, &copied(), false).unwrap();
+        assert!(!joined.contains("token-file"));
+        assert_eq!(without_token(&got), joined);
+    }
+
+    #[test]
+    fn a_bare_config_has_no_labels_taints_or_seed() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = config(d.path());
+        let got = k3s_config(&cfg, &Seed::new(), &Copied::default(), false).unwrap();
+        for absent in ["node-label", "node-taint", "kubelet-arg", "token-file"] {
+            assert!(!got.contains(absent), "{absent}");
+        }
+        assert!(got.contains("tls-san:\n- 192.0.2.60\n- 127.0.0.1\n- 192.0.2.19\n"));
+    }
+
+    #[test]
+    fn the_guard_rules_golden() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = config(d.path());
+        let got = guard_rules(&cfg);
+        assert_eq!(
+            got,
+            "# hanzod renders this from node.vm; the guest loads it before k3s starts.\n\
+             # The data plane answers the peers and the pods only; the control ports answer the\n\
+             # LAN and the pods only.\n\
+             table inet hanzo_data\n\
+             delete table inet hanzo_data\n\
+             \n\
+             table inet hanzo_data {\n\
+             \tset nodes {\n\
+             \t\ttype ipv4_addr\n\
+             \t\telements = { 192.0.2.19, 192.0.2.57, 192.0.2.235, 192.0.2.60, 192.0.2.61, 192.0.2.62 }\n\
+             \t}\n\
+             \n\
+             \tchain input {\n\
+             \t\ttype filter hook input priority -10; policy accept;\n\
+             \t\ttcp dport { 5432, 6380, 6381, 8080, 8888, 9333, 18080, 18888, 19333 } jump guard\n\
+             \t\ttcp dport { 6443, 10250 } jump control\n\
+             \t}\n\
+             \n\
+             \tchain control {\n\
+             \t\tiifname \"lo\" accept\n\
+             \t\tip saddr { 192.0.2.0/24 } accept\n\
+             \t\tip saddr 10.42.0.0/16 accept\n\
+             \t\tcounter drop\n\
+             \t}\n\
+             \n\
+             \tchain guard {\n\
+             \t\tiifname \"lo\" accept\n\
+             \t\tip saddr @nodes accept\n\
+             \t\tip saddr 10.42.0.0/16 accept\n\
+             \t\tcounter drop\n\
+             \t}\n\
+             }\n\
+             \n\
+             # No pod reaches the control plane on the LAN, whatever policy says: dropped before DNAT.\n\
+             table inet hanzo_pod_cp_guard\n\
+             delete table inet hanzo_pod_cp_guard\n\
+             \n\
+             table inet hanzo_pod_cp_guard {\n\
+             \tchain prerouting {\n\
+             \t\ttype filter hook prerouting priority -300; policy accept;\n\
+             \t\tip saddr 10.42.0.0/16 ip daddr { 192.0.2.0/24 } tcp dport { 22, 2379, 2380, 3690, 6443, 36900 } counter drop\n\
+             \t}\n\
+             }\n"
+        );
+        // A cable network answers the control ports and a chosen LAN replaces the default.
+        cfg.guard.extra = vec!["198.51.100.0/24".parse().unwrap()];
+        cfg.guard.lan = Some(vec![
+            "192.0.2.0/24".parse().unwrap(),
+            "203.0.113.0/24".parse().unwrap(),
+        ]);
+        let more = guard_rules(&cfg);
+        assert!(more.contains("\t\tip saddr { 192.0.2.0/24, 203.0.113.0/24 } accept\n\t\tip saddr 10.42.0.0/16 accept\n\t\tip saddr { 198.51.100.0/24 } accept\n\t\tcounter drop\n"));
+        assert!(more.contains("ip daddr { 192.0.2.0/24, 203.0.113.0/24 } tcp dport { 22, 2379, 2380, 3690, 6443, 36900 } counter drop"));
+    }
+
+    #[test]
+    fn the_guard_rules_load_into_nft() {
+        // `nft -c` parses the ruleset and has the kernel check it without applying it. In a new
+        // user and network namespace the user holds the capability that asks for, so the real
+        // parser and the real kernel judge the golden on any host.
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("guard.nft");
+        let mut cfg = config(d.path());
+        cfg.guard.extra = vec!["198.51.100.0/24".parse().unwrap()];
+        std::fs::write(&file, guard_rules(&cfg)).unwrap();
+        let find = |names: &[&str]| {
+            names
+                .iter()
+                .find(|p| Path::new(p).is_file())
+                .map(|p| p.to_string())
+                .expect("the program is installed")
+        };
+        let unshare = find(&["/usr/bin/unshare", "/bin/unshare"]);
+        let nft = find(&["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"]);
+        let out = crate::proc::bg_std_cmd(unshare)
+            .args(["-Urn", &nft, "-c", "-f"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn the_boot_script_is_posix_sh_and_refuses_what_it_must() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("boot.sh");
+        std::fs::write(&file, BOOT).unwrap();
+        for sh in ["/bin/sh", "/bin/dash"] {
+            if Path::new(sh).is_file() {
+                let out = crate::proc::bg_std_cmd(sh)
+                    .arg("-n")
+                    .arg(&file)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{sh} -n: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+        let lines: Vec<&str> = BOOT.lines().collect();
+        let has = |line: &str| lines.iter().any(|l| l.trim_start() == line);
+        // The data disk is mounted or the VM stops.
+        assert!(has("set -eu"));
+        assert!(BOOT.contains("mount -t ext4 -o noatime \"$disk\" \"$rancher\" || die"));
+        assert!(has(
+            "grep -q \" $rancher ext4 \" /proc/mounts || die \"$rancher is not the data disk\""
+        ));
+        assert!(BOOT.contains("[ -b \"$disk\" ] || die"));
+        assert!(BOOT.contains("mount --bind \"$rancher/kubelet-state\" /var/lib/kubelet || die"));
+        assert!(BOOT.contains("mount --bind \"$rancher/log\" /var/log/pods || die"));
+        // The guard loads or the VM stops, before k3s starts.
+        let nft = BOOT
+            .find("nft -f \"$cfg/guard.nft\" || die")
+            .expect("the guard is loaded or the VM stops");
+        let k3s = BOOT
+            .find("/opt/host-bin/k3s server --config \"$cfg/config.yaml\" &")
+            .expect("k3s runs as a child");
+        assert!(nft < k3s && BOOT.find("mount -t ext4").unwrap() < nft);
+        // The guest has no modprobe and no mke2fs, and the script calls neither.
+        for tool in ["modprobe", "mke2fs", "mkfs", "python"] {
+            assert!(
+                !lines
+                    .iter()
+                    .filter(|l| !l.trim_start().starts_with('#'))
+                    .any(|l| l.contains(tool)),
+                "{tool}"
+            );
+        }
+        // k3s is stopped by the signal, then the mounts are released.
+        assert!(BOOT.contains("trap stop TERM INT"));
+        assert!(BOOT.contains("kill -TERM \"$k3s\""));
+        assert!(BOOT.contains("umount \"$m\""));
+        assert!(BOOT.contains("echo -900 > /proc/self/oom_score_adj"));
+    }
+
+    #[test]
+    fn the_vm_command_line_golden() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = config(d.path());
+        let state = Path::new("/state/node");
+        let data = cfg.data.path.display().to_string();
+        let share = d.path().join("share").display().to_string();
+        let bin = d.path().join("bin").display().to_string();
+        let want: Vec<String> = [
+            "run",
+            "--persist",
+            "box-vm",
+            "--cpus",
+            "8",
+            "--memory",
+            "28672",
+            "--disk-size",
+            "16384",
+            "--net",
+            "tap=hvtap0,mac=52:54:00:13:00:3c,ip=192.0.2.60/24,gw=192.0.2.19,dns=192.0.2.1",
+            "--attach",
+            &data,
+            "--allow-host-writes",
+            "--stop-timeout",
+            "90",
+            "--mount",
+            "/state/node/config:/etc/hanzo/node:ro",
+            "--mount",
+            "/state/node/out:/run/hanzo-out:rw",
+            "--mount",
+            &format!("{bin}:/opt/host-bin:ro"),
+            "--mount",
+            &format!("{share}:/srv/share:rw"),
+            "--",
+            "/bin/sh",
+            "/etc/hanzo/node/boot.sh",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(vm_args(&cfg, state), want);
+        // No dns, a read-only mount.
+        let mut bare = cfg.clone();
+        bare.net.dns = None;
+        bare.mounts[0].write = false;
+        let got = vm_args(&bare, state);
+        assert!(got.contains(
+            &"tap=hvtap0,mac=52:54:00:13:00:3c,ip=192.0.2.60/24,gw=192.0.2.19".to_string()
+        ));
+        assert!(got.contains(&format!("{share}:/srv/share:ro")));
+    }
+
+    #[test]
+    fn the_unit_command_line_golden() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = config(d.path());
+        let state = Path::new("/state/node");
+        let got = unit_args(&cfg, "abc123", Path::new("/opt/bin/hanzo-vm"), state);
+        let head: Vec<&str> = got.iter().take(11).map(String::as_str).collect();
+        assert_eq!(
+            head,
+            [
+                "--user",
+                "--quiet",
+                "--unit=hanzo-node",
+                "--collect",
+                "--description=hanzo-node digest=abc123",
+                "--working-directory=/",
+                "--property=Restart=always",
+                "--property=RestartSec=5",
+                "--property=TimeoutStopSec=120",
+                "--property=KillMode=mixed",
+                "/opt/bin/hanzo-vm",
+            ]
+        );
+        assert_eq!(got[11..], vm_args(&cfg, state)[..]);
+        // The stop timeout is the guest's time to stop plus thirty seconds to be killed in.
+        let mut slow = cfg.clone();
+        slow.stop_timeout_s = 300;
+        assert!(unit_args(&slow, "x", Path::new("/v"), state)
+            .contains(&"--property=TimeoutStopSec=330".to_string()));
+    }
+}
