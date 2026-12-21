@@ -1303,6 +1303,7 @@ impl TasksWorker {
         std::thread::Builder::new()
             .name("hanzod-tasks-sse".into())
             .spawn(move || {
+                let mut backoff_secs = 3u64;
                 while !me.stopped.load(Ordering::Relaxed) {
                     let cfg = me.cfg.lock().unwrap().clone();
                     let Some(tok) = me.active_token() else {
@@ -1320,6 +1321,7 @@ impl TasksWorker {
                         .timeout(Duration::from_secs(300));
                     match req.call() {
                         Ok(resp) => {
+                            backoff_secs = 3;
                             me.state.lock().unwrap().sse_connected = true;
                             me.wake();
                             let reader = BufReader::new(resp.into_reader());
@@ -1332,15 +1334,7 @@ impl TasksWorker {
                                 };
                                 if let Some(ev_name) = l.strip_prefix("event:") {
                                     let kind = ev_name.trim();
-                                    if matches!(
-                                        kind,
-                                        "activity.scheduled"
-                                            | "activity.deferred"
-                                            | "activity.retrying"
-                                            | "activity.timedout"
-                                            | "workflow.started"
-                                            | "schedule.triggered"
-                                    ) {
+                                    if sse_event_wakes(kind) {
                                         me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
                                         me.wake();
                                     }
@@ -1353,7 +1347,8 @@ impl TasksWorker {
                         }
                     }
                     if !me.stopped.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_secs(3));
+                        std::thread::sleep(Duration::from_secs(backoff_secs));
+                        backoff_secs = (backoff_secs * 2).min(30);
                     }
                 }
             })
@@ -1393,10 +1388,11 @@ impl TasksWorker {
                     registered = true;
                 }
 
+                // Pure event-driven drain: zero HTTP long-poll fallback. Wakes on
+                // SSE push (`wake_notify`), local completion (`idle_notify`), or the
+                // 30s fleet heartbeat tick.
                 while !me.stopped.load(Ordering::Relaxed) {
-                    let sse_up = me.state.lock().unwrap().sse_connected;
-                    let wait_secs = if sse_up { 0 } else { 2 };
-                    match me.poll_and_dispatch(&tok, wait_secs).await {
+                    match me.poll_and_dispatch(&tok, 0).await {
                         Ok(true) => match me.active_token() {
                             Some(next) => tok = next,
                             None => break,
@@ -1417,6 +1413,33 @@ impl TasksWorker {
             }
         })
     }
+}
+
+/// SSE events that signal newly claimable work. `activity.deferred` is excluded:
+/// a worker's own busy release emits it, so waking on it spins claim->defer->SSE
+/// while a GPU job is running; the worker wakes when its job finishes (`idle_notify`)
+/// or when the server emits `activity.scheduled`/`activity.retrying`.
+pub(super) fn sse_event_wakes(kind: &str) -> bool {
+    matches!(
+        kind,
+        "activity.scheduled"
+            | "activity.retrying"
+            | "activity.timedout"
+            | "workflow.started"
+            | "schedule.triggered"
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn sse_event_wakes_excludes_deferred_to_prevent_busy_spin_loop() {
+    assert!(!sse_event_wakes("activity.deferred"));
+    assert!(sse_event_wakes("activity.scheduled"));
+    assert!(sse_event_wakes("activity.retrying"));
+    assert!(sse_event_wakes("activity.timedout"));
+    assert!(sse_event_wakes("workflow.started"));
+    assert!(sse_event_wakes("schedule.triggered"));
+    assert!(!sse_event_wakes("activity.completed"));
 }
 
 /// Keeps the worker's settings in `hanzod.json` `tasks_worker`, beside any other

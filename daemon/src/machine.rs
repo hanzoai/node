@@ -382,9 +382,130 @@ pub fn beat(
     )
 }
 
+/// Desired org sharing state from `hanzod.json` (`tasks_worker`) or env
+/// (`HANZOD_SHARE_SCOPE`, `HANZOD_RUN_JOBS`) for a personal device link.
+/// Defaults to `(None, false)` (fail-closed private) unless explicitly opted in.
+pub fn desired_org_sharing(cfg: &Path) -> (Option<String>, bool) {
+    let doc = crate::engine::config_at(cfg);
+    let tw = doc.get("tasks_worker").cloned().unwrap_or_default();
+    let run_jobs = std::env::var("HANZOD_RUN_JOBS")
+        .ok()
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no" | ""
+            )
+        })
+        .or_else(|| tw.get("run_jobs").and_then(Value::as_bool))
+        .or_else(|| tw.get("accept_others").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let scope = std::env::var("HANZOD_SHARE_SCOPE")
+        .ok()
+        .or_else(|| {
+            tw.get("share_scope")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "team" | "org"))
+        .or_else(|| run_jobs.then(|| "org".to_string()));
+    (scope, run_jobs)
+}
+
+/// Synchronize org visibility (`share_scope`) and teammate job execution (`run_jobs`)
+/// immediately after linking a personal device, so normal `hanzod` org links work
+/// without separate `hanzo devices link` or manual `PATCH` commands. Skipped for
+/// fleet `node` tokens (already org-visible and org-admin-dispatchable).
+pub fn sync_org_sharing(
+    api: &str,
+    bearer: Option<&str>,
+    id: &str,
+    share_scope: Option<&str>,
+    run_jobs: bool,
+    patch: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
+) {
+    if kind(bearer) == "node" {
+        return;
+    }
+    let base = api.trim_end_matches('/');
+    if let Some(scope) = share_scope.filter(|s| matches!(*s, "team" | "org")) {
+        let _ = patch(
+            &format!("{base}/v1/devices/{id}/share"),
+            &json!({ "share_scope": scope }),
+            bearer,
+        );
+    }
+    if run_jobs {
+        let _ = patch(
+            &format!("{base}/v1/devices/{id}/jobs"),
+            &json!({ "run_jobs": true }),
+            bearer,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_org_sharing_patches_personal_device_and_skips_fleet_node() {
+        let calls = std::cell::RefCell::new(Vec::<(String, Value)>::new());
+        let patch = |url: &str, body: &Value, _tok: Option<&str>| {
+            calls.borrow_mut().push((url.to_string(), body.clone()));
+            Ok((200, json!({})))
+        };
+        sync_org_sharing(
+            "https://api.hanzo.ai",
+            Some("user.jwt"),
+            "dev_0123456789abcdef0123456789abcdef",
+            Some("org"),
+            true,
+            &patch,
+        );
+        assert_eq!(calls.borrow().len(), 2);
+        assert_eq!(
+            calls.borrow()[0],
+            (
+                "https://api.hanzo.ai/v1/devices/dev_0123456789abcdef0123456789abcdef/share"
+                    .to_string(),
+                json!({ "share_scope": "org" })
+            )
+        );
+        assert_eq!(
+            calls.borrow()[1],
+            (
+                "https://api.hanzo.ai/v1/devices/dev_0123456789abcdef0123456789abcdef/jobs"
+                    .to_string(),
+                json!({ "run_jobs": true })
+            )
+        );
+
+        calls.borrow_mut().clear();
+        // Private default does nothing.
+        sync_org_sharing(
+            "https://api.hanzo.ai",
+            Some("user.jwt"),
+            "dev_0123456789abcdef0123456789abcdef",
+            None,
+            false,
+            &patch,
+        );
+        assert!(calls.borrow().is_empty());
+
+        // Fleet application JWT skips both endpoints.
+        let app_payload = URL_SAFE_NO_PAD.encode(r#"{"type":"application"}"#);
+        let app_jwt = format!("hdr.{app_payload}.sig");
+        sync_org_sharing(
+            "https://api.hanzo.ai",
+            Some(&app_jwt),
+            "dev_0123456789abcdef0123456789abcdef",
+            Some("org"),
+            true,
+            &patch,
+        );
+        assert!(calls.borrow().is_empty());
+    }
 
     #[test]
     fn signing_message_is_byte_exact_with_the_cloud() {

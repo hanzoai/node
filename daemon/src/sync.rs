@@ -764,6 +764,16 @@ impl SyncCore {
                 version,
                 &post,
             )?;
+            let (share_scope, run_jobs) = crate::machine::desired_org_sharing(&self.settings);
+            let patch = |u: &str, b: &Value, t: Option<&str>| patch_device(u, b, t);
+            crate::machine::sync_org_sharing(
+                &api,
+                Some(token),
+                &id,
+                share_scope.as_deref(),
+                run_jobs,
+                &patch,
+            );
             let (code, body) = beat(&id)?;
             Ok((code, body, Linked { id, key }))
         })();
@@ -1286,8 +1296,25 @@ fn post_heartbeat(
     payload: &Value,
     bearer: Option<&str>,
 ) -> Result<(u16, Value), String> {
+    send_device_json("POST", endpoint, payload, bearer)
+}
+
+fn patch_device(
+    endpoint: &str,
+    payload: &Value,
+    bearer: Option<&str>,
+) -> Result<(u16, Value), String> {
+    send_device_json("PATCH", endpoint, payload, bearer)
+}
+
+fn send_device_json(
+    method: &str,
+    endpoint: &str,
+    payload: &Value,
+    bearer: Option<&str>,
+) -> Result<(u16, Value), String> {
     let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-    let mut req = ureq::post(endpoint)
+    let mut req = ureq::request(method, endpoint)
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(8));
     if let Some(tok) = bearer {
