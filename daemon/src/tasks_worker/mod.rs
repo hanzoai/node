@@ -296,6 +296,13 @@ pub struct WorkerConfig {
     /// read when hanzod starts.
     #[serde(default = "default_cpu_slots")]
     pub cpu_slots: usize,
+    /// Accept cloud-vouched jobs from any member of this machine's linked org
+    /// (`vouched.org == worker_org` with a non-empty `vouched.submitter`). On by
+    /// default so org queues work out of the box for every org member; set to
+    /// `false` in `hanzod.json` (`tasks_worker.accept_org_members`) to restrict
+    /// strictly to the signed-in owner, `trusted_submitters`, and `trusted_grants`.
+    #[serde(default = "default_true")]
+    pub accept_org_members: bool,
     /// Run a claimed job that cloud did not stamp as submitted by the person this
     /// machine is signed in as. Off, such a job is released for another machine and
     /// never run here: a job for this machine is the owner's, or the owner said
@@ -331,6 +338,7 @@ pub struct WorkerConfigPatch {
     pub worker_id: Option<String>,
     pub when_idle_only: Option<bool>,
     pub targeted_only: Option<bool>,
+    pub accept_org_members: Option<bool>,
     pub accept_others: Option<bool>,
     pub trusted_submitters: Option<Vec<String>>,
     pub trusted_grants: Option<Vec<TrustedGrant>>,
@@ -383,6 +391,9 @@ pub struct TasksWorker {
     token_override: Mutex<Option<String>>,
     /// Who this machine is signed in as, asked at each job: the person whose jobs it runs.
     owner: fn() -> Option<String>,
+    /// The org this machine is signed in or linked under (e.g. `"hanzo"`), asked at each
+    /// job to authorize cloud-vouched same-org members when `accept_org_members` is on.
+    org: fn() -> Option<String>,
     /// The id the cloud registry issued this host when it linked, asked each time
     /// the queues are listed: the one address its work arrives at.
     device: fn() -> Option<String>,
@@ -413,6 +424,11 @@ fn gpu_load(readings: &str) -> Option<f64> {
 /// The sub of the identity this machine is signed in as, if any.
 fn signed_in() -> Option<String> {
     crate::me::owner().map(|o| o.sub)
+}
+
+/// The org this machine is signed in or linked under, if any.
+fn signed_in_org() -> Option<String> {
+    crate::me::active_org()
 }
 
 /// The registry id of this host while the key on disk is the one that linked it.
@@ -523,6 +539,7 @@ fn load_worker_config_at(path: &std::path::Path, hw: &HardwareInventory) -> Work
             .get("cpu_slots")
             .and_then(Value::as_u64)
             .map_or(DEFAULT_CPU_SLOTS, |n| n as usize),
+        accept_org_members: accepts_org_members(&tw),
         accept_others: accepts_others(&tw),
         trusted_submitters: parse_trusted_submitters(&tw),
         trusted_grants: parse_trusted_grants(&tw),
@@ -581,6 +598,12 @@ pub(crate) fn targeted_by_default(tw: &Value) -> bool {
     tw.get("targeted_only").and_then(Value::as_bool).unwrap_or(true)
 }
 
+/// Whether the machine runs cloud-vouched jobs from members of the same org:
+/// on by default, opt-out via `tasks_worker.accept_org_members: false`.
+pub(crate) fn accepts_org_members(tw: &Value) -> bool {
+    tw.get("accept_org_members").and_then(Value::as_bool).unwrap_or(true)
+}
+
 /// Whether the machine runs work its owner did not send: only when the file says so.
 pub(crate) fn accepts_others(tw: &Value) -> bool {
     tw.get("accept_others").and_then(Value::as_bool).unwrap_or(false)
@@ -624,6 +647,7 @@ impl TasksWorker {
             stopped: AtomicBool::new(false),
             token_override: Mutex::new(None),
             owner: signed_in,
+            org: signed_in_org,
             device: linked_device,
             storage: crate::storage_admission::check_workload_admission,
             cached_cli_token: Mutex::new(None),
@@ -667,6 +691,7 @@ impl TasksWorker {
             stopped: AtomicBool::new(false),
             token_override: Mutex::new(Some(token.to_string())),
             owner: || Some("sub-test-owner".to_string()),
+            org: || Some("hanzo".to_string()),
             device: || Some(tests::DEVICE.to_string()),
             storage: tests::storage,
             cached_cli_token: Mutex::new(None),
@@ -1072,6 +1097,7 @@ impl TasksWorker {
             "gpu_util_pct": st.gpu_util_pct,
             "when_idle_only": cfg.when_idle_only,
             "targeted_only": cfg.targeted_only,
+            "accept_org_members": cfg.accept_org_members,
             "accept_others": cfg.accept_others,
             "trusted_submitters": cfg.trusted_submitters,
             "trusted_grants": cfg.trusted_grants,
@@ -1122,6 +1148,9 @@ impl TasksWorker {
             }
             if let Some(targeted) = patch.targeted_only {
                 cfg.targeted_only = targeted;
+            }
+            if let Some(org_members) = patch.accept_org_members {
+                cfg.accept_org_members = org_members;
             }
             if let Some(others) = patch.accept_others {
                 cfg.accept_others = others;
@@ -1435,6 +1464,7 @@ fn persist_worker_config_at(path: &std::path::Path, cfg: &WorkerConfig) -> std::
             ("worker_id", json!(cfg.worker_id)),
             ("when_idle_only", json!(cfg.when_idle_only)),
             ("targeted_only", json!(cfg.targeted_only)),
+            ("accept_org_members", json!(cfg.accept_org_members)),
             ("accept_others", json!(cfg.accept_others)),
             ("trusted_submitters", json!(cfg.trusted_submitters)),
             ("trusted_grants", json!(cfg.trusted_grants)),
