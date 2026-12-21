@@ -164,6 +164,13 @@ Run it as a dedicated unprivileged user (e.g. `hanzo-jobs`), outside systemd, ni
 - `HANZO_RESEARCH_ALLOW_WORKSPACE=1` (jobs run on the host: GPU jobs need it) and `HANZO_WORKER_ID` unset.
 The worker holds the GPU lock for the length of each GPU job; the embedded worker defers while it is held.
 
+A claimed job runs on its own task and holds a slot until its result is delivered: up to
+`tasks_worker.cpu_slots` CPU jobs (default 4, at most 64; read at start) and one GPU job, the GPU lease.
+A GPU job that finds the lease held is released unfailed; a full worker claims nothing, and a finished
+job wakes the loop. Only a GPU job takes the GPU lock file. The worker's own research runs are counted
+(`own_research`), so they do not read as someone else's work and stop the next claim under
+`when_idle_only`; a run that is not its own still does. `slots` in the worker status shows both pools.
+
 ## Research run ids (`POST /v1/research/runs`)
 
 A run's `id` is the key of its request. A retry of a request is that request's run and a different request
