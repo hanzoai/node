@@ -356,6 +356,7 @@ fn build_test_worker(
         force_busy_reason: None,
         owner_runs: true,
         cpu_slots: 2,
+        accept_org_members: true,
         // The fixture takes any job, so a test is about what it says; the tests of
         // whose jobs a machine runs turn this off.
         accept_others: true,
@@ -628,13 +629,13 @@ fn a_wildcard_grant_never_reaches_a_shared_lane() {
     let job = json!({"command": "nvidia-smi", "memory_gb": 16});
     for lane in ["gpu-jobs", "gpu-jobs.high"] {
         assert_eq!(
-            foreign_refusal("hanzod.run", lane, &job, false, Some(sub), Some("sub-zach"), &[], &grant, false, 0),
+            foreign_refusal("hanzod.run", lane, &job, false, Some(sub), None, Some("sub-zach"), None, &[], &grant, true, false, 0),
             Some("grant_scope_mismatch"),
             "{lane}"
         );
     }
     assert_eq!(
-        foreign_refusal("hanzod.run", &format!("gpu:{DEVICE}"), &job, false, Some(sub), Some("sub-zach"), &[], &grant, false, 0),
+        foreign_refusal("hanzod.run", &format!("gpu:{DEVICE}"), &job, false, Some(sub), None, Some("sub-zach"), None, &[], &grant, true, false, 0),
         None
     );
 }
@@ -1202,6 +1203,9 @@ fn a_machine_takes_only_its_own_work_unless_told_otherwise() {
     assert!(targeted_by_default(&json!({})));
     assert!(targeted_by_default(&json!({"enabled": true})));
     assert!(!targeted_by_default(&json!({"targeted_only": false})));
+    assert!(accepts_org_members(&json!({})));
+    assert!(accepts_org_members(&json!({"accept_org_members": true})));
+    assert!(!accepts_org_members(&json!({"accept_org_members": false})));
     assert!(!accepts_others(&json!({})));
     assert!(accepts_others(&json!({"accept_others": true})));
     assert!(parse_trusted_submitters(&json!({})).is_empty());
@@ -1220,13 +1224,13 @@ fn only_the_owners_jobs_and_echo_are_run_without_an_opt_in() {
     let (mine, theirs, nobody, owner) = (Some("sub-zach"), Some("sub-denis"), None, Some("sub-zach"));
     let now = 1_800_000_000;
     for ty in ["hanzod.run", "research.bench", "research.tick", "fn.run", "coding.run", "gen.run", "bot.run", "team.task"] {
-        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, mine, owner, &[], &[], false, now), None, "{ty}: the owner's own");
-        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, theirs, owner, &[], &[], false, now), Some("submitter_not_owner"), "{ty}: another person's");
-        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, nobody, owner, &[], &[], false, now), Some("submitter_not_owner"), "{ty}: nobody's");
-        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, mine, None, &[], &[], false, now), Some("submitter_not_owner"), "{ty}: no owner signed in");
+        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, mine, None, owner, None, &[], &[], true, false, now), None, "{ty}: the owner's own");
+        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, theirs, None, owner, None, &[], &[], true, false, now), Some("submitter_not_owner"), "{ty}: another person's");
+        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, nobody, None, owner, None, &[], &[], true, false, now), Some("submitter_not_owner"), "{ty}: nobody's");
+        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, mine, None, None, None, &[], &[], true, false, now), Some("submitter_not_owner"), "{ty}: no owner signed in");
     }
-    assert_eq!(foreign_refusal("echo", "gpu:dgx", &job, false, theirs, owner, &[], &[], false, now), None);
-    assert_eq!(foreign_refusal("echo", "gpu:dgx", &job, false, nobody, owner, &[], &[], false, now), None);
+    assert_eq!(foreign_refusal("echo", "gpu:dgx", &job, false, theirs, None, owner, None, &[], &[], true, false, now), None);
+    assert_eq!(foreign_refusal("echo", "gpu:dgx", &job, false, nobody, None, owner, None, &[], &[], true, false, now), None);
 }
 
 #[test]
@@ -1237,19 +1241,19 @@ fn another_persons_job_runs_after_an_opt_in_only_inside_the_vm() {
     let now = 1_800_000_000;
     // A command off a queue runs in the VM whatever it asked for; so does anyone's.
     for ty in ["hanzod.run", "research.bench", "research.tick", "fn.run"] {
-        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, theirs, owner, &[], &[], true, now), None, "{ty}");
-        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, nobody, owner, &[], &[], true, now), None, "{ty}: unvouched");
+        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, theirs, None, owner, None, &[], &[], true, true, now), None, "{ty}");
+        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, nobody, None, owner, None, &[], &[], true, true, now), None, "{ty}: unvouched");
     }
     // What runs on the host (a coding turn's tools, a bot's, a team's) is the owner's alone.
     for ty in ["coding.run", "gen.run", "bot.run", "team.task", "unheard.of"] {
-        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, theirs, owner, &[], &[], true, now), Some("foreign_job_needs_vm"), "{ty}");
+        assert_eq!(foreign_refusal(ty, "gpu:dgx", &job, false, theirs, None, owner, None, &[], &[], true, true, now), Some("foreign_job_needs_vm"), "{ty}");
     }
     // A queue job runs where the operator put it: the host, unless a CPU job asked for the VM.
-    assert_eq!(foreign_refusal("hanzod.run", "queue:dgx.p1", &job, true, theirs, owner, &[], &[], true, now), Some("foreign_job_needs_vm"));
+    assert_eq!(foreign_refusal("hanzod.run", "queue:dgx.p1", &job, true, theirs, None, owner, None, &[], &[], true, true, now), Some("foreign_job_needs_vm"));
     let gpu = json!({"command": "true", "gpu_count": 1, "sandbox": "hanzo-vm"});
-    assert_eq!(foreign_refusal("hanzod.run", "queue:dgx.p1", &gpu, true, theirs, owner, &[], &[], true, now), Some("foreign_job_needs_vm"));
+    assert_eq!(foreign_refusal("hanzod.run", "queue:dgx.p1", &gpu, true, theirs, None, owner, None, &[], &[], true, true, now), Some("foreign_job_needs_vm"));
     let cpu = json!({"command": "true", "gpu_count": 0, "sandbox": "hanzo-vm"});
-    assert_eq!(foreign_refusal("hanzod.run", "queue:dgx.p1", &cpu, true, theirs, owner, &[], &[], true, now), None);
+    assert_eq!(foreign_refusal("hanzod.run", "queue:dgx.p1", &cpu, true, theirs, None, owner, None, &[], &[], true, true, now), None);
 }
 
 #[test]
@@ -1419,7 +1423,7 @@ fn trusted_submitters_gate_authorizes_only_exact_vouched_entries() {
     // Default empty trusted_submitters still refuses foreign submitters with submitter_not_owner.
     assert!(!owner_submitted(Some("sub-antje"), owner, &[]));
     assert_eq!(
-        foreign_refusal("hanzod.run", "queue:dgx.p1", &gpu_job, true, Some("sub-antje"), owner, &[], &[], false, now),
+        foreign_refusal("hanzod.run", "queue:dgx.p1", &gpu_job, true, Some("sub-antje"), None, owner, None, &[], &[], true, false, now),
         Some("submitter_not_owner")
     );
 
@@ -1428,15 +1432,15 @@ fn trusted_submitters_gate_authorizes_only_exact_vouched_entries() {
     assert!(owner_submitted(Some(" sub-antje "), owner, &trusted));
     assert!(owner_submitted(Some("sub-antje"), None, &trusted));
     assert_eq!(
-        foreign_refusal("hanzod.run", "queue:dgx.p1", &gpu_job, true, Some("sub-antje"), owner, &trusted, &[], false, now),
+        foreign_refusal("hanzod.run", "queue:dgx.p1", &gpu_job, true, Some("sub-antje"), None, owner, None, &trusted, &[], true, false, now),
         None
     );
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &gpu_job, false, Some("sub-antje"), owner, &trusted, &[], false, now),
+        foreign_refusal("hanzod.run", "gpu:dgx", &gpu_job, false, Some("sub-antje"), None, owner, None, &trusted, &[], true, false, now),
         None
     );
     assert_eq!(
-        foreign_refusal("coding.run", "gpu:dgx", &json!({"prompt": "hi"}), false, Some("sub-antje"), owner, &trusted, &[], false, now),
+        foreign_refusal("coding.run", "gpu:dgx", &json!({"prompt": "hi"}), false, Some("sub-antje"), None, owner, None, &trusted, &[], true, false, now),
         None
     );
 
@@ -1448,11 +1452,11 @@ fn trusted_submitters_gate_authorizes_only_exact_vouched_entries() {
     assert!(!owner_submitted(Some(""), owner, &trusted));
     assert!(!owner_submitted(Some("   "), owner, &trusted));
     assert_eq!(
-        foreign_refusal("hanzod.run", "queue:dgx.p1", &gpu_job, true, None, owner, &trusted, &[], false, now),
+        foreign_refusal("hanzod.run", "queue:dgx.p1", &gpu_job, true, None, None, owner, None, &trusted, &[], true, false, now),
         Some("submitter_not_owner")
     );
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &gpu_job, false, Some(""), owner, &trusted, &[], false, now),
+        foreign_refusal("hanzod.run", "gpu:dgx", &gpu_job, false, Some(""), None, owner, None, &trusted, &[], true, false, now),
         Some("submitter_not_owner")
     );
 
@@ -1460,7 +1464,7 @@ fn trusted_submitters_gate_authorizes_only_exact_vouched_entries() {
     for other in ["sub-denis", "sub-antje-2", "sub-antj"] {
         assert!(!owner_submitted(Some(other), owner, &trusted), "{other}");
         assert_eq!(
-            foreign_refusal("hanzod.run", "queue:dgx.p1", &gpu_job, true, Some(other), owner, &trusted, &[], false, now),
+            foreign_refusal("hanzod.run", "queue:dgx.p1", &gpu_job, true, Some(other), None, owner, None, &trusted, &[], true, false, now),
             Some("submitter_not_owner"),
             "{other}"
         );
@@ -1662,26 +1666,26 @@ fn trusted_grants_scope_queue_act_type_expiry_and_revocation() {
     }];
 
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), owner, &[], &explicit_grant, false, before_exp),
+        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), None, owner, None, &[], &explicit_grant, true, false, before_exp),
         None
     );
     assert_eq!(
-        foreign_refusal("research.bench", "gpu:dgx", &job, false, Some(sub_a), owner, &[], &explicit_grant, false, before_exp),
+        foreign_refusal("research.bench", "gpu:dgx", &job, false, Some(sub_a), None, owner, None, &[], &explicit_grant, true, false, before_exp),
         None
     );
     assert_eq!(
-        foreign_refusal("hanzod.run", "queue:dgx.p1", &job, true, Some(sub_a), owner, &[], &explicit_grant, false, before_exp),
+        foreign_refusal("hanzod.run", "queue:dgx.p1", &job, true, Some(sub_a), None, owner, None, &[], &explicit_grant, true, false, before_exp),
         None
     );
     assert_eq!(
-        foreign_refusal("hanzod.run", "queue:dgx.p4", &job, true, Some(sub_a), owner, &[], &explicit_grant, false, before_exp),
+        foreign_refusal("hanzod.run", "queue:dgx.p4", &job, true, Some(sub_a), None, owner, None, &[], &explicit_grant, true, false, before_exp),
         None
     );
 
     // Out-of-scope queues -> grant_scope_mismatch.
     for bad_q in ["gpu:evo", "gpu:dgx.high", "queue:evo.p1", "queue:any.p1", "gpu-jobs"] {
         assert_eq!(
-            foreign_refusal("hanzod.run", bad_q, &job, bad_q.starts_with("queue:"), Some(sub_a), owner, &[], &explicit_grant, false, before_exp),
+            foreign_refusal("hanzod.run", bad_q, &job, bad_q.starts_with("queue:"), Some(sub_a), None, owner, None, &[], &explicit_grant, true, false, before_exp),
             Some("grant_scope_mismatch"),
             "queue={bad_q}"
         );
@@ -1690,7 +1694,7 @@ fn trusted_grants_scope_queue_act_type_expiry_and_revocation() {
     // Out-of-scope activity types (including coding.run and ungranted fn.run) -> grant_scope_mismatch.
     for bad_act in ["coding.run", "gen.run", "bot.run", "team.task", "fn.run", "research.tick"] {
         assert_eq!(
-            foreign_refusal(bad_act, "gpu:dgx", &job, false, Some(sub_a), owner, &[], &explicit_grant, false, before_exp),
+            foreign_refusal(bad_act, "gpu:dgx", &job, false, Some(sub_a), None, owner, None, &[], &explicit_grant, true, false, before_exp),
             Some("grant_scope_mismatch"),
             "act={bad_act}"
         );
@@ -1709,14 +1713,14 @@ fn trusted_grants_scope_queue_act_type_expiry_and_revocation() {
     }];
     for safe in ["hanzod.run", "research.bench", "research.tick", "fn.run"] {
         assert_eq!(
-            foreign_refusal(safe, "gpu:dgx", &job, false, Some(sub_a), owner, &[], &default_acts_grant, false, before_exp),
+            foreign_refusal(safe, "gpu:dgx", &job, false, Some(sub_a), None, owner, None, &[], &default_acts_grant, true, false, before_exp),
             None,
             "{safe}"
         );
     }
     for unsafe_act in ["coding.run", "gen.run", "bot.run", "team.task", "unknown.act"] {
         assert_eq!(
-            foreign_refusal(unsafe_act, "gpu:dgx", &job, false, Some(sub_a), owner, &[], &default_acts_grant, false, before_exp),
+            foreign_refusal(unsafe_act, "gpu:dgx", &job, false, Some(sub_a), None, owner, None, &[], &default_acts_grant, true, false, before_exp),
             Some("grant_scope_mismatch"),
             "{unsafe_act}"
         );
@@ -1734,17 +1738,17 @@ fn trusted_grants_scope_queue_act_type_expiry_and_revocation() {
         created_at: None,
     }];
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), owner, &[], &empty_queues, false, before_exp),
+        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), None, owner, None, &[], &empty_queues, true, false, before_exp),
         Some("grant_scope_mismatch")
     );
 
     // 4. Expiry enforcement: now == expires_at and now > expires_at -> grant_expired.
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), owner, &[], &explicit_grant, false, exp_secs),
+        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), None, owner, None, &[], &explicit_grant, true, false, exp_secs),
         Some("grant_expired")
     );
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), owner, &[], &explicit_grant, false, exp_secs + 1),
+        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), None, owner, None, &[], &explicit_grant, true, false, exp_secs + 1),
         Some("grant_expired")
     );
     // Malformed expires_at fails closed as grant_expired.
@@ -1753,7 +1757,7 @@ fn trusted_grants_scope_queue_act_type_expiry_and_revocation() {
         ..explicit_grant[0].clone()
     }];
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), owner, &[], &malformed_exp, false, before_exp),
+        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), None, owner, None, &[], &malformed_exp, true, false, before_exp),
         Some("grant_expired")
     );
 
@@ -1763,26 +1767,26 @@ fn trusted_grants_scope_queue_act_type_expiry_and_revocation() {
         ..explicit_grant[0].clone()
     }];
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), owner, &[], &revoked_grant, false, before_exp),
+        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), None, owner, None, &[], &revoked_grant, true, false, before_exp),
         Some("grant_revoked")
     );
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), owner, &[], &revoked_grant, true, before_exp),
+        foreign_refusal("hanzod.run", "gpu:dgx", &job, false, Some(sub_a), None, owner, None, &[], &revoked_grant, true, true, before_exp),
         Some("grant_revoked")
     );
 
     // 6. Unvouched job (sender = None or empty, even with spoofed `_submitter`) -> submitter_not_owner.
     let spoofed = json!({"command": "true", "_submitter": sub_a});
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &spoofed, false, None, owner, &[], &explicit_grant, false, before_exp),
+        foreign_refusal("hanzod.run", "gpu:dgx", &spoofed, false, None, None, owner, None, &[], &explicit_grant, true, false, before_exp),
         Some("submitter_not_owner")
     );
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &spoofed, false, Some(""), owner, &[], &explicit_grant, false, before_exp),
+        foreign_refusal("hanzod.run", "gpu:dgx", &spoofed, false, Some(""), None, owner, None, &[], &explicit_grant, true, false, before_exp),
         Some("submitter_not_owner")
     );
     assert_eq!(
-        foreign_refusal("hanzod.run", "gpu:dgx", &spoofed, false, Some("sub-stranger"), owner, &[], &explicit_grant, false, before_exp),
+        foreign_refusal("hanzod.run", "gpu:dgx", &spoofed, false, Some("sub-stranger"), None, owner, None, &[], &explicit_grant, true, false, before_exp),
         Some("submitter_not_owner")
     );
 }
@@ -2074,6 +2078,7 @@ fn build_named_test_worker(
         force_busy_reason: None,
         owner_runs: true,
         cpu_slots: 4,
+        accept_org_members: true,
         accept_others: false,
         trusted_submitters: vec![],
         trusted_grants: vec![],
@@ -2408,4 +2413,246 @@ async fn a_research_run_that_is_not_the_workers_still_stops_the_claim() {
 
     release(dir.path(), "long");
     until("the job to complete", || srv.completes.load(Ordering::SeqCst) == 1).await;
+}
+
+#[test]
+fn org_member_submitted_and_foreign_refusal_enforce_vouched_org_boundaries() {
+    use super::claim::{foreign_refusal, org_member_submitted};
+
+    // Exact cryptographically-vouched org match (ASCII case-insensitive) with non-empty sender.
+    assert!(org_member_submitted(Some("sub-alice"), Some("hanzo"), Some("hanzo"), true));
+    assert!(org_member_submitted(Some(" sub-alice "), Some(" HANZO "), Some("hanzo"), true));
+
+    // Fail-closed on opt-out, missing sender, missing sender_org, unlinked worker_org, or cross-org.
+    assert!(!org_member_submitted(Some("sub-alice"), Some("hanzo"), Some("hanzo"), false));
+    assert!(!org_member_submitted(None, Some("hanzo"), Some("hanzo"), true));
+    assert!(!org_member_submitted(Some(""), Some("hanzo"), Some("hanzo"), true));
+    assert!(!org_member_submitted(Some("   "), Some("hanzo"), Some("hanzo"), true));
+    assert!(!org_member_submitted(Some("sub-alice"), None, Some("hanzo"), true));
+    assert!(!org_member_submitted(Some("sub-alice"), Some(""), Some("hanzo"), true));
+    assert!(!org_member_submitted(Some("sub-alice"), Some("hanzo"), None, true));
+    assert!(!org_member_submitted(Some("sub-alice"), Some("hanzo"), Some(""), true));
+    assert!(!org_member_submitted(Some("sub-eve"), Some("other-org"), Some("hanzo"), true));
+
+    let gpu_job = json!({"command": "nvidia-smi", "gpu_count": 1, "memory_gb": 16});
+    let owner = Some("sub-zach");
+    let now = 1_800_000_000;
+
+    // Same-org member is authorized for inference, training, bench, fn, and run on org queues
+    // even when accept_others == false and even on headless fleet nodes (owner == None).
+    for ty in ["research.bench", "hanzod.run", "fn.run", "engine.serve", "studio.render", "coding.run", "gen.run"] {
+        assert_eq!(
+            foreign_refusal(ty, "gpu-jobs", &gpu_job, false, Some("sub-alice"), Some("hanzo"), owner, Some("hanzo"), &[], &[], true, false, now),
+            None,
+            "same-org member should be accepted on gpu-jobs for {ty}"
+        );
+        assert_eq!(
+            foreign_refusal(ty, "queue:any.p3", &gpu_job, true, Some("sub-alice"), Some("hanzo"), None, Some("hanzo"), &[], &[], true, false, now),
+            None,
+            "same-org member should be accepted on headless fleet node for {ty}"
+        );
+    }
+
+    // Cross-org, missing org, unvouched, unlinked worker, and opt-out MUST fail closed.
+    assert_eq!(
+        foreign_refusal("research.bench", "gpu-jobs", &gpu_job, false, Some("sub-eve"), Some("other"), owner, Some("hanzo"), &[], &[], true, false, now),
+        Some("submitter_not_owner")
+    );
+    assert_eq!(
+        foreign_refusal("hanzod.run", "queue:any.p3", &gpu_job, true, Some("sub-eve"), Some("other"), owner, Some("hanzo"), &[], &[], true, true, now),
+        Some("foreign_job_needs_vm")
+    );
+    assert_eq!(
+        foreign_refusal("research.bench", "gpu-jobs", &gpu_job, false, Some("sub-alice"), None, owner, Some("hanzo"), &[], &[], true, false, now),
+        Some("submitter_not_owner")
+    );
+    assert_eq!(
+        foreign_refusal("research.bench", "gpu-jobs", &json!({"command": "id", "_submitter": "sub-zach", "org": "hanzo"}), false, None, Some("hanzo"), owner, Some("hanzo"), &[], &[], true, false, now),
+        Some("submitter_not_owner")
+    );
+    assert_eq!(
+        foreign_refusal("research.bench", "gpu-jobs", &gpu_job, false, Some("sub-alice"), Some("hanzo"), owner, None, &[], &[], true, false, now),
+        Some("submitter_not_owner")
+    );
+    assert_eq!(
+        foreign_refusal("research.bench", "gpu-jobs", &gpu_job, false, Some("sub-alice"), Some("hanzo"), owner, Some("hanzo"), &[], &[], false, false, now),
+        Some("submitter_not_owner")
+    );
+
+    // Explicit kill-switch revocation stays enforced even for a same-org member.
+    let revoked = vec![TrustedGrant {
+        sub: "sub-alice".into(),
+        queues: vec!["gpu-jobs".into()],
+        act_types: vec!["hanzod.run".into()],
+        expires_at: None,
+        revoked: true,
+        label: None,
+        granted_by: None,
+        created_at: None,
+    }];
+    assert_eq!(
+        foreign_refusal("hanzod.run", "gpu-jobs", &gpu_job, false, Some("sub-alice"), Some("hanzo"), owner, Some("hanzo"), &[], &revoked, true, false, now),
+        Some("grant_revoked")
+    );
+}
+
+#[tokio::test]
+async fn same_org_members_run_on_org_queue_while_cross_org_unvouched_and_opt_out_fail_closed() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, research, _) = build_test_worker(dir.path(), &srv.addr);
+    // accept_others is false; accept_org_members defaults to true (worker org is "hanzo").
+    worker.cfg.lock().unwrap().accept_others = false;
+    assert_eq!(worker.status_json()["accept_org_members"], json!(true));
+
+    let make_job = |id: &str, ty: &str, input: Value, vouched: Value| {
+        (
+            "gpu-jobs".to_string(),
+            json!({
+                "execution": { "workflowId": id, "runId": id },
+                "type": { "name": ty },
+                "taskQueue": "gpu-jobs",
+                "input": input,
+                "vouched": vouched,
+            }),
+        )
+    };
+
+    // 1. Same-org teammate (sub-alice, org=hanzo) runs research.bench and hanzod.run on host GPU
+    //    workspace, while non-owner arbitrary host workspace choice is still ignored.
+    {
+        let mut q = srv.queued.lock().unwrap();
+        q.push(make_job(
+            "org-bench",
+            "research.bench",
+            json!({
+                "command": "true",
+                "workspace": "/tmp/must-be-ignored-for-teammate",
+                "sync_cloud": false
+            }),
+            json!({"submitter": "sub-alice", "org": "hanzo"}),
+        ));
+        q.push(make_job(
+            "org-run",
+            "hanzod.run",
+            json!({"command": "true", "sync_cloud": false}),
+            json!({"submitter": "sub-bob", "org": "HANZO"}),
+        ));
+    }
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert!(worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 0);
+    let run = research.get_run("task_org-bench").unwrap().unwrap();
+    assert_eq!(run.sandbox, "workspace");
+    assert_ne!(run.workspace, "/tmp/must-be-ignored-for-teammate");
+
+    // 2. Cross-org, missing vouched.org, and unvouched/forged _submitter MUST be refused.
+    {
+        let mut q = srv.queued.lock().unwrap();
+        q.push(make_job(
+            "cross-org",
+            "research.bench",
+            json!({"command": "true"}),
+            json!({"submitter": "sub-eve", "org": "other"}),
+        ));
+        q.push(make_job(
+            "missing-org",
+            "hanzod.run",
+            json!({"command": "true"}),
+            json!({"submitter": "sub-alice"}),
+        ));
+        q.push(make_job(
+            "forged-unvouched",
+            "hanzod.run",
+            json!({"command": "true", "_submitter": "sub-test-owner", "org": "hanzo"}),
+            Value::Null,
+        ));
+    }
+    let before = srv.reports.lock().unwrap().len();
+    for _ in 0..3 {
+        assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    }
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 3);
+    {
+        let reports = srv.reports.lock().unwrap();
+        let reasons: Vec<&str> = reports[before..]
+            .iter()
+            .map(|(_, b)| b["reason"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec!["submitter_not_owner", "submitter_not_owner", "submitter_not_owner"]
+        );
+    }
+
+    // 3. Opt-out via WorkerConfigPatch immediately reverts to strict single-owner mode.
+    let patched = worker
+        .apply_patch(
+            WorkerConfigPatch {
+                accept_org_members: Some(false),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(patched["accept_org_members"], json!(false));
+    srv.queued.lock().unwrap().push(make_job(
+        "after-opt-out",
+        "research.bench",
+        json!({"command": "true"}),
+        json!({"submitter": "sub-alice", "org": "hanzo"}),
+    ));
+    let before_opt_out = srv.reports.lock().unwrap().len();
+    assert!(!worker.poll_and_execute_once("test-jwt-token", 0).await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
+    assert_eq!(srv.releases.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        srv.reports.lock().unwrap()[before_opt_out].1["reason"],
+        "submitter_not_owner"
+    );
+}
+
+#[test]
+fn accept_org_members_config_defaults_true_and_round_trips_opt_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("hanzod.json");
+    let hw = HardwareInventory {
+        hostname: "dgx".into(),
+        os: "linux".into(),
+        arch: "aarch64".into(),
+        cpus: 20,
+        cpu_model: "Cortex-X925".into(),
+        memory_bytes: 128 << 30,
+        cuda: String::new(),
+        driver: String::new(),
+        rocm: String::new(),
+        gpus: vec![],
+        backends: vec!["CPU".into()],
+    };
+
+    // Missing config defaults accept_org_members to true.
+    let default_cfg = load_worker_config_at(&cfg_path, &hw);
+    assert!(default_cfg.accept_org_members);
+
+    // Serde deserialization of WorkerConfig without accept_org_members defaults to true.
+    let mut cfg_val = serde_json::to_value(&default_cfg).unwrap();
+    cfg_val.as_object_mut().unwrap().remove("accept_org_members");
+    let deserialized: WorkerConfig = serde_json::from_value(cfg_val).unwrap();
+    assert!(deserialized.accept_org_members);
+
+    // Opt-out persists false and reloads false cleanly.
+    let mut opt_out = default_cfg.clone();
+    opt_out.accept_org_members = false;
+    persist_worker_config_at(&cfg_path, &opt_out).unwrap();
+    let reloaded = load_worker_config_at(&cfg_path, &hw);
+    assert!(!reloaded.accept_org_members);
+
+    // Re-enabling persists true and reloads true cleanly.
+    let mut opt_in = reloaded;
+    opt_in.accept_org_members = true;
+    persist_worker_config_at(&cfg_path, &opt_in).unwrap();
+    let reloaded_on = load_worker_config_at(&cfg_path, &hw);
+    assert!(reloaded_on.accept_org_members);
 }

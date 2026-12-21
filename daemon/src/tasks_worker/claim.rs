@@ -158,11 +158,15 @@ pub(super) fn evaluate_trusted_grants(
     }
 }
 
-/// Why a claimed job is not this machine to run, or None when it is. `sender` is the
-/// person cloud vouches for as having sent it (the claim's `vouched.submitter`, which no
-/// client can write); no voucher means nobody. A job is authorized when its sender is
-/// the person the machine is signed in as, an exact entry in `trusted_submitters`, OR
-/// matched by an active, unexpired, in-scope `TrustedGrant` in `trusted_grants`.
+/// Why a claimed job is not this machine to run, or None when it is. `sender` and
+/// `sender_org` are what cloud cryptographically vouches for on the claim (`vouched.submitter`
+/// and `vouched.org`, never read from job input); no voucher means nobody. A job is
+/// authorized when its sender is:
+/// - the person the machine is signed in as (`owner`) or an exact entry in `trusted_submitters`,
+/// - matched by an active, unexpired, in-scope `TrustedGrant` in `trusted_grants` (explicit
+///   revoked/expired/out-of-scope grants remain enforced), OR
+/// - a cloud-vouched member of the same org as this machine (`org_member_submitted`) when
+///   `accept_org_members` is enabled.
 /// Anyone else's runs here only when the owner opted in (`accept_others`), and then
 /// only a command that runs in the VM with no host exec: another person's job never
 /// reaches the host. `echo` runs nothing and is anyone's.
@@ -173,9 +177,12 @@ pub(super) fn foreign_refusal(
     input: &Value,
     queued: bool,
     sender: Option<&str>,
+    sender_org: Option<&str>,
     owner: Option<&str>,
+    worker_org: Option<&str>,
     trusted_submitters: &[String],
     trusted_grants: &[TrustedGrant],
+    accept_org_members: bool,
     accept_others: bool,
     now_secs: u64,
 ) -> Option<&'static str> {
@@ -188,6 +195,9 @@ pub(super) fn foreign_refusal(
         GrantDecision::Expired => return Some("grant_expired"),
         GrantDecision::ScopeMismatch => return Some("grant_scope_mismatch"),
         GrantDecision::NoMatch => {}
+    }
+    if org_member_submitted(sender, sender_org, worker_org, accept_org_members) {
+        return None;
     }
     if !accept_others {
         return Some("submitter_not_owner");
@@ -271,6 +281,8 @@ struct ClaimedActivity {
 struct Vouched {
     #[serde(default)]
     submitter: String,
+    #[serde(default)]
+    org: String,
 }
 
 impl ClaimedActivity {
@@ -278,6 +290,12 @@ impl ClaimedActivity {
     /// the input, which the sender wrote.
     fn sender(&self) -> Option<&str> {
         self.vouched.as_ref().map(|v| v.submitter.trim()).filter(|s| !s.is_empty())
+    }
+
+    /// Which org cloud vouches the job belongs to (validated via HMAC `_stamp` on the
+    /// org shard). Never read from job input.
+    fn sender_org(&self) -> Option<&str> {
+        self.vouched.as_ref().map(|v| v.org.trim()).filter(|s| !s.is_empty())
     }
 }
 
@@ -291,6 +309,7 @@ struct Admitted {
     run_id: String,
     is_queue_job: bool,
     by_owner: bool,
+    by_org_member: bool,
     by_grant: bool,
     slice_limit: Option<Duration>,
     _gpu_lock: Option<GpuLock>,
@@ -819,12 +838,21 @@ impl TasksWorker {
             return Ok(None);
         }
 
-        // A job this machine's owner (or an explicitly configured trusted submitter or
-        // scoped active grant) did not send is not the owner's to have run here unless
-        // the owner said so: another machine takes it.
+        // A job this machine's owner (or an explicitly configured trusted submitter,
+        // scoped active grant, or cloud-vouched member of the same org when
+        // `accept_org_members` is on) did not send is not the owner's to have run
+        // here unless the owner said so: another machine takes it.
         let owner = (self.owner)();
+        let worker_org = (self.org)();
         let now = super::now_secs();
         let by_owner = owner_submitted(act.sender(), owner.as_deref(), &cfg.trusted_submitters);
+        let by_org_member = !by_owner
+            && org_member_submitted(
+                act.sender(),
+                act.sender_org(),
+                worker_org.as_deref(),
+                cfg.accept_org_members,
+            );
         let by_grant = !by_owner
             && evaluate_trusted_grants(
                 act.sender(),
@@ -841,9 +869,12 @@ impl TasksWorker {
             &act.input,
             is_queue_job,
             act.sender(),
+            act.sender_org(),
             owner.as_deref(),
+            worker_org.as_deref(),
             &cfg.trusted_submitters,
             &cfg.trusted_grants,
+            cfg.accept_org_members,
             cfg.accept_others,
             now,
         )
@@ -1009,6 +1040,7 @@ impl TasksWorker {
             run_id,
             is_queue_job,
             by_owner,
+            by_org_member,
             by_grant,
             slice_limit,
             _gpu_lock,
@@ -1028,13 +1060,14 @@ impl TasksWorker {
             run_id,
             is_queue_job,
             by_owner,
+            by_org_member,
             by_grant,
             slice_limit,
             ..
         } = &job;
         let token = token.as_str();
-        let (is_queue_job, by_owner, by_grant, slice_limit) =
-            (*is_queue_job, *by_owner, *by_grant, *slice_limit);
+        let (is_queue_job, by_owner, by_org_member, by_grant, slice_limit) =
+            (*is_queue_job, *by_owner, *by_org_member, *by_grant, *slice_limit);
         let hb_stop = Arc::new(AtomicBool::new(false));
         let canceled = Arc::new(Notify::new());
         let paused = Arc::new(Notify::new());
@@ -1097,7 +1130,7 @@ impl TasksWorker {
         // SIGKILL after a grace period so a checkpointing job can save).
         let mut paused_by_operator = false;
         let outcome = tokio::select! {
-            r = self.execute_claimed(&act.r#type.name, &wf_id, &run_id, act.attempt.max(1), &act.input, &cfg, token, is_queue_job, by_owner, by_grant) => r,
+            r = self.execute_claimed(&act.r#type.name, &wf_id, &run_id, act.attempt.max(1), &act.input, &cfg, token, is_queue_job, by_owner, by_org_member, by_grant) => r,
             _ = paused.notified() => {
                 paused_by_operator = true;
                 Err("paused".to_string())
@@ -1198,6 +1231,7 @@ impl TasksWorker {
         token: &str,
         is_queue_job: bool,
         by_owner: bool,
+        by_org_member: bool,
         by_grant: bool,
     ) -> Result<Value, String> {
         if is_queue_job {
@@ -1309,12 +1343,14 @@ impl TasksWorker {
                 if command.trim().is_empty() {
                     return Err("InvalidConfig: command or script required".to_string());
                 }
-                // The owner's own job, a listed trusted submitter's, or one an active scoped
-                // TrustedGrant covers runs on the host GPU for non-queue scoped lanes (e.g.
-                // `gpu:<device id>`). Cloud vouches for who sent it on the claim; the job's own
-                // `_submitter` is never read. Scoped grantees still cannot pick arbitrary host
-                // `workspace` or `project` paths.
-                let host_authorized = by_owner || by_grant;
+                // The owner's own job, a listed trusted submitter's, a cloud-vouched
+                // same-org member's (when `accept_org_members` is on), or one an active
+                // scoped TrustedGrant covers runs on the host GPU for non-queue lanes
+                // (e.g. `gpu-jobs`, `gpu:<device id>`). Cloud vouches for who sent it
+                // and which org it belongs to on the claim; the job's own `_submitter`
+                // is never read. Non-owner org members and scoped grantees still cannot
+                // pick arbitrary host `workspace` or `project` paths.
+                let host_authorized = by_owner || by_org_member || by_grant;
                 let owner_host = !is_queue_job && cfg.owner_runs && host_authorized;
                 // A queue job learns who it is and where to checkpoint. The
                 // directory is stable across attempts, so a job requeued after a
@@ -1895,4 +1931,30 @@ pub(super) fn owner_submitted(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .any(|trusted| trusted == sender)
+}
+
+/// Whether cloud cryptographically vouches that `sender` is a member of this worker's
+/// org (`worker_org`) and org-member acceptance is enabled. Fail-closed: requires
+/// `accept_org_members`, a non-empty cloud-vouched `sender`, a non-empty cloud-vouched
+/// `sender_org`, a non-empty `worker_org`, and an ASCII case-insensitive match between
+/// `sender_org` and `worker_org`.
+pub(super) fn org_member_submitted(
+    sender: Option<&str>,
+    sender_org: Option<&str>,
+    worker_org: Option<&str>,
+    accept_org_members: bool,
+) -> bool {
+    if !accept_org_members {
+        return false;
+    }
+    let Some(_) = sender.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(sorg) = sender_org.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(worg) = worker_org.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    sorg.eq_ignore_ascii_case(worg)
 }

@@ -135,6 +135,56 @@ fn home_org(access_token: &str) -> Option<String> {
     (!org.is_empty()).then(|| org.to_string())
 }
 
+/// The org carried by a local credential JWT: `orgs[0].org` first, then an explicit
+/// `org` claim, and for an application `client_credentials` token (`type: "application"`,
+/// such as a headless fleet node's `hanzo-grid` token), its `owner` org. A person's
+/// token naming no `orgs` or `org` returns `None` rather than falling back to the
+/// app's `owner`.
+pub fn token_org(access_token: &str) -> Option<String> {
+    if let Some(org) = home_org(access_token) {
+        return Some(org);
+    }
+    let v = payload(access_token)?;
+    if let Some(org) = v
+        .get("org")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(org.to_string());
+    }
+    if is_application_jwt(access_token) {
+        if let Some(owner) = v
+            .get("owner")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(owner.to_string());
+        }
+    }
+    None
+}
+
+/// The org this machine is signed in or linked under: the interactive vault
+/// owner's home org first, falling back to `HANZO_TOKEN_COMMAND` or
+/// `HANZOD_TASKS_TOKEN` on headless fleet nodes. Returns `None` when unlinked.
+pub fn active_org() -> Option<String> {
+    if let Some(o) = owner() {
+        return Some(o.org);
+    }
+    if let Some(tok) = token_command().and_then(|cmd| command_token(&cmd)) {
+        return token_org(&tok);
+    }
+    if let Ok(tok) = std::env::var("HANZOD_TASKS_TOKEN") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return token_org(trimmed);
+        }
+    }
+    None
+}
+
 /// Effective machine identity: interactive `hanzo auth` vault identity first,
 /// falling back to `HANZO_TOKEN_COMMAND`'s cached IAM identity on headless fleet nodes.
 /// Never spawns `hanzo auth token` on the hot request path: when no vault login and
@@ -518,7 +568,19 @@ mod owner_tests {
         for orgs in ["", r#","orgs":[]"#, r#","orgs":[{"role":"admin"}]"#, r#","orgs":[{"org":" "}]"#] {
             let t = jwt(&format!(r#"{{"owner":"hanzo","sub":"u-1","aud":["hanzo-cli"]{orgs}}}"#));
             assert!(owner_of(&t).is_none(), "{orgs}");
+            assert!(token_org(&t).is_none(), "user token without orgs/org must not fall back to app owner: {orgs}");
         }
+    }
+
+    #[test]
+    fn token_org_resolves_user_home_org_and_fleet_application_owner() {
+        let user = jwt(r#"{"owner":"lux","sub":"u-1","orgs":[{"org":"hanzo","role":"member"}]}"#);
+        assert_eq!(token_org(&user).as_deref(), Some("hanzo"));
+        let explicit = jwt(r#"{"owner":"lux","sub":"u-1","org":"hanzo"}"#);
+        assert_eq!(token_org(&explicit).as_deref(), Some("hanzo"));
+        let fleet_app = jwt(r#"{"owner":"hanzo","name":"hanzo-grid","type":"application","sub":"app:hanzo/hanzo-grid"}"#);
+        assert_eq!(token_org(&fleet_app).as_deref(), Some("hanzo"));
+        assert!(token_org("not-a-jwt").is_none());
     }
 
     #[cfg(unix)]
