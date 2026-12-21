@@ -136,9 +136,15 @@ fn home_org(access_token: &str) -> Option<String> {
 }
 
 /// Effective machine identity: interactive `hanzo auth` vault identity first,
-/// falling back to `HANZO_TOKEN_COMMAND`'s IAM identity on headless fleet nodes.
+/// falling back to `HANZO_TOKEN_COMMAND`'s cached IAM identity on headless fleet nodes.
+/// Never spawns `hanzo auth token` on the hot request path: when no vault login and
+/// no `HANZO_TOKEN_COMMAND` are configured, returns `None` immediately.
 pub fn effective_identity() -> Option<Identity> {
-    active().or_else(|| fresh_token().and_then(|t| jwt_identity(&t)))
+    active().or_else(|| {
+        token_command()
+            .and_then(|cmd| command_token(&cmd))
+            .and_then(|t| jwt_identity(&t))
+    })
 }
 
 /// Check whether a JWT is a fleet worker `client_credentials` token (`*/hanzo-grid`),
@@ -170,25 +176,48 @@ pub fn token_command() -> Option<String> {
 }
 
 /// The token `cmd` prints: the credential a host configured with a token command
-/// links and beats with (the org's application token on a fleet node). It is kept
-/// until it nears expiry, so a heartbeat does not run the command each time.
-/// `None` when the command fails or prints nothing.
+/// links and beats with (the org's application token on a fleet node). Positive
+/// tokens are cached until they near expiry; empty/failing results are negative-cached
+/// briefly so a broken token command never stalls the request path with repeated forks.
 pub fn command_token(cmd: &str) -> Option<String> {
-    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    struct CachedCmdToken {
+        cmd: String,
+        token: Option<String>,
+        retry_after: i64,
+    }
+    const NEGATIVE_CACHE_SECS: i64 = 15;
+    const OPAQUE_CACHE_SECS: i64 = 60;
+    static LAST: std::sync::Mutex<Option<CachedCmdToken>> = std::sync::Mutex::new(None);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let fresh = last
-        .as_deref()
-        .is_some_and(|t| expiry(t).is_some_and(|exp| exp > now + 30));
-    if !fresh {
-        let out = run_token_shell(cmd).filter(|o| o.status.success())?;
-        let tok = String::from_utf8(out.stdout).ok()?.trim().to_string();
-        *last = (!tok.is_empty()).then_some(tok);
+    if let Some(entry) = last.as_ref().filter(|e| e.cmd == cmd) {
+        match entry.token.as_deref() {
+            Some(t) if expiry(t).map_or(now < entry.retry_after, |exp| exp > now + 30) => {
+                return Some(t.to_string());
+            }
+            None if now < entry.retry_after => return None,
+            _ => {}
+        }
     }
-    last.clone()
+    let tok = run_token_shell(cmd)
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let retry_after = if tok.is_some() {
+        now + OPAQUE_CACHE_SECS
+    } else {
+        now + NEGATIVE_CACHE_SECS
+    };
+    *last = Some(CachedCmdToken {
+        cmd: cmd.to_string(),
+        token: tok.clone(),
+        retry_after,
+    });
+    tok
 }
 
 fn run_token_shell(cmd_str: &str) -> Option<std::process::Output> {
@@ -490,5 +519,18 @@ mod owner_tests {
             let t = jwt(&format!(r#"{{"owner":"hanzo","sub":"u-1","aud":["hanzo-cli"]{orgs}}}"#));
             assert!(owner_of(&t).is_none(), "{orgs}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_token_negative_caches_failing_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("hits");
+        let cmd = format!("echo x >> {}; exit 1", counter.display());
+        assert!(command_token(&cmd).is_none());
+        assert!(command_token(&cmd).is_none());
+        assert!(command_token(&cmd).is_none());
+        let hits = std::fs::read_to_string(&counter).unwrap().lines().count();
+        assert_eq!(hits, 1, "failing token command must be negative-cached");
     }
 }
