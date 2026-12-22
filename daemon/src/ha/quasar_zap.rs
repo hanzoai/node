@@ -2010,6 +2010,9 @@ async fn serve_connection<S>(
     // Per-connection session tracking so ephemeral znodes can be refreshed on requests.
     let conn_session_id = Arc::new(AtomicU64::new(0));
     let conn_session_ttl_ms = Arc::new(AtomicU64::new(30_000));
+    let conn_last_hb_ms = Arc::new(AtomicU64::new(0));
+    let conn_session_dead = Arc::new(AtomicBool::new(false));
+    let conn_dead_notify = Arc::new(Notify::new());
 
     // Per-connection FIFO worker: ZooKeeper / ClickHouse Keeper strictly requires
     // pipelined requests on one session/connection (e.g. parent->child creates and
@@ -2039,9 +2042,15 @@ async fn serve_connection<S>(
         let out_tx_c = out_tx.clone();
         let sess_c = Arc::clone(&conn_session_id);
         let sess_ttl_c = Arc::clone(&conn_session_ttl_ms);
+        let last_hb_c = Arc::clone(&conn_last_hb_ms);
+        let sess_dead_c = Arc::clone(&conn_session_dead);
+        let dead_notify_c = Arc::clone(&conn_dead_notify);
 
         tokio::spawn(async move {
             while let Some(work) = work_rx.recv().await {
+                if sess_dead_c.load(Ordering::Acquire) {
+                    break;
+                }
                 match work {
                     ConnWork::ApplyBatch {
                         req_id,
@@ -2055,6 +2064,7 @@ async fn serve_connection<S>(
                         let mut watch_payloads = Vec::<Vec<u8>>::new();
                         let mut last_zxid = adapter_c.last_committed_index();
                         let mut batch_err: Option<String> = None;
+                        let mut saw_expired = false;
 
                         for raw_item in &items {
                             match execute_mutation(
@@ -2062,11 +2072,15 @@ async fn serve_connection<S>(
                                 raw_item,
                                 &sess_c,
                                 &sess_ttl_c,
+                                &last_hb_c,
                                 &mut watch_payloads,
                             )
                             .await
                             {
                                 Ok((resp_bytes, zxid)) => {
+                                    if resp_bytes_is_session_expired(&resp_bytes) {
+                                        saw_expired = true;
+                                    }
                                     last_zxid = last_zxid.max(zxid);
                                     record_local_zxid(&emitted_c, zxid);
                                     results.push(QuasarResult {
@@ -2127,13 +2141,28 @@ async fn serve_connection<S>(
                                 broadcast_watch_event(&subs_c, epoch, height, state_hash, wp);
                             }
                         }
+                        if saw_expired {
+                            // Close connection cleanly so QuasarClient detects ZSESSIONEXPIRED
+                            // and opens a fresh session instead of wedging on a reaped session.
+                            sess_dead_c.store(true, Ordering::Release);
+                            dead_notify_c.notify_waiters();
+                            break;
+                        }
                     }
                     ConnWork::ReadLinearizable { corr_id, payload } => {
                         let sid = sess_c.load(Ordering::Acquire) as i64;
                         let session_opt = if sid > 0 { Some(sid) } else { None };
+                        if let Some(s) = session_opt {
+                            let ttl_ms = sess_ttl_c.load(Ordering::Acquire).max(100);
+                            maybe_heartbeat_session(&adapter_c, s, ttl_ms, &last_hb_c).await;
+                        }
+                        let mut saw_expired = false;
                         let resp = match execute_read_query(&adapter_c, &payload, session_opt).await
                         {
                             Ok((data, zxid)) => {
+                                if resp_bytes_is_session_expired(&data) {
+                                    saw_expired = true;
+                                }
                                 let term = adapter_c.backend_status().term;
                                 let (epoch, height, state_hash) = chain_c.snapshot_at(term, zxid);
                                 QuasarReadResponse {
@@ -2159,6 +2188,11 @@ async fn serve_connection<S>(
                             &encode_quasar_read_resp(&resp),
                         );
                         let _ = out_tx_c.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &rzap));
+                        if saw_expired {
+                            sess_dead_c.store(true, Ordering::Release);
+                            dead_notify_c.notify_waiters();
+                            break;
+                        }
                     }
                 }
             }
@@ -2167,12 +2201,15 @@ async fn serve_connection<S>(
 
     // 3. Main frame dispatch loop.
     loop {
-        if shutdown.load(Ordering::Acquire) {
+        if shutdown.load(Ordering::Acquire) || conn_session_dead.load(Ordering::Acquire) {
             break;
         }
-        let frame = match read_le_frame(&mut reader).await {
-            Ok(Some(f)) => f,
-            _ => break,
+        let frame = tokio::select! {
+            _ = conn_dead_notify.notified() => break,
+            res = read_le_frame(&mut reader) => match res {
+                Ok(Some(f)) => f,
+                _ => break,
+            }
         };
 
         let Some((corr_id, flag, inner_zap)) = unwrap_zap_correlated(&frame) else {
@@ -2257,11 +2294,51 @@ async fn serve_connection<S>(
 
 // ── Keeper Mutation & Read Execution over KeeperAdapter ─────────────────────────
 
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Throttle session lease heartbeats to at most once per `ttl_ms / 4` (clamped to
+/// `>= 1000ms`), refreshed on BOTH reads and writes. Avoids 2x Quasar write
+/// amplification on every Keeper mutation while preventing read-only connections
+/// from being reaped mid-session.
+async fn maybe_heartbeat_session(
+    adapter: &Arc<KeeperAdapter>,
+    session_id: i64,
+    ttl_ms: u64,
+    last_hb_ms: &Arc<AtomicU64>,
+) {
+    let min_interval = (ttl_ms / 4).max(1_000);
+    let now = now_epoch_ms();
+    let prev = last_hb_ms.load(Ordering::Acquire);
+    if now.saturating_sub(prev) < min_interval {
+        return;
+    }
+    if last_hb_ms
+        .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let _ = adapter
+            .heartbeat_session(session_id, Duration::from_millis(ttl_ms))
+            .await;
+    }
+}
+
+fn resp_bytes_is_session_expired(raw: &[u8]) -> bool {
+    serde_json::from_slice::<WireKeeperResp>(raw)
+        .map(|r| r.Err == ZSESSIONEXPIRED)
+        .unwrap_or(false)
+}
+
 async fn execute_mutation(
     adapter: &Arc<KeeperAdapter>,
     raw_payload: &[u8],
     conn_session_id: &Arc<AtomicU64>,
     conn_session_ttl_ms: &Arc<AtomicU64>,
+    conn_last_hb_ms: &Arc<AtomicU64>,
     watch_payloads: &mut Vec<Vec<u8>>,
 ) -> Result<(Vec<u8>, i64), String> {
     let mut_req: WireMutation = serde_json::from_slice(raw_payload)
@@ -2285,6 +2362,7 @@ async fn execute_mutation(
             if mut_req.session_id > 0 {
                 conn_session_id.store(mut_req.session_id as u64, Ordering::Release);
                 conn_session_ttl_ms.store(ttl_ms, Ordering::Release);
+                conn_last_hb_ms.store(now_epoch_ms(), Ordering::Release);
             }
             let resp = WireKeeperResp {
                 Zxid: zxid,
@@ -2332,9 +2410,7 @@ async fn execute_mutation(
             };
             if let Some(s) = sid {
                 let ttl_ms = conn_session_ttl_ms.load(Ordering::Acquire).max(100);
-                let _ = adapter
-                    .heartbeat_session(s, Duration::from_millis(ttl_ms))
-                    .await;
+                maybe_heartbeat_session(adapter, s, ttl_ms, conn_last_hb_ms).await;
             }
 
             if req.op == OP_CLOSE {
