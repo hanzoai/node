@@ -79,10 +79,18 @@ struct AnnounceReply {
 }
 
 fn cloud_mesh_enabled() -> bool {
-    std::env::var("HANZOD_CLOUD_MESH")
+    if let Ok(v) = std::env::var("HANZOD_CLOUD_MESH") {
+        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+    }
+    let file_cfg: Value = std::fs::read(paths::data().join("hanzod.json"))
         .ok()
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
-        .unwrap_or(true)
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    file_cfg
+        .get("mesh")
+        .and_then(|m| m.get("cloud_rendezvous"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn resolve_cloud_api() -> String {
@@ -265,5 +273,12 @@ mod tests {
         let _ = h.join();
         assert!(matches!(&outcome, AnnounceOutcome::Peers(p) if p.is_empty()));
         assert_eq!(sleep_duration_for(&outcome), ANNOUNCE_INTERVAL);
+    }
+
+    #[test]
+    fn cloud_mesh_rendezvous_is_disabled_by_default_in_zt_mode() {
+        if std::env::var("HANZOD_CLOUD_MESH").is_err() {
+            assert!(!cloud_mesh_enabled(), "raw-IP cloud mesh rendezvous must be opt-in");
+        }
     }
 }

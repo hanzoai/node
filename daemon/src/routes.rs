@@ -267,6 +267,12 @@ impl Subsystem for Hanzod {
                     _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/o11y"))),
                 };
             }
+            if req.path() == "/v1/node/zt" {
+                return match req.method.as_str() {
+                    "GET" => Ok(Reply::Whole(Response::json(200, &crate::zt::status_json()))),
+                    _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/zt"))),
+                };
+            }
             if req.path() == "/v1/node/health" {
                 let b = crate::brand::current();
                 return match req.method.as_str() {

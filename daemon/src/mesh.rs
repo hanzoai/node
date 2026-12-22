@@ -579,8 +579,24 @@ impl MeshConfig {
         let bind_ip = std::env::var("HANZOD_MESH_BIND")
             .ok()
             .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        let advertise_ip = detect_lan_ip();
+            .or_else(|| {
+                m.get("bind")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            })
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let advertise_ip = if let Ok(explicit) = std::env::var("HANZOD_ADVERTISE_IP") {
+            explicit
+                .trim()
+                .parse::<IpAddr>()
+                .unwrap_or(bind_ip)
+        } else if bind_ip.is_loopback() {
+            // Dark-host default: stay on loopback (127.0.0.1) and route over the
+            // ZT fabric rather than probing/advertising raw LAN IPs.
+            bind_ip
+        } else {
+            detect_lan_ip()
+        };
         let datacenter = std::env::var("HANZOD_DATACENTER")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -607,9 +623,22 @@ impl MeshConfig {
                 seeds.insert(normalize_peer_addr(p, port));
             }
         }
-        for default_mdns in ["dgx.local", "van.local", "spark.local"] {
-            seeds.insert(format!("{default_mdns}:{port}"));
+        let lan_discovery = std::env::var("HANZOD_MESH_LAN_DISCOVERY")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+            .or_else(|| m.get("lan_discovery").and_then(Value::as_bool))
+            .unwrap_or(false);
+        if lan_discovery {
+            for default_mdns in ["dgx.local", "van.local", "spark.local"] {
+                seeds.insert(format!("{default_mdns}:{port}"));
+            }
         }
+
+        let udp_broadcast = std::env::var("HANZOD_MESH_UDP_BROADCAST")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+            .or_else(|| m.get("udp_broadcast").and_then(Value::as_bool))
+            .unwrap_or(false);
 
         Self {
             bind_addr: SocketAddr::new(bind_ip, port),
@@ -618,7 +647,7 @@ impl MeshConfig {
             min_free_bytes,
             secret,
             seed_peers: seeds.into_iter().collect(),
-            udp_broadcast: true,
+            udp_broadcast,
         }
     }
 }
@@ -1170,8 +1199,12 @@ impl MeshFabric {
                 .cmp(&b.get("hostname").and_then(Value::as_str))
         });
         let seeds: Vec<String> = self.seeds.lock().unwrap().iter().cloned().collect();
+        let bind_addr = self.cfg.lock().unwrap().bind_addr;
+        let transport = if bind_addr.ip().is_loopback() { "zt" } else { "lan" };
         json!({
             "ok": true,
+            "transport": transport,
+            "bind_addr": bind_addr.to_string(),
             "self": self_card,
             "peers": peers,
             "seed_peers": seeds,
@@ -1426,5 +1459,27 @@ mod tests {
         assert_eq!(plan.writable_racks, 1);
         assert_eq!(plan.replication_policy, "000");
         assert_eq!(plan.replication_copies, 1);
+    }
+
+    #[test]
+    fn default_mesh_config_stays_dark_on_loopback_for_zt_fabric() {
+        let cfg = MeshConfig::from_env_and_disk();
+        // Unless explicitly overridden via env/disk, never open 0.0.0.0, UDP broadcast, or LAN mDNS seeds.
+        if std::env::var("HANZOD_MESH_BIND").is_err() {
+            assert!(cfg.bind_addr.ip().is_loopback(), "expected loopback bind, got {}", cfg.bind_addr);
+        }
+        if std::env::var("HANZOD_MESH_UDP_BROADCAST").is_err() {
+            assert!(!cfg.udp_broadcast, "UDP broadcast must be off by default");
+        }
+        if std::env::var("HANZOD_ADVERTISE_IP").is_err() && cfg.bind_addr.ip().is_loopback() {
+            assert!(cfg.advertise_ip.is_loopback(), "expected loopback advertise_ip, got {}", cfg.advertise_ip);
+        }
+        if std::env::var("HANZOD_MESH_LAN_DISCOVERY").is_err() && std::env::var("HANZOD_MESH_PEERS").is_err() {
+            assert!(
+                !cfg.seed_peers.iter().any(|p| p.contains(".local:")),
+                "unexpected LAN mDNS seed peers: {:?}",
+                cfg.seed_peers
+            );
+        }
     }
 }

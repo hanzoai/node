@@ -53,9 +53,22 @@ pub fn permitted(url: &str) -> bool {
         && !path["v1/dev/zap/".len()..].contains(['/', '?', '#'])
 }
 
+/// Whether `hanzod` should dial the legacy direct outbound WebTransport relay
+/// (`zap.<apex>/v1/dev/zap/<id>`). Disabled by default so traffic routes over
+/// the Zero-Trust (`zt`) fabric instead; opt in with `HANZOD_DIRECT_LINK=1`.
+pub fn direct_link_enabled() -> bool {
+    std::env::var("HANZOD_DIRECT_LINK")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false)
+}
+
 /// Keeps the session to whatever address the worker last announced, until the
 /// worker's mux ends (the sender is dropped).
 pub async fn serve(mux: Arc<Mux>, mut announced: watch::Receiver<Option<String>>) {
+    if !direct_link_enabled() {
+        return;
+    }
     loop {
         let url = announced.borrow_and_update().clone();
         match url {
@@ -237,6 +250,13 @@ pub(crate) async fn run(url: &str, mux: &Arc<Mux>, config: ClientConfig, bearer:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_outbound_link_is_disabled_by_default() {
+        if std::env::var("HANZOD_DIRECT_LINK").is_err() {
+            assert!(!direct_link_enabled(), "direct outbound WebTransport link must be opt-in");
+        }
+    }
 
     #[test]
     fn only_a_hanzo_zap_host_may_be_dialed() {

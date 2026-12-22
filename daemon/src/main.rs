@@ -68,6 +68,7 @@ mod tee;
 mod tray;
 mod vm_manager;
 mod worker;
+mod zt;
 
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
@@ -514,6 +515,7 @@ async fn run() -> std::io::Result<()> {
         })?;
     let _ha_handle = ha_sub.spawn_supervisor();
     let o11y_handle = o11y::maybe_spawn(&config());
+    let zt_handle = zt::maybe_spawn(&config());
     let _worker_handle = tasks_worker.spawn();
     let target_runner = gen_runner::maybe_spawn_target_runner();
 
@@ -600,6 +602,9 @@ async fn run() -> std::io::Result<()> {
     }
     if let Some(oh) = o11y_handle {
         oh.shutdown().await;
+    }
+    if let Some(zh) = zt_handle {
+        zh.shutdown().await;
     }
     if let Some(th) = tray_handle {
         th.shutdown().await;

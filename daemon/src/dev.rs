@@ -163,10 +163,12 @@ impl Dev {
             stdin: reg.bootstrap.map(|b| b.to_string().into_bytes()),
         };
         let mut fresh = worker::spawn(&spec)?;
-        fresh.link = Some(tokio::spawn(crate::link::serve(
-            fresh.mux.clone(),
-            fresh.mux.announcements(),
-        )));
+        if crate::link::direct_link_enabled() {
+            fresh.link = Some(tokio::spawn(crate::link::serve(
+                fresh.mux.clone(),
+                fresh.mux.announcements(),
+            )));
+        }
         let _ = self.ledger.record(
             "hanzod",
             "spawn",

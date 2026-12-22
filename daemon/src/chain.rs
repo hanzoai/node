@@ -19,11 +19,14 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// Default RPC bind address for the embedded unified 9-chain validator.
-pub const DEFAULT_MULTI_RPC: &str = "0.0.0.0:19630";
+/// Loopback-only by default so remote access routes over the ZT fabric;
+/// set `HANZO_CHAIN_RPC=0.0.0.0:19630` to explicitly expose on LAN.
+pub const DEFAULT_MULTI_RPC: &str = "127.0.0.1:19630";
 
 /// Default base mesh bind address for the embedded unified 9-chain validator
 /// (occupies `base..base+9`, i.e. `19640..19648` for all 9 chains).
-pub const DEFAULT_MULTI_MESH: &str = "0.0.0.0:19640";
+/// Loopback-only by default; set `HANZO_CHAIN_MESH=0.0.0.0:19640` for LAN.
+pub const DEFAULT_MULTI_MESH: &str = "127.0.0.1:19640";
 
 /// Stack size for the embedded multi-chain coordinator thread (ML-DSA-65
 /// key/handshake operations exceed default 2 MiB stacks in debug builds).
@@ -542,8 +545,8 @@ mod tests {
             .expect("enabled");
         assert_eq!(cfg.data, PathBuf::from("/home/z/.luxd-fleet"));
         assert_eq!(cfg.committee, Some(PathBuf::from("/home/z/.luxd-fleet/committee.txt")));
-        assert_eq!(cfg.rpc, "0.0.0.0:19630".parse::<SocketAddr>().unwrap());
-        assert_eq!(cfg.mesh, "0.0.0.0:19640".parse::<SocketAddr>().unwrap());
+        assert_eq!(cfg.rpc, "127.0.0.1:19630".parse::<SocketAddr>().unwrap());
+        assert_eq!(cfg.mesh, "127.0.0.1:19640".parse::<SocketAddr>().unwrap());
         assert_eq!(cfg.peers.len(), 3);
         assert!(cfg.brands.is_empty());
         assert!(cfg.networks.is_empty());

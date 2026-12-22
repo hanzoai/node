@@ -57,6 +57,8 @@ mod team;
 mod tee;
 mod vm_manager;
 mod worker;
+#[allow(dead_code)]
+mod zt;
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};

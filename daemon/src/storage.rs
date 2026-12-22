@@ -371,7 +371,11 @@ impl StorageCore {
             0
         };
 
-        let bind_lan = req.bind_lan.unwrap_or(true);
+        let default_bind_lan = std::env::var("HANZOD_S3_BIND_LAN")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+            .unwrap_or(false);
+        let bind_lan = req.bind_lan.unwrap_or(default_bind_lan);
         let adv_ip = if bind_lan {
             self.mesh.advertise_ip().to_string()
         } else {
