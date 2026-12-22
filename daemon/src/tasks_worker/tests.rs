@@ -1416,6 +1416,39 @@ fn claim_lease_provides_180s_tolerance_over_15s_heartbeat() {
 }
 
 #[test]
+fn heartbeat_error_cancels_on_expired_lease_conflict_or_timeout() {
+    use super::claim::{classify_heartbeat_error, HeartbeatAction};
+    let window = Duration::from_secs(180);
+    assert_eq!(
+        classify_heartbeat_error("activity conflict: paused", Duration::from_secs(15), window),
+        HeartbeatAction::Pause
+    );
+    for msg in [
+        "activity terminal",
+        "lease expired: worker unresponsive",
+        "stale lease token",
+        "that workflow is not running",
+        "HTTP status 404",
+        "HTTP status 409",
+        "HTTP status 410",
+    ] {
+        assert_eq!(
+            classify_heartbeat_error(msg, Duration::from_secs(15), window),
+            HeartbeatAction::Cancel,
+            "expected Cancel for {msg:?}"
+        );
+    }
+    assert_eq!(
+        classify_heartbeat_error("connection reset by peer", Duration::from_secs(30), window),
+        HeartbeatAction::Continue
+    );
+    assert_eq!(
+        classify_heartbeat_error("connection reset by peer", Duration::from_secs(180), window),
+        HeartbeatAction::Cancel
+    );
+}
+
+#[test]
 fn trusted_submitters_gate_authorizes_only_exact_vouched_entries() {
     use super::claim::{foreign_refusal, owner_submitted};
     let owner = Some("sub-owner");

@@ -1069,6 +1069,8 @@ impl TasksWorker {
             let lease = act.lease_token.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(JOB_HEARTBEAT_SECS));
+                let mut last_ok = std::time::Instant::now();
+                let lease_window = Duration::from_secs(CLAIM_LEASE_SECS);
                 tick.tick().await;
                 while !stop.load(Ordering::Relaxed) {
                     tick.tick().await;
@@ -1097,14 +1099,31 @@ impl TasksWorker {
                         )
                     })
                     .await;
-                    // The engine refuses a heartbeat on a finished or paused activity:
-                    // that is how a cancel, pause, or expired lease reaches a running job.
-                    if let Ok(Err(e)) = &beat {
-                        if e.contains("activity conflict: paused") || e.contains("activity paused") {
-                            paused.notify_one();
-                        } else if e.contains("activity terminal") {
-                            canceled.notify_one();
+                    // The engine refuses a heartbeat on a finished, paused, or expired activity:
+                    // cancel immediately on terminal/expired signals or after lease_window without
+                    // a successful heartbeat so orphaned subprocesses cannot outlive their lease.
+                    match &beat {
+                        Ok(Ok(_)) => {
+                            last_ok = std::time::Instant::now();
                         }
+                        Ok(Err(e)) => {
+                            match classify_heartbeat_error(e, last_ok.elapsed(), lease_window) {
+                                HeartbeatAction::Pause => {
+                                    paused.notify_one();
+                                    break;
+                                }
+                                HeartbeatAction::Cancel => {
+                                    canceled.notify_one();
+                                    break;
+                                }
+                                HeartbeatAction::Continue => {}
+                            }
+                        }
+                        Err(_) if last_ok.elapsed() >= lease_window => {
+                            canceled.notify_one();
+                            break;
+                        }
+                        Err(_) => {}
                     }
                     let _ = me.heartbeat_only(&current).await;
                 }
@@ -1573,6 +1592,39 @@ pub(super) fn heartbeat_body(wid: &str, lease: &str) -> Value {
         "leaseToken": lease,
         "details": { "worker": wid, "ts": rfc3339_now() },
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeartbeatAction {
+    Continue,
+    Pause,
+    Cancel,
+}
+
+/// Decides whether a failed job heartbeat should pause, cancel, or keep running.
+/// Cancels immediately on paused/terminal/lease-expired/conflict/gone replies, and
+/// cancels any job that goes `lease_window` without an acknowledged heartbeat.
+pub(super) fn classify_heartbeat_error(
+    err: &str,
+    since_last_ok: Duration,
+    lease_window: Duration,
+) -> HeartbeatAction {
+    let low = err.to_ascii_lowercase();
+    if low.contains("activity conflict: paused") || low.contains("activity paused") {
+        return HeartbeatAction::Pause;
+    }
+    if low.contains("activity terminal")
+        || low.contains("lease expired")
+        || low.contains("stale lease")
+        || low.contains("not running")
+        || low.contains("status 404")
+        || low.contains("status 409")
+        || low.contains("status 410")
+        || since_last_ok >= lease_window
+    {
+        return HeartbeatAction::Cancel;
+    }
+    HeartbeatAction::Continue
 }
 
 /// What a job's end is reported with: the verb's path, its body (the claimant and the lease
