@@ -430,6 +430,30 @@ fn parent_and_name_for_create(path: &str, sequential: bool) -> Result<(String, S
     parent_and_name(path)
 }
 
+fn format_sequential_path(parent: &str, base_name: &str, seq: u64) -> String {
+    if parent == "/" {
+        format!("/{base_name}{seq:010}")
+    } else {
+        format!("{parent}/{base_name}{seq:010}")
+    }
+}
+
+fn prefix_range_end(prefix: &str) -> String {
+    let mut end = prefix.to_string();
+    while let Some(ch) = end.pop() {
+        let mut next = ch as u32 + 1;
+        // Skip UTF-16 surrogate code point range if ever reached.
+        if (0xD800..=0xDFFF).contains(&next) {
+            next = 0xE000;
+        }
+        if let Some(next_ch) = char::from_u32(next) {
+            end.push(next_ch);
+            return end;
+        }
+    }
+    String::new()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CreateMode {
     Persistent,
@@ -483,6 +507,7 @@ fn stat_matches(actual: &ZNodeStat, want: &ZNodeStat) -> bool {
 struct StoredZNode {
     data: Vec<u8>,
     stat: ZNodeStat,
+    #[serde(default)]
     next_seq: u64,
     #[serde(default)]
     acls: Vec<Acl>,
@@ -2494,6 +2519,87 @@ impl KeeperAdapter {
             Ok(false)
         }
 
+        async fn allocate_sequential_path(
+            adapter: &KeeperAdapter,
+            overlay: &mut BTreeMap<String, Option<OverlayNode>>,
+            parent: &str,
+            base_name: &str,
+            parent_ov: &mut OverlayNode,
+        ) -> Result<(String, Option<OverlayNode>, u64), KeeperError> {
+            let mut seq = parent_ov.node.next_seq;
+            let initial_candidate = format_sequential_path(parent, base_name, seq);
+            let initial_entry = fetch(adapter, overlay, &initial_candidate).await?;
+            let collided = initial_entry.as_ref().is_some_and(|o| !o.deleted);
+
+            // Fast path: non-zero monotonic counter with no collision needs zero prefix scans.
+            // On collision OR on the very first sequential create (seq == 0, covering migrated
+            // trees whose next_seq/cversion started behind existing children like log-0000004889),
+            // scan existing direct children with this prefix and jump strictly past max_seq.
+            if !collided && seq > 0 {
+                parent_ov.node.next_seq = seq.saturating_add(1);
+                return Ok((initial_candidate, initial_entry, seq));
+            }
+
+            let parent_prefix = if parent == "/" {
+                "/".to_string()
+            } else {
+                format!("{parent}/")
+            };
+            let full_parent_kv_prefix = format!("{ZNODE_PREFIX}{parent_prefix}");
+            let kv_prefix = format!("{full_parent_kv_prefix}{base_name}");
+            let kv_end = prefix_range_end(&kv_prefix);
+            let (_, kvs) = adapter.backend.list(&kv_prefix, &kv_end, 0, 0, true).await?;
+
+            let mut max_existing: Option<u64> = None;
+            for kv in kvs {
+                if let Some(rest) = kv.key.strip_prefix(&full_parent_kv_prefix) {
+                    if !rest.contains('/') {
+                        if let Some(suffix) = rest.strip_prefix(base_name) {
+                            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                                if let Ok(n) = suffix.parse::<u64>() {
+                                    max_existing = Some(max_existing.map_or(n, |cur| cur.max(n)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, v) in overlay.iter() {
+                if v.is_none() {
+                    continue;
+                }
+                if let Some(rest) = k.strip_prefix(&parent_prefix) {
+                    if !rest.contains('/') {
+                        if let Some(suffix) = rest.strip_prefix(base_name) {
+                            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                                if let Ok(n) = suffix.parse::<u64>() {
+                                    max_existing = Some(max_existing.map_or(n, |cur| cur.max(n)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(m) = max_existing {
+                seq = seq.max(m.saturating_add(1));
+            }
+
+            // Guarantee zero NodeExists collision even if an unexpected child exists at `seq`.
+            loop {
+                let candidate = format_sequential_path(parent, base_name, seq);
+                let entry = if candidate == initial_candidate {
+                    initial_entry.clone()
+                } else {
+                    fetch(adapter, overlay, &candidate).await?
+                };
+                if !entry.as_ref().is_some_and(|o| !o.deleted) {
+                    parent_ov.node.next_seq = seq.saturating_add(1);
+                    return Ok((candidate, entry, seq));
+                }
+                seq = seq.saturating_add(1);
+            }
+        }
+
         const MAX_CAS_RETRIES: u32 = 16;
         for attempt in 0..MAX_CAS_RETRIES {
             let mut overlay: BTreeMap<String, Option<OverlayNode>> = BTreeMap::new();
@@ -2577,29 +2683,40 @@ impl KeeperAdapter {
                             return Err((idx, KeeperError::NoChildrenForEphemerals(parent)));
                         }
 
-                        let actual_path = if mode.is_sequential() {
-                            let seq = parent_ov.node.next_seq;
-                            parent_ov.node.next_seq += 1;
-                            if parent == "/" {
-                                format!("/{base_name}{seq:010}")
-                            } else {
-                                format!("{parent}/{base_name}{seq:010}")
-                            }
-                        } else {
-                            validate_znode_path(path).map_err(|e| (idx, e))?
-                        };
-
-                        let prev_entry = fetch(self, &mut overlay, &actual_path)
+                        let (actual_path, prev_entry, allocated_seq) = if mode.is_sequential() {
+                            let (p, prev, seq) = allocate_sequential_path(
+                                self,
+                                &mut overlay,
+                                &parent,
+                                &base_name,
+                                &mut parent_ov,
+                            )
                             .await
                             .map_err(|e| (idx, e))?;
-                        if prev_entry.as_ref().is_some_and(|o| !o.deleted) {
-                            return Err((idx, KeeperError::NodeExists(actual_path)));
-                        }
+                            (p, prev, Some(seq))
+                        } else {
+                            let p = validate_znode_path(path).map_err(|e| (idx, e))?;
+                            let prev = fetch(self, &mut overlay, &p)
+                                .await
+                                .map_err(|e| (idx, e))?;
+                            if prev.as_ref().is_some_and(|o| !o.deleted) {
+                                return Err((idx, KeeperError::NodeExists(p)));
+                            }
+                            (p, prev, None)
+                        };
                         // Preserve orig_mod_rev if this path was deleted earlier in the same multi tx!
                         let preserved_orig_mod_rev =
                             prev_entry.and_then(|o| o.orig_mod_rev);
 
-                        parent_ov.node.stat.cversion += 1;
+                        parent_ov.node.stat.cversion = parent_ov
+                            .node
+                            .stat
+                            .cversion
+                            .saturating_add(1);
+                        if let Some(seq) = allocated_seq {
+                            let floor = seq.saturating_add(1).min(i32::MAX as u64) as i32;
+                            parent_ov.node.stat.cversion = parent_ov.node.stat.cversion.max(floor);
+                        }
                         parent_ov.node.stat.num_children += 1;
                         parent_ov.dirty = true;
                         overlay.insert(parent.clone(), Some(parent_ov));
@@ -2800,23 +2917,35 @@ impl KeeperAdapter {
                             }
                         }
 
-                        let actual_path = if mode.is_sequential() {
-                            let seq = parent_ov.node.next_seq;
-                            parent_ov.node.next_seq += 1;
-                            if parent == "/" {
-                                format!("/{base_name}{seq:010}")
-                            } else {
-                                format!("{parent}/{base_name}{seq:010}")
-                            }
-                        } else {
-                            validate_znode_path(path).map_err(|e| (idx, e))?
-                        };
-                        let prev_entry = fetch(self, &mut overlay, &actual_path)
+                        let (actual_path, prev_entry, allocated_seq) = if mode.is_sequential() {
+                            let (p, prev, seq) = allocate_sequential_path(
+                                self,
+                                &mut overlay,
+                                &parent,
+                                &base_name,
+                                &mut parent_ov,
+                            )
                             .await
                             .map_err(|e| (idx, e))?;
+                            (p, prev, Some(seq))
+                        } else {
+                            let p = validate_znode_path(path).map_err(|e| (idx, e))?;
+                            let prev = fetch(self, &mut overlay, &p)
+                                .await
+                                .map_err(|e| (idx, e))?;
+                            (p, prev, None)
+                        };
                         let preserved_orig_mod_rev = prev_entry.and_then(|o| o.orig_mod_rev);
 
-                        parent_ov.node.stat.cversion += 1;
+                        parent_ov.node.stat.cversion = parent_ov
+                            .node
+                            .stat
+                            .cversion
+                            .saturating_add(1);
+                        if let Some(seq) = allocated_seq {
+                            let floor = seq.saturating_add(1).min(i32::MAX as u64) as i32;
+                            parent_ov.node.stat.cversion = parent_ov.node.stat.cversion.max(floor);
+                        }
                         parent_ov.node.stat.num_children += 1;
                         parent_ov.dirty = true;
                         overlay.insert(parent.clone(), Some(parent_ov));
@@ -3147,5 +3276,265 @@ impl KeeperAdapter {
                 "keeper transaction aborted due to concurrent modification".into(),
             )),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ha::cluster::{QuasarBackend, QuasarConfig};
+    use tempfile::TempDir;
+
+    async fn open_test_adapter() -> (TempDir, Arc<dyn StorageBackend>, Arc<KeeperAdapter>) {
+        let dir = TempDir::new().unwrap();
+        let cfg = QuasarConfig {
+            data_dir: dir.path().to_path_buf(),
+            node_id: "keeper-seq-test".into(),
+            listen_addr: String::new(),
+            advertise_addr: String::new(),
+            peers: Vec::new(),
+            quorum: 1,
+            heartbeat_interval: Duration::from_millis(200),
+            lease_timeout: Duration::from_secs(5),
+            rpc_timeout: Duration::from_secs(2),
+            sync_writes: false,
+            bft: None,
+        };
+        let qb = QuasarBackend::open(cfg).await.unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(qb);
+        backend.start().await.unwrap();
+        let adapter = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+        (dir, backend, adapter)
+    }
+
+    /// Overwrites a parent znode directly in the KV backend to simulate `quasarmigrate`
+    /// importing children while leaving `next_seq` and/or `cversion` behind existing children.
+    async fn overwrite_parent_counters(
+        backend: &Arc<dyn StorageBackend>,
+        path: &str,
+        cversion: i32,
+        next_seq: u64,
+    ) {
+        let (_, kv_opt) = backend.get(&znode_key(path), 0, false).await.unwrap();
+        let kv = kv_opt.expect("parent znode must exist");
+        let mut zn = StoredZNode::decode(&kv.value).unwrap();
+        zn.stat.cversion = cversion;
+        zn.next_seq = next_seq;
+        let (_, ok) = backend
+            .commit_batch(vec![BatchOp::PutOrUpdate {
+                key: kv.key,
+                value: zn.encode().unwrap(),
+                expected_rev: Some(kv.mod_revision),
+                lease: 0,
+            }])
+            .await
+            .unwrap();
+        assert!(ok, "overwrite_parent_counters CAS failed");
+    }
+
+    #[tokio::test]
+    async fn sequential_create_advances_past_migrated_children_zero_cversion_and_lagging_seq() {
+        let (_dir, backend, adapter) = open_test_adapter().await;
+
+        // Case 1: Migrated parent with pre-existing log-0000000000..log-0000000005 and cversion=0, next_seq=0.
+        adapter
+            .create("/log", Vec::new(), CreateMode::Persistent, None)
+            .await
+            .unwrap();
+        for i in 0..=5 {
+            adapter
+                .create(
+                    &format!("/log/log-{i:010}"),
+                    format!("migrated-{i}").into_bytes(),
+                    CreateMode::Persistent,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        overwrite_parent_counters(&backend, "/log", 0, 0).await;
+
+        // Single sequential create MUST jump to log-0000000006 (zero NodeExists!) and persist counters.
+        let (created_single, _, _) = adapter
+            .create("/log/log-", b"entry-6".to_vec(), CreateMode::PersistentSequential, None)
+            .await
+            .expect("single sequential create must not collide with migrated children");
+        assert_eq!(created_single, "/log/log-0000000006");
+
+        let (parent_node, _) = adapter.load_znode("/log").await.unwrap().unwrap();
+        assert_eq!(parent_node.next_seq, 7);
+        assert!(parent_node.stat.cversion >= 7);
+
+        // Multi transaction sequential create MUST continue strictly monotonically (log-0000000007, 0000000008).
+        let (res, _) = adapter
+            .multi(
+                vec![
+                    KeeperOp::Create {
+                        path: "/log/log-".into(),
+                        data: b"entry-7".to_vec(),
+                        mode: CreateMode::PersistentSequential,
+                        acls: vec![Acl::world_anyone_all()],
+                    },
+                    KeeperOp::Create {
+                        path: "/log/log-".into(),
+                        data: b"entry-8".to_vec(),
+                        mode: CreateMode::PersistentSequential,
+                        acls: vec![Acl::world_anyone_all()],
+                    },
+                ],
+                None,
+            )
+            .await
+            .expect("multi sequential create must advance monotonically");
+        match &res[0] {
+            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/log/log-0000000007"),
+            other => panic!("unexpected op 0 result: {other:?}"),
+        }
+        match &res[1] {
+            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/log/log-0000000008"),
+            other => panic!("unexpected op 1 result: {other:?}"),
+        }
+
+        // Case 2: Migrated parent where old log entries 0..4888 were pruned and only
+        // log-0000004889..log-0000004898 exist, with next_seq=0, cversion=0.
+        adapter
+            .create("/log_gap", Vec::new(), CreateMode::Persistent, None)
+            .await
+            .unwrap();
+        for i in 4889..=4898 {
+            adapter
+                .create(
+                    &format!("/log_gap/log-{i:010}"),
+                    format!("migrated-{i}").into_bytes(),
+                    CreateMode::Persistent,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        overwrite_parent_counters(&backend, "/log_gap", 0, 0).await;
+
+        let (res_gap, _) = adapter
+            .multi(
+                vec![
+                    KeeperOp::Create {
+                        path: "/log_gap/log-".into(),
+                        data: b"entry-4899".to_vec(),
+                        mode: CreateMode::PersistentSequential,
+                        acls: vec![Acl::world_anyone_all()],
+                    },
+                    KeeperOp::CreateIfNotExists {
+                        path: "/log_gap/log-".into(),
+                        data: b"entry-4900".to_vec(),
+                        mode: CreateMode::PersistentSequential,
+                        acls: vec![Acl::world_anyone_all()],
+                    },
+                ],
+                None,
+            )
+            .await
+            .expect("multi sequential create on gapped migrated parent must jump past max");
+        match &res_gap[0] {
+            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/log_gap/log-0000004899"),
+            other => panic!("unexpected op 0 result: {other:?}"),
+        }
+        match &res_gap[1] {
+            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/log_gap/log-0000004900"),
+            other => panic!("unexpected op 1 result: {other:?}"),
+        }
+
+        // Case 3: Lagging next_seq that collides directly mid-stream (live wedged state:
+        // next_seq == 4889 while log-0000004889..log-0000004900 already exist).
+        overwrite_parent_counters(&backend, "/log_gap", 9798, 4889).await;
+        let (res_wedge, _) = adapter
+            .multi(
+                vec![KeeperOp::Create {
+                    path: "/log_gap/log-".into(),
+                    data: b"entry-4901".to_vec(),
+                    mode: CreateMode::PersistentSequential,
+                    acls: vec![Acl::world_anyone_all()],
+                }],
+                None,
+            )
+            .await
+            .expect("lagging next_seq collision must self-heal past max existing child");
+        match &res_wedge[0] {
+            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/log_gap/log-0000004901"),
+            other => panic!("unexpected op 0 result: {other:?}"),
+        }
+        // Verify pre-existing log-0000004889 data was NOT overwritten.
+        let (orig_data, _, _, _) = adapter.get("/log_gap/log-0000004889", false).await.unwrap();
+        assert_eq!(orig_data, b"migrated-4889");
+
+        backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_sequential_creates_in_multi_never_collide() {
+        let (_dir, backend, adapter) = open_test_adapter().await;
+        adapter
+            .create("/concurrent", Vec::new(), CreateMode::Persistent, None)
+            .await
+            .unwrap();
+        for i in 0..3 {
+            adapter
+                .create(
+                    &format!("/concurrent/log-{i:010}"),
+                    b"pre".to_vec(),
+                    CreateMode::Persistent,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        overwrite_parent_counters(&backend, "/concurrent", 0, 0).await;
+
+        let mut handles = Vec::new();
+        for worker in 0..8usize {
+            let ad = Arc::clone(&adapter);
+            handles.push(tokio::spawn(async move {
+                let (res, _) = ad
+                    .multi(
+                        vec![
+                            KeeperOp::Create {
+                                path: "/concurrent/log-".into(),
+                                data: format!("w{worker}-a").into_bytes(),
+                                mode: CreateMode::PersistentSequential,
+                                acls: vec![Acl::world_anyone_all()],
+                            },
+                            KeeperOp::Create {
+                                path: "/concurrent/log-".into(),
+                                data: format!("w{worker}-b").into_bytes(),
+                                mode: CreateMode::PersistentSequential,
+                                acls: vec![Acl::world_anyone_all()],
+                            },
+                        ],
+                        None,
+                    )
+                    .await
+                    .expect("concurrent multi sequential create must succeed");
+                let mut paths = Vec::new();
+                for r in res {
+                    if let KeeperOpResult::Create { path, .. } = r {
+                        paths.push(path);
+                    }
+                }
+                paths
+            }));
+        }
+
+        let mut all_created = std::collections::BTreeSet::new();
+        for h in handles {
+            for p in h.await.unwrap() {
+                assert!(
+                    p.as_str() >= "/concurrent/log-0000000003",
+                    "created path {p} must be strictly past migrated log-0000000002"
+                );
+                assert!(all_created.insert(p.clone()), "duplicate sequential path {p}");
+            }
+        }
+        assert_eq!(all_created.len(), 16);
+
+        backend.stop().await;
     }
 }

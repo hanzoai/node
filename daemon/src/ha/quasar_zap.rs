@@ -535,6 +535,39 @@ pub fn decode_quasar_read_resp(raw: &[u8]) -> Option<QuasarReadResponse> {
     })
 }
 
+/// Byte offset of `[epoch:8][height:8][state_hash:32]` inside a correlated `0x3A`
+/// `QuasarReadResponse` frame where `ok == true` and `err == ""`.
+/// Layout: `[corr_id:4][flag:4][ZAP hdr:16][root_rel:4][payload_len:4][ok:1][err_len:4]`.
+const READ_RESP_OK_STAMP_OFFSET: usize = ZAP_CORRELATED_HDR_SIZE + ZAP_HEADER_SIZE + 8 + 1 + 4;
+
+/// Builds a correlated `0x3A` `ok=true` `QuasarReadResponse` frame with placeholder
+/// `(epoch=0, height=0, state_hash=[0; 32])` BEFORE acquiring `QuasarChainTracker`'s
+/// mutex so multi-megabyte responses (e.g. listing 10k+ parts) never copy bytes under
+/// the lock. Call [`patch_read_resp_stamp`] under the tracker lock right before send.
+fn build_ok_read_resp_frame(corr_id: u32, data: Vec<u8>) -> Vec<u8> {
+    let placeholder = QuasarReadResponse {
+        ok: true,
+        err: String::new(),
+        epoch: 0,
+        height: 0,
+        state_hash: [0u8; 32],
+        data,
+    };
+    let rzap = encode_zap_raw(
+        ZAP_OP_CLIENT_READ_LINEARIZABLE,
+        &encode_quasar_read_resp(&placeholder),
+    );
+    wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &rzap)
+}
+
+fn patch_read_resp_stamp(frame: &mut [u8], epoch: u64, height: u64, state_hash: &[u8; 32]) {
+    let off = READ_RESP_OK_STAMP_OFFSET;
+    debug_assert!(frame.len() >= off + 48);
+    frame[off..off + 8].copy_from_slice(&epoch.to_be_bytes());
+    frame[off + 8..off + 16].copy_from_slice(&height.to_be_bytes());
+    frame[off + 16..off + 48].copy_from_slice(state_hash);
+}
+
 pub fn encode_quasar_finalized_ack(ack: &QuasarFinalizedAck) -> Vec<u8> {
     let mut dst = Vec::with_capacity(24 + ack.err.len());
     dst.push(u8::from(ack.ok));
@@ -1424,23 +1457,17 @@ impl QuasarChainTracker {
         }
     }
 
-    /// Advances monotonic `(epoch, height, state_hash)` for a committed batch and signs
-    /// a `QuasarCert` when requested.
-    fn record_commit(
+    fn record_commit_locked(
         &self,
+        st: &mut ChainStateInner,
         backend_term: u64,
         committed_zxid: i64,
         payloads: &[Vec<u8>],
         want_cert: bool,
     ) -> (u64, u64, [u8; 32], Option<QuasarCert>) {
-        let mut st = self.inner.lock().unwrap();
         let epoch = backend_term.max(1).max(st.epoch);
         let candidate_h = (committed_zxid.max(0) as u64).max(1);
-        let height = if epoch > st.epoch {
-            candidate_h.max(st.height + 1)
-        } else {
-            candidate_h.max(st.height + 1)
-        };
+        let height = candidate_h.max(st.height + 1);
         let prev_hash = st.state_hash;
         let value_hash = Self::compute_value_hash(self.chain_id, epoch, height, payloads);
         let state_hash = Self::compute_state_hash(&prev_hash, &value_hash, epoch, height);
@@ -1465,18 +1492,18 @@ impl QuasarChainTracker {
         (epoch, height, state_hash, cert)
     }
 
-    /// Returns a monotonic `(epoch, height, state_hash)` snapshot for a linearizable read
-    /// or watch push at `zxid`, guaranteeing identical `(epoch, height)` always maps to the
-    /// exact same non-zero `state_hash`.
-    fn snapshot_at(&self, backend_term: u64, zxid: i64) -> (u64, u64, [u8; 32]) {
-        let mut st = self.inner.lock().unwrap();
+    fn snapshot_at_locked(
+        &self,
+        st: &mut ChainStateInner,
+        backend_term: u64,
+        zxid: i64,
+    ) -> (u64, u64, [u8; 32]) {
         let epoch = backend_term.max(1).max(st.epoch);
         let obs_h = zxid.max(0) as u64;
         if epoch == st.epoch && obs_h <= st.height {
             if st.height > 0 {
                 return (st.epoch, st.height, st.state_hash);
             }
-            // Initialize deterministic non-zero genesis hash if obs_h == 0.
             return (st.epoch, 0, st.state_hash);
         }
         let height = obs_h.max(st.height);
@@ -1497,6 +1524,116 @@ impl QuasarChainTracker {
             }
         }
         (epoch, height, state_hash)
+    }
+
+    #[cfg(test)]
+    fn record_commit(
+        &self,
+        backend_term: u64,
+        committed_zxid: i64,
+        payloads: &[Vec<u8>],
+        want_cert: bool,
+    ) -> (u64, u64, [u8; 32], Option<QuasarCert>) {
+        let mut st = self.inner.lock().unwrap();
+        self.record_commit_locked(&mut st, backend_term, committed_zxid, payloads, want_cert)
+    }
+
+    /// Returns a monotonic `(epoch, height, state_hash)` snapshot for initialization.
+    fn snapshot_at(&self, backend_term: u64, zxid: i64) -> (u64, u64, [u8; 32]) {
+        let mut st = self.inner.lock().unwrap();
+        self.snapshot_at_locked(&mut st, backend_term, zxid)
+    }
+
+    /// Atomically stamps a pre-built `0x3A` `QuasarReadResponse` frame with the current
+    /// monotonic `(epoch, height, state_hash)` and enqueues it onto `out_tx` while holding
+    /// the tracker lock, so concurrent `0x3C WatchEvent` broadcasts from other connections,
+    /// the session reaper, or the cross-node watch bridge can NEVER overtake the read reply
+    /// on the wire and trigger `ZDATAINCONSISTENCY` (`height < prev_h`).
+    fn snapshot_and_send_read(
+        &self,
+        backend_term: u64,
+        zxid: i64,
+        mut frame: Vec<u8>,
+        out_tx: &mpsc::UnboundedSender<Vec<u8>>,
+    ) {
+        let mut st = self.inner.lock().unwrap();
+        let (epoch, height, state_hash) = self.snapshot_at_locked(&mut st, backend_term, zxid);
+        patch_read_resp_stamp(&mut frame, epoch, height, &state_hash);
+        let _ = out_tx.send(frame);
+    }
+
+    /// Atomically advances `(epoch, height, state_hash)` for a committed `0x39 ApplyBatch`,
+    /// enqueues the `0x3D ApplyReply` on `out_tx`, and broadcasts all `0x3C WatchEvent`s
+    /// under the same tracker lock so every connection receives strictly non-decreasing
+    /// `(epoch, height)` frames in wire order.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_and_dispatch(
+        &self,
+        backend_term: u64,
+        committed_zxid: i64,
+        payloads: &[Vec<u8>],
+        want_cert: bool,
+        req_id: u64,
+        results: Vec<QuasarResult>,
+        out_tx: &mpsc::UnboundedSender<Vec<u8>>,
+        watch_payloads: Vec<Vec<u8>>,
+        watch_subs: &Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    ) {
+        let mut st = self.inner.lock().unwrap();
+        let (epoch, height, state_hash, cert) =
+            self.record_commit_locked(&mut st, backend_term, committed_zxid, payloads, want_cert);
+        let reply = QuasarApplyResponse {
+            req_id,
+            ok: true,
+            err: String::new(),
+            epoch,
+            height,
+            state_hash,
+            results,
+            cert,
+        };
+        let reply_zap = encode_zap_raw(
+            ZAP_OP_CLIENT_APPLY_REPLY,
+            &encode_quasar_apply_resp(&reply),
+        );
+        let _ = out_tx.send(reply_zap);
+        for wp in watch_payloads {
+            broadcast_watch_event(watch_subs, epoch, height, state_hash, wp);
+        }
+    }
+
+    /// Atomically advances `(epoch, height, state_hash)` and broadcasts a `0x3C WatchEvent`
+    /// (used by the background session reaper for expired ephemeral deletions).
+    fn commit_and_broadcast_watch(
+        &self,
+        backend_term: u64,
+        committed_zxid: i64,
+        payload: Vec<u8>,
+        watch_subs: &Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    ) {
+        let mut st = self.inner.lock().unwrap();
+        let (ep, h, sh, _) = self.record_commit_locked(
+            &mut st,
+            backend_term,
+            committed_zxid,
+            std::slice::from_ref(&payload),
+            false,
+        );
+        broadcast_watch_event(watch_subs, ep, h, sh, payload);
+    }
+
+    /// Atomically snapshots `(epoch, height, state_hash)` and broadcasts a `0x3C WatchEvent`
+    /// (used by the cross-node finalized watch bridge).
+    fn snapshot_and_broadcast_watch(
+        &self,
+        backend_term: u64,
+        zxid: i64,
+        payload: Vec<u8>,
+        watch_subs: &Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    ) {
+        let mut st = self.inner.lock().unwrap();
+        let (ep, h, sh) = self.snapshot_at_locked(&mut st, backend_term, zxid);
+        broadcast_watch_event(watch_subs, ep, h, sh, payload);
     }
 
     fn last_height(&self) -> u64 {
@@ -1693,13 +1830,12 @@ impl QuasarZapServer {
                         record_local_zxid(&reaper_emitted, zxid);
                         for path in deleted_paths {
                             let payload = encode_synthetic_mutation_json(OP_REMOVE, &path);
-                            let (ep, h, sh, _) = reaper_chain.record_commit(
+                            reaper_chain.commit_and_broadcast_watch(
                                 term,
                                 zxid,
-                                std::slice::from_ref(&payload),
-                                false,
+                                payload,
+                                &reaper_subs,
                             );
-                            broadcast_watch_event(&reaper_subs, ep, h, sh, payload);
                         }
                     }
                 }
@@ -1739,8 +1875,7 @@ impl QuasarZapServer {
                 };
                 let payload = encode_synthetic_mutation_json(op, &ev.path);
                 let term = bridge_adapter.backend_status().term;
-                let (ep, h, sh) = bridge_chain.snapshot_at(term, ev.zxid);
-                broadcast_watch_event(&bridge_subs, ep, h, sh, payload);
+                bridge_chain.snapshot_and_broadcast_watch(term, ev.zxid, payload, &bridge_subs);
             }
         });
 
@@ -2116,30 +2251,17 @@ async fn serve_connection<S>(
                             let _ = out_tx_c.send(reply_zap);
                         } else {
                             let term = adapter_c.backend_status().term;
-                            let (epoch, height, state_hash, cert) =
-                                chain_c.record_commit(term, last_zxid, &items, include_cert);
-
-                            // Send uncorrelated 0x3D ApplyReply first, then 0x3C WatchEvent pushes
-                            // at the exact same (epoch, height, state_hash).
-                            let reply = QuasarApplyResponse {
+                            chain_c.commit_and_dispatch(
+                                term,
+                                last_zxid,
+                                &items,
+                                include_cert,
                                 req_id,
-                                ok: true,
-                                err: String::new(),
-                                epoch,
-                                height,
-                                state_hash,
                                 results,
-                                cert,
-                            };
-                            let reply_zap = encode_zap_raw(
-                                ZAP_OP_CLIENT_APPLY_REPLY,
-                                &encode_quasar_apply_resp(&reply),
+                                &out_tx_c,
+                                watch_payloads,
+                                &subs_c,
                             );
-                            let _ = out_tx_c.send(reply_zap);
-
-                            for wp in watch_payloads {
-                                broadcast_watch_event(&subs_c, epoch, height, state_hash, wp);
-                            }
                         }
                         if saw_expired {
                             // Close connection cleanly so QuasarClient detects ZSESSIONEXPIRED
@@ -2157,37 +2279,35 @@ async fn serve_connection<S>(
                             maybe_heartbeat_session(&adapter_c, s, ttl_ms, &last_hb_c).await;
                         }
                         let mut saw_expired = false;
-                        let resp = match execute_read_query(&adapter_c, &payload, session_opt).await
-                        {
+                        match execute_read_query(&adapter_c, &payload, session_opt).await {
                             Ok((data, zxid)) => {
                                 if resp_bytes_is_session_expired(&data) {
                                     saw_expired = true;
                                 }
                                 let term = adapter_c.backend_status().term;
-                                let (epoch, height, state_hash) = chain_c.snapshot_at(term, zxid);
-                                QuasarReadResponse {
-                                    ok: true,
-                                    err: String::new(),
-                                    epoch,
-                                    height,
-                                    state_hash,
-                                    data,
-                                }
+                                let frame = build_ok_read_resp_frame(corr_id, data);
+                                chain_c.snapshot_and_send_read(term, zxid, frame, &out_tx_c);
                             }
-                            Err(err) => QuasarReadResponse {
-                                ok: false,
-                                err,
-                                epoch: 0,
-                                height: 0,
-                                state_hash: [0u8; 32],
-                                data: Vec::new(),
-                            },
-                        };
-                        let rzap = encode_zap_raw(
-                            ZAP_OP_CLIENT_READ_LINEARIZABLE,
-                            &encode_quasar_read_resp(&resp),
-                        );
-                        let _ = out_tx_c.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &rzap));
+                            Err(err) => {
+                                let resp = QuasarReadResponse {
+                                    ok: false,
+                                    err,
+                                    epoch: 0,
+                                    height: 0,
+                                    state_hash: [0u8; 32],
+                                    data: Vec::new(),
+                                };
+                                let rzap = encode_zap_raw(
+                                    ZAP_OP_CLIENT_READ_LINEARIZABLE,
+                                    &encode_quasar_read_resp(&resp),
+                                );
+                                let _ = out_tx_c.send(wrap_zap_correlated(
+                                    corr_id,
+                                    ZAP_REQ_FLAG_RESP,
+                                    &rzap,
+                                ));
+                            }
+                        }
                         if saw_expired {
                             sess_dead_c.store(true, Ordering::Release);
                             dead_notify_c.notify_waiters();
@@ -3873,7 +3993,7 @@ pub(crate) mod tests {
             "cli-ephem",
         )
         .await;
-        assert!(c3.create_session(9009, 150).await.ok);
+        assert!(c3.create_session(9009, 400).await.ok);
         let ephem_mut = serde_json::json!({
             "kind": 1,
             "session_id": 9009,
@@ -4310,6 +4430,164 @@ pub(crate) mod tests {
             let got = String::from_utf8(B64.decode(kr.Data.unwrap()).unwrap()).unwrap();
             assert_eq!(&got, want);
         }
+
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    // ── Test 9: In-place ReadResp stamp matches full encode byte-for-byte ──
+
+    #[test]
+    fn read_resp_in_place_stamp_matches_encode_byte_for_byte() {
+        let data = br#"{"Err":0,"Children":["part_1","part_2"]}"#.to_vec();
+        let epoch = 25740u64;
+        let height = 5814526u64;
+        let state_hash = [0xABu8; 32];
+
+        let mut patched = build_ok_read_resp_frame(42, data.clone());
+        patch_read_resp_stamp(&mut patched, epoch, height, &state_hash);
+
+        let expected_resp = QuasarReadResponse {
+            ok: true,
+            err: String::new(),
+            epoch,
+            height,
+            state_hash,
+            data,
+        };
+        let expected = wrap_zap_correlated(
+            42,
+            ZAP_REQ_FLAG_RESP,
+            &encode_zap_raw(
+                ZAP_OP_CLIENT_READ_LINEARIZABLE,
+                &encode_quasar_read_resp(&expected_resp),
+            ),
+        );
+        assert_eq!(patched, expected);
+
+        let (cid, flag, inner) = unwrap_zap_correlated(&patched).unwrap();
+        assert_eq!(cid, 42);
+        assert_eq!(flag, ZAP_REQ_FLAG_RESP);
+        let (op, raw) = decode_zap_raw(inner).unwrap();
+        assert_eq!(op, ZAP_OP_CLIENT_READ_LINEARIZABLE);
+        let decoded = decode_quasar_read_resp(&raw).unwrap();
+        assert!(decoded.ok);
+        assert_eq!(decoded.epoch, epoch);
+        assert_eq!(decoded.height, height);
+        assert_eq!(decoded.state_hash, state_hash);
+    }
+
+    // ── Test 10: Concurrent heavy reads + cross-connection WatchEvent broadcasts
+    //    MUST preserve strict monotonic (epoch, height, StateHash) on the wire
+    //    (regression test for ZDATAINCONSISTENCY / -3 on large `parts` listings) ──
+
+    #[tokio::test]
+    async fn concurrent_reads_and_watch_broadcasts_preserve_monotonic_height() {
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-monotonic".into(),
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+        let addr = handle.listen_addr;
+
+        // Seed a large directory (/parts with 250 children carrying data) so 0x3A
+        // ReadLinearizable produces multi-KB payloads while concurrent writers
+        // broadcast 0x3C WatchEvents to the same reader socket.
+        let adapter = handle.adapter();
+        adapter
+            .create("/parts", Vec::new(), CreateMode::Persistent, None)
+            .await
+            .unwrap();
+        for chunk_start in (0..250).step_by(50) {
+            let mut ops = Vec::with_capacity(50);
+            for i in chunk_start..(chunk_start + 50) {
+                ops.push(KeeperOp::Create {
+                    path: format!("/parts/all_{i:06}_{i:06}_0"),
+                    data: vec![b'p'; 256],
+                    mode: CreateMode::Persistent,
+                    acls: vec![Acl::world_anyone_all()],
+                });
+            }
+            adapter.multi(ops, None).await.unwrap();
+        }
+        adapter
+            .create("/writes", Vec::new(), CreateMode::Persistent, None)
+            .await
+            .unwrap();
+
+        let mut reader = TestQuasarClient::handshake(
+            TcpStream::connect(addr).await.unwrap(),
+            "datastore-reader",
+        )
+        .await;
+        assert!(reader.create_session(7001, 30_000).await.ok);
+        assert!(reader.subscribe_watches().await.ok);
+
+        // Spawn 3 concurrent writer connections continuously committing mutations that
+        // advance (epoch, height) and broadcast 0x3C WatchEvents to `reader`.
+        let stop_writers = Arc::new(AtomicBool::new(false));
+        let mut writer_tasks = Vec::new();
+        for w in 0..3usize {
+            let stop_c = Arc::clone(&stop_writers);
+            writer_tasks.push(tokio::spawn(async move {
+                let mut cli = TestQuasarClient::handshake(
+                    TcpStream::connect(addr).await.unwrap(),
+                    &format!("datastore-writer-{w}"),
+                )
+                .await;
+                let sid = 7100 + w as i64;
+                assert!(cli.create_session(sid, 30_000).await.ok);
+                let mut seq = 0u32;
+                while !stop_c.load(Ordering::Acquire) && seq < 40 {
+                    let mut_json = serde_json::json!({
+                        "kind": 1,
+                        "session_id": sid,
+                        "request": {
+                            "op": OP_CREATE,
+                            "xid": (seq + 1) as i64,
+                            "path": "/writes/log-",
+                            "flags": 2,
+                            "data": B64.encode(format!("w{w}-{seq}").as_bytes()),
+                        }
+                    })
+                    .to_string()
+                    .into_bytes();
+                    let aresp = cli.apply_batch(vec![mut_json], true).await;
+                    assert!(aresp.ok, "apply failed: {}", aresp.err);
+                    let kr: WireKeeperResp =
+                        serde_json::from_slice(&aresp.results[0].data).unwrap();
+                    assert_eq!(kr.Err, ZOK, "sequential write failed: {}", kr.Err);
+                    seq += 1;
+                }
+            }));
+        }
+
+        // Concurrently execute 40 heavy OP_FILTERED_LIST_WITH_STATS_AND_DATA reads on /parts.
+        // TestQuasarClient::read_query & read_next_frame_dispatch enforce verify_monotonic() on
+        // EVERY 0x3A ReadResp, 0x3D ApplyReply, and 0x3C WatchEvent — ANY height regression
+        // or StateHash equivocation panics immediately!
+        for _ in 0..40 {
+            let (_rresp, kr) = reader
+                .read_query(serde_json::json!({
+                    "op": OP_FILTERED_LIST_WITH_STATS_AND_DATA,
+                    "path": "/parts",
+                    "list_filter": 0,
+                    "with_stat": true,
+                    "with_data": true,
+                }))
+                .await;
+            assert_eq!(kr.Err, ZOK);
+            assert_eq!(kr.Children.len(), 250);
+        }
+
+        stop_writers.store(true, Ordering::Release);
+        for wt in writer_tasks {
+            wt.await.unwrap();
+        }
+        assert!(
+            !reader.buffered_events.is_empty(),
+            "reader must have received concurrent 0x3C WatchEvent broadcasts during reads"
+        );
 
         handle.stop().await;
         backend.stop().await;
