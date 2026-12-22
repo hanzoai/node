@@ -2011,6 +2011,160 @@ async fn serve_connection<S>(
     let conn_session_id = Arc::new(AtomicU64::new(0));
     let conn_session_ttl_ms = Arc::new(AtomicU64::new(30_000));
 
+    // Per-connection FIFO worker: ZooKeeper / ClickHouse Keeper strictly requires
+    // pipelined requests on one session/connection (e.g. parent->child creates and
+    // write-then-read) to execute in exact arrival order. Spawning a task per frame
+    // violates FIFO under Tokio's LIFO scheduling slot. Immediate 0x39 correlated
+    // ACKs still fire in the read loop below so TCP pipelining stays non-blocking,
+    // while cross-connection concurrency remains full.
+    enum ConnWork {
+        ApplyBatch {
+            req_id: u64,
+            include_cert: bool,
+            items: Vec<Vec<u8>>,
+        },
+        ReadLinearizable {
+            corr_id: u32,
+            payload: Vec<u8>,
+        },
+    }
+
+    let (work_tx, mut work_rx) = mpsc::unbounded_channel::<ConnWork>();
+    let worker_task = {
+        let adapter_c = Arc::clone(&adapter);
+        let chain_c = Arc::clone(&chain);
+        let subs_c = Arc::clone(&watch_subs);
+        let emitted_c = Arc::clone(&local_emitted_zxids);
+        let gate_c = Arc::clone(&apply_gate);
+        let out_tx_c = out_tx.clone();
+        let sess_c = Arc::clone(&conn_session_id);
+        let sess_ttl_c = Arc::clone(&conn_session_ttl_ms);
+
+        tokio::spawn(async move {
+            while let Some(work) = work_rx.recv().await {
+                match work {
+                    ConnWork::ApplyBatch {
+                        req_id,
+                        include_cert,
+                        items,
+                    } => {
+                        // Serialize batch commit + monotonic (epoch, height, StateHash) emission so
+                        // pipelined replies across connections NEVER regress in height.
+                        let _guard = gate_c.lock().await;
+                        let mut results = Vec::with_capacity(items.len());
+                        let mut watch_payloads = Vec::<Vec<u8>>::new();
+                        let mut last_zxid = adapter_c.last_committed_index();
+                        let mut batch_err: Option<String> = None;
+
+                        for raw_item in &items {
+                            match execute_mutation(
+                                &adapter_c,
+                                raw_item,
+                                &sess_c,
+                                &sess_ttl_c,
+                                &mut watch_payloads,
+                            )
+                            .await
+                            {
+                                Ok((resp_bytes, zxid)) => {
+                                    last_zxid = last_zxid.max(zxid);
+                                    record_local_zxid(&emitted_c, zxid);
+                                    results.push(QuasarResult {
+                                        data: resp_bytes,
+                                        err: String::new(),
+                                    });
+                                }
+                                Err(e) => {
+                                    batch_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(err) = batch_err {
+                            // Items before the failure are already committed. The
+                            // reply carries their results and says so; a bare
+                            // failure would read as "nothing applied".
+                            let reply = QuasarApplyResponse {
+                                req_id,
+                                ok: false,
+                                err: batch_failure(results.len(), items.len(), &err),
+                                epoch: 0,
+                                height: 0,
+                                state_hash: [0u8; 32],
+                                results,
+                                cert: None,
+                            };
+                            let reply_zap = encode_zap_raw(
+                                ZAP_OP_CLIENT_APPLY_REPLY,
+                                &encode_quasar_apply_resp(&reply),
+                            );
+                            let _ = out_tx_c.send(reply_zap);
+                        } else {
+                            let term = adapter_c.backend_status().term;
+                            let (epoch, height, state_hash, cert) =
+                                chain_c.record_commit(term, last_zxid, &items, include_cert);
+
+                            // Send uncorrelated 0x3D ApplyReply first, then 0x3C WatchEvent pushes
+                            // at the exact same (epoch, height, state_hash).
+                            let reply = QuasarApplyResponse {
+                                req_id,
+                                ok: true,
+                                err: String::new(),
+                                epoch,
+                                height,
+                                state_hash,
+                                results,
+                                cert,
+                            };
+                            let reply_zap = encode_zap_raw(
+                                ZAP_OP_CLIENT_APPLY_REPLY,
+                                &encode_quasar_apply_resp(&reply),
+                            );
+                            let _ = out_tx_c.send(reply_zap);
+
+                            for wp in watch_payloads {
+                                broadcast_watch_event(&subs_c, epoch, height, state_hash, wp);
+                            }
+                        }
+                    }
+                    ConnWork::ReadLinearizable { corr_id, payload } => {
+                        let sid = sess_c.load(Ordering::Acquire) as i64;
+                        let session_opt = if sid > 0 { Some(sid) } else { None };
+                        let resp = match execute_read_query(&adapter_c, &payload, session_opt).await
+                        {
+                            Ok((data, zxid)) => {
+                                let term = adapter_c.backend_status().term;
+                                let (epoch, height, state_hash) = chain_c.snapshot_at(term, zxid);
+                                QuasarReadResponse {
+                                    ok: true,
+                                    err: String::new(),
+                                    epoch,
+                                    height,
+                                    state_hash,
+                                    data,
+                                }
+                            }
+                            Err(err) => QuasarReadResponse {
+                                ok: false,
+                                err,
+                                epoch: 0,
+                                height: 0,
+                                state_hash: [0u8; 32],
+                                data: Vec::new(),
+                            },
+                        };
+                        let rzap = encode_zap_raw(
+                            ZAP_OP_CLIENT_READ_LINEARIZABLE,
+                            &encode_quasar_read_resp(&resp),
+                        );
+                        let _ = out_tx_c.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &rzap));
+                    }
+                }
+            }
+        })
+    };
+
     // 3. Main frame dispatch loop.
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -2046,7 +2200,8 @@ async fn serve_connection<S>(
                 };
 
                 // Immediate correlated ACK on 0x39 so subsequent pipelined writes enter
-                // without head-of-line blocking!
+                // without head-of-line blocking, while the per-connection FIFO worker
+                // preserves strict ZooKeeper arrival ordering.
                 let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
                     ok: true,
                     height: chain.last_height(),
@@ -2055,135 +2210,14 @@ async fn serve_connection<S>(
                 let ack_zap = encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &ack);
                 let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &ack_zap));
 
-                let adapter_c = Arc::clone(&adapter);
-                let chain_c = Arc::clone(&chain);
-                let subs_c = Arc::clone(&watch_subs);
-                let emitted_c = Arc::clone(&local_emitted_zxids);
-                let gate_c = Arc::clone(&apply_gate);
-                let out_tx_c = out_tx.clone();
-                let sess_c = Arc::clone(&conn_session_id);
-                let sess_ttl_c = Arc::clone(&conn_session_ttl_ms);
-
-                tokio::spawn(async move {
-                    // Serialize batch commit + monotonic (epoch, height, StateHash) emission so
-                    // pipelined replies on the same connection NEVER regress in height.
-                    let _guard = gate_c.lock().await;
-                    let mut results = Vec::with_capacity(items.len());
-                    let mut watch_payloads = Vec::<Vec<u8>>::new();
-                    let mut last_zxid = adapter_c.last_committed_index();
-                    let mut batch_err: Option<String> = None;
-
-                    for raw_item in &items {
-                        match execute_mutation(
-                            &adapter_c,
-                            raw_item,
-                            &sess_c,
-                            &sess_ttl_c,
-                            &mut watch_payloads,
-                        )
-                        .await
-                        {
-                            Ok((resp_bytes, zxid)) => {
-                                last_zxid = last_zxid.max(zxid);
-                                record_local_zxid(&emitted_c, zxid);
-                                results.push(QuasarResult {
-                                    data: resp_bytes,
-                                    err: String::new(),
-                                });
-                            }
-                            Err(e) => {
-                                batch_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-
-                    let reply = if let Some(err) = batch_err {
-                        // Items before the failure are already committed. The
-                        // reply carries their results and says so; a bare
-                        // failure would read as "nothing applied".
-                        QuasarApplyResponse {
-                            req_id,
-                            ok: false,
-                            err: batch_failure(results.len(), items.len(), &err),
-                            epoch: 0,
-                            height: 0,
-                            state_hash: [0u8; 32],
-                            results,
-                            cert: None,
-                        }
-                    } else {
-                        let term = adapter_c.backend_status().term;
-                        let (epoch, height, state_hash, cert) =
-                            chain_c.record_commit(term, last_zxid, &items, include_cert);
-
-                        // Send uncorrelated 0x3D ApplyReply first, then 0x3C WatchEvent pushes
-                        // at the exact same (epoch, height, state_hash).
-                        let reply = QuasarApplyResponse {
-                            req_id,
-                            ok: true,
-                            err: String::new(),
-                            epoch,
-                            height,
-                            state_hash,
-                            results,
-                            cert,
-                        };
-                        let reply_zap = encode_zap_raw(
-                            ZAP_OP_CLIENT_APPLY_REPLY,
-                            &encode_quasar_apply_resp(&reply),
-                        );
-                        let _ = out_tx_c.send(reply_zap);
-
-                        for wp in watch_payloads {
-                            broadcast_watch_event(&subs_c, epoch, height, state_hash, wp);
-                        }
-                        return;
-                    };
-
-                    let reply_zap = encode_zap_raw(
-                        ZAP_OP_CLIENT_APPLY_REPLY,
-                        &encode_quasar_apply_resp(&reply),
-                    );
-                    let _ = out_tx_c.send(reply_zap);
+                let _ = work_tx.send(ConnWork::ApplyBatch {
+                    req_id,
+                    include_cert,
+                    items,
                 });
             }
             ZAP_OP_CLIENT_READ_LINEARIZABLE => {
-                let adapter_c = Arc::clone(&adapter);
-                let chain_c = Arc::clone(&chain);
-                let out_tx_c = out_tx.clone();
-                let sid = conn_session_id.load(Ordering::Acquire) as i64;
-                let session_opt = if sid > 0 { Some(sid) } else { None };
-
-                tokio::spawn(async move {
-                    let resp = match execute_read_query(&adapter_c, &payload, session_opt).await {
-                        Ok((data, zxid)) => {
-                            let term = adapter_c.backend_status().term;
-                            let (epoch, height, state_hash) = chain_c.snapshot_at(term, zxid);
-                            QuasarReadResponse {
-                                ok: true,
-                                err: String::new(),
-                                epoch,
-                                height,
-                                state_hash,
-                                data,
-                            }
-                        }
-                        Err(err) => QuasarReadResponse {
-                            ok: false,
-                            err,
-                            epoch: 0,
-                            height: 0,
-                            state_hash: [0u8; 32],
-                            data: Vec::new(),
-                        },
-                    };
-                    let rzap = encode_zap_raw(
-                        ZAP_OP_CLIENT_READ_LINEARIZABLE,
-                        &encode_quasar_read_resp(&resp),
-                    );
-                    let _ = out_tx_c.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &rzap));
-                });
+                let _ = work_tx.send(ConnWork::ReadLinearizable { corr_id, payload });
             }
             ZAP_OP_CLIENT_WATCH_SUBSCRIBE => {
                 let subscribe = payload.first().is_some_and(|&b| b != 0);
@@ -2215,6 +2249,8 @@ async fn serve_connection<S>(
         }
     }
 
+    drop(work_tx);
+    let _ = worker_task.await;
     drop(out_tx);
     let _ = writer_task.await;
 }
@@ -4040,5 +4076,166 @@ pub(crate) mod tests {
         for b in backends {
             b.stop().await;
         }
+    }
+
+    // ── Test 7: Strict Per-Connection FIFO for Pipelined Parent->Child Writes & Read-Your-Own-Writes ──
+
+    #[tokio::test]
+    async fn pipelined_fifo_parent_child_and_read_your_own_writes() {
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-fifo".into(),
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+
+        let mut cli = TestQuasarClient::handshake(
+            TcpStream::connect(handle.listen_addr).await.unwrap(),
+            "ds-fifo-client",
+        )
+        .await;
+        assert!(cli.create_session(9090, 30_000).await.ok);
+
+        // Fire 20 rounds of dependent parent -> child -> grandchild 0x39 ApplyBatch
+        // writes interleaved with 0x3A ReadLinearizable GETs on ONE socket without
+        // waiting for intermediate replies (mirrors ClickHouse ReplicatedMergeTree
+        // asyncTryCreateNoThrow("/lightweight_updates") + ("/lightweight_updates/in_progress")).
+        let rounds = 20usize;
+        let mut expected_writes: Vec<(u32, u64, String)> = Vec::new();
+        let mut expected_reads: Vec<(u32, String)> = Vec::new();
+
+        for i in 0..rounds {
+            let p1 = format!("/fifo-{i:02}");
+            let p2 = format!("{p1}/lightweight_updates");
+            let p3 = format!("{p2}/in_progress");
+            let v1 = format!("v1-{i}");
+            let v2 = format!("v2-{i}");
+
+            for (op, path, data, version) in [
+                (OP_CREATE, p1.clone(), String::new(), 0i32),
+                (OP_CREATE, p2.clone(), String::new(), 0i32),
+                (OP_CREATE, p3.clone(), v1.clone(), 0i32),
+            ] {
+                let req_id = cli.next_req;
+                cli.next_req += 1;
+                let cid = cli.next_corr;
+                cli.next_corr += 1;
+                let mut_json = serde_json::json!({
+                    "kind": 1,
+                    "session_id": 9090,
+                    "request": {
+                        "op": op,
+                        "xid": req_id as i64,
+                        "path": path,
+                        "data": B64.encode(data.as_bytes()),
+                        "version": version,
+                    }
+                })
+                .to_string()
+                .into_bytes();
+                let raw_req = encode_quasar_apply_req(req_id, false, &[mut_json]);
+                let frame = wrap_zap_correlated(
+                    cid,
+                    ZAP_REQ_FLAG_REQ,
+                    &encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &raw_req),
+                );
+                write_le_frame(&mut cli.stream, &frame).await.unwrap();
+                expected_writes.push((cid, req_id, path));
+            }
+
+            // Pipelined 0x3A ReadLinearizable immediately after creating p3 (must see v1!).
+            let rcid1 = cli.next_corr;
+            cli.next_corr += 1;
+            let q1 = serde_json::json!({"op": OP_GET, "path": p3})
+                .to_string()
+                .into_bytes();
+            let rframe1 = wrap_zap_correlated(
+                rcid1,
+                ZAP_REQ_FLAG_REQ,
+                &encode_zap_raw(ZAP_OP_CLIENT_READ_LINEARIZABLE, &q1),
+            );
+            write_le_frame(&mut cli.stream, &rframe1).await.unwrap();
+            expected_reads.push((rcid1, v1));
+
+            // Pipelined 0x39 SET p3 version=0 -> v2 (must observe version 0 created above!).
+            let sreq_id = cli.next_req;
+            cli.next_req += 1;
+            let scid = cli.next_corr;
+            cli.next_corr += 1;
+            let set_json = serde_json::json!({
+                "kind": 1,
+                "session_id": 9090,
+                "request": {
+                    "op": OP_SET,
+                    "xid": sreq_id as i64,
+                    "path": p3,
+                    "data": B64.encode(v2.as_bytes()),
+                    "version": 0,
+                }
+            })
+            .to_string()
+            .into_bytes();
+            let sraw = encode_quasar_apply_req(sreq_id, false, &[set_json]);
+            let sframe = wrap_zap_correlated(
+                scid,
+                ZAP_REQ_FLAG_REQ,
+                &encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &sraw),
+            );
+            write_le_frame(&mut cli.stream, &sframe).await.unwrap();
+            expected_writes.push((scid, sreq_id, format!("{p3} (SET)")));
+
+            // Pipelined 0x3A ReadLinearizable immediately after SET (must see v2!).
+            let rcid2 = cli.next_corr;
+            cli.next_corr += 1;
+            let q2 = serde_json::json!({"op": OP_GET, "path": p3})
+                .to_string()
+                .into_bytes();
+            let rframe2 = wrap_zap_correlated(
+                rcid2,
+                ZAP_REQ_FLAG_REQ,
+                &encode_zap_raw(ZAP_OP_CLIENT_READ_LINEARIZABLE, &q2),
+            );
+            write_le_frame(&mut cli.stream, &rframe2).await.unwrap();
+            expected_reads.push((rcid2, v2));
+        }
+
+        // Drain all correlated responses (80 0x39 ACKs + 40 0x3A reads) and all 80 0x3D ApplyReplies.
+        let total_corr = expected_writes.len() + expected_reads.len();
+        let mut corr_map: HashMap<u32, (u16, Vec<u8>)> = HashMap::with_capacity(total_corr);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while corr_map.len() < total_corr || cli.buffered_replies.len() < expected_writes.len()
+            {
+                if let Some((cid, op, payload)) = cli.read_next_frame_dispatch().await {
+                    corr_map.insert(cid, (op, payload));
+                }
+            }
+        })
+        .await
+        .expect("timed out draining pipelined FIFO responses");
+
+        // Verify ALL 80 pipelined writes succeeded in strict FIFO order (zero ZNONODE/ZBADVERSION).
+        for (cid, req_id, label) in &expected_writes {
+            let (op, ack_raw) = corr_map.get(cid).expect("missing 0x39 ACK");
+            assert_eq!(*op, ZAP_OP_CLIENT_APPLY_BATCH);
+            assert!(decode_quasar_finalized_ack(ack_raw).unwrap().ok);
+            let reply = cli.buffered_replies.remove(req_id).expect("missing 0x3D ApplyReply");
+            assert!(reply.ok, "write {label} reply failed: {}", reply.err);
+            let kr: WireKeeperResp = serde_json::from_slice(&reply.results[0].data).unwrap();
+            assert_eq!(kr.Err, ZOK, "write {label} returned zk err {}", kr.Err);
+        }
+
+        // Verify ALL 40 pipelined reads saw exact prior writes (read-your-own-writes FIFO).
+        for (rcid, want) in &expected_reads {
+            let (op, payload) = corr_map.get(rcid).expect("missing 0x3A ReadLinearizable response");
+            assert_eq!(*op, ZAP_OP_CLIENT_READ_LINEARIZABLE);
+            let rresp = decode_quasar_read_resp(payload).unwrap();
+            assert!(rresp.ok, "read failed: {}", rresp.err);
+            let kr: WireKeeperResp = serde_json::from_slice(&rresp.data).unwrap();
+            assert_eq!(kr.Err, ZOK, "read expected {want} got zk err {}", kr.Err);
+            let got = String::from_utf8(B64.decode(kr.Data.unwrap()).unwrap()).unwrap();
+            assert_eq!(&got, want);
+        }
+
+        handle.stop().await;
+        backend.stop().await;
     }
 }
