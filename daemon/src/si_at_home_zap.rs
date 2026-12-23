@@ -264,7 +264,8 @@ pub const fn model_tier_to_wire(v: ModelTier) -> u8 {
     match v {
         ModelTier::Zen7Nano => 0,
         ModelTier::Zen7Mini => 1,
-        ModelTier::Zen7_35bA3b | ModelTier::Zen8 => 2,
+        ModelTier::Zen7_35bA3b => 2,
+        ModelTier::Zen8 => 3,
     }
 }
 
@@ -273,6 +274,7 @@ pub const fn model_tier_from_wire(code: u8) -> Option<ModelTier> {
         0 => Some(ModelTier::Zen7Nano),
         1 => Some(ModelTier::Zen7Mini),
         2 => Some(ModelTier::Zen7_35bA3b),
+        3 => Some(ModelTier::Zen8),
         _ => None,
     }
 }
@@ -280,33 +282,29 @@ pub const fn model_tier_from_wire(code: u8) -> Option<ModelTier> {
 pub const fn idle_gpu_state_to_wire(v: IdleGpuState) -> u8 {
     match v {
         IdleGpuState::IdleMining => 0,
-        IdleGpuState::EvictingForGame | IdleGpuState::PausedForGame => 1,
-        IdleGpuState::Cooldown => 2,
-        IdleGpuState::PausedForBattery => 3,
-        IdleGpuState::ThermalThrottled => 4,
+        IdleGpuState::EvictingForGame => 1,
+        IdleGpuState::PausedForGame => 2,
+        IdleGpuState::Cooldown => 3,
+        IdleGpuState::PausedForBattery => 4,
+        IdleGpuState::ThermalThrottled => 5,
     }
 }
 
 pub const fn idle_gpu_state_from_wire(code: u8) -> Option<IdleGpuState> {
     match code {
         0 => Some(IdleGpuState::IdleMining),
-        1 => Some(IdleGpuState::PausedForGame),
-        2 => Some(IdleGpuState::Cooldown),
-        3 => Some(IdleGpuState::PausedForBattery),
-        4 => Some(IdleGpuState::ThermalThrottled),
+        1 => Some(IdleGpuState::EvictingForGame),
+        2 => Some(IdleGpuState::PausedForGame),
+        3 => Some(IdleGpuState::Cooldown),
+        4 => Some(IdleGpuState::PausedForBattery),
+        5 => Some(IdleGpuState::ThermalThrottled),
         _ => None,
     }
 }
 
-pub const fn guard_action_to_wire(action: GuardAction, resumed_from_non_mining: bool) -> u8 {
+pub const fn guard_action_to_wire(action: GuardAction, _resumed_from_non_mining: bool) -> u8 {
     match action {
-        GuardAction::AllowMining => {
-            if resumed_from_non_mining {
-                GUARD_ACTION_RESUME_MINING
-            } else {
-                GUARD_ACTION_CONTINUE_MINING
-            }
-        }
+        GuardAction::AllowMining => GUARD_ACTION_CONTINUE_MINING,
         GuardAction::EvictImmediately => GUARD_ACTION_PREEMPT_IMMEDIATE,
         GuardAction::HoldPaused => GUARD_ACTION_HOLD_PREEMPTED,
         GuardAction::WaitCooldown => GUARD_ACTION_HOLD_COOLDOWN,
@@ -1465,6 +1463,7 @@ mod tests {
             ModelTier::Zen7Nano,
             ModelTier::Zen7Mini,
             ModelTier::Zen7_35bA3b,
+            ModelTier::Zen8,
         ]
         .into_iter()
         .enumerate()
@@ -1472,11 +1471,11 @@ mod tests {
             assert_eq!(model_tier_to_wire(v), i as u8);
             assert_eq!(model_tier_from_wire(i as u8), Some(v));
         }
-        assert_eq!(model_tier_to_wire(ModelTier::Zen8), 2);
-        assert_eq!(model_tier_from_wire(3), None);
+        assert_eq!(model_tier_from_wire(4), None);
 
         for (i, v) in [
             IdleGpuState::IdleMining,
+            IdleGpuState::EvictingForGame,
             IdleGpuState::PausedForGame,
             IdleGpuState::Cooldown,
             IdleGpuState::PausedForBattery,
@@ -1488,8 +1487,7 @@ mod tests {
             assert_eq!(idle_gpu_state_to_wire(v), i as u8);
             assert_eq!(idle_gpu_state_from_wire(i as u8), Some(v));
         }
-        assert_eq!(idle_gpu_state_to_wire(IdleGpuState::EvictingForGame), 1);
-        assert_eq!(idle_gpu_state_from_wire(5), None);
+        assert_eq!(idle_gpu_state_from_wire(6), None);
 
         assert_eq!(guard_action_to_wire(GuardAction::AllowMining, false), 0);
         assert_eq!(guard_action_to_wire(GuardAction::EvictImmediately, false), 1);
@@ -1497,7 +1495,7 @@ mod tests {
         assert_eq!(guard_action_to_wire(GuardAction::WaitCooldown, false), 3);
         assert_eq!(guard_action_to_wire(GuardAction::PauseBattery, false), 4);
         assert_eq!(guard_action_to_wire(GuardAction::ThrottleThermal, false), 5);
-        assert_eq!(guard_action_to_wire(GuardAction::AllowMining, true), 6);
+        assert_eq!(guard_action_to_wire(GuardAction::AllowMining, true), 0);
         for code in 0..=6 {
             assert!(guard_action_from_wire(code).is_some());
         }
@@ -1873,12 +1871,12 @@ mod tests {
         let g2 = SiGuardStepResponse::decode(&pl).unwrap();
         assert_eq!(g2.status, STATUS_OK);
         assert_eq!(g2.action, GUARD_ACTION_HOLD_PREEMPTED);
-        assert_eq!(g2.guard_state, 1);
+        assert_eq!(g2.guard_state, 2);
         assert!(!g2.can_mine());
         assert!(g2.preemption_within_sla());
         assert_eq!(g2.last_preemption_ms, Some(280));
 
-        // Game exits -> cooldown -> resume mining (action = 6 = ResumeMining).
+        // Game exits -> cooldown (3) -> resume mining (action = 0 = AllowMining).
         let g3_req = SiGuardStepRequest {
             game_foreground: false,
             ac_power_connected: true,
@@ -1889,7 +1887,7 @@ mod tests {
         let (_, pl, _) = roundtrip(&mut stream, &g3_req.to_frame()).await;
         let g3 = SiGuardStepResponse::decode(&pl).unwrap();
         assert_eq!(g3.action, GUARD_ACTION_HOLD_COOLDOWN);
-        assert_eq!(g3.guard_state, 2);
+        assert_eq!(g3.guard_state, 3);
 
         let g4_req = SiGuardStepRequest {
             game_foreground: false,
@@ -1900,7 +1898,7 @@ mod tests {
         };
         let (_, pl, _) = roundtrip(&mut stream, &g4_req.to_frame()).await;
         let g4 = SiGuardStepResponse::decode(&pl).unwrap();
-        assert_eq!(g4.action, GUARD_ACTION_RESUME_MINING);
+        assert_eq!(g4.action, GUARD_ACTION_CONTINUE_MINING);
         assert_eq!(g4.guard_state, 0);
         assert!(g4.can_mine());
 
