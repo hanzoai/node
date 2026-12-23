@@ -64,6 +64,8 @@ fn slot(tag: &str) -> B256 {
 pub struct View {
     pub active: Active,
     pub params: Params,
+    /// The applied anchor's generation; zero before `applyAnchor`.
+    pub anchor_gen: u64,
     pub anchor_floor: u64,
     pub anchor_era: u64,
     pub anchor_replay: u64,
@@ -77,12 +79,10 @@ pub fn view(chain: &dyn Chain) -> Result<View, String> {
         (s.active(), s.params(epoch), anchor)
     })?;
     let [gen, floor, era, replay] = anchor;
-    if gen == 0 {
-        return Err("the chain holds no anchor".into());
-    }
     Ok(View {
         active: active.map_err(|e| e.to_string())?,
         params: params.ok_or("the chain holds no parameters")?,
+        anchor_gen: gen,
         anchor_floor: floor,
         anchor_era: era,
         anchor_replay: replay,

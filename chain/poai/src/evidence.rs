@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use lux_evm::poai::value;
+use lux_evm::poai::value::{self, AnchorAttestation};
 use serde::{Deserialize, Serialize};
 
 use crate::receipt::{self, Compute, Id, Usage};
@@ -15,7 +15,7 @@ use crate::receipt::{self, Compute, Id, Usage};
 /// that its evidence has arrived everywhere.
 pub const SETTLE: u64 = 3600;
 
-/// `<data>/poai.json`: the inputs no validator may take from a submitter. It
+/// `<data>/hanzo/<network>/poai.json`: the inputs no validator may take from a submitter. It
 /// must be identical on every validator, or they derive different payloads and
 /// reach no quorum.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,6 +28,11 @@ pub struct Policy {
     pub wei_per_micro_usd: u128,
     /// Receipt node id (hex) to the address its provider share is paid to.
     pub operators: HashMap<String, String>,
+    /// The one `AnchorAttestation` (124 bytes, hex) this validator signs. An
+    /// anchor accepts the genesis supply as replayed emission, so it is signed
+    /// only once the owner pins it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
 }
 
 /// A `Policy` decoded.
@@ -37,6 +42,7 @@ pub struct Trust {
     pub quorum: usize,
     pub rate: u128,
     pub operators: HashMap<Id, [u8; 20]>,
+    pub anchor: Option<AnchorAttestation>,
 }
 
 pub fn fixed<const N: usize>(s: &str) -> Result<[u8; N], String> {
@@ -71,7 +77,13 @@ impl Policy {
             }
             operators.insert(fixed(node)?, pay);
         }
+        let anchor = self
+            .anchor
+            .as_deref()
+            .map(|a| AnchorAttestation::unmarshal(&bytes(a)?).map_err(|e| e.to_string()))
+            .transpose()?;
         Ok(Trust {
+            anchor,
             issuers,
             quorum: self.quorum,
             rate: self.wei_per_micro_usd,

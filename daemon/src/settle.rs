@@ -1,20 +1,20 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Proof-of-AI in this node: the embedded validator's signer and settlement on
-//! Hanzo mainnet (`poai` crate), and the compute statement of each recorded
-//! engine run. It is on only where `<chain data>/poai.json` pins a policy.
+//! Proof-of-AI in this node: the embedded validator's signer and settlement
+//! (`poai` crate), and the compute statement of each recorded engine run. It is
+//! on for a Hanzo network only where `<chain data>/hanzo/<network>/poai.json`
+//! pins a policy.
 
 use crate::chain::EmbeddedMultiConfig;
 use serde_json::Value;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-/// Hanzo mainnet's chain id, the network receipts name, and its RPC alias.
-const CHAIN_ID: u32 = 36963;
-const ALIAS: &str = "hanzo";
+/// Each Hanzo network and its chain id, the network its receipts name.
+const NETWORKS: [(&str, u32); 2] = [("mainnet", 36963), ("testnet", 36962)];
 
-static VALIDATOR: OnceLock<Arc<poai::Validator>> = OnceLock::new();
+static VALIDATORS: OnceLock<Vec<Arc<poai::Validator>>> = OnceLock::new();
 
 /// Start beside the embedded chain the environment configures.
 pub fn start(running: Arc<AtomicBool>) {
@@ -22,13 +22,17 @@ pub fn start(running: Arc<AtomicBool>) {
         return;
     };
     let port = cfg.rpc.port();
-    match poai::node::start(&cfg.data, ALIAS, CHAIN_ID, port, &cfg.peers, running) {
-        Ok(Some(v)) => {
-            let _ = VALIDATOR.set(v);
-        }
-        Ok(None) => {}
-        Err(e) => eprintln!("poai: not started: {e}"),
-    }
+    let started = NETWORKS.iter().filter_map(|&(network, chain_id)| {
+        let running = running.clone();
+        poai::node::start(
+            &cfg.data, "hanzo", network, chain_id, port, &cfg.peers, running,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("poai: {network} not started: {e}");
+            None
+        })
+    });
+    let _ = VALIDATORS.set(started.collect());
 }
 
 /// Milliseconds of prefill and generation the engine reports in a reply, whole
@@ -53,10 +57,10 @@ fn compute_ms(body: &[u8]) -> Option<u64> {
 /// Sign the compute statement of the recorded run `record`, whose ledger line is
 /// `line`. The record handle names the workload.
 pub async fn observe(record: [u8; 32], line: Option<Value>, body: &[u8]) {
-    let Some(validator) = VALIDATOR.get().cloned() else {
+    let validators = VALIDATORS.get().cloned().unwrap_or_default();
+    let Some(line) = line.filter(|_| !validators.is_empty()) else {
         return;
     };
-    let Some(line) = line else { return };
     let mut model = [0u8; 32];
     let measured = line["base_model_sha256"]
         .as_str()
@@ -66,12 +70,15 @@ pub async fn observe(record: [u8; 32], line: Option<Value>, body: &[u8]) {
     let Some(ms) = compute_ms(body).filter(|_| measured) else {
         return;
     };
-    let signed =
-        tokio::task::spawn_blocking(move || validator.observe(record, model, input, output, ms));
-    match signed.await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("poai: run not stated: {e}"),
-        Err(e) => eprintln!("poai: run not stated: {e}"),
+    let signed = tokio::task::spawn_blocking(move || {
+        for validator in validators {
+            if let Err(e) = validator.observe(record, model, input, output, ms) {
+                eprintln!("poai: run not stated: {e}");
+            }
+        }
+    });
+    if let Err(e) = signed.await {
+        eprintln!("poai: run not stated: {e}");
     }
 }
 

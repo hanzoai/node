@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use lux_consensus::pq::PqSigningKey;
 use lux_evm::poai::envelope::{signing_bytes, Envelope, Message, HASH_SUITE, PK65};
-use lux_evm::poai::value::{self, Record};
+use lux_evm::poai::value::{self, AnchorAttestation, Record};
 use lux_node::Identity;
 use ml_dsa::{MlDsa65, Seed, SigningKey};
 use serde::{Deserialize, Serialize};
@@ -90,9 +90,35 @@ struct Held {
     at: u64,
 }
 
+/// What a proposer asks each attester to sign before any mint: the anchor
+/// every validator pins.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnchorCandidate {
+    /// The 124-byte `AnchorAttestation`, hex.
+    pub payload: String,
+    pub proposer: usize,
+    pub signature: String,
+}
+
+/// The one anchor signed under a generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Anchored {
+    pub generation: u32,
+    pub payload: String,
+}
+
+/// One journal line.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    Epoch(Line),
+    Anchor(Anchored),
+}
+
 struct Store {
     pairs: BTreeMap<String, (Held, Work)>,
     lines: HashMap<u32, Line>,
+    anchors: HashMap<u32, String>,
     journal: File,
 }
 
@@ -104,6 +130,11 @@ impl Store {
 
 /// The signed subject of one record under the chain's pin.
 pub fn message(view: &View, record: &Record) -> Message {
+    attestation(view, record.marshal().to_vec())
+}
+
+/// The signed subject of any attestation payload under the chain's pin.
+pub fn attestation(view: &View, payload: Vec<u8>) -> Message {
     let pin = &view.active.pin;
     Message {
         network_id: pin.network_id,
@@ -112,7 +143,7 @@ pub fn message(view: &View, record: &Record) -> Message {
         key_era: 0,
         generation: pin.generation,
         hash_suite: HASH_SUITE.into(),
-        payload: record.marshal().to_vec(),
+        payload,
     }
 }
 
@@ -152,6 +183,9 @@ pub fn records(
 ) -> Result<Vec<Record>, String> {
     let p = &view.params;
     let chain = view.active.chain_id;
+    if view.anchor_gen == 0 {
+        return Err("the chain holds no anchor".into());
+    }
     if epoch >= p.era_epochs {
         return Err("the epoch is past era 0".into());
     }
@@ -211,6 +245,8 @@ pub struct Validator {
     pub chain: Arc<dyn Chain>,
     /// The network id receipts name: the chain id.
     pub network: u32,
+    /// The chain's native supply at genesis: what an anchor must replay.
+    supply: alloy_primitives::U256,
     store: Mutex<Store>,
 }
 
@@ -255,9 +291,18 @@ fn sender_key(path: &Path) -> Result<SigningKey<MlDsa65>, String> {
     Ok(SigningKey::<MlDsa65>::from_seed(&Seed::from(seed)))
 }
 
+type Journal = (HashMap<u32, Line>, HashMap<u32, String>, File);
+
+fn append(journal: &mut File, entry: &Entry) -> Result<(), String> {
+    let mut raw = serde_json::to_vec(entry).map_err(err)?;
+    raw.push(b'\n');
+    journal.write_all(&raw).map_err(err)?;
+    journal.sync_all().map_err(err)
+}
+
 /// Read the journal. A line without its newline never had its signature
 /// returned and is dropped; any other line that does not parse refuses to open.
-fn open_journal(path: &Path) -> Result<(HashMap<u32, Line>, File), String> {
+fn open_journal(path: &Path) -> Result<Journal, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -265,9 +310,16 @@ fn open_journal(path: &Path) -> Result<(HashMap<u32, Line>, File), String> {
     };
     let whole = text.rfind('\n').map_or(0, |i| i + 1);
     let mut lines = HashMap::new();
+    let mut anchors = HashMap::new();
     for l in text[..whole].lines() {
-        let line: Line = serde_json::from_str(l).map_err(|e| format!("{}: {e}", path.display()))?;
-        lines.insert(line.epoch, line);
+        match serde_json::from_str(l).map_err(|e| format!("{}: {e}", path.display()))? {
+            Entry::Epoch(line) => {
+                lines.insert(line.epoch, line);
+            }
+            Entry::Anchor(a) => {
+                anchors.insert(a.generation, a.payload);
+            }
+        }
     }
     let file = OpenOptions::new()
         .create(true)
@@ -276,7 +328,7 @@ fn open_journal(path: &Path) -> Result<(HashMap<u32, Line>, File), String> {
         .map_err(err)?;
     file.set_len(whole as u64).map_err(err)?;
     file.sync_all().map_err(err)?;
-    Ok((lines, file))
+    Ok((lines, anchors, file))
 }
 
 impl Validator {
@@ -286,6 +338,7 @@ impl Validator {
         consensus: Arc<PqSigningKey>,
         policy: &Policy,
         network: u32,
+        supply: alloy_primitives::U256,
         chain: Arc<dyn Chain>,
     ) -> Result<Self, String> {
         let dir: PathBuf = dir.into();
@@ -293,7 +346,7 @@ impl Validator {
             std::fs::create_dir_all(dir.join(sub)).map_err(err)?;
         }
         let trust = policy.trust()?;
-        let (lines, journal) = open_journal(&dir.join("journal"))?;
+        let (lines, anchors, journal) = open_journal(&dir.join("journal"))?;
         let mut pairs = BTreeMap::new();
         for entry in std::fs::read_dir(dir.join("evidence")).map_err(err)? {
             let path = entry.map_err(err)?.path();
@@ -315,9 +368,11 @@ impl Validator {
             trust,
             chain,
             network,
+            supply,
             store: Mutex::new(Store {
                 pairs,
                 lines,
+                anchors,
                 journal,
             }),
         })
@@ -485,21 +540,7 @@ impl Validator {
     pub fn sign(&self, c: &Candidate) -> Result<(usize, Vec<Vec<u8>>), String> {
         let view = state::view(self.chain.as_ref())?;
         let me = self.index(&view)?;
-        let proposer = view
-            .active
-            .pin
-            .attesters
-            .get(c.proposer)
-            .filter(|k| k.len() == PK65)
-            .ok_or("unknown proposer")?;
-        if !verify_context(
-            proposer,
-            &c.digest(),
-            CANDIDATE,
-            &evidence::bytes(&c.signature)?,
-        ) {
-            return Err("the proposer's signature does not verify".into());
-        }
+        proposed(&view, c.proposer, &c.digest(), &c.signature)?;
         // No honest sequence runs past every claim an era can hold.
         let last = u64::from(view.params.era_epochs) * EPOCH_MAX as u64;
         if c.epoch >= view.params.era_epochs || c.seq_base > view.anchor_floor.saturating_add(last)
@@ -569,10 +610,7 @@ impl Validator {
                 {
                     return Err("a claim is already signed in another epoch".into());
                 }
-                let mut raw = serde_json::to_vec(&line).map_err(err)?;
-                raw.push(b'\n');
-                s.journal.write_all(&raw).map_err(err)?;
-                s.journal.sync_all().map_err(err)?;
+                append(&mut s.journal, &Entry::Epoch(line.clone()))?;
                 s.lines.insert(c.epoch, line);
             }
         }
@@ -585,6 +623,78 @@ impl Validator {
             })
             .collect::<Result<_, _>>()?;
         Ok((me, signatures))
+    }
+
+    /// The pinned anchor as a proposer's candidate.
+    pub fn anchor_candidate(&self, view: &View) -> Result<AnchorCandidate, String> {
+        let payload = self.trust.anchor.ok_or("no anchor is pinned")?.marshal();
+        let proposer = self.index(view)?;
+        let sig = self
+            .consensus
+            .sign_ctx(&payload, CANDIDATE)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(AnchorCandidate {
+            payload: hex::encode(payload),
+            proposer,
+            signature: hex::encode(sig),
+        })
+    }
+
+    /// Whether the chain would take `a` as its next anchor and it replays
+    /// exactly the genesis supply.
+    fn admissible(&self, view: &View, a: &AnchorAttestation) -> Result<(), String> {
+        let p = &view.params;
+        if a.chain_id != view.active.chain_id {
+            return Err("the anchor is for another chain".into());
+        }
+        if u64::from(a.generation) != view.anchor_gen + 1 {
+            return Err("the anchor is not the next generation".into());
+        }
+        if a.era != 0
+            || a.replay_epochs > p.era_epochs
+            || a.cumulative > value::replay_room(0, p.era_epochs, a.replay_epochs)
+        {
+            return Err("the anchor is outside the schedule".into());
+        }
+        if a.replay_epochs > 0 && self.chain.now() < close(view, a.replay_epochs - 1) {
+            return Err("the replayed epochs have not ended".into());
+        }
+        if a.cumulative != self.supply {
+            return Err("the anchor does not replay the genesis supply".into());
+        }
+        Ok(())
+    }
+
+    /// Sign the anchor this validator pins, once per generation.
+    pub fn sign_anchor(&self, c: &AnchorCandidate) -> Result<(usize, Vec<u8>), String> {
+        let view = state::view(self.chain.as_ref())?;
+        let me = self.index(&view)?;
+        let payload = evidence::bytes(&c.payload)?;
+        proposed(&view, c.proposer, &payload, &c.signature)?;
+        let pinned = self.trust.anchor.ok_or("no anchor is pinned")?;
+        if payload != pinned.marshal() {
+            return Err("not the anchor pinned here".into());
+        }
+        self.admissible(&view, &pinned)?;
+        let mut s = self.store.lock().map_err(err)?;
+        let hexed = hex::encode(&payload);
+        match s.anchors.get(&pinned.generation) {
+            Some(signed) if *signed == hexed => {}
+            Some(_) => return Err("another anchor is signed for this generation".into()),
+            None => {
+                let entry = Entry::Anchor(Anchored {
+                    generation: pinned.generation,
+                    payload: hexed.clone(),
+                });
+                append(&mut s.journal, &entry)?;
+                s.anchors.insert(pinned.generation, hexed);
+            }
+        }
+        let sig = self
+            .consensus
+            .sign_ctx(&signing_bytes(&attestation(&view, payload).id()), &[])
+            .map_err(|e| format!("{e:?}"))?;
+        Ok((me, sig))
     }
 
     /// The node RPC methods, all `poai_*`.
@@ -616,9 +726,29 @@ impl Validator {
                 let sigs: Vec<String> = sigs.iter().map(hex::encode).collect();
                 Ok(json!({ "index": index, "signatures": sigs }))
             }
+            "poai_sign_anchor" => {
+                let c: AnchorCandidate = serde_json::from_value(p.clone()).map_err(err)?;
+                let (index, sig) = self.sign_anchor(&c)?;
+                Ok(json!({ "index": index, "signatures": [hex::encode(sig)] }))
+            }
             _ => Err("unknown method".into()),
         }
     }
+}
+
+/// The candidate comes from a pinned attester.
+fn proposed(view: &View, proposer: usize, msg: &[u8], signature: &str) -> Result<(), String> {
+    let key = view
+        .active
+        .pin
+        .attesters
+        .get(proposer)
+        .filter(|k| k.len() == PK65)
+        .ok_or("unknown proposer")?;
+    if !verify_context(key, msg, CANDIDATE, &evidence::bytes(signature)?) {
+        return Err("the proposer's signature does not verify".into());
+    }
+    Ok(())
 }
 
 fn verify_context(public: &[u8], msg: &[u8], context: &[u8], sig: &[u8]) -> bool {

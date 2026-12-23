@@ -669,21 +669,29 @@ and the chain it runs, signs them with its own `pq_consensus.key`, and a
 proposer assembles 4 of 5 into zero-fee type-0x50 `mint`s. Spec: HIP-0001,
 HIP-1479; receipt wire: version 3 as `attestor/receipt`.
 
-- On only where `<chain data>/poai.json` exists (Hanzo mainnet, 36963). Same
-  bytes on every validator: `{"issuers":[hex ML-DSA-65],"quorum":n,
-  "wei_per_micro_usd":n,"operators":{"<receipt node id>":"0x<address>"}}`.
+- On for `hanzo/<network>` (mainnet 36963, testnet 36962) only where
+  `<chain data>/hanzo/<network>/poai.json` exists. Same bytes on every
+  validator: `{"issuers":[hex ML-DSA-65],"quorum":n,
+  "wei_per_micro_usd":n,"operators":{"<receipt node id>":"0x<address>"},
+  "anchor":"<124-byte AnchorAttestation, hex>"}`. The chain needs
+  `aiMiningConfig` in its upgrade file.
+- Anchor: signed only when it equals the pinned `anchor`, is the next
+  generation, lies inside the era schedule and its `cumulative` is the chain's
+  native genesis supply. Proposer `(now / 600) mod n` sends `applyAnchor`;
+  mints follow, for epochs the anchor did not replay.
 - Evidence: the node signs `Compute` with `identity.key` for each recorded
   engine run (workload = the run record handle); a pinned issuer signs `Usage`.
 - Fee: `record.fee = paid_micro_usd * wei_per_micro_usd`; `fee >= gross` or the
   claim earns nothing. One request at quality 100 per run. Era 0 only.
 - Sequence: gapless from the anchor floor. `issued` = epoch end + 1 h, expiry =
   `issued` + claim TTL. Proposer = `(epoch + turns) mod n`, a turn is 600 s.
-- Signer: `<data>/poai/journal` (fsynced before a signature leaves) holds one
+- Signer: `<data>/hanzo/<network>/poai/journal` (fsynced before a signature leaves) holds one
   payload per epoch, claim and sequence number. It refuses a candidate that
   omits evidence it held before the cutoff, and takes no evidence for a signed
   epoch.
-- Sender: `<data>/poai/sender.key`, a separate ML-DSA-65 key with no balance.
-- Node RPC `POST /v1/info`: `poai_compute{workload}`, `poai_evidence{compute,
-  node_key,compute_sig,usage,usage_sig}`, `poai_pair{leaf}`,
-  `poai_status{epoch}`, `poai_sign{candidate}`.
+- Sender: `<data>/hanzo/<network>/poai/sender.key`, a separate ML-DSA-65 key with no balance.
+- Chain RPC `POST /v1/chain/<alias>/rpc` (`hanzo`, `hanzo-testnet`):
+  `poai_sign_anchor{candidate}`, `poai_compute{workload}`,
+  `poai_evidence{compute, node_key,compute_sig,usage,usage_sig}`,
+  `poai_pair{leaf}`, `poai_status{epoch}`, `poai_sign{candidate}`.
 - Nothing emits `Usage` yet: the cloud issuer is not built.
