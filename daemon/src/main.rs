@@ -621,6 +621,8 @@ async fn run() -> std::io::Result<()> {
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
     chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
+    // k3s keeps its datastore in Quasar: drain it first, on the SystemVm's own grace.
+    let _ = cluster_core.down("hanzod").await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
         ha_sub.stop_embedded().await;
         for h in ha_hooks {
