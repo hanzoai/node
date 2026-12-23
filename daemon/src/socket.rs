@@ -2,7 +2,7 @@
 //!
 //! Three dialects arrive on it and are told apart by the frame type in the first
 //! header: ZAP-HTTP requests (types 1-5, big-endian length prefix; the CLI, the
-//! apps), pure binary SI @ Home ZAP frames (opcodes 0x50-0x5B, big-endian length
+//! apps), pure binary SI @ Home ZAP frames (opcodes 0x50-0x5D, big-endian length
 //! prefix; zero JSON, zero HTTP), and router envelopes (type 200, little-endian
 //! prefix; a Dev session).
 

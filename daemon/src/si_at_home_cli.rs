@@ -8,11 +8,15 @@
 //! auto-binds public payout wallets from systemd `LoadCredential` files without ever logging
 //! secret material, supervises an optional external `hanzo-engine` child with `<1s`
 //! [`crate::si_at_home::IdleGpuGuard`] VRAM eviction, and serves pure binary ZAP v2 frames
-//! (`0x50..=0x5B`, 4-byte BE length prefix) over `<zap_socket>` (Unix domain socket, mode `0600`)
+//! (`0x50..=0x5D`, 4-byte BE length prefix) over `<zap_socket>` (Unix domain socket, mode `0600`)
 //! or Windows Named Pipe (`\\.\pipe\hanzo-hanzod-zap`) with zero JSON/HTTP on the wire.
 
 #![deny(warnings)]
 
+use crate::evo_mining::{
+    DEFAULT_MAX_L2_NORM, DEFAULT_MIN_COSINE_TRUST_BPS, EVO_EXPERT_DIFFS_ALLOWED,
+    EVO_SUBSPACE_HIERARCHY, EVO_SUBSPACE_TENSOR_COUNT, MAX_ORTHO_LEAK_PPM,
+};
 use crate::paths;
 use crate::si_at_home::{
     validate_wallet_address, GpuBackend, GuardAction, HardwareClass, HardwareProbe, ModelTier,
@@ -63,8 +67,8 @@ const GUARD_TICK_INTERVAL_MS: u64 = 250;
 const USAGE: &str = "\
 usage: hanzod si-at-home [OPTIONS]
 
-Run the Hanzo SI @ Home node daemon over pure binary ZAP v2 (0x50..=0x5B),
-or inspect auto-tuned status / wallet pairing URI.
+Run the Hanzo SI @ Home node daemon over pure binary ZAP v2 (0x50..=0x5D),
+or inspect auto-tuned status / 3-tier Evo subspace status / wallet pairing URI.
 
 Options:
   --config <path>                Optional JSON config file (overridden by CLI flags)
@@ -86,6 +90,7 @@ Options:
   --zap-socket <path>            Pure binary ZAP Unix socket path
                                  (default: <data-dir>/hanzod.zap.sock)
   --status                       Print auto-tuned profile, settlement metadata, and exit 0
+  --evo-status                   Print 3-tier uniform subspace & PouiSettlement status and exit 0
   --print-qr                     Print hanzo://si-at-home/bind?... pairing URI and exit 0
   -h, --help                     Print this help message and exit 0";
 
@@ -152,6 +157,7 @@ impl ModelTierHint {
 pub enum SiAtHomeMode {
     Daemon,
     Status,
+    EvoStatus,
     PrintQr,
     Help,
 }
@@ -213,6 +219,7 @@ struct SiAtHomeFileConfig {
 struct RawCliOverrides {
     help: bool,
     status: bool,
+    evo_status: bool,
     print_qr: bool,
     config_path: Option<PathBuf>,
     data_dir: Option<PathBuf>,
@@ -247,6 +254,16 @@ pub fn run(args: &[String]) -> i32 {
         SiAtHomeMode::Status => match init_service(&cfg) {
             Ok((svc, node_id)) => {
                 println!("{}", format_status(&cfg, &svc, &node_id));
+                0
+            }
+            Err(msg) => {
+                eprintln!("hanzod si-at-home: {msg}");
+                1
+            }
+        },
+        SiAtHomeMode::EvoStatus => match init_service(&cfg) {
+            Ok((svc, node_id)) => {
+                println!("{}", format_evo_status(&cfg, &svc, &node_id));
                 0
             }
             Err(msg) => {
@@ -345,6 +362,10 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
                 reject_inline(flag)?;
                 cli.status = true;
             }
+            "--evo-status" => {
+                reject_inline(flag)?;
+                cli.evo_status = true;
+            }
             "--print-qr" => {
                 reject_inline(flag)?;
                 cli.print_qr = true;
@@ -436,8 +457,9 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
         });
     }
 
-    if cli.status && cli.print_qr {
-        return Err("--status and --print-qr are mutually exclusive".to_string());
+    let mode_count = u8::from(cli.status) + u8::from(cli.evo_status) + u8::from(cli.print_qr);
+    if mode_count > 1 {
+        return Err("--status, --evo-status, and --print-qr are mutually exclusive".to_string());
     }
 
     let file_cfg = match &cli.config_path {
@@ -513,6 +535,8 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
 
     let mode = if cli.status {
         SiAtHomeMode::Status
+    } else if cli.evo_status {
+        SiAtHomeMode::EvoStatus
     } else if cli.print_qr {
         SiAtHomeMode::PrintQr
     } else {
@@ -884,6 +908,45 @@ pub fn format_status(cfg: &SiAtHomeCliConfig, svc: &SiAtHomeService, node_id: &s
         cfg.pause_on_game_process,
         snap.guard.state,
         snap.guard.can_mine,
+        snap.total_receipts,
+        snap.total_micro_units,
+        snap.pending_settlements,
+    )
+}
+
+/// Format the human-readable `--evo-status` output detailing the 3-tier hierarchical
+/// uniform subspace (`Base ⊕ Global ⊕ P_⊥(Project) ⊕ P_⊥(User)`) and `PouiSettlement` state.
+pub fn format_evo_status(cfg: &SiAtHomeCliConfig, svc: &SiAtHomeService, node_id: &str) -> String {
+    let snap = svc.status_snapshot();
+    let bound_wallet = snap.bound_wallet.as_deref().unwrap_or("unbound");
+    let ns = snap.work_class_breakdown.nullspace_delta_step;
+    format!(
+        "SI @ Home Evo Uniform Subspace Status\n\
+         node_id:              {node_id}\n\
+         hierarchy:            {EVO_SUBSPACE_HIERARCHY}\n\
+         tiers:                Base + Global + P_ortho(Project) + P_ortho(User)\n\
+         subspace_tensors:     {EVO_SUBSPACE_TENSOR_COUNT} (L24..35 dense subspace)\n\
+         expert_diffs_allowed: {EVO_EXPERT_DIFFS_ALLOWED}\n\
+         max_ortho_leak_ppm:   {MAX_ORTHO_LEAK_PPM} (1e-5)\n\
+         min_cosine_trust_bps: {DEFAULT_MIN_COSINE_TRUST_BPS} (0.25)\n\
+         max_l2_norm:          {DEFAULT_MAX_L2_NORM:.1}\n\
+         aggregation_methods:  trimmed_mean(0), krum(1), ties_robust(2)\n\
+         zap_opcodes:          0x5C (OP_EVO_COMMIT_REQ) -> 0x5D (OP_EVO_COMMIT_RESP)\n\
+         chain_id:             {POUI_SETTLEMENT_MAINNET_CHAIN_ID}\n\
+         settlement_contract:  {}\n\
+         bound_wallet:         {bound_wallet}\n\
+         slashed:              {}\n\
+         guard_state:          {:?} (can_mine={})\n\
+         evo_receipts:         {} (micro_units={}, verified_tokens={}, rollouts={})\n\
+         total_receipts:       {} (total_micro_units={}, pending_settlements={})",
+        cfg.settlement_contract,
+        snap.slashed,
+        snap.guard.state,
+        snap.guard.can_mine,
+        ns.receipts,
+        ns.micro_units,
+        ns.verified_tokens,
+        ns.verified_rollouts,
         snap.total_receipts,
         snap.total_micro_units,
         snap.pending_settlements,
@@ -1525,7 +1588,7 @@ where
 {
     while let Some(raw_frame) = si_at_home_zap::read_stream_frame(&mut conn).await? {
         let Some(resp_frame) = si_at_home_zap::dispatch(Some(svc.as_ref()), &raw_frame) else {
-            // Pure binary SI @ Home ZAP socket only serves opcodes 0x50..=0x5B (fail-closed).
+            // Pure binary SI @ Home ZAP socket only serves opcodes 0x50..=0x5D (fail-closed).
             return Ok(());
         };
         si_at_home_zap::write_stream_frame(&mut conn, &resp_frame).await?;
@@ -1670,7 +1733,32 @@ mod tests {
         ]))
         .is_err());
         assert!(parse_args(&argv(&["--status", "--print-qr"])).is_err());
+        assert!(parse_args(&argv(&["--status", "--evo-status"])).is_err());
+        assert!(parse_args(&argv(&["--evo-status", "--print-qr"])).is_err());
         assert!(parse_args(&argv(&["--data-dir"])).is_err());
+    }
+
+    #[test]
+    fn evo_status_flag_parses_and_formats_subspace_and_settlement_contract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cfg = parse_args(&argv(&[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--evo-status",
+        ]))
+        .expect("--evo-status must parse cleanly");
+        assert_eq!(cfg.mode, SiAtHomeMode::EvoStatus);
+        assert_eq!(cfg.settlement_contract, POUI_SETTLEMENT_MAINNET_ADDRESS);
+
+        let (svc, node_id) = init_service(&cfg).unwrap();
+        let out = format_evo_status(&cfg, &svc, &node_id);
+        assert!(out.contains(EVO_SUBSPACE_HIERARCHY));
+        assert!(out.contains("subspace_tensors:     57"));
+        assert!(out.contains("expert_diffs_allowed: 0"));
+        assert!(out.contains("max_ortho_leak_ppm:   10"));
+        assert!(out.contains("0x5C (OP_EVO_COMMIT_REQ) -> 0x5D (OP_EVO_COMMIT_RESP)"));
+        assert!(out.contains(POUI_SETTLEMENT_MAINNET_ADDRESS));
     }
 
     #[test]

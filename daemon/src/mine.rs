@@ -7,8 +7,14 @@
 //! an A-chain attestation of verified work (HIP-0001, HIP-1479), so the answer
 //! carries `attested: false` until an attestation source is attached.
 
+use crate::evo_mining::{
+    EVO_EXPERT_DIFFS_ALLOWED, EVO_SUBSPACE_HIERARCHY, EVO_SUBSPACE_TENSOR_COUNT, MAX_ORTHO_LEAK_PPM,
+};
+use crate::si_at_home::POUI_SETTLEMENT_MAINNET_ADDRESS;
+use crate::si_at_home_api::ReceiptLedgerEntry;
 use serde_json::{json, Value};
-use std::io::Write;
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 const NETWORKS: [&str; 3] = ["mainnet", "testnet", "devnet"];
@@ -29,14 +35,73 @@ impl Mine {
 
     /// What is registered, or the idle answer.
     pub fn status(&self) -> Value {
-        match std::fs::read_to_string(&self.path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+        let (attested_receipts, total_earned_micro_units) = self.read_si_at_home_attestations();
+        let attested = attested_receipts > 0;
+        let evo_subspace = json!({
+            "tensor_count": EVO_SUBSPACE_TENSOR_COUNT,
+            "expert_diffs_allowed": EVO_EXPERT_DIFFS_ALLOWED,
+            "max_ortho_leak_ppm": MAX_ORTHO_LEAK_PPM,
+            "hierarchy": EVO_SUBSPACE_HIERARCHY,
+        });
+        match std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        {
             Some(mut v) => {
                 v["active"] = json!(true);
-                v["attested"] = json!(false);
+                v["attested"] = json!(attested);
+                v["attested_receipts"] = json!(attested_receipts);
+                v["total_earned_micro_units"] = json!(total_earned_micro_units);
+                v["settlement_contract"] = json!(POUI_SETTLEMENT_MAINNET_ADDRESS);
+                v["evo_subspace"] = evo_subspace;
                 v
             }
-            None => json!({ "active": false, "node_id": null, "network": null, "attested": false }),
+            None => json!({
+                "active": false,
+                "node_id": null,
+                "network": null,
+                "attested": attested,
+                "attested_receipts": attested_receipts,
+                "total_earned_micro_units": total_earned_micro_units,
+                "settlement_contract": POUI_SETTLEMENT_MAINNET_ADDRESS,
+                "evo_subspace": evo_subspace,
+            }),
         }
+    }
+
+    /// Scan persisted SI @ Home PoUI receipts alongside `<data>/si-at-home/receipts.jsonl`.
+    fn read_si_at_home_attestations(&self) -> (u64, u64) {
+        let Some(data_dir) = self.path.parent() else {
+            return (0, 0);
+        };
+        let receipts_path = data_dir.join("si-at-home").join("receipts.jsonl");
+        let Ok(file) = std::fs::File::open(receipts_path) else {
+            return (0, 0);
+        };
+        let mut seen = HashSet::new();
+        let mut attested_receipts = 0u64;
+        let mut total_earned_micro_units = 0u64;
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_str::<ReceiptLedgerEntry>(trimmed) else {
+                continue;
+            };
+            if !entry.receipt.verify_digest() || !entry.receipt.spot_check_passed {
+                continue;
+            }
+            let earned = entry.receipt.compute_ai_coin_micro_units();
+            if earned == 0 {
+                continue;
+            }
+            if seen.insert(entry.receipt.receipt_digest) {
+                attested_receipts = attested_receipts.saturating_add(1);
+                total_earned_micro_units = total_earned_micro_units.saturating_add(earned);
+            }
+        }
+        (attested_receipts, total_earned_micro_units)
     }
 
     /// Register from a request body. The caller has already authenticated.
@@ -176,5 +241,56 @@ mod tests {
         let (_d, m) = mine();
         m.register(&body("testnet")).unwrap();
         assert_eq!(std::fs::metadata(&m.path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn status_reports_evo_subspace_settlement_and_persisted_si_at_home_receipts() {
+        let (d, m) = mine();
+        let idle = m.status();
+        assert_eq!(idle["active"], json!(false));
+        assert_eq!(idle["attested"], json!(false));
+        assert_eq!(idle["attested_receipts"], json!(0));
+        assert_eq!(idle["total_earned_micro_units"], json!(0));
+        assert_eq!(
+            idle["settlement_contract"],
+            json!(POUI_SETTLEMENT_MAINNET_ADDRESS)
+        );
+        assert_eq!(idle["evo_subspace"]["tensor_count"], json!(57));
+        assert_eq!(idle["evo_subspace"]["expert_diffs_allowed"], json!(0));
+        assert_eq!(idle["evo_subspace"]["max_ortho_leak_ppm"], json!(10));
+        assert_eq!(
+            idle["evo_subspace"]["hierarchy"],
+            json!("base+global+ortho(project)+ortho(user)")
+        );
+
+        m.register(&body("mainnet")).unwrap();
+        let svc = crate::si_at_home_api::SiAtHomeService::open_default(d.path().to_path_buf());
+        let res = svc
+            .submit_receipt_direct(crate::si_at_home_api::DirectReceiptInput {
+                node_id: "node-1".to_string(),
+                wallet_address: "0x70997970c51812dc3a010c7d01b50e0d17dc79c8".to_string(),
+                work_class: crate::si_at_home::WorkClass::NullspaceDeltaStep,
+                model_sha256: [0x11; 32],
+                input_digest: [0x22; 32],
+                output_digest: [0x33; 32],
+                verified_tokens: 57,
+                verified_rollouts_passed: 1,
+                spot_check_seed: [0x44; 32],
+                spot_check_passed: true,
+                pq_attestation_hash: [0x55; 32],
+                expected_digest: [0u8; 32],
+            })
+            .unwrap();
+
+        let live = m.status();
+        assert_eq!(live["active"], json!(true));
+        assert_eq!(live["attested"], json!(true));
+        assert_eq!(live["attested_receipts"], json!(1));
+        assert_eq!(live["total_earned_micro_units"], json!(res.reward_micro_units));
+        assert_eq!(
+            live["settlement_contract"],
+            json!(POUI_SETTLEMENT_MAINNET_ADDRESS)
+        );
+        assert_eq!(live["evo_subspace"]["tensor_count"], json!(57));
     }
 }

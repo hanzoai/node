@@ -1,7 +1,7 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Pure Binary ZAP (`0x50–0x5B`) Wire Protocol & Direct Dispatcher for SI @ Home.
+//! Pure Binary ZAP (`0x50–0x5D`) Wire Protocol & Direct Dispatcher for SI @ Home.
 //!
 //! Zero JSON, zero HTTP, zero `serde_json` on the wire.
 //!
@@ -19,6 +19,10 @@
 
 #![deny(warnings)]
 
+use crate::evo_mining::{
+    canonical_commitment_digest, AggregationMethod, DEFAULT_MIN_COSINE_TRUST_BPS,
+    EVO_EXPERT_DIFFS_ALLOWED, EVO_SUBSPACE_TENSOR_COUNT, MAX_ORTHO_LEAK_PPM,
+};
 use crate::si_at_home::{
     GpuBackend, GuardAction, HardwareClass, IdleGpuState, ModelTier, WorkClass,
 };
@@ -42,7 +46,7 @@ pub const ZAP_MIN_FRAME_SIZE: usize = ZAP_HEADER_SIZE + ZAP_ROOT_SLOT_SIZE;
 /// Maximum allowed stream frame size (64 MiB, matching `zaphttp::MAX_FRAME`).
 pub const ZAP_MAX_FRAME_SIZE: u32 = 64 << 20;
 
-// ---- SI @ Home Pure Binary ZAP Opcodes (0x50..=0x5B) ------------------------
+// ---- SI @ Home Pure Binary ZAP Opcodes (0x50..=0x5D) ------------------------
 
 pub const ZAP_OP_SI_STATUS: u16 = 0x50;
 pub const ZAP_OP_SI_STATUS_RESP: u16 = 0x51;
@@ -56,6 +60,8 @@ pub const ZAP_OP_SI_SLASH: u16 = 0x58;
 pub const ZAP_OP_SI_SLASH_RESP: u16 = 0x59;
 pub const ZAP_OP_SI_PROMOTE: u16 = 0x5A;
 pub const ZAP_OP_SI_PROMOTE_RESP: u16 = 0x5B;
+pub const OP_EVO_COMMIT_REQ: u16 = 0x5C;
+pub const OP_EVO_COMMIT_RESP: u16 = 0x5D;
 
 // ---- Binary Status Codes (u8) -----------------------------------------------
 
@@ -103,7 +109,7 @@ pub fn peek_op(raw: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([raw[6], raw[7]]) >> 8)
 }
 
-/// True iff `op` is one of the 6 SI @ Home binary request opcodes (`0x50, 0x52, 0x54, 0x56, 0x58, 0x5A`).
+/// True iff `op` is one of the 7 SI @ Home binary request opcodes (`0x50, 0x52, 0x54, 0x56, 0x58, 0x5A, 0x5C`).
 #[inline]
 pub const fn is_request_op(op: u16) -> bool {
     matches!(
@@ -114,6 +120,7 @@ pub const fn is_request_op(op: u16) -> bool {
             | ZAP_OP_SI_RECEIPT
             | ZAP_OP_SI_SLASH
             | ZAP_OP_SI_PROMOTE
+            | OP_EVO_COMMIT_REQ
     )
 }
 
@@ -385,6 +392,11 @@ impl<'a> Reader<'a> {
     fn read_u16_be(&mut self) -> Option<u16> {
         let b = self.take(2)?;
         Some(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn read_i16_be(&mut self) -> Option<i16> {
+        let b = self.take(2)?;
+        Some(i16::from_be_bytes([b[0], b[1]]))
     }
 
     fn read_u32_be(&mut self) -> Option<u32> {
@@ -1117,6 +1129,169 @@ impl SiPromoteResponse {
     }
 }
 
+/// `0x5C` (`OP_EVO_COMMIT_REQ`) Pure binary uniform-subspace delta commitment request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvoCommitRequest {
+    pub parent_epoch_id: u64,
+    pub tensor_count: u16,
+    pub expert_diff_count: u32,
+    pub ortho_leak_ppm: u32,
+    pub cosine_trust_bps: i16,
+    pub aggregation_method: u8,
+    pub verified_tokens: u64,
+    pub verified_rollouts_passed: u32,
+    pub base_backbone_sha256: [u8; 32],
+    pub parent_delta_sha256: [u8; 32],
+    pub delta_sha256: [u8; 32],
+    pub verifier_receipt_hash: [u8; 32],
+    pub pq_attestation_hash: [u8; 32],
+    pub node_id: String,
+    pub wallet_address: String,
+}
+
+impl EvoCommitRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(197 + self.node_id.len() + self.wallet_address.len());
+        out.extend_from_slice(&self.parent_epoch_id.to_be_bytes());
+        out.extend_from_slice(&self.tensor_count.to_be_bytes());
+        out.extend_from_slice(&self.expert_diff_count.to_be_bytes());
+        out.extend_from_slice(&self.ortho_leak_ppm.to_be_bytes());
+        out.extend_from_slice(&self.cosine_trust_bps.to_be_bytes());
+        out.push(self.aggregation_method);
+        out.extend_from_slice(&self.verified_tokens.to_be_bytes());
+        out.extend_from_slice(&self.verified_rollouts_passed.to_be_bytes());
+        out.extend_from_slice(&self.base_backbone_sha256);
+        out.extend_from_slice(&self.parent_delta_sha256);
+        out.extend_from_slice(&self.delta_sha256);
+        out.extend_from_slice(&self.verifier_receipt_hash);
+        out.extend_from_slice(&self.pq_attestation_hash);
+        push_str(&mut out, &self.node_id);
+        push_str(&mut out, &self.wallet_address);
+        out
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(payload);
+        let parent_epoch_id = r.read_u64_be()?;
+        let tensor_count = r.read_u16_be()?;
+        let expert_diff_count = r.read_u32_be()?;
+        let ortho_leak_ppm = r.read_u32_be()?;
+        let cosine_trust_bps = r.read_i16_be()?;
+        let aggregation_method = r.read_u8()?;
+        let verified_tokens = r.read_u64_be()?;
+        let verified_rollouts_passed = r.read_u32_be()?;
+        let base_backbone_sha256 = r.read_bytes32()?;
+        let parent_delta_sha256 = r.read_bytes32()?;
+        let delta_sha256 = r.read_bytes32()?;
+        let verifier_receipt_hash = r.read_bytes32()?;
+        let pq_attestation_hash = r.read_bytes32()?;
+        let node_id = r.read_str()?;
+        let wallet_address = r.read_str()?;
+        if !r.is_exhausted() {
+            return None;
+        }
+        Some(Self {
+            parent_epoch_id,
+            tensor_count,
+            expert_diff_count,
+            ortho_leak_ppm,
+            cosine_trust_bps,
+            aggregation_method,
+            verified_tokens,
+            verified_rollouts_passed,
+            base_backbone_sha256,
+            parent_delta_sha256,
+            delta_sha256,
+            verifier_receipt_hash,
+            pq_attestation_hash,
+            node_id,
+            wallet_address,
+        })
+    }
+
+    pub fn to_frame(&self) -> Vec<u8> {
+        encode_frame(OP_EVO_COMMIT_REQ, &self.encode())
+    }
+}
+
+/// `0x5D` (`OP_EVO_COMMIT_RESP`) Pure binary uniform-subspace delta commitment response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvoCommitResponse {
+    pub status: u8,
+    pub accepted: bool,
+    pub contribution_digest: [u8; 32],
+    pub receipt_digest: [u8; 32],
+    pub reward_micro_units: u64,
+    pub reject_reason: String,
+}
+
+impl EvoCommitResponse {
+    pub fn error(status: u8, reject_reason: impl Into<String>) -> Self {
+        Self {
+            status,
+            accepted: false,
+            contribution_digest: [0u8; 32],
+            receipt_digest: [0u8; 32],
+            reward_micro_units: 0,
+            reject_reason: reject_reason.into(),
+        }
+    }
+
+    pub fn rejected(
+        status: u8,
+        contribution_digest: [u8; 32],
+        reject_reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            accepted: false,
+            contribution_digest,
+            receipt_digest: [0u8; 32],
+            reward_micro_units: 0,
+            reject_reason: reject_reason.into(),
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(76 + self.reject_reason.len());
+        out.push(self.status);
+        out.push(u8::from(self.accepted));
+        out.extend_from_slice(&self.contribution_digest);
+        out.extend_from_slice(&self.receipt_digest);
+        out.extend_from_slice(&self.reward_micro_units.to_be_bytes());
+        push_str(&mut out, &self.reject_reason);
+        out
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(payload);
+        let status = r.read_u8()?;
+        let accepted_raw = r.read_u8()?;
+        if accepted_raw > 1 {
+            return None;
+        }
+        let contribution_digest = r.read_bytes32()?;
+        let receipt_digest = r.read_bytes32()?;
+        let reward_micro_units = r.read_u64_be()?;
+        let reject_reason = r.read_str()?;
+        if !r.is_exhausted() {
+            return None;
+        }
+        Some(Self {
+            status,
+            accepted: accepted_raw == 1,
+            contribution_digest,
+            receipt_digest,
+            reward_micro_units,
+            reject_reason,
+        })
+    }
+
+    pub fn to_frame(&self) -> Vec<u8> {
+        encode_frame(OP_EVO_COMMIT_RESP, &self.encode())
+    }
+}
+
 // ---- Direct Pure Binary Dispatcher (Zero JSON, Zero HTTP) -------------------
 
 fn error_response_for_op(op: u16, status: u8, msg: &str) -> Vec<u8> {
@@ -1127,11 +1302,12 @@ fn error_response_for_op(op: u16, status: u8, msg: &str) -> Vec<u8> {
         ZAP_OP_SI_RECEIPT => SiReceiptResponse::error(status, msg).to_frame(),
         ZAP_OP_SI_SLASH => SiSlashResponse::error(status, msg).to_frame(),
         ZAP_OP_SI_PROMOTE => SiPromoteResponse::error(status, msg).to_frame(),
+        OP_EVO_COMMIT_REQ => EvoCommitResponse::error(status, msg).to_frame(),
         _ => encode_frame(op.saturating_add(1), &[status]),
     }
 }
 
-/// Dispatch a raw binary ZAP frame if its opcode is in `0x50..=0x5A` (even request opcodes).
+/// Dispatch a raw binary ZAP frame if its opcode is in `0x50..=0x5C` (even request opcodes).
 ///
 /// Returns `None` if `raw_frame` does not carry an SI @ Home request opcode so the caller
 /// can hand it off to another protocol handler. Otherwise returns the complete binary ZAP
@@ -1168,6 +1344,7 @@ pub fn dispatch(svc: Option<&SiAtHomeService>, raw_frame: &[u8]) -> Option<Vec<u
         ZAP_OP_SI_RECEIPT => handle_receipt(svc, payload),
         ZAP_OP_SI_SLASH => handle_slash(svc, payload),
         ZAP_OP_SI_PROMOTE => handle_promote(svc, payload),
+        OP_EVO_COMMIT_REQ => handle_evo_commit(svc, payload),
         _ => return None,
     };
     Some(resp)
@@ -1353,6 +1530,120 @@ fn handle_promote(svc: &SiAtHomeService, payload: &[u8]) -> Vec<u8> {
         .to_frame(),
         Err(SiAtHomeError { kind, message }) => {
             SiPromoteResponse::error(error_kind_to_status(kind), message).to_frame()
+        }
+    }
+}
+
+fn handle_evo_commit(svc: &SiAtHomeService, payload: &[u8]) -> Vec<u8> {
+    let Some(req) = EvoCommitRequest::decode(payload) else {
+        return EvoCommitResponse::error(STATUS_MALFORMED, "malformed EVO_COMMIT payload")
+            .to_frame();
+    };
+
+    let contribution_digest = canonical_commitment_digest(
+        &req.node_id,
+        &req.wallet_address,
+        req.parent_epoch_id,
+        &req.base_backbone_sha256,
+        &req.parent_delta_sha256,
+        &req.delta_sha256,
+        usize::from(req.tensor_count),
+        req.expert_diff_count,
+        req.ortho_leak_ppm,
+        &req.verifier_receipt_hash,
+        &req.pq_attestation_hash,
+    );
+
+    if req.expert_diff_count != EVO_EXPERT_DIFFS_ALLOWED {
+        return EvoCommitResponse::rejected(
+            STATUS_INVALID_INPUT,
+            contribution_digest,
+            format!(
+                "expert_diff_count={} violates zero routed expert diff invariant",
+                req.expert_diff_count
+            ),
+        )
+        .to_frame();
+    }
+    if usize::from(req.tensor_count) != EVO_SUBSPACE_TENSOR_COUNT {
+        return EvoCommitResponse::rejected(
+            STATUS_INVALID_INPUT,
+            contribution_digest,
+            format!(
+                "tensor_count={} must equal EVO_SUBSPACE_TENSOR_COUNT ({EVO_SUBSPACE_TENSOR_COUNT})",
+                req.tensor_count
+            ),
+        )
+        .to_frame();
+    }
+    if req.ortho_leak_ppm > MAX_ORTHO_LEAK_PPM {
+        return EvoCommitResponse::rejected(
+            STATUS_INVALID_INPUT,
+            contribution_digest,
+            format!(
+                "ortho_leak_ppm={} exceeds MAX_ORTHO_LEAK_PPM ({MAX_ORTHO_LEAK_PPM})",
+                req.ortho_leak_ppm
+            ),
+        )
+        .to_frame();
+    }
+    if req.cosine_trust_bps < DEFAULT_MIN_COSINE_TRUST_BPS {
+        return EvoCommitResponse::rejected(
+            STATUS_INVALID_INPUT,
+            contribution_digest,
+            format!(
+                "cosine_trust_bps={} below minimum trust threshold ({DEFAULT_MIN_COSINE_TRUST_BPS})",
+                req.cosine_trust_bps
+            ),
+        )
+        .to_frame();
+    }
+    if AggregationMethod::from_wire(req.aggregation_method).is_none() {
+        return EvoCommitResponse::rejected(
+            STATUS_INVALID_INPUT,
+            contribution_digest,
+            "aggregation_method must be 0 (TrimmedMean), 1 (Krum), or 2 (TiesRobust)",
+        )
+        .to_frame();
+    }
+    if req.base_backbone_sha256 == [0u8; 32]
+        || req.parent_delta_sha256 == [0u8; 32]
+        || req.delta_sha256 == [0u8; 32]
+    {
+        return EvoCommitResponse::rejected(
+            STATUS_INVALID_INPUT,
+            contribution_digest,
+            "base_backbone_sha256, parent_delta_sha256, and delta_sha256 must be non-zero",
+        )
+        .to_frame();
+    }
+
+    match svc.submit_receipt_direct(DirectReceiptInput {
+        node_id: req.node_id,
+        wallet_address: req.wallet_address,
+        work_class: WorkClass::NullspaceDeltaStep,
+        model_sha256: req.base_backbone_sha256,
+        input_digest: req.parent_delta_sha256,
+        output_digest: req.delta_sha256,
+        verified_tokens: req.verified_tokens,
+        verified_rollouts_passed: req.verified_rollouts_passed,
+        spot_check_seed: req.verifier_receipt_hash,
+        spot_check_passed: true,
+        pq_attestation_hash: req.pq_attestation_hash,
+        expected_digest: [0u8; 32],
+    }) {
+        Ok(res) => EvoCommitResponse {
+            status: STATUS_OK,
+            accepted: true,
+            contribution_digest,
+            receipt_digest: res.receipt_digest,
+            reward_micro_units: res.reward_micro_units,
+            reject_reason: String::new(),
+        }
+        .to_frame(),
+        Err(SiAtHomeError { kind, message }) => {
+            EvoCommitResponse::rejected(error_kind_to_status(kind), contribution_digest, message)
+                .to_frame()
         }
     }
 }
@@ -1740,6 +2031,7 @@ mod tests {
             (ZAP_OP_SI_RECEIPT, ZAP_OP_SI_RECEIPT_RESP),
             (ZAP_OP_SI_SLASH, ZAP_OP_SI_SLASH_RESP),
             (ZAP_OP_SI_PROMOTE, ZAP_OP_SI_PROMOTE_RESP),
+            (OP_EVO_COMMIT_REQ, OP_EVO_COMMIT_RESP),
         ] {
             let bad = encode_frame(op, &[0xFF, 0xFE, 0xFD]);
             let resp = dispatch(Some(&svc), &bad).unwrap();
@@ -2088,5 +2380,124 @@ mod tests {
         assert_eq!(svc.promotion_entries().len(), 2);
 
         srv.abort();
+    }
+
+    #[test]
+    fn evo_commit_0x5c_to_0x5d_binary_round_trip_accepts_valid_and_rejects_expert_diffs_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = SiAtHomeService::new(tmp.path().to_path_buf(), bc250_probe());
+
+        let ok_req = EvoCommitRequest {
+            parent_epoch_id: 7,
+            tensor_count: EVO_SUBSPACE_TENSOR_COUNT as u16,
+            expert_diff_count: 0,
+            ortho_leak_ppm: 3,
+            cosine_trust_bps: 8500,
+            aggregation_method: AggregationMethod::TrimmedMean.to_wire(),
+            verified_tokens: 57,
+            verified_rollouts_passed: 1,
+            base_backbone_sha256: [0x11; 32],
+            parent_delta_sha256: [0x22; 32],
+            delta_sha256: [0x33; 32],
+            verifier_receipt_hash: [0x44; 32],
+            pq_attestation_hash: [0x55; 32],
+            node_id: "bc250-evo-01".into(),
+            wallet_address: VEC_OPEN_INFERENCE_WALLET.into(),
+        };
+
+        let req_frame = ok_req.to_frame();
+        assert_zero_json_zero_http(&req_frame, "0x5C evo commit req");
+        let (req_op, req_pl) = decode_frame(&req_frame).unwrap();
+        assert_eq!(req_op, OP_EVO_COMMIT_REQ);
+        assert_eq!(EvoCommitRequest::decode(req_pl).unwrap(), ok_req);
+
+        let resp_frame = dispatch(Some(&svc), &req_frame).expect("0x5C must dispatch");
+        assert_eq!(&resp_frame[0..4], ZAP_MAGIC);
+        assert!(!resp_frame.windows(5).any(|w| w == b"HTTP/"));
+        let (resp_op, resp_pl) = decode_frame(&resp_frame).unwrap();
+        assert_eq!(resp_op, OP_EVO_COMMIT_RESP);
+
+        let resp = EvoCommitResponse::decode(resp_pl).unwrap();
+        assert_eq!(resp_pl.len(), 76 + resp.reject_reason.len());
+        assert_eq!(resp.status, STATUS_OK);
+        assert!(resp.accepted);
+        assert!(resp.reject_reason.is_empty());
+        assert_ne!(resp.contribution_digest, [0u8; 32]);
+        assert_ne!(resp.receipt_digest, [0u8; 32]);
+        assert_eq!(resp.reward_micro_units, 57 * 4 + 10_000);
+
+        let expected_contrib_digest = canonical_commitment_digest(
+            &ok_req.node_id,
+            &ok_req.wallet_address,
+            ok_req.parent_epoch_id,
+            &ok_req.base_backbone_sha256,
+            &ok_req.parent_delta_sha256,
+            &ok_req.delta_sha256,
+            usize::from(ok_req.tensor_count),
+            ok_req.expert_diff_count,
+            ok_req.ortho_leak_ppm,
+            &ok_req.verifier_receipt_hash,
+            &ok_req.pq_attestation_hash,
+        );
+        assert_eq!(resp.contribution_digest, expected_contrib_digest);
+
+        // Verify NullspaceDeltaStep receipt persisted and settled in service status.
+        let snap = svc.status_snapshot();
+        assert_eq!(snap.total_receipts, 1);
+        assert_eq!(snap.work_class_breakdown.nullspace_delta_step.receipts, 1);
+        assert_eq!(
+            snap.work_class_breakdown.nullspace_delta_step.micro_units,
+            resp.reward_micro_units
+        );
+
+        // Fail-closed rejection when expert_diff_count > 0.
+        let bad_expert = EvoCommitRequest {
+            expert_diff_count: 1,
+            delta_sha256: [0x34; 32],
+            ..ok_req.clone()
+        };
+        let bad_frame = bad_expert.to_frame();
+        assert_zero_json_zero_http(&bad_frame, "0x5C evo commit bad expert");
+        let bad_resp_frame = dispatch(Some(&svc), &bad_frame).expect("0x5C must dispatch");
+        assert_eq!(&bad_resp_frame[0..4], ZAP_MAGIC);
+        assert!(!bad_resp_frame.windows(5).any(|w| w == b"HTTP/"));
+        let (bad_op, bad_pl) = decode_frame(&bad_resp_frame).unwrap();
+        assert_eq!(bad_op, OP_EVO_COMMIT_RESP);
+        let bad_resp = EvoCommitResponse::decode(bad_pl).unwrap();
+        assert_eq!(bad_pl.len(), 76 + bad_resp.reject_reason.len());
+        assert_eq!(bad_resp.status, STATUS_INVALID_INPUT);
+        assert!(!bad_resp.accepted);
+        assert_eq!(bad_resp.receipt_digest, [0u8; 32]);
+        assert_eq!(bad_resp.reward_micro_units, 0);
+        assert!(bad_resp.reject_reason.contains("expert_diff_count"));
+
+        // Fail-closed rejection when ortho_leak_ppm > 10.
+        let bad_leak = EvoCommitRequest {
+            ortho_leak_ppm: 11,
+            delta_sha256: [0x35; 32],
+            ..ok_req.clone()
+        };
+        let leak_resp_frame = dispatch(Some(&svc), &bad_leak.to_frame()).unwrap();
+        let (_, leak_pl) = decode_frame(&leak_resp_frame).unwrap();
+        let leak_resp = EvoCommitResponse::decode(leak_pl).unwrap();
+        assert_eq!(leak_resp.status, STATUS_INVALID_INPUT);
+        assert!(!leak_resp.accepted);
+        assert!(leak_resp.reject_reason.contains("ortho_leak_ppm"));
+
+        // Fail-closed rejection when cosine_trust_bps < 2500 (sign-flip).
+        let bad_cos = EvoCommitRequest {
+            cosine_trust_bps: -5000,
+            delta_sha256: [0x36; 32],
+            ..ok_req
+        };
+        let cos_resp_frame = dispatch(Some(&svc), &bad_cos.to_frame()).unwrap();
+        let (_, cos_pl) = decode_frame(&cos_resp_frame).unwrap();
+        let cos_resp = EvoCommitResponse::decode(cos_pl).unwrap();
+        assert_eq!(cos_resp.status, STATUS_INVALID_INPUT);
+        assert!(!cos_resp.accepted);
+        assert!(cos_resp.reject_reason.contains("cosine_trust_bps"));
+
+        // Total receipts must remain 1 (none of the rejected commits leaked into ledger).
+        assert_eq!(svc.status_snapshot().total_receipts, 1);
     }
 }

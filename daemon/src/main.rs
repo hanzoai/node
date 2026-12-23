@@ -31,6 +31,8 @@ mod dev_native;
 mod engine;
 mod engine_spec;
 mod events;
+#[allow(dead_code)]
+mod evo_mining;
 mod gen_runner;
 mod ha;
 mod http;
