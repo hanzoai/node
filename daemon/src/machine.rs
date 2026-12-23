@@ -429,12 +429,26 @@ pub fn beat(
     busy: i32,
     post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
 ) -> Result<(u16, Value), String> {
+    let wire_gpus: Vec<Value> = gpus
+        .iter()
+        .map(|g| {
+            let mut m = serde_json::Map::new();
+            m.insert("index".into(), json!(g.index));
+            m.insert("name".into(), json!(g.name));
+            m.insert("backend".into(), json!(g.backend));
+            m.insert("memory_gb".into(), json!(g.memory_gb));
+            if !g.uuid.is_empty() {
+                m.insert("uuid".into(), json!(g.uuid));
+            }
+            Value::Object(m)
+        })
+        .collect();
     let doc = json!({
         "at": rfc3339_now(),
         "version": version,
         "zap": zap,
         "providers": providers,
-        "gpus": gpus,
+        "gpus": wire_gpus,
         "busy": busy,
     })
     .to_string();
@@ -907,14 +921,14 @@ mod tests {
             let beat_gpus = doc["gpus"].as_array().unwrap();
             assert_eq!(beat_gpus.len(), expected_len);
             if expected_len > 0 {
-                assert_eq!(beat_gpus[0]["id"], format!("{dev_id}-gpu0"));
+                assert!(beat_gpus[0].get("id").is_none());
                 assert_eq!(beat_gpus[0]["index"], 0);
                 assert_eq!(beat_gpus[0]["backend"], "CUDA");
                 assert!(beat_gpus[0]["memory_gb"].as_u64().unwrap() > 0);
                 assert!(!beat_gpus[0]["uuid"].as_str().unwrap().is_empty());
             }
             if expected_len == 8 {
-                assert_eq!(beat_gpus[7]["id"], format!("{dev_id}-gpu7"));
+                assert!(beat_gpus[7].get("id").is_none());
                 assert_eq!(beat_gpus[7]["index"], 7);
                 assert_eq!(beat_gpus[7]["uuid"], "GPU-h200-0007");
             }
