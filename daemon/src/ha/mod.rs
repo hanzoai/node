@@ -18,6 +18,7 @@ pub mod keeper_adapter;
 pub mod keeper_server;
 pub mod kine;
 pub mod lease_coordinator;
+pub mod lease_tls;
 pub mod pg_tls;
 pub mod promoter;
 pub mod quasar_bft;
@@ -40,6 +41,7 @@ use crate::ha::lease_coordinator::{
     LeaseCoordinatorHandle, ServiceHaPolicy, DEFAULT_LEASE_TTL_SECS, DEFAULT_RENEW_INTERVAL_SECS,
     HA_CONFIG_END, HA_CONFIG_PREFIX, MIN_POLICY_RENEW_INTERVAL_MS,
 };
+use crate::ha::lease_tls::{LeaseTlsConfig, LeaseTlsServer, LeaseTlsServerHandle};
 use crate::ha::quasar_zap::{
     QuasarZapServer, QuasarZapServerConfig, QuasarZapServerHandle, QuasarZapTlsConfig,
     HANZO_NETWORK_CHAIN_ID,
@@ -92,6 +94,12 @@ pub struct HaConfig {
     pub quasar_zap_cluster_seed: Option<String>,
     /// Chain ID embedded in signed `QuasarCert`s (defaults to `36963` / `hanzo.network`).
     pub quasar_zap_chain_id: u32,
+    /// Optional dedicated Pure-PQ mTLS 1.3 HTTPS `/v1/ha/leases`-only listener (e.g. `0.0.0.0:9183`).
+    pub lease_tls_listen: Option<String>,
+    /// Fail-closed Pure-PQ mTLS 1.3 TLS config for the dedicated lease listener.
+    pub lease_tls: QuasarZapTlsConfig,
+    /// Optional Bearer token file (`HANZO_HA_LEASE_TOKEN_FILE`) authorizing lease writes.
+    pub lease_token_file: Option<PathBuf>,
     pub data_dir: PathBuf,
     pub quasar_listen: String,
     pub quasar_advertise: String,
@@ -514,6 +522,35 @@ impl HaConfig {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(HANZO_NETWORK_CHAIN_ID);
 
+        let lease_tls_listen = str_opt(&["HANZO_HA_LEASE_TLS_LISTEN"], "lease_tls_listen")
+            .filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"));
+        let lease_tls = QuasarZapTlsConfig {
+            enabled: lease_tls_listen.is_some(),
+            require_client_cert: true,
+            cert_path: str_opt(&["HANZO_HA_LEASE_TLS_CERT"], "lease_tls_cert")
+                .map(PathBuf::from)
+                .or_else(|| quasar_zap_tls.cert_path.clone()),
+            key_path: str_opt(&["HANZO_HA_LEASE_TLS_KEY"], "lease_tls_key")
+                .map(PathBuf::from)
+                .or_else(|| quasar_zap_tls.key_path.clone()),
+            ca_path: str_opt(&["HANZO_HA_LEASE_TLS_CA"], "lease_tls_ca")
+                .map(PathBuf::from)
+                .or_else(|| quasar_zap_tls.ca_path.clone()),
+            ..Default::default()
+        };
+        let lease_token_file = str_opt(&["HANZO_HA_LEASE_TOKEN_FILE"], "lease_token_file")
+            .map(PathBuf::from);
+        if lease_tls_listen.is_some()
+            && (lease_tls.cert_path.is_none()
+                || lease_tls.key_path.is_none()
+                || lease_tls.ca_path.is_none())
+        {
+            keeper_config_errors.push(
+                "lease-tls Pure-PQ mTLS requires HANZO_HA_LEASE_TLS_{CERT,KEY,CA} or HANZO_HA_QUASAR_ZAP_TLS_{CERT,KEY,CA}"
+                    .into(),
+            );
+        }
+
         let data_dir = str_opt(&["HANZO_HA_DATA_DIR"], "data_dir")
             .map(PathBuf::from)
             .unwrap_or_else(|| paths::data().join("ha"));
@@ -636,6 +673,9 @@ impl HaConfig {
             quasar_zap_tls,
             quasar_zap_cluster_seed,
             quasar_zap_chain_id,
+            lease_tls_listen,
+            lease_tls,
+            lease_token_file,
             data_dir,
             quasar_listen,
             quasar_advertise,
@@ -738,6 +778,7 @@ struct RunningHa {
     server: KineServerHandle,
     keeper_server: Option<KeeperServerHandle>,
     quasar_zap_server: Option<QuasarZapServerHandle>,
+    lease_tls_server: Option<LeaseTlsServerHandle>,
     lease_coord: Option<Arc<LeaseCoordinatorHandle>>,
     #[allow(dead_code)]
     ha_handle: tokio::runtime::Handle,
@@ -764,6 +805,7 @@ pub struct Ha {
     backend_ref: StdMutex<Option<Arc<dyn StorageBackend>>>,
     keeper_ref: StdMutex<Option<(SocketAddr, bool, Arc<KeeperAdapter>)>>,
     quasar_zap_ref: StdMutex<Option<QuasarZapRef>>,
+    lease_tls_ref: StdMutex<Option<(SocketAddr, bool, bool)>>,
     coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
     engine_ref: StdMutex<Option<Arc<crate::engine::Engine>>>,
     public_state_cache: Arc<StdMutex<Option<Value>>>,
@@ -805,6 +847,7 @@ impl Ha {
             backend_ref: StdMutex::new(None),
             keeper_ref: StdMutex::new(None),
             quasar_zap_ref: StdMutex::new(None),
+            lease_tls_ref: StdMutex::new(None),
             coord_ref: StdMutex::new(None),
             engine_ref: StdMutex::new(None),
             public_state_cache: Arc::new(StdMutex::new(None)),
@@ -954,12 +997,20 @@ impl Ha {
             ..Default::default()
         };
 
+        let lease_tls_listen = self.cfg.lease_tls_listen.clone();
+        let lease_tls_cfg = LeaseTlsConfig {
+            node_id: self.cfg.node_id.clone(),
+            tls: self.cfg.lease_tls.clone(),
+            token_file: self.cfg.lease_token_file.clone(),
+        };
+
         let boot_res: Result<
             (
                 Arc<dyn StorageBackend>,
                 KineServerHandle,
                 Option<KeeperServerHandle>,
                 Option<QuasarZapServerHandle>,
+                Option<LeaseTlsServerHandle>,
             ),
             String,
         > = ha_handle
@@ -1024,13 +1075,31 @@ impl Ha {
                 } else {
                     None
                 };
-                Ok((backend, server, keeper_server, quasar_zap_server))
+                let lease_tls_server = if let Some(lt_addr) = lease_tls_listen {
+                    match LeaseTlsServer::serve(Arc::clone(&backend), &lt_addr, lease_tls_cfg).await {
+                        Ok(lth) => Some(lth),
+                        Err(e) => {
+                            if let Some(qz) = quasar_zap_server {
+                                qz.stop().await;
+                            }
+                            if let Some(ks) = keeper_server {
+                                ks.stop().await;
+                            }
+                            server.stop().await;
+                            backend.stop().await;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((backend, server, keeper_server, quasar_zap_server, lease_tls_server))
             })
             .await
             .map_err(|e| format!("ha boot join: {e}"))
             .and_then(|r| r);
 
-        let (backend, server, keeper_server, quasar_zap_server) = match boot_res {
+        let (backend, server, keeper_server, quasar_zap_server, lease_tls_server) = match boot_res {
             Ok(quad) => quad,
             Err(msg) => {
                 dedicated_rt
@@ -1068,12 +1137,16 @@ impl Ha {
                 metrics: m,
             }
         });
+        *self.lease_tls_ref.lock().unwrap() = lease_tls_server
+            .as_ref()
+            .map(|lt| (lt.listen_addr, lt.pure_pq, lt.mtls));
         *self.backend_ref.lock().unwrap() = Some(Arc::clone(&backend));
         *rt = Some(RunningHa {
             backend,
             server,
             keeper_server,
             quasar_zap_server,
+            lease_tls_server,
             lease_coord,
             ha_handle,
             dedicated_rt,
@@ -1161,6 +1234,7 @@ impl Ha {
         *self.backend_ref.lock().unwrap() = None;
         *self.keeper_ref.lock().unwrap() = None;
         *self.quasar_zap_ref.lock().unwrap() = None;
+        *self.lease_tls_ref.lock().unwrap() = None;
         *self.coord_ref.lock().unwrap() = None;
         let running = match tokio::time::timeout(Duration::from_secs(2), self.runtime.lock()).await {
             Ok(mut guard) => guard.take(),
@@ -1171,11 +1245,15 @@ impl Ha {
                 lc.stop();
             }
             if let Some(ha_handle) = r.dedicated_rt.handle() {
+                let lease_tls_server = r.lease_tls_server.take();
                 let keeper_server = r.keeper_server.take();
                 let quasar_zap_server = r.quasar_zap_server.take();
                 let server = r.server;
                 let backend = r.backend;
                 let stop_fut = ha_handle.spawn(async move {
+                    if let Some(lt) = lease_tls_server {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), lt.stop()).await;
+                    }
                     if let Some(qz) = quasar_zap_server {
                         let _ = tokio::time::timeout(Duration::from_secs(2), qz.stop()).await;
                     }
@@ -1190,6 +1268,9 @@ impl Ha {
                     .shutdown_off_thread(Duration::from_millis(200))
                     .await;
             } else {
+                if let Some(lt) = r.lease_tls_server.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), lt.stop()).await;
+                }
                 if let Some(qz) = r.quasar_zap_server.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(2), qz.stop()).await;
                 }
@@ -1289,6 +1370,22 @@ impl Ha {
                         "last_height": last_height,
                         "active_watch_subscribers": active_watch_subscribers,
                         "active_connections": active_connections,
+                    })
+                })
+                .unwrap_or(Value::Null),
+            "lease_tls_listen": self.cfg.lease_tls_listen,
+            "lease_tls": self
+                .lease_tls_ref
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(addr, pure_pq, mtls)| {
+                    json!({
+                        "running": true,
+                        "listen": addr.to_string(),
+                        "protocol": "https-lease-only",
+                        "pure_pq": *pure_pq,
+                        "mtls": *mtls,
                     })
                 })
                 .unwrap_or(Value::Null),
@@ -2584,6 +2681,9 @@ mod tests {
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
             quasar_zap_chain_id: HANZO_NETWORK_CHAIN_ID,
+            lease_tls_listen: None,
+            lease_tls: QuasarZapTlsConfig::default(),
+            lease_token_file: None,
             data_dir: dir.path().to_path_buf(),
             quasar_listen: String::new(),
             quasar_advertise: String::new(),
@@ -3897,6 +3997,9 @@ mod tests {
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
             quasar_zap_chain_id: HANZO_NETWORK_CHAIN_ID,
+            lease_tls_listen: None,
+            lease_tls: QuasarZapTlsConfig::default(),
+            lease_token_file: None,
             data_dir: dir.path().to_path_buf(),
             quasar_listen: format!("127.0.0.1:{quasar_port}"),
             quasar_advertise: format!("127.0.0.1:{quasar_port}"),
@@ -4114,6 +4217,9 @@ mod tests {
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
             quasar_zap_chain_id: HANZO_NETWORK_CHAIN_ID,
+            lease_tls_listen: None,
+            lease_tls: QuasarZapTlsConfig::default(),
+            lease_token_file: None,
             data_dir: d.to_path_buf(),
             quasar_listen: format!("127.0.0.1:{qp}"),
             quasar_advertise: format!("127.0.0.1:{qp}"),
