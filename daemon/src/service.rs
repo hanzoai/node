@@ -14,12 +14,18 @@ use std::path::{Path, PathBuf};
 
 /// The one Linux systemd unit name.
 pub const LINUX_UNIT_NAME: &str = "hanzo.service";
+/// Canonical independent Linux systemd unit name for the `hanzo-vm` k3s guest.
+#[allow(dead_code)]
+pub const LINUX_VM_UNIT_NAME: &str = "hanzo-vm-k3s.service";
 /// Canonical macOS launchd label.
 pub const MACOS_LABEL: &str = "ai.hanzo.hanzod";
 /// Canonical Windows Task Scheduler task name.
 pub const WINDOWS_TASK_NAME: &str = "HanzoNode";
 
 /// Renders the canonical Linux `hanzo.service` systemd unit file.
+///
+/// Uses `KillMode=process` so restarting `hanzo.service` during rolling upgrades
+/// never sends SIGTERM/SIGKILL to child or sibling `hanzo-vm` / `k3s-node` processes.
 pub fn render_linux_systemd_unit(exe: &Path, home: &Path, system: bool) -> String {
     let exe_str = exe.display();
     let home_str = home.display();
@@ -41,6 +47,7 @@ Wants=network-online.target\n\
 \n\
 [Service]\n\
 Type=simple\n\
+KillMode=process\n\
 Environment=\"PATH={path_env}\"\n\
 ExecStart={exe_str}\n\
 Restart=always\n\
@@ -48,6 +55,107 @@ RestartSec=3\n\
 TimeoutStopSec=90\n\
 LimitNOFILE=1048576:1048576\n\
 Nice=-10\n\
+\n\
+[Install]\n\
+WantedBy={wanted_by}\n"
+    )
+}
+
+/// Configuration for the independent Linux `hanzo-vm-k3s.service` systemd unit.
+///
+/// Decoupling `hanzo-vm` / `k3s-node` into its own unit (matching `dgx`'s layout)
+/// lets `hanzo.service` perform rolling upgrades without disrupting the k3s VM.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxVmUnitConfig {
+    pub vm_exe: PathBuf,
+    pub home: PathBuf,
+    pub args: Vec<String>,
+    pub env_file: Option<PathBuf>,
+    pub stop_timeout_secs: u64,
+    pub system: bool,
+}
+
+#[allow(dead_code)]
+impl LinuxVmUnitConfig {
+    /// Default user-unit configuration for `hanzo-vm-k3s.service`.
+    pub fn k3s_default(vm_exe: PathBuf, home: PathBuf) -> Self {
+        Self {
+            vm_exe,
+            env_file: Some(home.join(".config/hanzo/hanzo-vm-k3s.env")),
+            home,
+            args: vec![
+                "run".into(),
+                "--persist".into(),
+                "k3s-node".into(),
+                "--allow-absolute-mounts".into(),
+            ],
+            stop_timeout_secs: 90,
+            system: false,
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn systemd_quote_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '$')
+    {
+        let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        arg.to_string()
+    }
+}
+
+/// Renders the independent Linux `hanzo-vm-k3s.service` systemd unit file.
+///
+/// Intentionally orders `After=network-online.target hanzo.service` WITHOUT
+/// `PartOf=` or `BindsTo=` so `systemctl restart hanzo.service` never restarts
+/// or kills the k3s VM.
+#[allow(dead_code)]
+pub fn render_linux_vm_systemd_unit(cfg: &LinuxVmUnitConfig) -> String {
+    let home_str = cfg.home.display();
+    let path_env = if cfg.system {
+        "/usr/local/bin:/usr/bin:/bin".to_string()
+    } else {
+        format!(
+            "{home_str}/.hanzo/bin:{home_str}/.local/bin:{home_str}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+        )
+    };
+    let wanted_by = if cfg.system {
+        "multi-user.target"
+    } else {
+        "default.target"
+    };
+    let mut exec_parts = vec![systemd_quote_arg(&cfg.vm_exe.display().to_string())];
+    for a in &cfg.args {
+        exec_parts.push(systemd_quote_arg(a));
+    }
+    let exec_start = exec_parts.join(" ");
+    let env_file_line = match &cfg.env_file {
+        Some(p) => format!("EnvironmentFile=-{}\n", p.display()),
+        None => String::new(),
+    };
+    let timeout_stop = cfg.stop_timeout_secs.max(30);
+    format!(
+        "[Unit]\n\
+Description=Hanzo k3s System VM (hanzo-vm)\n\
+After=network-online.target {LINUX_UNIT_NAME}\n\
+Wants=network-online.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+KillMode=mixed\n\
+Environment=\"PATH={path_env}\"\n\
+{env_file_line}\
+ExecStart={exec_start}\n\
+Restart=always\n\
+RestartSec=5\n\
+TimeoutStopSec={timeout_stop}\n\
+LimitNOFILE=1048576:1048576\n\
 \n\
 [Install]\n\
 WantedBy={wanted_by}\n"
@@ -438,6 +546,7 @@ mod tests {
             false,
         );
         assert!(u.contains("ExecStart=/home/z/.local/bin/hanzod"));
+        assert!(u.contains("KillMode=process"));
         assert!(u.contains("WantedBy=default.target"));
         assert!(!u.contains("Alias="));
         assert!(u.contains("Restart=always"));
@@ -452,8 +561,46 @@ mod tests {
             Path::new("/root"),
             true,
         );
+        assert!(u.contains("KillMode=process"));
         assert!(u.contains("WantedBy=multi-user.target"));
         assert!(u.contains("ExecStart=/usr/local/bin/hanzod"));
+    }
+
+    #[test]
+    fn linux_vm_unit_is_decoupled_from_hanzo_service_restarts() {
+        let cfg = LinuxVmUnitConfig::k3s_default(
+            PathBuf::from("/home/z/.local/bin/hanzo-vm"),
+            PathBuf::from("/home/z"),
+        );
+        let u = render_linux_vm_systemd_unit(&cfg);
+        assert_eq!(LINUX_VM_UNIT_NAME, "hanzo-vm-k3s.service");
+        assert!(u.contains("After=network-online.target hanzo.service"));
+        assert!(
+            !u.contains("PartOf="),
+            "VM unit must not use PartOf=hanzo.service"
+        );
+        assert!(
+            !u.contains("BindsTo="),
+            "VM unit must not use BindsTo=hanzo.service"
+        );
+        assert!(u.contains("KillMode=mixed"));
+        assert!(u.contains("EnvironmentFile=-/home/z/.config/hanzo/hanzo-vm-k3s.env"));
+        assert!(u.contains(
+            "ExecStart=/home/z/.local/bin/hanzo-vm run --persist k3s-node --allow-absolute-mounts"
+        ));
+        assert!(u.contains("Restart=always"));
+        assert!(u.contains("TimeoutStopSec=90"));
+        assert!(u.contains("LimitNOFILE=1048576:1048576"));
+        assert!(u.contains("WantedBy=default.target"));
+
+        let mut sys_cfg = cfg;
+        sys_cfg.system = true;
+        sys_cfg.env_file = None;
+        sys_cfg.args = vec!["run".into(), "--mount".into(), "/data/k3s with space:/var/lib/rancher:rw".into()];
+        let sys_u = render_linux_vm_systemd_unit(&sys_cfg);
+        assert!(sys_u.contains("WantedBy=multi-user.target"));
+        assert!(!sys_u.contains("EnvironmentFile="));
+        assert!(sys_u.contains("\"/data/k3s with space:/var/lib/rancher:rw\""));
     }
 
     #[test]

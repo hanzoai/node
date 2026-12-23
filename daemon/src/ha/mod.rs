@@ -25,6 +25,7 @@ pub mod quasar_bft;
 pub mod quasar_zap;
 pub mod state_ledger;
 pub mod store;
+pub mod upgrade;
 pub mod zapdb_store;
 pub mod wal;
 pub mod zap;
@@ -47,6 +48,10 @@ use crate::ha::quasar_zap::{
     HANZO_NETWORK_CHAIN_ID,
 };
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerEntry};
+use crate::ha::upgrade::{
+    ClusterUpgradeConfig, ClusterUpgradeCoordinator, ClusterUpgradeHandle, ClusterUpgradePlan,
+    DefaultUpgradeInstallOps,
+};
 use crate::ledger::Ledger;
 use crate::paths;
 use crate::table::{Fut, Reply, Standing, Subsystem};
@@ -780,6 +785,7 @@ struct RunningHa {
     quasar_zap_server: Option<QuasarZapServerHandle>,
     lease_tls_server: Option<LeaseTlsServerHandle>,
     lease_coord: Option<Arc<LeaseCoordinatorHandle>>,
+    upgrade_coord: Option<Arc<ClusterUpgradeHandle>>,
     #[allow(dead_code)]
     ha_handle: tokio::runtime::Handle,
     dedicated_rt: DedicatedHaRuntime,
@@ -807,6 +813,7 @@ pub struct Ha {
     quasar_zap_ref: StdMutex<Option<QuasarZapRef>>,
     lease_tls_ref: StdMutex<Option<(SocketAddr, bool, bool)>>,
     coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
+    upgrade_ref: StdMutex<Option<Arc<ClusterUpgradeHandle>>>,
     engine_ref: StdMutex<Option<Arc<crate::engine::Engine>>>,
     public_state_cache: Arc<StdMutex<Option<Value>>>,
     runtime: AsyncMutex<Option<RunningHa>>,
@@ -849,6 +856,7 @@ impl Ha {
             quasar_zap_ref: StdMutex::new(None),
             lease_tls_ref: StdMutex::new(None),
             coord_ref: StdMutex::new(None),
+            upgrade_ref: StdMutex::new(None),
             engine_ref: StdMutex::new(None),
             public_state_cache: Arc::new(StdMutex::new(None)),
             runtime: AsyncMutex::new(None),
@@ -870,6 +878,28 @@ impl Ha {
             }
         }
         self.cfg.node_id.clone()
+    }
+
+    /// True when an HA backend is attached and active (or clustered HA is enabled),
+    /// meaning `hanzod` self-updates MUST pass through the Quasar rolling-upgrade gate
+    /// instead of reloading simultaneously via `/v1/sync`.
+    pub fn is_rolling_upgrade_gated(&self) -> bool {
+        if self.cfg.disabled {
+            return false;
+        }
+        self.backend_ref.lock().unwrap().is_some()
+            || self.is_native_running()
+            || !self.cfg.peers.trim().is_empty()
+    }
+
+    /// True only while this node currently holds the Quasar `/hanzo/ha/upgrade/lock`
+    /// inside its local [`ClusterUpgradeHandle`].
+    pub fn holds_local_upgrade_lock(&self) -> bool {
+        self.upgrade_ref
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|u| u.holds_lock_locally())
     }
 
     /// Read the declarative [`crate::engine::NodeEngineSpec`] for `node` from Quasar
@@ -1123,6 +1153,18 @@ impl Ha {
         }
         *self.coord_ref.lock().unwrap() = lease_coord.clone();
 
+        let upgrade_cfg = ClusterUpgradeConfig::from_ha(
+            self.cfg.node_id.clone(),
+            &self.cfg.peers,
+            self.cfg.quorum,
+        );
+        let upgrade_coord = Some(Arc::new(ClusterUpgradeHandle::start(
+            upgrade_cfg,
+            Arc::clone(&backend),
+            &ha_handle,
+        )));
+        *self.upgrade_ref.lock().unwrap() = upgrade_coord.clone();
+
         *self.keeper_ref.lock().unwrap() = keeper_server
             .as_ref()
             .map(|ks| (ks.listen_addr, ks.tls_enabled, Arc::clone(ks.adapter())));
@@ -1148,6 +1190,7 @@ impl Ha {
             quasar_zap_server,
             lease_tls_server,
             lease_coord,
+            upgrade_coord,
             ha_handle,
             dedicated_rt,
         });
@@ -1236,11 +1279,15 @@ impl Ha {
         *self.quasar_zap_ref.lock().unwrap() = None;
         *self.lease_tls_ref.lock().unwrap() = None;
         *self.coord_ref.lock().unwrap() = None;
+        *self.upgrade_ref.lock().unwrap() = None;
         let running = match tokio::time::timeout(Duration::from_secs(2), self.runtime.lock()).await {
             Ok(mut guard) => guard.take(),
             Err(_) => None,
         };
         if let Some(mut r) = running {
+            if let Some(uc) = r.upgrade_coord.take() {
+                uc.stop();
+            }
             if let Some(lc) = r.lease_coord.take() {
                 lc.stop();
             }
@@ -2242,6 +2289,102 @@ impl Ha {
             }),
         )
     }
+
+    async fn upgrade_get_response(&self) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        let cfg = ClusterUpgradeConfig::from_ha(
+            self.cfg.node_id.clone(),
+            &self.cfg.peers,
+            self.cfg.quorum,
+        );
+        let ops = DefaultUpgradeInstallOps;
+        match ClusterUpgradeCoordinator::status_snapshot(
+            &backend,
+            &cfg.node_id,
+            &cfg.expected_members,
+            cfg.quorum_size,
+            &ops,
+        )
+        .await
+        {
+            Ok(snap) => Response::json(200, &json!(snap)),
+            Err(e) => Response::error(503, &e.to_string()),
+        }
+    }
+
+    async fn upgrade_post_response(&self, who: &str, body: &[u8]) -> Response {
+        let raw_plan: ClusterUpgradePlan = match serde_json::from_slice(body) {
+            Ok(p) => p,
+            Err(e) => return Response::error(400, &format!("invalid ClusterUpgradePlan JSON: {e}")),
+        };
+        let plan = match raw_plan.normalize_and_validate(who) {
+            Ok(p) => p,
+            Err(e) => return Response::error(400, &e),
+        };
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        let rev = match ClusterUpgradeCoordinator::write_plan(&backend, &plan).await {
+            Ok(r) => r,
+            Err(e) => return Response::error(503, &e.to_string()),
+        };
+        if let Some(coord) = self.upgrade_ref.lock().unwrap().clone() {
+            coord.notify();
+        }
+        self.ledger.record(
+            who,
+            "ha.upgrade.plan",
+            &format!(
+                "id={} version={} targets={} paused={} cancelled={}",
+                plan.id,
+                plan.version,
+                plan.artifacts.len(),
+                plan.paused,
+                plan.cancelled
+            ),
+        );
+        Response::json(
+            200,
+            &json!({
+                "ok": true,
+                "mod_rev": rev,
+                "plan": plan,
+            }),
+        )
+    }
+
+    async fn upgrade_delete_response(&self, who: &str) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        match ClusterUpgradeCoordinator::cancel_plan(&backend, who).await {
+            Ok(Some(plan)) => {
+                if let Some(coord) = self.upgrade_ref.lock().unwrap().clone() {
+                    coord.notify();
+                }
+                self.ledger.record(
+                    who,
+                    "ha.upgrade.cancel",
+                    &format!("id={} version={}", plan.id, plan.version),
+                );
+                Response::json(
+                    200,
+                    &json!({
+                        "ok": true,
+                        "cancelled": true,
+                        "plan": plan,
+                    }),
+                )
+            }
+            Ok(None) => Response::error(404, "no active cluster upgrade plan"),
+            Err(e) => Response::error(503, &e.to_string()),
+        }
+    }
 }
 
 impl Subsystem for Ha {
@@ -2346,6 +2489,21 @@ impl Subsystem for Ha {
                     Ok(Reply::Whole(self.config_put_response(who, svc, &req.body).await))
                 }
                 ("POST", "/v1/ha/grant") => Ok(Reply::Whole(self.grant(who, &req.body).await)),
+                ("GET", "/v1/ha/upgrade") => Ok(Reply::Whole(self.upgrade_get_response().await)),
+                ("POST", "/v1/ha/upgrade") => {
+                    if let Err(resp) = Self::require_ha_admin(who, standing) {
+                        return Ok(Reply::Whole(resp));
+                    }
+                    Ok(Reply::Whole(
+                        self.upgrade_post_response(who, &req.body).await,
+                    ))
+                }
+                ("DELETE", "/v1/ha/upgrade") => {
+                    if let Err(resp) = Self::require_ha_admin(who, standing) {
+                        return Ok(Reply::Whole(resp));
+                    }
+                    Ok(Reply::Whole(self.upgrade_delete_response(who).await))
+                }
                 _ => Ok(Reply::Whole(Response::error(404, "not found"))),
             }
         })

@@ -308,6 +308,7 @@ impl Daemon {
                     | "/v1/ha/state"
                     | "/v1/ha/public-state"
                     | "/v1/ha/leases"
+                    | "/v1/ha/upgrade"
                     | "/v1/cluster"
                     | "/v1/cluster/health"
                     | "/v1/k3s"
@@ -360,7 +361,9 @@ impl Daemon {
                         && (path == "/v1/ha/leases"
                             || path.starts_with("/v1/ha/leases/")
                             || path == "/v1/ha/config"
-                            || path.starts_with("/v1/ha/config/"))
+                            || path.starts_with("/v1/ha/config/")
+                            || path == "/v1/ha/upgrade"
+                            || path.starts_with("/v1/ha/upgrade/"))
                         && ha_lease_token_matches(b) =>
                 {
                     "ha/lease-client".into()
@@ -411,6 +414,7 @@ impl Daemon {
                 || path.starts_with("/v1/pulls")
                 || path.starts_with("/v1/mesh")
                 || path.starts_with("/v1/ha/config")
+                || path.starts_with("/v1/ha/upgrade")
                 || path == "/v1/node/capacity"
                 || path == "/v1/node/worker"
                 || path.starts_with("/v1/node/worker/")

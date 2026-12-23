@@ -4262,6 +4262,33 @@ impl StorageBackend for Arc<QuasarBackend> {
             .map_err(|e| BackendError::Internal(format!("quasar db_size join: {e}")))
     }
 
+    async fn step_down(&self) -> Result<bool, BackendError> {
+        if !self.cfg.is_clustered() {
+            return Ok(false);
+        }
+        let pause = self.cfg.lease_timeout.max(Duration::from_secs(15));
+        let now = Instant::now();
+        {
+            let mut m = self.serving.lock().unwrap();
+            let e = m.entry(self.cfg.node_id.clone()).or_insert(Serving {
+                failures: 0,
+                since: now,
+                until: None,
+            });
+            e.until = Some(now + pause);
+        }
+        {
+            let mut st = self.state.write().unwrap();
+            if st.current_writer == self.cfg.node_id {
+                st.current_writer.clear();
+            }
+        }
+        // Broadcast a fresh probe round so healthy peers observe our latest revision
+        // and immediately assume writer duties before this node reloads.
+        self.probe_peers().await;
+        Ok(true)
+    }
+
     fn status(&self) -> BackendStatus {
         let (has_quorum, writer_id, _, term, alive_peers) = self.cluster_role();
         let (_, current_revision, _, compact_revision) = self.store.meta();

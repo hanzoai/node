@@ -203,6 +203,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
                 let sync_core =
                     sync::SyncCore::new(mesh_fabric.clone(), ledger.clone(), engine.clone());
+                sync_core.attach_ha(ha_sub.clone());
                 let apps_sub = Arc::new(app_services::AppServices::new());
                 let si_at_home = Arc::new(si_at_home_api::SiAtHomeService::open_default(data.clone()));
                 let subs: Vec<Arc<dyn table::Subsystem>> = vec![

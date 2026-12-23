@@ -112,7 +112,7 @@ fn resolve_cloud_api() -> String {
         .to_string()
 }
 
-fn resolve_bearer_token() -> Option<String> {
+pub(crate) fn resolve_bearer_token() -> Option<String> {
     for var in [
         "HANZOD_SYNC_TOKEN",
         "HANZOD_MESH_TOKEN",
@@ -401,6 +401,7 @@ pub struct SyncCore {
     mesh: Arc<MeshFabric>,
     engine: Arc<Engine>,
     ledger: Arc<Ledger>,
+    ha: Mutex<Option<Arc<crate::ha::Ha>>>,
     /// The settings document the link is kept in (`hanzod.json`).
     settings: PathBuf,
     /// The device key this host links and signs with.
@@ -464,6 +465,7 @@ impl SyncCore {
             mesh,
             engine,
             ledger,
+            ha: Mutex::new(None),
             settings,
             key,
             stopped: AtomicBool::new(false),
@@ -476,6 +478,22 @@ impl SyncCore {
 
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Attach the local HA subsystem so auto-sync / `apply_now` never replaces or
+    /// reloads `hanzod` simultaneously across nodes without passing the Quasar
+    /// rolling-upgrade gate (`/v1/ha/upgrade`).
+    pub fn attach_ha(&self, ha: Arc<crate::ha::Ha>) {
+        *self.ha.lock().unwrap() = Some(ha);
+    }
+
+    /// Returns true when an HA backend is attached and active, and this node does
+    /// NOT currently hold the Quasar rolling-upgrade lock.
+    pub fn ha_blocks_direct_hanzod_reload(&self) -> bool {
+        let Some(ha) = self.ha.lock().unwrap().clone() else {
+            return false;
+        };
+        ha.is_rolling_upgrade_gated() && !ha.holds_local_upgrade_lock()
     }
 
     /// Whether the cloud revoked this host's device key (a 410).
@@ -623,18 +641,33 @@ impl SyncCore {
     }
 
     /// Check manifest and apply any verified pending updates.
+    ///
+    /// When an HA backend is attached, `hanzod` itself is gated behind the Quasar
+    /// rolling-upgrade coordinator (`/v1/ha/upgrade`) so cluster nodes never
+    /// self-reload simultaneously and jeopardize quorum.
     pub fn apply_now(&self, who: &str, trigger_reload: bool) -> Result<Value, String> {
         let manifest = self.check_now()?;
         let token = resolve_bearer_token();
         let bin_dir = default_bin_dir();
+        let ha_gated = self.ha_blocks_direct_hanzod_reload();
         let mut applied = Vec::new();
         let mut skipped = Vec::new();
+        let mut deferred = Vec::new();
         let mut errors = Vec::new();
         let mut self_updated = false;
 
         for art in &manifest.artifacts {
             let (current_ver, current_path, current_sha) = inspect_installed_component(&art.name);
             if !artifact_needs_update(&current_ver, current_sha.as_deref(), art) {
+                skipped.push(art.name.clone());
+                continue;
+            }
+            if art.name == "hanzod" && ha_gated {
+                deferred.push(json!({
+                    "name": art.name,
+                    "version": art.version,
+                    "reason": "HA backend attached; hanzod rolling upgrades must pass Quasar /v1/ha/upgrade quorum gate",
+                }));
                 skipped.push(art.name.clone());
                 continue;
             }
@@ -674,7 +707,7 @@ impl SyncCore {
 
         let cfg = self.config();
         let mut reload_scheduled = false;
-        if self_updated && trigger_reload && cfg.auto_reload {
+        if self_updated && trigger_reload && cfg.auto_reload && !self.ha_blocks_direct_hanzod_reload() {
             reload_scheduled = schedule_self_reload();
         }
 
@@ -684,6 +717,8 @@ impl SyncCore {
         Ok(json!({
             "applied": applied,
             "skipped": skipped,
+            "deferred": deferred,
+            "ha_upgrade_gated": ha_gated,
             "errors": errors,
             "reload_scheduled": reload_scheduled,
         }))
@@ -1105,14 +1140,13 @@ fn fetch_manifest(url: &str, bearer: Option<&str>) -> Result<ReleaseManifest, St
         .map_err(|e| format!("parsing release manifest from {url}: {e}"))
 }
 
-/// Download `artifact.url` to a sibling `.staging` file, verify its SHA-256
-/// strictly against `artifact.sha256`, and atomically swap it into `dest`
-/// (retaining a `.old` rollback copy on Windows/Unix).
-pub fn download_verify_and_swap(
+/// Download `artifact.url` into a sibling `.staging` file and verify its exact
+/// SHA-256 digest (failing closed on mismatch or invalid hex digest).
+pub fn download_and_verify_to_staging(
     artifact: &ReleaseArtifact,
     dest: &Path,
     bearer: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(PathBuf, String), String> {
     let expected_sha = artifact.sha256.trim().to_ascii_lowercase();
     if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!(
@@ -1185,21 +1219,122 @@ pub fn download_verify_and_swap(
             .map_err(|e| format!("chmod {}: {e}", staged.display()))?;
     }
 
+    Ok((staged, got_sha))
+}
+
+/// Sanity-check that a staged executable is non-empty, executable, and exits 0
+/// with non-empty version output when invoked with `--version`.
+pub fn sanity_check_executable(staged: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(staged)
+        .map_err(|e| format!("stat {}: {e}", staged.display()))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!("{} is missing or empty", staged.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod {}: {e}", staged.display()))?;
+        }
+    }
+    let mut child = crate::proc::bg_std_cmd(staged)
+        .arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn {} --version: {e}", staged.display()))?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} --version timed out after 5s", staged.display()));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("waiting for {} --version: {e}", staged.display()));
+            }
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("reading {} --version output: {e}", staged.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{} --version exited with {}",
+            staged.display(),
+            out.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty());
+    match first {
+        Some(line) => Ok(line.to_string()),
+        None => Err(format!("{} --version produced empty output", staged.display())),
+    }
+}
+
+/// Atomically move `dest` to `dest.old` and rename `staged` into `dest`.
+/// Rolls back if installation fails. When `keep_backup` is true, retains the
+/// `.old` rollback copy on disk.
+pub fn atomic_swap_binary(
+    staged: &Path,
+    dest: &Path,
+    keep_backup: bool,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {}: {e}", staged.display()))?;
+    }
+
     let backup = dest.with_extension("old");
     let _ = std::fs::remove_file(&backup);
+    let mut backed_up = false;
     if dest.exists() {
         std::fs::rename(dest, &backup)
             .map_err(|e| format!("moving {} aside: {e}", dest.display()))?;
+        backed_up = true;
     }
-    if let Err(e) = std::fs::rename(&staged, dest) {
+    if let Err(e) = std::fs::rename(staged, dest) {
         // Roll back immediately if swap fails.
-        if backup.exists() {
+        if backed_up && backup.exists() {
             let _ = std::fs::rename(&backup, dest);
         }
-        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_file(staged);
         return Err(format!("installing {}: {e}", dest.display()));
     }
-    let _ = std::fs::remove_file(&backup);
+    if keep_backup && backed_up {
+        Ok(Some(backup))
+    } else {
+        let _ = std::fs::remove_file(&backup);
+        Ok(None)
+    }
+}
+
+/// Download `artifact.url` to a sibling `.staging` file, verify its SHA-256
+/// strictly against `artifact.sha256`, and atomically swap it into `dest`
+/// (retaining a `.old` rollback copy on Windows/Unix).
+pub fn download_verify_and_swap(
+    artifact: &ReleaseArtifact,
+    dest: &Path,
+    bearer: Option<&str>,
+) -> Result<String, String> {
+    let (staged, got_sha) = download_and_verify_to_staging(artifact, dest, bearer)?;
+    atomic_swap_binary(&staged, dest, true)?;
     Ok(got_sha)
 }
 
@@ -1317,7 +1452,7 @@ fn post_heartbeat(
 /// Under systemd (`INVOCATION_ID` present), exiting cleanly lets systemd restart
 /// the new binary immediately. Otherwise, spawns the updated executable in a
 /// detached helper after a short delay so the current HTTP reply can flush.
-fn schedule_self_reload() -> bool {
+pub(crate) fn schedule_self_reload() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -1793,5 +1928,77 @@ mod tests {
         assert_eq!(next_heartbeat_sleep_secs(30, Some(200)), 30);
         assert_eq!(next_heartbeat_sleep_secs(30, Some(503)), 30);
         assert_eq!(next_heartbeat_sleep_secs(30, None), 30);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanity_check_and_atomic_swap_preserve_old_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("hanzod");
+        std::fs::write(&dest, b"#!/bin/sh\necho old\n").unwrap();
+
+        let bad = dir.path().join("bad.staging");
+        std::fs::write(&bad, b"#!/bin/sh\nexit 2\n").unwrap();
+        assert!(sanity_check_executable(&bad).is_err());
+
+        let good = dir.path().join("hanzod.staging");
+        std::fs::write(&good, b"#!/bin/sh\necho 'hanzod 0.6.21'\n").unwrap();
+        let ver = sanity_check_executable(&good).unwrap();
+        assert_eq!(ver, "hanzod 0.6.21");
+
+        let backup = atomic_swap_binary(&good, &dest, true).unwrap().unwrap();
+        assert_eq!(backup, dest.with_extension("old"));
+        assert_eq!(std::fs::read(&backup).unwrap(), b"#!/bin/sh\necho old\n");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"#!/bin/sh\necho 'hanzod 0.6.21'\n");
+    }
+
+    #[test]
+    fn apply_now_gates_hanzod_reload_when_ha_backend_is_attached() {
+        let (core, dir) = test_core();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ha-ledger")));
+        let mut env = std::collections::HashMap::new();
+        env.insert("HANZO_HA_NODE_ID".into(), "evo".into());
+        env.insert(
+            "HANZO_HA_PEERS".into(),
+            "dgx@10.0.0.1:2380,evo@10.0.0.2:2380,van@10.0.0.3:2380".into(),
+        );
+        let ha_cfg = crate::ha::HaConfig::from_sources(&Value::Null, &env);
+        let ha = crate::ha::Ha::with_config(ledger, ha_cfg);
+        core.attach_ha(ha);
+        assert!(core.ha_blocks_direct_hanzod_reload());
+
+        let manifest_body = serde_json::to_string(&ReleaseManifest {
+            channel: "stable".into(),
+            generated_at: 1,
+            revision: "rev-ha".into(),
+            artifacts: vec![ReleaseArtifact {
+                name: "hanzod".into(),
+                version: "9.9.9".into(),
+                revision: "rev-ha".into(),
+                url: "http://127.0.0.1:1/never-fetched".into(),
+                sha256: "e".repeat(64),
+                format: "raw".into(),
+            }],
+        })
+        .unwrap();
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = ln.accept().unwrap();
+            let _ = read_request(&mut s);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                manifest_body.len(),
+                manifest_body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        core.config.lock().unwrap().manifest_url = Some(format!("http://{addr}/manifest"));
+        let res = core.apply_now("hanzod/auto-sync", true).unwrap();
+        assert_eq!(res["ha_upgrade_gated"], true);
+        assert_eq!(res["reload_scheduled"], false);
+        assert_eq!(res["applied"].as_array().unwrap().len(), 0);
+        assert_eq!(res["deferred"].as_array().unwrap().len(), 1);
+        let _ = srv.join();
     }
 }

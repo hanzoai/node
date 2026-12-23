@@ -223,6 +223,12 @@ pub trait StorageBackend: Send + Sync {
     }
     async fn watch(&self, revision: i64) -> WatchResult;
     async fn db_size(&self) -> Result<i64, BackendError>;
+    /// Voluntarily step down from the Quasar leader/writer role before a planned
+    /// rolling restart so a healthy peer can take leadership cleanly.
+    /// Returns `Ok(true)` when leadership was yielded, `Ok(false)` when not applicable.
+    async fn step_down(&self) -> Result<bool, BackendError> {
+        Ok(false)
+    }
     fn status(&self) -> BackendStatus;
 }
 
