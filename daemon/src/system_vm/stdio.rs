@@ -106,6 +106,12 @@ pub(super) fn apply_host_defaults(cfg: &mut super::SystemVmConfig) {
         cfg.disk_size_mb = Some(DEFAULT_DISK_SIZE_MB);
     }
     if let Some(home) = dirs::home_dir() {
+        if cfg.kernel.is_none() {
+            let k = home.join(".hanzo/vm/k3s-vmlinux");
+            if k.is_file() {
+                cfg.kernel = Some(k);
+            }
+        }
         let (tap, mounts, boot_cmd) = auto_discover_host(&home);
         if cfg.tap.is_none() {
             cfg.tap = tap;
