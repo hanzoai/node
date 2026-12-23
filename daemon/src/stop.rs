@@ -108,7 +108,7 @@ fn describe(proc_root: &Path, sessions: &Path, pid: u32, comm: &str) -> String {
         out.push_str(&format!(" cwd={}", shown(&cwd.to_string_lossy())));
     }
     if let Some(cg) = read(&dir, "cgroup") {
-        if let Some(n) = session_of(&cg) {
+        if let Some(n) = cg.lines().find_map(session_of) {
             out.push_str(&format!(" session={n}"));
             if let Some(s) = read(sessions, n) {
                 for key in ["REMOTE_HOST", "SERVICE"] {
@@ -288,7 +288,7 @@ mod tests {
         for pid in 700..712 {
             process(root.path(), pid, 1, "kill", &["-TERM", "900"], "/b.scope");
         }
-        std::os::unix::fs::symlink("/".to_string() + &"d".repeat(4096), root.path().join("700").join("cwd")).unwrap();
+        std::os::unix::fs::symlink("/".to_string() + &"d".repeat(3000), root.path().join("700").join("cwd")).unwrap();
         let got = asked_by(root.path(), root.path(), 900);
         assert_eq!(got.matches(" pid=").count(), CLIENTS_SHOWN, "{got}");
         assert!(got.ends_with("; and 4 more"), "{got}");
