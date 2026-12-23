@@ -18,6 +18,7 @@ fn config_parses_env_and_constructs_system_vm_args() {
         ("HANZO_K3S_VM_CPUS", "8"),
         ("HANZO_K3S_VM_MEMORY_MB", "16384"),
         ("HANZO_K3S_VM_KERNEL", "/var/lib/hanzo/vmlinux"),
+        ("HANZO_K3S_VM_INITRD", "/var/lib/hanzo/initramfs.cpio.gz"),
         ("HANZO_K3S_VM_ROOTFS", "/var/lib/hanzo/k3s-rootfs.ext4"),
         ("HANZO_K3S_VM_TAP", "tap-k3s0"),
         ("HANZO_K3S_VM_DISKS", "/var/lib/hanzo/k3s-data.ext4,/var/lib/hanzo/etcd.ext4"),
@@ -42,6 +43,7 @@ fn config_parses_env_and_constructs_system_vm_args() {
             "--cpus=8",
             "--memory=16384",
             "--kernel=/var/lib/hanzo/vmlinux",
+            "--initrd=/var/lib/hanzo/initramfs.cpio.gz",
             "--rootfs=/var/lib/hanzo/k3s-rootfs.ext4",
             "--net-tap=tap-k3s0",
             "--disk=/var/lib/hanzo/k3s-data.ext4",
@@ -49,13 +51,10 @@ fn config_parses_env_and_constructs_system_vm_args() {
             "--mount=/etc/hanzo/pki:/etc/hanzo/pki:ro",
             "--mount=/var/log/k3s:/var/log/k3s:rw",
             "--allow-host-writes",
-            "--expose-host=2379:2379",
-            "--expose-host=9182:9182",
-            "--expose-host=9731:9731",
-            "--expose-host=9732:9732",
         ]
     );
     assert!(!args.iter().any(|a| a == "--no-copy-rootfs"));
+    assert!(!args.iter().any(|a| a.starts_with("--expose-host=")));
 }
 
 #[test]
@@ -147,7 +146,7 @@ printf 'eof\n' >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
     assert!(!argv.contains("--no-copy-rootfs"));
     assert!(argv.contains("--allow-absolute-mounts"));
     assert!(argv.contains("--net-tap=tap-k3s0"));
-    assert!(argv.contains("--expose-host=2379:2379"));
+    assert!(!argv.contains("--expose-host="));
 
     let stopped = svm.stop("test").await;
     assert_eq!(stopped.state, "stopped");
@@ -334,4 +333,61 @@ fn short_enable_flag_and_host_auto_discovery_work_out_of_box() {
     assert_eq!(boot_cmd.as_deref(), Some("/opt/hanzo-stage3/boot-k3s-node.sh"));
     assert!(mounts.iter().any(|m| m.ends_with(":/opt/hanzo-stage3:ro")));
     assert!(mounts.iter().any(|m| m.contains("local-prod") && m.ends_with(":rw")));
+}
+
+#[test]
+fn persist_and_no_copy_rootfs_are_mutually_exclusive() {
+    let mut persistent = SystemVmConfig::default();
+    assert!(!persistent.has_explicit_config());
+    let persist_args = persistent.build_args();
+    assert!(persist_args.iter().any(|a| a == "--persist=k3s-node"));
+    assert!(!persist_args.iter().any(|a| a == "--no-copy-rootfs"));
+
+    persistent.name.clear();
+    let ro_args = persistent.build_args();
+    assert!(ro_args.iter().any(|a| a == "--no-copy-rootfs"));
+    assert!(!ro_args.iter().any(|a| a.starts_with("--persist=")));
+}
+
+#[test]
+fn net_tap_suppresses_expose_host_while_proxy_mode_emits_it() {
+    let mut cfg = SystemVmConfig::default();
+    cfg.expose_host = vec!["2379:2379".into(), "9182:9182".into()];
+
+    cfg.tap = None;
+    assert!(cfg.validate().is_ok());
+    let proxy_args = cfg.build_args();
+    assert!(proxy_args.iter().any(|a| a == "--expose-host=2379:2379"));
+    assert!(proxy_args.iter().any(|a| a == "--expose-host=9182:9182"));
+
+    cfg.tap = Some("tap-k3s0".into());
+    assert!(cfg.validate().is_ok());
+    let tap_args = cfg.build_args();
+    assert!(tap_args.iter().any(|a| a == "--net-tap=tap-k3s0"));
+    assert!(!tap_args.iter().any(|a| a.starts_with("--expose-host=")));
+}
+
+#[test]
+fn initrd_and_spawn_protocol_match_hanzo_vm_stdio() {
+    let env: HashMap<&str, &str> = HashMap::from([
+        ("HANZO_K3S_VM_ENABLED", "1"),
+        ("HANZO_K3S_VM_INITRD", "/var/lib/hanzo/k3s-initrd.cpio.gz"),
+    ]);
+    let cfg = SystemVmConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_string()));
+    assert!(cfg.has_explicit_config());
+    assert_eq!(cfg.initrd.as_deref(), Some(Path::new("/var/lib/hanzo/k3s-initrd.cpio.gz")));
+    assert!(cfg.build_args().iter().any(|a| a == "--initrd=/var/lib/hanzo/k3s-initrd.cpio.gz"));
+
+    let req: Value = serde_json::from_str(&build_spawn_request(1, "k3s server --write-kubeconfig-mode=644")).unwrap();
+    assert_eq!(req["jsonrpc"], "2.0");
+    assert_eq!(req["id"], 1);
+    assert_eq!(req["method"], "spawn");
+    assert_eq!(req["params"]["argv"], json!(["/bin/sh", "-lc", "k3s server --write-kubeconfig-mode=644"]));
+
+    let mut boot_pid = None;
+    assert!(stdio::handle_stdio_event("k3s-node", r#"{"jsonrpc":"2.0","id":1,"result":{"pid":"p1"}}"#, &mut boot_pid).is_none());
+    assert_eq!(boot_pid.as_deref(), Some("p1"));
+    assert!(stdio::handle_stdio_event("k3s-node", r#"{"jsonrpc":"2.0","method":"output","params":{"pid":"p1","stream":"stdout","data":"a2V5LW9rCg=="}}"#, &mut boot_pid).is_none());
+    let exit = stdio::handle_stdio_event("k3s-node", r#"{"jsonrpc":"2.0","method":"exit","params":{"pid":"p1","code":2}}"#, &mut boot_pid);
+    assert_eq!(exit.as_deref(), Some("boot_cmd exited (code 2)"));
 }

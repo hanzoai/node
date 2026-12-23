@@ -274,6 +274,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     return;
                 }
                 let _ = table_cell.set(table.clone());
+                cluster_core.autostart_if_enabled().await;
                 let _ha_handle = ha_sub.spawn_supervisor();
                 let _worker_handle = tasks_worker.spawn();
                 cluster_core.spawn_vm_node();

@@ -6,8 +6,9 @@
 //! Strictly separate from owner-scoped `/v1/vm` (`vm_manager.rs`) and multi-tenant
 //! `/v1/sandbox` (`sandbox_vm.rs`):
 //! - Driven by `HANZO_K3S_VM_*` environment configuration.
-//! - Boots `hanzo-vm run --stdio --persist=k3s-node --allow-absolute-mounts`
-//!   with `--net-tap`, repeatable `--disk`, `--mount`, and `--expose-host`.
+//! - Boots `hanzo-vm run --stdio [--persist=<name> | --no-copy-rootfs] --allow-absolute-mounts`
+//!   with optional `--kernel`, `--initrd`, `--rootfs`, `--net-tap`, repeatable `--disk`, `--mount`,
+//!   and `--expose-host` (omitted when `--net-tap` is active).
 //! - Prefers native binary ZAP (`zap+unix://<home>/vm.zap.sock`) for control frames when
 //!   exposed by `hanzo-vm`, with quiet stdio lifecycle handling.
 //! - Reserves guest RAM + VMM overhead through the shared `memory_admission` ledger so
@@ -119,6 +120,7 @@ pub struct SystemVmConfig {
     pub disk_size_mb: Option<u64>,
     pub boot_cmd: Option<String>,
     pub kernel: Option<PathBuf>,
+    pub initrd: Option<PathBuf>,
     pub rootfs: Option<PathBuf>,
     pub tap: Option<String>,
     pub disks: Vec<String>,
@@ -140,6 +142,7 @@ impl Default for SystemVmConfig {
             disk_size_mb: None,
             boot_cmd: None,
             kernel: None,
+            initrd: None,
             rootfs: None,
             tap: None,
             disks: Vec::new(),
@@ -157,7 +160,9 @@ impl SystemVmConfig {
     /// Load configuration with out-of-the-box host defaults; only `HANZO_K3S_VM=1` is needed.
     pub fn from_env() -> Self {
         let mut cfg = Self::from_lookup(|k| std::env::var(k).ok());
-        stdio::apply_host_defaults(&mut cfg);
+        if cfg.enabled || cfg.has_explicit_config() {
+            stdio::apply_host_defaults(&mut cfg);
+        }
         cfg
     }
 
@@ -188,6 +193,7 @@ impl SystemVmConfig {
                 .map(PathBuf::from)
         };
         let kernel = non_empty_path("HANZO_K3S_VM_KERNEL");
+        let initrd = non_empty_path("HANZO_K3S_VM_INITRD");
         let rootfs = non_empty_path("HANZO_K3S_VM_ROOTFS");
         let tap = get("HANZO_K3S_VM_TAP")
             .map(|s| s.trim().to_string())
@@ -215,6 +221,7 @@ impl SystemVmConfig {
             disk_size_mb,
             boot_cmd,
             kernel,
+            initrd,
             rootfs,
             tap,
             disks,
@@ -228,10 +235,10 @@ impl SystemVmConfig {
     }
 
     pub fn has_explicit_config(&self) -> bool {
-        self.enabled
-            || self.disk_size_mb.is_some()
+        self.disk_size_mb.is_some()
             || self.boot_cmd.is_some()
             || self.kernel.is_some()
+            || self.initrd.is_some()
             || self.rootfs.is_some()
             || self.tap.is_some()
             || !self.disks.is_empty()
@@ -303,6 +310,9 @@ impl SystemVmConfig {
         if let Some(ref kernel) = self.kernel {
             args.push(format!("--kernel={}", kernel.display()));
         }
+        if let Some(ref initrd) = self.initrd {
+            args.push(format!("--initrd={}", initrd.display()));
+        }
         if let Some(ref rootfs) = self.rootfs {
             args.push(format!("--rootfs={}", rootfs.display()));
         }
@@ -322,8 +332,10 @@ impl SystemVmConfig {
         if has_rw_mount {
             args.push("--allow-host-writes".to_string());
         }
-        for exp in &self.expose_host {
-            args.push(format!("--expose-host={exp}"));
+        if self.tap.is_none() {
+            for exp in &self.expose_host {
+                args.push(format!("--expose-host={exp}"));
+            }
         }
         args
     }

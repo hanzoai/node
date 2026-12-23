@@ -94,10 +94,10 @@ impl ClusterCore {
         })
     }
 
-    /// Start the daemon-owned `SystemVm` (`k3s-node`) automatically on boot when
-    /// `HANZO_K3S_VM_ENABLED=1` so bare-metal hosts need only `hanzod`.
+    /// Start the daemon-owned `SystemVm` (`k3s-node`) automatically on boot only when
+    /// explicitly enabled and explicit (or auto-discovered host) config exists.
     pub async fn autostart_if_enabled(&self) {
-        if !self.system_vm.is_enabled() {
+        if !self.system_vm.is_enabled() || !self.system_vm.has_explicit_config() {
             return;
         }
         if self.system_vm.start("hanzod").await.is_ok() {
@@ -761,5 +761,69 @@ mod tests {
         assert_eq!(down_resp.status, 200);
         let st_after = core.status().await;
         assert_eq!(st_after["system_vm"]["state"], "stopped");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn autostart_if_enabled_requires_enabled_and_explicit_config() {
+        use crate::memory_admission;
+        use crate::system_vm::{SystemVmConfig, SystemVmHost};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-hanzo-vm");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '{\"method\":\"ready\"}\n'\nwhile IFS= read -r _l; do :; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let make_core = |cfg: SystemVmConfig, sub: &str| {
+            let mem_ledger = dir.path().join(format!("{sub}-mem.json"));
+            let ledger = Arc::new(Ledger::open(dir.path().join(format!("{sub}-ledger"))));
+            let vm_bin = script.clone();
+            let host = SystemVmHost {
+                vmm: Arc::new(move || Some(vm_bin.clone())),
+                reserve: Arc::new(move |id, _| {
+                    memory_admission::reserve_job_at(mem_ledger.clone(), id, 1024 * 1024, 0, None)
+                }),
+                home: dir.path().join(format!("{sub}-home")),
+                check_ownership: true,
+            };
+            let svm = SystemVm::with_host(ledger.clone(), cfg, host);
+            let upstream: Upstream = Arc::new(StdMutex::new(None));
+            ClusterCore::with_system_vm(ledger, upstream, svm)
+        };
+
+        // Disabled with explicit config must never start.
+        let mut disabled = SystemVmConfig::default();
+        disabled.tap = Some("tap-k3s0".into());
+        let core_disabled = make_core(disabled, "disabled");
+        core_disabled.autostart_if_enabled().await;
+        assert_eq!(core_disabled.status().await["system_vm"]["state"], "stopped");
+
+        // Enabled without explicit config must never surprise default hosts.
+        let mut bare = SystemVmConfig::default();
+        bare.enabled = true;
+        assert!(!bare.has_explicit_config());
+        let core_bare = make_core(bare, "bare");
+        core_bare.autostart_if_enabled().await;
+        assert_eq!(core_bare.status().await["system_vm"]["state"], "stopped");
+
+        // Enabled with explicit config starts cleanly.
+        let mut explicit = SystemVmConfig::default();
+        explicit.enabled = true;
+        explicit.kernel = Some(dir.path().join("vmlinux"));
+        explicit.ready_timeout = Duration::from_secs(5);
+        explicit.shutdown_grace = Duration::from_secs(3);
+        let core_explicit = make_core(explicit, "explicit");
+        core_explicit.autostart_if_enabled().await;
+        let ready = proc::until(Duration::from_secs(3), || async {
+            core_explicit.status().await["system_vm"]["ready"] == true
+        })
+        .await;
+        assert!(ready, "explicitly enabled and configured SystemVm must autostart");
+        let _ = core_explicit.down("test").await;
+        assert_eq!(core_explicit.status().await["system_vm"]["state"], "stopped");
     }
 }

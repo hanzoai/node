@@ -4,6 +4,8 @@
 //! Stdio JSON-RPC guest lifecycle and out-of-the-box host auto-discovery for `SystemVm`.
 
 use crate::memory_admission::PhysicalMemory;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -86,7 +88,11 @@ pub(super) fn handle_stdio_event(
         }
     } else if v.get("method").and_then(|m| m.as_str()) == Some("output") {
         if let Some(data) = v.pointer("/params/data").and_then(|d| d.as_str()) {
-            for line in data.lines().filter(|l| !l.trim().is_empty()) {
+            let decoded = B64
+                .decode(data)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_else(|_| data.to_string());
+            for line in decoded.lines().filter(|l| !l.trim().is_empty()) {
                 eprintln!("[system_vm:{vm_name}] {line}");
             }
         }
@@ -108,9 +114,6 @@ pub(super) fn apply_host_defaults(cfg: &mut super::SystemVmConfig) {
     if std::env::var("HANZO_K3S_VM_MEMORY_MB").is_err() {
         cfg.memory_mb = auto_memory_mb();
     }
-    if cfg.disk_size_mb.is_none() {
-        cfg.disk_size_mb = Some(DEFAULT_DISK_SIZE_MB);
-    }
     if let Some(home) = dirs::home_dir() {
         if cfg.kernel.is_none() {
             let k = home.join(".hanzo/vm/k3s-vmlinux");
@@ -128,5 +131,8 @@ pub(super) fn apply_host_defaults(cfg: &mut super::SystemVmConfig) {
         if cfg.boot_cmd.is_none() {
             cfg.boot_cmd = boot_cmd;
         }
+    }
+    if cfg.disk_size_mb.is_none() && cfg.has_explicit_config() {
+        cfg.disk_size_mb = Some(DEFAULT_DISK_SIZE_MB);
     }
 }
