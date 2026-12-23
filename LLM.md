@@ -464,6 +464,14 @@ record stands, nothing is authorized, the engine is fenced at the lease's epoch,
 the reacquire above. A hook fenced at an epoch below the lease's, on a lease that is this node's, is this node's own
 fence; one above it is not.
 
+A keepalive reads the engine before it trusts its own deadline: an engine that is not open (a primary at its declared
+floor: kv `min-replicas-to-write`, pg writes not refused by default) is opened again under the new deadline, and a
+late call opens nothing. The kv hook's watchdog fences a master that is open while the hook holds no deadline for it,
+so a pod that restarts on its template's floor is not writable before a lease says so; a replica at that floor is not
+open and is left alone. A kv replica is ready to be promoted only when its link has been up, or it has been a
+master, since its process started (`run_id`); a hook restarted beside a replica whose link is up reports it ready at
+once, and one beside a replica whose link is down reports it not ready until an operator promotes an engine by hand.
+
 A takeover counts only what a member published after the lease ended: a position record older than that may predate
 the holder's last acknowledged commits. The lapsed holder needs no fresh record only when its last one is a primary
 at the lease's epoch; a holder that was a standby, or never published, blocks a takeover like any other member. A
