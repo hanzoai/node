@@ -53,25 +53,46 @@ WantedBy={wanted_by}\n"
     )
 }
 
+/// Canonical macOS desktop app bundle identifier that owns the user LaunchAgent
+/// in System Settings -> Login Items (`AssociatedBundleIdentifiers`).
+pub const MACOS_DESKTOP_BUNDLE_ID: &str = "ai.hanzo.desktop";
+
 /// Renders the canonical macOS `ai.hanzo.hanzod.plist` launchd property list.
 pub fn render_macos_plist(exe: &Path, home: &Path, system: bool) -> String {
     let exe_str = xml_escape(&exe.display().to_string());
-    let home_str = home.display();
+    let home_str = xml_escape(&home.display().to_string());
     let path_env = xml_escape(&if system {
-        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string()
+        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string()
     } else {
-        format!("{home_str}/.hanzo/bin:{home_str}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        format!(
+            "{}/.hanzo/bin:{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            home.display(),
+            home.display()
+        )
     });
-    let log_path = xml_escape(&if system {
-        "/Library/Logs/Hanzo/hanzod.log".to_string()
+    let log_dir = if system {
+        "/Library/Logs/Hanzo".to_string()
     } else {
-        format!("{home_str}/Library/Logs/hanzo/hanzod.log")
-    });
+        format!("{}/Library/Logs/Hanzo", home.display())
+    };
+    let out_log = xml_escape(&format!("{log_dir}/hanzod.out.log"));
+    let err_log = xml_escape(&format!("{log_dir}/hanzod.err.log"));
+    let assoc_block = if system {
+        String::new()
+    } else {
+        format!(
+            "  <key>AssociatedBundleIdentifiers</key>\n\
+  <array>\n\
+    <string>{MACOS_DESKTOP_BUNDLE_ID}</string>\n\
+  </array>\n"
+        )
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n\
 <dict>\n\
+{assoc_block}\
   <key>Label</key><string>{MACOS_LABEL}</string>\n\
   <key>ProgramArguments</key>\n\
   <array>\n\
@@ -79,12 +100,24 @@ pub fn render_macos_plist(exe: &Path, home: &Path, system: bool) -> String {
   </array>\n\
   <key>EnvironmentVariables</key>\n\
   <dict>\n\
+    <key>HANZO_BRAND</key><string>hanzo</string>\n\
+    <key>HOME</key><string>{home_str}</string>\n\
     <key>PATH</key><string>{path_env}</string>\n\
   </dict>\n\
+  <key>HardResourceLimits</key>\n\
+  <dict>\n\
+    <key>NumberOfFiles</key><integer>65536</integer>\n\
+  </dict>\n\
+  <key>SoftResourceLimits</key>\n\
+  <dict>\n\
+    <key>NumberOfFiles</key><integer>65536</integer>\n\
+  </dict>\n\
+  <key>ProcessType</key><string>Interactive</string>\n\
   <key>RunAtLoad</key><true/>\n\
   <key>KeepAlive</key><true/>\n\
-  <key>StandardOutPath</key><string>{log_path}</string>\n\
-  <key>StandardErrorPath</key><string>{log_path}</string>\n\
+  <key>ThrottleInterval</key><integer>10</integer>\n\
+  <key>StandardOutPath</key><string>{out_log}</string>\n\
+  <key>StandardErrorPath</key><string>{err_log}</string>\n\
 </dict>\n\
 </plist>\n"
     )
@@ -293,7 +326,7 @@ fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, Str
     let log_dir = if system {
         PathBuf::from("/Library/Logs/Hanzo")
     } else {
-        home.join("Library/Logs/hanzo")
+        home.join("Library/Logs/Hanzo")
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::create_dir_all(&log_dir).map_err(|e| format!("mkdir {}: {e}", log_dir.display()))?;
@@ -428,10 +461,22 @@ mod tests {
             false,
         );
         assert!(p.contains("<key>Label</key><string>ai.hanzo.hanzod</string>"));
+        assert!(p.contains("<key>AssociatedBundleIdentifiers</key>"));
+        assert!(p.contains("<string>ai.hanzo.desktop</string>"));
         assert!(p.contains("<string>/Users/a/.local/bin/hanzod</string>"));
         assert!(p.contains("<key>RunAtLoad</key><true/>"));
         assert!(p.contains("<key>KeepAlive</key><true/>"));
-        assert!(p.contains("/Users/a/Library/Logs/hanzo/hanzod.log"));
+        assert!(p.contains("<key>ThrottleInterval</key><integer>10</integer>"));
+        assert!(p.contains("/Users/a/Library/Logs/Hanzo/hanzod.out.log"));
+        assert!(p.contains("/Users/a/Library/Logs/Hanzo/hanzod.err.log"));
+
+        let sys = render_macos_plist(
+            Path::new("/usr/local/bin/hanzod"),
+            Path::new("/var/root"),
+            true,
+        );
+        assert!(!sys.contains("<key>AssociatedBundleIdentifiers</key>"));
+        assert!(sys.contains("/Library/Logs/Hanzo/hanzod.out.log"));
     }
 
     #[test]
