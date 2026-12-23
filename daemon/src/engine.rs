@@ -3129,7 +3129,11 @@ impl Engine {
         body: &[u8],
     ) -> Result<crate::attest::Hash, crate::attest::Refusal> {
         let origin = crate::attest::Origin { who, model, port, auth, generation: self.generation() };
-        self.attest.record(&origin, plan, body).await
+        let outcome = self.attest.record(&origin, plan, body).await;
+        if let Ok(id) = &outcome {
+            crate::settle::observe(*id, self.attest.line(&hex::encode(id)), body).await;
+        }
+        outcome
     }
 
     /// What this engine measured of the model that serves `model` now, as the attest ledger

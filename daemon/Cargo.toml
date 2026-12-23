@@ -52,6 +52,8 @@ hanzo-chain = { path = "../chain" }
 # Canonical Lux EVM PQ transaction (`0x50`) & PoAI precompile (`0x0300...0000`) types.
 lux-evm = { git = "https://github.com/lux-rs/evm.git", tag = "v0.1.13" }
 alloy-primitives = "1.6"
+# Proof-of-AI attestation: this validator's signer and settlement.
+poai = { path = "../chain/poai" }
 # In-process Hanzo inference engine (opt-in via `--features embedded-engine*`).
 hanzo-cli = { git = "https://github.com/hanzoai/engine", rev = "ad41347e4b985716f717edfeb20e4fa5b14473b9", optional = true }
 # ZAP-HTTP frames and the router envelope.
