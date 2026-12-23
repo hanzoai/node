@@ -21,7 +21,7 @@
 use crate::auth::Principal;
 use crate::ledger::Ledger;
 use crate::me::Owner;
-use crate::memory_admission::{self, JobReservation, PhysicalMemory};
+use crate::memory_admission::{self, AdmissionPolicy, JobReservation, PhysicalMemory};
 use crate::proc;
 use crate::table::{Fut, Reply, Standing, Subsystem};
 use crate::zap::{Request, Response};
@@ -148,9 +148,9 @@ fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// What must stay free on the host when a VM boots: a quarter of physical memory.
-fn headroom(total_bytes: usize) -> usize {
-    total_bytes / 4
+/// Host memory kept free when a VM boots — delegates to the one shared `AdmissionPolicy`.
+fn headroom(phys: PhysicalMemory) -> usize {
+    AdmissionPolicy::for_host(phys).infra_reserve_bytes
 }
 
 /// What the manager asks of the machine it runs on.
@@ -173,8 +173,8 @@ impl Host {
             owner: Arc::new(crate::me::owner),
             vmm: Arc::new(crate::research::discover_hanzo_vm),
             reserve: Arc::new(|vm_id, bytes| {
-                let total = PhysicalMemory::read_host()?.total_bytes;
-                memory_admission::reserve_job(vm_id, bytes, headroom(total))
+                let phys = PhysicalMemory::read_host()?;
+                memory_admission::reserve_job(vm_id, bytes, headroom(phys))
             }),
             space: Arc::new(statvfs),
             home: vm_home_dir(),
@@ -1511,9 +1511,19 @@ mod tests {
     }
 
     #[test]
-    fn a_quarter_of_host_memory_stays_free() {
-        assert_eq!(headroom(64 << 30), 16 << 30);
-        assert_eq!(headroom(0), 0);
+    fn headroom_matches_shared_admission_policy() {
+        let p = PhysicalMemory {
+            total_bytes: 64 << 30,
+            available_bytes: 64 << 30,
+            swap_used_bytes: 0,
+        };
+        assert_eq!(headroom(p), AdmissionPolicy::for_host(p).infra_reserve_bytes);
+        let z = PhysicalMemory {
+            total_bytes: 0,
+            available_bytes: 0,
+            swap_used_bytes: 0,
+        };
+        assert_eq!(headroom(z), 0);
     }
 
     #[test]

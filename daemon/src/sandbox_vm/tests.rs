@@ -193,6 +193,25 @@ fn build_sandbox_args_uses_zt_and_never_exposes_host_or_tap() {
     assert!(!args.iter().any(|a| a.starts_with("--net-tap")));
     assert!(!args.iter().any(|a| a.starts_with("--mount")));
     assert!(!args.iter().any(|a| a.starts_with("--expose-host")));
+
+    policy.allow_public_net = true;
+    let pub_req = CreateSandboxReq {
+        id: Some("pub-job-1".into()),
+        tenant_id: Some("org-acme".into()),
+        allow_net: true,
+        allow_hosts: vec!["api.example.com".into()],
+        ..Default::default()
+    };
+    let pub_plan = SandboxPlan::from_req(&pub_req, &caller, &policy).unwrap();
+    let pub_args = build_sandbox_args(
+        &pub_plan,
+        Path::new("/var/lib/hanzo/Image"),
+        Path::new("/var/lib/hanzo/rootfs.ext4"),
+        &policy,
+    );
+    assert!(pub_args.contains(&"--allow-net".to_string()));
+    assert!(pub_args.contains(&"--public-only".to_string()));
+    assert!(pub_args.contains(&"--allow-host=api.example.com".to_string()));
 }
 
 const FAKE_SANDBOX_VMM: &str = r#"#!/bin/sh
