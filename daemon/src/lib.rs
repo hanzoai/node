@@ -62,6 +62,7 @@ pub mod si_at_home;
 pub mod si_at_home_api;
 pub mod si_at_home_cli;
 pub mod si_at_home_zap;
+mod settle;
 mod socket;
 mod storage;
 mod storage_admission;

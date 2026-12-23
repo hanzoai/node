@@ -75,6 +75,17 @@ pub fn current_cloud_state() -> Option<Value> {
     Some(val)
 }
 
+/// A process-wide provider of the node methods under one prefix.
+pub type MethodProvider = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
+
+static METHOD_PROVIDER: OnceLock<(&str, MethodProvider)> = OnceLock::new();
+
+/// Serve every node method that starts with `prefix` from `provider`. The first
+/// registration stands.
+pub fn register_method_provider(prefix: &'static str, provider: MethodProvider) {
+    let _ = METHOD_PROVIDER.set((prefix, provider));
+}
+
 /// Keys that must never appear in any public blockchain/RPC state payload.
 const FORBIDDEN_PUBLIC_KEYS: &[&str] = &[
     "addr",
@@ -437,6 +448,11 @@ impl Rpc {
             })),
             "hanzo.getCloudState" | "quasar.getState" => Ok(self.cloud_state_json()),
             other => {
+                if let Some((prefix, provider)) = METHOD_PROVIDER.get() {
+                    if other.starts_with(prefix) {
+                        return provider(other, params).map_err(Error::Invalid);
+                    }
+                }
                 if let Some(ref handler) = self.info_handler {
                     if let Some(res) = handler(other, params) {
                         return res.map(|mut v| {

@@ -5389,6 +5389,7 @@ dependencies = [
  "lux-consensus",
  "lux-evm",
  "ml-dsa",
+ "poai",
  "prost",
  "rcgen 0.13.2",
  "ring",
@@ -8128,6 +8129,25 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "poai"
+version = "0.1.0"
+dependencies = [
+ "alloy-eips 2.4.2",
+ "alloy-primitives",
+ "hex",
+ "lux-consensus",
+ "lux-evm",
+ "lux-node",
+ "ml-dsa",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

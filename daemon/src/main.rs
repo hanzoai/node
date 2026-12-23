@@ -82,6 +82,7 @@ mod si_at_home_api;
 mod si_at_home_cli;
 #[allow(dead_code)]
 mod si_at_home_zap;
+mod settle;
 mod socket;
 mod storage;
 mod storage_admission;
@@ -429,6 +430,9 @@ async fn run() -> std::io::Result<()> {
     let chain_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let embedded_chain =
         chain::EmbeddedMultiChain::spawn_from_env(active_brand, chain_running.clone());
+    if embedded_chain.is_some() {
+        settle::start(chain_running.clone());
+    }
 
     let engine = Arc::new(engine::Engine::new(pins.clone()));
     engine.spawn_idle_reaper();
