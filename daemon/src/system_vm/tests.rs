@@ -98,13 +98,13 @@ async fn supervisor_reaches_ready_and_shuts_down_gracefully() {
         dir.path(),
         "fake-hanzo-vm",
         r#"#!/bin/sh
-trap 'printf "sigterm\n" >> "$HANZO_VM_HOME/events"; exit 0' TERM
-printf '%s\n' "$@" > "$HANZO_VM_HOME/argv"
+trap 'printf "sigterm\n" >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"; exit 0' TERM
+printf '%s\n' "$@" > "$(dirname "$HANZO_VM_ZAP_SOCKET")/argv"
 printf '{"method":"ready"}\n'
 while IFS= read -r _line; do
   :
 done
-printf 'eof\n' >> "$HANZO_VM_HOME/events"
+printf 'eof\n' >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
 "#,
     );
     let mem_ledger = dir.path().join("memory-admission.json");
@@ -166,7 +166,7 @@ async fn supervisor_restarts_with_backoff_after_vmm_crash() {
         dir.path(),
         "flaky-hanzo-vm",
         r#"#!/bin/sh
-count_file="$HANZO_VM_HOME/boots"
+count_file="$(dirname "$HANZO_VM_ZAP_SOCKET")/boots"
 count=0
 if [ -f "$count_file" ]; then
   count=$(cat "$count_file")

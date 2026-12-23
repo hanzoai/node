@@ -784,12 +784,11 @@ async fn supervise_loop(
 
         let args = cfg.build_args();
         let mut cmd = proc::bg_tokio_cmd(&vm_bin);
-        cmd.env("HANZO_VM_HOME", &vm_home)
-            .env("HANZO_VM_ZAP_SOCKET", &zap_sock)
+        cmd.env("HANZO_VM_ZAP_SOCKET", &zap_sock)
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true);
 
         let mut child = match cmd.spawn() {
