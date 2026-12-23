@@ -93,7 +93,24 @@ fn config() -> serde_json::Value {
         .unwrap_or_default()
 }
 
+#[cfg(unix)]
+fn raise_nofile_to_max() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0
+        && lim.rlim_cur < lim.rlim_max
+    {
+        lim.rlim_cur = lim.rlim_max;
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    raise_nofile_to_max();
+
     let active_brand = brand::current();
 
     // Self-exec chain mode invoked by Steward (preserves clean argv for `lux-node`).

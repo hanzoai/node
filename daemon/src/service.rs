@@ -45,7 +45,7 @@ Environment=\"PATH={path_env}\"\n\
 ExecStart={exe_str}\n\
 Restart=always\n\
 RestartSec=3\n\
-LimitNOFILE=65536\n\
+LimitNOFILE=infinity\n\
 Nice=-10\n\
 \n\
 [Install]\n\
@@ -496,5 +496,16 @@ mod tests {
         assert!(sys_args.contains(&"ONSTART".to_string()));
         assert!(sys_args.contains(&"SYSTEM".to_string()));
         assert!(sys_args.contains(&"HIGHEST".to_string()));
+    }
+
+    #[test]
+    fn systemd_unit_sets_limit_nofile_infinity() {
+        let u = render_linux_systemd_unit(
+            Path::new("/home/z/.local/bin/hanzod"),
+            Path::new("/home/z"),
+            false,
+        );
+        assert!(u.contains("LimitNOFILE=infinity"));
+        assert!(!u.contains("LimitNOFILE=65536"));
     }
 }
