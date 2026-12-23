@@ -49,6 +49,8 @@ mod routes;
 mod runtimes;
 mod sandbox_vm;
 pub mod si_at_home;
+pub mod si_at_home_api;
+pub mod si_at_home_zap;
 mod socket;
 mod storage;
 mod storage_admission;
@@ -263,6 +265,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     engine.clone(),
                     Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
                     Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
+                    Arc::new(si_at_home_api::SiAtHomeApi::local(Some(ledger.clone()))),
                     Arc::new(chain::Chain { steward, ledger, embedded: None }),
                 ];
                 let table = Arc::new(table::Table::new(subs));
