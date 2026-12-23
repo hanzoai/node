@@ -1,9 +1,57 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Stdio JSON-RPC guest lifecycle helpers for `SystemVm`.
+//! Stdio JSON-RPC guest lifecycle and out-of-the-box host auto-discovery for `SystemVm`.
 
+use crate::memory_admission::PhysicalMemory;
 use serde_json::{json, Value};
+use std::path::Path;
+
+pub const DEFAULT_TAP_IFACE: &str = "hanzo-k3s0";
+pub const DEFAULT_DISK_SIZE_MB: u64 = 32_768;
+
+/// Auto-size guest vCPUs for the host (25% of cores, clamped to 4..=8).
+pub(super) fn auto_cpus() -> u32 {
+    let host = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4);
+    (host / 4).clamp(4, 8)
+}
+
+/// Auto-size guest RAM for the host (25% of physical RAM, clamped to 4..=16 GiB).
+pub(super) fn auto_memory_mb() -> u64 {
+    let host_mb = PhysicalMemory::read_host()
+        .map(|p| (p.total_bytes / (1024 * 1024)) as u64)
+        .unwrap_or(8192);
+    (host_mb / 4).clamp(4096, 16_384)
+}
+
+/// Auto-discover host TAP interface, stage3 bundle/boot script, and node data mounts.
+pub(super) fn auto_discover_host(
+    home: &Path,
+) -> (Option<String>, Vec<String>, Option<String>) {
+    let tap = Path::new("/sys/class/net")
+        .join(DEFAULT_TAP_IFACE)
+        .exists()
+        .then(|| DEFAULT_TAP_IFACE.to_string());
+
+    let mut mounts = Vec::new();
+    let stage3 = home.join(".hanzo/stage3");
+    let mut boot_cmd = None;
+    if stage3.is_dir() {
+        mounts.push(format!("{}:/opt/hanzo-stage3:ro", stage3.display()));
+        if stage3.join("boot-k3s-node.sh").is_file() {
+            boot_cmd = Some("/opt/hanzo-stage3/boot-k3s-node.sh".to_string());
+        }
+    }
+    for rel in ["local-prod", "hanzo-s3"] {
+        let dir = home.join(rel);
+        if dir.is_dir() {
+            mounts.push(format!("{}:{}:rw", dir.display(), dir.display()));
+        }
+    }
+    (tap, mounts, boot_cmd)
+}
 
 /// Build a stdio JSON-RPC `spawn` frame to launch `boot_cmd` inside a ready guest VM.
 pub fn build_spawn_request(id: u64, boot_cmd: &str) -> String {
@@ -44,4 +92,29 @@ pub(super) fn handle_stdio_event(
         return Some(format!("boot_cmd exited (code {code})"));
     }
     None
+}
+
+/// Apply smart out-of-the-box host defaults for any unset `SystemVmConfig` fields.
+pub(super) fn apply_host_defaults(cfg: &mut super::SystemVmConfig) {
+    if std::env::var("HANZO_K3S_VM_CPUS").is_err() {
+        cfg.cpus = auto_cpus();
+    }
+    if std::env::var("HANZO_K3S_VM_MEMORY_MB").is_err() {
+        cfg.memory_mb = auto_memory_mb();
+    }
+    if cfg.disk_size_mb.is_none() {
+        cfg.disk_size_mb = Some(DEFAULT_DISK_SIZE_MB);
+    }
+    if let Some(home) = dirs::home_dir() {
+        let (tap, mounts, boot_cmd) = auto_discover_host(&home);
+        if cfg.tap.is_none() {
+            cfg.tap = tap;
+        }
+        if cfg.mounts.is_empty() {
+            cfg.mounts = mounts;
+        }
+        if cfg.boot_cmd.is_none() {
+            cfg.boot_cmd = boot_cmd;
+        }
+    }
 }

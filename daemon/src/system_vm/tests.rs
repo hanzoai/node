@@ -316,3 +316,22 @@ fn boot_cmd_and_disk_size_config_and_spawn_frame() {
     bad.boot_cmd = Some("echo hi\necho bad".into());
     assert!(bad.validate().is_err());
 }
+
+#[test]
+fn short_enable_flag_and_host_auto_discovery_work_out_of_box() {
+    let env: HashMap<&str, &str> = HashMap::from([("HANZO_K3S_VM", "1")]);
+    let cfg = SystemVmConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_string()));
+    assert!(cfg.enabled);
+    assert!(cfg.validate().is_ok());
+
+    let dir = tempfile::tempdir().unwrap();
+    let stage3 = dir.path().join(".hanzo/stage3");
+    std::fs::create_dir_all(&stage3).unwrap();
+    std::fs::write(stage3.join("boot-k3s-node.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("local-prod")).unwrap();
+
+    let (_tap, mounts, boot_cmd) = stdio::auto_discover_host(dir.path());
+    assert_eq!(boot_cmd.as_deref(), Some("/opt/hanzo-stage3/boot-k3s-node.sh"));
+    assert!(mounts.iter().any(|m| m.ends_with(":/opt/hanzo-stage3:ro")));
+    assert!(mounts.iter().any(|m| m.contains("local-prod") && m.ends_with(":rw")));
+}

@@ -154,12 +154,15 @@ impl Default for SystemVmConfig {
 }
 
 impl SystemVmConfig {
+    /// Load configuration with out-of-the-box host defaults; only `HANZO_K3S_VM=1` is needed.
     pub fn from_env() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        let mut cfg = Self::from_lookup(|k| std::env::var(k).ok());
+        stdio::apply_host_defaults(&mut cfg);
+        cfg
     }
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
-        let enabled = parse_bool(get("HANZO_K3S_VM_ENABLED"));
+        let enabled = parse_bool(get("HANZO_K3S_VM").or_else(|| get("HANZO_K3S_VM_ENABLED")));
         let name = get("HANZO_K3S_VM_NAME")
             .as_deref()
             .map(sanitize_name)
