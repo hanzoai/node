@@ -293,7 +293,28 @@ impl HostMetricsCollector {
             });
         }
 
-        // 7. Agent self-observability (maintains drop-in parity with existing alerts/dashboards)
+        // 7. Open files of the processes a host's microVMs and datastore depend on
+        let open_files: Vec<Metric> = open_files_utilization(&self.proc_root)
+            .into_iter()
+            .map(|(process, share)| Metric {
+                labels: BTreeMap::from([
+                    ("k8s.node.name".into(), self.node_name.clone()),
+                    ("process".into(), process),
+                ]),
+                value: Some(share),
+                ..Default::default()
+            })
+            .collect();
+        if !open_files.is_empty() {
+            families.push(MetricFamily {
+                name: "hanzo.process.open_files.utilization".into(),
+                help: "Open file descriptors as a fraction of the soft limit, the highest instance of each watched process (0..1)".into(),
+                metric_type: "gauge".into(),
+                metrics: open_files,
+            });
+        }
+
+        // 8. Agent self-observability (maintains drop-in parity with existing alerts/dashboards)
         let st = self.client.stats();
         let node_lbl = BTreeMap::from([("k8s.node.name".into(), self.node_name.clone())]);
         families.push(MetricFamily {
@@ -350,6 +371,57 @@ impl HostMetricsCollector {
             families,
         }
     }
+}
+
+/// The processes whose descriptor table a host's guests and datastore run out of
+/// first: a microVM's file server and monitor, and the daemon that holds the store.
+/// Names are as `comm` reports them (at most 15 bytes).
+const WATCHED_PROCESSES: [&str; 3] = ["virtiofsd", "hanzo-vm", "hanzod"];
+
+/// For each watched process, the largest share of its soft open-file limit that
+/// one instance holds. A process whose table this one may not read, or whose
+/// limit is unlimited, is not counted.
+fn open_files_utilization(proc_root: &Path) -> BTreeMap<String, f64> {
+    let mut worst: BTreeMap<String, f64> = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return worst;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
+            continue;
+        };
+        let Some(name) = WATCHED_PROCESSES.iter().find(|w| **w == comm.trim()) else {
+            continue;
+        };
+        let Some(limit) = std::fs::read_to_string(dir.join("limits"))
+            .ok()
+            .as_deref()
+            .and_then(parse_open_files_limit)
+            .filter(|l| *l > 0)
+        else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(dir.join("fd")) else {
+            continue;
+        };
+        let share = fds.count() as f64 / limit as f64;
+        let slot = worst.entry((*name).to_string()).or_insert(0.0);
+        *slot = slot.max(share);
+    }
+    worst
+}
+
+/// The soft limit on open files from a `/proc/<pid>/limits` table; `None` when
+/// it is unlimited or the line is absent.
+fn parse_open_files_limit(raw: &str) -> Option<u64> {
+    raw.lines()
+        .find_map(|l| l.strip_prefix("Max open files"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|soft| soft.parse().ok())
 }
 
 #[cfg(unix)]
@@ -526,5 +598,37 @@ mod tests {
 
         let net = "Inter-|   Receive\n face |bytes\n    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n  eth0: 1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0\n";
         assert_eq!(parse_net_dev(net), Some((1000, 2000)));
+    }
+
+    #[test]
+    fn the_soft_open_files_limit_is_read_from_the_limits_table() {
+        let table = "Limit                     Soft Limit           Hard Limit           Units     \nMax cpu time              unlimited            unlimited            seconds   \nMax open files            1024                 524288               files     \n";
+        assert_eq!(parse_open_files_limit(table), Some(1024));
+        assert_eq!(parse_open_files_limit(&table.replace("1024 ", "unlimited ")), None);
+        assert_eq!(parse_open_files_limit("Max cpu time unlimited unlimited seconds\n"), None);
+    }
+
+    #[test]
+    fn the_fullest_instance_of_each_watched_process_is_the_one_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let make = |pid: &str, comm: &str, soft: &str, fds: usize| {
+            let dir = root.path().join(pid);
+            std::fs::create_dir_all(dir.join("fd")).unwrap();
+            std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(dir.join("limits"), format!("Max open files            {soft}                 524288               files     \n")).unwrap();
+            for i in 0..fds {
+                std::fs::write(dir.join("fd").join(i.to_string()), "").unwrap();
+            }
+        };
+        make("101", "virtiofsd", "100", 30);
+        make("102", "virtiofsd", "100", 60);
+        make("103", "hanzo-vm", "200", 20);
+        make("104", "bash", "100", 99);
+        make("105", "hanzod", "unlimited", 50);
+        std::fs::create_dir_all(root.path().join("self")).unwrap();
+        let got = open_files_utilization(root.path());
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!((got["virtiofsd"] - 0.6).abs() < 1e-9, "{got:?}");
+        assert!((got["hanzo-vm"] - 0.1).abs() < 1e-9, "{got:?}");
     }
 }
