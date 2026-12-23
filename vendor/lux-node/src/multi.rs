@@ -1395,9 +1395,25 @@ mod tests {
                 slot.key()
             );
             if slot.key() == "hanzo/mainnet" {
+                let treasury_safe: alloy_primitives::Address =
+                    "0xf20a4A55C634F793CB69173768Dd948B15A65915".parse().unwrap();
+                let replay_wei = alloy_primitives::U256::from(81_314u64)
+                    * alloy_primitives::U256::from(10u64).pow(alloy_primitives::U256::from(18));
+                let safe_entry = prepared
+                    .alloc
+                    .iter()
+                    .find(|(addr, _)| *addr == treasury_safe)
+                    .expect("hanzo/mainnet must include canonical treasury Safe");
+                assert_eq!(
+                    safe_entry.1.balance, replay_wei,
+                    "hanzo/mainnet treasury Safe must hold exactly 81,314 AI historic replay"
+                );
                 assert!(
-                    prepared.alloc.iter().all(|(_, a)| a.balance.is_zero()),
-                    "hanzo/mainnet must have strictly 0 premine"
+                    prepared
+                        .alloc
+                        .iter()
+                        .all(|(addr, a)| *addr == treasury_safe || a.balance.is_zero()),
+                    "hanzo/mainnet must have strictly 0 premine outside the historic replay Safe"
                 );
                 assert!(
                     prepared

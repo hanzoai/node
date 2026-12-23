@@ -33,7 +33,7 @@
         ],
         "threshold": 4,
         "asset": "native",
-        "genesisStart": 1797567600
+        "genesisStart": 1789776000
       }
     }
   ],

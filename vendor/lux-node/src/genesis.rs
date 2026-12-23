@@ -1313,11 +1313,29 @@ mod tests {
             assert!(added, "{brand}/{env}: must schedule strict-PQ precompiles");
 
             if brand == "hanzo" && env == "mainnet" {
-                // hanzo/mainnet (36963): 0-premine PoAI-only fair launch with Full Strict-PQ
-                // (ML-KEM, ML-DSA, SLH-DSA, aiMiningConfig, pqOnlyTimestamp) active from genesis.
+                // hanzo/mainnet (36963): HIP-1479/1480 genesis with Full Strict-PQ
+                // (ML-KEM, ML-DSA, SLH-DSA, aiMiningConfig, pqOnlyTimestamp) active from genesis,
+                // SI governance stack, and exactly 81,314 AI historic replay credit in the
+                // canonical Safe v1.5.0 treasury (0 premine on all other accounts).
+                let treasury_safe: Address =
+                    "0xf20a4A55C634F793CB69173768Dd948B15A65915".parse().expect("safe");
+                let replay_wei = alloy_primitives::U256::from(81_314u64)
+                    * alloy_primitives::U256::from(10u64).pow(alloy_primitives::U256::from(18));
+                let safe_entry = before
+                    .alloc
+                    .iter()
+                    .find(|(addr, _)| *addr == treasury_safe)
+                    .expect("hanzo/mainnet must include canonical treasury Safe");
+                assert_eq!(
+                    safe_entry.1.balance, replay_wei,
+                    "hanzo/mainnet treasury Safe must hold exactly 81,314 AI historic replay"
+                );
                 assert!(
-                    before.alloc.iter().all(|(_, a)| a.balance.is_zero()),
-                    "hanzo/mainnet must have strictly 0 premine"
+                    before
+                        .alloc
+                        .iter()
+                        .all(|(addr, a)| *addr == treasury_safe || a.balance.is_zero()),
+                    "hanzo/mainnet must have strictly 0 premine outside the historic replay Safe"
                 );
                 assert_eq!(entry.pq_upgrade_timestamp(), Some(0));
                 for (key, hex_addr) in crate::precompile::STRICT_PQ {
@@ -1342,7 +1360,8 @@ mod tests {
                 assert_eq!((poai.chain_id, poai.network_id, poai.generation, poai.threshold), (36963, 1, 1, 4));
                 assert_eq!(poai.attesters.len(), 5);
                 assert_eq!(poai.asset, lux_evm::poai::Asset::Native);
-                assert_eq!(poai.genesis_start, PQ_UPGRADE_TIMESTAMP);
+                // HIP-1479 / PoAIParams.GENESIS_START: 2026-09-19T00:00:00Z (85 historic epochs).
+                assert_eq!(poai.genesis_start, 1_789_776_000);
                 assert_eq!(
                     via_default.chain.pq_only_timestamp,
                     Some(0),
