@@ -48,6 +48,7 @@ mod research;
 mod routes;
 mod runtimes;
 mod sandbox_vm;
+pub mod si_at_home;
 mod socket;
 mod storage;
 mod storage_admission;
