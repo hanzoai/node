@@ -16,6 +16,7 @@
 //!   executable `~/.hanzo/link/token`).
 
 use crate::paths;
+use crate::pins::Pins;
 use crate::proc;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -256,10 +257,35 @@ impl ZtHandle {
     }
 }
 
-/// Spawn the outbound-only `zt tunnel host` supervisor when configured or when
-/// both `zt` and `~/.hanzo/link/token` are available on the machine.
+/// Verify `bin` against the pinned `hanzo-zt` sha256 table (`daemon/pins.json`
+/// plus user-owned `<data>/hanzo/pins.json`). Refuses tampered or floating
+/// binaries unless `HANZOD_ZT_ALLOW_UNPINNED=1` is explicitly set for local dev.
+pub fn verify_zt_pin(bin: &Path) -> Result<(), String> {
+    verify_zt_pin_with(bin, &Pins::load(&paths::data().join("pins.json")), std::env::var("HANZOD_ZT_ALLOW_UNPINNED").ok().as_deref())
+}
+
+fn verify_zt_pin_with(bin: &Path, pins: &Pins, allow_unpinned: Option<&str>) -> Result<(), String> {
+    if env_enabled(allow_unpinned).unwrap_or(false) {
+        return Ok(());
+    }
+    pins.verify("hanzo-zt", bin)
+}
+
+/// Spawn the outbound-only `zt` supervisor (`tunnel host` or loopback
+/// `tunnel proxy --bind 127.0.0.1`) after verifying its pinned sha256 digest.
 pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
     let cfg = resolve_config(root_cfg)?;
+    if let Err(err) = verify_zt_pin(&cfg.bin) {
+        set_status(|s| {
+            s.status = "refused".into();
+            s.controller = cfg.controller.clone();
+            s.bin = cfg.bin.display().to_string();
+            s.pid = None;
+            s.last_error = Some(err.clone());
+        });
+        eprintln!("hanzod: refusing unpinned hanzo-zt binary {}: {err}", cfg.bin.display());
+        return None;
+    }
     let stopped = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(Notify::new());
     let stopped_bg = Arc::clone(&stopped);
@@ -423,5 +449,24 @@ mod tests {
         assert_eq!(v["mode"], "host");
         assert!(v.get("status").is_some());
         assert!(v.get("controller").is_some());
+    }
+
+    #[test]
+    fn zt_pin_verification_accepts_matching_digest_and_rejects_tampered_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("hanzo-zt");
+        std::fs::write(&bin, b"legit-hanzo-zt-binary").unwrap();
+        let digest = crate::pins::sha256_file(&bin).unwrap();
+        let target = crate::pins::target();
+        let pins = Pins::of(
+            &format!(r#"{{"programs":{{"hanzo-zt":{{"{target}":"{digest}"}}}}}}"#),
+            "{}",
+        );
+        assert!(verify_zt_pin_with(&bin, &pins, None).is_ok());
+
+        // Tamper binary: must be refused unless explicitly overridden.
+        std::fs::write(&bin, b"tampered-binary").unwrap();
+        assert!(verify_zt_pin_with(&bin, &pins, None).is_err());
+        assert!(verify_zt_pin_with(&bin, &pins, Some("1")).is_ok());
     }
 }

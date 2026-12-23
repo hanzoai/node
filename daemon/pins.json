@@ -23,6 +23,12 @@
   "programs": {
     "hanzo-engine": {
       "darwin-arm64": "5af4d930c418081534fe12b1716c5ac7876000aa593e4ef359f6b4da7e6b8bd8"
+    },
+    "hanzo-zt": {
+      "darwin-arm64": "a9c02a5d733b5610ecf1e937bfd3a428f586d4fa90f9eb1aa8901f6ed77da16b",
+      "darwin-amd64": "9223f23d971004ba486e79d07bf59ea2acd633f95a45d99a37d64e7580359692",
+      "linux-arm64": "46621b68c86b1aca27ef652b5d25048c6745248ff39d36f812f71fe6ac6c4efe",
+      "linux-amd64": "2e0c73f9a48d1c2e2f742dde9767045873c0224c47532d1eb5f4de38f36d9c94"
     }
   }
 }
