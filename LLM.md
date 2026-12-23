@@ -125,6 +125,11 @@ reached and the rule already says how many are enough.
 
 Both clean, no warnings.
 
+A build that is rolled to a host sets `HANZO_COMMIT` to the short commit it was built from
+(`HANZO_COMMIT=$(git rev-parse --short=12 HEAD) cargo build --release --locked`). `hanzod ha-preflight` prints it
+as `build.commit` beside `build.version`, and `unknown` when it was not set. Run it on every member: the members agree
+when the three commits are equal.
+
 ## Conventions
 
 - Copyright is Hanzo AI, Inc.; new files carry `SPDX-License-Identifier:

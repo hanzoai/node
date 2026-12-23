@@ -207,7 +207,11 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let (ok, report) = rt.block_on(ha::HaConfig::preflight(&root, &env));
+            let (ok, mut report) = rt.block_on(ha::HaConfig::preflight(&root, &env));
+            report["build"] = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "commit": option_env!("HANZO_COMMIT").unwrap_or("unknown"),
+            });
             println!("{report:#}");
             return if ok {
                 ExitCode::SUCCESS
