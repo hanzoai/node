@@ -452,6 +452,12 @@ the swap that takes epoch+1 is a compare-and-swap on the lapsed record, so anoth
 lease in between wins and nothing is reopened. The promote that follows reopens the engine. The same
 holds for either takeover setting. `/v1/ha` `policies` shows the policy each elector holds.
 
+A lease is dated from the moment it was sent, so the engine's writable window is too: a keepalive carries
+`expires_at` minus now minus the 2 s commit margin (not the full TTL), none is sent when nothing is left,
+and a promote that leaves no margin is followed by a demote. A swap whose commit returns with under the margin
+left (a stalled store) is `Withheld`: the record stands, nothing is authorized, the engine is fenced at the
+lease's epoch, and the next cycle re-takes it by the reacquire above.
+
 ## The engine: lease, drain, swap (`daemon/src/engine/swap.rs`)
 
 hanzod runs `hanzo-engine` as its own child process, one per GPU, and nothing else on a box starts

@@ -30,6 +30,8 @@ pub(crate) struct Eng {
     pub(crate) demotes: Vec<u64>,
     pub(crate) demote_follows: Vec<Option<String>>,
     pub(crate) keepalives: Vec<u64>,
+    /// The ttl of each accepted keepalive, in milliseconds.
+    pub(crate) keepalive_ttls: Vec<u64>,
     /// Dead-man: when set, the engine stops being writable at this instant
     /// unless a keepalive or promote moves it.
     pub(crate) ttl: Option<Duration>,
@@ -126,6 +128,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                         } else {
                             e.keepalives.push(epoch);
                             let ms = body["ttl_ms"].as_u64().unwrap_or(0);
+                            e.keepalive_ttls.push(ms);
                             e.deadline = e.ttl.map(|_| std::time::Instant::now() + Duration::from_millis(ms));
                             (200, "{}".into())
                         }
@@ -1057,4 +1060,160 @@ async fn a_takeover_whose_write_did_not_land_is_not_claimed() {
     assert_eq!((d.outcome, d.authorized), (Outcome::QuorumLost, false), "{d:?}");
     assert_eq!(lease_of(&t.store).await.epoch, 5, "the lease moved without the write");
     assert!(t.b.eng.lock().unwrap().promotes.is_empty(), "an engine was promoted without the lease");
+}
+
+/// Holds the first write to the lease for `delay` before it reaches the store: a store that stalls.
+struct Stalls {
+    inner: Arc<dyn StorageBackend>,
+    delay: Duration,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+#[tonic::async_trait]
+impl StorageBackend for Stalls {
+    async fn start(&self) -> Result<(), BackendError> {
+        self.inner.start().await
+    }
+    async fn stop(&self) {
+        self.inner.stop().await
+    }
+    async fn current_revision(&self) -> Result<i64, BackendError> {
+        self.inner.current_revision().await
+    }
+    async fn get(
+        &self,
+        key: &str,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Option<crate::ha::backend::KeyValue>), BackendError> {
+        self.inner.get(key, revision, keys_only).await
+    }
+    async fn list(
+        &self,
+        key: &str,
+        end: &str,
+        limit: i64,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Vec<crate::ha::backend::KeyValue>), BackendError> {
+        self.inner.list(key, end, limit, revision, keys_only).await
+    }
+    async fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
+        self.inner.count(key, end, revision).await
+    }
+    async fn create(&self, key: &str, value: Vec<u8>, lease: i64) -> Result<i64, BackendError> {
+        self.inner.create(key, value, lease).await
+    }
+    async fn update(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        revision: i64,
+        lease: i64,
+    ) -> Result<(i64, Option<crate::ha::backend::KeyValue>, bool), BackendError> {
+        if key == CANONICAL_PG_WRITER_KEY && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let landed = self.inner.update(key, value, revision, lease).await;
+            tokio::time::sleep(self.delay).await;
+            return landed;
+        }
+        self.inner.update(key, value, revision, lease).await
+    }
+    async fn delete(
+        &self,
+        key: &str,
+        revision: i64,
+    ) -> Result<(i64, Option<crate::ha::backend::KeyValue>, bool), BackendError> {
+        self.inner.delete(key, revision).await
+    }
+    async fn compact(&self, revision: i64) -> Result<i64, BackendError> {
+        self.inner.compact(revision).await
+    }
+    async fn commit_batch(
+        &self,
+        ops: Vec<crate::ha::backend::BatchOp>,
+    ) -> Result<(i64, bool), BackendError> {
+        self.inner.commit_batch(ops).await
+    }
+    async fn watch(&self, revision: i64) -> crate::ha::backend::WatchResult {
+        self.inner.watch(revision).await
+    }
+    async fn db_size(&self) -> Result<i64, BackendError> {
+        self.inner.db_size().await
+    }
+    fn status(&self) -> crate::ha::backend::BackendStatus {
+        self.inner.status()
+    }
+}
+
+/// Node a at epoch 5 on a 4 s lease (the margin a renewal needs is 2 s), a writable engine that reads as a primary,
+/// and the lease record it holds, renewable from t0 + 10 and lapsed from t0 + 30.
+async fn short_lease_holder(
+    delay: Duration,
+) -> (Arc<dyn StorageBackend>, Shared, Elector, SystemTime, (tempfile::TempDir, tempfile::TempDir)) {
+    let dir = tempfile::tempdir().unwrap();
+    let qdir = tempfile::tempdir().unwrap();
+    let inner = single(qdir.path()).await;
+    let t0 = SystemTime::now();
+    seed_lease(&inner, "a", 5, t0).await;
+    let eng: Shared = Arc::new(StdMutexT::new(Eng {
+        primary: true,
+        position: 500,
+        timeline: Some(8),
+        fenced_epoch: 5,
+        promoted_epoch: 5,
+        ready: true,
+        ..Default::default()
+    }));
+    let base = serve(Arc::clone(&eng)).await;
+    let token = dir.path().join("token-a");
+    std::fs::write(&token, "t\n").unwrap();
+    let mut cfg = lease_config("a", Hook { base, token_file: token });
+    cfg.lease_ttl = s(4);
+    cfg.renew_interval = s(1);
+    let cell = Arc::clone(&eng);
+    let verify: Verifier = Arc::new(move || {
+        let v = if cell.lock().unwrap().primary { Verdict::Primary } else { Verdict::NotPrimary };
+        Box::pin(async move { v })
+    });
+    let elector = Elector::with_verifier(&cfg, pg_service("a"), verify);
+    let store: Arc<dyn StorageBackend> = Arc::new(Stalls {
+        inner,
+        delay,
+        fired: std::sync::atomic::AtomicBool::new(false),
+    });
+    (store, eng, elector, t0, (dir, qdir))
+}
+
+#[tokio::test]
+async fn a_keepalive_carries_what_is_left_of_the_lease_less_the_margin() {
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::ZERO).await;
+    let d = elector.reconcile(&store, t0 + s(10)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Renewed, true), "{d:?}");
+    let ttls = eng.lock().unwrap().keepalive_ttls.clone();
+    assert_eq!(ttls.len(), 1, "{ttls:?}");
+    assert!((1000..=2000).contains(&ttls[0]), "a 4 s lease less a 2 s margin, not the 4 s ttl: {ttls:?}");
+}
+
+#[tokio::test]
+async fn a_renewal_that_commits_after_its_lease_ended_authorizes_nothing_and_reopens_nothing() {
+    // The commit lands, and returns 2.5 s later: the lease it wrote (4 s from when it was sent) has under the margin left.
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::from_millis(2500)).await;
+    let d = elector.reconcile(&store, t0 + s(10)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert!(d.detail.contains("returned after the lease"), "{d:?}");
+    let e = eng.lock().unwrap();
+    assert!(e.keepalives.is_empty() && e.promotes.is_empty(), "the engine was kept open on an ended lease: {e:?}");
+    assert_eq!(e.demotes, vec![5], "it is fenced at the epoch the lease is at: {e:?}");
+    drop(e);
+    assert_eq!(lease_of(&store).await.epoch, 5, "the record is the quorum's; the epoch did not move");
+}
+
+#[tokio::test]
+async fn a_reacquire_that_commits_after_its_lease_ended_promotes_nothing() {
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::from_millis(2500)).await;
+    // t0 + 40: the seeded 30 s lease has lapsed and the engine reads as a primary: the node re-takes it.
+    let d = elector.reconcile(&store, t0 + s(40)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    let e = eng.lock().unwrap();
+    assert!(e.promotes.is_empty() && e.keepalives.is_empty(), "the engine was opened on an ended lease: {e:?}");
 }

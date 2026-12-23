@@ -958,6 +958,7 @@ impl Elector {
         backend: &Arc<dyn StorageBackend>,
         state: &mut ElectorState,
         now: SystemTime,
+        epoch_of_clock: (SystemTime, Instant),
         rev: Option<i64>,
         next: HaWriterLease,
         won: Outcome,
@@ -992,6 +993,15 @@ impl Elector {
                 state.high_water = state.high_water.max(next.epoch);
                 self.record_ledger_transition(backend, state, now, won, &next, committed_rev, "")
                     .await;
+                // The record is the quorum's now, but a commit that returns with no margin left (a store that
+                // stalled) authorizes nothing: the lease is dated from the moment it was sent, so another member
+                // may take it, and an engine reopened on it could be writable beside theirs.
+                let expires = parse_rfc3339_utc(&next.expires_at).unwrap_or(UNIX_EPOCH);
+                let (base, since) = epoch_of_clock;
+                if base + since.elapsed() + COMMIT_MARGIN >= expires {
+                    let detail = "the commit returned after the lease it wrote had ended".to_string();
+                    return self.decide(Outcome::Withheld, Some(next), detail);
+                }
                 Decision {
                     service: self.service.name,
                     outcome: won,
@@ -1024,10 +1034,11 @@ impl Elector {
         let Some(hook) = self.hook() else {
             return self.reconcile_core(backend, now, policy).await;
         };
+        let began = Instant::now();
         self.publish_position(backend, &hook, now).await;
         let d = self.reconcile_core(backend, now, policy).await;
         if policy.fencing {
-            self.fence(&hook, &d, policy.lease_ttl).await;
+            self.fence(&hook, &d, now + began.elapsed()).await;
         }
         d
     }
@@ -1098,7 +1109,7 @@ impl Elector {
     /// What the engine is told after a step: kept alive while this node holds
     /// the lease, demoted the moment renewal is withheld, and demoted when a
     /// lease held elsewhere finds it still writable or fenced below that epoch.
-    async fn fence(&self, hook: &Hook, d: &Decision, lease_ttl: Duration) {
+    async fn fence(&self, hook: &Hook, d: &Decision, at: SystemTime) {
         let Some(lease) = d.lease.as_ref() else { return };
         let name = self.service.name;
         let key = self.service.key;
@@ -1111,12 +1122,25 @@ impl Elector {
             | Outcome::Misconfigured
                 if d.authorized =>
             {
-                let ka = |h: &Hook| {
+                // The engine stays writable for what is left of the lease, less the margin a renewal needs to
+                // commit, and no longer: a keepalive that outlived the lease would leave the engine writable
+                // after another member may take it.
+                let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+                let since = Instant::now();
+                let left = || {
+                    expires
+                        .duration_since(at + since.elapsed())
+                        .unwrap_or_default()
+                        .checked_sub(COMMIT_MARGIN)
+                        .filter(|d| !d.is_zero())
+                };
+                let Some(ttl) = left() else { return };
+                let ka = |h: &Hook, ttl: Duration| {
                     let h = h.clone();
-                    let (n, e, id, k, ttl) = (name, lease.epoch, self.node_id.clone(), key, lease_ttl);
+                    let (n, e, id, k) = (name, lease.epoch, self.node_id.clone(), key);
                     async move { h.keepalive(n, e, &id, k, ttl).await }
                 };
-                match ka(hook).await {
+                match ka(hook, ttl).await {
                     Ok(()) => {}
                     // The lease is this node's at an epoch the engine has not
                     // yet been promoted at (a re-acquisition, or an engine that
@@ -1125,8 +1149,19 @@ impl Elector {
                     Err(crate::ha::promoter::HookError::Stale) => {
                         match hook.promote(name, lease.epoch, &self.node_id, key).await {
                             Ok(()) => {
-                                if let Err(e) = ka(hook).await {
-                                    self.hook_failed("keepalive", &e);
+                                // A promote leaves the engine writable for the hook's default window; with no
+                                // margin left on the lease it is fenced again at once.
+                                match left() {
+                                    Some(ttl) => {
+                                        if let Err(e) = ka(hook, ttl).await {
+                                            self.hook_failed("keepalive", &e);
+                                        }
+                                    }
+                                    None => {
+                                        if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key, None).await {
+                                            self.hook_failed("demote", &e);
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => self.hook_failed("promote at lease epoch", &e),
@@ -1172,6 +1207,7 @@ impl Elector {
         rev: i64,
         sent: SystemTime,
         now: SystemTime,
+        clock_at_start: (SystemTime, Instant),
         policy: RuntimePolicy,
     ) -> Decision {
         let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
@@ -1192,7 +1228,7 @@ impl Elector {
         let epoch = lease.epoch.max(st.high_water) + 1;
         let next = self.mint(epoch, sent, policy.lease_ttl);
         let won = self
-            .swap(backend, st, now, Some(rev), next, Outcome::TookOver)
+            .swap(backend, st, now, clock_at_start, Some(rev), next, Outcome::TookOver)
             .await;
         if !won.authorized {
             return won;
@@ -1270,6 +1306,7 @@ impl Elector {
     ) -> Decision {
         let began = Instant::now();
         let clock = || now + began.elapsed();
+        let clock_at_start = (now, began);
         let mut st = self.state.lock().await;
         let (rev, lease) = match self.read(backend).await {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
@@ -1427,7 +1464,7 @@ impl Elector {
                 || lease.addr.trim().is_empty();
             let kept = if due {
                 let next = self.mint(lease.epoch, sent, policy.lease_ttl);
-                self.swap(backend, &mut st, now, Some(rev), next, Outcome::Renewed).await
+                self.swap(backend, &mut st, now, clock_at_start, Some(rev), next, Outcome::Renewed).await
             } else {
                 Decision {
                     service: self.service.name,
@@ -1473,7 +1510,7 @@ impl Elector {
         if verdict == Verdict::NotPrimary && policy.takeover {
             if let Some(hook) = self.hook() {
                 return self
-                    .promote_step(backend, &mut st, &hook, lease, rev, sent, now, policy)
+                    .promote_step(backend, &mut st, &hook, lease, rev, sent, now, clock_at_start, policy)
                     .await;
             }
         }
@@ -1495,13 +1532,13 @@ impl Elector {
         if mine {
             let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
-                .swap(backend, &mut st, now, Some(rev), next, Outcome::Reacquired)
+                .swap(backend, &mut st, now, clock_at_start, Some(rev), next, Outcome::Reacquired)
                 .await;
         }
         if policy.takeover {
             let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
-                .swap(backend, &mut st, now, Some(rev), next, Outcome::TookOver)
+                .swap(backend, &mut st, now, clock_at_start, Some(rev), next, Outcome::TookOver)
                 .await;
         }
         let detail = format!(
@@ -1517,6 +1554,7 @@ impl Elector {
         let policy = self.runtime_policy();
         let began = Instant::now();
         let clock = || now + began.elapsed();
+        let clock_at_start = (now, began);
         let mut st = self.state.lock().await;
         let current = match self.read(backend).await {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
@@ -1593,7 +1631,7 @@ impl Elector {
             return self.decide(Outcome::Refused, None, detail);
         }
         let next = self.mint(floor.max(st.high_water) + 1, sent, policy.lease_ttl);
-        self.swap(backend, &mut st, now, rev, next, Outcome::Granted)
+        self.swap(backend, &mut st, now, clock_at_start, rev, next, Outcome::Granted)
             .await
     }
 }
