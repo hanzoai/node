@@ -1,41 +1,64 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! `hanzod si-at-home` CLI subcommand and pure-binary ZAP v2 socket daemon.
+//! `hanzod si-at-home` CLI subcommand and pure-binary ZAP v2 socket / named-pipe daemon.
 //!
 //! Supports every flag passed by `hanzo-si-at-home.service` (`hanzoai/os/node/si-at-home.nix`),
 //! pins the verified Hanzo Mainnet (`36963`) `PouiSettlement` CREATE2 contract address,
 //! auto-binds public payout wallets from systemd `LoadCredential` files without ever logging
-//! secret material, and serves pure binary ZAP v2 frames (`0x50..=0x5B`, 4-byte BE length prefix)
-//! over `<zap_socket>` (Unix domain socket, mode `0600`) with zero JSON/HTTP on the wire.
+//! secret material, supervises an optional external `hanzo-engine` child with `<1s`
+//! [`crate::si_at_home::IdleGpuGuard`] VRAM eviction, and serves pure binary ZAP v2 frames
+//! (`0x50..=0x5B`, 4-byte BE length prefix) over `<zap_socket>` (Unix domain socket, mode `0600`)
+//! or Windows Named Pipe (`\\.\pipe\hanzo-hanzod-zap`) with zero JSON/HTTP on the wire.
 
 #![deny(warnings)]
 
 use crate::paths;
 use crate::si_at_home::{
-    validate_wallet_address, GpuBackend, HardwareClass, HardwareProbe, ModelTier,
+    validate_wallet_address, GpuBackend, GuardAction, HardwareClass, HardwareProbe, ModelTier,
     SiAtHomeNodeProfile, WorkClass, BC250_GDDR6_BANDWIDTH_GBPS, MAINNET_RELAY_ENDPOINT,
     POUI_SETTLEMENT_MAINNET_ADDRESS, POUI_SETTLEMENT_MAINNET_CHAIN_ID,
 };
-use crate::si_at_home_api::{detect_default_hardware_probe, SiAtHomeService};
+use crate::si_at_home_api::{
+    detect_default_hardware_probe, DirectGuardStepInput, SiAtHomeService,
+};
 use crate::si_at_home_zap;
 use serde::Deserialize;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::Mutex;
-use tokio::sync::oneshot;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+#[cfg(any(unix, windows))]
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::oneshot;
 
 /// Default loopback bind address for the private local OpenAI-compatible AI API.
 pub const DEFAULT_LOCAL_API_BIND: &str = "127.0.0.1:36900";
+
+/// Default Windows Named Pipe path for pure binary ZAP v2 frames (`0x50..=0x5B`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const WINDOWS_ZAP_PIPE_NAME: &str = r"\\.\pipe\hanzo-hanzod-zap";
+
+/// Windows Named Pipe prefix required for `HANZO_ZAP_PIPE` overrides (fail-closed otherwise).
+const WINDOWS_ZAP_PIPE_PREFIX: &str = r"\\.\pipe\";
+
+/// Maximum graceful termination wait before escalating to forced kill (`SIGKILL` / TerminateProcess).
+/// Strictly under [`crate::si_at_home::PREEMPTION_SLA_MS`] (`1000 ms`) so VRAM is evicted in `<1s`.
+pub const ENGINE_EVICT_GRACEFUL_TIMEOUT_MS: u64 = 800;
+
+/// Background host-telemetry polling cadence for [`EngineSupervisor`] + `IdleGpuGuard`.
+const GUARD_TICK_INTERVAL_MS: u64 = 250;
 
 const USAGE: &str = "\
 usage: hanzod si-at-home [OPTIONS]
@@ -867,6 +890,394 @@ pub fn format_status(cfg: &SiAtHomeCliConfig, svc: &SiAtHomeService, node_id: &s
     )
 }
 
+/// Resolve the Windows Named Pipe path for pure binary ZAP v2 frames.
+///
+/// Honors `HANZO_ZAP_PIPE` when set to a non-empty valid `\\.\pipe\<name>` path without
+/// whitespace, control characters, or path traversal (`..`); fails closed to
+/// [`WINDOWS_ZAP_PIPE_NAME`] otherwise.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn resolve_windows_zap_pipe_name() -> String {
+    let raw = std::env::var("HANZO_ZAP_PIPE").ok();
+    resolve_windows_zap_pipe_name_from(raw.as_deref())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_windows_zap_pipe_name_from(raw: Option<&str>) -> String {
+    let Some(candidate) = raw.map(str::trim) else {
+        return WINDOWS_ZAP_PIPE_NAME.to_string();
+    };
+    let Some(suffix) = candidate.strip_prefix(WINDOWS_ZAP_PIPE_PREFIX) else {
+        return WINDOWS_ZAP_PIPE_NAME.to_string();
+    };
+    if suffix.is_empty()
+        || suffix.contains("..")
+        || candidate
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return WINDOWS_ZAP_PIPE_NAME.to_string();
+    }
+    candidate.to_string()
+}
+
+/// Pure classifier returning `true` when any process name matches an active Steam,
+/// Gamescope, Proton, Wine, DXVK, or VKD3D game runtime.
+///
+/// Intentionally excludes idle desktop clients (`steamwebhelper`, `gamemoded`) and
+/// unrelated apps (`twine`, `protonvpn*`, `protonmail*`, `proton-bridge`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn detect_game_process_from_names(names: &[&str]) -> bool {
+    names.iter().any(|raw| is_game_process_name(raw))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_game_process_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let base = trimmed
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    let name = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if name.is_empty() {
+        return false;
+    }
+
+    // Explicitly exclude non-game daemons/apps whose names share a prefix with Proton.
+    if name.starts_with("protonvpn")
+        || name.starts_with("protonmail")
+        || name == "proton-bridge"
+        || name == "proton_bridge"
+    {
+        return false;
+    }
+
+    // Gamescope compositor/reaper.
+    if name == "gamescope" || name.starts_with("gamescope-") || name == "gamescopereaper" {
+        return true;
+    }
+
+    // Steam active game launch wrappers & Linux runtime containers (not idle steamwebhelper).
+    if name == "reaper"
+        || name == "pv-bwrap"
+        || name == "steamgamescope"
+        || name == "fossilize_replay"
+        || name.starts_with("steam_app")
+        || name.starts_with("steam-app")
+        || name.starts_with("steam-launch")
+        || name.starts_with("steam-runtime")
+        || name.starts_with("steamplay")
+        || name.starts_with("pressure-vessel")
+        || name == "umu-run"
+        || name == "umu-launcher"
+    {
+        return true;
+    }
+
+    // Proton game compatibility layer.
+    if name == "proton"
+        || name.starts_with("proton-")
+        || name.starts_with("proton_")
+        || name.starts_with("proton ")
+    {
+        return true;
+    }
+
+    // Wine runtime processes (avoid false positives like Python's `twine`).
+    if name == "wine"
+        || name == "wineserver"
+        || name.starts_with("wine64")
+        || name.starts_with("wine-preloader")
+        || name.starts_with("winedevice")
+    {
+        return true;
+    }
+
+    // DXVK / VKD3D translation layers.
+    if name.contains("dxvk") || name.contains("vkd3d") {
+        return true;
+    }
+
+    false
+}
+
+/// Poll host process names for an active game runtime without spawning heavy shells.
+///
+/// On Linux reads `/proc/<pid>/comm` directly; safe no-op (`false`) on other platforms.
+pub fn detect_game_process_running() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(pid_str) = file_name.to_str() else {
+                continue;
+            };
+            if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                if detect_game_process_from_names(&[comm.trim()]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Detect whether the host is connected to external AC mains power.
+///
+/// On Linux reads `/sys/class/power_supply/*/online` (ignoring battery entries) and defaults
+/// to `true` when no power-supply entries exist (desktops/BC-250). Defaults to `true` on
+/// non-Linux platforms.
+pub fn detect_on_ac_power() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        detect_on_ac_power_from_dir(Path::new("/sys/class/power_supply"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn detect_on_ac_power_from_dir(power_supply_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(power_supply_dir) else {
+        return true;
+    };
+    let mut saw_ac_supply = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let supply_type = std::fs::read_to_string(path.join("type"))
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+        if matches!(supply_type.as_deref(), Some("battery")) {
+            continue;
+        }
+        let Ok(online_raw) = std::fs::read_to_string(path.join("online")) else {
+            continue;
+        };
+        match online_raw.trim() {
+            "1" => return true,
+            "0" => saw_ac_supply = true,
+            _ => {}
+        }
+    }
+    !saw_ac_supply
+}
+
+/// Supervises an external `hanzo-engine` child process in lockstep with `IdleGpuGuard`.
+///
+/// Spawns `<engine_bin> --bind <local_api_bind>` (with `kill_on_drop(true)`) whenever
+/// `can_mine == true`, and evicts the child in `< 1s` (`SIGTERM` on Unix + bounded `800ms`
+/// grace period -> forced `kill().await`) whenever `can_mine == false` or on shutdown.
+pub struct EngineSupervisor {
+    engine_bin: Option<PathBuf>,
+    args: Vec<String>,
+    evict_graceful_timeout: Duration,
+    child: Option<tokio::process::Child>,
+    last_eviction_ms: Option<u64>,
+}
+
+impl EngineSupervisor {
+    /// Create a supervisor targeting `<engine_bin> --bind <local_api_bind>`.
+    pub fn new(engine_bin: Option<PathBuf>, local_api_bind: String) -> Self {
+        Self::with_args(engine_bin, vec!["--bind".to_string(), local_api_bind])
+    }
+
+    /// Create a supervisor with explicit child arguments.
+    pub fn with_args(engine_bin: Option<PathBuf>, args: Vec<String>) -> Self {
+        Self {
+            engine_bin,
+            args,
+            evict_graceful_timeout: Duration::from_millis(ENGINE_EVICT_GRACEFUL_TIMEOUT_MS),
+            child: None,
+            last_eviction_ms: None,
+        }
+    }
+
+    /// Returns `true` if a supervised child process is currently alive.
+    #[allow(dead_code)]
+    pub fn is_running(&mut self) -> bool {
+        self.reap_exited();
+        self.child.is_some()
+    }
+
+    /// OS PID of the currently running child process, if any.
+    #[allow(dead_code)]
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().and_then(tokio::process::Child::id)
+    }
+
+    /// Duration in milliseconds of the most recent VRAM eviction, if one occurred.
+    #[allow(dead_code)]
+    pub fn last_eviction_ms(&self) -> Option<u64> {
+        self.last_eviction_ms
+    }
+
+    /// Take and clear the most recent measured eviction duration in milliseconds.
+    pub fn take_last_eviction_ms(&mut self) -> Option<u64> {
+        self.last_eviction_ms.take()
+    }
+
+    fn reap_exited(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    self.child = None;
+                }
+                Ok(None) => {}
+            }
+        }
+    }
+
+    /// Synchronize child process liveness with `IdleGpuGuard`'s `can_mine` decision.
+    ///
+    /// - `can_mine == false`: if a child is running, sends `SIGTERM` on Unix (`start_kill()`
+    ///   elsewhere), waits up to `800ms`, then force-kills (`SIGKILL`) so VRAM is evicted `<1s`.
+    /// - `can_mine == true`: if no child is running and `engine_bin` is configured and exists,
+    ///   spawns it with `kill_on_drop(true)`.
+    pub async fn sync_with_guard(&mut self, can_mine: bool) -> io::Result<()> {
+        self.reap_exited();
+
+        if !can_mine {
+            if let Some(mut child) = self.child.take() {
+                let started = tokio::time::Instant::now();
+                #[cfg(unix)]
+                {
+                    if let Some(pid) = child.id() {
+                        if let Ok(pid_t) = libc::pid_t::try_from(pid) {
+                            if pid_t > 0 {
+                                // SAFETY: `pid_t > 0` sends `SIGTERM` only to our spawned child.
+                                unsafe {
+                                    libc::kill(pid_t, libc::SIGTERM);
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = child.start_kill();
+                }
+
+                match tokio::time::timeout(self.evict_graceful_timeout, child.wait()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) | Err(_) => {
+                        let _ = child.kill().await;
+                    }
+                }
+                let elapsed_ms =
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.last_eviction_ms = Some(elapsed_ms);
+            }
+            return Ok(());
+        }
+
+        if self.child.is_some() {
+            return Ok(());
+        }
+        let Some(bin) = self.engine_bin.as_ref() else {
+            return Ok(());
+        };
+        if !bin.is_file() {
+            return Ok(());
+        }
+
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(&self.args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let child = cmd.spawn()?;
+        self.child = Some(child);
+        Ok(())
+    }
+
+    /// Cleanly terminate and reap any running child process on daemon shutdown.
+    pub async fn shutdown(&mut self) {
+        let _ = self.sync_with_guard(false).await;
+    }
+}
+
+fn should_run_guard_ticker(cfg: &SiAtHomeCliConfig) -> bool {
+    cfg.pause_on_game_process || cfg.only_on_ac || cfg.engine_bin.is_some()
+}
+
+#[cfg(any(unix, windows))]
+async fn run_guard_ticker(
+    cfg: SiAtHomeCliConfig,
+    svc: Arc<SiAtHomeService>,
+    mut shutdown: oneshot::Receiver<()>,
+) {
+    let mut supervisor = EngineSupervisor::new(cfg.engine_bin.clone(), cfg.local_api_bind.clone());
+    let started = tokio::time::Instant::now();
+    let mut interval = tokio::time::interval(Duration::from_millis(GUARD_TICK_INTERVAL_MS));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                break;
+            }
+            _ = interval.tick() => {
+                step_guard_and_supervisor(&cfg, &svc, &mut supervisor, &started).await;
+            }
+        }
+    }
+
+    supervisor.shutdown().await;
+}
+
+#[cfg(any(unix, windows))]
+async fn step_guard_and_supervisor(
+    cfg: &SiAtHomeCliConfig,
+    svc: &SiAtHomeService,
+    supervisor: &mut EngineSupervisor,
+    started: &tokio::time::Instant,
+) {
+    let game_foreground = cfg.pause_on_game_process && detect_game_process_running();
+    let ac_power_connected = detect_on_ac_power();
+    let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let res = svc.step_guard_direct(DirectGuardStepInput {
+        game_foreground,
+        ac_power_connected,
+        gpu_temp_c: 0,
+        now_ms,
+        preemption_elapsed_ms: None,
+    });
+
+    if let Err(e) = supervisor.sync_with_guard(res.can_mine).await {
+        crate::proc::rate_limited_eprintln(
+            "si_at_home.engine.supervisor",
+            &format!("hanzod si-at-home engine supervisor error: {e}"),
+        );
+    }
+
+    if res.action == GuardAction::EvictImmediately {
+        let elapsed_ms = supervisor.take_last_eviction_ms().unwrap_or(0);
+        let done_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let _ = svc.step_guard_direct(DirectGuardStepInput {
+            game_foreground,
+            ac_power_connected,
+            gpu_temp_c: 0,
+            now_ms: done_ms,
+            preemption_elapsed_ms: Some(elapsed_ms),
+        });
+    }
+}
+
 #[cfg(unix)]
 async fn run_daemon(cfg: SiAtHomeCliConfig) -> Result<(), String> {
     let (svc, node_id) = init_service(&cfg)?;
@@ -885,6 +1296,18 @@ async fn run_daemon(cfg: SiAtHomeCliConfig) -> Result<(), String> {
         cfg.zap_socket.display(),
     );
 
+    let (guard_shutdown_tx, guard_task) = if should_run_guard_ticker(&cfg) {
+        let (tx, rx) = oneshot::channel::<()>();
+        let guard_cfg = cfg.clone();
+        let guard_svc = svc.clone();
+        let handle = tokio::spawn(async move {
+            run_guard_ticker(guard_cfg, guard_svc, rx).await;
+        });
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let serve_socket = cfg.zap_socket.clone();
     let server = tokio::spawn(async move {
@@ -901,15 +1324,129 @@ async fn run_daemon(cfg: SiAtHomeCliConfig) -> Result<(), String> {
     }
 
     let _ = shutdown_tx.send(());
+    if let Some(tx) = guard_shutdown_tx {
+        let _ = tx.send(());
+    }
     let _ = server.await;
+    if let Some(handle) = guard_task {
+        let _ = handle.await;
+    }
     let _ = std::fs::remove_file(&cfg.zap_socket);
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+async fn run_daemon(cfg: SiAtHomeCliConfig) -> Result<(), String> {
+    let (svc, node_id) = init_service(&cfg)?;
+    let pipe_name = resolve_windows_zap_pipe_name();
+    let initial_pipe = ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .create(&pipe_name)
+        .map_err(|e| format!("failed to bind ZAP named pipe {pipe_name}: {e}"))?;
+
+    let snap = svc.status_snapshot();
+    eprintln!(
+        "hanzod si-at-home: ready node_id={node_id} hardware={:?} tier={:?} chain={} contract={} wallet={} zap_pipe={pipe_name}",
+        snap.profile.hardware_class,
+        snap.profile.model_tier,
+        POUI_SETTLEMENT_MAINNET_CHAIN_ID,
+        cfg.settlement_contract,
+        snap.bound_wallet.as_deref().unwrap_or("unbound"),
+    );
+
+    let (guard_shutdown_tx, guard_task) = if should_run_guard_ticker(&cfg) {
+        let (tx, rx) = oneshot::channel::<()>();
+        let guard_cfg = cfg.clone();
+        let guard_svc = svc.clone();
+        let handle = tokio::spawn(async move {
+            run_guard_ticker(guard_cfg, guard_svc, rx).await;
+        });
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        serve_zap_named_pipe(initial_pipe, pipe_name, svc, shutdown_rx).await;
+    });
+
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|e| format!("failed to await Ctrl-C signal: {e}"))?;
+
+    let _ = shutdown_tx.send(());
+    if let Some(tx) = guard_shutdown_tx {
+        let _ = tx.send(());
+    }
+    let _ = server.await;
+    if let Some(handle) = guard_task {
+        let _ = handle.await;
+    }
+    Ok(())
+}
+
+#[cfg(all(not(unix), not(windows)))]
 async fn run_daemon(cfg: SiAtHomeCliConfig) -> Result<(), String> {
     let (_svc, _node_id) = init_service(&cfg)?;
-    Err("hanzod si-at-home pure binary ZAP Unix domain socket daemon requires a Unix platform".into())
+    Err(
+        "hanzod si-at-home pure binary ZAP daemon requires a Unix socket or Windows named pipe platform"
+            .into(),
+    )
+}
+
+/// Serve pure binary ZAP v2 frames (`0x50..=0x5B`, 4-byte BE length prefix) over a Windows
+/// Named Pipe until `shutdown` fires. Zero JSON or HTTP is accepted on this wire.
+#[cfg(windows)]
+pub async fn serve_zap_named_pipe(
+    mut server: NamedPipeServer,
+    pipe_name: String,
+    svc: Arc<SiAtHomeService>,
+    mut shutdown: oneshot::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                break;
+            }
+            res = server.connect() => {
+                if let Err(e) = res {
+                    crate::proc::rate_limited_eprintln(
+                        "si_at_home.zap.accept",
+                        &format!("hanzod si-at-home zap pipe accept error: {e}"),
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                let connected = server;
+                let svc_conn = svc.clone();
+                tokio::spawn(async move {
+                    let _ = handle_zap_connection(connected, svc_conn).await;
+                });
+                server = match ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(&pipe_name)
+                {
+                    Ok(next) => next,
+                    Err(e) => {
+                        crate::proc::rate_limited_eprintln(
+                            "si_at_home.zap.accept",
+                            &format!("hanzod si-at-home zap pipe recreate error: {e}"),
+                        );
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        match ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .create(&pipe_name)
+                        {
+                            Ok(next) => next,
+                            Err(_) => break,
+                        }
+                    }
+                };
+            }
+        }
+    }
 }
 
 /// Bind the pure-binary ZAP Unix domain socket with mode `0600` (no permissive race window),
@@ -981,8 +1518,11 @@ pub async fn serve_zap_socket(
     let _ = std::fs::remove_file(socket_path);
 }
 
-#[cfg(unix)]
-async fn handle_zap_connection(mut conn: UnixStream, svc: Arc<SiAtHomeService>) -> io::Result<()> {
+#[cfg(any(unix, windows))]
+async fn handle_zap_connection<S>(mut conn: S, svc: Arc<SiAtHomeService>) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     while let Some(raw_frame) = si_at_home_zap::read_stream_frame(&mut conn).await? {
         let Some(resp_frame) = si_at_home_zap::dispatch(Some(svc.as_ref()), &raw_frame) else {
             // Pure binary SI @ Home ZAP socket only serves opcodes 0x50..=0x5B (fail-closed).
@@ -1275,6 +1815,302 @@ mod tests {
             !sock_path.exists(),
             "socket file {} should be removed on shutdown",
             sock_path.display()
+        );
+    }
+
+    #[test]
+    fn resolve_windows_zap_pipe_name_honors_valid_override_and_fails_closed() {
+        assert_eq!(WINDOWS_ZAP_PIPE_NAME, r"\\.\pipe\hanzo-hanzod-zap");
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(None),
+            WINDOWS_ZAP_PIPE_NAME
+        );
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(Some("")),
+            WINDOWS_ZAP_PIPE_NAME
+        );
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(Some("   ")),
+            WINDOWS_ZAP_PIPE_NAME
+        );
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(Some("/tmp/hanzod.zap.sock")),
+            WINDOWS_ZAP_PIPE_NAME
+        );
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(Some("hanzo-hanzod-zap")),
+            WINDOWS_ZAP_PIPE_NAME
+        );
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(Some(r"\\remote\pipe\hanzo-zap")),
+            WINDOWS_ZAP_PIPE_NAME
+        );
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(Some(r"\\.\pipe\")),
+            WINDOWS_ZAP_PIPE_NAME
+        );
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(Some(r"\\.\pipe\..\escape")),
+            WINDOWS_ZAP_PIPE_NAME
+        );
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(Some(r"\\.\pipe\bad name")),
+            WINDOWS_ZAP_PIPE_NAME
+        );
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(Some("\\\\.\\pipe\\bad\nname")),
+            WINDOWS_ZAP_PIPE_NAME
+        );
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(Some(r"\\.\pipe\hanzo-custom-zap")),
+            r"\\.\pipe\hanzo-custom-zap"
+        );
+        assert_eq!(
+            resolve_windows_zap_pipe_name_from(Some(r"  \\.\pipe\hanzo-custom-2  ")),
+            r"\\.\pipe\hanzo-custom-2"
+        );
+
+        // Exercise live HANZO_ZAP_PIPE environment lookup with RAII restore guard.
+        struct EnvGuard(Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(prev) => std::env::set_var("HANZO_ZAP_PIPE", prev),
+                    None => std::env::remove_var("HANZO_ZAP_PIPE"),
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var("HANZO_ZAP_PIPE").ok());
+
+        std::env::remove_var("HANZO_ZAP_PIPE");
+        assert_eq!(resolve_windows_zap_pipe_name(), WINDOWS_ZAP_PIPE_NAME);
+
+        std::env::set_var("HANZO_ZAP_PIPE", "not-a-pipe");
+        assert_eq!(resolve_windows_zap_pipe_name(), WINDOWS_ZAP_PIPE_NAME);
+
+        std::env::set_var("HANZO_ZAP_PIPE", r"\\.\pipe\hanzo-si-at-home-test");
+        assert_eq!(
+            resolve_windows_zap_pipe_name(),
+            r"\\.\pipe\hanzo-si-at-home-test"
+        );
+    }
+
+    #[test]
+    fn detect_game_process_from_names_matches_game_runtimes_without_false_positives() {
+        // Positive cases: Steam, Gamescope, Proton, Wine, DXVK, VKD3D.
+        for positive in [
+            "gamescope",
+            "gamescopereaper",
+            "gamescope-wl",
+            "/usr/bin/gamescope",
+            "reaper",
+            "steam_app_1245620",
+            "steam-launch-wrapper",
+            "pressure-vessel",
+            "pv-bwrap",
+            "fossilize_replay",
+            "proton",
+            "proton-experimental",
+            "Proton_9.0",
+            "wine",
+            "wineserver",
+            "wine64-preloader",
+            r"C:\Program Files\Wine\wine64.exe",
+            "dxvk",
+            "dxvk-native",
+            "vkd3d",
+            "vkd3d-proton",
+            "umu-run",
+        ] {
+            assert!(
+                detect_game_process_from_names(&[positive]),
+                "expected game runtime match for '{positive}'"
+            );
+        }
+
+        // Mixed process list containing a game runtime.
+        assert!(detect_game_process_from_names(&[
+            "systemd",
+            "hanzod",
+            "hanzo-engine",
+            "vkd3d-proton",
+            "sshd",
+        ]));
+
+        // Negative cases: empty list, OS daemons, dev tools, idle helpers, Proton VPN/Mail, twine.
+        assert!(!detect_game_process_from_names(&[]));
+        assert!(!detect_game_process_from_names(&[
+            "systemd",
+            "hanzod",
+            "hanzo-engine",
+            "sshd",
+            "bash",
+            "zsh",
+            "cargo",
+            "rustc",
+            "firefox",
+            "chrome",
+            "code",
+            "pipewire",
+            "dbus-daemon",
+            "steamwebhelper",
+            "gamemoded",
+            "twine",
+            "protonvpn-app",
+            "protonmail-bridge",
+            "proton-bridge",
+            "",
+            "   ",
+        ]));
+    }
+
+    #[test]
+    fn detect_on_ac_power_from_dir_parses_linux_power_supply_sysfs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ps_dir = tmp.path().join("power_supply");
+
+        // Missing directory defaults to true (desktop / BC-250).
+        assert!(detect_on_ac_power_from_dir(&ps_dir));
+
+        // Empty directory defaults to true.
+        std::fs::create_dir_all(&ps_dir).unwrap();
+        assert!(detect_on_ac_power_from_dir(&ps_dir));
+
+        // Battery only + AC offline -> false.
+        let bat = ps_dir.join("BAT0");
+        let ac = ps_dir.join("AC0");
+        std::fs::create_dir_all(&bat).unwrap();
+        std::fs::create_dir_all(&ac).unwrap();
+        std::fs::write(bat.join("type"), "Battery\n").unwrap();
+        std::fs::write(bat.join("online"), "1\n").unwrap();
+        std::fs::write(ac.join("type"), "Mains\n").unwrap();
+        std::fs::write(ac.join("online"), "0\n").unwrap();
+        assert!(!detect_on_ac_power_from_dir(&ps_dir));
+
+        // Secondary USB-C PD charger plugged in -> true.
+        let usb = ps_dir.join("USB0");
+        std::fs::create_dir_all(&usb).unwrap();
+        std::fs::write(usb.join("type"), "USB\n").unwrap();
+        std::fs::write(usb.join("online"), "1\n").unwrap();
+        assert!(detect_on_ac_power_from_dir(&ps_dir));
+    }
+
+    #[tokio::test]
+    async fn engine_supervisor_noops_when_unconfigured_or_missing_binary() {
+        let mut none_sup = EngineSupervisor::new(None, DEFAULT_LOCAL_API_BIND.to_string());
+        none_sup.sync_with_guard(true).await.unwrap();
+        assert!(!none_sup.is_running());
+        none_sup.sync_with_guard(false).await.unwrap();
+        assert!(!none_sup.is_running());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist-engine");
+        let mut missing_sup =
+            EngineSupervisor::new(Some(missing), DEFAULT_LOCAL_API_BIND.to_string());
+        missing_sup.sync_with_guard(true).await.unwrap();
+        assert!(!missing_sup.is_running());
+        missing_sup.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn engine_supervisor_spawns_evicts_sub_second_and_respawns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args_file = tmp.path().join("engine-args.txt");
+        let script = tmp.path().join("fake-engine.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nexec sleep 60\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut sup = EngineSupervisor::new(Some(script), "127.0.0.1:36999".to_string());
+        assert!(!sup.is_running());
+
+        // Guard allows mining -> spawns engine child with `--bind 127.0.0.1:36999`.
+        sup.sync_with_guard(true).await.unwrap();
+        assert!(sup.is_running());
+        let pid1 = sup.child_pid().expect("spawned child must have PID");
+
+        // Wait briefly for the child script to flush its argv marker.
+        let mut recorded_args = String::new();
+        for _ in 0..50 {
+            if let Ok(contents) = std::fs::read_to_string(&args_file) {
+                if !contents.trim().is_empty() {
+                    recorded_args = contents;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(recorded_args.trim(), "--bind 127.0.0.1:36999");
+
+        // Guard denies mining -> must evict child strictly in < 1000 ms.
+        let evict_start = tokio::time::Instant::now();
+        sup.sync_with_guard(false).await.unwrap();
+        let evict_elapsed_ms = evict_start.elapsed().as_millis();
+        assert!(!sup.is_running());
+        assert!(
+            evict_elapsed_ms < 1_000,
+            "eviction exceeded 1000ms SLA: {evict_elapsed_ms}ms"
+        );
+        assert!(
+            sup.last_eviction_ms().is_some_and(|ms| ms < 1_000),
+            "recorded last_eviction_ms must be < 1000ms: {:?}",
+            sup.last_eviction_ms()
+        );
+
+        // Guard allows mining again -> clean respawn with a fresh PID.
+        sup.sync_with_guard(true).await.unwrap();
+        assert!(sup.is_running());
+        let pid2 = sup.child_pid().expect("respawned child must have PID");
+        assert_ne!(pid1, pid2);
+
+        // Shutdown cleans up the child cleanly.
+        sup.shutdown().await;
+        assert!(!sup.is_running());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn engine_supervisor_force_kills_sigterm_ignoring_child_within_sla() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ready_file = tmp.path().join("ready");
+        let script = tmp.path().join("stubborn-engine.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntrap '' TERM\ntouch '{}'\nwhile :; do sleep 1; done\n",
+                ready_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut sup = EngineSupervisor::new(Some(script), "127.0.0.1:36998".to_string());
+        sup.sync_with_guard(true).await.unwrap();
+        assert!(sup.is_running());
+
+        for _ in 0..50 {
+            if ready_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready_file.exists(), "stubborn test child failed to start");
+
+        // Even when child ignores SIGTERM, 800ms grace cap + SIGKILL must finish in < 1000ms.
+        let evict_start = tokio::time::Instant::now();
+        sup.sync_with_guard(false).await.unwrap();
+        let evict_elapsed_ms = evict_start.elapsed().as_millis();
+        assert!(!sup.is_running());
+        assert!(
+            evict_elapsed_ms < 1_000,
+            "forced eviction exceeded 1000ms SLA: {evict_elapsed_ms}ms"
         );
     }
 }
