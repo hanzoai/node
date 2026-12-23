@@ -22,7 +22,7 @@
 use crate::si_at_home::{
     validate_wallet_address, GpuBackend, GuardAction, GuardTelemetry, HardwareClass, HardwareProbe,
     IdleGpuGuard, IdleGpuState, PouiWorkReceipt, SiAtHomeNodeProfile, WorkClass,
-    BC250_GDDR6_BANDWIDTH_GBPS, MAINNET_RELAY_ENDPOINT,
+    BC250_GDDR6_BANDWIDTH_GBPS, MAINNET_RELAY_ENDPOINT, POUI_SETTLEMENT_MAINNET_CHAIN_ID,
 };
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
@@ -38,7 +38,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 /// Canonical Hanzo L1 Mainnet chain ID targeted by `PouiSettlement.sol`.
-pub const HANZO_L1_CHAIN_ID: u64 = 36963;
+pub const HANZO_L1_CHAIN_ID: u64 = POUI_SETTLEMENT_MAINNET_CHAIN_ID;
 
 /// Exact wei per `$AI` micro-unit matching `PouiSettlement.sol::WEI_PER_MICRO_UNIT`
 /// (`1 AI = 1_000_000 micro-units = 1e18 wei`).
@@ -499,7 +499,11 @@ impl SiAtHomeService {
 
     /// Open a service backed by `<state_dir>/si-at-home/` with an explicit [`HardwareProbe`].
     pub fn new(state_dir: PathBuf, probe: HardwareProbe) -> Self {
-        let profile = SiAtHomeNodeProfile::auto_tune(&probe);
+        Self::with_profile(state_dir, SiAtHomeNodeProfile::auto_tune(&probe))
+    }
+
+    /// Open a service backed by `<state_dir>/si-at-home/` with an explicit [`SiAtHomeNodeProfile`].
+    pub fn with_profile(state_dir: PathBuf, profile: SiAtHomeNodeProfile) -> Self {
         let guard = profile.idle_gpu_guard();
         let root = state_dir.join("si-at-home");
 

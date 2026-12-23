@@ -50,6 +50,7 @@ mod runtimes;
 mod sandbox_vm;
 pub mod si_at_home;
 pub mod si_at_home_api;
+pub mod si_at_home_cli;
 pub mod si_at_home_zap;
 mod socket;
 mod storage;

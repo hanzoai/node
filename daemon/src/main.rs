@@ -61,6 +61,7 @@ mod service;
 mod si_at_home;
 #[allow(dead_code)]
 mod si_at_home_api;
+mod si_at_home_cli;
 #[allow(dead_code)]
 mod si_at_home_zap;
 mod socket;
@@ -177,6 +178,10 @@ fn main() -> ExitCode {
         Some("admit") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             return ExitCode::from(queue::admit(&rest) as u8);
+        }
+        Some("si-at-home") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(si_at_home_cli::run(&rest) as u8);
         }
         Some("ha-preflight") => {
             // Read-only: evaluates the HA settings a restart would load.

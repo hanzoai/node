@@ -17,6 +17,12 @@ use subtle::ConstantTimeEq;
 /// Canonical outbound-only SI @ Home Mainnet relay endpoint (zero inbound ports required).
 pub const MAINNET_RELAY_ENDPOINT: &str = "https://relay.mainnet.hanzo.ai/v1/si-at-home";
 
+/// Verified Hanzo Mainnet (`36963`) deterministic `PouiSettlement` CREATE2 contract address.
+pub const POUI_SETTLEMENT_MAINNET_ADDRESS: &str = "0xc591B82e48bFeCC1c649925FCD11ae90018fd66F";
+
+/// Canonical Hanzo L1 Mainnet chain ID for `PouiSettlement`.
+pub const POUI_SETTLEMENT_MAINNET_CHAIN_ID: u64 = 36963;
+
 /// Xbox Dev Mode UWP sandbox memory cap (5 GiB).
 pub const XBOX_UWP_MEMORY_CAP_MIB: u64 = 5 * 1024;
 
