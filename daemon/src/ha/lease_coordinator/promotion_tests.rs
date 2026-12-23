@@ -42,11 +42,17 @@ pub(crate) struct Eng {
     /// unless a keepalive or promote moves it.
     pub(crate) ttl: Option<Duration>,
     pub(crate) deadline: Option<std::time::Instant>,
+    /// A Valkey: its hook reports whether the engine is open, and a demote that follows no one leaves a master.
+    pub(crate) kv: bool,
+    /// A master at the refuse-all floor: a restart leaves it so, and a demote returns it there.
+    pub(crate) closed: bool,
+    /// Keys the engine holds beside the hook's own marks.
+    pub(crate) keys: u64,
 }
 
 impl Eng {
     pub(crate) fn writable(&self) -> bool {
-        self.primary && self.deadline.is_none_or(|d| std::time::Instant::now() < d)
+        self.primary && !self.closed && self.deadline.is_none_or(|d| std::time::Instant::now() < d)
     }
 }
 
@@ -112,6 +118,8 @@ pub(crate) async fn serve(eng: Shared) -> String {
                                 "fenced_epoch": e.fenced_epoch,
                                 "ready": e.ready,
                                 "reseeded": true,
+                                "open": e.kv.then(|| e.writable()),
+                                "empty": e.kv && e.keys == 0,
                             })
                             .to_string(),
                         )
@@ -122,6 +130,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                             (500, String::new())
                         } else {
                             e.primary = true;
+                            e.closed = false;
                             e.fenced_epoch = epoch;
                             e.promoted_epoch = epoch;
                             e.promotes.push(epoch);
@@ -130,7 +139,12 @@ pub(crate) async fn serve(eng: Shared) -> String {
                             (200, "{}".into())
                         }
                     } else if line.starts_with("POST /demote") {
-                        e.primary = false;
+                        // A Valkey fenced and following no one stays a master that refuses writes.
+                        if e.kv && body["follow"].is_null() {
+                            e.closed = true;
+                        } else {
+                            e.primary = false;
+                        }
                         e.fenced_epoch = e.fenced_epoch.max(epoch);
                         e.demotes.push(epoch);
                         e.demote_follows.push(body["follow"].as_str().map(String::from));
@@ -139,6 +153,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                         if epoch < e.fenced_epoch || epoch > e.promoted_epoch {
                             (409, String::new())
                         } else {
+                            e.closed = false;
                             e.keepalives.push(epoch);
                             e.keepalive_left.push(left);
                             e.deadline = e.ttl.map(|_| std::time::Instant::now() + Duration::from_millis(left));
@@ -272,6 +287,8 @@ async fn trio(pos: (u64, u64, u64)) -> (Trio, SystemTime) {
         fenced_epoch: 5,
         ready: true,
         reseeded: Some(true),
+        open: None,
+        empty: false,
         updated_at: system_time_to_rfc3339(t0),
     };
     let key = format!("{}a", positions_prefix(CANONICAL_PG_WRITER_KEY));
@@ -598,6 +615,8 @@ async fn publish(store: &Arc<dyn StorageBackend>, t0: SystemTime, node: &str, ro
         fenced_epoch: 5,
         ready: true,
         reseeded: Some(true),
+        open: None,
+        empty: false,
         updated_at: system_time_to_rfc3339(t0 + s(40 - age.min(40))),
     };
     let key = format!("{}{}", positions_prefix(CANONICAL_PG_WRITER_KEY), node);
@@ -1418,4 +1437,197 @@ async fn a_takeover_winner_that_died_before_it_published_as_the_primary_blocks_t
     assert_eq!((d.outcome, d.authorized), (Outcome::Expired, false), "{d:?}");
     assert!(d.detail.contains("no fresh position of member b"), "{d:?}");
     assert_eq!(lease_of(&t.store).await.epoch, 6);
+}
+
+// A Valkey group whose engines restarted: each is a master at the refuse-all floor, so each answers ROLE master and
+// accepts no write, and the pod reads no lease. Only the hook opens an engine, and the loop decides which.
+
+fn kv_service(id: &str) -> ServiceLease {
+    ServiceLease { probe: Probe::Kv { addr: "127.0.0.1:1".into(), password_file: None }, ..pg_service(id) }
+}
+
+async fn restarted(id: &str, dir: &std::path::Path, keys: u64, fenced_epoch: u64) -> Node {
+    let eng: Shared = Arc::new(StdMutexT::new(Eng {
+        primary: true,
+        closed: true,
+        kv: true,
+        keys,
+        fenced_epoch,
+        promoted_epoch: fenced_epoch,
+        ready: true,
+        ..Default::default()
+    }));
+    let base = serve(Arc::clone(&eng)).await;
+    let token = dir.join(format!("token-{id}"));
+    std::fs::write(&token, "t\n").unwrap();
+    let cfg = lease_config(id, Hook { base, token_file: token });
+    Node { eng: Arc::clone(&eng), elector: Elector::with_verifier(&cfg, kv_service(id), master_while_primary(eng)) }
+}
+
+struct Group {
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    store: Arc<dyn StorageBackend>,
+    nodes: Vec<Node>,
+    t0: SystemTime,
+}
+
+impl Group {
+    /// The lease is `holder`'s at `epoch`, issued at `t0` for 30 s. `fences` and `keys` are those of a, b and c.
+    async fn restarted(holder: &str, epoch: u64, fences: [u64; 3], keys: [u64; 3]) -> Group {
+        let (dir, qdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = single(qdir.path()).await;
+        let t0 = SystemTime::now();
+        seed_lease(&store, holder, epoch, t0).await;
+        let mut nodes = Vec::new();
+        for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+            nodes.push(restarted(id, dir.path(), keys[i], fences[i]).await);
+        }
+        Group { _dirs: (dir, qdir), store, nodes, t0 }
+    }
+
+    /// Each member in `order` takes one step at `at` seconds after the lease was issued.
+    async fn step(&self, order: &[usize], at: u64) {
+        for &i in order {
+            self.nodes[i].elector.reconcile(&self.store, self.t0 + s(at)).await;
+        }
+    }
+
+    fn writers(&self) -> Vec<usize> {
+        (0..3).filter(|&i| self.nodes[i].eng.lock().unwrap().writable()).collect()
+    }
+
+    fn promoted(&self) -> Vec<(usize, Vec<u64>)> {
+        (0..3)
+            .map(|i| (i, self.nodes[i].eng.lock().unwrap().promotes.clone()))
+            .filter(|(_, p)| !p.is_empty())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_restarted_fenced_master_with_data_follows_the_holder_and_is_never_opened() {
+    let g = Group::restarted("a", 5, [5, 5, 5], [200, 200, 200]).await;
+    let d = g.nodes[1].elector.reconcile(&g.store, g.t0 + s(2)).await;
+    assert_eq!(d.outcome, Outcome::Follower, "{d:?}");
+    let e = g.nodes[1].eng.lock().unwrap();
+    assert_eq!(e.demote_follows, vec![Some("192.0.2.1:5432".to_string())], "{e:?}");
+    assert!(e.promotes.is_empty() && e.keepalives.is_empty() && !e.writable() && !e.primary, "{e:?}");
+}
+
+#[tokio::test]
+async fn a_holder_whose_volume_is_gone_is_neither_reopened_nor_renewed_but_one_with_data_is() {
+    for (keys, reopened) in [(200, true), (0, false)] {
+        let g = Group::restarted("a", 5, [5, 5, 5], [keys, 200, 200]).await;
+        let d = g.nodes[0].elector.reconcile(&g.store, g.t0 + s(2)).await;
+        let e = g.nodes[0].eng.lock().unwrap();
+        assert_eq!(d.authorized, reopened, "keys={keys}: {d:?}");
+        assert_eq!((!e.keepalives.is_empty(), e.writable()), (reopened, reopened), "keys={keys}: {e:?}");
+        assert!(e.promotes.is_empty(), "keys={keys}: {e:?}");
+        if !reopened {
+            assert_eq!(d.outcome, Outcome::Withheld, "{d:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_holder_whose_volume_is_gone_does_not_retake_its_lapsed_lease_but_one_with_data_does() {
+    for (keys, retaken) in [(200, true), (0, false)] {
+        let g = Group::restarted("a", 5, [5, 5, 5], [keys, 200, 200]).await;
+        let d = g.nodes[0].elector.reconcile(&g.store, g.t0 + s(40)).await;
+        let l = lease_of(&g.store).await;
+        let e = g.nodes[0].eng.lock().unwrap();
+        assert_eq!(d.authorized, retaken, "keys={keys}: {d:?}");
+        assert_eq!((l.epoch, e.promotes.clone(), e.writable()), if retaken { (6, vec![6], true) } else { (5, vec![], false) }, "keys={keys}: {e:?}");
+    }
+}
+
+#[tokio::test]
+async fn all_three_restarted_inside_the_lease_leave_the_holder_primary_and_the_others_following() {
+    for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+        let g = Group::restarted("a", 5, [5, 5, 5], [300, 280, 280]).await;
+        g.step(&order, 2).await;
+        g.step(&order, 4).await;
+        assert_eq!(g.writers(), vec![0], "{order:?}: exactly one primary");
+        assert!(g.promoted().is_empty(), "{order:?}: the lease epoch was kept: {:?}", g.promoted());
+        assert_eq!(lease_of(&g.store).await.epoch, 5);
+        for i in [1, 2] {
+            let e = g.nodes[i].eng.lock().unwrap();
+            assert_eq!(e.demote_follows.first(), Some(&Some("192.0.2.1:5432".to_string())), "{order:?} {i}: {e:?}");
+            assert!(!e.primary && e.keepalives.is_empty(), "{order:?} {i}: {e:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn all_three_restarted_after_the_lease_lapsed_the_last_holder_retakes_it_and_no_one_else() {
+    for order in [[1, 2, 0], [0, 1, 2], [2, 0, 1]] {
+        let g = Group::restarted("a", 5, [5, 5, 5], [300, 280, 280]).await;
+        g.step(&order, 40).await;
+        g.step(&order, 41).await;
+        let l = lease_of(&g.store).await;
+        assert_eq!((l.node.as_str(), l.epoch), ("a", 6), "{order:?}");
+        assert_eq!(g.writers(), vec![0], "{order:?}: exactly one primary");
+        assert_eq!(g.promoted(), vec![(0, vec![6])], "{order:?}: only the last holder promoted");
+        for i in [1, 2] {
+            let e = g.nodes[i].eng.lock().unwrap();
+            assert!(!e.primary && e.keepalives.is_empty(), "{order:?} {i}: it follows the one primary: {e:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn all_three_restarted_after_the_lease_lapsed_an_empty_last_holder_leaves_no_one_elected() {
+    for order in [[1, 2, 0], [0, 1, 2]] {
+        let g = Group::restarted("a", 5, [5, 5, 5], [0, 280, 280]).await;
+        for at in [40, 41, 60] {
+            g.step(&order, at).await;
+        }
+        assert_eq!(lease_of(&g.store).await.epoch, 5, "{order:?}: no lease was taken");
+        assert!(g.writers().is_empty() && g.promoted().is_empty(), "{order:?}: {:?}", g.promoted());
+    }
+}
+
+#[tokio::test]
+async fn all_three_restarted_after_the_lease_lapsed_a_last_holder_that_is_missing_leaves_no_one_elected() {
+    for order in [[1, 2], [2, 1]] {
+        let g = Group::restarted("a", 5, [5, 5, 5], [300, 280, 280]).await;
+        for at in [40, 41, 60] {
+            g.step(&order, at).await;
+        }
+        assert_eq!(lease_of(&g.store).await.epoch, 5, "{order:?}: no lease was taken");
+        assert!(g.writers().is_empty() && g.promoted().is_empty(), "{order:?}: {:?}", g.promoted());
+    }
+}
+
+#[tokio::test]
+async fn a_higher_epoch_granted_elsewhere_leaves_only_that_member_to_retake_it() {
+    for order in [[0, 2, 1], [1, 0, 2], [2, 1, 0]] {
+        // The lease is b's at epoch 6, lapsed; a's engine was last fenced at epoch 5.
+        let g = Group::restarted("b", 6, [5, 6, 6], [300, 280, 280]).await;
+        g.step(&order, 40).await;
+        g.step(&order, 41).await;
+        let l = lease_of(&g.store).await;
+        assert_eq!((l.node.as_str(), l.epoch), ("b", 7), "{order:?}");
+        assert_eq!(g.writers(), vec![1], "{order:?}");
+        assert_eq!(g.promoted(), vec![(1, vec![7])], "{order:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_operator_grant_opens_an_empty_engine_and_the_loop_then_keeps_it() {
+    let g = Group::restarted("a", 5, [0, 0, 0], [0, 0, 0]).await;
+    // A cluster that was never granted has no lease; the loop does not make one.
+    g.store.delete(CANONICAL_PG_WRITER_KEY, 0).await.unwrap();
+    let d = g.nodes[0].elector.reconcile(&g.store, g.t0 + s(40)).await;
+    assert_eq!(d.outcome, Outcome::NoGrant, "{d:?}");
+    assert!(g.writers().is_empty());
+    // The operator has looked at the engine and grants it.
+    let d = g.nodes[0].elector.grant(&g.store, g.t0 + s(41)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Granted, true), "{d:?}");
+    g.nodes[0].elector.reconcile(&g.store, g.t0 + s(42)).await;
+    assert_eq!(g.writers(), vec![0], "the grant opened the empty engine");
+    // It holds no data yet, but it is open, so the loop renews what the grant made.
+    let d = g.nodes[0].elector.reconcile(&g.store, g.t0 + s(50)).await;
+    assert!(d.authorized, "{d:?}");
+    assert_eq!(g.writers(), vec![0]);
 }

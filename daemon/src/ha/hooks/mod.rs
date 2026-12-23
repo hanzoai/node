@@ -121,6 +121,11 @@ pub struct Position {
     /// False while the engine holds writes a newer writer never saw and has not
     /// been re-seeded from that writer.
     pub reseeded: bool,
+    /// Whether the engine accepts writes now under a deadline this hook holds; `None` for an engine whose
+    /// restarts the hook does not tell apart (see [`Backend::fences_unarmed_opens`]).
+    pub open: Option<bool>,
+    /// The engine holds nothing but the hook's own marks: its volume was lost, or the cluster is new.
+    pub empty: bool,
 }
 
 /// The engine-specific primitives. Each verifies its own effect before returning.
@@ -151,6 +156,12 @@ pub trait Backend: Send + Sync {
     /// ready to be promoted.
     fn synced(&self) -> bool {
         true
+    }
+    /// Whether the engine holds no data of its own: only the marks this hook writes. A restarted holder whose
+    /// volume is gone is such an engine, and so is the first member of a new cluster; neither may become the source
+    /// the others resync from unless an operator grants it.
+    fn empty(&self) -> BoxFut<'_, Result<bool, HookError>> {
+        Box::pin(async { Ok(false) })
     }
 }
 
@@ -277,6 +288,8 @@ impl<B: Backend> Hook<B> {
         let rec = self.fence.read().map_err(|e| HookError::Engine(format!("fence unreadable: {e}")))?;
         let (role, position, timeline) = self.backend.role_position().await?;
         self.observe(timeline);
+        let armed = self.until.lock().unwrap().is_some();
+        let open = if self.backend.fences_unarmed_opens() { Some(armed && self.backend.open().await.unwrap_or(false)) } else { None };
         Ok(Position {
             role,
             position,
@@ -284,6 +297,8 @@ impl<B: Backend> Hook<B> {
             fenced_epoch: rec.epoch,
             ready: self.ready.load(Ordering::SeqCst) && self.backend.synced(),
             reseeded: self.reseeded(&rec, role, timeline).await,
+            open,
+            empty: self.backend.empty().await?,
         })
     }
 
@@ -537,6 +552,31 @@ mod tests {
         assert_eq!(st.lock().unwrap().min_replicas, 99, "read-only after restart even for the recorded holder");
         h.keepalive(&call(4, "dgx")).await.unwrap();
         assert_eq!(st.lock().unwrap().min_replicas, 1, "the holder's keepalive reopens it");
+    }
+
+    #[tokio::test]
+    async fn the_position_says_whether_a_kv_engine_is_open_and_whether_it_holds_data() {
+        // A master the hook has not opened is a master that accepts no writes, and a volume with nothing on it is empty.
+        let (h, st, _d) = kv_hook("evo", true, 100).await;
+        let fenced = h.position().await.unwrap();
+        assert_eq!((fenced.role, fenced.open, fenced.empty), (Role::Primary, Some(false), true));
+        // A key of the engine's own makes it non-empty; the hook's marks do not.
+        st.lock().unwrap().data.insert("hanzo:fence_probe".into(), "1".into());
+        assert!(h.position().await.unwrap().empty, "the hook's own marks are not data");
+        st.lock().unwrap().keys = 200;
+        h.promote(&call(7, "evo")).await.unwrap();
+        let open = h.position().await.unwrap();
+        assert_eq!((open.open, open.empty), (Some(true), false));
+        // An engine left at another floor under a held deadline is not open.
+        st.lock().unwrap().min_replicas = 99;
+        assert_eq!(h.position().await.unwrap().open, Some(false));
+    }
+
+    #[tokio::test]
+    async fn a_pg_position_reports_no_open_state() {
+        let (h, _f, _d) = pg_hook("evo", false, 100);
+        let p = h.position().await.unwrap();
+        assert_eq!((p.open, p.empty), (None, false));
     }
 
     #[tokio::test]

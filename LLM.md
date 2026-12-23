@@ -472,6 +472,21 @@ open and is left alone. A kv replica is ready to be promoted only when its link 
 master, since its process started (`run_id`); a hook restarted beside a replica whose link is up reports it ready at
 once, and one beside a replica whose link is down reports it not ready until an operator promotes an engine by hand.
 
+A Valkey that restarts is a master at the refuse-all floor: it answers `ROLE master` and accepts no write, and the pod
+reads no lease. The hook reports whether an engine is open (`open`: armed and at its floor; unknown for an engine whose
+restarts it does not tell apart, Postgres) and whether it is empty (`empty`: no key in any database but the hook's own
+`hanzo:fenced_epoch` and `hanzo:fence_probe`, read from the engine's keyspace, so a dump beside an append-only file
+that was not loaded reads as empty). On a lease that is to be taken, a master that is not open is no primary: a member
+that restarted fenced takes a lapsed lease only as its last holder (`own_fence_stands`: the lease names it, its fence
+is not above the lease's epoch, the engine holds data, and no other member is a writer or further on; a master that
+accepts no writes is no writer) or as the member `eligible` names, and `eligible` never names a primary that is not
+open, so after a full restart with the lease lapsed the last holder retakes it and no other member does. If the last
+holder is empty or does not return, no one is elected and each member logs that a grant is needed. On a lease held
+and unexpired, a holder whose engine is empty and not open is not renewed (the lease lapses, and the members that
+hold data elect) unless an operator granted that epoch on this node, which opens the empty engine; the loop never
+creates a lease. A member that restarted fenced while the lease is held elsewhere follows the holder
+(`REPLICAOF`) and is never opened.
+
 A takeover counts only what a member published after the lease ended: a position record older than that may predate
 the holder's last acknowledged commits. The lapsed holder needs no fresh record only when its last one is a primary
 at the lease's epoch; a holder that was a standby, or never published, blocks a takeover like any other member. A

@@ -115,6 +115,14 @@ fn field(text: &str, k: &str) -> Option<String> {
     text.lines().find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix(':')).map(|v| v.trim().to_string()))
 }
 
+/// The keys across every database in an `INFO keyspace` reply (`db0:keys=3,expires=0,avg_ttl=0`).
+fn keys(text: &str) -> u64 {
+    text.lines()
+        .filter(|l| l.starts_with("db"))
+        .filter_map(|l| l.split_once(':')?.1.split(',').find_map(|kv| kv.strip_prefix("keys=")?.parse::<u64>().ok()))
+        .sum()
+}
+
 pub(crate) fn parse_info(text: &str) -> Result<(Role, u64), HookError> {
     let get = |k: &str| field(text, k);
     let role = match get("role").as_deref() {
@@ -224,6 +232,19 @@ impl Backend for KvBackend {
         true
     }
 
+    /// No key in any database but the two this hook writes. Read from the engine's keyspace, not from its files: a
+    /// dump beside an append-only file that the engine did not load reads as empty, because it is.
+    fn empty(&self) -> BoxFut<'_, Result<bool, HookError>> {
+        Box::pin(async move {
+            let r = self.run(&[vec!["INFO", "keyspace"], vec!["EXISTS", FENCE_KEY, PROBE_KEY]]).await?;
+            let [Resp::Bulk(Some(keyspace)), Resp::Int(own)] = r.as_slice() else {
+                return Err(HookError::Engine(format!("empty: unexpected {r:?}")));
+            };
+            let own = u64::try_from(*own).unwrap_or(0);
+            Ok(keys(&String::from_utf8_lossy(keyspace)).saturating_sub(own) == 0)
+        })
+    }
+
     fn follow<'a>(&'a self, addr: &'a str) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
             let (h, p) = addr
@@ -310,6 +331,8 @@ pub(crate) mod tests {
         pub run_id: String,
         /// A replica's link to its master is down.
         pub link_down: bool,
+        /// Keys the engine holds beside those in `data`: what its volume carried when it started.
+        pub keys: u64,
     }
 
     pub async fn fake(master: bool, offset: u64) -> (String, Arc<Mutex<FakeKv>>) {
@@ -364,8 +387,14 @@ pub(crate) mod tests {
                                 "+OK\r\n".into()
                             }
                             ("CLIENT", _) => ":0\r\n".into(),
+                            ("EXISTS", _) => format!(":{}\r\n", a[1..].iter().filter(|k| s.data.contains_key(*k)).count()),
                             ("INFO", _) => {
-                                let t = if up(1) == "SERVER" {
+                                let t = if up(1) == "KEYSPACE" {
+                                    match s.keys + s.data.len() as u64 {
+                                        0 => "# Keyspace\r\n".to_string(),
+                                        n => format!("# Keyspace\r\ndb0:keys={n},expires=0,avg_ttl=0\r\n"),
+                                    }
+                                } else if up(1) == "SERVER" {
                                     format!("# Server\r\nrun_id:{}\r\n", s.run_id)
                                 } else if s.master {
                                     format!("role:master\r\nmaster_repl_offset:{}\r\n", s.offset)
@@ -385,6 +414,28 @@ pub(crate) mod tests {
             }
         });
         (addr, st)
+    }
+
+    #[test]
+    fn keys_are_summed_across_databases() {
+        assert_eq!(keys("# Keyspace\r\n"), 0);
+        assert_eq!(keys("# Keyspace\r\ndb0:keys=3,expires=0,avg_ttl=0\r\ndb2:keys=4,expires=1,avg_ttl=9\r\n"), 7);
+        assert_eq!(keys("# Keyspace\r\ndb0:keys=3,expires=0,avg_ttl=0,subexpiry=0\r\n"), 3);
+    }
+
+    #[tokio::test]
+    async fn an_engine_is_empty_when_it_holds_only_the_hooks_own_marks() {
+        let (addr, st) = fake(true, 0).await;
+        let kv = KvBackend::new(addr, None, 1);
+        assert!(kv.empty().await.unwrap());
+        st.lock().unwrap().data.insert(FENCE_KEY.into(), "7:evo".into());
+        st.lock().unwrap().data.insert(PROBE_KEY.into(), "1".into());
+        assert!(kv.empty().await.unwrap(), "the marks of the hook are not data");
+        st.lock().unwrap().data.insert("a".into(), "1".into());
+        assert!(!kv.empty().await.unwrap());
+        st.lock().unwrap().data.clear();
+        st.lock().unwrap().keys = 200;
+        assert!(!kv.empty().await.unwrap(), "keys the volume carried count");
     }
 
     #[test]

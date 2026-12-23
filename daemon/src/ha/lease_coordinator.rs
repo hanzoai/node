@@ -754,6 +754,8 @@ struct ElectorState {
     last_recorded: Option<(Outcome, u64)>,
     /// The epoch this node has held with a misconfigured probe, and since when.
     blind_since: Option<(u64, SystemTime)>,
+    /// The epoch of the last grant an operator made on this node, 0 when none: the engine it opens may be empty.
+    granted: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -812,6 +814,7 @@ impl Elector {
                 high_water: 0,
                 last_recorded: None,
                 blind_since: None,
+                granted: 0,
             }),
         }
     }
@@ -861,6 +864,31 @@ impl Elector {
                 (self.verify)().await
             }
         }
+    }
+
+    /// Whether the probe reads a Valkey, whose fenced master answers `ROLE master` while it accepts no write.
+    fn reads_fenced_masters(&self) -> bool {
+        matches!(self.service.probe, Probe::Kv { .. } | Probe::KvAcl { .. })
+    }
+
+    /// The local engine as the hook reads it, when the hook can.
+    async fn local_position(&self) -> Option<crate::ha::promoter::Position> {
+        self.hook()?.position().await.ok()
+    }
+
+    /// [`Self::verify_local`] for a lease that is to be taken, not held. A Valkey the hook holds fenced (a restart
+    /// leaves it at the refuse-all floor) is a master that writes nothing: it is no primary, the same reading as a
+    /// Postgres that refuses writes, and a member that restarted fenced takes a lapsed lease only as the last holder
+    /// (`own_fence_stands`) or as the member `eligible` names. Read by its role alone, every member that restarted
+    /// would take the lease at once.
+    async fn verify_acquiring(&self) -> Verdict {
+        let verdict = self.verify_local().await;
+        if verdict == Verdict::Primary && self.reads_fenced_masters() {
+            if matches!(self.local_position().await, Some(p) if p.role == "primary" && p.open == Some(false)) {
+                return Verdict::NotPrimary;
+            }
+        }
+        verdict
     }
 
     /// [`Self::verify_local`], retry included, waiting no longer than `budget`.
@@ -1098,6 +1126,8 @@ impl Elector {
             fenced_epoch: p.fenced_epoch,
             ready: p.ready,
             reseeded: p.reseeded,
+            open: p.open,
+            empty: p.empty,
             updated_at: system_time_to_rfc3339(now),
         };
         let Ok(value) = serde_json::to_vec(&rec) else { return };
@@ -1243,6 +1273,10 @@ impl Elector {
             Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
         };
         if let Err(why) = eligible(&self.node_id, &lease.node, lease.epoch, &self.promotion.members, &records) {
+            crate::proc::rate_limited_eprintln(
+                "ha.takeover",
+                &format!("hanzod ha {}: no takeover from this node: {why}; if no member can, an operator grant is needed", self.service.name),
+            );
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
         let epoch = lease.epoch.max(st.high_water) + 1;
@@ -1295,6 +1329,9 @@ impl Elector {
         if !p.ready {
             return Err("the engine is not ready".into());
         }
+        if p.empty {
+            return Err("the engine holds no data of its own; an operator grant is needed".into());
+        }
         // A fence below the lease's epoch is this node's own: the lease is its, so no one else held an epoch the
         // engine missed. A fence above it belongs to a lease this node has not seen.
         if p.fenced_epoch > lease.epoch {
@@ -1314,7 +1351,8 @@ impl Elector {
             if r.timeline > p.timeline {
                 return Err(format!("member {} is on timeline {:?}, this engine on {:?}", r.node, r.timeline, p.timeline));
             }
-            if fresh && r.role == "primary" {
+            // A master that accepts no writes (a restart left it fenced) is no writer to yield to.
+            if fresh && r.role == "primary" && r.open != Some(false) {
                 return Err(format!("member {} is a primary too", r.node));
             }
             if fresh && r.timeline == p.timeline && r.position > p.position {
@@ -1377,6 +1415,20 @@ impl Elector {
                             }
                         }
                     }
+                }
+            }
+            // An engine with no data of its own that the hook has not opened is not renewed: a holder whose volume
+            // is gone would be the source every replica resyncs from. An operator's grant of this epoch opens it.
+            if verdict == Verdict::Primary && self.reads_fenced_masters() && st.granted != lease.epoch {
+                if matches!(self.local_position().await, Some(p) if p.empty && p.open == Some(false)) {
+                    crate::proc::rate_limited_eprintln(
+                        "ha.empty",
+                        &format!(
+                            "hanzod ha {}: the engine holds no data of its own, so the lease at epoch {} is not renewed; an operator grant is needed",
+                            self.service.name, lease.epoch
+                        ),
+                    );
+                    verdict = Verdict::NotPrimary;
                 }
             }
             let now = clock();
@@ -1503,7 +1555,7 @@ impl Elector {
         }
 
         let sent = clock();
-        let mut verdict = self.verify_local().await;
+        let mut verdict = self.verify_acquiring().await;
         let now = clock();
         // This node's own lapsed lease, and an engine that reads as no primary because this node's hook fenced it
         // (a start fences, and so does a lapsed keepalive): when nothing says the engine is not the writer it was,
@@ -1651,8 +1703,11 @@ impl Elector {
             return self.decide(Outcome::Refused, None, detail);
         }
         let next = self.mint(floor.max(st.high_water) + 1, sent, policy.lease_ttl);
-        self.swap(backend, &mut st, now, cycle, rev, next, Outcome::Granted)
-            .await
+        let d = self.swap(backend, &mut st, now, cycle, rev, next, Outcome::Granted).await;
+        if d.authorized {
+            st.granted = d.lease.as_ref().map_or(0, |l| l.epoch);
+        }
+        d
     }
 }
 

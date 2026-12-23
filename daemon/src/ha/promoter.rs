@@ -60,6 +60,12 @@ pub struct Position {
     /// Absent from a hook that does not report it, which reads as unknown.
     #[serde(default)]
     pub reseeded: Option<bool>,
+    /// Whether the engine accepts writes now; unknown when the hook does not say.
+    #[serde(default)]
+    pub open: Option<bool>,
+    /// The engine holds no data of its own.
+    #[serde(default)]
+    pub empty: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +215,12 @@ pub struct PositionRecord {
     /// `None` is unknown, never "re-seeded".
     #[serde(default)]
     pub reseeded: Option<bool>,
+    /// Whether the engine accepted writes when this was published; `None` is unknown, which reads as open.
+    #[serde(default)]
+    pub open: Option<bool>,
+    /// The engine held no data of its own.
+    #[serde(default)]
+    pub empty: bool,
     pub updated_at: String,
 }
 
@@ -236,6 +248,9 @@ fn unacknowledged(r: &PositionRecord, lease_epoch: u64) -> Option<String> {
     }
     if r.role == "primary" && r.fenced_epoch < lease_epoch {
         return Some(format!("is a primary fenced at epoch {}, below the lease epoch {lease_epoch}", r.fenced_epoch));
+    }
+    if r.role == "primary" && r.open == Some(false) {
+        return Some("is a primary that accepts no writes: an engine that restarted or was fenced says master, and its position is no writer's".into());
     }
     None
 }
@@ -271,6 +286,9 @@ pub fn eligible(
     }
     if let Some(why) = unacknowledged(mine, lease_epoch) {
         return Err(format!("local engine {why}"));
+    }
+    if mine.empty {
+        return Err("local engine holds no data; an operator grant opens it".into());
     }
     // The lapsed holder needs no fresh record when its last one says it was the primary at this epoch: what it
     // held beyond its standbys it never acknowledged. Any other holder, a standby or one that never opened, may
@@ -323,6 +341,8 @@ mod tests {
                 fenced_epoch: LEASE_EPOCH,
                 ready,
                 reseeded: Some(true),
+                open: None,
+                empty: false,
                 updated_at: String::new(),
             },
             true,
@@ -368,6 +388,29 @@ mod tests {
         let recs = vec![rec("a", 10, true), rec("b", 12, true), rec("c", 12, true)];
         assert!(ok("b", &recs).is_ok());
         assert!(ok("c", &recs).is_err());
+    }
+
+    #[test]
+    fn a_primary_that_accepts_no_writes_never_promotes_and_is_never_ahead() {
+        // A Valkey that restarted says master at the refuse-all floor, and its offset starts again from 0.
+        let mut fenced = rec("b", 99, true);
+        fenced.0.role = "primary".into();
+        fenced.0.open = Some(false);
+        let recs = vec![fenced.clone(), rec("c", 10, true)];
+        assert!(ok("c", &recs).is_ok(), "{:?}", ok("c", &recs));
+        assert!(ok("b", &recs).is_err());
+        // A record that does not say reads as open: that primary is ahead.
+        let mut unknown = fenced;
+        unknown.0.open = None;
+        assert!(ok("c", &[unknown, rec("c", 10, true)]).is_err());
+    }
+
+    #[test]
+    fn an_empty_member_is_never_elected() {
+        let mut empty = rec("b", 10, true);
+        empty.0.empty = true;
+        assert!(ok("b", &[empty, rec("c", 9, true)]).is_err());
+        assert!(ok("b", &[rec("b", 10, true), rec("c", 9, true)]).is_ok());
     }
 
     #[test]
