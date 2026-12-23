@@ -30,6 +30,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
+pub mod seq;
+
 const ZNODE_PREFIX: &str = "/lp0400/znodes";
 const SESSION_PREFIX: &str = "/lp0400/sessions";
 

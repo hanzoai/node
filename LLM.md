@@ -719,6 +719,25 @@ A member acknowledges nothing it has not first made durable.
 A lease swap whose outcome is unknown (`BackendError::OutcomeUnknown`) reads the lease back and counts as
 won when the record is the one written (`Elector::swap`); any other read leaves the takeover unclaimed.
 
+## Raising a keeper counter (`daemon/src/ha/keeper_adapter/seq.rs`)
+
+A sequential create takes its number from the parent znode's `next_seq`. `POST /v1/ha/keeper/seq` with
+`{"floors": [{"parent": "/a/b", "min_next_seq": N}]}` (other fields in the body and in an entry are ignored) raises each
+named parent's counter to at least N and does nothing else: it never lowers a counter, creates a znode or deletes one;
+a parent that does not exist refuses the whole call (404, naming it); N is 1 to 2147483647 (a sequential name has ten
+digits and a counter cannot be lowered); a parent named twice, a path that is not a znode path, no parent and more than
+8192 parents are refused (400). The call writes only with `?apply=true`; without it the answer is a dry run, so a body
+or query that is misspelled can only ever be a dry run. The raises of one call are one atomic commit through the
+replicated log, compared against the revision each parent was read at, so every member holds the same counters, a
+snapshot carries them, and a parent that changed between the read and the commit is read again. A counter already at
+or past its floor writes nothing, so the call is idempotent. A dry run reads and reports `before` and `after` for each
+parent and writes nothing. Only the counter changes in the stored znode. The route is on the local socket only (the
+HTTP door refuses it), for the machine's own socket or a SuperAdmin token (`owner == "admin"`); the HA lease token is
+not enough. The intent is written to the ledger (`ha.keeper.seq`: parents, apply, the SHA-256 of the body) before
+anything is read, and a ledger that cannot be written stops the call; the result follows (`ha.keeper.seq.result`,
+naming the intent and listing each counter raised) or the refusal (`ha.keeper.seq.refused`). Neither the etcd listener
+on 2379 nor the keeper wire server carries such an operation, and nothing runs at startup.
+
 ## Member latency and the writer's health (`daemon/src/ha/latency.rs`, `cluster.rs`)
 
 - **Series.** Histograms (bounds 0.5 ms to 30 s) of a local commit (`hanzo_ha_commit_seconds`, writer and

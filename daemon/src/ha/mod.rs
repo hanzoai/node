@@ -1890,6 +1890,68 @@ impl Ha {
         }
     }
 
+    /// Who may change what a keeper client sees: the machine's own socket, or a SuperAdmin token. The HA lease
+    /// token is not enough.
+    fn require_keeper_admin(standing: Standing<'_>) -> Result<(), Response> {
+        match standing {
+            Standing::Socket => Ok(()),
+            Standing::Token(p) if p.owner == "admin" => Ok(()),
+            Standing::Token(_) => Err(Response::error(403, "superadmin (owner == admin) required")),
+            Standing::Open => Err(Response::error(401, "authentication required")),
+        }
+    }
+
+    /// `POST /v1/ha/keeper/seq {"dry_run": bool, "raise": [{"parent": "/a/b", "next_seq": N}]}`: raises the
+    /// sequential counter of each parent to at least N. The intent is in the ledger before anything is read, and a
+    /// ledger that cannot be written stops the call.
+    /// `POST /v1/ha/keeper/seq?apply=true` with `{"floors": [{"parent": "/a/b", "min_next_seq": N}]}`. Without
+    /// `apply=true` nothing is written and the answer says what would change.
+    async fn keeper_seq_response(&self, who: &str, target: &str, body: &[u8]) -> Response {
+        use crate::ha::keeper_adapter::seq::{raise, Floor, RaiseError};
+        use sha2::Digest;
+        #[derive(serde::Deserialize)]
+        struct Call {
+            floors: Vec<Floor>,
+        }
+        let call: Call = match serde_json::from_slice(body) {
+            Ok(c) => c,
+            Err(e) => return Response::error(400, &format!("body must be {{\"floors\": [{{\"parent\": string, \"min_next_seq\": number}}]}}: {e}")),
+        };
+        let apply = Self::parse_query_str(target, "apply").as_deref() == Some("true");
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        let parents = call.floors.len();
+        let intent = self.ledger.record_with(
+            who,
+            "ha.keeper.seq",
+            &format!("{parents} parent(s), {}", if apply { "apply" } else { "dry run" }),
+            json!({ "apply": apply, "parents": parents, "body_sha256": hex::encode(sha2::Sha256::digest(body)) }),
+        );
+        if intent == 0 {
+            return Response::error(503, "the audit ledger cannot be written; nothing was done");
+        }
+        let (code, out) = match raise(&backend, &call.floors, apply).await {
+            Ok(results) => {
+                let raised: Vec<_> = results.iter().filter(|r| r.raised).collect();
+                let what = format!("{} of {parents} parent(s) {}", raised.len(), if apply { "raised" } else { "would be raised" });
+                self.ledger.record_with(who, "ha.keeper.seq.result", &what, json!({ "intent": intent, "apply": apply, "raised": raised }));
+                (200, json!({ "apply": apply, "intent": intent, "results": results }))
+            }
+            Err(e) => {
+                let (code, why, out) = match e {
+                    RaiseError::Refused(m) => (400, m.clone(), json!({ "error": m })),
+                    RaiseError::Missing(m) => (404, format!("missing: {}", m.join(", ")), json!({ "error": "a parent does not exist", "missing": m })),
+                    RaiseError::Backend(e) => (503, e.to_string(), json!({ "error": e.to_string() })),
+                };
+                self.ledger.record_with(who, "ha.keeper.seq.refused", &why, json!({ "intent": intent }));
+                (code, out)
+            }
+        };
+        Response::json(code, &out)
+    }
+
     fn require_ha_admin<'a>(who: &str, standing: Standing<'a>) -> Result<(), Response> {
         if who == "ha/lease-client" {
             return Ok(());
@@ -2364,6 +2426,12 @@ impl Subsystem for Ha {
                     Ok(Reply::Whole(self.config_put_response(who, svc, &req.body).await))
                 }
                 ("POST", "/v1/ha/grant") => Ok(Reply::Whole(self.grant(who, &req.body).await)),
+                ("POST", "/v1/ha/keeper/seq") => {
+                    if let Err(resp) = Self::require_keeper_admin(standing) {
+                        return Ok(Reply::Whole(resp));
+                    }
+                    Ok(Reply::Whole(self.keeper_seq_response(who, &req.target, &req.body).await))
+                }
                 _ => Ok(Reply::Whole(Response::error(404, "not found"))),
             }
         })
@@ -3266,6 +3334,172 @@ mod tests {
         assert_eq!(active2[0].lease_ttl_ms, 15000);
         assert_eq!(active2[0].renew_interval_ms, 4000);
         ha2.stop_embedded().await;
+    }
+
+    async fn running_ha(dir: &std::path::Path, ledger: std::path::PathBuf) -> Arc<Ha> {
+        let free = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let mut env = HashMap::new();
+        env.insert("HANZO_HA_NODE_ID".into(), "seq-node".into());
+        let mut cfg = HaConfig::from_sources(&Value::Null, &env);
+        cfg.listen_addr = free();
+        cfg.metrics_addr = free();
+        cfg.data_dir = dir.join("ha");
+        cfg.sync_writes = Some(false);
+        let ha = Ha::with_config(Arc::new(Ledger::open(ledger)), cfg);
+        ha.ensure_running().await.unwrap();
+        ha
+    }
+
+    fn principal(owner: &str, name: &str) -> crate::auth::Principal {
+        crate::auth::Principal {
+            owner: owner.into(),
+            name: name.into(),
+            sub: "u".into(),
+            aud: vec![],
+            azp: String::new(),
+            token_type: "access-token".into(),
+            class: String::new(),
+            scope: String::new(),
+            imp: false,
+            acted: false,
+            orgs: vec![],
+        }
+    }
+
+    async fn keeper_seq(ha: &Ha, who: &str, standing: Standing<'_>, apply: bool, body: Value) -> (u16, Value) {
+        let req = Request {
+            method: "POST".into(),
+            target: if apply { "/v1/ha/keeper/seq?apply=true" } else { "/v1/ha/keeper/seq" }.into(),
+            headers: vec![],
+            body: serde_json::to_vec(&body).unwrap(),
+        };
+        let Reply::Whole(r) = ha.frame_for(who, standing, req).await.unwrap() else { panic!("expected a whole reply") };
+        (r.status, serde_json::from_slice(&r.body).unwrap_or(Value::Null))
+    }
+
+    async fn znode_seq(ha: &Ha, path: &str) -> u64 {
+        let backend = ha.backend_ref.lock().unwrap().clone().unwrap();
+        let (_, kv) = backend.get(&format!("/lp0400/znodes{path}"), 0, false).await.unwrap();
+        let v: Value = serde_json::from_slice(&kv.unwrap().value).unwrap();
+        v["next_seq"].as_u64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn keeper_seq_is_for_the_socket_and_superadmin_and_leaves_an_audit_trail() {
+        let dir = tempfile::tempdir().unwrap();
+        let ha = running_ha(dir.path(), dir.path().join("ledger.db")).await;
+        let backend = ha.backend_ref.lock().unwrap().clone().unwrap();
+        let adapter = crate::ha::keeper_adapter::KeeperAdapter::start(backend).await.unwrap();
+        adapter
+            .create("/log", Vec::new(), crate::ha::keeper_adapter::CreateMode::Persistent, None)
+            .await
+            .unwrap();
+        // The shape of the input file: fields beside the two that are read are ignored.
+        let body = |n: u64| {
+            json!({ "generated": "2026-12-23T00:00:00Z", "floors": [{ "parent": "/log", "min_next_seq": n, "why": "log_pointer" }] })
+        };
+
+        // Nobody, the HA lease token, and an org admin are refused; nothing moves.
+        let alice = principal("hanzo", "alice");
+        for (who, standing, want) in [
+            ("", Standing::Open, 401),
+            ("ha/lease-client", Standing::Open, 401),
+            ("hanzo/alice", Standing::Token(&alice), 403),
+        ] {
+            assert_eq!(keeper_seq(&ha, who, standing, true, body(9)).await.0, want, "{who}");
+        }
+        assert_eq!(znode_seq(&ha, "/log").await, 0);
+        assert!(ha.ledger.find_recent("action", "ha.keeper.seq").is_none(), "a refused caller leaves no intent");
+
+        // Without apply=true the call is a dry run: it says what would change, and is recorded.
+        let ops = principal("admin", "ops");
+        let (code, out) = keeper_seq(&ha, "admin/ops", Standing::Token(&ops), false, body(4890)).await;
+        assert_eq!(code, 200, "{out}");
+        assert_eq!(out["apply"], false);
+        assert_eq!(out["results"][0], json!({ "parent": "/log", "before": 0, "after": 4890, "raised": true }));
+        assert_eq!(znode_seq(&ha, "/log").await, 0);
+        let line = ha.ledger.find_recent("action", "ha.keeper.seq").unwrap();
+        assert_eq!((line["who"].as_str(), line["apply"].as_bool(), line["parents"].as_u64()), (Some("admin/ops"), Some(false), Some(1)));
+        assert_eq!(line["body_sha256"].as_str().map(str::len), Some(64));
+
+        // The socket applies it; the intent line is before the result line, and the result names it.
+        let (code, out) = keeper_seq(&ha, "z", Standing::Socket, true, body(4890)).await;
+        assert_eq!(code, 200, "{out}");
+        assert_eq!(znode_seq(&ha, "/log").await, 4890);
+        let intent = ha.ledger.find_recent("action", "ha.keeper.seq").unwrap();
+        let result = ha.ledger.find_recent("action", "ha.keeper.seq.result").unwrap();
+        assert_eq!((intent["who"].as_str(), intent["apply"].as_bool()), (Some("z"), Some(true)));
+        assert_eq!(result["intent"], intent["id"]);
+        assert_eq!(result["raised"][0], json!({ "parent": "/log", "before": 0, "after": 4890, "raised": true }));
+
+        // A missing parent is a 404 that names it and writes nothing.
+        let (code, out) = keeper_seq(
+            &ha,
+            "z",
+            Standing::Socket,
+            true,
+            json!({ "floors": [{ "parent": "/log", "min_next_seq": 9000 }, { "parent": "/nope", "min_next_seq": 1 }] }),
+        )
+        .await;
+        assert_eq!((code, &out["missing"]), (404, &json!(["/nope"])));
+        assert_eq!(znode_seq(&ha, "/log").await, 4890);
+        assert!(ha.ledger.find_recent("action", "ha.keeper.seq.refused").is_some());
+
+        // A body that is not the call is a 400, and a field named wrongly never reads as a different call.
+        for bad in [
+            json!({ "floors": [{ "parent": "/log" }] }),
+            json!({ "floors": [{ "parent": "/log", "next_seq": 9000 }] }),
+            json!({ "raise": [{ "parent": "/log", "min_next_seq": 9000 }] }),
+            json!({ "floors": [] }),
+        ] {
+            assert_eq!(keeper_seq(&ha, "z", Standing::Socket, true, bad).await.0, 400);
+        }
+        assert_eq!(znode_seq(&ha, "/log").await, 4890);
+        ha.stop_embedded().await;
+    }
+
+    #[tokio::test]
+    async fn keeper_seq_takes_thousands_of_parents_in_one_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let ha = running_ha(dir.path(), dir.path().join("ledger.db")).await;
+        let backend = ha.backend_ref.lock().unwrap().clone().unwrap();
+        let adapter = crate::ha::keeper_adapter::KeeperAdapter::start(backend).await.unwrap();
+        let n = 3000;
+        for i in 0..n {
+            adapter
+                .create(&format!("/t{i}"), Vec::new(), crate::ha::keeper_adapter::CreateMode::Persistent, None)
+                .await
+                .unwrap();
+        }
+        let floors: Vec<Value> = (0..n).map(|i| json!({ "parent": format!("/t{i}"), "min_next_seq": 1000 + i, "why": "x" })).collect();
+        let (code, out) = keeper_seq(&ha, "z", Standing::Socket, true, json!({ "floors": floors })).await;
+        assert_eq!(code, 200, "{out}");
+        assert_eq!(out["results"].as_array().map(Vec::len), Some(n as usize));
+        for i in [0, 1, n / 2, n - 1] {
+            assert_eq!(znode_seq(&ha, &format!("/t{i}")).await, 1000 + i as u64);
+        }
+        ha.stop_embedded().await;
+    }
+
+    #[tokio::test]
+    async fn keeper_seq_does_nothing_when_the_ledger_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, "a file, not a directory").unwrap();
+        let ha = running_ha(dir.path(), blocked.join("ledger.db")).await;
+        let backend = ha.backend_ref.lock().unwrap().clone().unwrap();
+        let adapter = crate::ha::keeper_adapter::KeeperAdapter::start(backend).await.unwrap();
+        adapter
+            .create("/log", Vec::new(), crate::ha::keeper_adapter::CreateMode::Persistent, None)
+            .await
+            .unwrap();
+        let body = json!({ "floors": [{ "parent": "/log", "min_next_seq": 4890 }] });
+        assert_eq!(keeper_seq(&ha, "z", Standing::Socket, true, body).await.0, 503);
+        assert_eq!(znode_seq(&ha, "/log").await, 0);
+        ha.stop_embedded().await;
     }
 
     #[tokio::test]

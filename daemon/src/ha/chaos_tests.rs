@@ -848,6 +848,47 @@ async fn a_writer_whose_disk_fails_hands_the_cluster_to_the_next_member() {
     cluster.stop().await;
 }
 
+/// A counter raised through one member is raised on every member, and a member that was cut off while it was
+/// raised has it once it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raised_keeper_counter_reaches_every_member() {
+    use crate::ha::keeper_adapter::seq::{raise, Floor};
+    use crate::ha::keeper_adapter::{CreateMode, KeeperAdapter};
+    let mut cluster = Cluster::new(3).await;
+    seed(&cluster).await;
+    let adapter = KeeperAdapter::start(cluster.backend(0)).await.unwrap();
+    adapter.create("/log", Vec::new(), CreateMode::Persistent, None).await.unwrap();
+
+    // n2 is cut off from the others while n1, a follower, raises the counter.
+    cluster.isolate(2, BLACKHOLE);
+    let floors = [Floor { parent: "/log".into(), min_next_seq: 4890 }];
+    let mut done = false;
+    for _ in 0..100 {
+        if raise(&cluster.backend(1), &floors, true).await.is_ok() {
+            done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(done, "the counter was never raised");
+    cluster.heal();
+
+    for i in 0..3 {
+        let mut seq = 0;
+        for _ in 0..200 {
+            if let Ok((_, Some(kv))) = cluster.backend(i).get("/lp0400/znodes/log", 0, false).await {
+                seq = serde_json::from_slice::<serde_json::Value>(&kv.value).unwrap()["next_seq"].as_u64().unwrap_or(0);
+                if seq == 4890 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(seq, 4890, "member n{i} does not hold the raised counter");
+    }
+    cluster.stop().await;
+}
+
 mod promotion {
     use super::*;
     use crate::ha::lease_coordinator::promotion_tests::{serve, Eng, Shared};

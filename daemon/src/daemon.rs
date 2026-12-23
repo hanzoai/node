@@ -17,8 +17,8 @@
 //! * On the loopback port (reachable by any local process, and by a web page)
 //!   every route needs a verified bearer, except `/v1/ai` (local inference),
 //!   `/v1/computer` (the local desktop backend), and read-only health/status probes.
-//! * The access token (`/v1/iam/token`) and cloud upstream (`/v1/node/upstream`)
-//!   routes are socket-only.
+//! * The access token (`/v1/iam/token`), cloud upstream (`/v1/node/upstream`) and
+//!   keeper counter (`/v1/ha/keeper/seq`) routes are socket-only.
 
 use crate::auth::{Principal, Verifier};
 use crate::me;
@@ -385,7 +385,7 @@ impl Daemon {
                 None => me::effective_identity().map(|id| me::label(&id)).unwrap_or_default(),
             }
         };
-        if via == Via::Http && (path == "/v1/iam/token" || path == "/v1/node/upstream") {
+        if via == Via::Http && matches!(path.as_str(), "/v1/iam/token" | "/v1/node/upstream" | "/v1/ha/keeper/seq") {
             return refuse(403, "this route is served on the socket only");
         }
         // Top-level OpenAI/Anthropic inference paths (/v1/models, /v1/chat/completions,
@@ -805,10 +805,12 @@ mod tests {
             assert_eq!(r.status, 401, "{protected} must require bearer over HTTP");
         }
 
-        // Socket-only placement gate: /v1/iam/token and /v1/node/upstream (and Wave-1 aliases)
+        // Socket-only placement gate: /v1/iam/token, /v1/node/upstream and /v1/ha/keeper/seq (and Wave-1 aliases)
         for sock_only in [
             "/v1/iam/token",
             "/v1/node/upstream",
+            "/v1/ha/keeper/seq",
+            "/v1/ha/keeper/seq?apply=true",
             "/v1/identity/token",
             "/v1/hanzod/upstream",
         ] {
