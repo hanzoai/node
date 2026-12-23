@@ -1479,6 +1479,9 @@ fn apply_compact_into(
         let start = floor_idx.unwrap_or(0);
         if start > 0 {
             hist.drain(0..start);
+            if hist.capacity() > hist.len().max(4) * 2 {
+                hist.shrink_to_fit();
+            }
         }
         if !k.starts_with(LEDGER_IMMUTABLE_PREFIX)
             && (hist.is_empty()
@@ -1516,6 +1519,9 @@ fn apply_compact_into(
         if idx > 1 {
             let cut = (idx - 1).min(inner.log.len());
             inner.log.drain(0..cut);
+            if inner.log.capacity() > inner.log.len().max(1024) * 2 {
+                inner.log.shrink_to_fit();
+            }
         }
     }
     *compact_rev = revision;

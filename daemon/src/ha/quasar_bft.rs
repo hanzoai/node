@@ -683,7 +683,12 @@ impl QuasarBftEngine {
         std::fs::create_dir_all(&state_dir)
             .map_err(|e| BackendError::Internal(format!("quasar-bft mkdir: {e}")))?;
 
-        let db = Database::builder(&state_dir).open().map_err(zapdb_io)
+        let db = Database::builder(&state_dir)
+            .cache_size(4 * 1024 * 1024)
+            .max_write_buffer_size(Some(8 * 1024 * 1024))
+            .max_journaling_size(64 * 1024 * 1024)
+            .open()
+            .map_err(zapdb_io)
             .map_err(|e| BackendError::Internal(format!("quasar-bft open zapdb: {e}")))?;
         let votes = db
             .keyspace(KS_VOTES, KeyspaceCreateOptions::default)
@@ -767,6 +772,7 @@ impl QuasarBftEngine {
             committed_certs.insert(height, cert);
         }
 
+        const BFT_MEM_CERT_WINDOW: u64 = 1024;
         let persisted_term = read_u64_meta(&meta, META_TERM)
             .map_err(|e| BackendError::Internal(format!("quasar-bft replay term: {e}")))?;
         let committed_height = read_u64_meta(&meta, META_COMMITTED_HEIGHT)
@@ -775,6 +781,10 @@ impl QuasarBftEngine {
             .map_err(|e| BackendError::Internal(format!("quasar-bft replay id: {e}")))?;
         let state_root = read_id_meta(&meta, META_STATE_ROOT)
             .map_err(|e| BackendError::Internal(format!("quasar-bft replay state_root: {e}")))?;
+        let min_keep_h = committed_height.saturating_sub(BFT_MEM_CERT_WINDOW);
+        if min_keep_h > 0 {
+            committed_certs = committed_certs.split_off(&min_keep_h);
+        }
 
         Ok(Self {
             cfg,
@@ -833,12 +843,13 @@ impl QuasarBftEngine {
     }
 
     pub fn get_cert(&self, height: u64) -> Option<QuorumCert> {
-        self.inner
-            .lock()
-            .unwrap()
-            .committed_certs
-            .get(&height)
-            .cloned()
+        let guard = self.inner.lock().unwrap();
+        if let Some(c) = guard.committed_certs.get(&height) {
+            return Some(c.clone());
+        }
+        let st = guard.storage.as_ref()?;
+        let raw = st.certs.get(height.to_be_bytes()).ok()??;
+        decode_quorum_cert(raw.as_ref()).ok()
     }
 
     pub fn standing_vote_count(&self) -> usize {
@@ -987,7 +998,18 @@ impl QuasarBftEngine {
         }
 
         // Refuse voting for a height that is already finalized on a different block.
-        if let Some(committed) = guard.committed_certs.get(&pos.height) {
+        let committed_for_height = guard.committed_certs.get(&pos.height).cloned().or_else(|| {
+            if pos.height <= guard.committed_height {
+                guard
+                    .storage
+                    .as_ref()
+                    .and_then(|st| st.certs.get(pos.height.to_be_bytes()).ok().flatten())
+                    .and_then(|raw| decode_quorum_cert(raw.as_ref()).ok())
+            } else {
+                None
+            }
+        });
+        if let Some(committed) = committed_for_height {
             if committed.position.signed_identity() != pos.signed_identity() {
                 return Err(BftError::Equivocation {
                     height: pos.height,
@@ -1108,7 +1130,18 @@ impl QuasarBftEngine {
             return Err(BftError::BrokenJournal);
         }
 
-        if let Some(existing) = guard.committed_certs.get(&h) {
+        let existing_cert = guard.committed_certs.get(&h).cloned().or_else(|| {
+            if h <= guard.committed_height {
+                guard
+                    .storage
+                    .as_ref()
+                    .and_then(|st| st.certs.get(h.to_be_bytes()).ok().flatten())
+                    .and_then(|raw| decode_quorum_cert(raw.as_ref()).ok())
+            } else {
+                None
+            }
+        });
+        if let Some(existing) = existing_cert {
             if existing.position.signed_identity() != id {
                 return Err(BftError::ForkDetected { height: h });
             }
@@ -1158,6 +1191,10 @@ impl QuasarBftEngine {
         }
 
         guard.committed_certs.insert(h, cert.clone());
+        let min_keep = h.saturating_sub(1024);
+        if min_keep > 0 && guard.committed_certs.len() > 1024 {
+            guard.committed_certs = guard.committed_certs.split_off(&min_keep);
+        }
         guard.committed_height = h;
         guard.committed_id = id;
         guard.state_root = cert.position.execution_state_root;
@@ -1165,16 +1202,36 @@ impl QuasarBftEngine {
     }
 
     /// Reads certified `(cert_bytes, bundle_bytes)` pairs strictly above `from_height`
-    /// for BFT-verified follower catch-up.
+    /// for BFT-verified follower catch-up. Falls back to disk when `from_height` predates
+    /// the in-memory sliding window.
     pub fn certified_bundles_after(&self, from_height: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
         let guard = self.inner.lock().unwrap();
         let Some(ref st) = guard.storage else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (&h, cert) in guard.committed_certs.range((from_height + 1)..) {
-            if let Ok(Some(bundle)) = st.bundles.get(h.to_be_bytes()) {
-                out.push((encode_quorum_cert(cert), bundle.to_vec()));
+        let start_h = from_height.saturating_add(1);
+        let in_ram_window = guard
+            .committed_certs
+            .keys()
+            .next()
+            .copied()
+            .map_or(false, |min_h| start_h >= min_h);
+        if in_ram_window {
+            for (&h, cert) in guard.committed_certs.range(start_h..) {
+                if let Ok(Some(bundle)) = st.bundles.get(h.to_be_bytes()) {
+                    out.push((encode_quorum_cert(cert), bundle.to_vec()));
+                }
+            }
+        } else {
+            let start_key = start_h.to_be_bytes();
+            for item in st.certs.range(start_key..) {
+                let Ok((k, v)) = item.into_inner() else {
+                    continue;
+                };
+                if let Ok(Some(bundle)) = st.bundles.get(k.as_ref()) {
+                    out.push((v.to_vec(), bundle.to_vec()));
+                }
             }
         }
         out
