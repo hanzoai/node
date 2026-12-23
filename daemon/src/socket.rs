@@ -1,8 +1,10 @@
 //! The one local ZAP socket, `<data>/hanzo/hanzod.zap.sock`, mode 0600.
 //!
-//! Two dialects arrive on it and are told apart by the frame type in the first
+//! Three dialects arrive on it and are told apart by the frame type in the first
 //! header: ZAP-HTTP requests (types 1-5, big-endian length prefix; the CLI, the
-//! apps) and router envelopes (type 200, little-endian prefix; a Dev session).
+//! apps), pure binary SI @ Home ZAP frames (opcodes 0x50-0x5B, big-endian length
+//! prefix; zero JSON, zero HTTP), and router envelopes (type 200, little-endian
+//! prefix; a Dev session).
 
 use crate::daemon::{Daemon, Via};
 use crate::paths;
@@ -123,6 +125,12 @@ async fn connection(mut conn: Stream, d: Arc<Daemon>) -> io::Result<()> {
                 None => return Ok(()),
             },
         };
+        if crate::si_at_home_zap::peek_op(&frame).is_some_and(crate::si_at_home_zap::is_request_op) {
+            if let Some(resp_frame) = d.handle_si_at_home_zap(&frame) {
+                crate::si_at_home_zap::write_stream_frame(&mut conn, &resp_frame).await?;
+                continue;
+            }
+        }
         let req = match zap::decode_request(&frame) {
             Ok(r) => r,
             Err(_) => return Ok(()),

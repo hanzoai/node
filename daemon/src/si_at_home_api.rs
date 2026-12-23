@@ -27,6 +27,7 @@ use crate::si_at_home::{
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Write};
@@ -34,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 
 /// Canonical Hanzo L1 Mainnet chain ID targeted by `PouiSettlement.sol`.
 pub const HANZO_L1_CHAIN_ID: u64 = 36963;
@@ -48,6 +50,190 @@ pub const POUI_SETTLEMENT_CONTRACT: &str = "PouiSettlement";
 const MICRO_UNITS_PER_AI: f64 = 1_000_000.0;
 const ZERO_BYTES32_HEX: &str =
     "0x0000000000000000000000000000000000000000000000000000000000000000";
+const PROMOTE_MANIFEST_DOMAIN: &[u8] = b"hanzo:si-at-home:promote-manifest:v1\0";
+const PROMOTE_OVERLAY_DOMAIN: &[u8] = b"hanzo:si-at-home:promote-overlay:v1\0";
+
+/// Marketplace asset class promoted via pure binary ZAP (`0x5A -> 0x5B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketAssetKind {
+    Hmem,
+    Agent,
+    Expert,
+    Dataset,
+    Skill,
+    Nft,
+    Compute,
+}
+
+impl MarketAssetKind {
+    /// Convert to canonical binary ZAP wire byte (`0..=6`).
+    pub const fn to_wire(self) -> u8 {
+        match self {
+            Self::Hmem => 0,
+            Self::Agent => 1,
+            Self::Expert => 2,
+            Self::Dataset => 3,
+            Self::Skill => 4,
+            Self::Nft => 5,
+            Self::Compute => 6,
+        }
+    }
+
+    /// Decode from canonical binary ZAP wire byte (`0..=6`).
+    pub const fn from_wire(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Hmem),
+            1 => Some(Self::Agent),
+            2 => Some(Self::Expert),
+            3 => Some(Self::Dataset),
+            4 => Some(Self::Skill),
+            5 => Some(Self::Nft),
+            6 => Some(Self::Compute),
+            _ => None,
+        }
+    }
+}
+
+/// Typed error category returned by direct native Rust [`SiAtHomeService`] methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiAtHomeErrorKind {
+    InvalidInput,
+    Slashed,
+    DuplicateReplay,
+    SpotCheckFailed,
+    WalletMismatch,
+    ZeroReward,
+    Unavailable,
+}
+
+/// Typed error returned by direct native Rust [`SiAtHomeService`] methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiAtHomeError {
+    pub kind: SiAtHomeErrorKind,
+    pub message: String,
+}
+
+impl SiAtHomeError {
+    pub fn new(kind: SiAtHomeErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    fn http_status(&self) -> u16 {
+        match self.kind {
+            SiAtHomeErrorKind::InvalidInput
+            | SiAtHomeErrorKind::SpotCheckFailed
+            | SiAtHomeErrorKind::WalletMismatch
+            | SiAtHomeErrorKind::ZeroReward => 400,
+            SiAtHomeErrorKind::Slashed => 403,
+            SiAtHomeErrorKind::DuplicateReplay => 409,
+            SiAtHomeErrorKind::Unavailable => 500,
+        }
+    }
+}
+
+/// Direct native Rust result for [`SiAtHomeService::bind_wallet_direct`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectBindResult {
+    pub node_id: String,
+    pub wallet_address: String,
+    pub chain_id: u64,
+    pub qr_uri: String,
+}
+
+/// Direct native Rust input for [`SiAtHomeService::step_guard_direct`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectGuardStepInput {
+    pub game_foreground: bool,
+    pub ac_power_connected: bool,
+    pub gpu_temp_c: u8,
+    pub now_ms: u64,
+    pub preemption_elapsed_ms: Option<u64>,
+}
+
+/// Direct native Rust result for [`SiAtHomeService::step_guard_direct`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectGuardStepResult {
+    pub action: GuardAction,
+    pub resumed_from_non_mining: bool,
+    pub state: IdleGpuState,
+    pub can_mine: bool,
+    pub last_preemption_ms: Option<u64>,
+    pub preemption_within_sla: bool,
+}
+
+/// Direct native Rust input for [`SiAtHomeService::submit_receipt_direct`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectReceiptInput {
+    pub node_id: String,
+    pub wallet_address: String,
+    pub work_class: WorkClass,
+    pub model_sha256: [u8; 32],
+    pub input_digest: [u8; 32],
+    pub output_digest: [u8; 32],
+    pub verified_tokens: u64,
+    pub verified_rollouts_passed: u32,
+    pub spot_check_seed: [u8; 32],
+    pub spot_check_passed: bool,
+    pub pq_attestation_hash: [u8; 32],
+    /// All-zero means compute; non-zero is verified in constant time against the canonical digest.
+    pub expected_digest: [u8; 32],
+}
+
+/// Direct native Rust result for [`SiAtHomeService::submit_receipt_direct`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectReceiptResult {
+    pub receipt_digest: [u8; 32],
+    pub reward_micro_units: u64,
+    pub reward_wei: u128,
+}
+
+/// Direct native Rust result for [`SiAtHomeService::slash_node_direct`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectSlashResult {
+    pub node_id: String,
+    pub reason_hash: [u8; 32],
+    pub chain_id: u64,
+}
+
+/// Direct native Rust input for [`SiAtHomeService::promote_direct`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectPromoteInput {
+    pub asset_kind: MarketAssetKind,
+    pub content_sha256: [u8; 32],
+    pub parent_sha256: [u8; 32],
+    pub base_expert_bank_sha256: [u8; 32],
+    pub max_overlay_bytes: u64,
+    pub rollback_on_canary_fail: bool,
+    pub sku_id: String,
+    pub namespace: String,
+}
+
+/// Direct native Rust result for [`SiAtHomeService::promote_direct`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectPromoteResult {
+    pub manifest_digest: [u8; 32],
+    pub overlay_digest: [u8; 32],
+}
+
+/// Persisted promotion entry appended to `<state_dir>/si-at-home/promotions.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotionLedgerEntry {
+    pub asset_kind: MarketAssetKind,
+    pub content_sha256: String,
+    pub parent_sha256: String,
+    pub base_expert_bank_sha256: String,
+    pub max_overlay_bytes: u64,
+    pub rollback_on_canary_fail: bool,
+    pub sku_id: String,
+    pub namespace: String,
+    pub manifest_digest: String,
+    pub overlay_digest: String,
+    pub promoted_at_unix: u64,
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static QUEUE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -384,6 +570,11 @@ impl SiAtHomeService {
         self.storage_dir().join("slashed.json")
     }
 
+    /// Path to the immutable promotion ledger (`<state_dir>/si-at-home/promotions.jsonl`).
+    pub fn promotions_path(&self) -> PathBuf {
+        self.storage_dir().join("promotions.jsonl")
+    }
+
     /// Read all queued on-chain `PouiSettlement.sol` entries persisted on disk.
     pub fn pending_settlement_entries(&self) -> Vec<PouiSettlementQueueEntry> {
         load_jsonl_file(&self.settlement_queue_path())
@@ -392,6 +583,401 @@ impl SiAtHomeService {
     /// Read all immutable PoUI receipt ledger entries persisted on disk.
     pub fn ledger_entries(&self) -> Vec<ReceiptLedgerEntry> {
         load_jsonl_file(&self.receipts_ledger_path())
+    }
+
+    /// Read all persisted asset promotion records.
+    pub fn promotion_entries(&self) -> Vec<PromotionLedgerEntry> {
+        load_jsonl_file(&self.promotions_path())
+    }
+
+    /// Direct native Rust status snapshot (zero JSON).
+    pub fn status_snapshot(&self) -> SiAtHomeStatusResponse {
+        self.status()
+    }
+
+    /// Direct native Rust wallet binding (zero JSON on wire).
+    pub fn bind_wallet_direct(
+        &self,
+        node_id: &str,
+        wallet_address: &str,
+    ) -> Result<DirectBindResult, SiAtHomeError> {
+        if !is_valid_node_id(node_id) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::InvalidInput,
+                "node_id must be 1-128 chars of [A-Za-z0-9._-]",
+            ));
+        }
+        if let Err(e) = validate_wallet_address(wallet_address) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::InvalidInput,
+                e.to_string(),
+            ));
+        }
+
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.slashed_nodes.contains_key(node_id) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::Slashed,
+                "node is slashed and cannot bind a wallet",
+            ));
+        }
+
+        let binding = NodeWalletBinding {
+            node_id: node_id.to_string(),
+            wallet_address: wallet_address.to_string(),
+            chain_id: HANZO_L1_CHAIN_ID,
+            bound_at_unix: unix_now_secs(),
+        };
+        if let Err(e) = write_json_atomic_0600(&self.binding_path(), &binding) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::Unavailable,
+                format!("failed to persist wallet binding: {e}"),
+            ));
+        }
+        st.binding = Some(binding);
+
+        let qr_uri = format!(
+            "hanzo://si-at-home/bind?node={node_id}&wallet={wallet_address}&chain={HANZO_L1_CHAIN_ID}"
+        );
+        Ok(DirectBindResult {
+            node_id: node_id.to_string(),
+            wallet_address: wallet_address.to_string(),
+            chain_id: HANZO_L1_CHAIN_ID,
+            qr_uri,
+        })
+    }
+
+    /// Direct native Rust `IdleGpuGuard` step (zero JSON on wire).
+    pub fn step_guard_direct(&self, input: DirectGuardStepInput) -> DirectGuardStepResult {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_state = st.guard.state();
+        let eviction_complete = if input.game_foreground {
+            input.preemption_elapsed_ms.is_some()
+        } else {
+            true
+        };
+        let action = st.guard.step(GuardTelemetry {
+            now_ms: input.now_ms,
+            game_active: input.game_foreground,
+            eviction_complete,
+            on_ac_power: input.ac_power_connected,
+            gpu_temp_c: input.gpu_temp_c,
+        });
+        if let Some(elapsed) = input.preemption_elapsed_ms {
+            st.guard.set_last_preemption_ms(elapsed);
+        }
+        DirectGuardStepResult {
+            action,
+            resumed_from_non_mining: action == GuardAction::AllowMining
+                && prev_state != IdleGpuState::IdleMining,
+            state: st.guard.state(),
+            can_mine: st.guard.can_mine(),
+            last_preemption_ms: st.guard.last_preemption_ms(),
+            preemption_within_sla: st.guard.preemption_within_sla(),
+        }
+    }
+
+    /// Direct native Rust PoUI work receipt sealing, verification, and settlement queueing.
+    pub fn submit_receipt_direct(
+        &self,
+        input: DirectReceiptInput,
+    ) -> Result<DirectReceiptResult, SiAtHomeError> {
+        let sealed = PouiWorkReceipt::new_sealed(
+            input.node_id,
+            input.wallet_address,
+            input.work_class,
+            hex::encode(input.model_sha256),
+            hex::encode(input.input_digest),
+            hex::encode(input.output_digest),
+            input.verified_tokens,
+            input.verified_rollouts_passed,
+            hex::encode(input.spot_check_seed),
+            input.spot_check_passed,
+        )
+        .map_err(|e| SiAtHomeError::new(SiAtHomeErrorKind::InvalidInput, e.to_string()))?;
+
+        let mut digest_bytes = [0u8; 32];
+        hex::decode_to_slice(&sealed.receipt_digest, &mut digest_bytes).map_err(|e| {
+            SiAtHomeError::new(
+                SiAtHomeErrorKind::Unavailable,
+                format!("internal digest decode error: {e}"),
+            )
+        })?;
+
+        if input.expected_digest != [0u8; 32]
+            && !bool::from(input.expected_digest.ct_eq(&digest_bytes))
+        {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::InvalidInput,
+                "provided expected_digest does not match canonical receipt digest",
+            ));
+        }
+
+        let pq_attestation_hash = format!("0x{}", hex::encode(input.pq_attestation_hash));
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+
+        if st.slashed_nodes.contains_key(&sealed.node_id) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::Slashed,
+                "node is slashed and cannot submit PoUI receipts",
+            ));
+        }
+
+        if let Some(bound) = &st.binding {
+            if bound.node_id == sealed.node_id
+                && !wallets_match(&bound.wallet_address, &sealed.wallet_address)
+            {
+                return Err(SiAtHomeError::new(
+                    SiAtHomeErrorKind::WalletMismatch,
+                    "receipt wallet_address does not match bound wallet for node",
+                ));
+            }
+        }
+
+        if !sealed.spot_check_passed {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::SpotCheckFailed,
+                "spot_check_passed is false; receipt rejected fail-closed",
+            ));
+        }
+
+        let reward_micro_units = sealed.compute_ai_coin_micro_units();
+        if reward_micro_units == 0 {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::ZeroReward,
+                "receipt yields zero reward; rejected fail-closed",
+            ));
+        }
+
+        if st.spent_digests.contains(&sealed.receipt_digest) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::DuplicateReplay,
+                "duplicate receipt_digest already recorded",
+            ));
+        }
+
+        let reward_wei_u128 = u128::from(reward_micro_units).saturating_mul(WEI_PER_MICRO_UNIT);
+        let reward_wei = reward_wei_u128.to_string();
+        let now = unix_now_secs();
+
+        let ledger_entry = ReceiptLedgerEntry {
+            receipt: sealed.clone(),
+            reward_micro_units,
+            reward_wei: reward_wei.clone(),
+            pq_attestation_hash: pq_attestation_hash.clone(),
+            recorded_at_unix: now,
+        };
+
+        let recipient = extract_evm_recipient(&sealed.wallet_address);
+        let queue_entry = PouiSettlementQueueEntry {
+            queue_id: next_queue_id("settle", now),
+            contract: POUI_SETTLEMENT_CONTRACT.to_string(),
+            chain_id: HANZO_L1_CHAIN_ID,
+            relay_endpoint: self.profile.transport.relay_endpoint.clone(),
+            queued_at_unix: now,
+            call: PouiSettlementCall::SettleReceipt(Box::new(SettleReceiptCall {
+                node_id: sealed.node_id.clone(),
+                recipient,
+                wallet_address_str: sealed.wallet_address.clone(),
+                work_class: sealed.work_class,
+                work_class_index: work_class_index(sealed.work_class),
+                model_sha256: format!("0x{}", sealed.model_sha256),
+                input_digest: format!("0x{}", sealed.input_digest),
+                output_digest: format!("0x{}", sealed.output_digest),
+                verified_tokens: sealed.verified_tokens,
+                verified_rollouts_passed: sealed.verified_rollouts_passed,
+                spot_check_seed: format!("0x{}", sealed.spot_check_seed),
+                spot_check_passed: sealed.spot_check_passed,
+                pq_attestation_hash,
+                expected_digest: format!("0x{}", sealed.receipt_digest),
+                reward_micro_units,
+                reward_wei,
+            })),
+        };
+
+        if let Err(e) = append_jsonl_0600(&self.receipts_ledger_path(), &ledger_entry) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::Unavailable,
+                format!("failed to append receipt ledger: {e}"),
+            ));
+        }
+        if let Err(e) = append_jsonl_0600(&self.settlement_queue_path(), &queue_entry) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::Unavailable,
+                format!("failed to queue on-chain settlement: {e}"),
+            ));
+        }
+
+        st.spent_digests.insert(sealed.receipt_digest);
+        st.total_receipts = st.total_receipts.saturating_add(1);
+        st.total_micro_units = st.total_micro_units.saturating_add(reward_micro_units);
+        st.pending_settlements = st.pending_settlements.saturating_add(1);
+        st.work_class_breakdown.record(
+            sealed.work_class,
+            reward_micro_units,
+            sealed.verified_tokens,
+            sealed.verified_rollouts_passed,
+        );
+
+        Ok(DirectReceiptResult {
+            receipt_digest: digest_bytes,
+            reward_micro_units,
+            reward_wei: reward_wei_u128,
+        })
+    }
+
+    /// Direct native Rust Mugen node slashing (zero JSON on wire).
+    pub fn slash_node_direct(
+        &self,
+        node_id: &str,
+        reason_hash: [u8; 32],
+    ) -> Result<DirectSlashResult, SiAtHomeError> {
+        if !is_valid_node_id(node_id) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::InvalidInput,
+                "node_id must be 1-128 chars of [A-Za-z0-9._-]",
+            ));
+        }
+        let reason_hex = format!("0x{}", hex::encode(reason_hash));
+
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = unix_now_secs();
+        let record = SlashRecord {
+            node_id: node_id.to_string(),
+            reason_hash: reason_hex.clone(),
+            slashed_at_unix: now,
+        };
+
+        let mut next_slashed = st.slashed_nodes.clone();
+        next_slashed.insert(node_id.to_string(), record);
+        if let Err(e) = write_json_atomic_0600(&self.slashed_path(), &next_slashed) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::Unavailable,
+                format!("failed to persist slash state: {e}"),
+            ));
+        }
+
+        let queue_entry = PouiSettlementQueueEntry {
+            queue_id: next_queue_id("slash", now),
+            contract: POUI_SETTLEMENT_CONTRACT.to_string(),
+            chain_id: HANZO_L1_CHAIN_ID,
+            relay_endpoint: self.profile.transport.relay_endpoint.clone(),
+            queued_at_unix: now,
+            call: PouiSettlementCall::SlashNode {
+                node_id: node_id.to_string(),
+                reason_hash: reason_hex,
+            },
+        };
+        if let Err(e) = append_jsonl_0600(&self.settlement_queue_path(), &queue_entry) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::Unavailable,
+                format!("failed to queue on-chain slash: {e}"),
+            ));
+        }
+
+        st.slashed_nodes = next_slashed;
+        st.pending_settlements = st.pending_settlements.saturating_add(1);
+
+        Ok(DirectSlashResult {
+            node_id: node_id.to_string(),
+            reason_hash,
+            chain_id: HANZO_L1_CHAIN_ID,
+        })
+    }
+
+    /// Direct native Rust marketplace asset/overlay promotion (`0x5A -> 0x5B`, zero JSON on wire).
+    ///
+    /// Fail-closed: rejects zero `content_sha256`, rejects zero `parent_sha256` for
+    /// `MarketAssetKind::Hmem` and `MarketAssetKind::Expert`, and validates `sku_id`/`namespace`.
+    pub fn promote_direct(
+        &self,
+        input: DirectPromoteInput,
+    ) -> Result<DirectPromoteResult, SiAtHomeError> {
+        if input.content_sha256 == [0u8; 32] {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::InvalidInput,
+                "content_sha256 must not be all zeros",
+            ));
+        }
+        if matches!(
+            input.asset_kind,
+            MarketAssetKind::Hmem | MarketAssetKind::Expert
+        ) && input.parent_sha256 == [0u8; 32]
+        {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::InvalidInput,
+                "parent_sha256 must be non-zero for Hmem and Expert promotions",
+            ));
+        }
+        if !is_valid_promote_ident(&input.sku_id) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::InvalidInput,
+                "sku_id must be 1-128 safe identifier characters",
+            ));
+        }
+        if !is_valid_promote_ident(&input.namespace) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::InvalidInput,
+                "namespace must be 1-128 safe identifier characters",
+            ));
+        }
+
+        let mut mh = Sha256::new();
+        mh.update(PROMOTE_MANIFEST_DOMAIN);
+        mh.update([input.asset_kind.to_wire()]);
+        mh.update(input.content_sha256);
+        mh.update(input.parent_sha256);
+        mh.update(input.base_expert_bank_sha256);
+        mh.update(input.max_overlay_bytes.to_be_bytes());
+        mh.update([u8::from(input.rollback_on_canary_fail)]);
+        mh.update((input.sku_id.len() as u32).to_be_bytes());
+        mh.update(input.sku_id.as_bytes());
+        mh.update((input.namespace.len() as u32).to_be_bytes());
+        mh.update(input.namespace.as_bytes());
+        let manifest_digest: [u8; 32] = mh.finalize().into();
+
+        let overlay_digest: [u8; 32] = if matches!(
+            input.asset_kind,
+            MarketAssetKind::Hmem | MarketAssetKind::Expert
+        ) || input.base_expert_bank_sha256 != [0u8; 32]
+        {
+            let mut oh = Sha256::new();
+            oh.update(PROMOTE_OVERLAY_DOMAIN);
+            oh.update(manifest_digest);
+            oh.update(input.parent_sha256);
+            oh.update(input.base_expert_bank_sha256);
+            oh.update(input.max_overlay_bytes.to_be_bytes());
+            oh.update([u8::from(input.rollback_on_canary_fail)]);
+            oh.finalize().into()
+        } else {
+            [0u8; 32]
+        };
+
+        let _st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = PromotionLedgerEntry {
+            asset_kind: input.asset_kind,
+            content_sha256: format!("0x{}", hex::encode(input.content_sha256)),
+            parent_sha256: format!("0x{}", hex::encode(input.parent_sha256)),
+            base_expert_bank_sha256: format!("0x{}", hex::encode(input.base_expert_bank_sha256)),
+            max_overlay_bytes: input.max_overlay_bytes,
+            rollback_on_canary_fail: input.rollback_on_canary_fail,
+            sku_id: input.sku_id,
+            namespace: input.namespace,
+            manifest_digest: format!("0x{}", hex::encode(manifest_digest)),
+            overlay_digest: format!("0x{}", hex::encode(overlay_digest)),
+            promoted_at_unix: unix_now_secs(),
+        };
+        if let Err(e) = append_jsonl_0600(&self.promotions_path(), &entry) {
+            return Err(SiAtHomeError::new(
+                SiAtHomeErrorKind::Unavailable,
+                format!("failed to persist promotion record: {e}"),
+            ));
+        }
+
+        Ok(DirectPromoteResult {
+            manifest_digest,
+            overlay_digest,
+        })
     }
 
     /// Build the live status response snapshot.
@@ -449,42 +1035,18 @@ impl SiAtHomeService {
             Ok(v) => v,
             Err(e) => return Response::error(400, &format!("invalid bind payload: {e}")),
         };
-        if !is_valid_node_id(&req.node_id) {
-            return Response::error(400, "node_id must be 1-128 chars of [A-Za-z0-9._-]");
+        match self.bind_wallet_direct(&req.node_id, &req.wallet_address) {
+            Ok(res) => json_response(
+                200,
+                &BindWalletResponse {
+                    node_id: res.node_id,
+                    wallet_address: res.wallet_address,
+                    qr_uri: res.qr_uri,
+                    bound: true,
+                },
+            ),
+            Err(err) => Response::error(err.http_status(), &err.message),
         }
-        if let Err(e) = validate_wallet_address(&req.wallet_address) {
-            return Response::error(400, &e.to_string());
-        }
-
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if st.slashed_nodes.contains_key(&req.node_id) {
-            return Response::error(403, "node is slashed and cannot bind a wallet");
-        }
-
-        let binding = NodeWalletBinding {
-            node_id: req.node_id.clone(),
-            wallet_address: req.wallet_address.clone(),
-            chain_id: HANZO_L1_CHAIN_ID,
-            bound_at_unix: unix_now_secs(),
-        };
-        if let Err(e) = write_json_atomic_0600(&self.binding_path(), &binding) {
-            return Response::error(500, &format!("failed to persist wallet binding: {e}"));
-        }
-        st.binding = Some(binding);
-
-        let qr_uri = format!(
-            "hanzo://si-at-home/bind?node={}&wallet={}&chain={}",
-            req.node_id, req.wallet_address, HANZO_L1_CHAIN_ID
-        );
-        json_response(
-            200,
-            &BindWalletResponse {
-                node_id: req.node_id,
-                wallet_address: req.wallet_address,
-                qr_uri,
-                bound: true,
-            },
-        )
     }
 
     fn handle_guard_step(&self, body: &[u8]) -> Response {
@@ -654,60 +1216,27 @@ impl SiAtHomeService {
             Ok(v) => v,
             Err(e) => return Response::error(400, &format!("invalid slash payload: {e}")),
         };
-        if !is_valid_node_id(&req.node_id) {
-            return Response::error(400, "node_id must be 1-128 chars of [A-Za-z0-9._-]");
-        }
-        let reason_hash = match normalize_bytes32_hex(&req.reason_hash) {
+        let reason_hex = match normalize_bytes32_hex(&req.reason_hash) {
             Ok(h) => h,
             Err(msg) => return Response::error(400, msg),
         };
-
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now = unix_now_secs();
-        let record = SlashRecord {
-            node_id: req.node_id.clone(),
-            reason_hash: reason_hash.clone(),
-            slashed_at_unix: now,
-        };
-
-        let mut next_slashed = st.slashed_nodes.clone();
-        next_slashed.insert(req.node_id.clone(), record);
-        if let Err(e) = write_json_atomic_0600(&self.slashed_path(), &next_slashed) {
-            return Response::error(500, &format!("failed to persist slash state: {e}"));
+        let mut reason_hash = [0u8; 32];
+        if hex::decode_to_slice(reason_hex.trim_start_matches("0x"), &mut reason_hash).is_err() {
+            return Response::error(400, "invalid reason_hash bytes");
         }
-
-        let queue_entry = PouiSettlementQueueEntry {
-            queue_id: next_queue_id("slash", now),
-            contract: POUI_SETTLEMENT_CONTRACT.to_string(),
-            chain_id: HANZO_L1_CHAIN_ID,
-            relay_endpoint: self
-                .profile
-                .transport
-                .relay_endpoint
-                .clone(),
-            queued_at_unix: now,
-            call: PouiSettlementCall::SlashNode {
-                node_id: req.node_id.clone(),
-                reason_hash: reason_hash.clone(),
-            },
-        };
-        if let Err(e) = append_jsonl_0600(&self.settlement_queue_path(), &queue_entry) {
-            return Response::error(500, &format!("failed to queue on-chain slash: {e}"));
+        match self.slash_node_direct(&req.node_id, reason_hash) {
+            Ok(res) => json_response(
+                200,
+                &SlashNodeResponse {
+                    node_id: res.node_id,
+                    reason_hash: format!("0x{}", hex::encode(res.reason_hash)),
+                    slashed: true,
+                    queued: true,
+                    chain_id: res.chain_id,
+                },
+            ),
+            Err(err) => Response::error(err.http_status(), &err.message),
         }
-
-        st.slashed_nodes = next_slashed;
-        st.pending_settlements = st.pending_settlements.saturating_add(1);
-
-        json_response(
-            200,
-            &SlashNodeResponse {
-                node_id: req.node_id,
-                reason_hash,
-                slashed: true,
-                queued: true,
-                chain_id: HANZO_L1_CHAIN_ID,
-            },
-        )
     }
 }
 
@@ -847,6 +1376,15 @@ fn is_valid_node_id(node_id: &str) -> bool {
         && node_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_valid_promote_ident(ident: &str) -> bool {
+    !ident.is_empty()
+        && ident.len() <= 128
+        && !ident.contains("..")
+        && ident
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
 }
 
 fn normalize_bytes32_hex(raw: &str) -> Result<String, &'static str> {
@@ -1554,6 +2092,7 @@ mod tests {
             )))),
             apps: Arc::new(crate::app_services::AppServices::new()),
             events: crate::events::StateBus::detached(),
+            si_at_home: Some(svc.clone()),
         });
 
         // 1. Live loopback HTTP/1.1 GET /v1/si-at-home/status succeeds without bearer (local_probe).

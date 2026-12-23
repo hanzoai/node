@@ -460,6 +460,12 @@ impl IdleGpuGuard {
         self.last_preemption_ms
     }
 
+    /// Record an externally measured preemption duration (in milliseconds) reported by host
+    /// telemetry (used by pure binary ZAP `0x54` guard steps when `preemption_elapsed_ms` is set).
+    pub fn set_last_preemption_ms(&mut self, elapsed_ms: u64) {
+        self.last_preemption_ms = Some(elapsed_ms);
+    }
+
     /// True if no preemption has occurred yet or the most recent eviction completed in `< 1000 ms`.
     pub fn preemption_within_sla(&self) -> bool {
         self.last_preemption_ms

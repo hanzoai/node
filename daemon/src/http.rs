@@ -755,6 +755,7 @@ mod tests {
             engine,
             apps: Arc::new(AppServices::new()),
             events: crate::events::StateBus::detached(),
+            si_at_home: None,
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -939,6 +940,7 @@ echo "ok"
             engine,
             apps: Arc::new(AppServices::new()),
             events: crate::events::StateBus::detached(),
+            si_at_home: None,
         });
 
         // Start BOTH real loopback TCP HTTP server AND real Unix domain socket server.
@@ -1267,6 +1269,7 @@ echo "ok"
             engine: Arc::new(Engine::new(Arc::new(Pins::of("{}", "{}")))),
             apps: Arc::new(AppServices::new()),
             events: crate::events::StateBus::detached(),
+            si_at_home: None,
         });
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();

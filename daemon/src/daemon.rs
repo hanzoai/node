@@ -39,6 +39,7 @@ pub struct Daemon {
     pub engine: Arc<crate::engine::Engine>,
     pub apps: Arc<crate::app_services::AppServices>,
     pub events: Arc<crate::events::StateBus>,
+    pub si_at_home: Option<Arc<crate::si_at_home_api::SiAtHomeService>>,
 }
 
 fn refuse(status: u16, why: &str) -> (Reply, Option<Busy>) {
@@ -161,6 +162,18 @@ fn render_metrics(table: &Table) -> Response {
 }
 
 impl Daemon {
+    /// Direct pure binary ZAP dispatch for SI @ Home opcodes (`0x50..=0x5A`, even opcodes).
+    /// Bypasses `zaphttp`, `http.rs`, and `serde_json` completely.
+    pub fn handle_si_at_home_zap(&self, raw_frame: &[u8]) -> Option<Vec<u8>> {
+        let resp = crate::si_at_home_zap::dispatch(self.si_at_home.as_deref(), raw_frame)?;
+        if let Some(op) = crate::si_at_home_zap::peek_op(raw_frame) {
+            if op != crate::si_at_home_zap::ZAP_OP_SI_STATUS {
+                self.events.notify();
+            }
+        }
+        Some(resp)
+    }
+
     /// Verify `bearer` and check that it is the machine's own person. Returns the
     /// verified principal.
     pub async fn who(&self, bearer: &str) -> Result<Principal, (u16, String)> {
@@ -680,6 +693,7 @@ mod tests {
             engine: Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}")))),
             apps: Arc::new(crate::app_services::AppServices::new()),
             events: crate::events::StateBus::detached(),
+            si_at_home: None,
         }
     }
 
@@ -917,6 +931,7 @@ mod tests {
             engine: Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}")))),
             apps: Arc::new(crate::app_services::AppServices::new()),
             events: crate::events::StateBus::detached(),
+            si_at_home: None,
         };
 
         // /healthz & /.well-known/hanzo-standard.json
@@ -1081,6 +1096,7 @@ mod tests {
             engine: Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}")))),
             apps: Arc::new(crate::app_services::AppServices::new()),
             events: crate::events::StateBus::detached(),
+            si_at_home: None,
         };
         let status = |r: (Reply, Option<Busy>)| match r.0 { Reply::Whole(w) => w.status, _ => panic!() };
         assert_eq!(status(d.handle(Via::Http, req("GET", "/v1/sandbox")).await), 401);

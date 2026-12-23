@@ -50,6 +50,7 @@ mod runtimes;
 mod sandbox_vm;
 pub mod si_at_home;
 pub mod si_at_home_api;
+pub mod si_at_home_zap;
 mod socket;
 mod storage;
 mod storage_admission;
@@ -201,6 +202,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 let sync_core =
                     sync::SyncCore::new(mesh_fabric.clone(), ledger.clone(), engine.clone());
                 let apps_sub = Arc::new(app_services::AppServices::new());
+                let si_at_home = Arc::new(si_at_home_api::SiAtHomeService::open_default(data.clone()));
                 let subs: Vec<Arc<dyn table::Subsystem>> = vec![
                     Arc::new(routes::Platform {
                         table: table_cell.clone(),
@@ -264,7 +266,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     engine.clone(),
                     Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
                     Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
-                    Arc::new(si_at_home_api::SiAtHomeService::open_default(data.clone())),
+                    si_at_home.clone(),
                     Arc::new(chain::Chain { steward, ledger, embedded: None }),
                 ];
                 let table = Arc::new(table::Table::new(subs));
@@ -297,6 +299,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     engine: engine.clone(),
                     apps: apps_sub,
                     events: events_bus,
+                    si_at_home: Some(si_at_home),
                 });
 
                 if let Ok(sock) = socket::bind().await {
