@@ -6,7 +6,7 @@
 //! Strictly separate from owner-scoped `/v1/vm` (`vm_manager.rs`) and multi-tenant
 //! `/v1/sandbox` (`sandbox_vm.rs`):
 //! - Driven by `HANZO_K3S_VM_*` environment configuration.
-//! - Boots `hanzo-vm run --stdio --persist=k3s-node --no-copy-rootfs --allow-absolute-mounts`
+//! - Boots `hanzo-vm run --stdio --persist=k3s-node --allow-absolute-mounts`
 //!   with `--net-tap`, repeatable `--disk`, `--mount`, and `--expose-host`.
 //! - Prefers native binary ZAP (`zap+unix://<home>/vm.zap.sock`) for control frames when
 //!   exposed by `hanzo-vm`, with quiet stdio lifecycle handling.
@@ -264,15 +264,17 @@ impl SystemVmConfig {
 
     /// Build exact `hanzo-vm` CLI arguments for a daemon-owned `SystemVm`.
     pub fn build_args(&self) -> Vec<String> {
-        let mut args = vec![
-            "run".to_string(),
-            "--stdio".to_string(),
-            format!("--persist={}", self.name),
-            "--no-copy-rootfs".to_string(),
+        let mut args = vec!["run".to_string(), "--stdio".to_string()];
+        if self.name.is_empty() {
+            args.push("--no-copy-rootfs".to_string());
+        } else {
+            args.push(format!("--persist={}", self.name));
+        }
+        args.extend([
             "--allow-absolute-mounts".to_string(),
             format!("--cpus={}", self.cpus),
             format!("--memory={}", self.memory_mb),
-        ];
+        ]);
         if let Some(ref kernel) = self.kernel {
             args.push(format!("--kernel={}", kernel.display()));
         }

@@ -38,7 +38,6 @@ fn config_parses_env_and_constructs_system_vm_args() {
             "run",
             "--stdio",
             "--persist=k3s-node",
-            "--no-copy-rootfs",
             "--allow-absolute-mounts",
             "--cpus=8",
             "--memory=16384",
@@ -56,6 +55,7 @@ fn config_parses_env_and_constructs_system_vm_args() {
             "--expose-host=9732:9732",
         ]
     );
+    assert!(!args.iter().any(|a| a == "--no-copy-rootfs"));
 }
 
 #[test]
@@ -144,7 +144,7 @@ printf 'eof\n' >> "$HANZO_VM_HOME/events"
 
     let argv = std::fs::read_to_string(dir.path().join("system/k3s-node/argv")).unwrap();
     assert!(argv.contains("--persist=k3s-node"));
-    assert!(argv.contains("--no-copy-rootfs"));
+    assert!(!argv.contains("--no-copy-rootfs"));
     assert!(argv.contains("--allow-absolute-mounts"));
     assert!(argv.contains("--net-tap=tap-k3s0"));
     assert!(argv.contains("--expose-host=2379:2379"));
