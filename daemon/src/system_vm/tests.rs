@@ -391,3 +391,89 @@ fn initrd_and_spawn_protocol_match_hanzo_vm_stdio() {
     let exit = stdio::handle_stdio_event("k3s-node", r#"{"jsonrpc":"2.0","method":"exit","params":{"pid":"p1","code":2}}"#, &mut boot_pid);
     assert_eq!(exit.as_deref(), Some("boot_cmd exited (code 2)"));
 }
+
+#[test]
+fn nested_virt_flag_emitted_iff_enabled() {
+    let default_cfg = SystemVmConfig::default();
+    assert!(!default_cfg.nested_virt);
+    assert!(!default_cfg.build_args().iter().any(|a| a == "--nested-virt"));
+
+    let disabled = SystemVmConfig::from_lookup(lookup_map(&[
+        ("HANZO_K3S_VM_ENABLED", "1"),
+        ("HANZO_K3S_VM_NESTED_VIRT", "0"),
+    ]));
+    assert!(!disabled.nested_virt);
+    assert!(!disabled.build_args().iter().any(|a| a == "--nested-virt"));
+
+    let enabled = SystemVmConfig::from_lookup(lookup_map(&[
+        ("HANZO_K3S_VM_ENABLED", "1"),
+        ("HANZO_K3S_VM_NESTED_VIRT", "1"),
+    ]));
+    assert!(enabled.nested_virt);
+    assert!(enabled.build_args().iter().any(|a| a == "--nested-virt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn supervisor_waits_for_boot_kill_and_eof_before_sigterm() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "clean-stop-hanzo-vm",
+        r#"#!/bin/sh
+ev="$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
+trap 'printf "sigterm\n" >> "$ev"; exit 0' TERM
+printf '{"method":"ready"}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"spawn"'*)
+      printf 'spawn\n' >> "$ev"
+      printf '{"jsonrpc":"2.0","id":1,"result":{"pid":"p1"}}\n'
+      ;;
+    *'"method":"kill"'*)
+      printf 'kill\n' >> "$ev"
+      printf '{"jsonrpc":"2.0","method":"exit","params":{"pid":"p1","code":0}}\n'
+      ;;
+  esac
+done
+printf 'eof\n' >> "$ev"
+"#,
+    );
+    let mem_ledger = dir.path().join("memory-admission.json");
+    let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+    let mut cfg = SystemVmConfig::default();
+    cfg.enabled = true;
+    cfg.boot_cmd = Some("k3s server".into());
+    cfg.ready_timeout = Duration::from_secs(5);
+    cfg.shutdown_grace = Duration::from_secs(6);
+    cfg.initial_backoff = Duration::from_millis(20);
+    cfg.max_backoff = Duration::from_millis(80);
+
+    let led_path = mem_ledger.clone();
+    let host = SystemVmHost {
+        vmm: Arc::new(move || Some(script.clone())),
+        reserve: Arc::new(move |id, _| {
+            memory_admission::reserve_job_at(led_path.clone(), id, 1024 * 1024, 0, None)
+        }),
+        home: dir.path().join("system"),
+        check_ownership: true,
+    };
+    let svm = SystemVm::with_host(ledger, cfg, host);
+    svm.start("test").await.unwrap();
+
+    let events_path = dir.path().join("system/k3s-node/events");
+    let spawned = proc::until(Duration::from_secs(3), || {
+        let p = events_path.clone();
+        async move {
+            std::fs::read_to_string(&p)
+                .unwrap_or_default()
+                .contains("spawn")
+        }
+    })
+    .await;
+    assert!(spawned, "expected boot_cmd spawn before stop: {:?}", svm.status());
+
+    let stopped = svm.stop("test").await;
+    assert_eq!(stopped.state, "stopped");
+    let events = std::fs::read_to_string(&events_path).unwrap();
+    assert_eq!(events, "spawn\nkill\neof\n");
+}

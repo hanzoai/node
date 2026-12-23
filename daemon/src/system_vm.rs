@@ -7,8 +7,8 @@
 //! `/v1/sandbox` (`sandbox_vm.rs`):
 //! - Driven by `HANZO_K3S_VM_*` environment configuration.
 //! - Boots `hanzo-vm run --stdio [--persist=<name> | --no-copy-rootfs] --allow-absolute-mounts`
-//!   with optional `--kernel`, `--initrd`, `--rootfs`, `--net-tap`, repeatable `--disk`, `--mount`,
-//!   and `--expose-host` (omitted when `--net-tap` is active).
+//!   with optional `--nested-virt`, `--kernel`, `--initrd`, `--rootfs`, `--net-tap`, repeatable
+//!   `--disk`, `--mount`, and `--expose-host` (omitted when `--net-tap` is active).
 //! - Prefers native binary ZAP (`zap+unix://<home>/vm.zap.sock`) for control frames when
 //!   exposed by `hanzo-vm`, with quiet stdio lifecycle handling.
 //! - Reserves guest RAM + VMM overhead through the shared `memory_admission` ledger so
@@ -25,7 +25,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{watch, Mutex};
@@ -117,6 +117,7 @@ pub struct SystemVmConfig {
     pub name: String,
     pub cpus: u32,
     pub memory_mb: u64,
+    pub nested_virt: bool,
     pub disk_size_mb: Option<u64>,
     pub boot_cmd: Option<String>,
     pub kernel: Option<PathBuf>,
@@ -139,6 +140,7 @@ impl Default for SystemVmConfig {
             name: DEFAULT_SYSTEM_VM_NAME.to_string(),
             cpus: DEFAULT_SYSTEM_VM_CPUS,
             memory_mb: DEFAULT_SYSTEM_VM_MEMORY_MB,
+            nested_virt: false,
             disk_size_mb: None,
             boot_cmd: None,
             kernel: None,
@@ -180,6 +182,7 @@ impl SystemVmConfig {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&m| m >= MIN_SYSTEM_VM_MEMORY_MB)
             .unwrap_or(DEFAULT_SYSTEM_VM_MEMORY_MB);
+        let nested_virt = parse_bool(get("HANZO_K3S_VM_NESTED_VIRT"));
         let disk_size_mb = get("HANZO_K3S_VM_DISK_SIZE_MB")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&m| m >= 1024);
@@ -218,6 +221,7 @@ impl SystemVmConfig {
             name,
             cpus,
             memory_mb,
+            nested_virt,
             disk_size_mb,
             boot_cmd,
             kernel,
@@ -304,6 +308,9 @@ impl SystemVmConfig {
             format!("--cpus={}", self.cpus),
             format!("--memory={}", self.memory_mb),
         ]);
+        if self.nested_virt {
+            args.push("--nested-virt".to_string());
+        }
         if let Some(disk_mb) = self.disk_size_mb {
             args.push(format!("--disk-size={disk_mb}"));
         }
@@ -625,6 +632,32 @@ async fn zap_control_request(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "zap control timed out"))?
 }
 
+async fn wait_for_boot_exit(
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+    vm_name: &str,
+    boot_pid: &mut Option<String>,
+    timeout: Duration,
+) {
+    if boot_pid.is_none() || timeout.is_zero() {
+        return;
+    }
+    let _ = tokio::time::timeout(timeout, async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if handle_stdio_event(vm_name, line.trim(), boot_pid).is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
 async fn graceful_shutdown_child(
     child: &mut Child,
     stdin: Option<ChildStdin>,
@@ -632,13 +665,30 @@ async fn graceful_shutdown_child(
     grace: Duration,
 ) {
     #[cfg(unix)]
-    if zap_sock.exists() {
+    let zap_signaled = if zap_sock.exists() {
         let _ = zap_control_request(zap_sock, "POST", "/shutdown", Vec::new(), Duration::from_secs(3)).await;
-    }
+        true
+    } else {
+        false
+    };
     #[cfg(not(unix))]
-    let _ = zap_sock;
+    let zap_signaled = {
+        let _ = zap_sock;
+        false
+    };
+    let signaled = zap_signaled || stdin.is_some();
     drop(stdin);
-    proc::terminate(child, grace).await;
+    if signaled {
+        let soft_grace = (grace / 2).min(Duration::from_secs(5));
+        if !soft_grace.is_zero()
+            && matches!(tokio::time::timeout(soft_grace, child.wait()).await, Ok(Ok(_)))
+        {
+            return;
+        }
+        proc::terminate(child, grace.saturating_sub(soft_grace)).await;
+    } else {
+        proc::terminate(child, grace).await;
+    }
 }
 
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
@@ -900,12 +950,16 @@ async fn supervise_loop(
                             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                             st.phase = SystemVmPhase::Stopping;
                         }
-                        if let Some(ref pid) = boot_pid {
+                        let stop_started = Instant::now();
+                        if let Some(pid) = boot_pid.clone() {
                             let kill_req = format!("{}\n", json!({"jsonrpc":"2.0","id":2,"method":"kill","params":{"pid":pid}}));
                             let _ = stdin.write_all(kill_req.as_bytes()).await;
                             let _ = stdin.flush().await;
+                            let kill_wait = (cfg.shutdown_grace / 3).min(Duration::from_secs(3));
+                            wait_for_boot_exit(&mut reader, &cfg.name, &mut boot_pid, kill_wait).await;
                         }
-                        graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, cfg.shutdown_grace).await;
+                        let remaining = cfg.shutdown_grace.saturating_sub(stop_started.elapsed());
+                        graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, remaining).await;
                         let _ = std::fs::remove_file(&zap_sock);
                         break true;
                     }

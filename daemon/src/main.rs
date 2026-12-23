@@ -481,7 +481,6 @@ async fn run() -> std::io::Result<()> {
         research_sub,
         bot_sub,
         team_sub,
-        ha_sub.clone(),
         Arc::new(cluster::ClusterSub {
             core: cluster_core.clone(),
             prefix: "/v1/cluster",
@@ -498,6 +497,7 @@ async fn run() -> std::io::Result<()> {
         Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
         Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
         si_at_home.clone(),
+        ha_sub.clone(),
         Arc::new(chain::Chain {
             steward: steward.clone(),
             ledger: ledger.clone(),
@@ -620,13 +620,13 @@ async fn run() -> std::io::Result<()> {
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
     chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(35), async {
+        table.stop_all().await;
+        engine.unload().await;
         ha_sub.stop_embedded().await;
         for h in ha_hooks {
             h.shutdown().await;
         }
-        table.stop_all().await;
-        engine.unload().await;
         if let Some(ec) = embedded_chain {
             let _ = tokio::task::spawn_blocking(move || ec.shutdown()).await;
         }

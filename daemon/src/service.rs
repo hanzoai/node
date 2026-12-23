@@ -45,7 +45,8 @@ Environment=\"PATH={path_env}\"\n\
 ExecStart={exe_str}\n\
 Restart=always\n\
 RestartSec=3\n\
-LimitNOFILE=65536\n\
+TimeoutStopSec=60\n\
+LimitNOFILE=1048576:1048576\n\
 Nice=-10\n\
 \n\
 [Install]\n\
@@ -440,6 +441,8 @@ mod tests {
         assert!(u.contains("WantedBy=default.target"));
         assert!(!u.contains("Alias="));
         assert!(u.contains("Restart=always"));
+        assert!(u.contains("TimeoutStopSec=60"));
+        assert!(u.contains("LimitNOFILE=1048576:1048576"));
     }
 
     #[test]
