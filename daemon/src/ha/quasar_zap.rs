@@ -2149,7 +2149,7 @@ async fn serve_connection<S>(
     // 2. Dedicated outbound writer task so concurrent 0x39 acks, 0x3A reads, 0x3D apply
     //    replies, and 0x3C watch pushes multiplex on ONE TCP/TLS stream with zero HOL blocking.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             if write_le_frame(&mut writer, &frame).await.is_err() {
                 break;
@@ -2387,7 +2387,11 @@ async fn serve_connection<S>(
             _ = conn_dead_notify.notified() => break,
             res = read_le_frame(&mut reader) => match res {
                 Ok(Some(f)) => f,
-                _ => break,
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("[ha/quasar-zap] connection {conn_id}: read failed: {e}");
+                    break;
+                }
             }
         };
 
@@ -2472,11 +2476,28 @@ async fn serve_connection<S>(
         }
     }
 
+    if conn_session_dead.load(Ordering::Acquire) {
+        let session = conn_session_id.load(Ordering::Acquire);
+        eprintln!("[ha/quasar-zap] connection {conn_id}: session {session} expired, closing");
+    }
+
+    // The watch registry holds a sender of its own. Left there, the writer never sees its
+    // channel close: the connection stays open, answers nothing, and goes on sending watch
+    // events, which the client takes for a healthy session.
+    watch_subs.lock().unwrap().remove(&conn_id);
     drop(work_tx);
     let _ = worker_task.await;
     drop(out_tx);
-    let _ = writer_task.await;
+    // What is queued still goes out, but a peer that has stopped reading cannot hold the
+    // connection open.
+    if tokio::time::timeout(WRITER_DRAIN, &mut writer_task).await.is_err() {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
 }
+
+/// How long a closing connection may take to send what is queued.
+const WRITER_DRAIN: Duration = Duration::from_secs(2);
 
 // ── Native Binary Pure-PQ ZAP Lease Codec & Execution (0x40–0x45) ──────────────
 
@@ -4449,6 +4470,104 @@ pub(crate) mod tests {
     /// A batch that fails after some of its items committed must say so: the
     /// reply carries the results of the items that were applied and marks the
     /// failure as one the client cannot retry as a fresh write.
+    async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+        let end = tokio::time::Instant::now() + Duration::from_secs(8);
+        while !ok() {
+            assert!(tokio::time::Instant::now() < end, "still not true: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn subscriber(handle: &QuasarZapServerHandle, name: &str) -> TestQuasarClient<TcpStream> {
+        let stream = TcpStream::connect(handle.listen_addr).await.unwrap();
+        let mut c = TestQuasarClient::handshake(stream, name).await;
+        assert!(c.subscribe_watches().await.ok);
+        c
+    }
+
+    fn quick_reaper() -> QuasarZapServerConfig {
+        QuasarZapServerConfig {
+            node_id: "hanzod-local".into(),
+            session_reaper_interval: Duration::from_millis(60),
+            ..Default::default()
+        }
+    }
+
+    /// Asks for a node on a session that is already gone, without waiting for the answer.
+    async fn ask_on_dead_session(c: &mut TestQuasarClient<TcpStream>) {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let query = serde_json::json!({"op": OP_GET, "xid": 1, "path": "/", "session_id": c.session_id});
+        let frame = wrap_zap_correlated(
+            9_999,
+            ZAP_REQ_FLAG_REQ,
+            &encode_zap_raw(ZAP_OP_CLIENT_READ_LINEARIZABLE, query.to_string().as_bytes()),
+        );
+        write_le_frame(&mut c.stream, &frame).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_expired_session_that_watches_is_closed() {
+        let (_dir, _backend, handle) = start_local_server(quick_reaper()).await;
+        let mut c = subscriber(&handle, "cli-expiring").await;
+        assert!(c.create_session(7001, 200).await.ok);
+        ask_on_dead_session(&mut c).await;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while matches!(read_le_frame(&mut c.stream).await, Ok(Some(_))) {}
+        })
+        .await
+        .expect("the server left the connection of an expired session open");
+        eventually("no subscriber left", || handle.active_watch_subscribers() == 0).await;
+        eventually("no connection left", || handle.active_connections() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_session_that_stopped_reading_is_closed() {
+        let (_dir, _backend, handle) = start_local_server(quick_reaper()).await;
+        let mut stuck = subscriber(&handle, "cli-stuck").await;
+        assert!(stuck.create_session(7002, 200).await.ok);
+
+        // Fill the socket of a subscriber that reads nothing.
+        let stream = TcpStream::connect(handle.listen_addr).await.unwrap();
+        let mut writer = TestQuasarClient::handshake(stream, "cli-writer").await;
+        assert!(writer.create_session(7003, 30_000).await.ok);
+        for i in 0..160 {
+            let create = serde_json::json!({
+                "kind": 1,
+                "session_id": 7003,
+                "req": {"op": OP_CREATE, "xid": i + 1, "path": format!("/fill-{i}"), "data": B64.encode(vec![b'x'; 96 * 1024])},
+            });
+            assert!(writer.apply_batch(vec![create.to_string().into_bytes()], false).await.ok);
+        }
+        ask_on_dead_session(&mut stuck).await;
+        eventually("only the writer is connected", || handle.active_connections() == 1).await;
+        assert_eq!(handle.active_watch_subscribers(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_disconnects_leaves_no_subscription() {
+        let (_dir, _backend, handle) = start_local_server(quick_reaper()).await;
+        let c = subscriber(&handle, "cli-leaving").await;
+        assert_eq!(handle.active_watch_subscribers(), 1);
+        drop(c);
+        eventually("no subscriber left", || handle.active_watch_subscribers() == 0).await;
+        eventually("no connection left", || handle.active_connections() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn answers_already_queued_are_sent_before_closing() {
+        let (_dir, _backend, handle) = start_local_server(quick_reaper()).await;
+        let mut c = subscriber(&handle, "cli-last-answer").await;
+        assert!(c.create_session(7004, 200).await.ok);
+        ask_on_dead_session(&mut c).await;
+        let (op, payload) = tokio::time::timeout(Duration::from_secs(8), c.wait_correlated(9_999))
+            .await
+            .expect("no answer on an expired session");
+        assert_eq!(op, ZAP_OP_CLIENT_READ_LINEARIZABLE);
+        let answer = decode_quasar_read_resp(&payload).unwrap();
+        let kr: WireKeeperResp = serde_json::from_slice(&answer.data).unwrap();
+        assert_eq!(kr.Err, ZSESSIONEXPIRED);
+    }
+
     #[tokio::test]
     async fn a_batch_that_fails_midway_reports_what_was_applied() {
         let cfg = QuasarZapServerConfig {
