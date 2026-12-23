@@ -7,13 +7,19 @@
 //! `/v1/sandbox` (`sandbox_vm.rs`):
 //! - Driven by `HANZO_K3S_VM_*` environment configuration.
 //! - Boots `hanzo-vm run --stdio [--persist=<name> | --no-copy-rootfs] --allow-absolute-mounts`
-//!   with optional `--nested-virt`, `--kernel`, `--initrd`, `--rootfs`, `--net-tap`, repeatable
-//!   `--disk`, `--mount`, and `--expose-host` (omitted when `--net-tap` is active).
+//!   with optional `--nested-virt`, `--no-balloon` / `--balloon-size` (balloon enabled by default),
+//!   `--kernel`, `--initrd`, `--rootfs`, `--net-tap` (`IFACE[:MAC]`), repeatable `--disk`
+//!   (`PATH[:ro|:rw][:direct|:cached][:discard|:nodiscard]`), `--mount`
+//!   (`HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always]`), and `--expose-host`
+//!   (omitted when `--net-tap` is active).
+//! - Forwards optional `HANZO_K3S_VM_VIRTIOFS_CACHE` (`never|auto|always`) to `HANZO_VM_VIRTIOFS_CACHE`.
 //! - Prefers native binary ZAP (`zap+unix://<home>/vm.zap.sock`) for control frames when
 //!   exposed by `hanzo-vm`, with quiet stdio lifecycle handling.
-//! - Reserves guest RAM + VMM overhead through the shared `memory_admission` ledger so
-//!   `hanzo-engine`, `kai-2`, `k3s-node`, and sibling sandboxes never OOM unified-memory nodes.
-//! - Supervises readiness, crash recovery with exponential backoff, and graceful shutdown.
+//! - Reserves guest RAM + VMM overhead through the shared `memory_admission` ledger with
+//!   configurable `HANZO_K3S_VM_HEADROOM_MB` so `hanzo-engine`, `kai-2`, `k3s-node`, and
+//!   sibling sandboxes never OOM unified-memory nodes.
+//! - Enforces single-owner disk safety (exclusive `flock` + external `--persist` conflict check)
+//!   and supervises readiness, crash recovery with exponential backoff, and graceful shutdown.
 
 use crate::ledger::Ledger;
 use crate::memory_admission::{self, AdmissionPolicy, JobReservation, PhysicalMemory};
@@ -37,9 +43,12 @@ pub const DEFAULT_SYSTEM_VM_MEMORY_MB: u64 = 8192;
 pub const MIN_SYSTEM_VM_MEMORY_MB: u64 = 512;
 pub const VMM_OVERHEAD_MB: u64 = 256;
 pub const DEFAULT_READY_TIMEOUT_SECS: u64 = 60;
-pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 15;
+/// Default shutdown grace: allows guest `boot_cmd` drain + `hanzo-vm`'s 30s ext4 sync + stop.
+pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 45;
 pub const DEFAULT_INITIAL_BACKOFF_MS: u64 = 1_000;
 pub const DEFAULT_MAX_BACKOFF_MS: u64 = 60_000;
+const MIN_HEADROOM_MB_LARGE_HOST: u64 = 2048;
+const LARGE_HOST_THRESHOLD_BYTES: usize = 16 * 1024 * 1024 * 1024;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -53,6 +62,67 @@ fn parse_bool(raw: Option<String>) -> bool {
         raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
         Some("1" | "true" | "yes" | "on")
     )
+}
+
+fn parse_bool_default(raw: Option<String>, default: bool) -> bool {
+    match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
+}
+
+/// Parse a size in MiB from either a plain integer (`49152`) or human unit (`48GiB`, `48G`, `49152MiB`, `49152M`).
+pub fn parse_size_mb(raw: Option<String>) -> Option<u64> {
+    let s = raw?.trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return Some(n);
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix("gib").or_else(|| lower.strip_suffix('g')) {
+        return num.trim().parse::<u64>().ok().and_then(|v| v.checked_mul(1024));
+    }
+    if let Some(num) = lower.strip_suffix("mib").or_else(|| lower.strip_suffix('m')) {
+        return num.trim().parse::<u64>().ok();
+    }
+    None
+}
+
+/// Compute the total `hanzod` shutdown timeout for a given `SystemVm` grace window,
+/// reserving 30s afterward for `engine.unload()`, embedded HA, and embedded chain shutdown.
+pub fn shutdown_budget_for(vm_grace_secs: Option<u64>) -> Duration {
+    let vm_grace = vm_grace_secs
+        .filter(|&s| s >= 1)
+        .unwrap_or(DEFAULT_SHUTDOWN_GRACE_SECS);
+    Duration::from_secs(vm_grace.saturating_add(30).clamp(45, 150))
+}
+
+/// Total shutdown budget for `hanzod` when tearing down `SystemVm` before HA/chain shutdown.
+pub fn shutdown_budget() -> Duration {
+    let vm_grace = std::env::var("HANZO_K3S_VM_SHUTDOWN_GRACE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    shutdown_budget_for(vm_grace)
+}
+
+/// Effective untouched host headroom required alongside `SystemVm`'s memory reservation.
+/// Uses `override_mb` (`HANZO_K3S_VM_HEADROOM_MB`) when set, floored at 2 GiB on >=16 GiB hosts,
+/// otherwise falls back to `AdmissionPolicy::for_host(phys).infra_reserve_bytes`.
+pub fn effective_headroom_bytes(phys: PhysicalMemory, override_mb: Option<u64>) -> usize {
+    if let Some(mb) = override_mb {
+        let floor = if phys.total_bytes >= LARGE_HOST_THRESHOLD_BYTES {
+            (MIN_HEADROOM_MB_LARGE_HOST as usize).saturating_mul(1024 * 1024)
+        } else {
+            0
+        };
+        let requested = (mb as usize).saturating_mul(1024 * 1024);
+        requested.max(floor).min(phys.total_bytes)
+    } else {
+        AdmissionPolicy::for_host(phys).infra_reserve_bytes
+    }
 }
 
 fn parse_csv(raw: Option<String>) -> Vec<String> {
@@ -91,17 +161,133 @@ fn valid_expose_spec(spec: &str) -> bool {
     }
 }
 
+fn valid_cache_mode(val: &str) -> bool {
+    matches!(val, "never" | "auto" | "always")
+}
+
+fn parse_mount_cache_opt(opt: &str) -> Option<&'static str> {
+    match opt {
+        "nocache" | "cache=never" => Some("never"),
+        "cache=auto" => Some("auto"),
+        "cache=always" => Some("always"),
+        _ => None,
+    }
+}
+
+/// Validate `HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always]` (matching `hanzo-vm`).
 fn valid_mount_spec(spec: &str) -> bool {
     if spec.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
     let parts: Vec<&str> = spec.split(':').collect();
-    match parts.as_slice() {
-        [host, guest] => !host.is_empty() && !guest.is_empty(),
-        [host, guest, mode] => {
-            !host.is_empty() && !guest.is_empty() && matches!(*mode, "ro" | "rw")
+    if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return false;
+    }
+    let mut rw_mode: Option<bool> = None;
+    let mut cache_mode: Option<&str> = None;
+    for &tok in &parts[2..] {
+        match tok {
+            "ro" => {
+                if rw_mode == Some(true) {
+                    return false;
+                }
+                rw_mode = Some(false);
+            }
+            "rw" => {
+                if rw_mode == Some(false) {
+                    return false;
+                }
+                rw_mode = Some(true);
+            }
+            other => {
+                let Some(cm) = parse_mount_cache_opt(other) else {
+                    return false;
+                };
+                if cache_mode.is_some_and(|prev| prev != cm) {
+                    return false;
+                }
+                cache_mode = Some(cm);
+            }
         }
-        _ => false,
+    }
+    true
+}
+
+fn mount_is_rw(spec: &str) -> bool {
+    spec.split(':').skip(2).any(|opt| opt == "rw")
+}
+
+/// Validate `PATH[:ro|:rw][:direct|:cached][:discard|:nodiscard]` (matching `hanzo-vm`).
+fn valid_disk_spec(spec: &str) -> bool {
+    if !valid_simple_arg(spec) {
+        return false;
+    }
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts[0].is_empty() {
+        return false;
+    }
+    let mut ro: Option<bool> = None;
+    let mut direct: Option<bool> = None;
+    let mut discard: Option<bool> = None;
+    for &tok in &parts[1..] {
+        match tok {
+            "ro" => {
+                if ro == Some(false) {
+                    return false;
+                }
+                ro = Some(true);
+            }
+            "rw" => {
+                if ro == Some(true) {
+                    return false;
+                }
+                ro = Some(false);
+            }
+            "direct" => {
+                if direct == Some(false) {
+                    return false;
+                }
+                direct = Some(true);
+            }
+            "cached" => {
+                if direct == Some(true) {
+                    return false;
+                }
+                direct = Some(false);
+            }
+            "discard" => {
+                if discard == Some(false) {
+                    return false;
+                }
+                discard = Some(true);
+            }
+            "nodiscard" => {
+                if discard == Some(true) {
+                    return false;
+                }
+                discard = Some(false);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn valid_mac(mac: &str) -> bool {
+    let parts: Vec<&str> = mac.split(':').collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn valid_tap_spec(spec: &str) -> bool {
+    if !valid_simple_arg(spec) {
+        return false;
+    }
+    match spec.split_once(':') {
+        Some((iface, mac)) => !iface.is_empty() && valid_mac(mac),
+        None => true,
     }
 }
 
@@ -117,7 +303,14 @@ pub struct SystemVmConfig {
     pub name: String,
     pub cpus: u32,
     pub memory_mb: u64,
+    pub headroom_mb: Option<u64>,
     pub nested_virt: bool,
+    /// Virtio-balloon enabled (default `true`, matching `hanzo-vm`). Set `false` to pass `--no-balloon`.
+    pub balloon: bool,
+    /// Optional initial virtio-balloon size in MiB (`--balloon-size=<mb>`, must be `< memory_mb`).
+    pub balloon_size_mb: Option<u64>,
+    /// Optional default `virtiofsd --cache` policy (`never` | `auto` | `always`) forwarded via `HANZO_VM_VIRTIOFS_CACHE`.
+    pub virtiofs_cache: Option<String>,
     pub disk_size_mb: Option<u64>,
     pub boot_cmd: Option<String>,
     pub kernel: Option<PathBuf>,
@@ -140,7 +333,11 @@ impl Default for SystemVmConfig {
             name: DEFAULT_SYSTEM_VM_NAME.to_string(),
             cpus: DEFAULT_SYSTEM_VM_CPUS,
             memory_mb: DEFAULT_SYSTEM_VM_MEMORY_MB,
+            headroom_mb: None,
             nested_virt: false,
+            balloon: true,
+            balloon_size_mb: None,
+            virtiofs_cache: None,
             disk_size_mb: None,
             boot_cmd: None,
             kernel: None,
@@ -178,14 +375,17 @@ impl SystemVmConfig {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&c| c >= 1)
             .unwrap_or(DEFAULT_SYSTEM_VM_CPUS);
-        let memory_mb = get("HANZO_K3S_VM_MEMORY_MB")
-            .and_then(|v| v.trim().parse::<u64>().ok())
+        let memory_mb = parse_size_mb(get("HANZO_K3S_VM_MEMORY_MB"))
             .filter(|&m| m >= MIN_SYSTEM_VM_MEMORY_MB)
             .unwrap_or(DEFAULT_SYSTEM_VM_MEMORY_MB);
+        let headroom_mb = parse_size_mb(get("HANZO_K3S_VM_HEADROOM_MB"));
         let nested_virt = parse_bool(get("HANZO_K3S_VM_NESTED_VIRT"));
-        let disk_size_mb = get("HANZO_K3S_VM_DISK_SIZE_MB")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&m| m >= 1024);
+        let balloon = parse_bool_default(get("HANZO_K3S_VM_BALLOON"), true);
+        let balloon_size_mb = parse_size_mb(get("HANZO_K3S_VM_BALLOON_SIZE_MB"));
+        let virtiofs_cache = get("HANZO_K3S_VM_VIRTIOFS_CACHE")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let disk_size_mb = parse_size_mb(get("HANZO_K3S_VM_DISK_SIZE_MB")).filter(|&m| m >= 1024);
         let boot_cmd = get("HANZO_K3S_VM_BOOT_CMD")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -221,7 +421,11 @@ impl SystemVmConfig {
             name,
             cpus,
             memory_mb,
+            headroom_mb,
             nested_virt,
+            balloon,
+            balloon_size_mb,
+            virtiofs_cache,
             disk_size_mb,
             boot_cmd,
             kernel,
@@ -263,25 +467,50 @@ impl SystemVmConfig {
                 "HANZO_K3S_VM_MEMORY_MB must be >= {MIN_SYSTEM_VM_MEMORY_MB}"
             ));
         }
+        if let Some(balloon_mb) = self.balloon_size_mb {
+            if !self.balloon {
+                return Err(
+                    "HANZO_K3S_VM_BALLOON_SIZE_MB cannot be set when HANZO_K3S_VM_BALLOON is disabled"
+                        .into(),
+                );
+            }
+            if balloon_mb >= self.memory_mb {
+                return Err(format!(
+                    "HANZO_K3S_VM_BALLOON_SIZE_MB ({balloon_mb}) must be smaller than HANZO_K3S_VM_MEMORY_MB ({})",
+                    self.memory_mb
+                ));
+            }
+        }
+        if let Some(ref cache) = self.virtiofs_cache {
+            if !valid_cache_mode(cache) {
+                return Err(format!(
+                    "invalid HANZO_K3S_VM_VIRTIOFS_CACHE '{cache}' (expected never, auto, or always)"
+                ));
+            }
+        }
         if let Some(ref cmd) = self.boot_cmd {
             if cmd.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
                 return Err("HANZO_K3S_VM_BOOT_CMD must be a single line without control characters".into());
             }
         }
         if let Some(ref tap) = self.tap {
-            if !valid_simple_arg(tap) {
-                return Err(format!("invalid HANZO_K3S_VM_TAP '{tap}'"));
+            if !valid_tap_spec(tap) {
+                return Err(format!(
+                    "invalid HANZO_K3S_VM_TAP '{tap}' (expected IFACE or IFACE:aa:bb:cc:dd:ee:ff)"
+                ));
             }
         }
         for disk in &self.disks {
-            if !valid_simple_arg(disk) {
-                return Err(format!("invalid HANZO_K3S_VM_DISKS entry '{disk}'"));
+            if !valid_disk_spec(disk) {
+                return Err(format!(
+                    "invalid HANZO_K3S_VM_DISKS entry '{disk}' (expected PATH[:ro|:rw][:direct|:cached][:discard|:nodiscard])"
+                ));
             }
         }
         for mount in &self.mounts {
             if !valid_mount_spec(mount) {
                 return Err(format!(
-                    "invalid HANZO_K3S_VM_MOUNTS entry '{mount}' (expected HOST:GUEST[:ro|:rw])"
+                    "invalid HANZO_K3S_VM_MOUNTS entry '{mount}' (expected HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always])"
                 ));
             }
         }
@@ -308,6 +537,11 @@ impl SystemVmConfig {
             format!("--cpus={}", self.cpus),
             format!("--memory={}", self.memory_mb),
         ]);
+        if !self.balloon {
+            args.push("--no-balloon".to_string());
+        } else if let Some(balloon_mb) = self.balloon_size_mb {
+            args.push(format!("--balloon-size={balloon_mb}"));
+        }
         if self.nested_virt {
             args.push("--nested-virt".to_string());
         }
@@ -331,7 +565,7 @@ impl SystemVmConfig {
         }
         let mut has_rw_mount = false;
         for mount in &self.mounts {
-            if mount.ends_with(":rw") {
+            if mount_is_rw(mount) {
                 has_rw_mount = true;
             }
             args.push(format!("--mount={mount}"));
@@ -382,6 +616,12 @@ pub struct SystemVmStatus {
     pub backoff_ms: u64,
     pub cpus: u32,
     pub memory_mb: u64,
+    pub headroom_mb: Option<u64>,
+    pub disk_size_mb: Option<u64>,
+    pub nested_virt: bool,
+    pub balloon: bool,
+    pub balloon_size_mb: Option<u64>,
+    pub virtiofs_cache: Option<String>,
     pub reserved_bytes: usize,
     pub tap: Option<String>,
     pub disks: Vec<String>,
@@ -411,11 +651,12 @@ impl SystemVmHost {
                     .join(".hanzo")
                     .join("vm")
             });
+        let headroom_override = parse_size_mb(std::env::var("HANZO_K3S_VM_HEADROOM_MB").ok());
         Self {
             vmm: Arc::new(crate::research::discover_hanzo_vm),
-            reserve: Arc::new(|id, bytes| {
+            reserve: Arc::new(move |id, bytes| {
                 let phys = PhysicalMemory::read_host()?;
-                let headroom = AdmissionPolicy::for_host(phys).infra_reserve_bytes;
+                let headroom = effective_headroom_bytes(phys, headroom_override);
                 memory_admission::reserve_job(id, bytes, headroom)
             }),
             home: vm_home.join("system"),
@@ -525,6 +766,12 @@ impl SystemVm {
             backoff_ms: st.backoff_ms,
             cpus: st.config.cpus,
             memory_mb: st.config.memory_mb,
+            headroom_mb: st.config.headroom_mb,
+            disk_size_mb: st.config.disk_size_mb,
+            nested_virt: st.config.nested_virt,
+            balloon: st.config.balloon,
+            balloon_size_mb: st.config.balloon_size_mb,
+            virtiofs_cache: st.config.virtiofs_cache.clone(),
             reserved_bytes: st.config.reserved_bytes(),
             tap: st.config.tap.clone(),
             disks: st.config.disks.clone(),
@@ -679,7 +926,7 @@ async fn graceful_shutdown_child(
     let signaled = zap_signaled || stdin.is_some();
     drop(stdin);
     if signaled {
-        let soft_grace = (grace / 2).min(Duration::from_secs(5));
+        let soft_grace = (grace / 2).min(Duration::from_secs(15));
         if !soft_grace.is_zero()
             && matches!(tokio::time::timeout(soft_grace, child.wait()).await, Ok(Ok(_)))
         {
@@ -689,6 +936,121 @@ async fn graceful_shutdown_child(
     } else {
         proc::terminate(child, grace).await;
     }
+}
+
+/// Exclusive per-VM file lock held for the lifetime of a supervised `SystemVm`.
+struct VmLock {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl VmLock {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { file })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for VmLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl VmLock {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        Ok(Self { file })
+    }
+}
+
+/// Returns true if a NUL-separated `/proc/<pid>/cmdline` buffer belongs to a
+/// `hanzo-vm run` invocation holding `--persist <target>` or `--persist=<target>`.
+pub(crate) fn cmdline_holds_persist_disk(cmdline: &[u8], target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    let args: Vec<&str> = cmdline
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .collect();
+    if args.len() < 3 {
+        return false;
+    }
+    let is_hanzo_vm = Path::new(args[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "hanzo-vm");
+    if !is_hanzo_vm || args[1] != "run" {
+        return false;
+    }
+    let eq_flag = format!("--persist={target}");
+    for i in 2..args.len() {
+        if args[i] == eq_flag {
+            return true;
+        }
+        if args[i] == "--persist" && args.get(i + 1).copied() == Some(target) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect any external `hanzo-vm run` process already holding persistent disk `target`
+/// (e.g. a legacy standalone `hanzo-vm-k3s.service` unit during cutover).
+#[cfg(target_os = "linux")]
+fn find_conflicting_persist_vm(target: &str) -> Option<u32> {
+    if target.is_empty() {
+        return None;
+    }
+    let own_pid = std::process::id();
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if cmdline_holds_persist_disk(&cmdline, target) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn find_conflicting_persist_vm(_target: &str) -> Option<u32> {
+    None
 }
 
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
@@ -812,7 +1174,48 @@ async fn supervise_loop(
                 }
                 continue;
             }
+            if let Some(pid) = find_conflicting_persist_vm(&cfg.name) {
+                let delay = record_failure(
+                    &state,
+                    &ledger,
+                    &cfg,
+                    format!(
+                        "another hanzo-vm process (pid={pid}) already holds persistent disk '{}'; stop it before starting system_vm",
+                        cfg.name
+                    ),
+                    false,
+                );
+                if sleep_or_stop(delay, &mut stop_rx).await {
+                    break;
+                }
+                continue;
+            }
         }
+
+        let vm_home = host.home.join(&cfg.name);
+        if let Err(e) = ensure_private_dir(&vm_home) {
+            let delay = record_failure(&state, &ledger, &cfg, format!("system vm home: {e}"), false);
+            if sleep_or_stop(delay, &mut stop_rx).await {
+                break;
+            }
+            continue;
+        }
+        let _vm_lock = match VmLock::acquire(&vm_home.join("vm.lock")) {
+            Ok(lock) => lock,
+            Err(e) => {
+                let delay = record_failure(
+                    &state,
+                    &ledger,
+                    &cfg,
+                    format!("system vm lock busy for '{}': {e}", cfg.name),
+                    false,
+                );
+                if sleep_or_stop(delay, &mut stop_rx).await {
+                    break;
+                }
+                continue;
+            }
+        };
 
         let lease_key = format!("system-vm:{}", cfg.name);
         let reservation = match (host.reserve)(&lease_key, cfg.reserved_bytes()) {
@@ -832,22 +1235,16 @@ async fn supervise_loop(
             }
         };
 
-        let vm_home = host.home.join(&cfg.name);
-        if let Err(e) = ensure_private_dir(&vm_home) {
-            drop(reservation);
-            let delay = record_failure(&state, &ledger, &cfg, format!("system vm home: {e}"), false);
-            if sleep_or_stop(delay, &mut stop_rx).await {
-                break;
-            }
-            continue;
-        }
         let zap_sock = vm_home.join("vm.zap.sock");
         let _ = std::fs::remove_file(&zap_sock);
 
         let args = cfg.build_args();
         let mut cmd = proc::bg_tokio_cmd(&vm_bin);
-        cmd.env("HANZO_VM_ZAP_SOCKET", &zap_sock)
-            .args(&args)
+        cmd.env("HANZO_VM_ZAP_SOCKET", &zap_sock);
+        if let Some(ref cache) = cfg.virtiofs_cache {
+            cmd.env("HANZO_VM_VIRTIOFS_CACHE", cache);
+        }
+        cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -955,7 +1352,7 @@ async fn supervise_loop(
                             let kill_req = format!("{}\n", json!({"jsonrpc":"2.0","id":2,"method":"kill","params":{"pid":pid}}));
                             let _ = stdin.write_all(kill_req.as_bytes()).await;
                             let _ = stdin.flush().await;
-                            let kill_wait = (cfg.shutdown_grace / 3).min(Duration::from_secs(3));
+                            let kill_wait = (cfg.shutdown_grace / 4).min(Duration::from_secs(10));
                             wait_for_boot_exit(&mut reader, &cfg.name, &mut boot_pid, kill_wait).await;
                         }
                         let remaining = cfg.shutdown_grace.saturating_sub(stop_started.elapsed());

@@ -625,7 +625,7 @@ async fn run() -> std::io::Result<()> {
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
     chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(35), async {
+    let _ = tokio::time::timeout(system_vm::shutdown_budget(), async {
         table.stop_all().await;
         engine.unload().await;
         ha_sub.stop_embedded().await;

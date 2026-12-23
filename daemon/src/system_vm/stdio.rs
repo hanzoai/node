@@ -116,9 +116,12 @@ pub(super) fn apply_host_defaults(cfg: &mut super::SystemVmConfig) {
     }
     if let Some(home) = dirs::home_dir() {
         if cfg.kernel.is_none() {
-            let k = home.join(".hanzo/vm/k3s-vmlinux");
-            if k.is_file() {
-                cfg.kernel = Some(k);
+            for rel in [".hanzo/vm/k3s-vmlinux", ".hanzo/vm/Image"] {
+                let k = home.join(rel);
+                if k.is_file() {
+                    cfg.kernel = Some(k);
+                    break;
+                }
             }
         }
         let (tap, mounts, boot_cmd) = auto_discover_host(&home);

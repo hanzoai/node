@@ -45,7 +45,7 @@ Environment=\"PATH={path_env}\"\n\
 ExecStart={exe_str}\n\
 Restart=always\n\
 RestartSec=3\n\
-TimeoutStopSec=60\n\
+TimeoutStopSec=90\n\
 LimitNOFILE=1048576:1048576\n\
 Nice=-10\n\
 \n\
@@ -441,7 +441,7 @@ mod tests {
         assert!(u.contains("WantedBy=default.target"));
         assert!(!u.contains("Alias="));
         assert!(u.contains("Restart=always"));
-        assert!(u.contains("TimeoutStopSec=60"));
+        assert!(u.contains("TimeoutStopSec=90"));
         assert!(u.contains("LimitNOFILE=1048576:1048576"));
     }
 
