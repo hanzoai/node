@@ -1411,6 +1411,13 @@ impl Ha {
                 .as_ref()
                 .map(|c| json!(c.decisions()))
                 .unwrap_or(Value::Null),
+            "policies": self
+                .coord_ref
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| json!(c.active_policies()))
+                .unwrap_or(Value::Null),
         })
     }
 
@@ -3225,6 +3232,11 @@ mod tests {
         let active = coord.active_policies();
         assert_eq!(active[0].takeover, true);
         assert_eq!(active[0].lease_ttl_ms, 15000);
+        // `/v1/ha` reports what the elector holds, not what was stored.
+        let st = ha.status();
+        assert_eq!(st["policies"][0]["service"], "kv");
+        assert_eq!(st["policies"][0]["takeover"], true);
+        assert_eq!(st["policies"][0]["lease_ttl_ms"], 15000);
 
         // 7. Lease token client (`who == "ha/lease-client"`) can read GET /v1/ha/config & /v1/ha/config/kv.
         let Reply::Whole(get_kv) = ha
