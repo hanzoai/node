@@ -439,8 +439,18 @@ that member ends with removing `reseed_above` from its fence file, hanzod stoppe
 carries `timeline` (the newest timeline in `pg_wal`, read with `pg_ls_waldir()`, so the hook's role
 needs it) and `fenced_epoch`. A promote clears the mark. `ha::promoter::eligible` ranks members by
 timeline then position, and a member that is not `reseeded`, does not say, or is a primary fenced
-below the lease epoch never promotes and is not counted as ahead. A hook that does not report
-`reseeded` (an older hanzod) blocks every takeover until it is upgraded.
+below the lease epoch never promotes. Such a primary is not counted as ahead (its tail was never
+acknowledged); such a standby is, because it may be the one synchronous standby that acknowledged the
+last commit, so a promotable member behind it is refused with "it cannot promote itself" and an
+operator decides. A hook that does not report `reseeded` (an older hanzod) blocks every takeover until
+it is upgraded.
+
+A holder whose lease lapsed re-takes it when its own hook fenced the engine (`own_fence_stands`): the
+hook reads a ready, re-seeded primary fenced at the lease's epoch, no member is on a later timeline or
+a fresh primary or further on at the same timeline (a stale record counts for its timeline only), and
+the swap that takes epoch+1 is a compare-and-swap on the lapsed record, so another node that took the
+lease in between wins and nothing is reopened. The promote that follows reopens the engine. The same
+holds for either takeover setting. `/v1/ha` `policies` shows the policy each elector holds.
 
 ## The engine: lease, drain, swap (`daemon/src/engine/swap.rs`)
 

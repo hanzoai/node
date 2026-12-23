@@ -1214,6 +1214,54 @@ impl Elector {
         won
     }
 
+    /// Whether a lapsed lease of this node's own may be re-taken for an engine its own hook fenced. The lease record
+    /// is still this node's, so no other node took it, and the swap that re-takes it is a compare-and-swap against
+    /// that record. What else must hold: the hook reads a ready primary fenced at the lease's epoch that was not
+    /// superseded, and no other member is on a later timeline, further on at this timeline, or a fresh primary too.
+    /// A record that is not fresh counts against this node only for its timeline: it may be old, but a timeline never
+    /// goes back.
+    async fn own_fence_stands(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        hook: &Hook,
+        lease: &HaWriterLease,
+        now: SystemTime,
+        policy: RuntimePolicy,
+    ) -> Result<(), String> {
+        let p = hook.position().await.map_err(|e| format!("the hook cannot read the engine ({e})"))?;
+        if p.role != "primary" {
+            return Err(format!("the engine is a {}", p.role));
+        }
+        if !p.ready {
+            return Err("the engine is not ready".into());
+        }
+        if p.fenced_epoch != lease.epoch {
+            return Err(format!("the hook is fenced at epoch {}, the lease is at {}", p.fenced_epoch, lease.epoch));
+        }
+        if p.reseeded != Some(true) {
+            return Err("the engine was superseded and has not been re-seeded, or does not say".into());
+        }
+        let records = self
+            .read_positions(backend, now, policy.lease_ttl)
+            .await
+            .map_err(|e| format!("the positions cannot be read ({e})"))?;
+        for (r, fresh) in records {
+            if r.node == self.node_id || !self.promotion.members.contains(&r.node) {
+                continue;
+            }
+            if r.timeline > p.timeline {
+                return Err(format!("member {} is on timeline {:?}, this engine on {:?}", r.node, r.timeline, p.timeline));
+            }
+            if fresh && r.role == "primary" {
+                return Err(format!("member {} is a primary too", r.node));
+            }
+            if fresh && r.timeline == p.timeline && r.position > p.position {
+                return Err(format!("member {} is further on ({} > {})", r.node, r.position, p.position));
+            }
+        }
+        Ok(())
+    }
+
     async fn reconcile_core(
         &self,
         backend: &Arc<dyn StorageBackend>,
@@ -1397,8 +1445,22 @@ impl Elector {
         }
 
         let sent = clock();
-        let verdict = self.verify_local().await;
+        let mut verdict = self.verify_local().await;
         let now = clock();
+        // This node's own lapsed lease, and an engine that reads as no primary because this node's hook fenced it
+        // (a start fences, and so does a lapsed keepalive): when nothing says the engine is not the writer it was,
+        // the lease is re-taken below and the promote that follows reopens the engine.
+        if verdict == Verdict::NotPrimary && mine {
+            if let Some(hook) = self.hook() {
+                match self.own_fence_stands(backend, &hook, &lease, now, policy).await {
+                    Ok(()) => verdict = Verdict::Primary,
+                    Err(why) => crate::proc::rate_limited_eprintln(
+                        "ha.refence",
+                        &format!("hanzod ha {}: the lapsed lease is not re-taken: {why}", self.service.name),
+                    ),
+                }
+            }
+        }
         if verdict == Verdict::Misconfigured {
             // Not a primary, and not shown to be anything else: no lease is taken.
             crate::proc::rate_limited_eprintln(

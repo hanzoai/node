@@ -16,6 +16,7 @@ use tokio::io::AsyncReadExt;
 pub(crate) struct Eng {
     pub(crate) primary: bool,
     pub(crate) position: u64,
+    pub(crate) timeline: Option<u64>,
     pub(crate) fenced_epoch: u64,
     /// Epoch of the last successful promote; a keepalive above it is refused.
     pub(crate) promoted_epoch: u64,
@@ -93,6 +94,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                             serde_json::json!({
                                 "role": if e.primary { "primary" } else { "replica" },
                                 "position": e.position,
+                                "timeline": e.timeline,
                                 "fenced_epoch": e.fenced_epoch,
                                 "ready": e.ready,
                                 "reseeded": true,
@@ -498,23 +500,219 @@ async fn a_holder_that_restarts_inside_its_lease_reopens_whatever_the_takeover_p
     assert_eq!(lease_of(&store).await.epoch, 5, "the same epoch: nothing was taken");
 }
 
+/// What the probe reads of a Postgres whose hook fenced it: no primary until a keepalive or a promote has reopened it.
+fn fenced_until_reopened(cell: Shared) -> Verifier {
+    Arc::new(move || {
+        let e = cell.lock().unwrap();
+        let v = if e.primary && (!e.keepalives.is_empty() || !e.promotes.is_empty()) {
+            Verdict::Primary
+        } else {
+            Verdict::NotPrimary
+        };
+        Box::pin(async move { v })
+    })
+}
+
+/// What the probe reads of a Valkey fenced by `min-replicas-to-write`: still a master.
+fn master_while_primary(cell: Shared) -> Verifier {
+    Arc::new(move || {
+        let v = if cell.lock().unwrap().primary { Verdict::Primary } else { Verdict::NotPrimary };
+        Box::pin(async move { v })
+    })
+}
+
+/// The engine of node a (primary, fenced at epoch 5, timeline 8), the lease it held at epoch 5 now lapsed, and an
+/// elector for a that reads the engine through `probe`.
+async fn lapsed_holder(
+    probe: fn(Shared) -> Verifier,
+    takeover: bool,
+) -> (Arc<dyn StorageBackend>, Shared, Elector, Elector, SystemTime, (tempfile::TempDir, tempfile::TempDir)) {
+    let dir = tempfile::tempdir().unwrap();
+    let qdir = tempfile::tempdir().unwrap();
+    let store = single(qdir.path()).await;
+    let t0 = SystemTime::now();
+    seed_lease(&store, "a", 5, t0).await;
+    let eng: Shared = Arc::new(StdMutexT::new(Eng {
+        primary: true,
+        position: 500,
+        timeline: Some(8),
+        fenced_epoch: 5,
+        promoted_epoch: 5,
+        ready: true,
+        ..Default::default()
+    }));
+    let base = serve(Arc::clone(&eng)).await;
+    let token = dir.path().join("token-a");
+    std::fs::write(&token, "t\n").unwrap();
+    let cfg = lease_config("a", Hook { base, token_file: token });
+    let service = ServiceLease { takeover, ..pg_service("a") };
+    let one = Elector::with_verifier(&cfg, service.clone(), probe(Arc::clone(&eng)));
+    let other = Elector::with_verifier(&cfg, service, probe(Arc::clone(&eng)));
+    (store, eng, one, other, t0, (dir, qdir))
+}
+
+/// A position another member published, `age` seconds before `t0 + 40`.
+async fn publish(store: &Arc<dyn StorageBackend>, t0: SystemTime, node: &str, role: &str, position: u64, timeline: Option<u64>, age: u64) {
+    let rec = PositionRecord {
+        node: node.into(),
+        role: role.into(),
+        position,
+        timeline,
+        fenced_epoch: 5,
+        ready: true,
+        reseeded: Some(true),
+        updated_at: system_time_to_rfc3339(t0 + s(40 - age.min(40))),
+    };
+    let key = format!("{}{}", positions_prefix(CANONICAL_PG_WRITER_KEY), node);
+    store.create(&key, serde_json::to_vec(&rec).unwrap(), 0).await.unwrap();
+}
+
+async fn untouched(store: &Arc<dyn StorageBackend>, eng: &Shared, why: &str) {
+    let e = eng.lock().unwrap();
+    assert!(e.promotes.is_empty() && e.keepalives.is_empty(), "{why}: the engine was reopened: {e:?}");
+    drop(e);
+    assert_eq!(lease_of(store).await.epoch, 5, "{why}: the lease was taken");
+}
+
 #[tokio::test]
-async fn a_holder_that_restarts_after_its_lease_lapsed_is_not_reopened_by_this_coordinator() {
-    // The engine stays fenced and the lease is never re-taken, with takeover on (the other members have not
-    // reported, so no promotion is eligible) and with it off. Only a verified primary is granted a lease.
-    for takeover in [true, false] {
-        let (store, eng, elector, t0, _dir) = fenced_holder(takeover).await;
-        for at in [40, 50, 60] {
-            let d = elector.reconcile(&store, t0 + s(at)).await;
-            assert_eq!(d.outcome, Outcome::Expired, "takeover={takeover}: {d:?}");
-            assert!(!d.authorized);
+async fn a_lapsed_holder_takes_its_own_lease_back_and_reopens_its_engine_whether_it_is_fenced_or_a_master() {
+    // pg reads a fenced engine as no primary; kv reads a fenced master as a master. Both end the same way.
+    for (kind, probe) in [("pg", fenced_until_reopened as fn(Shared) -> Verifier), ("kv", master_while_primary)] {
+        for takeover in [true, false] {
+            let (store, eng, elector, _, t0, _dirs) = lapsed_holder(probe, takeover).await;
+            let d = elector.reconcile(&store, t0 + s(40)).await;
+            assert_eq!((d.outcome, d.authorized), (Outcome::Reacquired, true), "{kind} takeover={takeover}: {d:?}");
+            let l = lease_of(&store).await;
+            assert_eq!((l.node.as_str(), l.epoch), ("a", 6), "{kind} takeover={takeover}");
+            let e = eng.lock().unwrap();
+            assert_eq!(e.promotes, vec![6], "{kind} takeover={takeover}: promoted once, at the new epoch");
+            assert!(!e.keepalives.is_empty(), "{kind} takeover={takeover}");
+            assert!(e.writable(), "{kind} takeover={takeover}");
+            drop(e);
+            let again = elector.reconcile(&store, t0 + s(45)).await;
+            assert!(again.authorized, "{kind} takeover={takeover}: {again:?}");
+            assert_eq!(lease_of(&store).await.epoch, 6, "{kind} takeover={takeover}: kept, not re-taken");
         }
-        assert!(eng.lock().unwrap().keepalives.is_empty(), "takeover={takeover}: a lapsed lease is never kept alive");
-        assert!(eng.lock().unwrap().promotes.is_empty(), "takeover={takeover}");
-        assert_eq!(lease_of(&store).await.epoch, 5, "takeover={takeover}: nothing was taken");
-        let g = elector.grant(&store, t0 + s(60)).await;
-        assert_eq!(g.outcome, Outcome::Refused, "takeover={takeover}: {g:?}");
     }
+}
+
+#[tokio::test]
+async fn a_node_that_took_the_lease_in_between_is_not_overwritten_and_nothing_is_reopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let qdir = tempfile::tempdir().unwrap();
+    let store = single(qdir.path()).await;
+    let t0 = SystemTime::now();
+    seed_lease(&store, "a", 5, t0).await;
+    let eng: Shared = Arc::new(StdMutexT::new(Eng {
+        primary: true,
+        position: 500,
+        timeline: Some(8),
+        fenced_epoch: 5,
+        promoted_epoch: 5,
+        ready: true,
+        ..Default::default()
+    }));
+    let base = serve(Arc::clone(&eng)).await;
+    let token = dir.path().join("token-a");
+    std::fs::write(&token, "t\n").unwrap();
+    let cfg = lease_config("a", Hook { base, token_file: token });
+    // The probe is read after the lease is, and before the swap: b takes the lease in that gap.
+    let cell = Arc::clone(&eng);
+    let at = t0 + s(40);
+    let st = Arc::clone(&store);
+    let verify: Verifier = Arc::new(move || {
+        let cell = Arc::clone(&cell);
+        let st = Arc::clone(&st);
+        Box::pin(async move {
+            let (_, kv) = st.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap();
+            let kv = kv.unwrap();
+            let mut l: HaWriterLease = serde_json::from_slice(&kv.value).unwrap();
+            if l.node == "a" {
+                l.node = "b".into();
+                l.addr = "192.0.2.2:5432".into();
+                l.epoch = 6;
+                l.updated_at = system_time_to_rfc3339(at);
+                l.expires_at = system_time_to_rfc3339(at + Duration::from_secs(30));
+                let (_, _, ok) = st.update(CANONICAL_PG_WRITER_KEY, serde_json::to_vec(&l).unwrap(), kv.mod_revision, 0).await.unwrap();
+                assert!(ok);
+            }
+            let e = cell.lock().unwrap();
+            if e.primary && !e.keepalives.is_empty() { Verdict::Primary } else { Verdict::NotPrimary }
+        })
+    });
+    let elector = Elector::with_verifier(&cfg, ServiceLease { takeover: true, ..pg_service("a") }, verify);
+    let d = elector.reconcile(&store, at).await;
+    assert!(!d.authorized, "{d:?}");
+    assert_eq!(d.outcome, Outcome::Lost, "{d:?}");
+    let l = lease_of(&store).await;
+    assert_eq!((l.node.as_str(), l.epoch), ("b", 6), "b's lease stands");
+    let e = eng.lock().unwrap();
+    assert!(e.promotes.is_empty() && e.keepalives.is_empty(), "the engine stays fenced: {e:?}");
+}
+
+#[tokio::test]
+async fn a_lapsed_holder_does_not_reopen_while_another_member_says_it_may_not_be_the_writer() {
+    // Takeover is off so that only this check decides: with it on, a promotion by the group may still be eligible.
+    // (what the other member's record says, its role, position, timeline, age in seconds)
+    let cases: [(&str, &str, u64, Option<u64>, u64); 3] = [
+        ("promoted elsewhere: a later timeline", "replica", 10, Some(9), 3),
+        ("a primary too", "primary", 10, Some(8), 3),
+        ("further on at this timeline", "replica", 900, Some(8), 3),
+    ];
+    for (why, role, position, timeline, age) in cases {
+        let (store, eng, elector, _, t0, _dirs) = lapsed_holder(fenced_until_reopened, false).await;
+        publish(&store, t0, "b", role, position, timeline, age).await;
+        publish(&store, t0, "c", "replica", 10, Some(8), 3).await;
+        let d = elector.reconcile(&store, t0 + s(40)).await;
+        assert!(!d.authorized, "{why}: {d:?}");
+        untouched(&store, &eng, why).await;
+    }
+    // A member that has not reported for long, on an earlier timeline, is no reason not to.
+    let (store, eng, elector, _, t0, _dirs) = lapsed_holder(fenced_until_reopened, false).await;
+    publish(&store, t0, "b", "primary", 900, Some(7), 39).await;
+    let d = elector.reconcile(&store, t0 + s(40)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Reacquired, true), "{d:?}");
+    // And one that is later on a stale record still stops it: a timeline never goes back.
+    let (store, eng2, elector2, _, t0, _dirs2) = lapsed_holder(fenced_until_reopened, false).await;
+    publish(&store, t0, "b", "replica", 10, Some(9), 39).await;
+    let d = elector2.reconcile(&store, t0 + s(40)).await;
+    assert!(!d.authorized, "{d:?}");
+    untouched(&store, &eng2, "a stale record on a later timeline").await;
+    drop(eng);
+}
+
+#[tokio::test]
+async fn a_lapsed_holder_whose_hook_is_not_fenced_at_the_lease_epoch_is_not_reopened() {
+    for epoch in [4u64, 6] {
+        let (store, eng, elector, _, t0, _dirs) = lapsed_holder(fenced_until_reopened, true).await;
+        {
+            let mut e = eng.lock().unwrap();
+            e.fenced_epoch = epoch;
+            e.promoted_epoch = epoch;
+        }
+        let d = elector.reconcile(&store, t0 + s(40)).await;
+        assert!(!d.authorized, "fenced at {epoch}: {d:?}");
+        let e = eng.lock().unwrap();
+        assert!(e.promotes.is_empty() && e.keepalives.is_empty(), "fenced at {epoch}: {e:?}");
+        drop(e);
+        assert_eq!(lease_of(&store).await.epoch, 5);
+    }
+}
+
+#[tokio::test]
+async fn two_coordinators_that_race_to_retake_a_lapsed_lease_leave_one_writer() {
+    let (store, eng, one, two, t0, _dirs) = lapsed_holder(fenced_until_reopened, true).await;
+    let late = t0 + s(40);
+    let (x, y) = tokio::join!(one.reconcile(&store, late), two.reconcile(&store, late));
+    // One wins the swap; the other loses it, or reads the new lease and keeps it. Neither authorizes another epoch.
+    assert!(x.authorized || y.authorized, "{x:?} {y:?}");
+    for d in [&x, &y].into_iter().filter(|d| d.authorized) {
+        assert_eq!(d.lease.as_ref().map(|l| l.epoch), Some(6), "{d:?}");
+    }
+    let l = lease_of(&store).await;
+    assert_eq!((l.node.as_str(), l.epoch), ("a", 6), "one new epoch, not two");
+    let e = eng.lock().unwrap();
+    assert_eq!(e.promotes, vec![6], "the engine was promoted once, at the one new epoch");
 }
 
 /// A node whose engine is a real hook over a fake Postgres, so the position it

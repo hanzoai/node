@@ -251,8 +251,10 @@ fn unacknowledged(r: &PositionRecord, lease_epoch: u64) -> Option<String> {
 /// does not say whether it was re-seeded.
 ///
 /// An engine that was superseded and not re-seeded, or is a primary below the
-/// lease epoch, holds writes the writer never acknowledged: it never promotes,
-/// and it does not count as ahead of those that can.
+/// lease epoch, holds writes the writer never acknowledged: it never promotes.
+/// A primary of that kind does not count as ahead of those that can. A standby
+/// of that kind does: it may be the one synchronous standby that acknowledged
+/// the last commit, and promoting a member behind it would lose that commit.
 pub fn eligible(
     me: &str,
     holder: &str,
@@ -291,11 +293,16 @@ pub fn eligible(
         if r.reseeded.is_none() {
             return Err(format!("member {} does not report whether it was re-seeded", r.node));
         }
-        if unacknowledged(r, lease_epoch).is_some() {
+        let unfit = unacknowledged(r, lease_epoch);
+        // A primary that was superseded, or never learned of the lease, holds a tail no one acknowledged: it is
+        // never ahead. A standby that cannot promote itself holds what it acknowledged as the writer's synchronous
+        // standby, so it is ahead when it is further on, and it never wins a tie it cannot take.
+        if unfit.is_some() && r.role == "primary" {
             continue;
         }
-        if rank(r) > rank(mine) || (rank(r) == rank(mine) && r.node.as_str() < me) {
-            return Err(format!("member {} is ahead ({} >= {})", r.node, r.position, mine.position));
+        if rank(r) > rank(mine) || (unfit.is_none() && rank(r) == rank(mine) && r.node.as_str() < me) {
+            let alone = if unfit.is_some() { "; it cannot promote itself, so an operator decides" } else { "" };
+            return Err(format!("member {} is ahead ({} >= {}){alone}", r.node, r.position, mine.position));
         }
     }
     Ok(())
@@ -391,10 +398,51 @@ mod tests {
     }
 
     #[test]
-    fn a_superseded_member_does_not_block_those_that_can_promote() {
+    fn a_superseded_primary_does_not_block_those_that_can_promote() {
         let mut recs = vec![rec("b", 99, true), rec("c", 10, true)];
+        recs[0].0.role = "primary".into();
         recs[0].0.reseeded = Some(false);
         assert!(ok("c", &recs).is_ok(), "its tail was never acknowledged");
+    }
+
+    #[test]
+    fn a_standby_that_cannot_promote_blocks_one_that_is_behind_it() {
+        // b alone acknowledged the last commit and has not been re-seeded; c is a promotable standby that lags.
+        let mut recs = vec![rec("b", 99, true), rec("c", 90, true)];
+        recs[0].0.reseeded = Some(false);
+        let why = ok("c", &recs).unwrap_err();
+        assert!(why.contains("member b is ahead") && why.contains("cannot promote itself"), "{why}");
+        assert!(ok("b", &recs).is_err(), "and b cannot promote itself");
+    }
+
+    #[test]
+    fn a_standby_that_cannot_promote_does_not_block_one_that_is_level_or_ahead() {
+        let mut recs = vec![rec("b", 90, true), rec("c", 90, true)];
+        recs[0].0.reseeded = Some(false);
+        assert!(ok("c", &recs).is_ok(), "level: b cannot take the tie");
+        recs[0].0.position = 80;
+        assert!(ok("c", &recs).is_ok(), "behind");
+    }
+
+    #[test]
+    fn a_standby_that_cannot_promote_is_ranked_by_timeline_first() {
+        let mut recs = vec![rec("b", 500, true), rec("c", 10, true)];
+        recs[0].0.reseeded = Some(false);
+        recs[0].0.timeline = Some(2);
+        recs[1].0.timeline = Some(3);
+        assert!(ok("c", &recs).is_ok(), "a later timeline outranks a higher position");
+        recs[1].0.timeline = Some(2);
+        assert!(ok("c", &recs).is_err());
+    }
+
+    #[test]
+    fn a_stale_member_still_fails_closed_beside_a_standby_that_cannot_promote() {
+        // The sql-2 case: c is fresh, re-seeded and level; b has not reported, and the standby that cannot promote is stale.
+        let mut recs = vec![rec("b", 90, true), rec("c", 90, true)];
+        recs[0].0.reseeded = Some(false);
+        recs[0].1 = false;
+        let why = ok("c", &recs).unwrap_err();
+        assert!(why.contains("no fresh position of member b"), "{why}");
     }
 
     #[test]
