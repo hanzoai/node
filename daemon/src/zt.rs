@@ -167,21 +167,28 @@ fn resolve_zt_bin(configured: Option<&Path>, env_bin: Option<&str>, home: Option
             return Some(p.to_path_buf());
         }
     }
+    let names: &[&str] = if cfg!(windows) {
+        &["hanzo-zt.exe", "hanzozt.exe", "zt.exe"]
+    } else {
+        &["hanzo-zt", "hanzozt", "zt"]
+    };
     if let Ok(path_var) = std::env::var("PATH") {
-        let name = if cfg!(windows) { "zt.exe" } else { "zt" };
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(name);
-            if is_executable_file(&cand) {
-                return Some(cand);
+        for name in names {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join(name);
+                if is_executable_file(&cand) {
+                    return Some(cand);
+                }
             }
         }
     }
     if let Some(h) = home {
-        let name = if cfg!(windows) { "zt.exe" } else { "zt" };
-        for rel in [".local/bin", ".hanzo/bin"] {
-            let cand = h.join(rel).join(name);
-            if is_executable_file(&cand) {
-                return Some(cand);
+        for name in names {
+            for rel in [".local/bin", ".hanzo/bin"] {
+                let cand = h.join(rel).join(name);
+                if is_executable_file(&cand) {
+                    return Some(cand);
+                }
             }
         }
     }
