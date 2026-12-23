@@ -350,6 +350,11 @@ pub fn disk_space(path: &Path) -> (u64, u64) {
     }
 }
 
+/// Public-route probe address used only when an explicit non-loopback mesh bind
+/// needs an advertise IP. Never uses RFC 1918 / link-local addresses so macOS
+/// Local Network Privacy is never triggered.
+const OUTBOUND_IP_PROBE_ADDR: &str = "1.1.1.1:80";
+
 /// Outbound interface IP discovery without transmitting packets.
 pub fn detect_lan_ip() -> IpAddr {
     if let Ok(explicit) = std::env::var("HANZOD_ADVERTISE_IP") {
@@ -357,13 +362,11 @@ pub fn detect_lan_ip() -> IpAddr {
             return ip;
         }
     }
-    for probe in ["10.0.0.19:80", "1.1.1.1:80"] {
-        if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
-            if sock.connect(probe).is_ok() {
-                if let Ok(local) = sock.local_addr() {
-                    if !local.ip().is_loopback() && !local.ip().is_unspecified() {
-                        return local.ip();
-                    }
+    if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
+        if sock.connect(OUTBOUND_IP_PROBE_ADDR).is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                if !local.ip().is_loopback() && !local.ip().is_unspecified() {
+                    return local.ip();
                 }
             }
         }

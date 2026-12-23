@@ -36,6 +36,7 @@ struct ZtSection {
     controller: Option<String>,
     bin: Option<PathBuf>,
     token_command: Option<String>,
+    proxies: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,15 +44,18 @@ pub struct ZtConfig {
     pub controller: String,
     pub bin: PathBuf,
     pub token_command: String,
+    pub proxies: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 struct ZtRuntimeStatus {
     status: String,
+    mode: String,
     controller: String,
     bin: String,
     pid: Option<u32>,
     restarts: u64,
+    proxies: Vec<String>,
     last_error: Option<String>,
 }
 
@@ -61,10 +65,12 @@ fn status_cell() -> &'static Mutex<ZtRuntimeStatus> {
     STATUS.get_or_init(|| {
         Mutex::new(ZtRuntimeStatus {
             status: "disabled".into(),
+            mode: "host".into(),
             controller: DEFAULT_CONTROLLER.into(),
             bin: String::new(),
             pid: None,
             restarts: 0,
+            proxies: Vec::new(),
             last_error: None,
         })
     })
@@ -80,11 +86,12 @@ pub fn status_json() -> Value {
     let g = status_cell().lock().unwrap_or_else(|e| e.into_inner());
     json!({
         "status": g.status,
-        "mode": "host",
+        "mode": g.mode,
         "controller": g.controller,
         "bin": g.bin,
         "pid": g.pid,
         "restarts": g.restarts,
+        "proxies": g.proxies,
         "last_error": g.last_error,
     })
 }
@@ -99,6 +106,29 @@ pub fn host_args(controller: &str, token_command: &str) -> Vec<String> {
         "--token-command".into(),
         token_command.into(),
     ]
+}
+
+/// Build the argv passed to `zt`:
+/// - when `proxies` is empty: `zt tunnel host ...`
+/// - when `proxies` is non-empty: `zt tunnel proxy --bind 127.0.0.1 ... <service:port...>`
+///   which simultaneously hosts bindable services and exposes dialed peer services
+///   strictly on loopback (`127.0.0.1`) so macOS Local Network Privacy is never triggered.
+pub fn tunnel_args(cfg: &ZtConfig) -> Vec<String> {
+    if cfg.proxies.is_empty() {
+        return host_args(&cfg.controller, &cfg.token_command);
+    }
+    let mut args = vec![
+        "tunnel".into(),
+        "proxy".into(),
+        "--bind".into(),
+        "127.0.0.1".into(),
+        "--controller".into(),
+        cfg.controller.clone(),
+        "--token-command".into(),
+        cfg.token_command.clone(),
+    ];
+    args.extend(cfg.proxies.iter().cloned());
+    args
 }
 
 fn env_enabled(var: Option<&str>) -> Option<bool> {
@@ -182,6 +212,27 @@ fn resolve_token_command(
     None
 }
 
+fn parse_proxies(env_proxies: Option<&str>, cfg_proxies: Option<&[String]>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(raw) = env_proxies {
+        for item in raw.split([',', ' ', ';', '\n', '\t']) {
+            let s = item.trim();
+            if !s.is_empty() && s.contains(':') && !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    if let Some(list) = cfg_proxies {
+        for item in list {
+            let s = item.trim();
+            if !s.is_empty() && s.contains(':') && !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Resolve ZT fabric config from `hanzod.json` and environment variables.
 pub fn resolve_config(root_cfg: &Value) -> Option<ZtConfig> {
     let env_flag = std::env::var("HANZOD_ZT").ok();
@@ -189,6 +240,7 @@ pub fn resolve_config(root_cfg: &Value) -> Option<ZtConfig> {
     let env_bin = std::env::var("HANZO_ZT_BIN").ok();
     let env_zt_cmd = std::env::var("HANZOD_ZT_TOKEN_COMMAND").ok();
     let env_hanzo_cmd = std::env::var("HANZO_TOKEN_COMMAND").ok();
+    let env_proxies = std::env::var("HANZOD_ZT_PROXIES").ok();
     let home = dirs::home_dir();
     resolve_config_with(
         root_cfg,
@@ -197,6 +249,7 @@ pub fn resolve_config(root_cfg: &Value) -> Option<ZtConfig> {
         env_bin.as_deref(),
         env_zt_cmd.as_deref(),
         env_hanzo_cmd.as_deref(),
+        env_proxies.as_deref(),
         home.as_deref(),
     )
 }
@@ -208,6 +261,7 @@ fn resolve_config_with(
     env_bin: Option<&str>,
     env_zt_cmd: Option<&str>,
     env_hanzo_cmd: Option<&str>,
+    env_proxies: Option<&str>,
     home: Option<&Path>,
 ) -> Option<ZtConfig> {
     let section: ZtSection = root_cfg
@@ -234,11 +288,13 @@ fn resolve_config_with(
         .unwrap_or(DEFAULT_CONTROLLER)
         .trim_end_matches('/')
         .to_string();
+    let proxies = parse_proxies(env_proxies, section.proxies.as_deref());
 
     Some(ZtConfig {
         controller,
         bin,
         token_command,
+        proxies,
     })
 }
 
@@ -265,17 +321,20 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
     let stopped_bg = Arc::clone(&stopped);
     let wake_bg = Arc::clone(&wake);
 
+    let mode = if cfg.proxies.is_empty() { "host" } else { "proxy+host" };
     set_status(|s| {
         s.status = "starting".into();
+        s.mode = mode.into();
         s.controller = cfg.controller.clone();
         s.bin = cfg.bin.display().to_string();
         s.pid = None;
+        s.proxies = cfg.proxies.clone();
         s.last_error = None;
     });
 
     let task = tokio::spawn(async move {
         let mut backoff = FIRST_BACKOFF;
-        let args = host_args(&cfg.controller, &cfg.token_command);
+        let args = tunnel_args(&cfg);
 
         while !stopped_bg.load(Ordering::Relaxed) {
             let mut cmd = proc::bg_tokio_cmd(&cfg.bin);
@@ -395,7 +454,7 @@ mod tests {
             }
         });
         assert_eq!(
-            resolve_config_with(&disabled_cfg, None, None, None, None, None, Some(dir.path())),
+            resolve_config_with(&disabled_cfg, None, None, None, None, None, None, Some(dir.path())),
             None
         );
 
@@ -403,18 +462,35 @@ mod tests {
             "zt": {
                 "enabled": true,
                 "bin": fake_bin,
-                "token_command": "/bin/echo tok"
+                "token_command": "/bin/echo tok",
+                "proxies": ["chain-evo-0.hanzo:29640"]
             }
         });
         assert_eq!(
-            resolve_config_with(&enabled_cfg, Some("0"), None, None, None, None, Some(dir.path())),
+            resolve_config_with(&enabled_cfg, Some("0"), None, None, None, None, None, Some(dir.path())),
             None
         );
         let resolved =
-            resolve_config_with(&enabled_cfg, None, None, None, None, None, Some(dir.path()))
+            resolve_config_with(&enabled_cfg, None, None, None, None, None, Some("chain-dgx-0.hanzo:29650"), Some(dir.path()))
                 .expect("resolves when bin and token command exist");
         assert_eq!(resolved.controller, DEFAULT_CONTROLLER);
         assert_eq!(resolved.token_command, "/bin/echo tok");
+        assert_eq!(resolved.proxies, vec!["chain-dgx-0.hanzo:29650", "chain-evo-0.hanzo:29640"]);
+        assert_eq!(
+            tunnel_args(&resolved),
+            vec![
+                "tunnel",
+                "proxy",
+                "--bind",
+                "127.0.0.1",
+                "--controller",
+                DEFAULT_CONTROLLER,
+                "--token-command",
+                "/bin/echo tok",
+                "chain-dgx-0.hanzo:29650",
+                "chain-evo-0.hanzo:29640",
+            ]
+        );
     }
 
     #[test]
