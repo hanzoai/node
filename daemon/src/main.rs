@@ -58,6 +58,11 @@ mod routes;
 mod runtimes;
 mod sandbox_vm;
 mod service;
+mod si_at_home;
+#[allow(dead_code)]
+mod si_at_home_api;
+#[allow(dead_code)]
+mod si_at_home_zap;
 mod socket;
 mod storage;
 mod storage_admission;
@@ -426,6 +431,7 @@ async fn run() -> std::io::Result<()> {
     let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
     let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone(), engine.clone());
     let apps_sub = Arc::new(app_services::AppServices::new());
+    let si_at_home = Arc::new(si_at_home_api::SiAtHomeService::open_default(paths::data()));
 
     let subs: Vec<Arc<dyn table::Subsystem>> = vec![
         Arc::new(routes::Platform {
@@ -491,6 +497,7 @@ async fn run() -> std::io::Result<()> {
         engine.clone(),
         Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
         Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
+        si_at_home.clone(),
         Arc::new(chain::Chain {
             steward: steward.clone(),
             ledger: ledger.clone(),
@@ -535,6 +542,7 @@ async fn run() -> std::io::Result<()> {
         engine: engine.clone(),
         apps: apps_sub,
         events: events_bus.clone(),
+        si_at_home: Some(si_at_home),
     });
 
     let sock = socket::bind().await?;

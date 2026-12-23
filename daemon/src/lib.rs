@@ -48,6 +48,9 @@ mod research;
 mod routes;
 mod runtimes;
 mod sandbox_vm;
+pub mod si_at_home;
+pub mod si_at_home_api;
+pub mod si_at_home_zap;
 mod socket;
 mod storage;
 mod storage_admission;
@@ -200,6 +203,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 let sync_core =
                     sync::SyncCore::new(mesh_fabric.clone(), ledger.clone(), engine.clone());
                 let apps_sub = Arc::new(app_services::AppServices::new());
+                let si_at_home = Arc::new(si_at_home_api::SiAtHomeService::open_default(data.clone()));
                 let subs: Vec<Arc<dyn table::Subsystem>> = vec![
                     Arc::new(routes::Platform {
                         table: table_cell.clone(),
@@ -263,6 +267,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     engine.clone(),
                     Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
                     Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
+                    si_at_home.clone(),
                     Arc::new(chain::Chain { steward, ledger, embedded: None }),
                 ];
                 let table = Arc::new(table::Table::new(subs));
@@ -297,6 +302,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     engine: engine.clone(),
                     apps: apps_sub,
                     events: events_bus,
+                    si_at_home: Some(si_at_home),
                 });
 
                 if let Ok(sock) = socket::bind().await {
@@ -408,7 +414,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "apps": "dir+zip+mcp",
             "zap": true
         },
-        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/capacity", "/v1/node/worker", "/v1/node/worker/grants", "/v1/node/mine", "/v1/node/share-policy", "/v1/iam", "/v1/apps", "/v1/mcp", "/apps/{id}/", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/research/harnesses", "/v1/research/bench", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles"],
+        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/capacity", "/v1/node/worker", "/v1/node/worker/grants", "/v1/node/mine", "/v1/node/share-policy", "/v1/iam", "/v1/apps", "/v1/mcp", "/apps/{id}/", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/research/harnesses", "/v1/research/bench", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles", "/v1/si-at-home"],
     });
     match CString::new(payload.to_string()) {
         Ok(cs) => cs.into_raw(),
@@ -542,6 +548,9 @@ mod route_conformance_tests {
             engine.clone(),
             Arc::new(catalog::Catalog::new(engine, ledger.clone())),
             Arc::new(profiles::Profiles::new(tmp.path().join("profiles"))),
+            Arc::new(si_at_home_api::SiAtHomeService::open_default(
+                tmp.path().to_path_buf(),
+            )),
             Arc::new(chain::Chain { steward, ledger, embedded: None }),
         ];
 

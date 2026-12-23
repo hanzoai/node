@@ -68,6 +68,7 @@ fn build_daemon_with(apps: Arc<AppServices>) -> Daemon {
         engine: Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}")))),
         apps,
         events: crate::events::StateBus::detached(),
+        si_at_home: None,
     }
 }
 
