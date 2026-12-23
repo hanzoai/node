@@ -192,11 +192,15 @@ impl Daemon {
         let raw_path = req.path().to_string();
         if raw_path == "/healthz" || raw_path == "/health" {
             let b = crate::brand::current();
+            let (engine_mode, engine_port) = self.engine.health_engine_summary().await;
             let mut body = serde_json::json!({
                 "ok": true,
                 "brand": b.id(),
                 "service": b.daemon_name(),
+                "impl_lang": "rust",
                 "version": env!("CARGO_PKG_VERSION"),
+                "engine_mode": engine_mode,
+                "engine_port": engine_port,
             });
             if let Some(emb) = crate::chain::active_embedded() {
                 body["chain"] = emb.status_json();

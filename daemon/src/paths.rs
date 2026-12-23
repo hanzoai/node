@@ -69,6 +69,40 @@ pub fn share_policy() -> PathBuf {
 /// Loopback HTTP view of the same routes, for callers that cannot speak ZAP.
 pub const HTTP_ADDR: &str = "127.0.0.1:3690";
 
+/// Resolve the daemon's HTTP bind address, supporting multi-node port overrides
+/// (`HANZOD_HTTP_ADDR` / `NODE_HTTP_ADDR`, `HANZOD_PORT` / `NODE_PORT`, or `http_addr` in config).
+pub fn resolve_http_addr_from(
+    env_addr: Option<&str>,
+    env_port: Option<&str>,
+    cfg_addr: Option<&str>,
+) -> String {
+    if let Some(addr) = env_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        return addr.to_string();
+    }
+    if let Some(port) = env_port
+        .map(str::trim)
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+    {
+        return format!("127.0.0.1:{port}");
+    }
+    if let Some(addr) = cfg_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        return addr.to_string();
+    }
+    HTTP_ADDR.to_string()
+}
+
+pub fn resolve_http_addr(cfg: &serde_json::Value) -> String {
+    let env_addr = std::env::var("HANZOD_HTTP_ADDR")
+        .ok()
+        .or_else(|| std::env::var("NODE_HTTP_ADDR").ok());
+    let env_port = std::env::var("HANZOD_PORT")
+        .ok()
+        .or_else(|| std::env::var("NODE_PORT").ok());
+    let cfg_addr = cfg.get("http_addr").and_then(|v| v.as_str());
+    resolve_http_addr_from(env_addr.as_deref(), env_port.as_deref(), cfg_addr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +127,18 @@ mod tests {
         assert!(bin().ends_with(PathBuf::from(".hanzo").join("bin")));
         assert!(!share_policy().as_os_str().is_empty());
         assert_eq!(HTTP_ADDR, "127.0.0.1:3690");
+        assert_eq!(resolve_http_addr_from(None, None, None), "127.0.0.1:3690");
+        assert_eq!(
+            resolve_http_addr_from(None, Some("3691"), Some("127.0.0.1:3699")),
+            "127.0.0.1:3691"
+        );
+        assert_eq!(
+            resolve_http_addr_from(Some("127.0.0.1:3692"), Some("3691"), None),
+            "127.0.0.1:3692"
+        );
+        assert_eq!(
+            resolve_http_addr_from(None, None, Some("127.0.0.1:3695")),
+            "127.0.0.1:3695"
+        );
     }
 }
