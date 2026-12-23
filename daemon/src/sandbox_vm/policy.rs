@@ -385,6 +385,7 @@ pub fn build_sandbox_args(
         }
     } else if plan.allow_net {
         args.push("--allow-net".to_string());
+        args.push("--public-only".to_string());
         for host in &plan.allow_hosts {
             args.push(format!("--allow-host={host}"));
         }
