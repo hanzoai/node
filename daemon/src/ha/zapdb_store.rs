@@ -538,7 +538,41 @@ impl ZapdbWal {
         Ok(())
     }
 
+    /// Read the durable payload value for a compacted floor key directly from `zapdb.floor`.
+    pub fn read_floor_value(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let guard = self.inner.read().unwrap();
+        let inner = guard
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
+        match inner.floor.get(key.as_bytes()).map_err(zapdb_err)? {
+            Some(raw) => {
+                let rec = decode_entry_bytes(raw.as_ref())?;
+                Ok(rec.value)
+            }
+            None => Ok(None),
+        }
+    }
+
     pub fn replay(&self) -> io::Result<(SnapshotData, ReplayStats)> {
+        let (snap, stats, _) = self.replay_inner(0)?;
+        Ok((snap, stats))
+    }
+
+    /// Replay for `MvccStore` startup/recovery: drops in-memory `value` payloads for
+    /// non-deleted floor entries with `value.len() >= offload_min_bytes` (when > 0) so
+    /// cold compacted keys (e.g. hundreds of thousands of ClickHouse Keeper znodes) do
+    /// not materialize uncompressed in RAM; their keys are returned in `offloaded`.
+    pub fn replay_index(
+        &self,
+        offload_min_bytes: usize,
+    ) -> io::Result<(SnapshotData, ReplayStats, HashSet<String>)> {
+        self.replay_inner(offload_min_bytes)
+    }
+
+    fn replay_inner(
+        &self,
+        offload_min_bytes: usize,
+    ) -> io::Result<(SnapshotData, ReplayStats, HashSet<String>)> {
         let guard = self.inner.read().unwrap();
         let inner = guard
             .as_ref()
@@ -550,9 +584,20 @@ impl ZapdbWal {
         let mut last_entry_term = read_u64_be(&inner.meta, META_LAST_ENTRY_TERM)?.unwrap_or(0);
 
         let mut floor_entries = Vec::new();
+        let mut offloaded = HashSet::new();
         for item in inner.floor.iter() {
             let val = item.value().map_err(zapdb_err)?;
-            let rec = decode_entry_bytes(val.as_ref())?;
+            let mut rec = decode_entry_bytes(val.as_ref())?;
+            if offload_min_bytes > 0
+                && !rec.deleted
+                && rec
+                    .value
+                    .as_ref()
+                    .is_some_and(|v| v.len() >= offload_min_bytes)
+            {
+                offloaded.insert(rec.key.clone());
+                rec.value = None;
+            }
             floor_entries.push(rec);
         }
 
@@ -586,6 +631,7 @@ impl ZapdbWal {
                 log_entries,
             },
             stats,
+            offloaded,
         ))
     }
 

@@ -9,12 +9,23 @@ use crate::ha::hardstate::{self, Fault, MAX_TERM};
 use crate::ha::wal::ReplayStats;
 use crate::ha::zap::{SnapshotData, SyncResp, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY};
 use crate::ha::zapdb_store::ZapdbWal;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use tokio::sync::watch;
+
+/// Minimum payload size (bytes) for offloading compacted floor values out of RAM
+/// onto `zapdb.floor` (`HANZO_HA_FLOOR_OFFLOAD_MIN_BYTES`, 0 disables offloading).
+const DEFAULT_FLOOR_OFFLOAD_MIN_BYTES: usize = 64;
+
+fn floor_offload_min_bytes() -> usize {
+    std::env::var("HANZO_HA_FLOOR_OFFLOAD_MIN_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_FLOOR_OFFLOAD_MIN_BYTES)
+}
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -22,6 +33,9 @@ pub struct Entry {
     pub revision: i64,
     pub key: String,
     pub value: Option<Vec<u8>>,
+    /// True when this compacted floor entry's value payload lives durably in `zapdb.floor`
+    /// rather than inline in `self.value`.
+    pub value_on_disk: bool,
     pub create_revision: i64,
     pub version: i64,
     pub lease: i64,
@@ -31,13 +45,21 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn to_key_value(&self, keys_only: bool) -> KeyValue {
+    pub fn resolve_value(&self, wal: &ZapdbWal) -> Option<Vec<u8>> {
+        if self.value_on_disk {
+            wal.read_floor_value(&self.key).ok().flatten()
+        } else {
+            self.value.clone()
+        }
+    }
+
+    pub fn to_key_value_with(&self, wal: &ZapdbWal, keys_only: bool) -> KeyValue {
         KeyValue {
             key: self.key.clone(),
             value: if keys_only {
                 Vec::new()
             } else {
-                self.value.clone().unwrap_or_default()
+                self.resolve_value(wal).unwrap_or_default()
             },
             create_revision: self.create_revision,
             mod_revision: self.revision,
@@ -62,12 +84,37 @@ impl Entry {
         }
     }
 
+    pub fn to_wal_record_with(&self, wal: &ZapdbWal) -> WalRecord {
+        WalRecord {
+            rec_type: MSG_LOG_ENTRY,
+            term: self.term,
+            revision: self.revision,
+            create_revision: self.create_revision,
+            version: self.version,
+            lease: self.lease,
+            created: self.created,
+            deleted: self.deleted,
+            key: self.key.clone(),
+            value: self.resolve_value(wal),
+            compact_revision: 0,
+        }
+    }
+
     fn from_record(rec: &WalRecord, prev: Option<Weak<Entry>>) -> Arc<Self> {
+        Self::from_record_offloaded(rec, prev, false)
+    }
+
+    fn from_record_offloaded(
+        rec: &WalRecord,
+        prev: Option<Weak<Entry>>,
+        value_on_disk: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             term: rec.term,
             revision: rec.revision,
             key: rec.key.clone(),
-            value: rec.value.clone(),
+            value: if value_on_disk { None } else { rec.value.clone() },
+            value_on_disk,
             create_revision: rec.create_revision,
             version: rec.version,
             lease: rec.lease,
@@ -143,7 +190,7 @@ pub struct MvccStore {
 impl MvccStore {
     pub fn open(dir: &Path, sync_writes: bool) -> io::Result<Arc<Self>> {
         let wal = ZapdbWal::open(dir, sync_writes)?;
-        let (snap, replay_stats) = wal.replay()?;
+        let (snap, replay_stats, offloaded) = wal.replay_index(floor_offload_min_bytes())?;
         // A key the log database cannot store would stop the member at the
         // next compaction, and every member holds the same log. It is refused
         // here, with the revision, so nothing is lost silently.
@@ -162,7 +209,7 @@ impl MvccStore {
                 ),
             ));
         }
-        let loaded = Loaded::from(&snap);
+        let loaded = Loaded::from(&snap, Some(&offloaded));
         let (notify_tx, _) = watch::channel(loaded.cur_rev);
 
         Ok(Arc::new(Self {
@@ -262,8 +309,8 @@ impl MvccStore {
         hardstate::room(&self.dir)?;
         let _cguard = self.commit_lock()?;
         self.wal.reopen()?;
-        let (snap, _) = self.wal.replay()?;
-        let loaded = Loaded::from(&snap);
+        let (snap, _, offloaded) = self.wal.replay_index(floor_offload_min_bytes())?;
+        let loaded = Loaded::from(&snap, Some(&offloaded));
         let mut inner = self.inner.write().unwrap();
         let held_rev = self.current_revision.load(Ordering::Acquire);
         let held_term = self.last_entry_term.load(Ordering::Acquire);
@@ -386,7 +433,7 @@ impl MvccStore {
                 None,
                 cur_rev,
                 prev_term,
-                Some(latest.to_key_value(false)),
+                Some(latest.to_key_value_with(&self.wal, false)),
                 false,
             );
         }
@@ -435,7 +482,7 @@ impl MvccStore {
                 None,
                 cur_rev,
                 prev_term,
-                Some(latest.to_key_value(false)),
+                Some(latest.to_key_value_with(&self.wal, false)),
                 false,
             );
         }
@@ -457,7 +504,7 @@ impl MvccStore {
             Some(rec),
             cur_rev,
             prev_term,
-            Some(latest.to_key_value(false)),
+            Some(latest.to_key_value_with(&self.wal, false)),
             true,
         )
     }
@@ -509,7 +556,7 @@ impl MvccStore {
                         version: e.version,
                         lease: e.lease,
                         deleted: e.deleted,
-                        value: e.value.clone(),
+                        value: e.resolve_value(&self.wal),
                     })
                 })
                 .clone()
@@ -979,6 +1026,32 @@ impl MvccStore {
                     self.log_failed(&e);
                     BackendError::OutcomeUnknown(format!("quasar zapdb compact_prune: {e}"))
                 })?;
+            let min_bytes = floor_offload_min_bytes();
+            if min_bytes > 0 && !promoted_floor.is_empty() {
+                let mut inner = self.inner.write().unwrap();
+                for rec in &promoted_floor {
+                    if rec.deleted
+                        || !rec
+                            .value
+                            .as_ref()
+                            .is_some_and(|v| v.len() >= min_bytes)
+                    {
+                        continue;
+                    }
+                    if let Some(hist) = inner.keys.get_mut(&rec.key) {
+                        // Only replace hist[0] when it has no successor pointing a Weak<Entry> at it.
+                        if hist.len() == 1
+                            && hist[0].revision == rec.revision
+                            && !hist[0].value_on_disk
+                        {
+                            let mut off = (*hist[0]).clone();
+                            off.value = None;
+                            off.value_on_disk = true;
+                            hist[0] = Arc::new(off);
+                        }
+                    }
+                }
+            }
         }
         drop(_cguard);
 
@@ -1046,7 +1119,7 @@ impl MvccStore {
             let mut crev = 0i64;
             let mut rev = 0i64;
             let mut last_term = 0u64;
-            load_snapshot_into(&mut inner, &mut term, &mut crev, &mut rev, &mut last_term, snap);
+            load_snapshot_into(&mut inner, &mut term, &mut crev, &mut rev, &mut last_term, snap, None, floor_offload_min_bytes());
             self.set_term(term);
             self.compact_revision.store(crev, Ordering::Release);
             self.current_revision.store(rev, Ordering::Release);
@@ -1087,7 +1160,7 @@ impl MvccStore {
                 for e in hist {
                     if e.revision < log_start_rev {
                         if !e.deleted {
-                            floor_entries.push(e.to_wal_record());
+                            floor_entries.push(e.to_wal_record_with(&self.wal));
                         }
                     } else {
                         break;
@@ -1095,7 +1168,7 @@ impl MvccStore {
                 }
             }
         }
-        let log_entries = inner.log.iter().map(|e| e.to_wal_record()).collect();
+        let log_entries = inner.log.iter().map(|e| e.to_wal_record_with(&self.wal)).collect();
         SnapshotData {
             term: self.term.load(Ordering::Acquire),
             compact_revision: compact_rev,
@@ -1126,7 +1199,7 @@ impl MvccStore {
             let Some(held) = held else {
                 return true;
             };
-            let held = held.to_wal_record();
+            let held = held.to_wal_record_with(&self.wal);
             if held.revision != rec.revision
                 || held.term != rec.term
                 || held.key != rec.key
@@ -1217,7 +1290,7 @@ impl MvccStore {
         } else {
             latest_in(&inner, key)
         };
-        let kv = entry.filter(|e| !e.deleted).map(|e| e.to_key_value(keys_only));
+        let kv = entry.filter(|e| !e.deleted).map(|e| e.to_key_value_with(&self.wal, keys_only));
         Ok((rev, kv))
     }
 
@@ -1257,7 +1330,7 @@ impl MvccStore {
             };
             if let Some(e) = e {
                 if !e.deleted {
-                    kvs.push(e.to_key_value(keys_only));
+                    kvs.push(e.to_key_value_with(&self.wal, keys_only));
                 }
             }
             if limit > 0 && kvs.len() as i64 >= limit {
@@ -1294,8 +1367,8 @@ impl MvccStore {
             batch.events.push(Event {
                 create: e.created,
                 delete: e.deleted,
-                kv: e.to_key_value(false),
-                prev_kv: e.prev.as_ref().and_then(|w| w.upgrade()).map(|p| p.to_key_value(false)),
+                kv: e.to_key_value_with(&self.wal, false),
+                prev_kv: e.prev.as_ref().and_then(|w| w.upgrade()).map(|p| p.to_key_value_with(&self.wal, false)),
             });
             batch.current_rev = e.revision;
         }
@@ -1346,7 +1419,7 @@ struct Loaded {
 }
 
 impl Loaded {
-    fn from(snap: &SnapshotData) -> Self {
+    fn from(snap: &SnapshotData, pre_offloaded: Option<&HashSet<String>>) -> Self {
         let mut inner = StoreInner {
             log: Vec::new(),
             keys: BTreeMap::new(),
@@ -1367,6 +1440,8 @@ impl Loaded {
                 &mut cur_rev,
                 &mut last_entry_term,
                 snap,
+                pre_offloaded,
+                floor_offload_min_bytes(),
             );
         }
         // A term above the ceiling is not one any member held: it is not carried
@@ -1398,6 +1473,8 @@ fn load_snapshot_into(
     cur_rev: &mut i64,
     last_entry_term: &mut u64,
     snap: &SnapshotData,
+    pre_offloaded: Option<&HashSet<String>>,
+    offload_min_bytes: usize,
 ) {
     inner.keys.clear();
     inner.log.clear();
@@ -1411,7 +1488,18 @@ fn load_snapshot_into(
     for rec in &snap.floor_entries {
         let hist = inner.keys.entry(rec.key.clone()).or_default();
         let prev = hist.last().map(Arc::downgrade);
-        let e = Entry::from_record(rec, prev);
+        let on_disk = match pre_offloaded {
+            Some(set) => set.contains(&rec.key),
+            None => {
+                offload_min_bytes > 0
+                    && !rec.deleted
+                    && rec
+                        .value
+                        .as_ref()
+                        .is_some_and(|v| v.len() >= offload_min_bytes)
+            }
+        };
+        let e = Entry::from_record_offloaded(rec, prev, on_disk);
         hist.push(e);
     }
 
@@ -1462,7 +1550,10 @@ fn apply_compact_into(
         // are pruned on disk.
         if k.starts_with(LEDGER_BLOCKS_PREFIX) {
             if let Some(latest_live) = hist.iter().rev().find(|e| !e.deleted) {
-                if latest_live.revision < revision && latest_live.revision >= old_compact_rev {
+                if !latest_live.value_on_disk
+                    && latest_live.revision < revision
+                    && latest_live.revision >= old_compact_rev
+                {
                     promoted_floor.push(latest_live.to_wal_record());
                 }
             }
@@ -1499,7 +1590,7 @@ fn apply_compact_into(
             let first = &hist[0];
             if first.revision < revision {
                 if !first.deleted {
-                    if start > 0 || first.revision >= old_compact_rev {
+                    if !first.value_on_disk && (start > 0 || first.revision >= old_compact_rev) {
                         promoted_floor.push(first.to_wal_record());
                     }
                 } else if !k.starts_with(LEDGER_IMMUTABLE_PREFIX) {
@@ -1923,5 +2014,139 @@ mod fault_tests {
         assert_eq!(after.log_entries.len(), 2);
         wal.append_records(&[entry(1, 3, "/c", "3")], 1, 3, 1)
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod floor_offload_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn compacted_floor_values_offload_to_disk_and_resolve_every_read_path() {
+        let dir = TempDir::new().unwrap();
+        let big_v1 = vec![b'A'; 4096];
+        let big_v2 = vec![b'B'; 4096];
+        let small_v = b"tiny".to_vec();
+
+        {
+            let store = MvccStore::open(dir.path(), false).unwrap();
+            let (rec1, _, _) = store
+                .prepare_create(1, "/lp0400/znodes/datastore/tables/big", big_v1.clone(), 0)
+                .unwrap();
+            let r1 = rec1.revision;
+            store.commit_records(&[rec1]).unwrap();
+
+            let (rec2, _, _) = store
+                .prepare_create(1, "/hanzo/ha/small", small_v.clone(), 0)
+                .unwrap();
+            store.commit_records(&[rec2]).unwrap();
+
+            let (rec3, _, _) = store
+                .prepare_create(1, "/hanzo/ha/bump", b"x".to_vec(), 0)
+                .unwrap();
+            let r3 = rec3.revision;
+            store.commit_records(&[rec3]).unwrap();
+
+            let (crec, _, _) = store.prepare_compact(1, r3).unwrap();
+            store.commit_records(&[crec]).unwrap();
+
+            {
+                let inner = store.inner.read().unwrap();
+                let big_entry = inner
+                    .keys
+                    .get("/lp0400/znodes/datastore/tables/big")
+                    .unwrap()
+                    .last()
+                    .unwrap();
+                assert!(
+                    big_entry.value_on_disk,
+                    "4KiB compacted floor value must be offloaded to disk"
+                );
+                assert!(
+                    big_entry.value.is_none(),
+                    "offloaded floor entry must hold no RAM Vec"
+                );
+
+                let small_entry = inner.keys.get("/hanzo/ha/small").unwrap().last().unwrap();
+                assert!(
+                    !small_entry.value_on_disk,
+                    "tiny 4-byte value should remain inline"
+                );
+            }
+
+            let (_, got) = store
+                .get("/lp0400/znodes/datastore/tables/big", 0, false)
+                .unwrap();
+            assert_eq!(got.unwrap().value, big_v1);
+            let (_, listed) = store
+                .list("/lp0400/znodes/", "/lp0400/znodes0", 0, 0, false)
+                .unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].value, big_v1);
+
+            let sync = store.sync_payload(0, true);
+            let snap = sync.snapshot.expect("forced snapshot");
+            let snap_big = snap
+                .floor_entries
+                .iter()
+                .find(|r| r.key == "/lp0400/znodes/datastore/tables/big")
+                .unwrap();
+            assert_eq!(snap_big.value.as_deref(), Some(big_v1.as_slice()));
+
+            let (upd_opt, _, _, _, ok) = store.prepare_update(
+                1,
+                "/lp0400/znodes/datastore/tables/big",
+                big_v2.clone(),
+                r1,
+                0,
+            );
+            assert!(ok);
+            let upd = upd_opt.unwrap();
+            let r_upd = upd.revision;
+            store.commit_records(&[upd]).unwrap();
+
+            let (batch, _) = store.after(r_upd - 1).unwrap();
+            assert_eq!(batch.events.len(), 1);
+            assert_eq!(batch.events[0].kv.value, big_v2);
+            assert_eq!(batch.events[0].prev_kv.as_ref().unwrap().value, big_v1);
+
+            let (_, hist_got) = store
+                .get("/lp0400/znodes/datastore/tables/big", r3, false)
+                .unwrap();
+            assert_eq!(hist_got.unwrap().value, big_v1);
+
+            let (rec4, _, _) = store
+                .prepare_create(1, "/hanzo/ha/bump2", b"y".to_vec(), 0)
+                .unwrap();
+            let r4 = rec4.revision;
+            store.commit_records(&[rec4]).unwrap();
+            let (crec2, _, _) = store.prepare_compact(1, r4).unwrap();
+            store.commit_records(&[crec2]).unwrap();
+            store.close().unwrap();
+        }
+
+        let reopened = MvccStore::open(dir.path(), false).unwrap();
+        {
+            let inner = reopened.inner.read().unwrap();
+            let big_entry = inner
+                .keys
+                .get("/lp0400/znodes/datastore/tables/big")
+                .unwrap()
+                .last()
+                .unwrap();
+            assert!(
+                big_entry.value_on_disk,
+                "reopened floor value must be offloaded"
+            );
+            assert!(
+                big_entry.value.is_none(),
+                "reopened offloaded floor entry must not allocate Vec"
+            );
+        }
+        let (_, got2) = reopened
+            .get("/lp0400/znodes/datastore/tables/big", 0, false)
+            .unwrap();
+        assert_eq!(got2.unwrap().value, big_v2);
     }
 }
