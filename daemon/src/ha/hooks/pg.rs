@@ -220,6 +220,13 @@ pub(crate) fn quote_lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// A standby's position is the WAL it has received and flushed, not what it has replayed: a synchronous commit is
+/// acknowledged once the standby has the WAL, and replay may trail it.
+const POSITION: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
+     THEN greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
+     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+     current_setting('is_superuser')";
+
 impl<S: Sql> Backend for PgBackend<S> {
     fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
         Box::pin(async move {
@@ -227,12 +234,7 @@ impl<S: Sql> Backend for PgBackend<S> {
             // segment name leads with it, in hex. A checkpoint's timeline lags on a standby.
             let r = self
                 .sql
-                .rows(
-                    "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
-                     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
-                     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
-                     current_setting('is_superuser')",
-                )
+                .rows(POSITION)
                 .await?;
             let row = r.first().filter(|r| r.len() == 4).ok_or_else(|| HookError::Engine("no position row".into()))?;
             unprivileged(row.get(3).map(String::as_str))?;
@@ -572,6 +574,12 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_standby_reports_the_wal_it_has_received_when_that_is_ahead_of_what_it_has_replayed() {
+        assert!(POSITION.contains("greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())"));
+        assert!(POSITION.starts_with("SELECT pg_is_in_recovery()::text,") && POSITION.ends_with("current_setting('is_superuser')"));
+    }
+
+    #[test]
     fn the_hook_reads_the_data_directory_through_one_function_and_holds_no_grant_on_pg_read_file() {
         assert_eq!(BACKUP_TIMELINE, "SELECT hanzo_ha.backup_label_timeline(), current_setting('is_superuser')");
         assert!(!BACKUP_TIMELINE.contains("pg_read_file"));
@@ -711,7 +719,7 @@ pub(crate) mod tests {
             holder: "evo".into(),
             key: "/hanzo/ha/pg/writer".into(),
             follow: Some("10.0.0.57:5432".into()),
-            ttl_ms: Some(30_000),
+            until_ms: crate::ha::hooks::boot_ms() + 30_000,
         }
     }
 
@@ -1199,7 +1207,7 @@ pub(crate) mod tests {
             holder: "evo".into(),
             key: "/hanzo/ha/pg/writer".into(),
             follow: None,
-            ttl_ms: Some(30_000),
+            until_ms: crate::ha::hooks::boot_ms() + 30_000,
         };
         b.make_writable(&c).await.unwrap();
         let log = f.0.lock().unwrap().log.clone();

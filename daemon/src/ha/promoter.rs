@@ -15,8 +15,9 @@
 //!   is below the engine's persisted fenced epoch.
 //! - `POST /demote`    -> make the engine refuse writes at `epoch` and return
 //!   only once it does.
-//! - `POST /keepalive` -> `ttl_ms` more of writable life at `epoch`; an engine
-//!   that has not heard one for that long fences itself, so a primary cut off
+//! - `POST /keepalive` -> writable at `epoch` until `until_ms` on the host's boot
+//!   clock (promote carries one too, and a passed deadline opens nothing); an engine
+//!   that has not heard one by then fences itself, so a primary cut off
 //!   from the quorum cannot outlive the lease it was granted.
 //!
 //! Every call is idempotent and carries `{service, epoch, holder, key}`. The
@@ -65,6 +66,8 @@ pub struct Position {
 pub enum HookError {
     /// The engine holds a higher fenced epoch than the call carries.
     Stale,
+    /// The deadline the call carried had passed when the hook read it: nothing was opened.
+    Late,
     Failed(String),
 }
 
@@ -72,6 +75,7 @@ impl std::fmt::Display for HookError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Stale => write!(f, "engine fenced at a higher epoch"),
+            Self::Late => write!(f, "the deadline had passed"),
             Self::Failed(m) => write!(f, "{m}"),
         }
     }
@@ -86,7 +90,7 @@ struct Call<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     follow: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    ttl_ms: Option<u64>,
+    until_ms: Option<u64>,
 }
 
 /// A loopback hook is the only kind there is: a hook that names another host
@@ -131,6 +135,7 @@ impl Hook {
             match res {
                 Ok(r) => r.into_string().map_err(|e| HookError::Failed(e.to_string())),
                 Err(ureq::Error::Status(409, _)) => Err(HookError::Stale),
+                Err(ureq::Error::Status(408, _)) => Err(HookError::Late),
                 Err(ureq::Error::Status(c, _)) => Err(HookError::Failed(format!("hook {path} answered {c}"))),
                 Err(e) => Err(HookError::Failed(format!("hook {path}: {e}"))),
             }
@@ -152,16 +157,18 @@ impl Hook {
         holder: &str,
         key: &str,
         follow: Option<&str>,
-        ttl_ms: Option<u64>,
+        until_ms: Option<u64>,
         timeout: Duration,
     ) -> Result<(), HookError> {
-        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms })
+        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, until_ms })
             .map_err(|e| HookError::Failed(e.to_string()))?;
         self.request("POST", path, Some(body), timeout).await.map(|_| ())
     }
 
-    pub async fn promote(&self, service: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
-        self.call("/promote", service, epoch, holder, key, None, None, HOOK_TRANSITION_TIMEOUT).await
+    /// `until_ms`: the boot-clock time (`hooks::boot_ms`) the engine must be read-only again by, read before
+    /// the store write that earned the time.
+    pub async fn promote(&self, service: &str, epoch: u64, holder: &str, key: &str, until_ms: u64) -> Result<(), HookError> {
+        self.call("/promote", service, epoch, holder, key, None, Some(until_ms), HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn demote(
@@ -181,19 +188,9 @@ impl Hook {
         epoch: u64,
         holder: &str,
         key: &str,
-        ttl: Duration,
+        until_ms: u64,
     ) -> Result<(), HookError> {
-        self.call(
-            "/keepalive",
-            service,
-            epoch,
-            holder,
-            key,
-            None,
-            Some(ttl.as_millis() as u64),
-            HOOK_TIMEOUT,
-        )
-        .await
+        self.call("/keepalive", service, epoch, holder, key, None, Some(until_ms), HOOK_TIMEOUT).await
     }
 }
 
@@ -275,8 +272,12 @@ pub fn eligible(
     if let Some(why) = unacknowledged(mine, lease_epoch) {
         return Err(format!("local engine {why}"));
     }
+    // The lapsed holder needs no fresh record when its last one says it was the primary at this epoch: what it
+    // held beyond its standbys it never acknowledged. Any other holder, a standby or one that never opened, may
+    // hold what a standby acknowledged, and is counted like the rest.
+    let held = records.iter().any(|(r, _)| r.node == holder && r.role == "primary" && r.fenced_epoch == lease_epoch);
     for m in members {
-        if m == holder || m == me {
+        if m == me || (m == holder && held) {
             continue;
         }
         match fresh(m) {
@@ -328,8 +329,20 @@ mod tests {
         )
     }
     const LEASE_EPOCH: u64 = 5;
+    /// The lapsed holder as it is when it is down: its last record says it was the primary at the lease's epoch,
+    /// and is not fresh.
+    fn holder_down() -> (PositionRecord, bool) {
+        let mut r = rec("a", 0, true);
+        r.0.role = "primary".into();
+        r.1 = false;
+        r
+    }
     fn ok(me: &str, recs: &[(PositionRecord, bool)]) -> Result<(), String> {
-        eligible(me, "a", LEASE_EPOCH, &members(), recs)
+        let mut recs = recs.to_vec();
+        if !recs.iter().any(|(r, _)| r.node == "a") {
+            recs.push(holder_down());
+        }
+        eligible(me, "a", LEASE_EPOCH, &members(), &recs)
     }
     fn members() -> Vec<String> {
         ["a", "b", "c"].iter().map(|s| s.to_string()).collect()
@@ -379,6 +392,31 @@ mod tests {
         assert!(ok("b", &recs).is_ok());
         let recs = vec![rec("a", 11, true), rec("b", 10, true), rec("c", 10, true)];
         assert!(ok("b", &recs).is_err());
+    }
+
+    #[test]
+    fn a_holder_that_was_not_the_primary_at_the_lease_epoch_must_be_fresh() {
+        let members = members();
+        let others = [rec("b", 10, true), rec("c", 10, true)];
+        let with = |holder: Option<(PositionRecord, bool)>| {
+            let mut recs = others.to_vec();
+            recs.extend(holder);
+            eligible("b", "a", LEASE_EPOCH, &members, &recs)
+        };
+        assert!(with(Some(holder_down())).is_ok(), "the primary at the epoch needs no fresh record");
+        let why = with(None).unwrap_err();
+        assert!(why.contains("no fresh position of member a"), "a holder that never published: {why}");
+        // A standby that held the lease and never opened may hold what a standby acknowledged.
+        let mut standby = holder_down();
+        standby.0.role = "replica".into();
+        assert!(with(Some(standby.clone())).is_err(), "a stale standby");
+        standby.1 = true;
+        standby.0.position = 20;
+        assert!(with(Some(standby)).is_err(), "and a fresh one that is further on blocks");
+        // A primary fenced below the lease epoch never confirmed the lease it holds.
+        let mut below = holder_down();
+        below.0.fenced_epoch = LEASE_EPOCH - 1;
+        assert!(with(Some(below)).is_err(), "a primary below the lease epoch");
     }
 
     #[test]

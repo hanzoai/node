@@ -59,6 +59,8 @@ pub enum HookError {
     Engine(String),
     /// The operation does not apply to the engine in its current state.
     Unsupported(String),
+    /// The deadline the call names has passed: nothing is opened on it.
+    Late(String),
 }
 
 impl HookError {
@@ -67,11 +69,12 @@ impl HookError {
             HookError::Stale(_) => 409,
             HookError::Engine(_) => 502,
             HookError::Unsupported(_) => 501,
+            HookError::Late(_) => 408,
         }
     }
     pub fn message(&self) -> &str {
         match self {
-            HookError::Stale(m) | HookError::Engine(m) | HookError::Unsupported(m) => m,
+            HookError::Stale(m) | HookError::Engine(m) | HookError::Unsupported(m) | HookError::Late(m) => m,
         }
     }
 }
@@ -88,13 +91,24 @@ pub struct Call {
     /// `host:port` of the new writer, for a demoted engine that should follow it.
     #[serde(default)]
     pub follow: Option<String>,
-    /// How long the engine may stay writable without another keepalive.
+    /// When the engine must be read-only again unless another keepalive moves it, in milliseconds on this host's
+    /// boot clock (`boot_ms`), read before the store write that earned the time. A promote or keepalive whose
+    /// deadline has passed, or that names none, opens nothing.
     #[serde(default)]
-    pub ttl_ms: Option<u64>,
+    pub until_ms: u64,
 }
 
-/// Writable-for-this-long after a promote that names no ttl.
-pub const DEFAULT_TTL_MS: u64 = 30_000;
+/// Milliseconds on this host's boot clock: it keeps counting through suspend and is not set by NTP, so a deadline
+/// read in one process on this host means the same in another.
+pub fn boot_ms() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid timespec and CLOCK_BOOTTIME is a clock every Linux kernel here has.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64).saturating_mul(1000).saturating_add(ts.tv_nsec as u64 / 1_000_000)
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Position {
@@ -152,12 +166,38 @@ impl<B: Backend> Hook<B> {
         Ok(())
     }
 
-    fn arm(&self, ttl_ms: Option<u64>) {
-        let ttl = Duration::from_millis(ttl_ms.unwrap_or(DEFAULT_TTL_MS).max(1));
-        *self.until.lock().unwrap() = Some(Instant::now() + ttl);
+    /// The instant a call's deadline falls at, or an error when it has passed.
+    fn deadline(call: &Call) -> Result<Instant, HookError> {
+        let left = call.until_ms.saturating_sub(boot_ms());
+        if left == 0 {
+            return Err(HookError::Late(format!("the deadline {} has passed (boot clock {})", call.until_ms, boot_ms())));
+        }
+        Ok(Instant::now() + Duration::from_millis(left))
     }
 
-    /// The dead-man switch: fence once the last keepalive's ttl has lapsed.
+    fn arm(&self, until: Instant) {
+        *self.until.lock().unwrap() = Some(until);
+    }
+
+    /// Reads the engine back to read-only after a failed step that may have opened it. Only a fence that
+    /// succeeded disarms the dead-man: when it fails the deadline stands and the watchdog tries again.
+    async fn refence(&self) {
+        if self.backend.fence_writes().await.is_ok() {
+            *self.until.lock().unwrap() = None;
+        }
+    }
+
+    /// An open that ran past its deadline is read back to read-only before the call returns: the watchdog cannot
+    /// act while a call holds the gate.
+    async fn not_past(&self, until: Instant) -> Result<(), HookError> {
+        if Instant::now() < until {
+            return Ok(());
+        }
+        self.refence().await;
+        Err(HookError::Late("the deadline passed while the engine was opening".into()))
+    }
+
+    /// The dead-man switch: fence once the armed deadline has passed.
     pub async fn watchdog(&self) -> Result<bool, HookError> {
         let lapsed = matches!(*self.until.lock().unwrap(), Some(t) if Instant::now() >= t);
         if !lapsed {
@@ -177,6 +217,7 @@ impl<B: Backend> Hook<B> {
     /// epoch may; a lapsed engine reopens here, and any other epoch needs a promote.
     pub async fn keepalive(&self, call: &Call) -> Result<Position, HookError> {
         let _g = self.gate.lock().await;
+        let until = Self::deadline(call)?;
         let rec = self.read_fence()?;
         if call.epoch < rec.epoch {
             return Err(HookError::Stale(format!("epoch {} is below fenced epoch {}", call.epoch, rec.epoch)));
@@ -188,10 +229,15 @@ impl<B: Backend> Hook<B> {
             )));
         }
         let was_open = self.until.lock().unwrap().is_some();
+        // The dead-man is armed before anything is opened: an error part-way through leaves the engine on a timer.
+        self.arm(until);
         if !was_open {
-            self.backend.make_writable(call).await?;
+            if let Err(e) = self.backend.make_writable(call).await {
+                self.refence().await;
+                return Err(e);
+            }
+            self.not_past(until).await?;
         }
-        self.arm(call.ttl_ms);
         drop(_g);
         self.position().await
     }
@@ -229,8 +275,8 @@ impl<B: Backend> Hook<B> {
         self.fence
             .persist(FenceRecord { epoch: call.epoch, holder: call.holder.clone(), reseed_above })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
-        *self.until.lock().unwrap() = None;
         self.backend.fence_writes().await?;
+        *self.until.lock().unwrap() = None;
         if let Some(addr) = call.follow.as_deref().filter(|_| call.holder != self.node) {
             self.backend.follow(addr).await?;
         }
@@ -294,6 +340,7 @@ impl<B: Backend> Hook<B> {
     }
 
     async fn promote_locked(&self, call: &Call) -> Result<(), HookError> {
+        let until = Self::deadline(call)?;
         let rec = self.read_fence()?;
         if call.epoch < rec.epoch {
             return Err(HookError::Stale(format!("epoch {} is below fenced epoch {}", call.epoch, rec.epoch)));
@@ -318,11 +365,15 @@ impl<B: Backend> Hook<B> {
         self.fence
             .persist(FenceRecord { epoch: call.epoch, holder: call.holder.clone(), reseed_above: None })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
-        self.backend.make_writable(call).await?;
+        self.arm(until);
+        if let Err(e) = self.backend.make_writable(call).await {
+            self.refence().await;
+            return Err(e);
+        }
+        self.not_past(until).await?;
         if let Ok((_, _, timeline)) = self.backend.role_position().await {
             self.observe(timeline);
         }
-        self.arm(call.ttl_ms);
         Ok(())
     }
 
@@ -390,7 +441,7 @@ mod tests {
     use super::*;
 
     fn call(epoch: u64, holder: &str) -> Call {
-        Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000) }
+        Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, until_ms: boot_ms() + 10_000 }
     }
 
     async fn kv_hook(node: &str, master: bool, offset: u64) -> (Hook<KvBackend>, std::sync::Arc<std::sync::Mutex<kvt::FakeKv>>, tempfile::TempDir) {
@@ -461,12 +512,14 @@ mod tests {
     async fn the_dead_man_switch_fences_when_keepalives_stop() {
         let (h, st, _d) = kv_hook("evo", false, 100).await;
         let mut c = call(7, "evo");
-        c.ttl_ms = Some(600);
+        c.until_ms = boot_ms() + 600;
         h.promote(&c).await.unwrap();
         assert_eq!(st.lock().unwrap().min_replicas, 1);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!h.watchdog().await.unwrap());
-        h.keepalive(&c).await.unwrap(); // renews to now+600ms
+        let mut renewed = c.clone();
+        renewed.until_ms = boot_ms() + 600;
+        h.keepalive(&renewed).await.unwrap(); // renews to now+600ms
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!h.watchdog().await.unwrap(), "still inside the renewed ttl");
         assert_eq!(st.lock().unwrap().min_replicas, 1);
@@ -474,6 +527,90 @@ mod tests {
         assert!(h.watchdog().await.unwrap(), "lapsed: fenced on its own");
         assert_eq!(st.lock().unwrap().min_replicas, 99);
         assert!(!h.watchdog().await.unwrap(), "already fenced, nothing to do");
+    }
+
+    #[tokio::test]
+    async fn a_deadline_that_has_passed_opens_nothing_and_leaves_the_armed_one_alone() {
+        let (h, st, _d) = kv_hook("evo", false, 100).await;
+        let closed = st.lock().unwrap().min_replicas;
+        let mut passed = call(7, "evo");
+        passed.until_ms = boot_ms().saturating_sub(1);
+        let mut unnamed = call(7, "evo");
+        unnamed.until_ms = 0;
+        for c in [&passed, &unnamed] {
+            assert_eq!(h.promote(c).await.unwrap_err().status(), 408);
+        }
+        assert_eq!(st.lock().unwrap().min_replicas, closed, "nothing was opened");
+        assert_eq!(h.position().await.unwrap().fenced_epoch, 0, "and no fence was written");
+
+        h.promote(&call(7, "evo")).await.unwrap();
+        let armed = *h.until.lock().unwrap();
+        assert!(armed.is_some());
+        assert_eq!(h.keepalive(&passed).await.unwrap_err().status(), 408);
+        assert_eq!(*h.until.lock().unwrap(), armed, "a refused keepalive moves nothing");
+        assert_eq!(st.lock().unwrap().min_replicas, 1);
+    }
+
+    #[tokio::test]
+    async fn an_open_that_fails_leaves_the_dead_man_armed_until_a_fence_succeeds() {
+        let (h, f, _d) = pg_hook("evo", true, 100);
+        let mut c = call(7, "evo");
+        c.until_ms = boot_ms() + 50;
+        f.0.lock().unwrap().down = true;
+        assert!(h.promote(&c).await.is_err());
+        assert!(h.until.lock().unwrap().is_some(), "the engine may be half open and cannot be fenced: the deadline stands");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        f.0.lock().unwrap().down = false;
+        assert!(h.watchdog().await.unwrap(), "the watchdog fences it once it can");
+        assert!(h.until.lock().unwrap().is_none());
+        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on");
+    }
+
+    #[tokio::test]
+    async fn a_demote_that_cannot_fence_leaves_the_dead_man_armed() {
+        let (h, f, _d) = pg_hook("evo", true, 100);
+        h.promote(&call(7, "evo")).await.unwrap();
+        f.0.lock().unwrap().down = true;
+        assert!(h.demote(&call(8, "dgx")).await.is_err());
+        assert!(h.until.lock().unwrap().is_some(), "the engine is not known to be fenced");
+    }
+
+    /// A backend that takes `.1` to open: the watchdog cannot act while the open holds the gate.
+    struct Slow(KvBackend, Duration);
+    impl Backend for Slow {
+        fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
+            self.0.role_position()
+        }
+        fn reseed_on_demotion(&self) -> bool {
+            self.0.reseed_on_demotion()
+        }
+        fn restored_from(&self) -> BoxFut<'_, Result<Option<u64>, HookError>> {
+            self.0.restored_from()
+        }
+        fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>> {
+            self.0.fence_writes()
+        }
+        fn make_writable<'a>(&'a self, call: &'a Call) -> BoxFut<'a, Result<(), HookError>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.1).await;
+                self.0.make_writable(call).await
+            })
+        }
+        fn follow<'a>(&'a self, addr: &'a str) -> BoxFut<'a, Result<(), HookError>> {
+            self.0.follow(addr)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_that_outlives_its_deadline_is_fenced_before_the_call_returns() {
+        let d = tempfile::tempdir().unwrap();
+        let (addr, st) = kvt::fake(false, 100).await;
+        let h = Hook::new("evo", Fence::new(d.path().join("fence")), Slow(KvBackend::new(addr, None, 1), Duration::from_millis(150)));
+        let mut c = call(7, "evo");
+        c.until_ms = boot_ms() + 50;
+        assert_eq!(h.promote(&c).await.unwrap_err().status(), 408);
+        assert_eq!(st.lock().unwrap().min_replicas, 99, "fenced again");
+        assert!(h.until.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -533,7 +670,7 @@ mod tests {
         // The conninfo is re-rendered under a running hook, and the lease then lapses: the dead-man switch fences.
         let (h, f, _d) = pg_hook("evo", true, 100);
         let mut c = call(7, "evo");
-        c.ttl_ms = Some(50);
+        c.until_ms = boot_ms() + 50;
         h.promote(&c).await.unwrap();
         assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "off");
         f.0.lock().unwrap().superuser = true;

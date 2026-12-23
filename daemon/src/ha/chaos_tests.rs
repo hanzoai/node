@@ -872,6 +872,9 @@ mod promotion {
         let eng: Shared = Arc::new(StdMutex::new(Eng {
             primary,
             position: 100,
+            // The seeded writer was promoted at the seeded lease's epoch, as its hook reports.
+            fenced_epoch: u64::from(primary),
+            promoted_epoch: u64::from(primary),
             ready: true,
             ttl: Some(TTL),
             deadline: primary.then(|| std::time::Instant::now() + TTL),

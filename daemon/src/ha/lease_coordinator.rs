@@ -35,7 +35,7 @@
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::hooks::writer_addr;
 use crate::ha::promoter::{
-    eligible, loopback_base, positions_prefix, prefix_end, Hook, PositionRecord, Promotion,
+    eligible, loopback_base, positions_prefix, prefix_end, Hook, HookError, PositionRecord, Promotion,
 };
 use crate::ha::state_ledger::{
     canonical_service_name, is_reserved_ha_field, StateLedger, StateLedgerEntry,
@@ -179,6 +179,34 @@ impl ServiceHaPolicy {
 pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 10;
 /// Lease time kept back from a probe so the renewal can still commit.
 const COMMIT_MARGIN: Duration = Duration::from_secs(2);
+
+/// One step's clocks, taken before its first store access: the wall time the step began at, the same moment on the
+/// host's boot clock, and the monotonic instant. Everything the step does is dated from here, so a store write that
+/// stalls cannot make a lease look younger than it is, and an engine is given a deadline that ends with the lease.
+#[derive(Clone, Copy)]
+struct Cycle {
+    wall: SystemTime,
+    boot_ms: u64,
+    began: Instant,
+}
+
+impl Cycle {
+    fn start(wall: SystemTime) -> Self {
+        Cycle { wall, boot_ms: crate::ha::hooks::boot_ms(), began: Instant::now() }
+    }
+
+    fn now(&self) -> SystemTime {
+        self.wall + self.began.elapsed()
+    }
+
+    /// The boot-clock time a lease ending at `expires` leaves the engine writable until: the commit margin before
+    /// its end. None when that has passed.
+    fn until(&self, expires: SystemTime) -> Option<u64> {
+        let left = expires.duration_since(self.wall).ok()?.checked_sub(COMMIT_MARGIN)?;
+        let until = self.boot_ms.saturating_add(u64::try_from(left.as_millis()).ok()?);
+        (until > crate::ha::hooks::boot_ms()).then_some(until)
+    }
+}
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// How long a holder whose probe is misconfigured keeps its lease on that alone. Past it the
 /// lease is withheld and lapses: a server that cannot be verified for this long is not a
@@ -958,7 +986,7 @@ impl Elector {
         backend: &Arc<dyn StorageBackend>,
         state: &mut ElectorState,
         now: SystemTime,
-        epoch_of_clock: (SystemTime, Instant),
+        cycle: Cycle,
         rev: Option<i64>,
         next: HaWriterLease,
         won: Outcome,
@@ -997,8 +1025,7 @@ impl Elector {
                 // stalled) authorizes nothing: the lease is dated from the moment it was sent, so another member
                 // may take it, and an engine reopened on it could be writable beside theirs.
                 let expires = parse_rfc3339_utc(&next.expires_at).unwrap_or(UNIX_EPOCH);
-                let (base, since) = epoch_of_clock;
-                if base + since.elapsed() + COMMIT_MARGIN >= expires {
+                if cycle.now() + COMMIT_MARGIN >= expires {
                     let detail = "the commit returned after the lease it wrote had ended".to_string();
                     return self.decide(Outcome::Withheld, Some(next), detail);
                 }
@@ -1031,14 +1058,14 @@ impl Elector {
                 "coordination disabled by dynamic HA policy".into(),
             );
         }
+        let cycle = Cycle::start(now);
         let Some(hook) = self.hook() else {
-            return self.reconcile_core(backend, now, policy).await;
+            return self.reconcile_core(backend, cycle, policy).await;
         };
-        let began = Instant::now();
         self.publish_position(backend, &hook, now).await;
-        let d = self.reconcile_core(backend, now, policy).await;
+        let d = self.reconcile_core(backend, cycle, policy).await;
         if policy.fencing {
-            self.fence(&hook, &d, now + began.elapsed()).await;
+            self.fence(&hook, &d, cycle).await;
         }
         d
     }
@@ -1047,7 +1074,7 @@ impl Elector {
         self.promotion.hooks.get(self.service.name).cloned()
     }
 
-    fn hook_failed(&self, what: &str, e: &crate::ha::promoter::HookError) {
+    fn hook_failed(&self, what: &str, e: &HookError) {
         crate::proc::rate_limited_eprintln(
             "ha.hook",
             &format!("hanzod ha {} hook {what}: {e}", self.service.name),
@@ -1085,12 +1112,14 @@ impl Elector {
         }
     }
 
-    /// Every member's last published position and whether it is fresh.
+    /// Every member's last published position and whether it is fresh: published within a lease ttl, and when
+    /// `since` is given, no earlier than it.
     async fn read_positions(
         &self,
         backend: &Arc<dyn StorageBackend>,
         now: SystemTime,
         lease_ttl: Duration,
+        since: Option<SystemTime>,
     ) -> Result<Vec<(PositionRecord, bool)>, BackendError> {
         let prefix = positions_prefix(self.service.key);
         let (_, kvs) = backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await?;
@@ -1098,18 +1127,26 @@ impl Elector {
             .into_iter()
             .filter_map(|kv| serde_json::from_slice::<PositionRecord>(&kv.value).ok())
             .map(|r| {
-                let fresh = parse_rfc3339_utc(&r.updated_at)
+                let at = parse_rfc3339_utc(&r.updated_at);
+                let young = at
                     .and_then(|t| now.duration_since(t).ok().or(Some(Duration::ZERO)))
                     .is_some_and(|age| age <= lease_ttl);
+                let fresh = young && since.is_none_or(|s| at.is_some_and(|t| t >= s));
                 (r, fresh)
             })
             .collect())
     }
 
+    async fn read_only(&self, hook: &Hook, lease: &HaWriterLease) {
+        if let Err(e) = hook.demote(self.service.name, lease.epoch, &lease.node, self.service.key, None).await {
+            self.hook_failed("demote", &e);
+        }
+    }
+
     /// What the engine is told after a step: kept alive while this node holds
     /// the lease, demoted the moment renewal is withheld, and demoted when a
     /// lease held elsewhere finds it still writable or fenced below that epoch.
-    async fn fence(&self, hook: &Hook, d: &Decision, at: SystemTime) {
+    async fn fence(&self, hook: &Hook, d: &Decision, cycle: Cycle) {
         let Some(lease) = d.lease.as_ref() else { return };
         let name = self.service.name;
         let key = self.service.key;
@@ -1122,51 +1159,32 @@ impl Elector {
             | Outcome::Misconfigured
                 if d.authorized =>
             {
-                // The engine stays writable for what is left of the lease, less the margin a renewal needs to
-                // commit, and no longer: a keepalive that outlived the lease would leave the engine writable
-                // after another member may take it.
+                // The engine stays writable until the lease's end less the margin a renewal needs to commit, on
+                // the boot clock and dated from the start of this step: a keepalive that outlived the lease would
+                // leave the engine writable after another member may take it. With nothing left, it is fenced.
                 let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
-                let since = Instant::now();
-                let left = || {
-                    expires
-                        .duration_since(at + since.elapsed())
-                        .unwrap_or_default()
-                        .checked_sub(COMMIT_MARGIN)
-                        .filter(|d| !d.is_zero())
+                let Some(until) = cycle.until(expires) else {
+                    return self.read_only(hook, lease).await;
                 };
-                let Some(ttl) = left() else { return };
-                let ka = |h: &Hook, ttl: Duration| {
-                    let h = h.clone();
-                    let (n, e, id, k) = (name, lease.epoch, self.node_id.clone(), key);
-                    async move { h.keepalive(n, e, &id, k, ttl).await }
-                };
-                match ka(hook, ttl).await {
+                match hook.keepalive(name, lease.epoch, &self.node_id, key, until).await {
                     Ok(()) => {}
+                    Err(HookError::Late) => self.read_only(hook, lease).await,
                     // The lease is this node's at an epoch the engine has not
                     // yet been promoted at (a re-acquisition, or an engine that
                     // was already primary): promote at the lease epoch, which
-                    // is idempotent for the holder, then keep alive.
-                    Err(crate::ha::promoter::HookError::Stale) => {
-                        match hook.promote(name, lease.epoch, &self.node_id, key).await {
-                            Ok(()) => {
-                                // A promote leaves the engine writable for the hook's default window; with no
-                                // margin left on the lease it is fenced again at once.
-                                match left() {
-                                    Some(ttl) => {
-                                        if let Err(e) = ka(hook, ttl).await {
-                                            self.hook_failed("keepalive", &e);
-                                        }
-                                    }
-                                    None => {
-                                        if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key, None).await {
-                                            self.hook_failed("demote", &e);
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => self.hook_failed("promote at lease epoch", &e),
+                    // is idempotent for the holder. The hook arms the same
+                    // deadline before it opens, and refuses one that has passed.
+                    // A promote that fails may have opened the engine before it
+                    // did: it is read back to read-only, unless the engine is
+                    // fenced at a higher epoch, which it already is.
+                    Err(HookError::Stale) => match hook.promote(name, lease.epoch, &self.node_id, key, until).await {
+                        Ok(()) => {}
+                        Err(HookError::Stale) => self.hook_failed("promote at lease epoch", &HookError::Stale),
+                        Err(e) => {
+                            self.hook_failed("promote at lease epoch", &e);
+                            self.read_only(hook, lease).await;
                         }
-                    }
+                    },
                     Err(e) => self.hook_failed("keepalive", &e),
                 }
             }
@@ -1207,7 +1225,7 @@ impl Elector {
         rev: i64,
         sent: SystemTime,
         now: SystemTime,
-        clock_at_start: (SystemTime, Instant),
+        cycle: Cycle,
         policy: RuntimePolicy,
     ) -> Decision {
         let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
@@ -1218,7 +1236,9 @@ impl Elector {
                 "waiting out the old holder's fencing grace".into(),
             );
         }
-        let records = match self.read_positions(backend, now, policy.lease_ttl).await {
+        // A position published before the lease ended may predate the holder's last acknowledged commits: only
+        // what a member published after the end counts.
+        let records = match self.read_positions(backend, now, policy.lease_ttl, Some(expires)).await {
             Ok(r) => r,
             Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
         };
@@ -1228,13 +1248,17 @@ impl Elector {
         let epoch = lease.epoch.max(st.high_water) + 1;
         let next = self.mint(epoch, sent, policy.lease_ttl);
         let won = self
-            .swap(backend, st, now, clock_at_start, Some(rev), next, Outcome::TookOver)
+            .swap(backend, st, now, cycle, Some(rev), next, Outcome::TookOver)
             .await;
         if !won.authorized {
             return won;
         }
         let (name, key) = (self.service.name, self.service.key);
-        let failure = match hook.promote(name, epoch, &self.node_id, key).await {
+        let promoted = match won.lease.as_ref().and_then(|l| cycle.until(parse_rfc3339_utc(&l.expires_at).unwrap_or(UNIX_EPOCH))) {
+            Some(until) => hook.promote(name, epoch, &self.node_id, key, until).await,
+            None => Err(HookError::Failed("the lease has no margin left".into())),
+        };
+        let failure = match promoted {
             Err(e) => Some(format!("promote failed: {e}")),
             Ok(()) if self.verify_local().await != Verdict::Primary => {
                 Some("the engine is not primary after promote".to_string())
@@ -1252,8 +1276,8 @@ impl Elector {
 
     /// Whether a lapsed lease of this node's own may be re-taken for an engine its own hook fenced. The lease record
     /// is still this node's, so no other node took it, and the swap that re-takes it is a compare-and-swap against
-    /// that record. What else must hold: the hook reads a ready primary fenced at the lease's epoch that was not
-    /// superseded, and no other member is on a later timeline, further on at this timeline, or a fresh primary too.
+    /// that record. What else must hold: the hook reads a ready primary fenced at the lease's epoch or below it that
+    /// was not superseded, and no other member is on a later timeline, further on at this timeline, or a fresh primary too.
     /// A record that is not fresh counts against this node only for its timeline: it may be old, but a timeline never
     /// goes back.
     async fn own_fence_stands(
@@ -1271,14 +1295,16 @@ impl Elector {
         if !p.ready {
             return Err("the engine is not ready".into());
         }
-        if p.fenced_epoch != lease.epoch {
-            return Err(format!("the hook is fenced at epoch {}, the lease is at {}", p.fenced_epoch, lease.epoch));
+        // A fence below the lease's epoch is this node's own: the lease is its, so no one else held an epoch the
+        // engine missed. A fence above it belongs to a lease this node has not seen.
+        if p.fenced_epoch > lease.epoch {
+            return Err(format!("the hook is fenced at epoch {}, above the lease's {}", p.fenced_epoch, lease.epoch));
         }
         if p.reseeded != Some(true) {
             return Err("the engine was superseded and has not been re-seeded, or does not say".into());
         }
         let records = self
-            .read_positions(backend, now, policy.lease_ttl)
+            .read_positions(backend, now, policy.lease_ttl, None)
             .await
             .map_err(|e| format!("the positions cannot be read ({e})"))?;
         for (r, fresh) in records {
@@ -1301,12 +1327,10 @@ impl Elector {
     async fn reconcile_core(
         &self,
         backend: &Arc<dyn StorageBackend>,
-        now: SystemTime,
+        cycle: Cycle,
         policy: RuntimePolicy,
     ) -> Decision {
-        let began = Instant::now();
-        let clock = || now + began.elapsed();
-        let clock_at_start = (now, began);
+        let clock = || cycle.now();
         let mut st = self.state.lock().await;
         let (rev, lease) = match self.read(backend).await {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
@@ -1340,17 +1364,14 @@ impl Elector {
                 if let Some(hook) = self.hook() {
                     if let Ok(pos) = hook.position().await {
                         if pos.role == "primary" && pos.fenced_epoch == lease.epoch {
-                            if hook
-                                .keepalive(
-                                    self.service.name,
-                                    lease.epoch,
-                                    &self.node_id,
-                                    self.service.key,
-                                    policy.lease_ttl,
-                                )
-                                .await
-                                .is_ok()
-                            {
+                            let reopened = match cycle.until(expires) {
+                                Some(until) => hook
+                                    .keepalive(self.service.name, lease.epoch, &self.node_id, self.service.key, until)
+                                    .await
+                                    .is_ok(),
+                                None => false,
+                            };
+                            if reopened {
                                 let left2 = expires.duration_since(clock()).unwrap_or_default();
                                 verdict = self.verified(left2.saturating_sub(COMMIT_MARGIN)).await;
                             }
@@ -1464,7 +1485,7 @@ impl Elector {
                 || lease.addr.trim().is_empty();
             let kept = if due {
                 let next = self.mint(lease.epoch, sent, policy.lease_ttl);
-                self.swap(backend, &mut st, now, clock_at_start, Some(rev), next, Outcome::Renewed).await
+                self.swap(backend, &mut st, now, cycle, Some(rev), next, Outcome::Renewed).await
             } else {
                 Decision {
                     service: self.service.name,
@@ -1510,7 +1531,7 @@ impl Elector {
         if verdict == Verdict::NotPrimary && policy.takeover {
             if let Some(hook) = self.hook() {
                 return self
-                    .promote_step(backend, &mut st, &hook, lease, rev, sent, now, clock_at_start, policy)
+                    .promote_step(backend, &mut st, &hook, lease, rev, sent, now, cycle, policy)
                     .await;
             }
         }
@@ -1532,13 +1553,13 @@ impl Elector {
         if mine {
             let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
-                .swap(backend, &mut st, now, clock_at_start, Some(rev), next, Outcome::Reacquired)
+                .swap(backend, &mut st, now, cycle, Some(rev), next, Outcome::Reacquired)
                 .await;
         }
         if policy.takeover {
             let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
-                .swap(backend, &mut st, now, clock_at_start, Some(rev), next, Outcome::TookOver)
+                .swap(backend, &mut st, now, cycle, Some(rev), next, Outcome::TookOver)
                 .await;
         }
         let detail = format!(
@@ -1552,9 +1573,8 @@ impl Elector {
     /// node. Requires a verified primary; never preempts an unexpired lease.
     pub async fn grant(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
         let policy = self.runtime_policy();
-        let began = Instant::now();
-        let clock = || now + began.elapsed();
-        let clock_at_start = (now, began);
+        let cycle = Cycle::start(now);
+        let clock = || cycle.now();
         let mut st = self.state.lock().await;
         let current = match self.read(backend).await {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
@@ -1631,7 +1651,7 @@ impl Elector {
             return self.decide(Outcome::Refused, None, detail);
         }
         let next = self.mint(floor.max(st.high_water) + 1, sent, policy.lease_ttl);
-        self.swap(backend, &mut st, now, clock_at_start, rev, next, Outcome::Granted)
+        self.swap(backend, &mut st, now, cycle, rev, next, Outcome::Granted)
             .await
     }
 }

@@ -388,13 +388,19 @@ mod tests {
         let (c, p) = http(addr, "GET", "/position", Some("s3cret"), "").await;
         assert_eq!((c, p["role"].as_str(), p["position"].as_u64(), p["ready"].as_bool()), (200, Some("replica"), Some(99), Some(true)));
         assert_eq!((p["reseeded"].as_bool(), p["timeline"].is_null()), (Some(true), true));
-        let body = r#"{"service":"kv","epoch":5,"holder":"evo","key":"/hanzo/ha/kv/master"}"#;
+        let until = crate::ha::hooks::boot_ms() + 30_000;
+        let body = format!(r#"{{"service":"kv","epoch":5,"holder":"evo","key":"/hanzo/ha/kv/master","until_ms":{until}}}"#);
+        let body = body.as_str();
         let (c, p) = http(addr, "POST", "/promote", Some("s3cret"), body).await;
         assert_eq!((c, p["role"].as_str(), p["fenced_epoch"].as_u64()), (200, Some("primary"), Some(5)));
         assert_eq!(http(addr, "POST", "/promote", Some("s3cret"), body).await.0, 200); // idempotent
-        let stale = r#"{"service":"kv","epoch":4,"holder":"evo","key":"k"}"#;
-        assert_eq!(http(addr, "POST", "/promote", Some("s3cret"), stale).await.0, 409);
-        assert_eq!(http(addr, "POST", "/demote", Some("s3cret"), stale).await.0, 409);
+        let stale = format!(r#"{{"service":"kv","epoch":4,"holder":"evo","key":"k","until_ms":{until}}}"#);
+        assert_eq!(http(addr, "POST", "/promote", Some("s3cret"), &stale).await.0, 409);
+        assert_eq!(http(addr, "POST", "/demote", Some("s3cret"), &stale).await.0, 409);
+        // A promote or keepalive that names no deadline, or one that has passed, opens nothing.
+        let unnamed = r#"{"service":"kv","epoch":6,"holder":"evo","key":"k"}"#;
+        assert_eq!(http(addr, "POST", "/promote", Some("s3cret"), unnamed).await.0, 408);
+        assert_eq!(http(addr, "POST", "/keepalive", Some("s3cret"), unnamed).await.0, 408);
         let wrong = r#"{"service":"pg","epoch":9,"holder":"evo","key":"k"}"#;
         assert_eq!(http(addr, "POST", "/promote", Some("s3cret"), wrong).await.0, 400);
         assert_eq!(http(addr, "GET", "/nope", Some("s3cret"), "").await.0, 404);

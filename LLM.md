@@ -452,11 +452,22 @@ the swap that takes epoch+1 is a compare-and-swap on the lapsed record, so anoth
 lease in between wins and nothing is reopened. The promote that follows reopens the engine. The same
 holds for either takeover setting. `/v1/ha` `policies` shows the policy each elector holds.
 
-A lease is dated from the moment it was sent, so the engine's writable window is too: a keepalive carries
-`expires_at` minus now minus the 2 s commit margin (not the full TTL), none is sent when nothing is left,
-and a promote that leaves no margin is followed by a demote. A swap whose commit returns with under the margin
-left (a stalled store) is `Withheld`: the record stands, nothing is authorized, the engine is fenced at the
-lease's epoch, and the next cycle re-takes it by the reacquire above.
+An engine is writable until a deadline, and the deadline is the lease's end less the 2 s commit margin. Every step
+(`Cycle`) takes its clocks before its first store access, so a stalled position write or lease commit cannot make a
+lease look younger than it is. The hook is sent that deadline as `until_ms` on the host's boot clock (`CLOCK_BOOTTIME`,
+`hooks::boot_ms`) with every promote and every keepalive; it arms its dead-man before it opens the engine, answers 408
+(`Late`) to a deadline that has passed, and reads an open that outlived its deadline back to read-only before it
+returns. A failed open leaves the dead-man armed until a fence succeeds; a demote clears it only after the engine is
+fenced. A step whose lease has no margin left fences the engine; so does a hook that finds the deadline passed, and
+a promote that fails. A swap whose commit returns with under the margin left (a stalled store) is `Withheld`: the
+record stands, nothing is authorized, the engine is fenced at the lease's epoch, and the next cycle re-takes it by
+the reacquire above. A hook fenced at an epoch below the lease's, on a lease that is this node's, is this node's own
+fence; one above it is not.
+
+A takeover counts only what a member published after the lease ended: a position record older than that may predate
+the holder's last acknowledged commits. The lapsed holder needs no fresh record only when its last one is a primary
+at the lease's epoch; a holder that was a standby, or never published, blocks a takeover like any other member. A
+standby's position is the greater of the WAL it has received and the WAL it has replayed.
 
 ## The engine: lease, drain, swap (`daemon/src/engine/swap.rs`)
 

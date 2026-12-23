@@ -30,8 +30,14 @@ pub(crate) struct Eng {
     pub(crate) demotes: Vec<u64>,
     pub(crate) demote_follows: Vec<Option<String>>,
     pub(crate) keepalives: Vec<u64>,
-    /// The ttl of each accepted keepalive, in milliseconds.
-    pub(crate) keepalive_ttls: Vec<u64>,
+    /// How long each accepted keepalive left the engine writable, in milliseconds.
+    pub(crate) keepalive_left: Vec<u64>,
+    /// The same for each accepted promote.
+    pub(crate) promote_left: Vec<u64>,
+    /// Calls refused for a deadline that had already passed.
+    pub(crate) late: usize,
+    /// The hook finds every deadline it is sent already passed.
+    pub(crate) answer_late: bool,
     /// Dead-man: when set, the engine stops being writable at this instant
     /// unless a keepalive or promote moves it.
     pub(crate) ttl: Option<Duration>,
@@ -86,9 +92,15 @@ pub(crate) async fn serve(eng: Shared) -> String {
                 let body: serde_json::Value =
                     serde_json::from_slice(&buf[head_end..]).unwrap_or(serde_json::Value::Null);
                 let epoch = body["epoch"].as_u64().unwrap_or(0);
+                // The deadline a call carries is on the boot clock; what is left of it is what the engine stays
+                // writable for.
+                let left = body["until_ms"].as_u64().unwrap_or(0).saturating_sub(crate::ha::hooks::boot_ms());
                 let (status, out) = {
                     let mut e = eng.lock().unwrap();
-                    if line.starts_with("GET /position") && e.position_down {
+                    if (line.starts_with("POST /promote") || line.starts_with("POST /keepalive")) && (left == 0 || e.answer_late) {
+                        e.late += 1;
+                        (408, String::new())
+                    } else if line.starts_with("GET /position") && e.position_down {
                         (503, String::new())
                     } else if line.starts_with("GET /position") {
                         (
@@ -113,7 +125,8 @@ pub(crate) async fn serve(eng: Shared) -> String {
                             e.fenced_epoch = epoch;
                             e.promoted_epoch = epoch;
                             e.promotes.push(epoch);
-                            e.deadline = e.ttl.map(|t| std::time::Instant::now() + t);
+                            e.promote_left.push(left);
+                            e.deadline = e.ttl.map(|_| std::time::Instant::now() + Duration::from_millis(left));
                             (200, "{}".into())
                         }
                     } else if line.starts_with("POST /demote") {
@@ -127,9 +140,8 @@ pub(crate) async fn serve(eng: Shared) -> String {
                             (409, String::new())
                         } else {
                             e.keepalives.push(epoch);
-                            let ms = body["ttl_ms"].as_u64().unwrap_or(0);
-                            e.keepalive_ttls.push(ms);
-                            e.deadline = e.ttl.map(|_| std::time::Instant::now() + Duration::from_millis(ms));
+                            e.keepalive_left.push(left);
+                            e.deadline = e.ttl.map(|_| std::time::Instant::now() + Duration::from_millis(left));
                             (200, "{}".into())
                         }
                     } else {
@@ -205,15 +217,19 @@ async fn node(id: &str, dir: &std::path::Path, primary: bool, position: u64, rea
 }
 
 async fn seed_lease(b: &Arc<dyn StorageBackend>, holder: &str, epoch: u64, at: SystemTime) {
+    seed_lease_for(b, holder, epoch, at, s(30)).await
+}
+
+async fn seed_lease_for(b: &Arc<dyn StorageBackend>, holder: &str, epoch: u64, at: SystemTime, ttl: Duration) {
     let l = HaWriterLease {
         key: CANONICAL_PG_WRITER_KEY.into(),
         node: holder.into(),
         addr: format!("192.0.2.{}:5432", holder.as_bytes()[0] - b'a' + 1),
         ip: String::new(),
         epoch,
-        ttl_seconds: 30,
+        ttl_seconds: ttl.as_secs(),
         updated_at: system_time_to_rfc3339(at),
-        expires_at: system_time_to_rfc3339(at + Duration::from_secs(30)),
+        expires_at: system_time_to_rfc3339(at + ttl),
     };
     b.create(CANONICAL_PG_WRITER_KEY, serde_json::to_vec(&l).unwrap(), 0).await.unwrap();
 }
@@ -242,6 +258,24 @@ async fn trio(pos: (u64, u64, u64)) -> (Trio, SystemTime) {
     let c = node("c", dir.path(), false, pos.2, true).await;
     let t0 = SystemTime::now();
     seed_lease(&store, "a", 5, t0).await;
+    {
+        let mut e = a.eng.lock().unwrap();
+        e.fenced_epoch = 5;
+        e.promoted_epoch = 5;
+    }
+    // What a published while it held the lease: the primary at the lease's epoch.
+    let rec = PositionRecord {
+        node: "a".into(),
+        role: "primary".into(),
+        position: pos.0,
+        timeline: None,
+        fenced_epoch: 5,
+        ready: true,
+        reseeded: Some(true),
+        updated_at: system_time_to_rfc3339(t0),
+    };
+    let key = format!("{}a", positions_prefix(CANONICAL_PG_WRITER_KEY));
+    store.create(&key, serde_json::to_vec(&rec).unwrap(), 0).await.unwrap();
     (Trio { _dir: dir, _qdir: qdir, store, a, b, c }, t0)
 }
 
@@ -375,7 +409,7 @@ async fn an_old_primary_is_demoted_when_it_meets_a_newer_lease() {
     );
     // And it cannot be promoted back at its old epoch.
     let hook = t.a.elector.hook().unwrap();
-    assert_eq!(hook.promote("pg", 5, "a", CANONICAL_PG_WRITER_KEY).await, Err(crate::ha::promoter::HookError::Stale));
+    assert_eq!(hook.promote("pg", 5, "a", CANONICAL_PG_WRITER_KEY, crate::ha::hooks::boot_ms() + 10_000).await, Err(crate::ha::promoter::HookError::Stale));
 }
 
 #[tokio::test]
@@ -589,7 +623,7 @@ async fn a_lapsed_holder_takes_its_own_lease_back_and_reopens_its_engine_whether
             assert_eq!((l.node.as_str(), l.epoch), ("a", 6), "{kind} takeover={takeover}");
             let e = eng.lock().unwrap();
             assert_eq!(e.promotes, vec![6], "{kind} takeover={takeover}: promoted once, at the new epoch");
-            assert!(!e.keepalives.is_empty(), "{kind} takeover={takeover}");
+            assert_eq!(e.promote_left.len(), 1, "{kind} takeover={takeover}: the promote carried the deadline");
             assert!(e.writable(), "{kind} takeover={takeover}");
             drop(e);
             let again = elector.reconcile(&store, t0 + s(45)).await;
@@ -685,24 +719,6 @@ async fn a_lapsed_holder_does_not_reopen_while_another_member_says_it_may_not_be
 }
 
 #[tokio::test]
-async fn a_lapsed_holder_whose_hook_is_not_fenced_at_the_lease_epoch_is_not_reopened() {
-    for epoch in [4u64, 6] {
-        let (store, eng, elector, _, t0, _dirs) = lapsed_holder(fenced_until_reopened, true).await;
-        {
-            let mut e = eng.lock().unwrap();
-            e.fenced_epoch = epoch;
-            e.promoted_epoch = epoch;
-        }
-        let d = elector.reconcile(&store, t0 + s(40)).await;
-        assert!(!d.authorized, "fenced at {epoch}: {d:?}");
-        let e = eng.lock().unwrap();
-        assert!(e.promotes.is_empty() && e.keepalives.is_empty(), "fenced at {epoch}: {e:?}");
-        drop(e);
-        assert_eq!(lease_of(&store).await.epoch, 5);
-    }
-}
-
-#[tokio::test]
 async fn two_coordinators_that_race_to_retake_a_lapsed_lease_leave_one_writer() {
     let (store, eng, one, two, t0, _dirs) = lapsed_holder(fenced_until_reopened, true).await;
     let late = t0 + s(40);
@@ -778,6 +794,9 @@ async fn split() -> Split {
 
     let d = a.elector.reconcile(&store, t0 + s(1)).await;
     assert!(d.authorized, "{d:?}");
+    // The step after the promote publishes a primary fenced at the lease's epoch.
+    let d = a.elector.reconcile(&store, t0 + s(2)).await;
+    assert!(d.authorized, "{d:?}");
     // a is cut off. b and c see the lease lapse; b is best placed (ties go to the lowest id).
     let late = t0 + s(40);
     let d = c.elector.reconcile(&store, late).await;
@@ -786,6 +805,9 @@ async fn split() -> Split {
     assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
     assert_eq!(lease_of(&store).await.epoch, 6);
     b.pg.0.lock().unwrap().lsn = 130;
+    // One more step of b publishes it as the primary at the lease's epoch.
+    let d = b.elector.reconcile(&store, late + Duration::from_millis(500)).await;
+    assert!(d.authorized, "{d:?}");
 
     let rejoined = late + s(1);
     let d = a.elector.reconcile(&store, rejoined).await;
@@ -1062,10 +1084,12 @@ async fn a_takeover_whose_write_did_not_land_is_not_claimed() {
     assert!(t.b.eng.lock().unwrap().promotes.is_empty(), "an engine was promoted without the lease");
 }
 
-/// Holds the first write to the lease for `delay` before it reaches the store: a store that stalls.
+/// Holds the first write to a key for `delay` after it lands in the store: a store that stalls.
 struct Stalls {
     inner: Arc<dyn StorageBackend>,
     delay: Duration,
+    /// The first write to a key that starts with this stalls.
+    at: String,
     fired: std::sync::atomic::AtomicBool,
 }
 
@@ -1102,6 +1126,11 @@ impl StorageBackend for Stalls {
         self.inner.count(key, end, revision).await
     }
     async fn create(&self, key: &str, value: Vec<u8>, lease: i64) -> Result<i64, BackendError> {
+        if key.starts_with(&self.at) && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let landed = self.inner.create(key, value, lease).await;
+            tokio::time::sleep(self.delay).await;
+            return landed;
+        }
         self.inner.create(key, value, lease).await
     }
     async fn update(
@@ -1111,7 +1140,7 @@ impl StorageBackend for Stalls {
         revision: i64,
         lease: i64,
     ) -> Result<(i64, Option<crate::ha::backend::KeyValue>, bool), BackendError> {
-        if key == CANONICAL_PG_WRITER_KEY && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if key.starts_with(&self.at) && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let landed = self.inner.update(key, value, revision, lease).await;
             tokio::time::sleep(self.delay).await;
             return landed;
@@ -1145,16 +1174,21 @@ impl StorageBackend for Stalls {
     }
 }
 
-/// Node a at epoch 5 on a 4 s lease (the margin a renewal needs is 2 s), a writable engine that reads as a primary,
-/// and the lease record it holds, renewable from t0 + 10 and lapsed from t0 + 30.
+/// Node a at epoch 5 on a 4 s lease config (the margin a renewal needs is 2 s), an engine that reads as a primary,
+/// and the lease record it holds, seeded for `seeded` from t0. The first write to a key that starts with `at`
+/// stalls for `delay`. With `fenced` the engine is a primary whose dead-man has lapsed: the probe reads it as no
+/// primary, and its hook reports a primary at epoch 5.
 async fn short_lease_holder(
     delay: Duration,
+    at: &str,
+    seeded: Duration,
+    fenced: bool,
 ) -> (Arc<dyn StorageBackend>, Shared, Elector, SystemTime, (tempfile::TempDir, tempfile::TempDir)) {
     let dir = tempfile::tempdir().unwrap();
     let qdir = tempfile::tempdir().unwrap();
     let inner = single(qdir.path()).await;
     let t0 = SystemTime::now();
-    seed_lease(&inner, "a", 5, t0).await;
+    seed_lease_for(&inner, "a", 5, t0, seeded).await;
     let eng: Shared = Arc::new(StdMutexT::new(Eng {
         primary: true,
         position: 500,
@@ -1162,6 +1196,8 @@ async fn short_lease_holder(
         fenced_epoch: 5,
         promoted_epoch: 5,
         ready: true,
+        ttl: Some(Duration::from_secs(1)),
+        deadline: fenced.then(std::time::Instant::now),
         ..Default::default()
     }));
     let base = serve(Arc::clone(&eng)).await;
@@ -1172,32 +1208,44 @@ async fn short_lease_holder(
     cfg.renew_interval = s(1);
     let cell = Arc::clone(&eng);
     let verify: Verifier = Arc::new(move || {
-        let v = if cell.lock().unwrap().primary { Verdict::Primary } else { Verdict::NotPrimary };
+        let e = cell.lock().unwrap();
+        let v = if (fenced && e.writable()) || (!fenced && e.primary) { Verdict::Primary } else { Verdict::NotPrimary };
         Box::pin(async move { v })
     });
     let elector = Elector::with_verifier(&cfg, pg_service("a"), verify);
     let store: Arc<dyn StorageBackend> = Arc::new(Stalls {
         inner,
         delay,
+        at: at.to_string(),
         fired: std::sync::atomic::AtomicBool::new(false),
     });
     (store, eng, elector, t0, (dir, qdir))
 }
 
+fn positions() -> String {
+    positions_prefix(CANONICAL_PG_WRITER_KEY)
+}
+
+/// The real instant the lease in the store ends, for a step that began at `began` on the clock `now`.
+async fn real_end(store: &Arc<dyn StorageBackend>, began: std::time::Instant, now: SystemTime) -> std::time::Instant {
+    let l = lease_of(store).await;
+    began + parse_rfc3339_utc(&l.expires_at).unwrap().duration_since(now).unwrap()
+}
+
 #[tokio::test]
 async fn a_keepalive_carries_what_is_left_of_the_lease_less_the_margin() {
-    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::ZERO).await;
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::ZERO, CANONICAL_PG_WRITER_KEY, s(30), false).await;
     let d = elector.reconcile(&store, t0 + s(10)).await;
     assert_eq!((d.outcome, d.authorized), (Outcome::Renewed, true), "{d:?}");
-    let ttls = eng.lock().unwrap().keepalive_ttls.clone();
-    assert_eq!(ttls.len(), 1, "{ttls:?}");
-    assert!((1000..=2000).contains(&ttls[0]), "a 4 s lease less a 2 s margin, not the 4 s ttl: {ttls:?}");
+    let left = eng.lock().unwrap().keepalive_left.clone();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!((1000..=2000).contains(&left[0]), "a 4 s lease less a 2 s margin, not the 4 s ttl: {left:?}");
 }
 
 #[tokio::test]
 async fn a_renewal_that_commits_after_its_lease_ended_authorizes_nothing_and_reopens_nothing() {
     // The commit lands, and returns 2.5 s later: the lease it wrote (4 s from when it was sent) has under the margin left.
-    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::from_millis(2500)).await;
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::from_millis(2500), CANONICAL_PG_WRITER_KEY, s(30), false).await;
     let d = elector.reconcile(&store, t0 + s(10)).await;
     assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
     assert!(d.detail.contains("returned after the lease"), "{d:?}");
@@ -1210,10 +1258,164 @@ async fn a_renewal_that_commits_after_its_lease_ended_authorizes_nothing_and_reo
 
 #[tokio::test]
 async fn a_reacquire_that_commits_after_its_lease_ended_promotes_nothing() {
-    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::from_millis(2500)).await;
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::from_millis(2500), CANONICAL_PG_WRITER_KEY, s(30), false).await;
     // t0 + 40: the seeded 30 s lease has lapsed and the engine reads as a primary: the node re-takes it.
     let d = elector.reconcile(&store, t0 + s(40)).await;
     assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
     let e = eng.lock().unwrap();
     assert!(e.promotes.is_empty() && e.keepalives.is_empty(), "the engine was opened on an ended lease: {e:?}");
+}
+
+#[tokio::test]
+async fn a_stalled_position_write_does_not_stretch_the_engine_past_the_lease() {
+    // The step publishes its position first, and that write takes 2.5 s: the lease is dated from after it.
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::from_millis(2500), &positions(), s(30), false).await;
+    let (now, began) = (t0 + s(10), std::time::Instant::now());
+    let d = elector.reconcile(&store, now).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Renewed, true), "{d:?}");
+    let end = real_end(&store, began, now).await;
+    let e = eng.lock().unwrap();
+    assert_eq!(e.keepalive_left.len(), 1, "the renewal is kept alive: {e:?}");
+    assert!((1000..=2000).contains(&e.keepalive_left[0]), "{:?}", e.keepalive_left);
+    let until = e.deadline.unwrap();
+    assert!(until + COMMIT_MARGIN <= end + Duration::from_millis(150), "writable until {until:?}, the lease ends {end:?}");
+}
+
+#[tokio::test]
+async fn a_fenced_primary_is_not_reopened_on_a_lease_a_stalled_step_has_run_into_its_margin() {
+    // The lease ends 4 s after t0; the step starts at t0 + 1 and its position write stalls 1.5 s, so less than the
+    // margin is left when it reads the lease.
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::from_millis(1500), &positions(), s(4), true).await;
+    let d = elector.reconcile(&store, t0 + s(1)).await;
+    assert!(!d.authorized, "{d:?}");
+    let e = eng.lock().unwrap();
+    assert!(e.keepalives.is_empty() && e.keepalive_left.is_empty(), "the engine was reopened with the lease about to end: {e:?}");
+    assert!(!e.writable());
+}
+
+#[tokio::test]
+async fn a_lapsed_lease_after_a_stalled_position_write_is_retaken_with_a_deadline_inside_the_new_lease() {
+    // The step starts at t0 + 0.5 with 3.5 s of the lease left, and its position write stalls for all of it.
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::from_millis(3500), &positions(), s(4), true).await;
+    let (now, began) = (t0 + Duration::from_millis(500), std::time::Instant::now());
+    let d = elector.reconcile(&store, now).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Reacquired, true), "{d:?}");
+    let end = real_end(&store, began, now).await;
+    let e = eng.lock().unwrap();
+    assert!(!e.keepalives.contains(&5), "the lapsed epoch was kept alive: {e:?}");
+    assert_eq!(e.promotes, vec![6], "{e:?}");
+    assert!((1000..=2100).contains(&e.promote_left[0]), "{:?}", e.promote_left);
+    assert!(e.deadline.unwrap() + COMMIT_MARGIN <= end + Duration::from_millis(150));
+}
+
+#[tokio::test]
+async fn a_step_with_nothing_left_of_the_lease_fences_the_engine() {
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::ZERO, CANONICAL_PG_WRITER_KEY, s(30), false).await;
+    let mut lease = lease_of(&store).await;
+    lease.expires_at = system_time_to_rfc3339(t0 + Duration::from_millis(1500));
+    let d = Decision { service: "pg", outcome: Outcome::Renewed, authorized: true, lease: Some(lease), detail: String::new() };
+    elector.fence(&elector.hook().unwrap(), &d, Cycle::start(t0)).await;
+    let e = eng.lock().unwrap();
+    assert!(e.keepalives.is_empty() && e.promotes.is_empty(), "{e:?}");
+    assert_eq!(e.demotes, vec![5], "{e:?}");
+    assert!(!e.primary);
+}
+
+#[tokio::test]
+async fn a_keepalive_the_hook_finds_late_fences_the_engine() {
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::ZERO, CANONICAL_PG_WRITER_KEY, s(30), false).await;
+    eng.lock().unwrap().answer_late = true;
+    let mut lease = lease_of(&store).await;
+    lease.expires_at = system_time_to_rfc3339(t0 + s(30));
+    let d = Decision { service: "pg", outcome: Outcome::Renewed, authorized: true, lease: Some(lease), detail: String::new() };
+    elector.fence(&elector.hook().unwrap(), &d, Cycle::start(t0)).await;
+    let e = eng.lock().unwrap();
+    assert_eq!((e.late, e.demotes.clone()), (1, vec![5]), "{e:?}");
+    assert!(!e.primary);
+}
+
+#[tokio::test]
+async fn a_promote_that_fails_reads_the_engine_back_to_read_only() {
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::ZERO, CANONICAL_PG_WRITER_KEY, s(30), false).await;
+    eng.lock().unwrap().fail_promote = true;
+    // The lease lapsed and the engine reads as a primary: re-taken at epoch 6, and the promote that follows fails.
+    let d = elector.reconcile(&store, t0 + s(40)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Reacquired, true), "{d:?}");
+    let e = eng.lock().unwrap();
+    assert!(e.promotes.is_empty(), "{e:?}");
+    assert_eq!(e.demotes, vec![6], "{e:?}");
+    assert!(!e.primary, "the engine was left writable");
+}
+
+#[tokio::test]
+async fn a_fence_below_the_lease_epoch_is_this_nodes_own_and_the_lease_is_retaken() {
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::ZERO, CANONICAL_PG_WRITER_KEY, s(30), true).await;
+    {
+        let mut e = eng.lock().unwrap();
+        e.fenced_epoch = 4;
+        e.promoted_epoch = 4;
+    }
+    let d = elector.reconcile(&store, t0 + s(40)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Reacquired, true), "{d:?}");
+    assert_eq!(eng.lock().unwrap().promotes, vec![6]);
+}
+
+#[tokio::test]
+async fn a_fence_above_the_lease_epoch_is_not_this_nodes_and_the_lease_is_not_retaken() {
+    let (store, eng, elector, t0, _dirs) = short_lease_holder(Duration::ZERO, CANONICAL_PG_WRITER_KEY, s(30), true).await;
+    {
+        let mut e = eng.lock().unwrap();
+        e.fenced_epoch = 7;
+        e.promoted_epoch = 7;
+    }
+    let d = elector.reconcile(&store, t0 + s(40)).await;
+    assert!(!d.authorized, "{d:?}");
+    assert!(eng.lock().unwrap().promotes.is_empty());
+}
+
+#[tokio::test]
+async fn a_position_published_before_the_lease_ended_does_not_let_a_member_take_over() {
+    let (t, t0) = trio((100, 100, 99)).await;
+    // c published while a still held the lease, and nothing since.
+    t.c.elector.reconcile(&t.store, t0 + s(20)).await;
+    let late = t0 + s(40);
+    let d = t.b.elector.reconcile(&t.store, late).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Expired, false), "{d:?}");
+    assert!(d.detail.contains("no fresh position of member c"), "{d:?}");
+    assert!(t.b.eng.lock().unwrap().promotes.is_empty());
+    // Once c has published after the lease ended, b takes over.
+    t.c.elector.reconcile(&t.store, late).await;
+    let d = t.b.elector.reconcile(&t.store, late + s(1)).await;
+    assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
+}
+
+#[tokio::test]
+async fn a_holder_that_never_published_blocks_a_takeover() {
+    let (t, t0) = trio((100, 100, 99)).await;
+    let key = format!("{}a", positions_prefix(CANONICAL_PG_WRITER_KEY));
+    t.store.delete(&key, 0).await.unwrap();
+    let late = t0 + s(40);
+    t.c.elector.reconcile(&t.store, late).await;
+    let d = t.b.elector.reconcile(&t.store, late).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Expired, false), "{d:?}");
+    assert!(d.detail.contains("no fresh position of member a"), "{d:?}");
+}
+
+#[tokio::test]
+async fn a_takeover_winner_that_died_before_it_published_as_the_primary_blocks_the_next_takeover() {
+    let (t, t0) = trio((100, 100, 99)).await;
+    let late = t0 + s(40);
+    t.c.elector.reconcile(&t.store, late).await;
+    let d = t.b.elector.reconcile(&t.store, late).await;
+    assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
+    // a meets b's lease while it runs, and is demoted by it.
+    t.a.elector.reconcile(&t.store, late + s(1)).await;
+    // b's last record was published before it promoted: a standby. It may alone hold the last acknowledged commit.
+    let later = late + s(100);
+    t.a.elector.reconcile(&t.store, later).await;
+    t.c.elector.reconcile(&t.store, later).await;
+    let d = t.c.elector.reconcile(&t.store, later + s(1)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Expired, false), "{d:?}");
+    assert!(d.detail.contains("no fresh position of member b"), "{d:?}");
+    assert_eq!(lease_of(&t.store).await.epoch, 6);
 }
