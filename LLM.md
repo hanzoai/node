@@ -661,3 +661,36 @@ A member acknowledges nothing it has not first made durable.
 
 A lease swap whose outcome is unknown (`BackendError::OutcomeUnknown`) reads the lease back and counts as
 won when the record is the one written (`Elector::swap`); any other read leaves the takeover unclaimed.
+
+## Member latency and the writer's health (`daemon/src/ha/latency.rs`, `cluster.rs`)
+
+- **Series.** Histograms (bounds 0.5 ms to 30 s) of a local commit (`hanzo_ha_commit_seconds`, writer and
+  followers), a term or vote persist (`hanzo_ha_term_persist_seconds`), an append to each member
+  (`hanzo_ha_replicate_seconds{member}`) and a heartbeat to each member (`hanzo_ha_heartbeat_seconds{member}`),
+  plus `hanzo_ha_term_claims_total{reason}` (`elected`, `write`, `stale`, `read`, `recovered`,
+  `uncertified`), `hanzo_ha_write_refused_total{reason}` (`quorum`: too few members seen alive to be the
+  writer, `catchup`, `batch`: a batch did not commit), `hanzo_ha_commit_inflight_seconds` (the age of the
+  oldest commit to the member's own log that has not returned, 0 when none runs: a commit that hangs is
+  invisible to the histogram until it ends) and `hanzo_ha_writer_changes_total`. Every reason is exported
+  at 0 from the start so `increase` sees the first one. Members are the configured peers only. Every point
+  to the collector carries `node`; the histogram's last bucket (the rest) is not sent with a bound, the
+  sample count carries it.
+- **Where.** `:2381/metrics` (Prometheus text) and `:2381/healthz` (`latency`: p50/p99 in ms over the last
+  minute per series, claims by reason). The same families go to the o11y collector every 15 s as histograms
+  under the same names as the text format.
+- **Log.** A commit, append or heartbeat over 250 ms, a term persist over 250 ms, every term claimed
+  (`claimed term T (reason)`), every term joined as a follower, and a batch that did not commit with its
+  error. All rate limited per signature.
+- **Why a term moves.** Every claim has a reason: the writer claims again after a batch that did not commit
+  (`write`), a member that answered with a higher term (`stale`), a read that learned one (`read`), a
+  recovery from a storage failure (`recovered`), a missing certificate (`uncertified`), and the first claim
+  after taking the role (`elected`).
+- **The writer is the healthiest member.** The writer is the lowest id among the members that can be
+  (`electable`), and a member that asks not to be the writer (`slow` in its heartbeat) is chosen only when
+  no other member can be. `probe_peers` and `cluster_role` use the same choice. A member asks when three
+  of its commits or term persists took over 1 s in the last minute (and for 5 minutes after the last such
+  minute), when it is more than 1024 revisions short of what the group holds, while the file `drain`
+  exists in its data directory, and from the moment hanzod receives SIGTERM (`StorageBackend::hand_over`,
+  first in the shutdown, at most 3 s: two heartbeat rounds). `touch <data_dir>/drain` hands the role to
+  the next member within a heartbeat; removing it gives the role back to the lowest id. A heartbeat from a
+  member that sends no `slow` asks nothing. If every member asks, the lowest id is the writer.

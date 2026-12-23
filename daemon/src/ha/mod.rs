@@ -17,6 +17,7 @@ pub mod hooks;
 pub mod keeper_adapter;
 pub mod keeper_server;
 pub mod kine;
+pub mod latency;
 pub mod lease_coordinator;
 pub mod lease_tls;
 pub mod pg_tls;
@@ -1225,6 +1226,16 @@ impl Ha {
                 }
             }
         })
+    }
+
+    /// Asks the other members to take the role of writer, and waits for them
+    /// to hear it, for at most three seconds. First on shutdown, so that a
+    /// stop costs the group a heartbeat and not a lease timeout.
+    pub async fn hand_over(&self) {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        if let Some(b) = backend {
+            let _ = tokio::time::timeout(Duration::from_secs(3), b.hand_over()).await;
+        }
     }
 
     pub async fn stop_embedded(&self) {

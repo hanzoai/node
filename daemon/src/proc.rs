@@ -298,6 +298,20 @@ pub fn should_log_signature(signature: &str, min_interval: Duration) -> Option<u
     }
 }
 
+/// Runs `f` on a thread of its own and returns the receiver of its result. The thread is never joined: a
+/// caller that stops waiting, or a runtime that shuts down, does not wait for `f`, which is the point when `f`
+/// touches a disk that stalls. If no thread can be made the receiver resolves with an error.
+pub fn on_thread<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new().name(name.to_string()).spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx
+}
+
 /// Emit an error line to stderr at most once per second per `signature`.
 pub fn rate_limited_eprintln(signature: &str, msg: &str) {
     if let Some(suppressed) = should_log_signature(signature, Duration::from_secs(1)) {

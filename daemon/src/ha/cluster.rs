@@ -8,6 +8,7 @@ use crate::ha::backend::{
     BackendError, BackendStatus, BatchOp, EventBatch, KeyValue, StorageBackend, WatchResult,
 };
 use crate::ha::hardstate::{self, Fault, HardState, MAX_TERM};
+use crate::ha::latency::{Claim, Latency, Refusal, SLOW};
 use crate::ha::quasar_bft::{
     compute_records_digest, decode_quorum_cert, encode_quorum_cert, BftError, QuasarBftConfig,
     QuasarBftEngine, MIN_BFT_COMMITTEE,
@@ -50,6 +51,20 @@ pub const HEALTH_VAL: &[u8] = br#"{"health":"true"}"#;
 
 /// Most writes one group commit takes; the rest wait for the next.
 const GROUP_MAX: usize = 256;
+/// A member this many revisions short of what the group holds asks not to be
+/// the writer: a batch in flight is a few hundred revisions at most.
+const BEHIND: i64 = 1024;
+/// How long a look for the file `drain` is waited for before the last answer stands.
+const DRAIN_LOOK: Duration = Duration::from_millis(100);
+
+/// Clears a flag when dropped, whether or not the work it guarded ran.
+struct Release(Arc<AtomicBool>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 struct GroupSlot {
     id: u64,
@@ -720,6 +735,8 @@ struct PeerState {
     revision: i64,
     last_entry_term: u64,
     compact_revision: i64,
+    /// The member asked not to be the writer in its last heartbeat.
+    slow: bool,
 }
 
 struct ClusterState {
@@ -733,6 +750,18 @@ struct ClusterState {
     peer_probing: HashSet<String>,
     current_writer: String,
     writer_synced_term: u64,
+    /// Why the next term claim is made; none for the first claim after a
+    /// writer change.
+    resync: Option<Claim>,
+}
+
+impl ClusterState {
+    /// The next write claims a term and catches up first. The first reason
+    /// given stands until the claim is made.
+    fn resync(&mut self, why: Claim) {
+        self.writer_synced_term = 0;
+        self.resync.get_or_insert(why);
+    }
 }
 
 pub struct QuasarBackend {
@@ -744,6 +773,18 @@ pub struct QuasarBackend {
     write_mu: AsyncMutex<()>,
     /// Revisions this node has proposed and not yet committed locally.
     inflight: StdMutex<Option<(i64, i64)>>,
+    latency: Arc<Latency>,
+    /// This member asks the others not to make it the writer: its own commits
+    /// stalled, or an operator asked (see `refresh_slow`).
+    slow: AtomicBool,
+    /// `hand_over` was called: this member is on its way out.
+    leaving: AtomicBool,
+    /// The file `drain` was in the data directory when it was last looked for,
+    /// and whether a look is under way. The look is made off the runtime: on a
+    /// disk that stalls, a `stat` on the heartbeat's thread would hold the
+    /// heartbeat.
+    drained: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     /// Writes waiting for the next group commit.
     group: StdMutex<Vec<GroupSlot>>,
     group_seq: AtomicU64,
@@ -850,6 +891,7 @@ impl QuasarBackend {
                 revision: rev,
                 last_entry_term: last_term,
                 compact_revision: compact_rev,
+                slow: false,
             },
         );
 
@@ -877,9 +919,15 @@ impl QuasarBackend {
                 peer_probing: HashSet::new(),
                 current_writer: String::new(),
                 writer_synced_term: 0,
+                resync: None,
             }),
             write_mu: AsyncMutex::new(()),
             inflight: StdMutex::new(None),
+            latency: Arc::new(Latency::open(&cfg.node_id, &cfg.data_dir)),
+            slow: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
+            drained: Arc::new(AtomicBool::new(false)),
+            draining: Arc::new(AtomicBool::new(false)),
             group: StdMutex::new(Vec::new()),
             group_seq: AtomicU64::new(0),
             group_max: std::sync::atomic::AtomicUsize::new(group_max),
@@ -919,6 +967,11 @@ impl QuasarBackend {
                 b_hb.heartbeat_loop().await;
             });
             backend.bg_tasks.lock().unwrap().push(h);
+            backend
+                .bg_tasks
+                .lock()
+                .unwrap()
+                .push(crate::ha::latency::export(Arc::downgrade(&backend.latency)));
         }
 
         Ok(backend)
@@ -1045,7 +1098,7 @@ impl QuasarBackend {
         match outcome {
             Ok(Ok(())) => {
                 self.stalled.store(false, Ordering::Release);
-                self.state.write().unwrap().writer_synced_term = 0;
+                self.state.write().unwrap().resync(Claim::Recovered);
             }
             Ok(Err(e)) => self.storage_failed(&e, &format!("recovery: {e}")),
             Err(e) => self.halt(&format!("recovery panicked: {e}")),
@@ -1100,6 +1153,7 @@ impl QuasarBackend {
                 revision: rev,
                 last_entry_term: last_term,
                 compact_revision: compact_rev,
+                slow: self.slow.load(Ordering::Relaxed),
             },
         );
     }
@@ -1165,6 +1219,7 @@ impl QuasarBackend {
                 revision: 0,
                 last_entry_term: 0,
                 compact_revision: 0,
+                slow: false,
             });
         if entry.addr.is_empty() {
             entry.addr = fallback_addr;
@@ -1194,6 +1249,7 @@ impl QuasarBackend {
     /// `promise_mu` must be held. On error nothing has changed.
     async fn install_promise(&self, term: u64, voted_for: &str) -> Result<(), BackendError> {
         let started = Instant::now();
+        let running = self.latency.begin();
         let dir = self.cfg.data_dir.clone();
         let hs = HardState {
             term,
@@ -1209,7 +1265,9 @@ impl QuasarBackend {
                 BackendError::Internal(format!("quasar persist term {term}: {e}"))
             })?;
         self.persist_bft_term_if_needed(term).await?;
-        if started.elapsed() > self.cfg.heartbeat_interval {
+        drop(running);
+        self.latency.term.observe(started.elapsed());
+        if started.elapsed() > SLOW {
             crate::proc::rate_limited_eprintln(
                 "quasar.slow_promise",
                 &format!(
@@ -1255,6 +1313,15 @@ impl QuasarBackend {
         let vote = writer.unwrap_or(if term == cur { voted.as_str() } else { "" });
         if term > cur || vote != voted {
             self.install_promise(term, vote).await?;
+            if term > cur {
+                crate::proc::rate_limited_eprintln(
+                    "quasar.joined",
+                    &format!(
+                        "quasar[{}]: joined term {term} behind {vote:?} (was {cur})",
+                        self.cfg.node_id
+                    ),
+                );
+            }
         }
         Ok(Grant::Granted(term))
     }
@@ -1262,7 +1329,7 @@ impl QuasarBackend {
     /// Claims `term` for this node as the writer, durably. The term must be
     /// above every term this node has joined; if another term was joined in the
     /// meantime the claim fails and the caller starts over.
-    async fn claim_term(&self, term: u64) -> Result<u64, BackendError> {
+    async fn claim_term(&self, term: u64, why: Claim) -> Result<u64, BackendError> {
         let _promise = self.promise_mu.lock().await;
         if self.halted() {
             return Err(BackendError::Internal("quasar: member halted".into()));
@@ -1276,6 +1343,11 @@ impl QuasarBackend {
             )));
         }
         self.install_promise(term, &self.cfg.node_id).await?;
+        self.latency.claim(why);
+        crate::proc::rate_limited_eprintln(
+            "quasar.claimed",
+            &format!("quasar[{}]: claimed term {term} ({why:?})", self.cfg.node_id),
+        );
         Ok(term)
     }
 
@@ -1303,8 +1375,9 @@ impl QuasarBackend {
     /// moving, for a lease timeout: it cannot serve what it has not applied,
     /// and being alive and lowest-id must not hold the group. A heartbeat that
     /// has not yet reported a commit does not count as staying behind. Both
-    /// end when the member moves again. If every member is passed over, all stay electable so the
-    /// group is never left leaderless.
+    /// end when the member moves again. A member that asks not to be the writer
+    /// (`slow`) is chosen only when no other member can be. If every member is
+    /// passed over, all stay electable so the group is never left leaderless.
     fn electable(&self, st: &ClusterState, ids: &[String], now: Instant) -> Vec<String> {
         let rev = |id: &String| {
             if *id == self.cfg.node_id {
@@ -1334,10 +1407,82 @@ impl QuasarBackend {
             .filter(|id| moved[*id].1.is_none_or(|t| now.duration_since(t) <= self.cfg.lease_timeout))
             .cloned()
             .collect();
-        if ok.is_empty() {
-            ids.to_vec()
-        } else {
+        let preferred: Vec<String> = ok
+            .iter()
+            .filter(|id| !st.alive.get(*id).is_some_and(|p| p.slow))
+            .cloned()
+            .collect();
+        if !preferred.is_empty() {
+            preferred
+        } else if !ok.is_empty() {
             ok
+        } else {
+            ids.to_vec()
+        }
+    }
+
+    /// The highest revision a member of the group holds, as far as this one
+    /// has heard: its own, and each other member's last heartbeat within a
+    /// lease timeout.
+    fn group_revision(&self) -> i64 {
+        let now = Instant::now();
+        let st = self.state.read().unwrap();
+        st.alive
+            .values()
+            .filter(|p| now.duration_since(p.last_seen) <= self.cfg.lease_timeout)
+            .map(|p| p.revision)
+            .max()
+            .unwrap_or(0)
+            .max(self.store.current_revision())
+    }
+
+    /// Whether the file `drain` is in the data directory. One look at a time,
+    /// off the runtime, and no more than `DRAIN_LOOK` is waited for: past that
+    /// the answer of the last look that finished stands.
+    async fn drain_requested(&self) -> bool {
+        if !self.draining.swap(true, Ordering::AcqRel) {
+            let path = self.cfg.data_dir.join("drain");
+            let seen = Arc::clone(&self.drained);
+            let busy = Release(Arc::clone(&self.draining));
+            let done = crate::proc::on_thread("quasar-drain", move || {
+                seen.store(path.exists(), Ordering::Relaxed);
+                drop(busy);
+            });
+            let _ = tokio::time::timeout(DRAIN_LOOK, done).await;
+        }
+        self.drained.load(Ordering::Relaxed)
+    }
+
+    /// Settles whether this member asks not to be the writer: it is leaving,
+    /// its own commits stalled (`Latency::slow`), it is more than `BEHIND`
+    /// revisions short of what the group holds, or the file `drain` is in its
+    /// data directory. The file is the operator's way to hand the role to
+    /// another member and to take it back: it needs no connection, only the
+    /// right to write there.
+    async fn refresh_slow(&self) {
+        let leaving = self.leaving.load(Ordering::Relaxed);
+        let drained = self.drain_requested().await;
+        let stalled = self.latency.slow();
+        let behind = self.store.current_revision().saturating_add(BEHIND) < self.group_revision();
+        let slow = leaving || drained || stalled || behind;
+        if self.slow.swap(slow, Ordering::Relaxed) != slow {
+            let why = if leaving {
+                "leaving"
+            } else if drained {
+                "drain file"
+            } else if stalled {
+                "commits stalled"
+            } else {
+                "behind the group"
+            };
+            crate::proc::rate_limited_eprintln(
+                "quasar.slow_changed",
+                &format!(
+                    "quasar[{}]: {} the writer role ({why})",
+                    self.cfg.node_id,
+                    if slow { "asks the others to take" } else { "no longer asks the others to keep" }
+                ),
+            );
         }
     }
 
@@ -1508,6 +1653,7 @@ impl QuasarBackend {
                     revision: msg.revision,
                     last_entry_term: msg.last_entry_term,
                     compact_revision: msg.compact_revision,
+                    slow: msg.slow,
                 },
             );
             st.peer_fail.remove(&msg.node_id);
@@ -1540,6 +1686,7 @@ impl QuasarBackend {
                     if self.out_of_room() {
                         self.recover().await;
                     }
+                    self.refresh_slow().await;
                     self.probe_peers().await;
                     if retain_revs > 0 && last_compact_check.elapsed() >= Duration::from_secs(30) {
                         last_compact_check = Instant::now();
@@ -1591,6 +1738,7 @@ impl QuasarBackend {
                 compact_revision: local_compact,
                 writer_id: st.current_writer.clone(),
                 alive_count: st.alive.len() as u32,
+                slow: self.slow.load(Ordering::Relaxed),
             })
         };
 
@@ -1686,10 +1834,11 @@ impl QuasarBackend {
                 }
             }
             alive_ids.sort();
-            let new_writer = alive_ids
-                .first()
-                .cloned()
-                .unwrap_or_else(|| self.cfg.node_id.clone());
+            let new_writer = if alive_ids.is_empty() {
+                self.cfg.node_id.clone()
+            } else {
+                self.electable(&st, &alive_ids, now)[0].clone()
+            };
             let raised = if new_writer != st.current_writer {
                 crate::proc::rate_limited_eprintln(
                     "quasar.writer_changed",
@@ -1698,6 +1847,7 @@ impl QuasarBackend {
                         self.cfg.node_id, st.current_writer, new_writer, alive_ids, self.cfg.quorum
                     ),
                 );
+                self.latency.writer_changed();
                 st.current_writer = new_writer.clone();
                 (new_writer == self.cfg.node_id && alive_ids.len() >= self.cfg.quorum)
                     .then(|| self.next_term(max_term))
@@ -1716,7 +1866,7 @@ impl QuasarBackend {
         if let Some(t) = raised_term {
             // The claim is on disk before any append carries the term. If it
             // fails, `ensure_writer_synced` claims again before the next write.
-            if self.claim_term(t).await.is_ok() {
+            if self.claim_term(t, Claim::Elected).await.is_ok() {
                 self.state.write().unwrap().writer_synced_term = 0;
             }
         }
@@ -1729,11 +1879,13 @@ impl QuasarBackend {
     }
 
     async fn probe_one(&self, peer: &PeerInfo, payload: Vec<u8>, timeout: Duration) {
-        match self
+        let sent = Instant::now();
+        let answered = self
             .transport
             .call(&peer.addr, MSG_HEARTBEAT_REQ, payload, timeout)
-            .await
-        {
+            .await;
+        self.timed(&self.latency.heartbeat(&peer.id), sent, "heartbeat", Some(&peer.id));
+        match answered {
             Ok(resp_frame) if resp_frame.msg_type == MSG_HEARTBEAT_RESP => {
                 // The member dialed is the member that answers.
                 if let Ok(resp) = decode_heartbeat(&resp_frame.payload) {
@@ -1977,6 +2129,7 @@ impl QuasarBackend {
         };
 
         if alive_count < self.cfg.quorum {
+            self.latency.refused(Refusal::Quorum);
             self.note_sync(Some(format!(
                 "cannot become writer: {alive_count} of {} members seen alive, {} needed",
                 self.cfg.peers.len().max(self.cfg.quorum),
@@ -1987,6 +2140,7 @@ impl QuasarBackend {
 
         if let Some((bp, force_snap)) = best_peer {
             if let Err(e) = self.catch_up_from(&bp.addr, bp.revision, force_snap).await {
+                self.latency.refused(Refusal::Catchup);
                 self.note_sync(Some(format!(
                     "cannot become writer: catch-up from {} (revision {}, local {}) failed: {e}",
                     bp.id,
@@ -2000,7 +2154,14 @@ impl QuasarBackend {
 
         // Every term this node writes under is on disk before an append
         // carries it.
-        let new_term = self.claim_term(self.next_term(max_term)).await?;
+        let why = self.state.write().unwrap().resync.take().unwrap_or(Claim::Elected);
+        let new_term = match self.claim_term(self.next_term(max_term), why).await {
+            Ok(t) => t,
+            Err(e) => {
+                self.state.write().unwrap().resync.get_or_insert(why);
+                return Err(e);
+            }
+        };
         self.state.write().unwrap().writer_synced_term = new_term;
         Ok(new_term)
     }
@@ -2079,7 +2240,26 @@ impl QuasarBackend {
         if self.store.current_revision() != prev_rev {
             return Err(BackendError::NoLeader);
         }
-        self.store.commit_records_async(records).await
+        let started = Instant::now();
+        let running = self.latency.begin();
+        let committed = self.store.commit_records_async(records).await;
+        drop(running);
+        self.timed(&self.latency.commit, started, "commit", None);
+        committed
+    }
+
+    /// Records how long `what` took, and says so when it took longer than
+    /// `SLOW`. A member is named when the time includes its answer.
+    fn timed(&self, series: &crate::ha::latency::Histogram, started: Instant, what: &str, member: Option<&str>) {
+        let took = started.elapsed();
+        series.observe(took);
+        if took > SLOW {
+            let who = member.unwrap_or("local");
+            crate::proc::rate_limited_eprintln(
+                &format!("quasar.slow.{what}.{who}"),
+                &format!("quasar[{}]: {what} with {who} took {took:?}", self.cfg.node_id),
+            );
+        }
     }
 
     async fn replicate_batch_to_quorum(
@@ -2120,12 +2300,20 @@ impl QuasarBackend {
             }),
             Err(e) => Err(e),
         };
-        if written.is_err() {
+        if let Err(e) = &written {
             // Some replica may hold records this node does not. The next write
             // claims a new term and catches up first, so a revision is never
             // written again under a term that may already hold a different
             // entry for it.
-            self.state.write().unwrap().writer_synced_term = 0;
+            crate::proc::rate_limited_eprintln(
+                "quasar.write_failed",
+                &format!(
+                    "quasar[{}]: a batch at term {term} did not commit: {e:?}",
+                    self.cfg.node_id
+                ),
+            );
+            self.latency.refused(Refusal::Batch);
+            self.state.write().unwrap().resync(Claim::Write);
         }
         written
     }
@@ -2205,7 +2393,7 @@ impl QuasarBackend {
                             let mut st = self.state.write().unwrap();
                             let t = stale_term;
                             let r = self.learn_locked(&mut st, t).then_some(t);
-                            st.writer_synced_term = 0;
+                            st.resync(Claim::Stale);
                             r
                         };
                         if let Some(t) = raised {
@@ -2219,7 +2407,7 @@ impl QuasarBackend {
         }
 
         let Some(cert) = cert_opt else {
-            self.state.write().unwrap().writer_synced_term = 0;
+            self.state.write().unwrap().resync(Claim::Uncertified);
             return Err(BackendError::NoLeader);
         };
 
@@ -2367,7 +2555,7 @@ impl QuasarBackend {
         if stale > 0 {
             let mut st = self.state.write().unwrap();
             self.learn_locked(&mut st, stale);
-            st.writer_synced_term = 0;
+            st.resync(Claim::Stale);
         }
         if acks == 0 && unknown == 0 {
             // Every peer refused or was never asked: nothing was applied.
@@ -2411,11 +2599,13 @@ impl QuasarBackend {
             prev_term,
             records: records.clone(),
         };
-        let resp = match self
+        let sent = Instant::now();
+        let exchanged = self
             .transport
             .exchange(&peer.addr, MSG_APPEND_REQ, encode_append_req(&req), timeout, 2)
-            .await
-        {
+            .await;
+        self.timed(&self.latency.replicate(&peer.id), sent, "append", Some(&peer.id));
+        let resp = match exchanged {
             Ok(f) if f.msg_type == MSG_APPEND_RESP => match decode_append_resp(&f.payload) {
                 Ok(r) => r,
                 Err(_) => {
@@ -2569,7 +2759,7 @@ impl QuasarBackend {
                         let mut st = self.state.write().unwrap();
                         let raised = self.learn_locked(&mut st, max_term);
                         if raised {
-                            st.writer_synced_term = 0;
+                            st.resync(Claim::Read);
                         }
                         raised
                     };
@@ -3233,6 +3423,7 @@ impl QuasarBackend {
                 compact_revision: compact_rev,
                 writer_id,
                 alive_count: alive.len() as u32,
+                slow: self.slow.load(Ordering::Relaxed),
             }),
         }
     }
@@ -3640,7 +3831,12 @@ impl QuasarBackend {
             };
         }
 
-        if let Err(e) = self.store.commit_records_async(req.records).await {
+        let applying = Instant::now();
+        let running = self.latency.begin();
+        let applied = self.store.commit_records_async(req.records).await;
+        drop(running);
+        self.timed(&self.latency.commit, applying, "commit", None);
+        if let Err(e) = applied {
             return ZapFrame {
                 msg_type: MSG_APPEND_RESP,
                 flags: 0,
@@ -4075,6 +4271,20 @@ impl StorageBackend for Arc<QuasarBackend> {
         Ok(())
     }
 
+    async fn hand_over(&self) {
+        if !self.cfg.is_clustered() || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.leaving.store(true, Ordering::Relaxed);
+        self.refresh_slow().await;
+        // One round tells every member that answers; a second, one heartbeat
+        // later, finds the new writer already serving.
+        for _ in 0..2 {
+            self.probe_peers().await;
+            tokio::time::sleep(self.cfg.heartbeat_interval).await;
+        }
+    }
+
     async fn stop(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.stop_notify.notify_waiters();
@@ -4278,6 +4488,7 @@ impl StorageBackend for Arc<QuasarBackend> {
             db_size: self.store.db_size(),
             last_sync_error: self.sync_error.lock().unwrap().clone(),
             sync_failures: self.sync_failures.load(Ordering::Relaxed),
+            latency: Some(Arc::clone(&self.latency)),
         }
     }
 }

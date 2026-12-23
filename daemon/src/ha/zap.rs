@@ -519,6 +519,9 @@ pub struct HeartbeatMsg {
     pub compact_revision: i64,
     pub writer_id: String,
     pub alive_count: u32,
+    /// The member asks not to be the writer while another member can be.
+    /// Absent from a heartbeat of a member that does not send it.
+    pub slow: bool,
 }
 
 pub fn encode_heartbeat(m: &HeartbeatMsg) -> Vec<u8> {
@@ -531,6 +534,7 @@ pub fn encode_heartbeat(m: &HeartbeatMsg) -> Vec<u8> {
     w.i64(m.compact_revision);
     w.str(&m.writer_id);
     w.u32(m.alive_count);
+    w.bool(m.slow);
     w.buf
 }
 
@@ -545,6 +549,7 @@ pub fn decode_heartbeat(b: &[u8]) -> io::Result<HeartbeatMsg> {
         compact_revision: r.i64()?,
         writer_id: r.str()?,
         alive_count: r.u32()?,
+        slow: r.bool().unwrap_or(false),
     })
 }
 

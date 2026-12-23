@@ -109,6 +109,8 @@ pub struct BackendStatus {
     pub last_sync_error: String,
     /// How many times it failed since start.
     pub sync_failures: u64,
+    /// How long this member's work takes, for the member that keeps the figures.
+    pub latency: Option<std::sync::Arc<crate::ha::latency::Latency>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +189,9 @@ pub enum BatchOp {
 pub trait StorageBackend: Send + Sync {
     async fn start(&self) -> Result<(), BackendError>;
     async fn stop(&self);
+    /// Asks the other members to take any role this one holds, and returns
+    /// when they have heard. The member keeps serving until `stop`.
+    async fn hand_over(&self) {}
     async fn current_revision(&self) -> Result<i64, BackendError>;
     async fn get(
         &self,

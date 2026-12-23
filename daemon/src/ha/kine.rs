@@ -210,6 +210,10 @@ async fn serve_metrics_http(ln: TcpListener, backend: Arc<dyn StorageBackend>) {
                     } else {
                         "503 Service Unavailable"
                     };
+                    let latency = st
+                        .latency
+                        .as_ref()
+                        .map_or(serde_json::Value::Null, |l| l.summary());
                     let json = serde_json::json!({
                         "ok": st.has_quorum,
                         "backend": st.backend,
@@ -224,6 +228,7 @@ async fn serve_metrics_http(ln: TcpListener, backend: Arc<dyn StorageBackend>) {
                         "db_size": st.db_size,
                         "last_sync_error": st.last_sync_error,
                         "sync_failures": st.sync_failures,
+                        "latency": latency,
                     });
                     (code, "application/json", json.to_string())
                 }
@@ -250,7 +255,7 @@ hanzo_ha_sync_failures_total {}\n",
                         st.alive_peers.len(),
                         st.db_size,
                         st.sync_failures,
-                    );
+                    ) + &st.latency.as_ref().map(|l| l.exposition()).unwrap_or_default();
                     ("200 OK", "text/plain; version=0.0.4", body)
                 }
                 _ => ("404 Not Found", "text/plain", "not found\n".to_string()),

@@ -272,6 +272,7 @@ async fn a_term_out_of_reach_is_neither_followed_nor_learned() {
         compact_revision: 0,
         writer_id: String::new(),
         alive_count: 2,
+        ..Default::default()
     })
     .await;
     assert_eq!(b.status().term, 0);
@@ -311,6 +312,7 @@ async fn an_abandoned_write_releases_its_claim_on_the_revisions() {
         compact_revision: 0,
         writer_id: String::new(),
         alive_count: 2,
+        ..Default::default()
     })
     .await;
 
@@ -527,6 +529,7 @@ fn hello(id: &str, addr: &str) -> HeartbeatMsg {
         compact_revision: 0,
         writer_id: id.into(),
         alive_count: 3,
+        ..Default::default()
     }
 }
 
@@ -549,6 +552,7 @@ async fn majority_holds(b: &Arc<QuasarBackend>, n1_addr: &str, revision: i64, la
             compact_revision: 0,
             writer_id: "n0".into(),
             alive_count: 3,
+            ..Default::default()
         })
         .await;
     }
@@ -751,6 +755,34 @@ async fn a_failed_write_makes_the_next_one_claim_a_new_term() {
     assert!(matches!(second, Err(BackendError::OutcomeUnknown(_))), "{second:?}");
     assert!(b.status().term > t1, "the retry reused term {t1}");
     assert_eq!(promised(dir.path()).0, b.status().term);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_term_claimed_after_a_failed_write_is_counted_with_that_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
+    c.rpc_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(hello("n1", &s1)).await;
+
+    for v in [b"x", b"y"] {
+        let w = b.create_inner("/k", v.to_vec(), 0, false).await;
+        assert!(matches!(w, Err(BackendError::OutcomeUnknown(_))), "{w:?}");
+    }
+    let l = b.status().latency.expect("a clustered member keeps its latencies");
+    let summary = l.summary();
+    // The claims before the first write had no failure behind them; the one
+    // after it followed the failed write, and only that one.
+    assert!(summary["claims"]["elected"].as_u64() >= Some(1), "{summary}");
+    assert_eq!(summary["claims"]["write"], serde_json::json!(1), "{summary}");
+    // Both silent members were asked, and each ask was timed up to the timeout.
+    for id in ["n1", "n2"] {
+        assert!(l.replicate(id).quantile(0.5).is_some(), "{id}: {summary}");
+    }
+    assert!(l.exposition().contains("hanzo_ha_term_claims_total{reason=\"write\"} 1\n"));
     StorageBackend::stop(&b).await;
 }
 
@@ -1020,6 +1052,7 @@ async fn a_tail_that_no_majority_holds_never_replaces_this_members() {
         compact_revision: 0,
         writer_id: "n1".into(),
         alive_count: 3,
+        ..Default::default()
     })
     .await;
     assert!(b.catch_up_from(&addr, 1, true).await.is_err());
@@ -1055,6 +1088,7 @@ async fn a_fork_in_the_pull_is_not_replaced_by_a_tail_only_the_peer_holds() {
         compact_revision: 0,
         writer_id: "n1".into(),
         alive_count: 3,
+        ..Default::default()
     })
     .await;
     assert!(b.catch_up_from(&addr, 2, false).await.is_err());
@@ -1307,6 +1341,7 @@ fn beat(id: &str, revision: i64) -> HeartbeatMsg {
         compact_revision: 0,
         writer_id: String::new(),
         alive_count: 3,
+        ..Default::default()
     }
 }
 
@@ -1797,4 +1832,290 @@ async fn a_single_member_write_whose_append_failed_reports_an_unknown_outcome() 
     b.store.close().unwrap();
     let r = b.create("/k", b"v".to_vec(), 0).await;
     assert!(matches!(r, Err(BackendError::OutcomeUnknown(_))), "{r:?}");
+}
+
+// ── A member that stalls, or is drained, is not made the writer ──────────────
+
+/// A free loopback address.
+fn free_addr() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().to_string()
+}
+
+async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+/// `n` members on loopback, each hearing the others, started.
+async fn group(n: usize) -> (Vec<tempfile::TempDir>, Vec<Arc<QuasarBackend>>) {
+    let ids: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+    let addrs: Vec<String> = ids.iter().map(|_| free_addr()).collect();
+    let peers: Vec<PeerInfo> = ids.iter().zip(&addrs).map(|(i, a)| peer(i, a)).collect();
+    let dirs: Vec<_> = ids.iter().map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes = Vec::new();
+    for i in 0..n {
+        nodes.push(
+            QuasarBackend::open(QuasarConfig {
+                data_dir: dirs[i].path().to_path_buf(),
+                node_id: ids[i].clone(),
+                listen_addr: addrs[i].clone(),
+                advertise_addr: addrs[i].clone(),
+                peers: peers.clone(),
+                quorum: n / 2 + 1,
+                heartbeat_interval: Duration::from_millis(80),
+                lease_timeout: Duration::from_millis(600),
+                rpc_timeout: Duration::from_secs(2),
+                sync_writes: true,
+                bft: None,
+            })
+            .await
+            .unwrap(),
+        );
+    }
+    let started: Vec<_> = nodes
+        .iter()
+        .map(|n| {
+            let n = Arc::clone(n);
+            tokio::spawn(async move { StorageBackend::start(&n).await })
+        })
+        .collect();
+    for s in started {
+        s.await.unwrap().unwrap();
+    }
+    eventually("every member hears every other", || {
+        nodes.iter().all(|m| m.cluster_role().4.len() == n)
+    })
+    .await;
+    (dirs, nodes)
+}
+
+async fn holds(nodes: &[Arc<QuasarBackend>], keys: &[&str]) {
+    for n in nodes {
+        eventually("every member holds what was written", || {
+            keys.iter().all(|k| n.store.get(k, 0, false).is_ok_and(|(_, kv)| kv.is_some()))
+        })
+        .await;
+    }
+}
+
+async fn asking(b: &Arc<QuasarBackend>, slow: bool) {
+    b.leaving.store(slow, Ordering::Relaxed);
+    b.refresh_slow().await;
+    let mut st = b.state.write().unwrap();
+    b.update_self_alive_locked(&mut st);
+}
+
+#[tokio::test]
+async fn a_member_that_asks_not_to_be_the_writer_is_passed_over_while_another_can_be() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(hello("n1", &s1)).await;
+    b.ingest_heartbeat(hello("n2", &s2)).await;
+    let writer = |b: &Arc<QuasarBackend>| b.cluster_role().1;
+    assert_eq!(writer(&b), "n0");
+
+    // The lowest member asks: the next one is the writer.
+    asking(&b, true).await;
+    assert_eq!(writer(&b), "n1");
+
+    // Heard from the next one too: the third.
+    b.ingest_heartbeat(HeartbeatMsg { slow: true, ..hello("n1", &s1) }).await;
+    assert_eq!(writer(&b), "n2");
+
+    // Every member asking leaves the group a writer, the lowest.
+    b.ingest_heartbeat(HeartbeatMsg { slow: true, ..hello("n2", &s2) }).await;
+    assert_eq!(writer(&b), "n0");
+
+    // The lowest stops asking and the others still do: it is the writer again.
+    asking(&b, false).await;
+    assert_eq!(writer(&b), "n0");
+    b.ingest_heartbeat(hello("n1", &s1)).await;
+    assert_eq!(writer(&b), "n0");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn the_writer_that_the_group_settles_on_is_the_one_a_probe_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
+    c.rpc_timeout = Duration::from_millis(200);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(hello("n1", &s1)).await;
+    b.ingest_heartbeat(hello("n2", &s2)).await;
+    asking(&b, true).await;
+    b.probe_peers().await;
+    assert_eq!(b.state.read().unwrap().current_writer, "n1");
+    StorageBackend::stop(&b).await;
+}
+
+/// What a heartbeat was before a member could ask: the same fields, nothing after.
+fn heartbeat_before_the_ask(m: &HeartbeatMsg) -> Vec<u8> {
+    let mut w = crate::ha::zap::BinWriter::with_capacity(64);
+    w.str(&m.node_id);
+    w.str(&m.addr);
+    w.u64(m.term);
+    w.i64(m.revision);
+    w.u64(m.last_entry_term);
+    w.i64(m.compact_revision);
+    w.str(&m.writer_id);
+    w.u32(m.alive_count);
+    w.buf
+}
+
+#[test]
+fn a_heartbeat_is_what_it_was_with_one_byte_after_it_and_one_without_the_byte_asks_nothing() {
+    let m = HeartbeatMsg { slow: true, ..beat("n1", 5) };
+    let before = heartbeat_before_the_ask(&m);
+    // A member that asks sends the old heartbeat and a 1; one that does not, the old heartbeat and a 0.
+    let mut asks = before.clone();
+    asks.push(1);
+    assert_eq!(encode_heartbeat(&m), asks);
+    let mut quiet = before.clone();
+    quiet.push(0);
+    assert_eq!(encode_heartbeat(&HeartbeatMsg { slow: false, ..m.clone() }), quiet);
+    // The old heartbeat is read as it was, and asks nothing.
+    let d = decode_heartbeat(&before).unwrap();
+    assert!(!d.slow);
+    assert_eq!((d.node_id.as_str(), d.revision, d.term), ("n1", 5, m.term));
+    assert!(decode_heartbeat(&asks).unwrap().slow);
+    // A reply to an old member carries the byte too: what comes after the fields is not read by it.
+    assert_eq!(decode_heartbeat(&quiet).unwrap().revision, 5);
+}
+
+#[tokio::test]
+async fn a_member_far_behind_the_group_asks_not_to_be_the_writer_until_it_has_caught_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
+    let b = QuasarBackend::open(c).await.unwrap();
+    let at = |revision| {
+        let (s1, s2) = (s1.clone(), s2.clone());
+        move |id: &str| HeartbeatMsg {
+            revision,
+            ..hello(id, if id == "n1" { &s1 } else { &s2 })
+        }
+    };
+    let ahead = at(3 * BEHIND);
+    b.ingest_heartbeat(ahead("n1")).await;
+    b.ingest_heartbeat(ahead("n2")).await;
+    assert_eq!(b.group_revision(), 3 * BEHIND);
+    asking(&b, false).await;
+    assert_eq!(b.cluster_role().1, "n1", "n0 is far behind and was made the writer");
+
+    // Within a batch of the group it is the lowest member again.
+    let near = at(BEHIND - 1);
+    b.ingest_heartbeat(near("n1")).await;
+    b.ingest_heartbeat(near("n2")).await;
+    asking(&b, false).await;
+    assert_eq!(b.cluster_role().1, "n0");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_look_for_the_drain_file_that_does_not_return_does_not_hold_the_heartbeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    // A look that is under way and has not finished: the last answer stands, at once.
+    b.draining.store(true, Ordering::Release);
+    std::fs::write(dir.path().join("drain"), b"").unwrap();
+    let began = Instant::now();
+    b.refresh_slow().await;
+    assert!(began.elapsed() < Duration::from_millis(50), "{:?}", began.elapsed());
+    assert!(!b.slow.load(Ordering::Relaxed));
+    // Once it has finished, the next look finds the file.
+    b.draining.store(false, Ordering::Release);
+    b.refresh_slow().await;
+    assert!(b.slow.load(Ordering::Relaxed));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_file_hands_the_writer_role_to_the_next_member_and_removing_it_takes_it_back() {
+    let (_dirs, nodes) = group(3).await;
+    assert!(nodes.iter().all(|n| n.cluster_role().1 == "n0"));
+    nodes[2].create("/before", b"1".to_vec(), 0).await.unwrap();
+
+    let drain = nodes[0].cfg.data_dir.join("drain");
+    std::fs::write(&drain, b"").unwrap();
+    eventually("every member routes to n1", || nodes.iter().all(|n| n.cluster_role().1 == "n1")).await;
+    // Writes go on through any member; n1 takes them and n0 follows.
+    nodes[2].create("/during", b"2".to_vec(), 0).await.unwrap();
+    nodes[0].create("/from-the-drained", b"3".to_vec(), 0).await.unwrap();
+    holds(&nodes, &["/before", "/during", "/from-the-drained"]).await;
+
+    std::fs::remove_file(&drain).unwrap();
+    eventually("every member routes back to n0", || nodes.iter().all(|n| n.cluster_role().1 == "n0")).await;
+    nodes[1].create("/after", b"4".to_vec(), 0).await.unwrap();
+    holds(&nodes, &["/after"]).await;
+    for n in &nodes {
+        StorageBackend::stop(n).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_hands_over_is_not_the_writer_to_the_others_before_it_stops() {
+    let (_dirs, nodes) = group(3).await;
+    assert!(nodes.iter().all(|n| n.cluster_role().1 == "n0"));
+    nodes[2].create("/a", b"1".to_vec(), 0).await.unwrap();
+
+    StorageBackend::hand_over(&nodes[0]).await;
+    // The others have heard while n0 is still up and answering: this is a
+    // handover, not the lease timeout.
+    assert_eq!(nodes[1].cluster_role().4.len(), 3);
+    for n in &nodes {
+        assert_eq!(n.cluster_role().1, "n1", "{} still routes to n0", n.cfg.node_id);
+    }
+    nodes[2].create("/b", b"2".to_vec(), 0).await.unwrap();
+    nodes[0].create("/c", b"3".to_vec(), 0).await.unwrap();
+
+    StorageBackend::stop(&nodes[0]).await;
+    nodes[2].create("/d", b"4".to_vec(), 0).await.unwrap();
+    holds(&nodes[1..], &["/a", "/b", "/c", "/d"]).await;
+    StorageBackend::stop(&nodes[1]).await;
+    StorageBackend::stop(&nodes[2]).await;
+}
+
+/// One member passes another over for the role while the rest do not, and the
+/// third then stops: the two that are left must still commit through either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_members_that_disagree_on_the_writer_commit_through_either_when_the_third_stops() {
+    let (_dirs, nodes) = group(3).await;
+    nodes[2].create("/before", b"1".to_vec(), 0).await.unwrap();
+
+    // n1 has had n0's writes fail for longer than a lease: n1 holds n0 passed over, n0 and n2 do not.
+    nodes[1].serving.lock().unwrap().insert(
+        "n0".to_string(),
+        Serving { failures: 2, since: Instant::now(), until: Some(Instant::now() + Duration::from_secs(60)) },
+    );
+    eventually("n1 takes the role for itself", || nodes[1].cluster_role().1 == "n1").await;
+    assert_eq!(nodes[0].cluster_role().1, "n0");
+    assert_eq!(nodes[2].cluster_role().1, "n0");
+    StorageBackend::stop(&nodes[2]).await;
+
+    for (i, key) in [(0, "/through-n0"), (1, "/through-n1"), (0, "/again-n0"), (1, "/again-n1")] {
+        let began = Instant::now();
+        loop {
+            let r = tokio::time::timeout(Duration::from_secs(3), nodes[i].create(key, b"x".to_vec(), 0)).await;
+            if r.is_ok_and(|r| r.is_ok() || matches!(r, Err(BackendError::KeyExists))) {
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(15), "n{i} could not commit {key} in 15s");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    holds(&nodes[..2], &["/before", "/through-n0", "/through-n1", "/again-n0", "/again-n1"]).await;
+    StorageBackend::stop(&nodes[0]).await;
+    StorageBackend::stop(&nodes[1]).await;
 }

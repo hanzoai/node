@@ -603,6 +603,7 @@ async fn run() -> std::io::Result<()> {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+    ha_sub.hand_over().await;
     if let Some(tr) = target_runner {
         tr.shutdown();
     }
