@@ -597,6 +597,7 @@ pub(crate) mod tests {
             ("hanzo_ha.backup_label_timeline() RETURNS text", "hanzo_ha.backup_label_timeline()"),
             ("hanzo_ha.drop_writers() RETURNS integer", "hanzo_ha.drop_writers()"),
             ("hanzo_ha.ensure_slot(slot text) RETURNS void", "hanzo_ha.ensure_slot(text)"),
+            ("hanzo_ha.syncrep_waiters() RETURNS SETOF integer", "hanzo_ha.syncrep_waiters()"),
         ] {
             let at = code.find(&format!("CREATE OR REPLACE FUNCTION {create}")).unwrap_or_else(|| panic!("{create} is not created"));
             let head = &code[at..at + code[at..].find("AS $$").unwrap()];
@@ -624,9 +625,18 @@ pub(crate) mod tests {
                 "GRANT EXECUTE ON FUNCTION pg_catalog.pg_promote(boolean, integer), pg_catalog.pg_reload_conf(), pg_catalog.pg_ls_waldir() TO :\"hook_role\";",
                 "GRANT pg_read_all_settings TO :\"hook_role\";",
                 "GRANT USAGE ON SCHEMA hanzo_ha TO :\"hook_role\";",
-                "GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline(), hanzo_ha.drop_writers(), hanzo_ha.ensure_slot(text) TO :\"hook_role\";",
+                "GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline(), hanzo_ha.drop_writers(), hanzo_ha.ensure_slot(text), hanzo_ha.syncrep_waiters() TO :\"hook_role\";",
             ]
         );
+        // The waiters function returns backend ids and reads nothing else of pg_stat_activity: not the query, the user
+        // or the address, and the role is granted no pg_read_all_stats to read them itself.
+        let at = code.find("CREATE OR REPLACE FUNCTION hanzo_ha.syncrep_waiters()").unwrap();
+        let body = &code[at..at + code[at..].find("$$;").unwrap()];
+        assert!(body.contains("SELECT a.pid") && body.contains("a.wait_event_type = 'IPC' AND a.wait_event = 'SyncRep'"));
+        for never in ["a.query", "a.usename", "a.client_addr", "application_name", "backend_xid"] {
+            assert!(!body.contains(never), "the waiters function reads {never}");
+        }
+        assert!(!code.contains("pg_read_all_stats"));
         for never in ["pg_monitor", "pg_signal_backend", "pg_read_server_files", "pg_write_server_files", "pg_execute_server_program", "pg_read_all_data", "pg_write_all_data"] {
             assert!(!code.contains(never), "provision.sql names {never}");
         }

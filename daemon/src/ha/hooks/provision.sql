@@ -20,7 +20,7 @@
 --   ALTER SYSTEM on three parameters   fencing writes, opening a standby, pointing it at a new writer
 --   EXECUTE on pg_promote, pg_reload_conf, pg_ls_waldir
 --   pg_read_all_settings               primary_conninfo may not be read without it
---   EXECUTE on three functions below, each of which acts as the superuser that runs this file
+--   EXECUTE on four functions below, each of which acts as the superuser that runs this file
 -- It holds no superuser and no REPLICATION (a base backup is every file of the cluster), no pg_signal_backend
 -- (it would end any non-superuser's backend, a walsender's too), no pg_monitor (it reads every session's query) and
 -- no EXECUTE on pg_read_file, which reads global/1260 (every role's SCRAM verifier) and server.key.
@@ -184,15 +184,31 @@ BEGIN
 END
 $$;
 
+-- The backend ids of the sessions waiting for a synchronous standby to acknowledge a commit, and nothing else of
+-- pg_stat_activity: no query text, no state, no wait event of any other session. pg_stat_activity shows another role's
+-- wait event and query only to a superuser or pg_read_all_stats, and the hook's role holds neither. What the function
+-- adds to what the role already sees is which of the pids it can list (they come with user, database and
+-- application name) are waiting for the standby.
+CREATE OR REPLACE FUNCTION hanzo_ha.syncrep_waiters() RETURNS SETOF integer
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+  SELECT a.pid
+  FROM pg_catalog.pg_stat_activity a
+  WHERE a.wait_event_type = 'IPC' AND a.wait_event = 'SyncRep'
+$$;
+
 ALTER FUNCTION hanzo_ha.backup_label_timeline() OWNER TO CURRENT_USER;
 ALTER FUNCTION hanzo_ha.drop_writers() OWNER TO CURRENT_USER;
 ALTER FUNCTION hanzo_ha.ensure_slot(text) OWNER TO CURRENT_USER;
+ALTER FUNCTION hanzo_ha.syncrep_waiters() OWNER TO CURRENT_USER;
 REVOKE ALL ON FUNCTION hanzo_ha.backup_label_timeline() FROM PUBLIC;
 REVOKE ALL ON FUNCTION hanzo_ha.drop_writers() FROM PUBLIC;
 REVOKE ALL ON FUNCTION hanzo_ha.ensure_slot(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION hanzo_ha.syncrep_waiters() FROM PUBLIC;
 
 GRANT ALTER SYSTEM ON PARAMETER default_transaction_read_only, synchronous_standby_names, primary_conninfo TO :"hook_role";
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_promote(boolean, integer), pg_catalog.pg_reload_conf(), pg_catalog.pg_ls_waldir() TO :"hook_role";
 GRANT pg_read_all_settings TO :"hook_role";
 GRANT USAGE ON SCHEMA hanzo_ha TO :"hook_role";
-GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline(), hanzo_ha.drop_writers(), hanzo_ha.ensure_slot(text) TO :"hook_role";
+GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline(), hanzo_ha.drop_writers(), hanzo_ha.ensure_slot(text), hanzo_ha.syncrep_waiters() TO :"hook_role";

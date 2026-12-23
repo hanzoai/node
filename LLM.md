@@ -422,9 +422,11 @@ that exists: refused when it owns an object in any database or holds a grant in 
 `DROP OWNED BY`, its members revoked and its per-role settings reset, a membership beyond `pg_read_all_settings`
 refused; the run stops if anything of it remains. It grants `ALTER SYSTEM` on `default_transaction_read_only`,
 `synchronous_standby_names` and `primary_conninfo`, `EXECUTE` on `pg_promote`, `pg_reload_conf` and
-`pg_ls_waldir`, and `EXECUTE` on three SECURITY DEFINER functions it creates: `backup_label_timeline()`,
-`drop_writers()` (ends the client sessions of roles that are not superusers, the hook's own role's excepted) and
-`ensure_slot(name)` (a physical slot, a right of REPLICATION the role does not hold). `ALTER SYSTEM` on
+`pg_ls_waldir`, and `EXECUTE` on four SECURITY DEFINER functions it creates: `backup_label_timeline()`,
+`drop_writers()` (ends the client sessions of roles that are not superusers, the hook's own role's excepted),
+`ensure_slot(name)` (a physical slot, a right of REPLICATION the role does not hold) and `syncrep_waiters()` (the
+backend ids of the sessions waiting on a synchronous standby, nothing else of `pg_stat_activity`: the role holds no
+`pg_read_all_stats`, which would show every session's query text). `ALTER SYSTEM` on
 `primary_conninfo` takes any value (Postgres cannot limit a parameter grant to one), so the replication role signs in
 with a certificate, or with a password under `require_auth=scram-sha-256` (libpq 16) written in the template. The
 follow template carries no `password` and no fixed `hostaddr`. Not run against a live Postgres. A mark of `u64::MAX` is never exceeded; the re-seed of
