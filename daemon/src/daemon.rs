@@ -336,12 +336,6 @@ impl Daemon {
             me::effective_identity().map(|id| me::label(&id)).unwrap_or_default()
         } else if sandbox_route {
             match req.bearer() {
-                Some(b) if file_token_matches("HANZO_SANDBOX_TOKEN_FILE", b) => {
-                    let p = crate::sandbox_vm::service_principal();
-                    let label = p.label();
-                    token = Some(p);
-                    label
-                }
                 Some(b) => match self.verify_bearer_only(b).await {
                     Ok(p) => {
                         let label = p.label();
@@ -1081,6 +1075,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn sandbox_route_is_fail_closed_and_accepts_verified_cloud_credentials() {
         let dir = tempfile::tempdir().unwrap();
+        // A bearer kept in a file is no way in: the variable that once named it is
+        // ignored, so a token on disk admits nobody.
         let tok_path = dir.path().join("sandbox.token");
         let secret = "test-sandbox-service-token-abcdef0123456789abcdef0123456789";
         std::fs::write(&tok_path, format!("{secret}\n")).unwrap();
@@ -1101,9 +1097,7 @@ mod tests {
         let status = |r: (Reply, Option<Busy>)| match r.0 { Reply::Whole(w) => w.status, _ => panic!() };
         assert_eq!(status(d.handle(Via::Http, req("GET", "/v1/sandbox")).await), 401);
         assert_eq!(status(d.handle(Via::Http, req_with_bearer("POST", "/v1/sandbox/create", Some("wrong"))).await), 401);
-        let (Reply::Whole(ok), _) = d.handle(Via::Http, req_with_bearer("GET", "/v1/sandbox", Some(secret))).await else { panic!() };
-        assert_eq!(ok.status, 200);
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&ok.body).unwrap()["who"], "hanzo/hanzo-cloud");
+        assert_eq!(status(d.handle(Via::Http, req_with_bearer("GET", "/v1/sandbox", Some(secret))).await), 401);
         let jwt = oidc.sign_claims(serde_json::json!({
             "owner": "hanzo", "name": "hanzo-cloud", "sub": "app-cloud-1",
             "aud": ["hanzo-cloud"], "azp": "hanzo-cloud", "tokenType": "access-token", "type": "application",

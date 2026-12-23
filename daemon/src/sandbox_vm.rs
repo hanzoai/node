@@ -5,11 +5,11 @@
 //!
 //! Spawns ephemeral or persistent `hanzo-vm` peers directly under host `hanzod`'s
 //! `memory_admission` ledger:
-//! - Fail-closed authentication: accepts only Cloud's verified machine/service
+//! - Fail-closed authentication: accepts only Cloud's verified machine
 //!   credential (IAM `type: "application"` access token matching the configured
-//!   allowlist, or constant-time `HANZO_SANDBOX_TOKEN_FILE` service bearer).
-//!   Rejects unauthenticated callers, interactive user tokens, impersonated/actor
-//!   tokens, and unauthorized applications.
+//!   allowlist). Rejects unauthenticated callers, interactive user tokens,
+//!   impersonated/actor tokens, and unauthorized applications. No bearer kept in a
+//!   file or the environment admits anyone.
 //! - Enforces per-sandbox CPU, RAM, disk, concurrency, and network ceilings.
 //! - Runs with `--zt` dark-network mode by default so sandboxes can never reach
 //!   the host loopback or LAN.

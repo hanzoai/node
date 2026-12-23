@@ -391,22 +391,3 @@ pub fn build_sandbox_args(
     }
     args
 }
-
-
-/// Verified principal synthesized when a caller presents the constant-time
-/// service credential stored at `HANZO_SANDBOX_TOKEN_FILE`.
-pub fn service_principal() -> crate::auth::Principal {
-    crate::auth::Principal {
-        owner: "hanzo".into(),
-        name: "hanzo-cloud".into(),
-        sub: "service:hanzo-cloud".into(),
-        aud: vec!["hanzo-cloud".into()],
-        azp: "hanzo-cloud".into(),
-        token_type: "access-token".into(),
-        class: "application".into(),
-        scope: "sandbox:manage".into(),
-        imp: false,
-        acted: false,
-        orgs: vec![],
-    }
-}
