@@ -442,17 +442,16 @@ fn hook_configuration_is_paired_loopback_and_needs_three_members() {
     assert!(LeaseCoordinatorConfig::from_lookup("a", &members, env(remote)).is_err());
 }
 
-#[tokio::test]
-async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive() {
+/// A holder whose hook restarted: the engine is still the primary at the lease's epoch, but `init` fenced it, so
+/// the probe reads it as no primary until a keepalive has reopened it. `takeover` is the service's policy.
+async fn fenced_holder(
+    takeover: bool,
+) -> (Arc<dyn StorageBackend>, Shared, Elector, SystemTime, (tempfile::TempDir, tempfile::TempDir)) {
     let dir = tempfile::tempdir().unwrap();
     let qdir = tempfile::tempdir().unwrap();
     let store = single(qdir.path()).await;
     let t0 = SystemTime::now();
     seed_lease(&store, "a", 5, t0).await;
-
-    // Simulate a PG primary whose hook restarted: role is still primary and
-    // fenced_epoch matches the active lease (5), but init() fenced writes so
-    // the verifier initially reports NotPrimary until keepalive reopens it.
     let eng: Shared = Arc::new(StdMutexT::new(Eng {
         primary: true,
         position: 500,
@@ -464,19 +463,7 @@ async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive
     let base = serve(Arc::clone(&eng)).await;
     let token = dir.path().join("token-a");
     std::fs::write(&token, "t\n").unwrap();
-    let mut hooks = BTreeMap::new();
-    hooks.insert("pg".to_string(), Hook { base, token_file: token });
-    let cfg = LeaseCoordinatorConfig {
-        node_id: "a".into(),
-        services: vec![],
-        lease_ttl: Duration::from_secs(30),
-        renew_interval: Duration::from_secs(5),
-        probe_timeout: Duration::from_secs(10),
-        promotion: Promotion {
-            members: ["a", "b", "c"].iter().map(|s| s.to_string()).collect(),
-            hooks,
-        },
-    };
+    let cfg = lease_config("a", Hook { base, token_file: token });
     let cell = Arc::clone(&eng);
     let verify: Verifier = Arc::new(move || {
         let e = cell.lock().unwrap();
@@ -488,20 +475,46 @@ async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive
         };
         Box::pin(async move { v })
     });
-    let service = ServiceLease {
-        name: "pg",
-        key: CANONICAL_PG_WRITER_KEY,
-        addr: "192.0.2.1:5432".into(),
-        default_port: 5432,
-        probe: Probe::Pg { conninfo_file: PathBuf::from("/unused") },
-        takeover: true,
-    };
-    let elector = Elector::with_verifier(&cfg, service, verify);
+    let service = ServiceLease { takeover, ..pg_service("a") };
+    (store, eng, Elector::with_verifier(&cfg, service, verify), t0, (dir, qdir))
+}
 
+#[tokio::test]
+async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive() {
+    let (store, eng, elector, t0, _dir) = fenced_holder(true).await;
     let d = elector.reconcile(&store, t0 + s(1)).await;
     assert!(d.authorized, "active holder should reopen via keepalive: {d:?}");
     assert!(matches!(d.outcome, Outcome::Held | Outcome::Renewed), "{d:?}");
     assert!(!eng.lock().unwrap().keepalives.is_empty(), "keepalive must have been called");
+}
+
+#[tokio::test]
+async fn a_holder_that_restarts_inside_its_lease_reopens_whatever_the_takeover_policy_says() {
+    let (store, eng, elector, t0, _dir) = fenced_holder(false).await;
+    let d = elector.reconcile(&store, t0 + s(1)).await;
+    assert!(d.authorized, "{d:?}");
+    assert!(matches!(d.outcome, Outcome::Held | Outcome::Renewed), "{d:?}");
+    assert!(!eng.lock().unwrap().keepalives.is_empty());
+    assert_eq!(lease_of(&store).await.epoch, 5, "the same epoch: nothing was taken");
+}
+
+#[tokio::test]
+async fn a_holder_that_restarts_after_its_lease_lapsed_is_not_reopened_by_this_coordinator() {
+    // The engine stays fenced and the lease is never re-taken, with takeover on (the other members have not
+    // reported, so no promotion is eligible) and with it off. Only a verified primary is granted a lease.
+    for takeover in [true, false] {
+        let (store, eng, elector, t0, _dir) = fenced_holder(takeover).await;
+        for at in [40, 50, 60] {
+            let d = elector.reconcile(&store, t0 + s(at)).await;
+            assert_eq!(d.outcome, Outcome::Expired, "takeover={takeover}: {d:?}");
+            assert!(!d.authorized);
+        }
+        assert!(eng.lock().unwrap().keepalives.is_empty(), "takeover={takeover}: a lapsed lease is never kept alive");
+        assert!(eng.lock().unwrap().promotes.is_empty(), "takeover={takeover}");
+        assert_eq!(lease_of(&store).await.epoch, 5, "takeover={takeover}: nothing was taken");
+        let g = elector.grant(&store, t0 + s(60)).await;
+        assert_eq!(g.outcome, Outcome::Refused, "takeover={takeover}: {g:?}");
+    }
 }
 
 /// A node whose engine is a real hook over a fake Postgres, so the position it
