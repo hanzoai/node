@@ -18,12 +18,18 @@ pub(super) fn auto_cpus() -> u32 {
     (host / 4).clamp(4, 8)
 }
 
-/// Auto-size guest RAM for the host (25% of physical RAM, clamped to 4..=16 GiB).
+/// Auto-size guest RAM: 25% (4..=16 GiB) on GPU hosts so accelerators keep headroom,
+/// 50% (4..=32 GiB) on CPU-only cluster nodes so K3s pods have full scheduling headroom.
 pub(super) fn auto_memory_mb() -> u64 {
     let host_mb = PhysicalMemory::read_host()
         .map(|p| (p.total_bytes / (1024 * 1024)) as u64)
         .unwrap_or(8192);
-    (host_mb / 4).clamp(4096, 16_384)
+    let has_gpu = Path::new("/dev/nvidia0").exists() || Path::new("/dev/kfd").exists();
+    if has_gpu {
+        (host_mb / 4).clamp(4096, 16_384)
+    } else {
+        (host_mb / 2).clamp(4096, 32_768)
+    }
 }
 
 /// Auto-discover host TAP interface, stage3 bundle/boot script, and node data mounts.
