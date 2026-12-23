@@ -29,6 +29,9 @@ const BACKUP_TIMELINE: &str = "SELECT hanzo_ha.backup_label_timeline(), current_
 /// What the hook runs to know whether the engine is a standby, and whether its role is a superuser.
 const IN_RECOVERY: &str = "SELECT pg_is_in_recovery()::text, current_setting('is_superuser')";
 
+/// What the hook runs to know whether the engine accepts writes by default: not a standby, and not refusing them.
+const OPEN: &str = "SELECT pg_is_in_recovery()::text, current_setting('default_transaction_read_only')";
+
 /// What the hook runs to drop the writers already connected. The function (`provision.sql`) ends the sessions of
 /// roles that are not superusers, the hook's own role's excepted, and no others; its role holds no right to end a session itself.
 const DROP_WRITERS: &str = "SELECT hanzo_ha.drop_writers()";
@@ -340,6 +343,16 @@ impl<S: Sql> Backend for PgBackend<S> {
         })
     }
 
+    /// Not a standby, and writes are not refused by default. The synchronous standby names are not read: an operator
+    /// may set them by hand, and a keepalive does not undo that.
+    fn open(&self) -> BoxFut<'_, Result<bool, HookError>> {
+        Box::pin(async move {
+            let r = self.sql.rows(OPEN).await?;
+            let row = r.first().filter(|r| r.len() == 2).ok_or_else(|| HookError::Engine("no open row".into()))?;
+            Ok(row[0] == "false" && row[1] == "off")
+        })
+    }
+
     fn follow<'a>(&'a self, addr: &'a str) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
             let tpl = self
@@ -559,6 +572,10 @@ pub(crate) mod tests {
                 }
                 if sql == IN_RECOVERY {
                     return Ok(vec![vec![p.recovery.to_string(), su]]);
+                }
+                if sql == OPEN {
+                    let off = p.live.get("default_transaction_read_only").cloned().unwrap_or_default();
+                    return Ok(vec![vec![p.recovery.to_string(), off]]);
                 }
                 if sql.starts_with("SELECT pg_is_in_recovery()::text,") && sql.ends_with("current_setting('is_superuser')") {
                     return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline), su]]);

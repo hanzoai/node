@@ -138,6 +138,14 @@ pub trait Backend: Send + Sync {
     fn make_writable<'a>(&'a self, call: &'a Call) -> BoxFut<'a, Result<(), HookError>>;
     /// Follow a new writer.
     fn follow<'a>(&'a self, addr: &'a str) -> BoxFut<'a, Result<(), HookError>>;
+    /// Whether the engine accepts writes now, read from the engine itself: a primary at its declared durability
+    /// floor. An engine a restart or an operator left at another floor is not open, whatever deadline the hook holds.
+    fn open(&self) -> BoxFut<'_, Result<bool, HookError>>;
+    /// Whether the watchdog fences an engine that is open while the hook holds no deadline for it. An engine that
+    /// comes up writable on its own, before any lease says so, is such a one; the default leaves it to the operator.
+    fn fences_unarmed_opens(&self) -> bool {
+        false
+    }
 }
 
 pub struct Hook<B: Backend> {
@@ -199,7 +207,11 @@ impl<B: Backend> Hook<B> {
 
     /// The dead-man switch: fence once the armed deadline has passed.
     pub async fn watchdog(&self) -> Result<bool, HookError> {
-        let lapsed = matches!(*self.until.lock().unwrap(), Some(t) if Instant::now() >= t);
+        let until = *self.until.lock().unwrap();
+        if until.is_none() && self.backend.fences_unarmed_opens() {
+            return self.fence_unarmed_open().await;
+        }
+        let lapsed = matches!(until, Some(t) if Instant::now() >= t);
         if !lapsed {
             return Ok(false);
         }
@@ -210,6 +222,17 @@ impl<B: Backend> Hook<B> {
         }
         self.backend.fence_writes().await?;
         *self.until.lock().unwrap() = None;
+        Ok(true)
+    }
+
+    /// An engine that is open while the hook holds no deadline for it was not opened by this hook: it is fenced.
+    async fn fence_unarmed_open(&self) -> Result<bool, HookError> {
+        let _g = self.gate.lock().await;
+        // Re-check under the gate: a call may have armed the engine while this waited.
+        if self.until.lock().unwrap().is_some() || !self.backend.open().await? {
+            return Ok(false);
+        }
+        self.backend.fence_writes().await?;
         Ok(true)
     }
 
@@ -228,7 +251,9 @@ impl<B: Backend> Hook<B> {
                 call.epoch, call.holder
             )));
         }
-        let was_open = self.until.lock().unwrap().is_some();
+        // The engine is read, not assumed: one that is not open at its floor is opened again under the new deadline.
+        let armed = self.until.lock().unwrap().is_some();
+        let was_open = armed && self.backend.open().await.unwrap_or(false);
         // The dead-man is armed before anything is opened: an error part-way through leaves the engine on a timer.
         self.arm(until);
         if !was_open {
@@ -509,6 +534,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_keepalive_opens_an_engine_that_is_not_at_the_declared_floor() {
+        let (h, st, _d) = kv_hook("evo", false, 100).await;
+        h.promote(&call(7, "evo")).await.unwrap();
+        for _ in 0..3 {
+            h.keepalive(&call(7, "evo")).await.unwrap();
+        }
+        assert_eq!(st.lock().unwrap().opened, 1, "an engine at its floor is renewed, not opened again");
+        // A restart on the template's floor, or an operator's fence, under the live deadline.
+        for floor in [0, 2, 99] {
+            st.lock().unwrap().min_replicas = floor;
+            h.keepalive(&call(7, "evo")).await.unwrap();
+            let s = st.lock().unwrap();
+            assert_eq!(s.min_replicas, 1, "floor {floor} is put back to the declared one");
+            assert_eq!(s.data.get("hanzo:fenced_epoch").map(String::as_str), Some("7:evo"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keepalive_whose_deadline_has_passed_does_not_open_an_engine_at_another_floor() {
+        let (h, st, _d) = kv_hook("evo", false, 100).await;
+        h.promote(&call(7, "evo")).await.unwrap();
+        st.lock().unwrap().min_replicas = 99;
+        let mut late = call(7, "evo");
+        late.until_ms = boot_ms().saturating_sub(1);
+        assert_eq!(h.keepalive(&late).await.unwrap_err().status(), 408);
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
+        assert_eq!(st.lock().unwrap().opened, 1);
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_fences_a_master_that_came_up_at_its_floor_with_no_lease() {
+        let (h, st, _d) = kv_hook("evo", true, 100).await;
+        st.lock().unwrap().min_replicas = 1;
+        assert!(h.watchdog().await.unwrap());
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
+        assert!(!h.watchdog().await.unwrap(), "fenced, nothing to do");
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_leaves_a_replica_at_the_floor_and_an_engine_the_hook_opened_alone() {
+        let (h, st, _d) = kv_hook("van", false, 100).await;
+        st.lock().unwrap().min_replicas = 1;
+        assert!(!h.watchdog().await.unwrap(), "a replica at the template's floor is not open");
+        assert_eq!(st.lock().unwrap().min_replicas, 1);
+
+        let (h, st, _d) = kv_hook("evo", false, 100).await;
+        h.promote(&call(7, "evo")).await.unwrap();
+        assert!(!h.watchdog().await.unwrap(), "the hook's own open stands until its deadline");
+        assert_eq!(st.lock().unwrap().min_replicas, 1);
+    }
+
+    #[tokio::test]
     async fn the_dead_man_switch_fences_when_keepalives_stop() {
         let (h, st, _d) = kv_hook("evo", false, 100).await;
         let mut c = call(7, "evo");
@@ -599,6 +676,9 @@ mod tests {
         fn follow<'a>(&'a self, addr: &'a str) -> BoxFut<'a, Result<(), HookError>> {
             self.0.follow(addr)
         }
+        fn open(&self) -> BoxFut<'_, Result<bool, HookError>> {
+            self.0.open()
+        }
     }
 
     #[tokio::test]
@@ -622,6 +702,34 @@ mod tests {
         assert_eq!(h.keepalive(&call(8, "evo")).await.unwrap_err().status(), 409, "a newer epoch needs a promote");
         h.demote(&call(9, "dgx")).await.unwrap();
         assert_eq!(h.keepalive(&call(7, "evo")).await.unwrap_err().status(), 409, "a demoted engine cannot be renewed");
+    }
+
+    #[tokio::test]
+    async fn a_pg_keepalive_opens_a_primary_that_refuses_writes() {
+        let (h, f, _d) = pg_hook("evo", true, 100);
+        h.promote(&call(7, "evo")).await.unwrap();
+        f.0.lock().unwrap().live.insert("default_transaction_read_only".into(), "on".into());
+        h.keepalive(&call(7, "evo")).await.unwrap();
+        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "off");
+    }
+
+    #[tokio::test]
+    async fn a_pg_keepalive_leaves_the_synchronous_standby_names_an_operator_set() {
+        let (h, f, _d) = pg_hook("evo", true, 100);
+        h.promote(&call(7, "evo")).await.unwrap();
+        f.0.lock().unwrap().live.insert("synchronous_standby_names".into(), "FIRST 1 (by_hand)".into());
+        let before = f.0.lock().unwrap().log.len();
+        h.keepalive(&call(7, "evo")).await.unwrap();
+        let p = f.0.lock().unwrap();
+        assert_eq!(p.live["synchronous_standby_names"], "FIRST 1 (by_hand)");
+        assert!(p.log[before..].iter().all(|s| !s.starts_with("ALTER SYSTEM")), "{:?}", &p.log[before..]);
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_does_not_fence_a_pg_primary_the_hook_holds_no_deadline_for() {
+        let (h, f, _d) = pg_hook("evo", false, 100);
+        assert!(!h.watchdog().await.unwrap());
+        assert!(f.0.lock().unwrap().log.iter().all(|s| !s.starts_with("ALTER SYSTEM")));
     }
 
     #[tokio::test]

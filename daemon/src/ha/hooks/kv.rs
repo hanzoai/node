@@ -166,6 +166,26 @@ impl Backend for KvBackend {
         })
     }
 
+    /// A master at the declared floor. A replica at that floor is not open, and neither is a master below it or
+    /// above it.
+    fn open(&self) -> BoxFut<'_, Result<bool, HookError>> {
+        Box::pin(async move {
+            let r = self.run(&[vec!["INFO", "replication"], vec!["CONFIG", "GET", "min-replicas-to-write"]]).await?;
+            let [Resp::Bulk(Some(info)), floor] = r.as_slice() else {
+                return Err(HookError::Engine(format!("open: unexpected {r:?}")));
+            };
+            let (role, _) = parse_info(&String::from_utf8_lossy(info))?;
+            let want = self.min_replicas.to_string();
+            let at_floor = matches!(floor, Resp::Array(v) if matches!(v.get(1), Some(Resp::Bulk(Some(b))) if b == want.as_bytes()));
+            Ok(role == Role::Primary && at_floor)
+        })
+    }
+
+    /// A restarted pod comes up on its template's floor: a master there is writable before any lease says it may be.
+    fn fences_unarmed_opens(&self) -> bool {
+        true
+    }
+
     fn follow<'a>(&'a self, addr: &'a str) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
             let (h, p) = addr
@@ -245,6 +265,8 @@ pub(crate) mod tests {
         pub offset: u64,
         pub data: HashMap<String, String>,
         pub following: Option<String>,
+        /// How many times the engine was made a master (`REPLICAOF NO ONE`).
+        pub opened: u32,
     }
 
     pub async fn fake(master: bool, offset: u64) -> (String, Arc<Mutex<FakeKv>>) {
@@ -288,6 +310,7 @@ pub(crate) mod tests {
                                 ":1\r\n".into()
                             }
                             ("REPLICAOF", "NO") => {
+                                s.opened += 1;
                                 s.master = true;
                                 s.following = None;
                                 "+OK\r\n".into()
