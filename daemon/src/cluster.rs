@@ -8,6 +8,7 @@ use crate::cloud::Upstream;
 use crate::ledger::Ledger;
 use crate::paths;
 use crate::proc;
+use crate::system_vm::SystemVm;
 use crate::table::{Fut, Reply, Standing, Subsystem};
 use crate::zap::{Request, Response};
 use serde::Deserialize;
@@ -37,6 +38,7 @@ pub struct ClusterUpReq {
 pub struct ClusterCore {
     ledger: Arc<Ledger>,
     upstream: Upstream,
+    system_vm: Arc<SystemVm>,
     k3s_child: Mutex<Option<Child>>,
     tasksd_child: Mutex<Option<Child>>,
     state_label: StdMutex<String>,
@@ -45,14 +47,36 @@ pub struct ClusterCore {
 
 impl ClusterCore {
     pub fn new(ledger: Arc<Ledger>, upstream: Upstream) -> Arc<Self> {
+        let system_vm = SystemVm::from_env(ledger.clone());
+        Self::with_system_vm(ledger, upstream, system_vm)
+    }
+
+    pub fn with_system_vm(
+        ledger: Arc<Ledger>,
+        upstream: Upstream,
+        system_vm: Arc<SystemVm>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             ledger,
             upstream,
+            system_vm,
             k3s_child: Mutex::new(None),
             tasksd_child: Mutex::new(None),
             state_label: StdMutex::new("stopped".into()),
             driver_label: StdMutex::new("none".into()),
         })
+    }
+
+    /// Start the daemon-owned `SystemVm` (`k3s-node`) automatically on boot when
+    /// `HANZO_K3S_VM_ENABLED=1` so bare-metal hosts need only `hanzod`.
+    pub async fn autostart_if_enabled(&self) {
+        if !self.system_vm.is_enabled() {
+            return;
+        }
+        if self.system_vm.start("hanzod").await.is_ok() {
+            *self.state_label.lock().unwrap() = "booting".into();
+            *self.driver_label.lock().unwrap() = "system-vm-k3s".into();
+        }
     }
 
     fn kubeconfig_path() -> PathBuf {
@@ -129,6 +153,9 @@ impl ClusterCore {
     }
 
     pub fn is_ready(&self) -> bool {
+        if self.system_vm.is_ready() {
+            return true;
+        }
         let cur = self.state_label.lock().unwrap().clone();
         if cur == "ready" || cur == "external" {
             return true;
@@ -149,8 +176,18 @@ impl ClusterCore {
             tasksd_running = true;
         }
 
+        let sys_vm = self.system_vm.status();
         let (ext_state, ext_driver, attestation) = Self::detect_external_up();
-        let (state, driver) = if k3s_running {
+        let (state, driver) = if self.system_vm.is_active() {
+            let s = if sys_vm.ready {
+                "ready".to_string()
+            } else if sys_vm.state == "starting" {
+                "booting".to_string()
+            } else {
+                sys_vm.state.to_string()
+            };
+            (s, "system-vm-k3s".to_string())
+        } else if k3s_running {
             let s = self.state_label.lock().unwrap().clone();
             let d = self.driver_label.lock().unwrap().clone();
             (if s == "stopped" { "booting".into() } else { s }, d)
@@ -175,8 +212,11 @@ impl ClusterCore {
             "tasksd_running": tasksd_running,
             "tasksd_socket": Self::tasksd_socket_path().display().to_string(),
             "attestation_present": attestation,
+            "system_vm": sys_vm,
             "capabilities": {
-                "vm_k3s": Self::find_bin("hanzo").is_some() && crate::research::discover_hanzo_vm().is_some(),
+                "system_vm": self.system_vm.is_enabled() && self.system_vm.vmm_available(),
+                "vm_k3s": (self.system_vm.has_explicit_config() && self.system_vm.vmm_available())
+                    || (Self::find_bin("hanzo").is_some() && crate::research::discover_hanzo_vm().is_some()),
                 "native_k3s": Self::find_bin("k3s").is_some(),
                 "cloud_host": Self::find_bin("hanzo-cloud").is_some(),
                 "tasksd": Self::find_bin("tasksd").is_some(),
@@ -234,7 +274,11 @@ impl ClusterCore {
 
         let chosen = match requested {
             "auto" => {
-                if Self::find_bin("hanzo").is_some() && crate::research::discover_hanzo_vm().is_some() {
+                if self.system_vm.is_enabled() {
+                    "vm-k3s"
+                } else if Self::find_bin("hanzo").is_some()
+                    && crate::research::discover_hanzo_vm().is_some()
+                {
                     "vm-k3s"
                 } else if Self::find_bin("k3s").is_some() {
                     "native-k3s"
@@ -248,6 +292,15 @@ impl ClusterCore {
         };
 
         match chosen {
+            "vm-k3s" if self.system_vm.is_enabled() || self.system_vm.has_explicit_config() => {
+                self.system_vm.apply_overrides(req.cpus, req.memory_mb);
+                if let Err(e) = self.system_vm.start(who).await {
+                    return Response::error(400, &format!("system vm start: {e}"));
+                }
+                *self.state_label.lock().unwrap() = "booting".into();
+                *self.driver_label.lock().unwrap() = "system-vm-k3s".into();
+                self.ledger.record(who, "cluster.up", "system-vm-k3s");
+            }
             "vm-k3s" => {
                 let Some(hanzo_bin) = Self::find_bin("hanzo") else {
                     return Response::error(404, "hanzo CLI binary not found for vm-k3s");
@@ -394,6 +447,7 @@ impl ClusterCore {
     }
 
     pub async fn down(&self, who: &str) -> Response {
+        let _ = self.system_vm.stop(who).await;
         if let Some(mut c) = self.k3s_child.lock().await.take() {
             proc::terminate(&mut c, Duration::from_secs(10)).await;
         }
@@ -541,5 +595,70 @@ mod tests {
         let st = core.status().await;
         assert_eq!(st["ok"], true);
         assert!(st.get("capabilities").is_some());
+        assert!(st.get("system_vm").is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cluster_vm_k3s_delegates_to_system_vm_when_enabled() {
+        use crate::memory_admission;
+        use crate::system_vm::{SystemVmConfig, SystemVmHost};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-hanzo-vm");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '{\"method\":\"ready\"}\n'\nwhile IFS= read -r _l; do :; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mem_ledger = dir.path().join("memory-admission.json");
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let mut cfg = SystemVmConfig::default();
+        cfg.enabled = true;
+        cfg.tap = Some("tap-k3s0".into());
+        cfg.ready_timeout = Duration::from_secs(5);
+        cfg.shutdown_grace = Duration::from_secs(3);
+
+        let led_path = mem_ledger.clone();
+        let host = SystemVmHost {
+            vmm: Arc::new(move || Some(script.clone())),
+            reserve: Arc::new(move |id, _| {
+                memory_admission::reserve_job_at(led_path.clone(), id, 1024 * 1024, 0, None)
+            }),
+            home: dir.path().join("system"),
+            check_ownership: true,
+        };
+        let svm = SystemVm::with_host(ledger.clone(), cfg, host);
+        let upstream: Upstream = Arc::new(StdMutex::new(None));
+        let core = ClusterCore::with_system_vm(ledger, upstream, svm);
+
+        let resp = core
+            .up(
+                "hanzod",
+                ClusterUpReq {
+                    mode: Some("vm-k3s".into()),
+                    cpus: Some(4),
+                    memory_mb: Some(2048),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(resp.status, 202);
+
+        let ready = proc::until(Duration::from_secs(3), || async { core.status().await["system_vm"]["ready"] == true }).await;
+        assert!(ready, "cluster core must become ready via SystemVm");
+        assert!(core.is_ready());
+        let st = core.status().await;
+        assert_eq!(st["driver"], "system-vm-k3s");
+        assert_eq!(st["state"], "ready");
+        assert_eq!(st["system_vm"]["ready"], true);
+        assert_eq!(st["system_vm"]["cpus"], 4);
+
+        let down_resp = core.down("hanzod").await;
+        assert_eq!(down_resp.status, 200);
+        let st_after = core.status().await;
+        assert_eq!(st_after["system_vm"]["state"], "stopped");
     }
 }

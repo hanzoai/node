@@ -176,6 +176,18 @@ impl Daemon {
         r.map_err(|e| (401, e))
     }
 
+    /// Cryptographically verify a bearer JWT without requiring the principal to be
+    /// the local interactive sign-in (used by `/v1/sandbox` for verified Cloud machine
+    /// credentials; `SandboxManager` enforces its own strict machine/service allowlist).
+    pub async fn verify_bearer_only(&self, bearer: &str) -> Result<Principal, (u16, String)> {
+        let v = self.verifier.clone();
+        let bearer = bearer.to_string();
+        let r = tokio::task::spawn_blocking(move || v.verify(&bearer))
+            .await
+            .map_err(|e| (500, e.to_string()))?;
+        r.map_err(|e| (401, e))
+    }
+
     pub async fn handle(&self, via: Via, mut req: Request) -> (Reply, Option<Busy>) {
         let raw_path = req.path().to_string();
         if raw_path == "/healthz" || raw_path == "/health" {
@@ -299,9 +311,29 @@ impl Daemon {
                     | "/v1/sync/health"
                     | "/v1/vm/health"
             );
+        let sandbox_route = path == "/v1/sandbox" || path.starts_with("/v1/sandbox/");
         let mut token: Option<Principal> = None;
         let who = if local_apps {
             me::effective_identity().map(|id| me::label(&id)).unwrap_or_default()
+        } else if sandbox_route {
+            match req.bearer() {
+                Some(b) if file_token_matches("HANZO_SANDBOX_TOKEN_FILE", b) => {
+                    let p = crate::sandbox_vm::service_principal();
+                    let label = p.label();
+                    token = Some(p);
+                    label
+                }
+                Some(b) => match self.verify_bearer_only(b).await {
+                    Ok(p) => {
+                        let label = p.label();
+                        token = Some(p);
+                        label
+                    }
+                    Err((s, e)) => return refuse(s, &e),
+                },
+                None if via == Via::Http => return refuse(401, "a bearer is required"),
+                None => me::effective_identity().map(|id| me::label(&id)).unwrap_or_default(),
+            }
         } else {
             match req.bearer() {
                 Some(b)
@@ -394,8 +426,8 @@ impl Daemon {
 
 /// Constant-time comparison against `HANZO_HA_LEASE_TOKEN_FILE` (read on each
 /// request so rotated tokens take effect without restarting `hanzod`).
-fn ha_lease_token_matches(bearer: &str) -> bool {
-    let Ok(path) = std::env::var("HANZO_HA_LEASE_TOKEN_FILE") else {
+fn file_token_matches(env_key: &str, bearer: &str) -> bool {
+    let Ok(path) = std::env::var(env_key) else {
         return false;
     };
     let path = path.trim();
@@ -416,6 +448,12 @@ fn ha_lease_token_matches(bearer: &str) -> bool {
     }
     diff == 0
 }
+
+fn ha_lease_token_matches(bearer: &str) -> bool {
+    file_token_matches("HANZO_HA_LEASE_TOKEN_FILE", bearer)
+}
+
+
 
 #[cfg(test)]
 pub(crate) mod test_oidc {
@@ -1016,5 +1054,38 @@ mod tests {
                 "unauthenticated HTTP {method} {target} must be rejected with 401"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sandbox_route_is_fail_closed_and_accepts_verified_cloud_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("sandbox.token");
+        let secret = "test-sandbox-service-token-abcdef0123456789abcdef0123456789";
+        std::fs::write(&tok_path, format!("{secret}\n")).unwrap();
+        std::env::set_var("HANZO_SANDBOX_TOKEN_FILE", &tok_path);
+
+        let oidc = test_oidc::MockOidc::start().await;
+        let d = Daemon {
+            table: Arc::new(Table::new(vec![
+                Arc::new(StubSub::ok("sandbox", "/v1/sandbox")),
+                Arc::new(StubSub::ok("cloud", "/v1")),
+            ])),
+            verifier: Arc::new(Verifier::new(oidc.origin.clone())),
+            engine: Arc::new(crate::engine::Engine::new(Arc::new(crate::pins::Pins::of("{}", "{}")))),
+            apps: Arc::new(crate::app_services::AppServices::new()),
+            events: crate::events::StateBus::detached(),
+        };
+        let status = |r: (Reply, Option<Busy>)| match r.0 { Reply::Whole(w) => w.status, _ => panic!() };
+        assert_eq!(status(d.handle(Via::Http, req("GET", "/v1/sandbox")).await), 401);
+        assert_eq!(status(d.handle(Via::Http, req_with_bearer("POST", "/v1/sandbox/create", Some("wrong"))).await), 401);
+        let (Reply::Whole(ok), _) = d.handle(Via::Http, req_with_bearer("GET", "/v1/sandbox", Some(secret))).await else { panic!() };
+        assert_eq!(ok.status, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&ok.body).unwrap()["who"], "hanzo/hanzo-cloud");
+        let jwt = oidc.sign_claims(serde_json::json!({
+            "owner": "hanzo", "name": "hanzo-cloud", "sub": "app-cloud-1",
+            "aud": ["hanzo-cloud"], "azp": "hanzo-cloud", "tokenType": "access-token", "type": "application",
+        }));
+        assert_eq!(status(d.handle(Via::Http, req_with_bearer("POST", "/v1/sandbox/create", Some(&jwt))).await), 200);
+        std::env::remove_var("HANZO_SANDBOX_TOKEN_FILE");
     }
 }

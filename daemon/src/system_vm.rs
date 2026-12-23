@@ -1,0 +1,926 @@
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! Daemon-owned `SystemVm` supervisor for host infrastructure `hanzo-vm` instances (e.g. `k3s-node`).
+//!
+//! Strictly separate from owner-scoped `/v1/vm` (`vm_manager.rs`) and multi-tenant
+//! `/v1/sandbox` (`sandbox_vm.rs`):
+//! - Driven by `HANZO_K3S_VM_*` environment configuration.
+//! - Boots `hanzo-vm run --stdio --persist=k3s-node --no-copy-rootfs --allow-absolute-mounts`
+//!   with `--net-tap`, repeatable `--disk`, `--mount`, and `--expose-host`.
+//! - Prefers native binary ZAP (`zap+unix://<home>/vm.zap.sock`) for control frames when
+//!   exposed by `hanzo-vm`, with quiet stdio lifecycle handling.
+//! - Reserves guest RAM + VMM overhead through the shared `memory_admission` ledger so
+//!   `hanzo-engine`, `kai-2`, `k3s-node`, and sibling sandboxes never OOM unified-memory nodes.
+//! - Supervises readiness, crash recovery with exponential backoff, and graceful shutdown.
+
+use crate::ledger::Ledger;
+use crate::memory_admission::{self, AdmissionPolicy, JobReservation, PhysicalMemory};
+use crate::proc;
+use crate::zap;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinHandle;
+
+pub const DEFAULT_SYSTEM_VM_NAME: &str = "k3s-node";
+pub const DEFAULT_SYSTEM_VM_CPUS: u32 = 4;
+pub const DEFAULT_SYSTEM_VM_MEMORY_MB: u64 = 8192;
+pub const MIN_SYSTEM_VM_MEMORY_MB: u64 = 512;
+pub const VMM_OVERHEAD_MB: u64 = 256;
+pub const DEFAULT_READY_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 15;
+pub const DEFAULT_INITIAL_BACKOFF_MS: u64 = 1_000;
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 60_000;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn parse_bool(raw: Option<String>) -> bool {
+    matches!(
+        raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn parse_csv(raw: Option<String>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn sanitize_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(48));
+    for ch in raw.trim().chars() {
+        if out.len() >= 48 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '_').to_string();
+    if trimmed.is_empty() {
+        DEFAULT_SYSTEM_VM_NAME.to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn valid_expose_spec(spec: &str) -> bool {
+    let parts: Vec<&str> = spec.split(':').collect();
+    match parts.as_slice() {
+        [p] => p.parse::<u16>().is_ok_and(|n| n > 0),
+        [h, g] => h.parse::<u16>().is_ok_and(|n| n > 0) && g.parse::<u16>().is_ok_and(|n| n > 0),
+        _ => false,
+    }
+}
+
+fn valid_mount_spec(spec: &str) -> bool {
+    if spec.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let parts: Vec<&str> = spec.split(':').collect();
+    match parts.as_slice() {
+        [host, guest] => !host.is_empty() && !guest.is_empty(),
+        [host, guest, mode] => {
+            !host.is_empty() && !guest.is_empty() && matches!(*mode, "ro" | "rw")
+        }
+        _ => false,
+    }
+}
+
+fn valid_simple_arg(val: &str) -> bool {
+    !val.is_empty()
+        && !val.starts_with('-')
+        && !val.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemVmConfig {
+    pub enabled: bool,
+    pub name: String,
+    pub cpus: u32,
+    pub memory_mb: u64,
+    pub kernel: Option<PathBuf>,
+    pub rootfs: Option<PathBuf>,
+    pub tap: Option<String>,
+    pub disks: Vec<String>,
+    pub mounts: Vec<String>,
+    pub expose_host: Vec<String>,
+    pub ready_timeout: Duration,
+    pub shutdown_grace: Duration,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for SystemVmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: DEFAULT_SYSTEM_VM_NAME.to_string(),
+            cpus: DEFAULT_SYSTEM_VM_CPUS,
+            memory_mb: DEFAULT_SYSTEM_VM_MEMORY_MB,
+            kernel: None,
+            rootfs: None,
+            tap: None,
+            disks: Vec::new(),
+            mounts: Vec::new(),
+            expose_host: Vec::new(),
+            ready_timeout: Duration::from_secs(DEFAULT_READY_TIMEOUT_SECS),
+            shutdown_grace: Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS),
+            initial_backoff: Duration::from_millis(DEFAULT_INITIAL_BACKOFF_MS),
+            max_backoff: Duration::from_millis(DEFAULT_MAX_BACKOFF_MS),
+        }
+    }
+}
+
+impl SystemVmConfig {
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let enabled = parse_bool(get("HANZO_K3S_VM_ENABLED"));
+        let name = get("HANZO_K3S_VM_NAME")
+            .as_deref()
+            .map(sanitize_name)
+            .unwrap_or_else(|| DEFAULT_SYSTEM_VM_NAME.to_string());
+        let cpus = get("HANZO_K3S_VM_CPUS")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&c| c >= 1)
+            .unwrap_or(DEFAULT_SYSTEM_VM_CPUS);
+        let memory_mb = get("HANZO_K3S_VM_MEMORY_MB")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&m| m >= MIN_SYSTEM_VM_MEMORY_MB)
+            .unwrap_or(DEFAULT_SYSTEM_VM_MEMORY_MB);
+        let non_empty_path = |key: &str| {
+            get(key)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        };
+        let kernel = non_empty_path("HANZO_K3S_VM_KERNEL");
+        let rootfs = non_empty_path("HANZO_K3S_VM_ROOTFS");
+        let tap = get("HANZO_K3S_VM_TAP")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let disks = parse_csv(get("HANZO_K3S_VM_DISKS"));
+        let mounts = parse_csv(get("HANZO_K3S_VM_MOUNTS"));
+        let expose_host = parse_csv(get("HANZO_K3S_VM_EXPOSE_HOST"));
+        let ready_timeout = Duration::from_secs(
+            get("HANZO_K3S_VM_READY_TIMEOUT_SECS")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&s| s >= 1)
+                .unwrap_or(DEFAULT_READY_TIMEOUT_SECS),
+        );
+        let shutdown_grace = Duration::from_secs(
+            get("HANZO_K3S_VM_SHUTDOWN_GRACE_SECS")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&s| s >= 1)
+                .unwrap_or(DEFAULT_SHUTDOWN_GRACE_SECS),
+        );
+        Self {
+            enabled,
+            name,
+            cpus,
+            memory_mb,
+            kernel,
+            rootfs,
+            tap,
+            disks,
+            mounts,
+            expose_host,
+            ready_timeout,
+            shutdown_grace,
+            initial_backoff: Duration::from_millis(DEFAULT_INITIAL_BACKOFF_MS),
+            max_backoff: Duration::from_millis(DEFAULT_MAX_BACKOFF_MS),
+        }
+    }
+
+    pub fn has_explicit_config(&self) -> bool {
+        self.enabled
+            || self.kernel.is_some()
+            || self.rootfs.is_some()
+            || self.tap.is_some()
+            || !self.disks.is_empty()
+            || !self.mounts.is_empty()
+            || !self.expose_host.is_empty()
+    }
+
+    pub fn reserved_bytes(&self) -> usize {
+        (self.memory_mb.saturating_add(VMM_OVERHEAD_MB) as usize).saturating_mul(1024 * 1024)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.cpus == 0 {
+            return Err("HANZO_K3S_VM_CPUS must be >= 1".into());
+        }
+        if self.memory_mb < MIN_SYSTEM_VM_MEMORY_MB {
+            return Err(format!(
+                "HANZO_K3S_VM_MEMORY_MB must be >= {MIN_SYSTEM_VM_MEMORY_MB}"
+            ));
+        }
+        if let Some(ref tap) = self.tap {
+            if !valid_simple_arg(tap) {
+                return Err(format!("invalid HANZO_K3S_VM_TAP '{tap}'"));
+            }
+        }
+        for disk in &self.disks {
+            if !valid_simple_arg(disk) {
+                return Err(format!("invalid HANZO_K3S_VM_DISKS entry '{disk}'"));
+            }
+        }
+        for mount in &self.mounts {
+            if !valid_mount_spec(mount) {
+                return Err(format!(
+                    "invalid HANZO_K3S_VM_MOUNTS entry '{mount}' (expected HOST:GUEST[:ro|:rw])"
+                ));
+            }
+        }
+        for exp in &self.expose_host {
+            if !valid_expose_spec(exp) {
+                return Err(format!(
+                    "invalid HANZO_K3S_VM_EXPOSE_HOST entry '{exp}' (expected PORT or HOST:GUEST)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Build exact `hanzo-vm` CLI arguments for a daemon-owned `SystemVm`.
+    pub fn build_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "run".to_string(),
+            "--stdio".to_string(),
+            format!("--persist={}", self.name),
+            "--no-copy-rootfs".to_string(),
+            "--allow-absolute-mounts".to_string(),
+            format!("--cpus={}", self.cpus),
+            format!("--memory={}", self.memory_mb),
+        ];
+        if let Some(ref kernel) = self.kernel {
+            args.push(format!("--kernel={}", kernel.display()));
+        }
+        if let Some(ref rootfs) = self.rootfs {
+            args.push(format!("--rootfs={}", rootfs.display()));
+        }
+        if let Some(ref tap) = self.tap {
+            args.push(format!("--net-tap={tap}"));
+        }
+        for disk in &self.disks {
+            args.push(format!("--disk={disk}"));
+        }
+        let mut has_rw_mount = false;
+        for mount in &self.mounts {
+            if mount.ends_with(":rw") {
+                has_rw_mount = true;
+            }
+            args.push(format!("--mount={mount}"));
+        }
+        if has_rw_mount {
+            args.push("--allow-host-writes".to_string());
+        }
+        for exp in &self.expose_host {
+            args.push(format!("--expose-host={exp}"));
+        }
+        args
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemVmPhase {
+    Stopped,
+    Starting,
+    Ready,
+    Backoff,
+    Stopping,
+}
+
+impl SystemVmPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Backoff => "backoff",
+            Self::Stopping => "stopping",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SystemVmStatus {
+    pub enabled: bool,
+    pub name: String,
+    pub state: &'static str,
+    pub ready: bool,
+    pub pid: Option<u32>,
+    pub restarts: u64,
+    pub consecutive_failures: u32,
+    pub backoff_ms: u64,
+    pub cpus: u32,
+    pub memory_mb: u64,
+    pub reserved_bytes: usize,
+    pub tap: Option<String>,
+    pub disks: Vec<String>,
+    pub mounts: Vec<String>,
+    pub expose_host: Vec<String>,
+    pub zap_endpoint: Option<String>,
+    pub started_at_ms: Option<u64>,
+    pub ready_at_ms: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+/// Host dependencies injected into `SystemVm` (local defaults in production, mocked in tests).
+pub struct SystemVmHost {
+    pub vmm: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    pub reserve: Arc<dyn Fn(&str, usize) -> io::Result<JobReservation> + Send + Sync>,
+    pub home: PathBuf,
+    pub check_ownership: bool,
+}
+
+impl SystemVmHost {
+    pub fn local() -> Self {
+        let vm_home = std::env::var("HANZO_VM_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                dirs::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("/tmp"))
+                    .join(".hanzo")
+                    .join("vm")
+            });
+        Self {
+            vmm: Arc::new(crate::research::discover_hanzo_vm),
+            reserve: Arc::new(|id, bytes| {
+                let phys = PhysicalMemory::read_host()?;
+                let headroom = AdmissionPolicy::for_host(phys).infra_reserve_bytes;
+                memory_admission::reserve_job(id, bytes, headroom)
+            }),
+            home: vm_home.join("system"),
+            check_ownership: true,
+        }
+    }
+}
+
+struct RuntimeState {
+    config: SystemVmConfig,
+    phase: SystemVmPhase,
+    pid: Option<u32>,
+    restarts: u64,
+    consecutive_failures: u32,
+    backoff_ms: u64,
+    zap_endpoint: Option<String>,
+    started_at_ms: Option<u64>,
+    ready_at_ms: Option<u64>,
+    last_error: Option<String>,
+}
+
+pub fn next_backoff(initial: Duration, max: Duration, consecutive_failures: u32) -> Duration {
+    let exp = consecutive_failures.saturating_sub(1).min(16);
+    let factor = 1u32.checked_shl(exp).unwrap_or(u32::MAX);
+    initial.saturating_mul(factor).min(max)
+}
+
+pub struct SystemVm {
+    ledger: Arc<Ledger>,
+    host: Arc<SystemVmHost>,
+    state: Arc<StdMutex<RuntimeState>>,
+    supervisor: Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
+}
+
+impl SystemVm {
+    pub fn from_env(ledger: Arc<Ledger>) -> Arc<Self> {
+        Self::with_host(ledger, SystemVmConfig::from_env(), SystemVmHost::local())
+    }
+
+    pub fn with_host(ledger: Arc<Ledger>, config: SystemVmConfig, host: SystemVmHost) -> Arc<Self> {
+        Arc::new(Self {
+            ledger,
+            host: Arc::new(host),
+            state: Arc::new(StdMutex::new(RuntimeState {
+                config,
+                phase: SystemVmPhase::Stopped,
+                pid: None,
+                restarts: 0,
+                consecutive_failures: 0,
+                backoff_ms: 0,
+                zap_endpoint: None,
+                started_at_ms: None,
+                ready_at_ms: None,
+                last_error: None,
+            })),
+            supervisor: Mutex::new(None),
+        })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).config.enabled
+    }
+
+    pub fn has_explicit_config(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .has_explicit_config()
+    }
+
+    pub fn vmm_available(&self) -> bool {
+        (self.host.vmm)().is_some()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).phase == SystemVmPhase::Ready
+    }
+
+    pub fn is_active(&self) -> bool {
+        !matches!(
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).phase,
+            SystemVmPhase::Stopped
+        )
+    }
+
+    pub fn apply_overrides(&self, cpus: Option<u32>, memory_mb: Option<u64>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = cpus.filter(|&c| c >= 1) {
+            st.config.cpus = c;
+        }
+        if let Some(m) = memory_mb.filter(|&m| m >= MIN_SYSTEM_VM_MEMORY_MB) {
+            st.config.memory_mb = m;
+        }
+    }
+
+    pub fn status(&self) -> SystemVmStatus {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        SystemVmStatus {
+            enabled: st.config.enabled,
+            name: st.config.name.clone(),
+            state: st.phase.as_str(),
+            ready: st.phase == SystemVmPhase::Ready,
+            pid: st.pid,
+            restarts: st.restarts,
+            consecutive_failures: st.consecutive_failures,
+            backoff_ms: st.backoff_ms,
+            cpus: st.config.cpus,
+            memory_mb: st.config.memory_mb,
+            reserved_bytes: st.config.reserved_bytes(),
+            tap: st.config.tap.clone(),
+            disks: st.config.disks.clone(),
+            mounts: st.config.mounts.clone(),
+            expose_host: st.config.expose_host.clone(),
+            zap_endpoint: st.zap_endpoint.clone(),
+            started_at_ms: st.started_at_ms,
+            ready_at_ms: st.ready_at_ms,
+            last_error: st.last_error.clone(),
+        }
+    }
+
+    /// Start the background `SystemVm` supervisor (idempotent if already running).
+    pub async fn start(&self, who: &str) -> Result<SystemVmStatus, String> {
+        let cfg = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.config.clone()
+        };
+        cfg.validate()?;
+
+        let mut slot = self.supervisor.lock().await;
+        if let Some((_, ref handle)) = *slot {
+            if !handle.is_finished() {
+                return Ok(self.status());
+            }
+        }
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.phase = SystemVmPhase::Starting;
+            st.last_error = None;
+            st.backoff_ms = 0;
+        }
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let ledger = self.ledger.clone();
+        let host = self.host.clone();
+        let state = self.state.clone();
+        let who_owned = who.to_string();
+
+        self.ledger.record(&who_owned, "system_vm.start", &cfg.name);
+        let handle = tokio::spawn(async move {
+            supervise_loop(ledger, host, state, stop_rx).await;
+        });
+        *slot = Some((stop_tx, handle));
+        Ok(self.status())
+    }
+
+    /// Gracefully stop the supervised `SystemVm`, draining guest state and releasing RAM.
+    pub async fn stop(&self, who: &str) -> SystemVmStatus {
+        let taken = self.supervisor.lock().await.take();
+        if let Some((stop_tx, handle)) = taken {
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.phase != SystemVmPhase::Stopped {
+                    st.phase = SystemVmPhase::Stopping;
+                }
+            }
+            let _ = stop_tx.send(true);
+            let grace = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.config.shutdown_grace.saturating_add(Duration::from_secs(5))
+            };
+            if tokio::time::timeout(grace, handle).await.is_err() {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.phase = SystemVmPhase::Stopped;
+                st.pid = None;
+                st.last_error = Some("system vm supervisor shutdown timed out".into());
+            }
+            self.ledger.record(who, "system_vm.stop", &self.status().name);
+        } else {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.phase = SystemVmPhase::Stopped;
+            st.pid = None;
+        }
+        self.status()
+    }
+}
+
+/// Send a native binary ZAP frame over a Unix domain socket (`zap+unix://`).
+#[cfg(unix)]
+async fn zap_control_request(
+    sock: &Path,
+    method: &str,
+    target: &str,
+    body: Vec<u8>,
+    timeout: Duration,
+) -> io::Result<zap::Response> {
+    let fut = async {
+        let mut stream = tokio::net::UnixStream::connect(sock).await?;
+        let req = zap::Request {
+            method: method.into(),
+            target: target.into(),
+            headers: vec![],
+            body,
+        };
+        zap::write_frame(&mut stream, &zap::encode_request(&req)).await?;
+        let raw = zap::read_frame(&mut stream)
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "zap socket closed"))?;
+        zap::decode_response(&raw)
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "zap control timed out"))?
+}
+
+async fn graceful_shutdown_child(
+    child: &mut Child,
+    stdin: Option<ChildStdin>,
+    zap_sock: &Path,
+    grace: Duration,
+) {
+    #[cfg(unix)]
+    if zap_sock.exists() {
+        let _ = zap_control_request(zap_sock, "POST", "/shutdown", Vec::new(), Duration::from_secs(3)).await;
+    }
+    #[cfg(not(unix))]
+    let _ = zap_sock;
+    drop(stdin);
+    proc::terminate(child, grace).await;
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+async fn sleep_or_stop(dur: Duration, stop_rx: &mut watch::Receiver<bool>) -> bool {
+    if *stop_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => *stop_rx.borrow(),
+        _ = stop_rx.changed() => *stop_rx.borrow(),
+    }
+}
+
+async fn wait_for_ready(
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+    zap_sock: &Path,
+    timeout: Duration,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Result<bool, String> {
+    let read_fut = async {
+        let mut line = String::new();
+        loop {
+            #[cfg(unix)]
+            if zap_sock.exists() {
+                if let Ok(resp) = zap_control_request(
+                    zap_sock,
+                    "GET",
+                    "/health",
+                    Vec::new(),
+                    Duration::from_millis(250),
+                )
+                .await
+                {
+                    if resp.status < 300 {
+                        return Ok(());
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = zap_sock;
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| format!("read system vm stdout: {e}"))?;
+            if n == 0 {
+                return Err("hanzo-vm exited before signaling ready".to_string());
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                if v.get("method").and_then(|m| m.as_str()) == Some("ready") {
+                    return Ok(());
+                }
+            }
+        }
+    };
+    tokio::select! {
+        res = tokio::time::timeout(timeout, read_fut) => {
+            match res {
+                Ok(Ok(())) => Ok(true),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(format!("timed out after {}s waiting for guest ready", timeout.as_secs())),
+            }
+        }
+        _ = stop_rx.changed() => {
+            if *stop_rx.borrow() {
+                Ok(false)
+            } else {
+                Err("supervisor interrupted".into())
+            }
+        }
+    }
+}
+
+async fn supervise_loop(
+    ledger: Arc<Ledger>,
+    host: Arc<SystemVmHost>,
+    state: Arc<StdMutex<RuntimeState>>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        let cfg = {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.phase = SystemVmPhase::Starting;
+            st.pid = None;
+            st.config.clone()
+        };
+
+        let vm_bin = match (host.vmm)() {
+            Some(p) => p,
+            None => {
+                let delay = record_failure(
+                    &state,
+                    &ledger,
+                    &cfg,
+                    "hanzo-vm binary not found on PATH or ~/.local/bin".into(),
+                    false,
+                );
+                if sleep_or_stop(delay, &mut stop_rx).await {
+                    break;
+                }
+                continue;
+            }
+        };
+        if host.check_ownership {
+            if let Err(e) = proc::owned_by_us_alone(&vm_bin) {
+                let delay = record_failure(&state, &ledger, &cfg, format!("hanzo-vm ownership: {e}"), false);
+                if sleep_or_stop(delay, &mut stop_rx).await {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        let lease_key = format!("system-vm:{}", cfg.name);
+        let reservation = match (host.reserve)(&lease_key, cfg.reserved_bytes()) {
+            Ok(r) => r,
+            Err(e) => {
+                let delay = record_failure(
+                    &state,
+                    &ledger,
+                    &cfg,
+                    format!("memory admission denied: {e}"),
+                    false,
+                );
+                if sleep_or_stop(delay, &mut stop_rx).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let vm_home = host.home.join(&cfg.name);
+        if let Err(e) = ensure_private_dir(&vm_home) {
+            drop(reservation);
+            let delay = record_failure(&state, &ledger, &cfg, format!("system vm home: {e}"), false);
+            if sleep_or_stop(delay, &mut stop_rx).await {
+                break;
+            }
+            continue;
+        }
+        let zap_sock = vm_home.join("vm.zap.sock");
+        let _ = std::fs::remove_file(&zap_sock);
+
+        let args = cfg.build_args();
+        let mut cmd = proc::bg_tokio_cmd(&vm_bin);
+        cmd.env("HANZO_VM_HOME", &vm_home)
+            .env("HANZO_VM_ZAP_SOCKET", &zap_sock)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                drop(reservation);
+                let delay = record_failure(&state, &ledger, &cfg, format!("spawn hanzo-vm: {e}"), true);
+                if sleep_or_stop(delay, &mut stop_rx).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(i), Some(o)) => (i, o),
+            _ => {
+                graceful_shutdown_child(&mut child, None, &zap_sock, cfg.shutdown_grace).await;
+                drop(reservation);
+                let delay = record_failure(&state, &ledger, &cfg, "hanzo-vm stdio unavailable".into(), true);
+                if sleep_or_stop(delay, &mut stop_rx).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pid = child.id();
+            st.started_at_ms = Some(now_ms());
+            st.zap_endpoint = Some(format!("zap+unix://{}", zap_sock.display()));
+        }
+
+        let mut reader = BufReader::new(stdout);
+        match wait_for_ready(&mut reader, &zap_sock, cfg.ready_timeout, &mut stop_rx).await {
+            Ok(true) => {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.phase = SystemVmPhase::Ready;
+                st.ready_at_ms = Some(now_ms());
+                st.consecutive_failures = 0;
+                st.backoff_ms = 0;
+                st.last_error = None;
+                ledger.record("hanzod", "system_vm.ready", &cfg.name);
+            }
+            Ok(false) => {
+                {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.phase = SystemVmPhase::Stopping;
+                }
+                graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, cfg.shutdown_grace).await;
+                let _ = std::fs::remove_file(&zap_sock);
+                drop(reservation);
+                break;
+            }
+            Err(err) => {
+                graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, cfg.shutdown_grace).await;
+                let _ = std::fs::remove_file(&zap_sock);
+                drop(reservation);
+                let delay = record_failure(&state, &ledger, &cfg, err, true);
+                if sleep_or_stop(delay, &mut stop_rx).await {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        // Watchdog: monitor child exit or stop signal quietly without polling noise.
+        let mut drained = String::new();
+        let stopped_cleanly = loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        {
+                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.phase = SystemVmPhase::Stopping;
+                        }
+                        graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, cfg.shutdown_grace).await;
+                        let _ = std::fs::remove_file(&zap_sock);
+                        break true;
+                    }
+                }
+                status = child.wait() => {
+                    drop(stdin);
+                    let _ = std::fs::remove_file(&zap_sock);
+                    let reason = match status {
+                        Ok(s) => format!("hanzo-vm exited unexpectedly ({s})"),
+                        Err(e) => format!("wait hanzo-vm failed: {e}"),
+                    };
+                    drop(reservation);
+                    let delay = record_failure(&state, &ledger, &cfg, reason, true);
+                    if sleep_or_stop(delay, &mut stop_rx).await {
+                        break true;
+                    }
+                    break false;
+                }
+                read_res = reader.read_line(&mut drained) => {
+                    drained.clear();
+                    if matches!(read_res, Ok(0) | Err(_)) {
+                        let status = child.wait().await;
+                        drop(stdin);
+                        let _ = std::fs::remove_file(&zap_sock);
+                        let reason = match status {
+                            Ok(s) => format!("hanzo-vm stdio closed ({s})"),
+                            Err(e) => format!("hanzo-vm stdio error: {e}"),
+                        };
+                        drop(reservation);
+                        let delay = record_failure(&state, &ledger, &cfg, reason, true);
+                        if sleep_or_stop(delay, &mut stop_rx).await {
+                            break true;
+                        }
+                        break false;
+                    }
+                }
+            }
+        };
+
+        if stopped_cleanly {
+            break;
+        }
+    }
+
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    st.phase = SystemVmPhase::Stopped;
+    st.pid = None;
+    st.backoff_ms = 0;
+}
+
+fn record_failure(
+    state: &Arc<StdMutex<RuntimeState>>,
+    ledger: &Arc<Ledger>,
+    cfg: &SystemVmConfig,
+    reason: String,
+    count_restart: bool,
+) -> Duration {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    st.pid = None;
+    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+    if count_restart {
+        st.restarts = st.restarts.saturating_add(1);
+    }
+    let delay = next_backoff(cfg.initial_backoff, cfg.max_backoff, st.consecutive_failures);
+    st.backoff_ms = delay.as_millis() as u64;
+    st.phase = SystemVmPhase::Backoff;
+    st.last_error = Some(reason.clone());
+    ledger.record_with(
+        "hanzod",
+        "system_vm.backoff",
+        &cfg.name,
+        json!({
+            "error": reason,
+            "restarts": st.restarts,
+            "consecutive_failures": st.consecutive_failures,
+            "backoff_ms": st.backoff_ms,
+        }),
+    );
+    delay
+}
+
+#[cfg(test)]
+mod tests;
