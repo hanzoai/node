@@ -47,10 +47,12 @@ mod reconcile;
 mod research;
 mod routes;
 mod runtimes;
+mod sandbox_vm;
 mod socket;
 mod storage;
 mod storage_admission;
 mod sync;
+mod system_vm;
 mod table;
 mod tasks_worker;
 mod team;
@@ -256,6 +258,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         prefix: "/v1/k3s",
                         name: "k3s",
                     }),
+                    sandbox_vm::SandboxManager::new(ledger.clone()),
                     engine.clone(),
                     Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
                     Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
@@ -532,6 +535,7 @@ mod route_conformance_tests {
                 name: "k3s",
             }),
             vm_manager::VmManager::new(ledger.clone()),
+            sandbox_vm::SandboxManager::new(ledger.clone()),
             engine.clone(),
             Arc::new(catalog::Catalog::new(engine, ledger.clone())),
             Arc::new(profiles::Profiles::new(tmp.path().join("profiles"))),
