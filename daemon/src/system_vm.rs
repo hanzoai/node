@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
@@ -116,6 +116,8 @@ pub struct SystemVmConfig {
     pub name: String,
     pub cpus: u32,
     pub memory_mb: u64,
+    pub disk_size_mb: Option<u64>,
+    pub boot_cmd: Option<String>,
     pub kernel: Option<PathBuf>,
     pub rootfs: Option<PathBuf>,
     pub tap: Option<String>,
@@ -135,6 +137,8 @@ impl Default for SystemVmConfig {
             name: DEFAULT_SYSTEM_VM_NAME.to_string(),
             cpus: DEFAULT_SYSTEM_VM_CPUS,
             memory_mb: DEFAULT_SYSTEM_VM_MEMORY_MB,
+            disk_size_mb: None,
+            boot_cmd: None,
             kernel: None,
             rootfs: None,
             tap: None,
@@ -168,6 +172,12 @@ impl SystemVmConfig {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&m| m >= MIN_SYSTEM_VM_MEMORY_MB)
             .unwrap_or(DEFAULT_SYSTEM_VM_MEMORY_MB);
+        let disk_size_mb = get("HANZO_K3S_VM_DISK_SIZE_MB")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&m| m >= 1024);
+        let boot_cmd = get("HANZO_K3S_VM_BOOT_CMD")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let non_empty_path = |key: &str| {
             get(key)
                 .map(|s| s.trim().to_string())
@@ -199,6 +209,8 @@ impl SystemVmConfig {
             name,
             cpus,
             memory_mb,
+            disk_size_mb,
+            boot_cmd,
             kernel,
             rootfs,
             tap,
@@ -214,6 +226,8 @@ impl SystemVmConfig {
 
     pub fn has_explicit_config(&self) -> bool {
         self.enabled
+            || self.disk_size_mb.is_some()
+            || self.boot_cmd.is_some()
             || self.kernel.is_some()
             || self.rootfs.is_some()
             || self.tap.is_some()
@@ -234,6 +248,11 @@ impl SystemVmConfig {
             return Err(format!(
                 "HANZO_K3S_VM_MEMORY_MB must be >= {MIN_SYSTEM_VM_MEMORY_MB}"
             ));
+        }
+        if let Some(ref cmd) = self.boot_cmd {
+            if cmd.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+                return Err("HANZO_K3S_VM_BOOT_CMD must be a single line without control characters".into());
+            }
         }
         if let Some(ref tap) = self.tap {
             if !valid_simple_arg(tap) {
@@ -275,6 +294,9 @@ impl SystemVmConfig {
             format!("--cpus={}", self.cpus),
             format!("--memory={}", self.memory_mb),
         ]);
+        if let Some(disk_mb) = self.disk_size_mb {
+            args.push(format!("--disk-size={disk_mb}"));
+        }
         if let Some(ref kernel) = self.kernel {
             args.push(format!("--kernel={}", kernel.display()));
         }
@@ -779,7 +801,7 @@ async fn supervise_loop(
             }
         };
 
-        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+        let (mut stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
             (Some(i), Some(o)) => (i, o),
             _ => {
                 graceful_shutdown_child(&mut child, None, &zap_sock, cfg.shutdown_grace).await;
@@ -832,7 +854,29 @@ async fn supervise_loop(
             }
         }
 
-        // Watchdog: monitor child exit or stop signal quietly without polling noise.
+        let mut boot_pid: Option<String> = None;
+        if let Some(ref boot_cmd) = cfg.boot_cmd {
+            let line = format!("{}\n", build_spawn_request(1, boot_cmd));
+            if let Err(e) = async {
+                stdin.write_all(line.as_bytes()).await?;
+                stdin.flush().await
+            }
+            .await
+            {
+                graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, cfg.shutdown_grace).await;
+                let _ = std::fs::remove_file(&zap_sock);
+                drop(reservation);
+                let delay = record_failure(&state, &ledger, &cfg, format!("spawn boot_cmd failed: {e}"), true);
+                if sleep_or_stop(delay, &mut stop_rx).await {
+                    break;
+                }
+                continue;
+            }
+            boot_pid = Some("p1".to_string());
+            ledger.record("hanzod", "system_vm.boot_spawned", &cfg.name);
+        }
+
+        // Watchdog: monitor child exit, guest boot_cmd exit, or stop signal.
         let mut drained = String::new();
         let stopped_cleanly = loop {
             tokio::select! {
@@ -841,6 +885,11 @@ async fn supervise_loop(
                         {
                             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                             st.phase = SystemVmPhase::Stopping;
+                        }
+                        if let Some(ref pid) = boot_pid {
+                            let kill_req = format!("{}\n", json!({"jsonrpc":"2.0","id":2,"method":"kill","params":{"pid":pid}}));
+                            let _ = stdin.write_all(kill_req.as_bytes()).await;
+                            let _ = stdin.flush().await;
                         }
                         graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, cfg.shutdown_grace).await;
                         let _ = std::fs::remove_file(&zap_sock);
@@ -856,13 +905,10 @@ async fn supervise_loop(
                     };
                     drop(reservation);
                     let delay = record_failure(&state, &ledger, &cfg, reason, true);
-                    if sleep_or_stop(delay, &mut stop_rx).await {
-                        break true;
-                    }
-                    break false;
+                    break sleep_or_stop(delay, &mut stop_rx).await;
                 }
                 read_res = reader.read_line(&mut drained) => {
-                    drained.clear();
+                    let msg = std::mem::take(&mut drained);
                     if matches!(read_res, Ok(0) | Err(_)) {
                         let status = child.wait().await;
                         drop(stdin);
@@ -877,6 +923,13 @@ async fn supervise_loop(
                             break true;
                         }
                         break false;
+                    }
+                    if let Some(err) = handle_stdio_event(&cfg.name, msg.trim(), &mut boot_pid) {
+                        graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, cfg.shutdown_grace).await;
+                        let _ = std::fs::remove_file(&zap_sock);
+                        drop(reservation);
+                        let delay = record_failure(&state, &ledger, &cfg, err, true);
+                        break sleep_or_stop(delay, &mut stop_rx).await;
                     }
                 }
             }
@@ -923,6 +976,11 @@ fn record_failure(
     );
     delay
 }
+
+
+mod stdio;
+pub use stdio::build_spawn_request;
+use stdio::handle_stdio_event;
 
 #[cfg(test)]
 mod tests;

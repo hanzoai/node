@@ -290,3 +290,29 @@ done
     let stopped = svm.stop("test").await;
     assert_eq!(stopped.state, "stopped");
 }
+
+#[test]
+fn boot_cmd_and_disk_size_config_and_spawn_frame() {
+    let env: HashMap<&str, &str> = HashMap::from([
+        ("HANZO_K3S_VM_ENABLED", "1"),
+        ("HANZO_K3S_VM_DISK_SIZE_MB", "32768"),
+        ("HANZO_K3S_VM_BOOT_CMD", "/opt/hanzo-stage3/boot-k3s-node.sh --node-name van"),
+    ]);
+    let cfg = SystemVmConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_string()));
+    assert!(cfg.validate().is_ok());
+    assert_eq!(cfg.disk_size_mb, Some(32768));
+    assert_eq!(
+        cfg.boot_cmd.as_deref(),
+        Some("/opt/hanzo-stage3/boot-k3s-node.sh --node-name van")
+    );
+    let args = cfg.build_args();
+    assert!(args.iter().any(|a| a == "--disk-size=32768"));
+    let req: Value = serde_json::from_str(&build_spawn_request(1, cfg.boot_cmd.as_deref().unwrap())).unwrap();
+    assert_eq!(req["method"], "spawn");
+    assert_eq!(req["params"]["argv"][0], "/bin/sh");
+    assert_eq!(req["params"]["argv"][2], "/opt/hanzo-stage3/boot-k3s-node.sh --node-name van");
+
+    let mut bad = cfg.clone();
+    bad.boot_cmd = Some("echo hi\necho bad".into());
+    assert!(bad.validate().is_err());
+}
