@@ -505,7 +505,6 @@ impl HaConfig {
             .filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"));
         let lease_tls = QuasarZapTlsConfig {
             enabled: lease_tls_listen.is_some(),
-            require_client_cert: true,
             cert_path: str_opt(&["HANZO_HA_LEASE_TLS_CERT"], "lease_tls_cert")
                 .map(PathBuf::from)
                 .or_else(|| quasar_zap_tls.cert_path.clone()),

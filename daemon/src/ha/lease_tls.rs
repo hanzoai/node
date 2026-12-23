@@ -6,7 +6,7 @@
 //!
 //! Security boundary:
 //!   - Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + FIPS 204 `ML-DSA-65/87/44`),
-//!     client certificate mandatory (`require_client_cert = true`).
+//!     client certificate mandatory.
 //!   - Serves ONLY `/v1/ha/health`, `GET /v1/ha/leases`, `POST /v1/ha/leases/create`,
 //!     and `POST /v1/ha/leases/cas` scoped strictly to `/hanzo/ha/*` keys.
 //!   - Writes additionally require constant-time Bearer match against
@@ -69,7 +69,7 @@ pub struct LeaseTlsServer;
 
 impl LeaseTlsServer {
     /// Starts the dedicated Pure-PQ mTLS 1.3 HTTPS lease-only listener.
-    /// Always enforces `pure_pq = true` and `require_client_cert = true` (fail-closed).
+    /// Always enforces Pure-PQ and a client certificate (fail-closed).
     pub async fn serve(
         backend: Arc<dyn StorageBackend>,
         listen_addr: &str,
@@ -77,7 +77,6 @@ impl LeaseTlsServer {
     ) -> Result<LeaseTlsServerHandle, String> {
         let mut tls = cfg.tls.clone();
         tls.enabled = true;
-        tls.require_client_cert = true;
 
         let acceptor = build_pure_pq_server_acceptor(&tls)
             .map_err(|e| format!("lease-tls: {e}"))?;
@@ -741,7 +740,6 @@ mod tests {
             node_id: "test-0".into(),
             tls: QuasarZapTlsConfig {
                 enabled: true,
-                require_client_cert: true,
                 cert_pem: Some(pki.server_cert_pem.clone()),
                 key_pem: Some(pki.server_key_pem.clone()),
                 ca_pem: Some(pki.ca_cert_pem.clone()),
@@ -756,7 +754,6 @@ mod tests {
         // 1. Client without mTLS client cert MUST fail handshake.
         let no_cert_tls = QuasarZapTlsConfig {
             enabled: true,
-            require_client_cert: false,
             ca_pem: Some(pki.ca_cert_pem.clone()),
             ..Default::default()
         };
@@ -776,7 +773,6 @@ mod tests {
         // 2. Valid Pure-PQ mTLS 1.3 client (MLKEM1024 + ML-DSA-65).
         let cli_tls = QuasarZapTlsConfig {
             enabled: true,
-            require_client_cert: true,
             cert_pem: Some(pki.client_cert_pem.clone()),
             key_pem: Some(pki.client_key_pem.clone()),
             ca_pem: Some(pki.ca_cert_pem.clone()),
