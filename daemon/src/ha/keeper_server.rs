@@ -491,7 +491,7 @@ pub struct KeeperServerHandle {
     shutdown_notify: Arc<Notify>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     accept_task: JoinHandle<()>,
-    reaper_task: JoinHandle<()>,
+    reaper_task: Option<JoinHandle<()>>,
 }
 
 impl KeeperServerHandle {
@@ -527,7 +527,11 @@ impl KeeperServerHandle {
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.accept_task).await;
         self.accept_task.abort();
-        self.reaper_task.abort();
+        if let Some(task) = self.reaper_task.take() {
+            task.abort();
+            let _ = task.await;
+            self.adapter.release_reaper();
+        }
         self.adapter.stop();
     }
 }
@@ -609,33 +613,39 @@ impl KeeperServer {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         // Background expired-session reaper (runs against the shared Quasar finalized log).
-        let reaper_adapter = Arc::clone(&adapter);
-        let reaper_metrics = Arc::clone(&metrics);
-        let reaper_stop = Arc::clone(&shutting_down);
-        let reaper_notify = Arc::clone(&shutdown_notify);
-        let reap_interval = cfg.reap_interval;
-        let reaper_task = tokio::spawn(async move {
-            loop {
-                if reaper_stop.load(Ordering::Acquire) {
-                    break;
-                }
-                if reaper_adapter.backend_status().has_quorum {
-                    if let Ok(reaped) = reaper_adapter.reap_expired_sessions().await {
-                        if !reaped.is_empty() {
-                            reaper_metrics
-                                .expired_sessions_reaped
-                                .fetch_add(reaped.len() as u64, Ordering::Relaxed);
+        // Claim ownership on the adapter so servers sharing one KeeperAdapter never run
+        // duplicate concurrent reaper loops.
+        let reaper_task = if adapter.try_claim_reaper() {
+            let reaper_adapter = Arc::clone(&adapter);
+            let reaper_metrics = Arc::clone(&metrics);
+            let reaper_stop = Arc::clone(&shutting_down);
+            let reaper_notify = Arc::clone(&shutdown_notify);
+            let reap_interval = cfg.reap_interval;
+            Some(tokio::spawn(async move {
+                loop {
+                    if reaper_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if reaper_adapter.backend_status().has_quorum {
+                        if let Ok(reaped) = reaper_adapter.reap_expired_sessions().await {
+                            if !reaped.is_empty() {
+                                reaper_metrics
+                                    .expired_sessions_reaped
+                                    .fetch_add(reaped.len() as u64, Ordering::Relaxed);
+                            }
                         }
                     }
+                    let notified = reaper_notify.notified();
+                    tokio::pin!(notified);
+                    tokio::select! {
+                        _ = notified => break,
+                        _ = tokio::time::sleep(reap_interval) => {}
+                    }
                 }
-                let notified = reaper_notify.notified();
-                tokio::pin!(notified);
-                tokio::select! {
-                    _ = notified => break,
-                    _ = tokio::time::sleep(reap_interval) => {}
-                }
-            }
-        });
+            }))
+        } else {
+            None
+        };
 
         let accept_adapter = Arc::clone(&adapter);
         let accept_metrics = Arc::clone(&metrics);

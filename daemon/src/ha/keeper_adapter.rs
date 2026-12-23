@@ -24,7 +24,7 @@ use subtle::ConstantTimeEq;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 
 const ZNODE_PREFIX: &str = "/lp0400/znodes";
 const SESSION_PREFIX: &str = "/lp0400/sessions";
+const ORPHAN_SWEEP_INTERVAL_MS: u64 = 60_000;
 
 pub const SESSION_PASSWORD_LEN: usize = 16;
 
@@ -895,6 +896,9 @@ pub struct KeeperAdapter {
     finalized_events_tx: broadcast::Sender<KeeperWatchEvent>,
     last_committed_zxid: Arc<AtomicI64>,
     barrier_notify: Arc<Notify>,
+    orphan_sweep_due: Arc<AtomicBool>,
+    last_orphan_sweep_ms: AtomicU64,
+    reaper_active: AtomicBool,
     watch_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -914,6 +918,7 @@ impl KeeperAdapter {
         let (finalized_events_tx, _) = broadcast::channel(4096);
         let last_committed_zxid = Arc::new(AtomicI64::new(cur_rev));
         let barrier_notify = Arc::new(Notify::new());
+        let orphan_sweep_due = Arc::new(AtomicBool::new(false));
 
         let adapter = Arc::new(Self {
             backend: Arc::clone(&backend),
@@ -922,6 +927,9 @@ impl KeeperAdapter {
             finalized_events_tx: finalized_events_tx.clone(),
             last_committed_zxid: Arc::clone(&last_committed_zxid),
             barrier_notify: Arc::clone(&barrier_notify),
+            orphan_sweep_due: Arc::clone(&orphan_sweep_due),
+            last_orphan_sweep_ms: AtomicU64::new(0),
+            reaper_active: AtomicBool::new(false),
             watch_task: Mutex::new(None),
         });
 
@@ -936,14 +944,29 @@ impl KeeperAdapter {
         let w_reg = Arc::clone(&watches);
         let zxid_ref = Arc::clone(&last_committed_zxid);
         let b_notify = Arc::clone(&barrier_notify);
+        let sweep_due = Arc::clone(&orphan_sweep_due);
         let ev_tx = finalized_events_tx;
         let task = tokio::spawn(async move {
             while let Some(batch) = wr.events.recv().await {
-                Self::dispatch_finalized_batch(&w_reg, &ev_tx, &zxid_ref, &b_notify, batch);
+                Self::dispatch_finalized_batch(&w_reg, &ev_tx, &zxid_ref, &b_notify, &sweep_due, batch);
             }
         });
         *adapter.watch_task.lock().unwrap() = Some(task);
         Ok(adapter)
+    }
+
+    /// Claims ownership of the background expired-session reaper loop for this
+    /// adapter so multiple servers sharing one [`KeeperAdapter`] (e.g.
+    /// `KeeperServer` and `QuasarZapServer`) never run duplicate concurrent reapers.
+    pub fn try_claim_reaper(&self) -> bool {
+        self.reaper_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Releases the background reaper claim when the owning server stops.
+    pub fn release_reaper(&self) {
+        self.reaper_active.store(false, Ordering::Release);
     }
 
     pub fn subscribe_finalized_events(&self) -> broadcast::Receiver<KeeperWatchEvent> {
@@ -1113,12 +1136,17 @@ impl KeeperAdapter {
         finalized_events_tx: &broadcast::Sender<KeeperWatchEvent>,
         zxid_atomic: &Arc<AtomicI64>,
         barrier_notify: &Arc<Notify>,
+        orphan_sweep_due: &Arc<AtomicBool>,
         batch: EventBatch,
     ) {
         let mut reg = watches.lock().unwrap();
         let mut max_zxid = batch.current_rev;
         let mut child_notified_parents = Vec::<String>::new();
         for ev in &batch.events {
+            if ev.delete && ev.kv.key.starts_with(SESSION_PREFIX) {
+                orphan_sweep_due.store(true, Ordering::Release);
+                continue;
+            }
             let Some(path) = ev.kv.key.strip_prefix(ZNODE_PREFIX) else {
                 continue;
             };
@@ -1637,30 +1665,54 @@ impl KeeperAdapter {
             out.push((*sid, paths));
         }
 
-        // Also sweep any orphaned ephemeral znodes whose session key already expired via TTL.
-        let (_, znode_kvs) = self
-            .backend
-            .list(&format!("{ZNODE_PREFIX}/"), &format!("{ZNODE_PREFIX}0"), 0, 0, false)
-            .await?;
-        let mut orphaned_sids = Vec::new();
-        for kv in znode_kvs {
-            if let Ok(zn) = StoredZNode::decode(&kv.value) {
-                let owner = zn.stat.ephemeral_owner;
-                if owner != 0 && !active_sessions.contains_key(&owner) && !orphaned_sids.contains(&owner) {
-                    if self.load_session(owner).await?.is_none() {
-                        orphaned_sids.push(owner);
+        // Sweep orphaned ephemeral znodes (whose session key vanished via TTL expiry or
+        // crash/restart) on startup (last_orphan_sweep_ms == 0), whenever a session key
+        // deletion is observed, or every 60s — avoiding a full ZNODE_PREFIX scan on every tick.
+        let sweep_flagged = self.orphan_sweep_due.swap(false, Ordering::AcqRel);
+        let prev_sweep = self.last_orphan_sweep_ms.load(Ordering::Acquire);
+        let periodic_due = now.saturating_sub(prev_sweep) >= ORPHAN_SWEEP_INTERVAL_MS;
+        if sweep_flagged || periodic_due {
+            let znode_kvs = match self
+                .backend
+                .list(&format!("{ZNODE_PREFIX}/"), &format!("{ZNODE_PREFIX}0"), 0, 0, false)
+                .await
+            {
+                Ok((_, kvs)) => kvs,
+                Err(e) => {
+                    if sweep_flagged {
+                        self.orphan_sweep_due.store(true, Ordering::Release);
+                    }
+                    return Err(KeeperError::Backend(e));
+                }
+            };
+            let mut orphaned_sids = Vec::new();
+            for kv in znode_kvs {
+                if let Ok(zn) = StoredZNode::decode(&kv.value) {
+                    let owner = zn.stat.ephemeral_owner;
+                    if owner != 0 && !active_sessions.contains_key(&owner) && !orphaned_sids.contains(&owner) {
+                        match self.load_session(owner).await {
+                            Ok(None) => orphaned_sids.push(owner),
+                            Ok(Some(_)) => {}
+                            Err(e) => {
+                                if sweep_flagged {
+                                    self.orphan_sweep_due.store(true, Ordering::Release);
+                                }
+                                return Err(e);
+                            }
+                        }
                     }
                 }
             }
-        }
-        for sid in &orphaned_sids {
-            let paths = match self.destroy_session_and_ephemerals_with_paths(*sid).await {
-                Ok((_, paths)) => paths,
-                Err(_) => Vec::new(),
-            };
-            if !expired_ids.contains(sid) {
-                out.push((*sid, paths));
+            for sid in &orphaned_sids {
+                let paths = match self.destroy_session_and_ephemerals_with_paths(*sid).await {
+                    Ok((_, paths)) => paths,
+                    Err(_) => Vec::new(),
+                };
+                if !expired_ids.contains(sid) {
+                    out.push((*sid, paths));
+                }
             }
+            self.last_orphan_sweep_ms.store(now, Ordering::Release);
         }
         Ok(out)
     }

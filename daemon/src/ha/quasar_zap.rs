@@ -1680,7 +1680,7 @@ impl Default for QuasarZapServerConfig {
             tls: QuasarZapTlsConfig::default(),
             cluster_seed: None,
             signers: Vec::new(),
-            session_reaper_interval: Duration::from_millis(250),
+            session_reaper_interval: Duration::from_secs(2),
             max_connections: 1024,
         }
     }
@@ -1698,7 +1698,7 @@ pub struct QuasarZapServerHandle {
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     accept_task: JoinHandle<()>,
-    reaper_task: JoinHandle<()>,
+    reaper_task: Option<JoinHandle<()>>,
     watch_bridge_task: JoinHandle<()>,
 }
 
@@ -1732,14 +1732,17 @@ impl QuasarZapServerHandle {
         })
     }
 
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
         self.accept_task.abort();
-        self.reaper_task.abort();
+        if let Some(task) = self.reaper_task.take() {
+            task.abort();
+            let _ = task.await;
+            self.adapter.release_reaper();
+        }
         self.watch_bridge_task.abort();
         let _ = self.accept_task.await;
-        let _ = self.reaper_task.await;
         let _ = self.watch_bridge_task.await;
     }
 }
@@ -1816,46 +1819,55 @@ impl QuasarZapServer {
         let apply_gate = Arc::new(AsyncMutex::new(()));
 
         // 1. Background session reaper -> deletes expired ephemeral znodes & pushes 0x3C WatchEvent.
-        let reaper_adapter = Arc::clone(&adapter);
-        let reaper_chain = Arc::clone(&chain);
-        let reaper_subs = Arc::clone(&watch_subs);
-        let reaper_emitted = Arc::clone(&local_emitted_zxids);
-        let reaper_shutdown = Arc::clone(&shutdown);
-        let reaper_notify = Arc::clone(&shutdown_notify);
-        let reaper_interval = cfg.session_reaper_interval.max(Duration::from_millis(50));
-        let reaper_task = tokio::spawn(async move {
-            loop {
-                if reaper_shutdown.load(Ordering::Acquire) {
-                    return;
-                }
-                tokio::select! {
-                    _ = reaper_notify.notified() => return,
-                    _ = tokio::time::sleep(reaper_interval) => {}
-                }
-                if reaper_shutdown.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Ok(reaped) = reaper_adapter.reap_expired_sessions_with_paths().await {
-                    for (_sid, deleted_paths) in reaped {
-                        if deleted_paths.is_empty() {
-                            continue;
-                        }
-                        let zxid = reaper_adapter.last_committed_index();
-                        let term = reaper_adapter.backend_status().term;
-                        record_local_zxid(&reaper_emitted, zxid);
-                        for path in deleted_paths {
-                            let payload = encode_synthetic_mutation_json(OP_REMOVE, &path);
-                            reaper_chain.commit_and_broadcast_watch(
-                                term,
-                                zxid,
-                                payload,
-                                &reaper_subs,
-                            );
+        //    Claim ownership on the adapter so servers sharing one KeeperAdapter never run
+        //    duplicate concurrent reaper loops; guard ticks with `has_quorum`.
+        let reaper_task = if adapter.try_claim_reaper() {
+            let reaper_adapter = Arc::clone(&adapter);
+            let reaper_chain = Arc::clone(&chain);
+            let reaper_subs = Arc::clone(&watch_subs);
+            let reaper_emitted = Arc::clone(&local_emitted_zxids);
+            let reaper_shutdown = Arc::clone(&shutdown);
+            let reaper_notify = Arc::clone(&shutdown_notify);
+            let reaper_interval = cfg.session_reaper_interval.max(Duration::from_millis(50));
+            Some(tokio::spawn(async move {
+                loop {
+                    if reaper_shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = reaper_notify.notified() => return,
+                        _ = tokio::time::sleep(reaper_interval) => {}
+                    }
+                    if reaper_shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if !reaper_adapter.backend_status().has_quorum {
+                        continue;
+                    }
+                    if let Ok(reaped) = reaper_adapter.reap_expired_sessions_with_paths().await {
+                        for (_sid, deleted_paths) in reaped {
+                            if deleted_paths.is_empty() {
+                                continue;
+                            }
+                            let zxid = reaper_adapter.last_committed_index();
+                            let term = reaper_adapter.backend_status().term;
+                            record_local_zxid(&reaper_emitted, zxid);
+                            for path in deleted_paths {
+                                let payload = encode_synthetic_mutation_json(OP_REMOVE, &path);
+                                reaper_chain.commit_and_broadcast_watch(
+                                    term,
+                                    zxid,
+                                    payload,
+                                    &reaper_subs,
+                                );
+                            }
                         }
                     }
                 }
-            }
-        });
+            }))
+        } else {
+            None
+        };
 
         // 2. Cross-node finalized watch bridge -> pushes 0x3C WatchEvent for writes originated
         //    on peer nodes or other local adapters (e.g. legacy :9181 or cluster replication).
@@ -2187,7 +2199,8 @@ async fn serve_connection<S>(
         },
     }
 
-    let (work_tx, mut work_rx) = mpsc::unbounded_channel::<ConnWork>();
+    const MAX_CONN_WORK_QUEUE: usize = 1024;
+    let (work_tx, mut work_rx) = mpsc::channel::<ConnWork>(MAX_CONN_WORK_QUEUE);
     let worker_task = {
         let adapter_c = Arc::clone(&adapter);
         let chain_c = Arc::clone(&chain);
@@ -2415,6 +2428,23 @@ async fn serve_connection<S>(
                     continue;
                 };
 
+                // Reserve worker capacity before acknowledging so we preserve strict
+                // ACK-before-ApplyReply wire order without ever blocking the read loop.
+                let permit = match work_tx.try_reserve() {
+                    Ok(p) => p,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
+                            ok: false,
+                            height: chain.last_height(),
+                            err: "quasar-zap: connection work queue full".into(),
+                        });
+                        let z = encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &ack);
+                        let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &z));
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                };
+
                 // Immediate correlated ACK on 0x39 so subsequent pipelined writes enter
                 // without head-of-line blocking, while the per-connection FIFO worker
                 // preserves strict ZooKeeper arrival ordering.
@@ -2426,14 +2456,36 @@ async fn serve_connection<S>(
                 let ack_zap = encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &ack);
                 let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &ack_zap));
 
-                let _ = work_tx.send(ConnWork::ApplyBatch {
+                permit.send(ConnWork::ApplyBatch {
                     req_id,
                     include_cert,
                     items,
                 });
             }
             ZAP_OP_CLIENT_READ_LINEARIZABLE => {
-                let _ = work_tx.send(ConnWork::ReadLinearizable { corr_id, payload });
+                if let Err(err) = work_tx.try_send(ConnWork::ReadLinearizable { corr_id, payload })
+                {
+                    if matches!(err, mpsc::error::TrySendError::Full(_)) {
+                        let resp = QuasarReadResponse {
+                            ok: false,
+                            err: "quasar-zap: connection work queue full".into(),
+                            epoch: 0,
+                            height: 0,
+                            state_hash: [0u8; 32],
+                            data: Vec::new(),
+                        };
+                        let rzap = encode_zap_raw(
+                            ZAP_OP_CLIENT_READ_LINEARIZABLE,
+                            &encode_quasar_read_resp(&resp),
+                        );
+                        let _ = out_tx.send(wrap_zap_correlated(
+                            corr_id,
+                            ZAP_REQ_FLAG_RESP,
+                            &rzap,
+                        ));
+                    }
+                    break;
+                }
             }
             ZAP_OP_CLIENT_WATCH_SUBSCRIBE => {
                 let subscribe = payload.first().is_some_and(|&b| b != 0);
@@ -2454,11 +2506,31 @@ async fn serve_connection<S>(
                 let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &azap));
             }
             ZAP_OP_LEASE_GET | ZAP_OP_LEASE_CREATE | ZAP_OP_LEASE_CAS => {
-                let _ = work_tx.send(ConnWork::LeaseOp {
+                if let Err(err) = work_tx.try_send(ConnWork::LeaseOp {
                     corr_id,
                     op,
                     payload,
-                });
+                }) {
+                    if matches!(err, mpsc::error::TrySendError::Full(_)) {
+                        let resp_op = match op {
+                            ZAP_OP_LEASE_GET => ZAP_OP_LEASE_GET_RESP,
+                            ZAP_OP_LEASE_CREATE => ZAP_OP_LEASE_CREATE_RESP,
+                            ZAP_OP_LEASE_CAS => ZAP_OP_LEASE_CAS_RESP,
+                            _ => op,
+                        };
+                        let resp = LeaseZapResp::err(
+                            LEASE_ERR_UNAVAILABLE,
+                            "quasar-zap: connection work queue full",
+                        );
+                        let rzap = encode_zap_raw(resp_op, &encode_lease_resp(&resp));
+                        let _ = out_tx.send(wrap_zap_correlated(
+                            corr_id,
+                            ZAP_REQ_FLAG_RESP,
+                            &rzap,
+                        ));
+                    }
+                    break;
+                }
             }
             _ => {
                 let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
