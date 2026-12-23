@@ -119,6 +119,7 @@ pub struct SystemVmConfig {
     pub disk_size_mb: Option<u64>,
     pub boot_cmd: Option<String>,
     pub kernel: Option<PathBuf>,
+    pub initrd: Option<PathBuf>,
     pub rootfs: Option<PathBuf>,
     pub tap: Option<String>,
     pub disks: Vec<String>,
@@ -140,6 +141,7 @@ impl Default for SystemVmConfig {
             disk_size_mb: None,
             boot_cmd: None,
             kernel: None,
+            initrd: None,
             rootfs: None,
             tap: None,
             disks: Vec::new(),
@@ -188,6 +190,7 @@ impl SystemVmConfig {
                 .map(PathBuf::from)
         };
         let kernel = non_empty_path("HANZO_K3S_VM_KERNEL");
+        let initrd = non_empty_path("HANZO_K3S_VM_INITRD");
         let rootfs = non_empty_path("HANZO_K3S_VM_ROOTFS");
         let tap = get("HANZO_K3S_VM_TAP")
             .map(|s| s.trim().to_string())
@@ -215,6 +218,7 @@ impl SystemVmConfig {
             disk_size_mb,
             boot_cmd,
             kernel,
+            initrd,
             rootfs,
             tap,
             disks,
@@ -232,6 +236,7 @@ impl SystemVmConfig {
             || self.disk_size_mb.is_some()
             || self.boot_cmd.is_some()
             || self.kernel.is_some()
+            || self.initrd.is_some()
             || self.rootfs.is_some()
             || self.tap.is_some()
             || !self.disks.is_empty()
@@ -281,6 +286,9 @@ impl SystemVmConfig {
                 ));
             }
         }
+        if self.tap.is_some() && !self.expose_host.is_empty() {
+            return Err("HANZO_K3S_VM_EXPOSE_HOST cannot be combined with HANZO_K3S_VM_TAP".into());
+        }
         Ok(())
     }
 
@@ -302,6 +310,9 @@ impl SystemVmConfig {
         }
         if let Some(ref kernel) = self.kernel {
             args.push(format!("--kernel={}", kernel.display()));
+        }
+        if let Some(ref initrd) = self.initrd {
+            args.push(format!("--initrd={}", initrd.display()));
         }
         if let Some(ref rootfs) = self.rootfs {
             args.push(format!("--rootfs={}", rootfs.display()));

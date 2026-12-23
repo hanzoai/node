@@ -18,11 +18,11 @@ fn config_parses_env_and_constructs_system_vm_args() {
         ("HANZO_K3S_VM_CPUS", "8"),
         ("HANZO_K3S_VM_MEMORY_MB", "16384"),
         ("HANZO_K3S_VM_KERNEL", "/var/lib/hanzo/vmlinux"),
+        ("HANZO_K3S_VM_INITRD", "/var/lib/hanzo/initramfs.cpio.gz"),
         ("HANZO_K3S_VM_ROOTFS", "/var/lib/hanzo/k3s-rootfs.ext4"),
         ("HANZO_K3S_VM_TAP", "tap-k3s0"),
         ("HANZO_K3S_VM_DISKS", "/var/lib/hanzo/k3s-data.ext4,/var/lib/hanzo/etcd.ext4"),
         ("HANZO_K3S_VM_MOUNTS", "/etc/hanzo/pki:/etc/hanzo/pki:ro,/var/log/k3s:/var/log/k3s:rw"),
-        ("HANZO_K3S_VM_EXPOSE_HOST", "2379:2379,9182:9182,9731:9731,9732:9732"),
     ]));
     assert!(cfg.enabled);
     assert_eq!(cfg.name, "k3s-node");
@@ -42,6 +42,7 @@ fn config_parses_env_and_constructs_system_vm_args() {
             "--cpus=8",
             "--memory=16384",
             "--kernel=/var/lib/hanzo/vmlinux",
+            "--initrd=/var/lib/hanzo/initramfs.cpio.gz",
             "--rootfs=/var/lib/hanzo/k3s-rootfs.ext4",
             "--net-tap=tap-k3s0",
             "--disk=/var/lib/hanzo/k3s-data.ext4",
@@ -49,10 +50,6 @@ fn config_parses_env_and_constructs_system_vm_args() {
             "--mount=/etc/hanzo/pki:/etc/hanzo/pki:ro",
             "--mount=/var/log/k3s:/var/log/k3s:rw",
             "--allow-host-writes",
-            "--expose-host=2379:2379",
-            "--expose-host=9182:9182",
-            "--expose-host=9731:9731",
-            "--expose-host=9732:9732",
         ]
     );
     assert!(!args.iter().any(|a| a == "--no-copy-rootfs"));
@@ -63,6 +60,11 @@ fn config_validation_rejects_malformed_specs() {
     let mut bad_expose = SystemVmConfig::default();
     bad_expose.expose_host = vec!["notaport".into()];
     assert!(bad_expose.validate().is_err());
+
+    let mut tap_and_expose = SystemVmConfig::default();
+    tap_and_expose.tap = Some("tap-k3s0".into());
+    tap_and_expose.expose_host = vec!["2379:2379".into()];
+    assert!(tap_and_expose.validate().is_err());
 
     let mut bad_mount = SystemVmConfig::default();
     bad_mount.mounts = vec!["/only-one-part".into()];
@@ -114,7 +116,6 @@ printf 'eof\n' >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
         ("HANZO_K3S_VM_CPUS", "2"),
         ("HANZO_K3S_VM_MEMORY_MB", "512"),
         ("HANZO_K3S_VM_TAP", "tap-k3s0"),
-        ("HANZO_K3S_VM_EXPOSE_HOST", "2379:2379,9182:9182"),
     ]));
     cfg.ready_timeout = Duration::from_secs(5);
     cfg.shutdown_grace = Duration::from_secs(3);
@@ -147,7 +148,7 @@ printf 'eof\n' >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
     assert!(!argv.contains("--no-copy-rootfs"));
     assert!(argv.contains("--allow-absolute-mounts"));
     assert!(argv.contains("--net-tap=tap-k3s0"));
-    assert!(argv.contains("--expose-host=2379:2379"));
+    assert!(!argv.contains("--expose-host="));
 
     let stopped = svm.stop("test").await;
     assert_eq!(stopped.state, "stopped");
