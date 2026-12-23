@@ -378,11 +378,24 @@ impl HostMetricsCollector {
 /// Names are as `comm` reports them (at most 15 bytes).
 const WATCHED_PROCESSES: [&str; 3] = ["virtiofsd", "hanzo-vm", "hanzod"];
 
+/// A process with a soft limit below this is not one of the watched ones: each of
+/// them runs with thousands, and a process that takes their name with a limit of
+/// a few cannot raise the alarm.
+const MIN_OPEN_FILES_LIMIT: u64 = 1024;
+
 /// For each watched process, the largest share of its soft open-file limit that
-/// one instance holds. A process whose table this one may not read, or whose
-/// limit is unlimited, is not counted.
+/// one instance holds. A process whose limit this one may not read, or which is
+/// unlimited, is not counted. This process is measured first and without opening
+/// a file, so its own share is still reported when it has none left.
 fn open_files_utilization(proc_root: &Path) -> BTreeMap<String, f64> {
     let mut worst: BTreeMap<String, f64> = BTreeMap::new();
+    let mut note = |name: &str, share: f64| {
+        let slot = worst.entry(name.to_string()).or_insert(0.0);
+        *slot = slot.max(share);
+    };
+    if let Some((name, share)) = own_open_files_share(proc_root) {
+        note(name, share);
+    }
     let Ok(entries) = std::fs::read_dir(proc_root) else {
         return worst;
     };
@@ -401,18 +414,73 @@ fn open_files_utilization(proc_root: &Path) -> BTreeMap<String, f64> {
             .ok()
             .as_deref()
             .and_then(parse_open_files_limit)
-            .filter(|l| *l > 0)
+            .filter(|l| *l >= MIN_OPEN_FILES_LIMIT)
         else {
             continue;
         };
-        let Ok(fds) = std::fs::read_dir(dir.join("fd")) else {
+        let Some(fds) = open_files(&dir) else {
             continue;
         };
-        let share = fds.count() as f64 / limit as f64;
-        let slot = worst.entry((*name).to_string()).or_insert(0.0);
-        *slot = slot.max(share);
+        note(name, fds as f64 / limit as f64);
     }
     worst
+}
+
+/// How many descriptors the process whose `/proc` directory is `dir` holds. On
+/// procfs the size of `fd` is the count (Linux 6.2 and later): one `stat`
+/// however many are open, and no descriptor of its own. Elsewhere, or where it
+/// reads 0, the entries are counted.
+fn open_files(dir: &Path) -> Option<u64> {
+    let fd = dir.join("fd");
+    if on_procfs(&fd) {
+        if let Ok(m) = std::fs::metadata(&fd) {
+            if m.len() > 0 {
+                return Some(m.len());
+            }
+        }
+    }
+    std::fs::read_dir(&fd).ok().map(|d| d.count() as u64)
+}
+
+#[cfg(target_os = "linux")]
+fn on_procfs(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    unsafe { libc::statfs(c.as_ptr(), &mut st) == 0 && st.f_type as i64 == PROC_SUPER_MAGIC }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_procfs(_path: &Path) -> bool {
+    false
+}
+
+/// This process's own share, when it is one of the watched ones, from the
+/// descriptor count under `proc_root/self` and `getrlimit`: neither opens a file.
+#[cfg(target_os = "linux")]
+fn own_open_files_share(proc_root: &Path) -> Option<(&'static str, f64)> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name()?.to_str()?;
+    // A replaced binary reads back with this suffix until the process restarts.
+    let name: String = name.trim_end_matches(" (deleted)").chars().take(15).collect();
+    let name = WATCHED_PROCESSES.iter().find(|w| **w == name)?;
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return None;
+    }
+    let soft = lim.rlim_cur as u64;
+    if soft == libc::RLIM_INFINITY as u64 || soft < MIN_OPEN_FILES_LIMIT {
+        return None;
+    }
+    Some((name, open_files(&proc_root.join("self"))? as f64 / soft as f64))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn own_open_files_share(_proc_root: &Path) -> Option<(&'static str, f64)> {
+    None
 }
 
 /// The soft limit on open files from a `/proc/<pid>/limits` table; `None` when
@@ -620,15 +688,28 @@ mod tests {
                 std::fs::write(dir.join("fd").join(i.to_string()), "").unwrap();
             }
         };
-        make("101", "virtiofsd", "100", 30);
-        make("102", "virtiofsd", "100", 60);
-        make("103", "hanzo-vm", "200", 20);
-        make("104", "bash", "100", 99);
+        make("101", "virtiofsd", "2000", 600);
+        make("102", "virtiofsd", "2000", 1200);
+        make("103", "hanzo-vm", "4000", 400);
+        make("104", "bash", "2000", 1990);
         make("105", "hanzod", "unlimited", 50);
+        // A process that takes a watched name with a limit of a few is not one of them.
+        make("106", "virtiofsd", "4", 3);
         std::fs::create_dir_all(root.path().join("self")).unwrap();
         let got = open_files_utilization(root.path());
         assert_eq!(got.len(), 2, "{got:?}");
         assert!((got["virtiofsd"] - 0.6).abs() < 1e-9, "{got:?}");
         assert!((got["hanzo-vm"] - 0.1).abs() < 1e-9, "{got:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_descriptors_this_process_holds_are_counted_without_listing_them() {
+        let held: Vec<_> = (0..16).map(|_| std::fs::File::open("/dev/null").unwrap()).collect();
+        let counted = open_files(Path::new("/proc/self")).unwrap();
+        // Other tests open and close files at the same time, so only a floor is exact.
+        assert!(counted >= held.len() as u64, "{counted}");
+        assert!(on_procfs(Path::new("/proc/self/fd")));
+        assert!(!on_procfs(Path::new("/")));
     }
 }
