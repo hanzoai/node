@@ -20,6 +20,11 @@ pub const MACOS_LABEL: &str = "ai.hanzo.hanzod";
 pub const WINDOWS_TASK_NAME: &str = "HanzoNode";
 
 /// Renders the canonical Linux `hanzo.service` systemd unit file.
+///
+/// The unit carries the datastore member, so its commits and fsyncs are not
+/// queued behind other work on the host: the highest CPU and IO weight in its
+/// parent slice, no swap (a page-out stalls a commit), and a floor of
+/// resident memory the kernel does not reclaim.
 pub fn render_linux_systemd_unit(exe: &Path, home: &Path, system: bool) -> String {
     let exe_str = exe.display();
     let home_str = home.display();
@@ -47,6 +52,10 @@ Restart=always\n\
 RestartSec=3\n\
 LimitNOFILE=65536\n\
 Nice=-10\n\
+CPUWeight=10000\n\
+IOWeight=10000\n\
+MemorySwapMax=0\n\
+MemoryMin=1G\n\
 \n\
 [Install]\n\
 WantedBy={wanted_by}\n"
@@ -440,6 +449,29 @@ mod tests {
         assert!(u.contains("WantedBy=default.target"));
         assert!(!u.contains("Alias="));
         assert!(u.contains("Restart=always"));
+    }
+
+    #[test]
+    fn linux_unit_ranks_the_datastore_member_above_the_work_around_it() {
+        for system in [false, true] {
+            let u = render_linux_systemd_unit(
+                Path::new("/usr/local/bin/hanzod"),
+                Path::new("/home/z"),
+                system,
+            );
+            let service = u
+                .split("[Service]")
+                .nth(1)
+                .and_then(|s| s.split("[Install]").next())
+                .expect("a [Service] section");
+            for line in ["CPUWeight=10000", "IOWeight=10000", "MemorySwapMax=0", "MemoryMin=1G"] {
+                assert_eq!(
+                    service.lines().filter(|l| *l == line).count(),
+                    1,
+                    "{line} once in [Service]"
+                );
+            }
+        }
     }
 
     #[test]
