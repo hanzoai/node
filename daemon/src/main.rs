@@ -64,6 +64,7 @@ mod si_at_home_api;
 #[allow(dead_code)]
 mod si_at_home_zap;
 mod socket;
+mod stop;
 mod storage;
 mod storage_admission;
 mod sync;
@@ -590,19 +591,22 @@ async fn run() -> std::io::Result<()> {
         });
     }
 
+    let signal_name: &str;
     #[cfg(unix)]
     {
         let mut term = signal(SignalKind::terminate())?;
         let mut int = signal(SignalKind::interrupt())?;
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
-        }
+        signal_name = tokio::select! {
+            _ = term.recv() => "SIGTERM",
+            _ = int.recv() => "SIGINT",
+        };
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+        signal_name = "ctrl-c";
     }
+    eprintln!("hanzod: {}", stop::requested(signal_name).await);
     ha_sub.hand_over().await;
     if let Some(tr) = target_runner {
         tr.shutdown();

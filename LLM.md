@@ -670,8 +670,8 @@ won when the record is the one written (`Elector::swap`); any other read leaves 
   plus `hanzo_ha_term_claims_total{reason}` (`elected`, `write`, `stale`, `read`, `recovered`,
   `uncertified`), `hanzo_ha_write_refused_total{reason}` (`quorum`: too few members seen alive to be the
   writer, `catchup`, `batch`: a batch did not commit), `hanzo_ha_commit_inflight_seconds` (the age of the
-  oldest commit to the member's own log that has not returned, 0 when none runs: a commit that hangs is
-  invisible to the histogram until it ends) and `hanzo_ha_writer_changes_total`. Every reason is exported
+  oldest commit or term write to the member's own disk that has not returned, 0 when none runs: one that
+  hangs is invisible to the histogram until it ends) and `hanzo_ha_writer_changes_total`. Every reason is exported
   at 0 from the start so `increase` sees the first one. Members are the configured peers only. Every point
   to the collector carries `node`; the histogram's last bucket (the rest) is not sent with a bound, the
   sample count carries it.
@@ -688,9 +688,36 @@ won when the record is the one written (`Elector::swap`); any other read leaves 
 - **The writer is the healthiest member.** The writer is the lowest id among the members that can be
   (`electable`), and a member that asks not to be the writer (`slow` in its heartbeat) is chosen only when
   no other member can be. `probe_peers` and `cluster_role` use the same choice. A member asks when three
-  of its commits or term persists took over 1 s in the last minute (and for 5 minutes after the last such
-  minute), when it is more than 1024 revisions short of what the group holds, while the file `drain`
+  of its commits or term persists took over 1 s in the last minute, when one commit or term persist has
+  run 5 s without returning (at once, without waiting for it to end), for 5 minutes after the last of
+  either, when it is more than 1024 revisions short of what the group holds, while the file `drain`
   exists in its data directory, and from the moment hanzod receives SIGTERM (`StorageBackend::hand_over`,
   first in the shutdown, at most 3 s: two heartbeat rounds). `touch <data_dir>/drain` hands the role to
-  the next member within a heartbeat; removing it gives the role back to the lowest id. A heartbeat from a
-  member that sends no `slow` asks nothing. If every member asks, the lowest id is the writer.
+  the next member within two heartbeats; removing it gives the role back to the lowest id. The file is
+  looked for on a thread of its own, one look at a time, and a look that has not returned within 100 ms
+  leaves the answer of the last one standing: a disk that stalls does not hold the heartbeat. If every
+  member asks, the lowest id is the writer.
+- **A hold survives a restart, bounded.** While a hold is renewed the member writes its end (seconds since
+  the epoch) to the file `slow` in its data directory, at most every 30 s and from a thread of its own.
+  A member that starts reads it back: a file that is missing, unreadable, longer than 32 bytes, not a
+  number or not in the future asks nothing, and what is left is never taken as more than the 5 minutes of
+  a hold, so a clock that was wrong when it was written cannot keep a member out of the role.
+- **Mixed versions.** The `slow` ask is one byte after the fields a heartbeat always had. A member
+  that does not send it asks nothing; a member that does not read it ignores it (the decoder reads the
+  fields it knows and not what follows). Members on the old and the new build elect, write and catch up
+  together; the old ones simply never ask not to be the writer and never hand the role over (an old member
+  that stops costs the group a lease timeout, 30 s, before another takes the role). In a mixed group
+  upgrade the member that is the writer last.
+- **Faults.** A member that reports a revision it does not hold, or a lease it is not keeping, is a fault of
+  the group like one that is down: with three members and one down, one liar is two faults, for the writer
+  role as for reads, and the group makes no promise past one.
+- **Who asked to stop.** On SIGTERM or SIGINT hanzod logs `stop requested by SIGTERM; asked by: ...` before it
+  hands the role over (`daemon/src/stop.rs`). systemd sends the signal itself, so the line is read from `/proc`
+  at that moment, on a thread of its own and for at most one second: each `systemctl` (with stop, restart,
+  try-restart, reload-or-restart, kill), `hanzod` or `hanzo` (with service, install, uninstall, stop, restart,
+  kill) and `kill`/`pkill`/`killall` that is running and was not started by hanzod, at most eight of them,
+  with pid, uid, the verb (from that list) and, for `systemctl`, the unit name after it, tty, working
+  directory, systemd session (and the session's remote host and service), and the names of its parents. No
+  other argument is read into the log. Every name a process chose is printable ASCII, any other character
+  shown as `?`, cut at 128 characters. A client that did not wait (`--no-block`) is gone by then and the
+  line says none running.
