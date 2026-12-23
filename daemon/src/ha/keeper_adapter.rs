@@ -994,6 +994,10 @@ impl KeeperAdapter {
         self.backend.status()
     }
 
+    pub fn backend(&self) -> &Arc<dyn StorageBackend> {
+        &self.backend
+    }
+
     pub fn watch_count(&self) -> usize {
         self.watches.lock().unwrap().total_watches()
     }

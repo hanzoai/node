@@ -48,6 +48,21 @@ pub const ZAP_OP_CLIENT_WATCH_SUBSCRIBE: u16 = 0x3B;
 pub const ZAP_OP_CLIENT_WATCH_EVENT: u16 = 0x3C;
 pub const ZAP_OP_CLIENT_APPLY_REPLY: u16 = 0x3D;
 
+// Native binary Pure-PQ ZAP writer-lease RPCs (replaces legacy HTTP/JSON :9183 /v1/ha/leases).
+pub const ZAP_OP_LEASE_GET: u16 = 0x40;
+pub const ZAP_OP_LEASE_GET_RESP: u16 = 0x41;
+pub const ZAP_OP_LEASE_CREATE: u16 = 0x42;
+pub const ZAP_OP_LEASE_CREATE_RESP: u16 = 0x43;
+pub const ZAP_OP_LEASE_CAS: u16 = 0x44;
+pub const ZAP_OP_LEASE_CAS_RESP: u16 = 0x45;
+
+pub const LEASE_ERR_OK: u8 = 0;
+pub const LEASE_ERR_CONFLICT: u8 = 1;
+pub const LEASE_ERR_STALE_EPOCH: u8 = 2;
+pub const LEASE_ERR_INVALID_KEY: u8 = 3;
+pub const LEASE_ERR_UNAVAILABLE: u8 = 4;
+pub const LEASE_ERR_MALFORMED: u8 = 5;
+
 pub const ZAP_WIRE_VERSION_2: u16 = 2;
 pub const ZAP_HEADER_SIZE: usize = 16;
 pub const ZAP_MAX_NODE_ID_LEN: usize = 60;
@@ -2165,6 +2180,11 @@ async fn serve_connection<S>(
             corr_id: u32,
             payload: Vec<u8>,
         },
+        LeaseOp {
+            corr_id: u32,
+            op: u16,
+            payload: Vec<u8>,
+        },
     }
 
     let (work_tx, mut work_rx) = mpsc::unbounded_channel::<ConnWork>();
@@ -2314,6 +2334,45 @@ async fn serve_connection<S>(
                             break;
                         }
                     }
+                    ConnWork::LeaseOp {
+                        corr_id,
+                        op,
+                        payload,
+                    } => {
+                        let (resp_op, resp) = match op {
+                            ZAP_OP_LEASE_GET => (
+                                ZAP_OP_LEASE_GET_RESP,
+                                execute_lease_get(&adapter_c, &payload).await,
+                            ),
+                            ZAP_OP_LEASE_CREATE => {
+                                let _guard = gate_c.lock().await;
+                                (
+                                    ZAP_OP_LEASE_CREATE_RESP,
+                                    execute_lease_create(&adapter_c, &payload).await,
+                                )
+                            }
+                            ZAP_OP_LEASE_CAS => {
+                                let _guard = gate_c.lock().await;
+                                (
+                                    ZAP_OP_LEASE_CAS_RESP,
+                                    execute_lease_cas(&adapter_c, &payload).await,
+                                )
+                            }
+                            _ => (
+                                op,
+                                LeaseZapResp::err(
+                                    LEASE_ERR_MALFORMED,
+                                    format!("unsupported lease opcode 0x{op:02x}"),
+                                ),
+                            ),
+                        };
+                        let rzap = encode_zap_raw(resp_op, &encode_lease_resp(&resp));
+                        let _ = out_tx_c.send(wrap_zap_correlated(
+                            corr_id,
+                            ZAP_REQ_FLAG_RESP,
+                            &rzap,
+                        ));
+                    }
                 }
             }
         })
@@ -2394,6 +2453,13 @@ async fn serve_connection<S>(
                 let azap = encode_zap_raw(ZAP_OP_CLIENT_WATCH_SUBSCRIBE, &ack);
                 let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &azap));
             }
+            ZAP_OP_LEASE_GET | ZAP_OP_LEASE_CREATE | ZAP_OP_LEASE_CAS => {
+                let _ = work_tx.send(ConnWork::LeaseOp {
+                    corr_id,
+                    op,
+                    payload,
+                });
+            }
             _ => {
                 let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
                     ok: false,
@@ -2410,6 +2476,334 @@ async fn serve_connection<S>(
     let _ = worker_task.await;
     drop(out_tx);
     let _ = writer_task.await;
+}
+
+// ── Native Binary Pure-PQ ZAP Lease Codec & Execution (0x40–0x45) ──────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseZapResp {
+    pub ok: bool,
+    pub exists: bool,
+    pub err_code: u8,
+    pub mod_rev: i64,
+    pub value: Vec<u8>,
+    pub err: String,
+}
+
+impl LeaseZapResp {
+    fn err(code: u8, msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            exists: false,
+            err_code: code,
+            mod_rev: 0,
+            value: Vec::new(),
+            err: msg.into(),
+        }
+    }
+}
+
+pub fn encode_lease_get_req(key: &str) -> Vec<u8> {
+    let kb = key.as_bytes();
+    let mut out = Vec::with_capacity(2 + kb.len());
+    out.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+    out.extend_from_slice(kb);
+    out
+}
+
+pub fn decode_lease_get_req(raw: &[u8]) -> Option<String> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let klen = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+    if raw.len() < 2 + klen {
+        return None;
+    }
+    String::from_utf8(raw[2..2 + klen].to_vec()).ok()
+}
+
+pub fn encode_lease_create_req(key: &str, service: &str, value: &[u8]) -> Vec<u8> {
+    let kb = key.as_bytes();
+    let sb = service.as_bytes();
+    let mut out = Vec::with_capacity(2 + kb.len() + 2 + sb.len() + 4 + value.len());
+    out.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+    out.extend_from_slice(kb);
+    out.extend_from_slice(&(sb.len() as u16).to_le_bytes());
+    out.extend_from_slice(sb);
+    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    out.extend_from_slice(value);
+    out
+}
+
+pub fn decode_lease_create_req(raw: &[u8]) -> Option<(String, String, Vec<u8>)> {
+    let mut pos = 0usize;
+    if raw.len() < pos + 2 {
+        return None;
+    }
+    let klen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+    pos += 2;
+    if raw.len() < pos + klen {
+        return None;
+    }
+    let key = String::from_utf8(raw[pos..pos + klen].to_vec()).ok()?;
+    pos += klen;
+    if raw.len() < pos + 2 {
+        return None;
+    }
+    let slen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+    pos += 2;
+    if raw.len() < pos + slen {
+        return None;
+    }
+    let svc = String::from_utf8(raw[pos..pos + slen].to_vec()).ok()?;
+    pos += slen;
+    if raw.len() < pos + 4 {
+        return None;
+    }
+    let vlen = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+    pos += 4;
+    if raw.len() < pos + vlen {
+        return None;
+    }
+    let val = raw[pos..pos + vlen].to_vec();
+    Some((key, svc, val))
+}
+
+pub fn encode_lease_cas_req(
+    key: &str,
+    expected_mod_rev: i64,
+    service: &str,
+    value: &[u8],
+) -> Vec<u8> {
+    let kb = key.as_bytes();
+    let sb = service.as_bytes();
+    let mut out = Vec::with_capacity(2 + kb.len() + 8 + 2 + sb.len() + 4 + value.len());
+    out.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+    out.extend_from_slice(kb);
+    out.extend_from_slice(&expected_mod_rev.to_le_bytes());
+    out.extend_from_slice(&(sb.len() as u16).to_le_bytes());
+    out.extend_from_slice(sb);
+    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    out.extend_from_slice(value);
+    out
+}
+
+pub fn decode_lease_cas_req(raw: &[u8]) -> Option<(String, i64, String, Vec<u8>)> {
+    let mut pos = 0usize;
+    if raw.len() < pos + 2 {
+        return None;
+    }
+    let klen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+    pos += 2;
+    if raw.len() < pos + klen {
+        return None;
+    }
+    let key = String::from_utf8(raw[pos..pos + klen].to_vec()).ok()?;
+    pos += klen;
+    if raw.len() < pos + 8 {
+        return None;
+    }
+    let expected_mod_rev = i64::from_le_bytes(raw[pos..pos + 8].try_into().ok()?);
+    pos += 8;
+    if raw.len() < pos + 2 {
+        return None;
+    }
+    let slen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+    pos += 2;
+    if raw.len() < pos + slen {
+        return None;
+    }
+    let svc = String::from_utf8(raw[pos..pos + slen].to_vec()).ok()?;
+    pos += slen;
+    if raw.len() < pos + 4 {
+        return None;
+    }
+    let vlen = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+    pos += 4;
+    if raw.len() < pos + vlen {
+        return None;
+    }
+    let val = raw[pos..pos + vlen].to_vec();
+    Some((key, expected_mod_rev, svc, val))
+}
+
+pub fn encode_lease_resp(resp: &LeaseZapResp) -> Vec<u8> {
+    let eb = resp.err.as_bytes();
+    let elen = eb.len().min(u16::MAX as usize);
+    let mut out = Vec::with_capacity(1 + 1 + 1 + 8 + 4 + resp.value.len() + 2 + elen);
+    out.push(if resp.ok { 1 } else { 0 });
+    out.push(if resp.exists { 1 } else { 0 });
+    out.push(resp.err_code);
+    out.extend_from_slice(&resp.mod_rev.to_le_bytes());
+    out.extend_from_slice(&(resp.value.len() as u32).to_le_bytes());
+    out.extend_from_slice(&resp.value);
+    out.extend_from_slice(&(elen as u16).to_le_bytes());
+    out.extend_from_slice(&eb[..elen]);
+    out
+}
+
+pub fn decode_lease_resp(raw: &[u8]) -> Option<LeaseZapResp> {
+    if raw.len() < 15 {
+        return None;
+    }
+    let ok = raw[0] != 0;
+    let exists = raw[1] != 0;
+    let err_code = raw[2];
+    let mod_rev = i64::from_le_bytes(raw[3..11].try_into().ok()?);
+    let vlen = u32::from_le_bytes(raw[11..15].try_into().ok()?) as usize;
+    let mut pos = 15usize;
+    if raw.len() < pos + vlen + 2 {
+        return None;
+    }
+    let value = raw[pos..pos + vlen].to_vec();
+    pos += vlen;
+    let elen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+    pos += 2;
+    if raw.len() < pos + elen {
+        return None;
+    }
+    let err = String::from_utf8_lossy(&raw[pos..pos + elen]).into_owned();
+    Some(LeaseZapResp {
+        ok,
+        exists,
+        err_code,
+        mod_rev,
+        value,
+        err,
+    })
+}
+
+fn validate_zap_lease_key(key: &str) -> Result<(), String> {
+    if !key.starts_with("/hanzo/ha/") || key.len() > 256 || key.contains("..") {
+        return Err(format!("invalid HA lease key {key:?}: must start with /hanzo/ha/"));
+    }
+    Ok(())
+}
+
+fn extract_lease_epoch(raw: &[u8]) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    v.get("epoch").and_then(|e| e.as_u64())
+}
+
+async fn execute_lease_get(adapter: &Arc<KeeperAdapter>, payload: &[u8]) -> LeaseZapResp {
+    let Some(key) = decode_lease_get_req(payload) else {
+        return LeaseZapResp::err(LEASE_ERR_MALFORMED, "malformed LEASE_GET request");
+    };
+    if let Err(e) = validate_zap_lease_key(&key) {
+        return LeaseZapResp::err(LEASE_ERR_INVALID_KEY, e);
+    }
+    match adapter.backend().get(&key, 0, false).await {
+        Ok((_, None)) => LeaseZapResp {
+            ok: true,
+            exists: false,
+            err_code: LEASE_ERR_OK,
+            mod_rev: 0,
+            value: Vec::new(),
+            err: String::new(),
+        },
+        Ok((_, Some(kv))) => LeaseZapResp {
+            ok: true,
+            exists: true,
+            err_code: LEASE_ERR_OK,
+            mod_rev: kv.mod_revision,
+            value: kv.value,
+            err: String::new(),
+        },
+        Err(e) => LeaseZapResp::err(LEASE_ERR_UNAVAILABLE, e.to_string()),
+    }
+}
+
+async fn execute_lease_create(adapter: &Arc<KeeperAdapter>, payload: &[u8]) -> LeaseZapResp {
+    let Some((key, _service, value)) = decode_lease_create_req(payload) else {
+        return LeaseZapResp::err(LEASE_ERR_MALFORMED, "malformed LEASE_CREATE request");
+    };
+    if let Err(e) = validate_zap_lease_key(&key) {
+        return LeaseZapResp::err(LEASE_ERR_INVALID_KEY, e);
+    }
+    match adapter.backend().create(&key, value.clone(), 0).await {
+        Ok(new_rev) => LeaseZapResp {
+            ok: true,
+            exists: true,
+            err_code: LEASE_ERR_OK,
+            mod_rev: new_rev,
+            value,
+            err: String::new(),
+        },
+        Err(BackendError::KeyExists) => {
+            let (exists, mod_rev, cur_val) = match adapter.backend().get(&key, 0, false).await {
+                Ok((_, Some(kv))) => (true, kv.mod_revision, kv.value),
+                _ => (false, 0, Vec::new()),
+            };
+            LeaseZapResp {
+                ok: false,
+                exists,
+                err_code: LEASE_ERR_CONFLICT,
+                mod_rev,
+                value: cur_val,
+                err: "lease already exists".into(),
+            }
+        }
+        Err(e) => LeaseZapResp::err(LEASE_ERR_UNAVAILABLE, e.to_string()),
+    }
+}
+
+async fn execute_lease_cas(adapter: &Arc<KeeperAdapter>, payload: &[u8]) -> LeaseZapResp {
+    let Some((key, expected_mod_rev, _service, value)) = decode_lease_cas_req(payload) else {
+        return LeaseZapResp::err(LEASE_ERR_MALFORMED, "malformed LEASE_CAS request");
+    };
+    if let Err(e) = validate_zap_lease_key(&key) {
+        return LeaseZapResp::err(LEASE_ERR_INVALID_KEY, e);
+    }
+    let next_epoch = extract_lease_epoch(&value);
+    if !key.ends_with("/state") {
+        match adapter.backend().get(&key, 0, false).await {
+            Ok((_, Some(kv))) => {
+                if let (Some(prev), Some(next)) = (extract_lease_epoch(&kv.value), next_epoch) {
+                    if next < prev {
+                        return LeaseZapResp {
+                            ok: false,
+                            exists: true,
+                            err_code: LEASE_ERR_STALE_EPOCH,
+                            mod_rev: kv.mod_revision,
+                            value: kv.value,
+                            err: "stale or regressive epoch".into(),
+                        };
+                    }
+                }
+            }
+            Ok((_, None)) => {}
+            Err(e) => return LeaseZapResp::err(LEASE_ERR_UNAVAILABLE, e.to_string()),
+        }
+    }
+    match adapter
+        .backend()
+        .update(&key, value.clone(), expected_mod_rev, 0)
+        .await
+    {
+        Ok((new_rev, _, true)) => LeaseZapResp {
+            ok: true,
+            exists: true,
+            err_code: LEASE_ERR_OK,
+            mod_rev: new_rev,
+            value,
+            err: String::new(),
+        },
+        Ok((_, cur_opt, false)) => {
+            let (exists, mod_rev, cur_val) = match cur_opt {
+                Some(kv) => (true, kv.mod_revision, kv.value),
+                None => (false, 0, Vec::new()),
+            };
+            LeaseZapResp {
+                ok: false,
+                exists,
+                err_code: LEASE_ERR_CONFLICT,
+                mod_rev,
+                value: cur_val,
+                err: "lease CAS revision mismatch".into(),
+            }
+        }
+        Err(e) => LeaseZapResp::err(LEASE_ERR_UNAVAILABLE, e.to_string()),
+    }
 }
 
 // ── Keeper Mutation & Read Execution over KeeperAdapter ─────────────────────────
@@ -4588,6 +4982,92 @@ pub(crate) mod tests {
             !reader.buffered_events.is_empty(),
             "reader must have received concurrent 0x3C WatchEvent broadcasts during reads"
         );
+
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn quasar_zap_binary_lease_get_create_cas_and_monotonic_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "quasar://{}?node-id=lease-zap-test&sync=false",
+            dir.path().display()
+        );
+        let qcfg = crate::ha::parse_quasar_dsn(&dsn).unwrap();
+        let backend = Arc::new(crate::ha::cluster::QuasarBackend::open(qcfg).await.unwrap());
+        let adapter = KeeperAdapter::start(Arc::clone(&backend) as Arc<dyn crate::ha::backend::StorageBackend>)
+            .await
+            .unwrap();
+        let cfg = QuasarZapServerConfig {
+            node_id: "lease-zap-srv".into(),
+            ..Default::default()
+        };
+        let handle = QuasarZapServer::serve(Arc::clone(&adapter), "127.0.0.1:0", cfg)
+            .await
+            .unwrap();
+        let addr = handle.listen_addr;
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let hs = encode_zap_node_id_handshake("lease-client");
+        write_le_frame(&mut stream, &hs).await.unwrap();
+        let _srv_hs = read_le_frame(&mut stream).await.unwrap().unwrap();
+
+        async fn rpc(stream: &mut TcpStream, corr_id: u32, op: u16, payload: &[u8]) -> (u16, LeaseZapResp) {
+            let z = encode_zap_raw(op, payload);
+            write_le_frame(stream, &wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_REQ, &z))
+                .await
+                .unwrap();
+            let raw = read_le_frame(stream).await.unwrap().unwrap();
+            let (rcid, rflag, inner) = unwrap_zap_correlated(&raw).unwrap();
+            assert_eq!(rcid, corr_id);
+            assert_eq!(rflag, ZAP_REQ_FLAG_RESP);
+            let (rop, rpay) = decode_zap_raw(inner).unwrap();
+            (rop, decode_lease_resp(&rpay).unwrap())
+        }
+
+        // 1. Invalid key rejected fail-closed.
+        let (rop, r) = rpc(&mut stream, 1, ZAP_OP_LEASE_GET, &encode_lease_get_req("/etc/passwd")).await;
+        assert_eq!(rop, ZAP_OP_LEASE_GET_RESP);
+        assert!(!r.ok);
+        assert_eq!(r.err_code, LEASE_ERR_INVALID_KEY);
+
+        // 2. Absent lease returns ok=true, exists=false.
+        let key = "/hanzo/ha/git/writer";
+        let (rop, r) = rpc(&mut stream, 2, ZAP_OP_LEASE_GET, &encode_lease_get_req(key)).await;
+        assert_eq!(rop, ZAP_OP_LEASE_GET_RESP);
+        assert!(r.ok && !r.exists && r.mod_rev == 0);
+
+        // 3. Create epoch 1 succeeds; duplicate create conflicts with current record.
+        let v1 = br#"{"key":"/hanzo/ha/git/writer","node":"evo","addr":"10.42.1.39:3030","epoch":1}"#;
+        let (rop, r) = rpc(&mut stream, 3, ZAP_OP_LEASE_CREATE, &encode_lease_create_req(key, "git", v1)).await;
+        assert_eq!(rop, ZAP_OP_LEASE_CREATE_RESP);
+        assert!(r.ok && r.exists && r.mod_rev > 0);
+        let rev1 = r.mod_rev;
+
+        let (rop, r) = rpc(&mut stream, 4, ZAP_OP_LEASE_CREATE, &encode_lease_create_req(key, "git", v1)).await;
+        assert_eq!(rop, ZAP_OP_LEASE_CREATE_RESP);
+        assert!(!r.ok && r.exists && r.err_code == LEASE_ERR_CONFLICT && r.mod_rev == rev1);
+
+        // 4. CAS to epoch 2 succeeds; stale rev fails with conflict; regressive epoch fails with STALE_EPOCH.
+        let v2 = br#"{"key":"/hanzo/ha/git/writer","node":"dgx","addr":"10.42.2.203:3030","epoch":2}"#;
+        let (rop, r) = rpc(&mut stream, 5, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, rev1, "git", v2)).await;
+        assert_eq!(rop, ZAP_OP_LEASE_CAS_RESP);
+        assert!(r.ok && r.mod_rev > rev1);
+        let rev2 = r.mod_rev;
+
+        let (rop, r) = rpc(&mut stream, 6, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, rev1, "git", v2)).await;
+        assert_eq!(rop, ZAP_OP_LEASE_CAS_RESP);
+        assert!(!r.ok && r.err_code == LEASE_ERR_CONFLICT && r.mod_rev == rev2);
+
+        let (rop, r) = rpc(&mut stream, 7, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, rev2, "git", v1)).await;
+        assert_eq!(rop, ZAP_OP_LEASE_CAS_RESP);
+        assert!(!r.ok && r.err_code == LEASE_ERR_STALE_EPOCH && r.mod_rev == rev2);
+
+        // 5. GET sees epoch 2 cleanly.
+        let (rop, r) = rpc(&mut stream, 8, ZAP_OP_LEASE_GET, &encode_lease_get_req(key)).await;
+        assert_eq!(rop, ZAP_OP_LEASE_GET_RESP);
+        assert!(r.ok && r.exists && r.mod_rev == rev2 && r.value == v2);
 
         handle.stop().await;
         backend.stop().await;
