@@ -238,11 +238,7 @@ fn main() -> ExitCode {
             return ExitCode::from(service::run_uninstall(&rest) as u8);
         }
         Some("status") => {
-            let addr = config()
-                .get("http_addr")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| paths::HTTP_ADDR.into());
+            let addr = paths::resolve_http_addr(&config());
             match ureq::get(&format!("http://{addr}/v1/node"))
                 .timeout(std::time::Duration::from_secs(2))
                 .call()
@@ -528,11 +524,7 @@ async fn run() -> std::io::Result<()> {
         .and_then(|v| v.as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| SIGNIN_ORIGIN.into());
-    let http = config()
-        .get("http_addr")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| paths::HTTP_ADDR.into());
+    let http = paths::resolve_http_addr(&config());
     let events_bus =
         events::StateBus::start(http.clone(), engine.clone(), Some(mesh_fabric.clone()));
     let d = Arc::new(daemon::Daemon {

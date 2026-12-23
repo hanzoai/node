@@ -66,8 +66,30 @@ const MAX_LOG_LINES: usize = 1000;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 pub const DEFAULT_ENGINE_PORT: u16 = 36900;
 
-/// Probe whether a standalone `hanzo-engine` is already healthy on the canonical loopback port.
+/// Resolve the loopback port where a standalone `hanzo-engine` may be listening.
+/// Checks `HANZO_ENGINE_PORT`, then `engine.port` in `hanzod.json`, then `36900`.
+pub fn configured_standalone_engine_port() -> u16 {
+    if let Some(p) = std::env::var("HANZO_ENGINE_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+    {
+        return p;
+    }
+    if let Some(p) = config()
+        .pointer("/engine/port")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|p| *p > 0)
+    {
+        return p;
+    }
+    DEFAULT_ENGINE_PORT
+}
+
+/// Probe whether a standalone `hanzo-engine` is already healthy on the configured loopback port.
 async fn probe_standalone_engine() -> Option<u16> {
+    let port = configured_standalone_engine_port();
     let req = Request {
         method: "GET".into(),
         target: "/health".into(),
@@ -76,13 +98,13 @@ async fn probe_standalone_engine() -> Option<u16> {
     };
     let ok = tokio::time::timeout(
         Duration::from_millis(150),
-        fetch(([127, 0, 0, 1], DEFAULT_ENGINE_PORT).into(), &req),
+        fetch(([127, 0, 0, 1], port).into(), &req),
     )
     .await
     .ok()
     .and_then(Result::ok)
     .is_some_and(|r| r.status == 200);
-    ok.then_some(DEFAULT_ENGINE_PORT)
+    ok.then_some(port)
 }
 
 /// Ring buffer of recent timestamped engine & lifecycle log lines.
@@ -1410,6 +1432,17 @@ impl Engine {
         }
         self.start_model_locked(model_hint, None, None, Self::start_timeout())
             .await
+    }
+
+    /// Report engine mode (`managed` | `standalone` | `idle`) and active loopback port for `/health`.
+    pub async fn health_engine_summary(&self) -> (&'static str, Option<u16>) {
+        if let Some(port) = self.port() {
+            return ("managed", Some(port));
+        }
+        if let Some(port) = probe_standalone_engine().await {
+            return ("standalone", Some(port));
+        }
+        ("idle", None)
     }
 
     /// Gracefully unload/stop the running `hanzo-engine` child without touching `hanzod`'s
@@ -3381,11 +3414,7 @@ pub(crate) fn config_at(path: &Path) -> Value {
 }
 
 fn http_addr() -> String {
-    config()
-        .get("http_addr")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| paths::HTTP_ADDR.into())
+    paths::resolve_http_addr(&config())
 }
 
 /// Sets `<section>.<key>` in `hanzod.json`.
