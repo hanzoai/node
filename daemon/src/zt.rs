@@ -332,6 +332,7 @@ fn verify_zt_pin_with(bin: &Path, pins: &Pins, allow_unpinned: Option<&str>) -> 
         return Ok(());
     }
     pins.verify("hanzo-zt", bin)
+        .or_else(|err| pins.verify("hanzo-zt-slim", bin).map_err(|_| err))
 }
 
 /// Spawn the outbound-only `zt` supervisor (`tunnel host` or loopback
