@@ -314,6 +314,8 @@ impl Daemon {
                     | "/v1/sync/status"
                     | "/v1/sync/health"
                     | "/v1/vm/health"
+                    | "/v1/si-at-home"
+                    | "/v1/si-at-home/status"
             );
         let sandbox_route = path == "/v1/sandbox" || path.starts_with("/v1/sandbox/");
         let mut token: Option<Principal> = None;
@@ -398,7 +400,8 @@ impl Daemon {
                 || path.starts_with("/v1/ha/config")
                 || path == "/v1/node/capacity"
                 || path == "/v1/node/worker"
-                || path.starts_with("/v1/node/worker/"));
+                || path.starts_with("/v1/node/worker/")
+                || path.starts_with("/v1/si-at-home/"));
         let (sub, busy) = match self.table.route(&path).await {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return refuse(404, "no such route"),

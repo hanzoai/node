@@ -58,6 +58,9 @@ mod routes;
 mod runtimes;
 mod sandbox_vm;
 mod service;
+mod si_at_home;
+#[allow(dead_code)]
+mod si_at_home_api;
 mod socket;
 mod storage;
 mod storage_admission;
@@ -490,6 +493,7 @@ async fn run() -> std::io::Result<()> {
         engine.clone(),
         Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
         Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
+        Arc::new(si_at_home_api::SiAtHomeService::open_default(paths::data())),
         Arc::new(chain::Chain {
             steward: steward.clone(),
             ledger: ledger.clone(),
