@@ -5,6 +5,7 @@
 
 use super::{Backend, BoxFut, Call, HookError, Role};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -23,6 +24,16 @@ pub struct KvBackend {
     /// min-replicas-to-write once writable (the engine's own durability floor).
     pub min_replicas: u32,
     pub timeout: Duration,
+    seen: Arc<Mutex<Seen>>,
+}
+
+/// What this hook has seen of the engine's replication since the engine's process started.
+#[derive(Debug, Default)]
+struct Seen {
+    /// The engine's `run_id`: a new one is a new process, and what it was synced to is gone.
+    run_id: Option<String>,
+    /// The engine has been a master, or has had its link to one up, under this `run_id`.
+    synced: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,7 +47,14 @@ enum Resp {
 
 impl KvBackend {
     pub fn new(addr: impl Into<String>, password_file: Option<PathBuf>, min_replicas: u32) -> Self {
-        KvBackend { addr: addr.into(), password_file, user: None, min_replicas, timeout: Duration::from_secs(5) }
+        KvBackend {
+            addr: addr.into(),
+            password_file,
+            user: None,
+            min_replicas,
+            timeout: Duration::from_secs(5),
+            seen: Arc::default(),
+        }
     }
 
     pub fn with_user(mut self, user: Option<String>) -> Self {
@@ -93,10 +111,12 @@ impl KvBackend {
     }
 }
 
+fn field(text: &str, k: &str) -> Option<String> {
+    text.lines().find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix(':')).map(|v| v.trim().to_string()))
+}
+
 pub(crate) fn parse_info(text: &str) -> Result<(Role, u64), HookError> {
-    let get = |k: &str| {
-        text.lines().find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix(':')).map(|v| v.trim().to_string()))
-    };
+    let get = |k: &str| field(text, k);
     let role = match get("role").as_deref() {
         Some("master") => Role::Primary,
         Some("slave") | Some("replica") => Role::Replica,
@@ -113,9 +133,27 @@ pub(crate) fn parse_info(text: &str) -> Result<(Role, u64), HookError> {
 impl Backend for KvBackend {
     fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
         Box::pin(async move {
-            let (role, offset) = self.info().await?;
+            let r = self.run(&[vec!["INFO", "server"], vec!["INFO", "replication"]]).await?;
+            let [Resp::Bulk(Some(server)), Resp::Bulk(Some(repl))] = r.as_slice() else {
+                return Err(HookError::Engine(format!("INFO: unexpected {r:?}")));
+            };
+            let (server, repl) = (String::from_utf8_lossy(server), String::from_utf8_lossy(repl));
+            let (role, offset) = parse_info(&repl)?;
+            let mut seen = self.seen.lock().unwrap();
+            let run_id = field(&server, "run_id");
+            if seen.run_id != run_id {
+                *seen = Seen { run_id, synced: false };
+            }
+            if role == Role::Primary || field(&repl, "master_link_status").as_deref() == Some("up") {
+                seen.synced = true;
+            }
             Ok((role, offset, None))
         })
+    }
+
+    /// A replica that has never had its link up since the engine started is not ready to be promoted.
+    fn synced(&self) -> bool {
+        self.seen.lock().unwrap().synced
     }
 
     /// A demoted master resyncs from the new one (`REPLICAOF`) and drops its tail.
@@ -192,6 +230,7 @@ impl Backend for KvBackend {
                 .rsplit_once(':')
                 .ok_or_else(|| HookError::Unsupported(format!("follow {addr:?}: want host:port")))?;
             self.ok(&["REPLICAOF", h, p]).await?;
+            self.seen.lock().unwrap().synced = false;
             let (role, _) = self.info().await?;
             if role != Role::Replica {
                 return Err(HookError::Engine("still a primary after REPLICAOF".into()));
@@ -267,10 +306,14 @@ pub(crate) mod tests {
         pub following: Option<String>,
         /// How many times the engine was made a master (`REPLICAOF NO ONE`).
         pub opened: u32,
+        /// The engine's process; a new one is a restart.
+        pub run_id: String,
+        /// A replica's link to its master is down.
+        pub link_down: bool,
     }
 
     pub async fn fake(master: bool, offset: u64) -> (String, Arc<Mutex<FakeKv>>) {
-        let st = Arc::new(Mutex::new(FakeKv { master, offset, ..Default::default() }));
+        let st = Arc::new(Mutex::new(FakeKv { master, offset, run_id: "r1".into(), ..Default::default() }));
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let s2 = st.clone();
@@ -322,10 +365,13 @@ pub(crate) mod tests {
                             }
                             ("CLIENT", _) => ":0\r\n".into(),
                             ("INFO", _) => {
-                                let t = if s.master {
+                                let t = if up(1) == "SERVER" {
+                                    format!("# Server\r\nrun_id:{}\r\n", s.run_id)
+                                } else if s.master {
                                     format!("role:master\r\nmaster_repl_offset:{}\r\n", s.offset)
                                 } else {
-                                    format!("role:slave\r\nslave_repl_offset:{}\r\n", s.offset)
+                                    let link = if s.link_down { "down" } else { "up" };
+                                    format!("role:slave\r\nmaster_link_status:{link}\r\nslave_repl_offset:{}\r\n", s.offset)
                                 };
                                 format!("${}\r\n{}\r\n", t.len(), t)
                             }

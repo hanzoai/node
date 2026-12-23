@@ -146,6 +146,12 @@ pub trait Backend: Send + Sync {
     fn fences_unarmed_opens(&self) -> bool {
         false
     }
+    /// Whether the engine holds what a writer acknowledged, as far as it can tell: a replica that has followed a
+    /// writer since it started, or a primary. A replica that has not may hold a stale or empty dataset and is not
+    /// ready to be promoted.
+    fn synced(&self) -> bool {
+        true
+    }
 }
 
 pub struct Hook<B: Backend> {
@@ -276,7 +282,7 @@ impl<B: Backend> Hook<B> {
             position,
             timeline,
             fenced_epoch: rec.epoch,
-            ready: self.ready.load(Ordering::SeqCst),
+            ready: self.ready.load(Ordering::SeqCst) && self.backend.synced(),
             reseeded: self.reseeded(&rec, role, timeline).await,
         })
     }
@@ -730,6 +736,50 @@ mod tests {
         let (h, f, _d) = pg_hook("evo", false, 100);
         assert!(!h.watchdog().await.unwrap());
         assert!(f.0.lock().unwrap().log.iter().all(|s| !s.starts_with("ALTER SYSTEM")));
+    }
+
+    #[tokio::test]
+    async fn a_replica_is_ready_once_its_link_has_been_up_under_this_process() {
+        let (h, st, _d) = kv_hook("van", false, 100).await;
+        st.lock().unwrap().link_down = true;
+        assert!(!h.position().await.unwrap().ready, "never followed a writer since it started");
+        st.lock().unwrap().link_down = false;
+        assert!(h.position().await.unwrap().ready, "its link is up");
+        st.lock().unwrap().link_down = true;
+        assert!(h.position().await.unwrap().ready, "it holds what it synced when the link drops");
+        // A new process has synced nothing.
+        {
+            let mut s = st.lock().unwrap();
+            s.run_id = "r2".into();
+        }
+        assert!(!h.position().await.unwrap().ready);
+        st.lock().unwrap().link_down = false;
+        assert!(h.position().await.unwrap().ready);
+    }
+
+    #[tokio::test]
+    async fn a_master_is_ready_and_a_demoted_one_is_not_until_it_follows() {
+        let (h, st, _d) = kv_hook("dgx", true, 500).await;
+        st.lock().unwrap().run_id = "r9".into();
+        assert!(h.position().await.unwrap().ready, "a master holds what it acknowledged");
+        let mut c = call(9, "evo");
+        c.follow = Some("10.0.0.57:6380".into());
+        st.lock().unwrap().link_down = true;
+        h.demote(&c).await.unwrap();
+        assert!(!h.position().await.unwrap().ready, "following a new writer, not yet linked to it");
+        st.lock().unwrap().link_down = false;
+        assert!(h.position().await.unwrap().ready);
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_restarts_beside_a_replica_whose_link_is_up_reports_it_ready() {
+        let d = tempfile::tempdir().unwrap();
+        let (addr, st) = kvt::fake(false, 100).await;
+        let h = Hook::new("van", Fence::new(d.path().join("fence")), KvBackend::new(addr.clone(), None, 1));
+        assert!(h.position().await.unwrap().ready);
+        st.lock().unwrap().link_down = true;
+        let restarted = Hook::new("van", Fence::new(d.path().join("fence")), KvBackend::new(addr, None, 1));
+        assert!(!restarted.position().await.unwrap().ready, "a hook that never saw the link up cannot say the replica synced");
     }
 
     #[tokio::test]
