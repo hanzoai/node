@@ -10,6 +10,7 @@ use crate::paths;
 use crate::proc;
 use crate::system_vm::SystemVm;
 use crate::table::{Fut, Reply, Standing, Subsystem};
+use crate::vm_node::{Env, VmNode};
 use crate::zap::{Request, Response};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,13 +27,21 @@ mod read;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ClusterUpReq {
-    pub mode: Option<String>, // "auto" | "vm-k3s" | "native-k3s" | "cloud-host" | "tasksd"
+    pub mode: Option<String>, // "auto" | "vm-k3s" | "vm-node" | "native-k3s" | "cloud-host" | "tasksd"
     pub cpus: Option<u32>,
     pub memory_mb: Option<u64>,
     pub cloud_image: Option<String>,
     pub join_server: Option<String>,
     pub join_token: Option<String>,
     pub upstream_port: Option<u16>,
+    /// With `mode: "vm-node"`: replace a running node VM that runs another configuration.
+    pub restart: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ClusterDownReq {
+    /// `"vm-node"` stops the node VM, which hanzod's own stop never does.
+    pub mode: Option<String>,
 }
 
 pub struct ClusterCore {
@@ -43,18 +52,35 @@ pub struct ClusterCore {
     tasksd_child: Mutex<Option<Child>>,
     state_label: StdMutex<String>,
     driver_label: StdMutex<String>,
+    vm: Arc<VmNode>,
 }
 
 impl ClusterCore {
     pub fn new(ledger: Arc<Ledger>, upstream: Upstream) -> Arc<Self> {
         let system_vm = SystemVm::from_env(ledger.clone());
-        Self::with_system_vm(ledger, upstream, system_vm)
+        let vm = VmNode::new(ledger.clone(), Env::machine(Self::kubeconfig_path()));
+        Self::with_vms(ledger, upstream, system_vm, vm)
     }
 
     pub fn with_system_vm(
         ledger: Arc<Ledger>,
         upstream: Upstream,
         system_vm: Arc<SystemVm>,
+    ) -> Arc<Self> {
+        let vm = VmNode::new(ledger.clone(), Env::machine(Self::kubeconfig_path()));
+        Self::with_vms(ledger, upstream, system_vm, vm)
+    }
+
+    pub fn with_vm(ledger: Arc<Ledger>, upstream: Upstream, vm: Arc<VmNode>) -> Arc<Self> {
+        let system_vm = SystemVm::from_env(ledger.clone());
+        Self::with_vms(ledger, upstream, system_vm, vm)
+    }
+
+    pub fn with_vms(
+        ledger: Arc<Ledger>,
+        upstream: Upstream,
+        system_vm: Arc<SystemVm>,
+        vm: Arc<VmNode>,
     ) -> Arc<Self> {
         Arc::new(Self {
             ledger,
@@ -64,6 +90,7 @@ impl ClusterCore {
             tasksd_child: Mutex::new(None),
             state_label: StdMutex::new("stopped".into()),
             driver_label: StdMutex::new("none".into()),
+            vm,
         })
     }
 
@@ -79,7 +106,13 @@ impl ClusterCore {
         }
     }
 
-    fn kubeconfig_path() -> PathBuf {
+    /// Reads the node VM's unit and adopts, starts or reports it, once, at hanzod's start.
+    pub fn spawn_vm_node(self: &Arc<Self>) {
+        let vm = self.vm.clone();
+        tokio::spawn(async move { vm.boot().await });
+    }
+
+    pub(crate) fn kubeconfig_path() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".kube")
@@ -90,7 +123,7 @@ impl ClusterCore {
         paths::data().join("tasks.zap.sock")
     }
 
-    fn find_bin(name: &str) -> Option<PathBuf> {
+    pub(crate) fn find_bin(name: &str) -> Option<PathBuf> {
         if let Some(p) = proc::find(name) {
             return Some(p);
         }
@@ -178,6 +211,7 @@ impl ClusterCore {
 
         let sys_vm = self.system_vm.status();
         let (ext_state, ext_driver, attestation) = Self::detect_external_up();
+        let vm_node = self.vm.status().await;
         let (state, driver) = if self.system_vm.is_active() {
             let s = if sys_vm.ready {
                 "ready".to_string()
@@ -191,6 +225,9 @@ impl ClusterCore {
             let s = self.state_label.lock().unwrap().clone();
             let d = self.driver_label.lock().unwrap().clone();
             (if s == "stopped" { "booting".into() } else { s }, d)
+        } else if vm_node["unit"] == "active" {
+            let s = if vm_node["node_ready"] == true { "ready" } else { "booting" };
+            (s.to_string(), "vm-node".to_string())
         } else if let (Some(s), Some(d)) = (ext_state, ext_driver) {
             (s.to_string(), d.to_string())
         } else if self.upstream.lock().unwrap().is_some() {
@@ -212,6 +249,7 @@ impl ClusterCore {
             "tasksd_running": tasksd_running,
             "tasksd_socket": Self::tasksd_socket_path().display().to_string(),
             "attestation_present": attestation,
+            "vm_node": vm_node,
             "system_vm": sys_vm,
             "capabilities": {
                 "system_vm": self.system_vm.is_enabled() && self.system_vm.vmm_available(),
@@ -257,8 +295,14 @@ impl ClusterCore {
     }
 
     async fn up(self: &Arc<Self>, who: &str, req: ClusterUpReq) -> Response {
-        let _ = self.ensure_tasksd().await;
         let requested = req.mode.as_deref().unwrap_or("auto");
+        if requested == "vm-node" {
+            return match self.vm.up(who, req.restart.unwrap_or(false)).await {
+                Ok(started) => Response::json(if started { 202 } else { 200 }, &self.status().await),
+                Err((code, why)) => Response::error(code, &why),
+            };
+        }
+        let _ = self.ensure_tasksd().await;
 
         if requested == "tasksd" {
             return Response::json(200, &self.status().await);
@@ -534,7 +578,23 @@ impl ClusterCore {
                 };
                 self.up(who, up_req).await
             }
-            ("POST", "down") => self.down(who).await,
+            ("POST", "down") => {
+                let down_req: ClusterDownReq = if req.body.is_empty() {
+                    ClusterDownReq::default()
+                } else {
+                    match serde_json::from_slice(&req.body) {
+                        Ok(r) => r,
+                        Err(e) => return Response::error(400, &format!("invalid JSON: {e}")),
+                    }
+                };
+                if down_req.mode.as_deref() == Some("vm-node") {
+                    return match self.vm.down(who).await {
+                        Ok(()) => Response::json(200, &self.status().await),
+                        Err((code, why)) => Response::error(code, &why),
+                    };
+                }
+                self.down(who).await
+            }
             _ => Response::error(
                 404,
                 "use GET /health, GET /workloads, GET /resources, POST /up, or POST /down",
@@ -585,6 +645,47 @@ impl Subsystem for ClusterSub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn post(path: &str, body: &str) -> Request {
+        Request { method: "POST".into(), target: path.into(), headers: vec![], body: body.as_bytes().to_vec() }
+    }
+
+    #[tokio::test]
+    async fn hanzod_stopping_leaves_the_node_vm_and_only_its_mode_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let upstream: Upstream = Arc::new(StdMutex::new(None));
+        let (vm, calls) = crate::vm_node::tests::recorded(ledger.clone(), dir.path().join("node"), "active");
+        let core = ClusterCore::with_vm(ledger, upstream, vm);
+        let sub = ClusterSub { core: core.clone(), prefix: "/v1/cluster", name: "cluster" };
+        let ran = || calls.lock().unwrap().iter().map(|c| c.args.join(" ")).collect::<Vec<_>>();
+
+        // hanzod exits: the subsystem's stop, and a down that names no mode.
+        sub.stop().await;
+        let plain = core.handle("/v1/cluster", "t", &Standing::Socket, post("/v1/cluster/down", "")).await;
+        assert_eq!(plain.status, 200);
+        assert!(ran().is_empty(), "the node VM was touched: {:?}", ran());
+
+        // An explicit down of the node VM stops the unit.
+        let down = core.handle("/v1/cluster", "t", &Standing::Socket, post("/v1/cluster/down", r#"{"mode":"vm-node"}"#)).await;
+        assert_eq!(down.status, 200);
+        assert!(ran().contains(&"--user stop hanzo-node".to_string()), "{:?}", ran());
+        assert_eq!(core.handle("/v1/cluster", "t", &Standing::Socket, post("/v1/cluster/down", "{")).await.status, 400);
+    }
+
+    #[tokio::test]
+    async fn the_vm_node_mode_needs_its_section_and_status_carries_the_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let upstream: Upstream = Arc::new(StdMutex::new(None));
+        let (vm, _) = crate::vm_node::tests::recorded(ledger.clone(), dir.path().join("node"), "inactive");
+        let core = ClusterCore::with_vm(ledger, upstream, vm);
+        let up = core.handle("/v1/cluster", "t", &Standing::Socket, post("/v1/cluster/up", r#"{"mode":"vm-node","restart":true}"#)).await;
+        assert_eq!(up.status, 404);
+        let st = core.status().await;
+        assert_eq!(st["vm_node"], json!({"configured": false}));
+        assert_ne!(st["driver"], "vm-node");
+    }
 
     #[tokio::test]
     async fn cluster_and_k3s_health_report_capabilities_cleanly() {

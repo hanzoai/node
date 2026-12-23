@@ -1,0 +1,28 @@
+# A host k3s config: the tuning the seed copies, and the addresses it leaves with the host.
+kubelet-arg:
+  - "max-pods=250"
+  - "eviction-hard=memory.available<4Gi,nodefs.available<20Gi,nodefs.inodesFree<5%,imagefs.available<20Gi"
+  - "eviction-soft=memory.available<8Gi,nodefs.available<40Gi,imagefs.available<40Gi"
+  - "eviction-soft-grace-period=memory.available=1m,nodefs.available=2m,imagefs.available=2m"
+  - "eviction-max-pod-grace-period=60"
+node-ip: 192.0.2.19
+advertise-address: 192.0.2.19
+flannel-iface: eth9
+tls-san:
+  - 198.51.100.2
+  - 192.0.2.19
+  - 192.0.2.242
+  - box
+  - box.local
+kube-controller-manager-arg:
+  - "leader-elect-lease-duration=60s"
+  - "leader-elect-renew-deadline=45s"
+  - "leader-elect-retry-period=5s"
+kube-scheduler-arg:
+  - "leader-elect-lease-duration=60s"
+  - "leader-elect-renew-deadline=45s"
+  - "leader-elect-retry-period=5s"
+kube-cloud-controller-manager-arg:
+  - "leader-elect-lease-duration=60s"
+  - "leader-elect-renew-deadline=45s"
+  - "leader-elect-retry-period=5s"
