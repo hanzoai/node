@@ -75,15 +75,24 @@ pub fn current_cloud_state() -> Option<Value> {
     Some(val)
 }
 
-/// A process-wide provider of the node methods under one prefix.
+/// A process-wide provider of one chain's methods under one prefix.
 pub type MethodProvider = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
 
-static METHOD_PROVIDER: OnceLock<(&str, MethodProvider)> = OnceLock::new();
+static METHOD_PROVIDERS: RwLock<Vec<(String, &str, MethodProvider)>> = RwLock::new(Vec::new());
 
-/// Serve every node method that starts with `prefix` from `provider`. The first
-/// registration stands.
-pub fn register_method_provider(prefix: &'static str, provider: MethodProvider) {
-    let _ = METHOD_PROVIDER.set((prefix, provider));
+/// Serve every method of the chain `alias` that starts with `prefix` from
+/// `provider`. The first registration of an alias and prefix stands.
+pub fn register_method_provider(alias: &str, prefix: &'static str, provider: MethodProvider) {
+    if let Ok(mut all) = METHOD_PROVIDERS.write() {
+        all.push((alias.to_string(), prefix, provider));
+    }
+}
+
+fn method_provider(alias: &str, method: &str) -> Option<MethodProvider> {
+    let all = METHOD_PROVIDERS.read().ok()?;
+    all.iter()
+        .find(|(a, p, _)| a.eq_ignore_ascii_case(alias) && method.starts_with(p))
+        .map(|(_, _, provider)| provider.clone())
 }
 
 /// Keys that must never appear in any public blockchain/RPC state payload.
@@ -395,9 +404,10 @@ impl Rpc {
                 Ok(json!(self.version))
             }
             Some(name) => {
-                let answered = match self.chain(name) {
-                    Some(vm) => vm.call(method, &params),
-                    None => Err(Error::NotFound),
+                let answered = match (method_provider(name, method), self.chain(name)) {
+                    (Some(provide), _) => provide(method, &params).map_err(Error::Invalid),
+                    (None, Some(vm)) => vm.call(method, &params),
+                    (None, None) => Err(Error::NotFound),
                 };
                 match answered {
                     // What this node does not hold, an archive may.
@@ -448,11 +458,6 @@ impl Rpc {
             })),
             "hanzo.getCloudState" | "quasar.getState" => Ok(self.cloud_state_json()),
             other => {
-                if let Some((prefix, provider)) = METHOD_PROVIDER.get() {
-                    if other.starts_with(prefix) {
-                        return provider(other, params).map_err(Error::Invalid);
-                    }
-                }
                 if let Some(ref handler) = self.info_handler {
                     if let Some(res) = handler(other, params) {
                         return res.map(|mut v| {

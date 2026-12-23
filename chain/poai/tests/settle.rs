@@ -1,6 +1,6 @@
-//! Five validators, test keys made here, one in-memory chain: a zero-premine
-//! `applyAnchor` seals block 1 and their settlement seals block 2's `mint`
-//! through `block::execute`.
+//! Five validators, test keys made here, hanzo/mainnet's genesis with their
+//! keys pinned and one in-memory chain: their settlement seals block 1's
+//! `applyAnchor` and block 2's `mint` through `block::execute`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,24 +8,31 @@ use std::sync::{Arc, Mutex};
 
 use alloy_primitives::{Address, B256, U256};
 use lux_consensus::pq::PqSigningKey;
-use lux_evm::block::{execute, Env};
-use lux_evm::poai::envelope::{signing_bytes, Message, HASH_SUITE};
+use lux_evm::block::execute;
+use lux_evm::genesis::Genesis;
+use lux_evm::header::Lux as Header;
+use lux_evm::poai::selector;
 use lux_evm::poai::value::AnchorAttestation;
-use lux_evm::poai::{self as precompile, selector};
-use lux_evm::pq_tx::{LuxTx, PqSigScheme, TxPq};
-use lux_evm::precompile::Activation;
+use lux_evm::pq_tx::LuxTx;
 use lux_evm::state::World;
 use lux_node::Identity;
-use ml_dsa::{MlDsa65, Seed, SigningKey};
+use ml_dsa::Seed;
 use poai::evidence::{Pair, Policy, SETTLE};
 use poai::receipt::{self, Compute, Usage};
 use poai::settle::{Peer, TURN};
 use poai::state::Chain;
-use poai::{envelope, Candidate, Validator};
+use poai::{Candidate, Validator};
 use serde_json::{json, Value};
 
 const CHAIN: u64 = 36963;
-const START: u64 = 1_797_567_600;
+const START: u64 = 1_789_776_000;
+/// The historic epochs the anchor replays, and the genesis supply they earned.
+const REPLAY: u32 = 85;
+const SUPPLY: u128 = 81_314 * AI;
+/// The live epoch the work is done in; node 0 proposes it first.
+const EPOCH: u32 = 95;
+/// The upgrade document hanzo/mainnet starts under.
+const UPGRADE: &str = include_str!("../../../vendor/lux-node/upgrades/hanzo/mainnet.json");
 const DAY: u64 = 86_400;
 const AI: u128 = 1_000_000_000_000_000_000;
 /// $1 of metered usage is 1 $AI.
@@ -69,6 +76,22 @@ fn issuer() -> PqSigningKey {
     PqSigningKey::from_seed_bytes(&[200; 32])
 }
 
+fn anchor(cumulative: u128) -> String {
+    hex::encode(
+        AnchorAttestation {
+            chain_id: CHAIN,
+            generation: 1,
+            anchor_digest: [3; 32],
+            seq_floor: 1,
+            era: 0,
+            replay_epochs: REPLAY,
+            claims_root: [4; 32],
+            cumulative: U256::from(cumulative),
+        }
+        .marshal(),
+    )
+}
+
 fn policy() -> Policy {
     Policy {
         issuers: vec![hex::encode(issuer().public_key())],
@@ -78,36 +101,49 @@ fn policy() -> Policy {
             hex::encode(receipt::node_id(identity(0).public())),
             hex::encode(PROVIDER),
         )]),
+        anchor: Some(anchor(SUPPLY)),
     }
+}
+
+/// hanzo/mainnet's genesis under its upgrade document with `attesters` pinned.
+fn genesis(attesters: Option<Vec<String>>) -> Genesis {
+    let entry = lux_node::NetworkRegistry::resolve("hanzo", "mainnet").unwrap();
+    let mut g = lux_node::genesis::parse(entry.network.genesis).unwrap();
+    let mut doc: Value = serde_json::from_str(UPGRADE).unwrap();
+    if let Some(keys) = attesters {
+        for u in doc["precompileUpgrades"].as_array_mut().unwrap() {
+            if let Some(c) = u.get_mut("aiMiningConfig") {
+                c["attesters"] = json!(keys.iter().map(|k| format!("0x{k}")).collect::<Vec<_>>());
+            }
+        }
+    }
+    lux_node::genesis::upgrade(&mut g, &doc.to_string()).unwrap();
+    g
 }
 
 struct Fixture {
     net: Arc<Net>,
     nodes: Vec<Validator>,
-    env: Env,
-    parent: lux_evm::header::Lux,
-    genesis: lux_evm::genesis::Genesis,
-    config: precompile::Config,
+    genesis: Genesis,
     dirs: Vec<tempfile::TempDir>,
 }
 
 impl Fixture {
-    fn env_at(&self, parent: &lux_evm::header::Lux, cost: u64, at: u64) -> Env {
-        let mut env = self.genesis.env().next(parent, cost, at).expect("env");
-        activate(&mut env, &self.config);
-        env
-    }
-
-    fn open(&self, i: usize) -> Validator {
+    fn open_with(&self, i: usize, policy: &Policy) -> Validator {
         Validator::open(
             self.dirs[i].path(),
             identity(i as u8),
             consensus(i as u8),
-            &policy(),
+            policy,
             CHAIN as u32,
+            U256::from(SUPPLY),
             self.net.clone(),
         )
         .expect("opens")
+    }
+
+    fn open(&self, i: usize) -> Validator {
+        self.open_with(i, &policy())
     }
 
     fn at(&self, t: u64) {
@@ -117,105 +153,66 @@ impl Fixture {
     fn peers(&self, which: &[usize]) -> Vec<&dyn Peer> {
         which.iter().map(|&i| &self.nodes[i] as &dyn Peer).collect()
     }
-}
 
-fn activate(env: &mut Env, config: &precompile::Config) {
-    env.chain_id = CHAIN;
-    env.chain.pq_only_timestamp = Some(0);
-    env.activations.push(Activation {
-        address: precompile::ADDRESS,
-        at: 0,
-    });
-    env.poai = Some(config.clone());
-}
-
-/// Zero-premine genesis, then block 1: the anchor at floor 1.
-fn fixture() -> Fixture {
-    let config = precompile::Config {
-        chain_id: CHAIN,
-        network_id: 1,
-        a_chain: [7; 32],
-        generation: 1,
-        corona_group_key: Vec::new(),
-        corona_key_era: 0,
-        attesters: (0..5).map(|i| consensus(i).public_key().to_vec()).collect(),
-        threshold: 4,
-        asset: precompile::Asset::Native,
-        genesis_start: START,
-        params: None,
-    };
-    let genesis = lux_evm::genesis::Genesis {
-        alloc: Vec::new(),
-        ..lux_evm::genesis::mainnet()
-    };
-    let parent = genesis.sealed();
-    let mut world = genesis.world();
-    precompile::configure(&mut precompile::WorldLedger(&mut world), &config).expect("configures");
-
-    let anchor = AnchorAttestation {
-        chain_id: CHAIN,
-        generation: 1,
-        anchor_digest: [3; 32],
-        seq_floor: 1,
-        era: 0,
-        replay_epochs: 0,
-        claims_root: [0; 32],
-        cumulative: U256::ZERO,
-    };
-    let m = Message {
-        network_id: 1,
-        source_chain: [7; 32],
-        nebula_root: [0; 32],
-        key_era: 0,
-        generation: 1,
-        hash_suite: HASH_SUITE.into(),
-        payload: anchor.marshal().to_vec(),
-    };
-    let sigs = (0..4u8)
-        .map(|i| {
-            let sig = consensus(i).sign_ctx(&signing_bytes(&m.id()), &[]).unwrap();
-            (usize::from(i), sig)
-        })
-        .collect();
-    let mut data = selector::APPLY_ANCHOR.to_be_bytes().to_vec();
-    data.extend(envelope(m, &sigs));
-    let tx = TxPq {
-        chain_id: CHAIN,
-        nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
-        gas_limit: 1_000_000,
-        to: Some(precompile::ADDRESS),
-        value: U256::ZERO,
-        data: data.into(),
-        access_list: Default::default(),
-        sig_scheme: PqSigScheme::MlDsa65,
-        public_key: Default::default(),
+    /// Seal the one transaction waiting into a block on `parent`, as any
+    /// validator would verify it.
+    fn seal(&self, parent: &Header) -> Header {
+        let raw = self
+            .net
+            .mempool
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("a transaction");
+        assert!(self.net.mempool.lock().unwrap().is_empty());
+        let tx = LuxTx::decode_2718(&mut raw.as_slice()).expect("decodes");
+        let sender = tx.recover_signer().expect("recovers");
+        let at = self.net.now.load(Ordering::SeqCst);
+        let env = self.genesis.env().next(parent, 0, at).expect("env");
+        let mut world = self.net.world.lock().unwrap();
+        assert_eq!(world.balance(&sender), U256::ZERO);
+        execute(&mut world, parent, &env, vec![(tx, sender)])
+            .expect("seals")
+            .header
     }
-    .sign_mldsa65(&SigningKey::<MlDsa65>::from_seed(&Seed::from([0x77; 32])));
-    let sender = tx.verify_and_recover().unwrap();
-    let mut env = genesis.env().next(&parent, 0, START + 100).expect("env");
-    activate(&mut env, &config);
-    let block1 = execute(&mut world, &parent, &env, vec![(LuxTx::Pq(tx), sender)])
-        .expect("applyAnchor seals block 1");
-    assert_eq!(block1.header.header.number, 1);
+}
 
+/// When the chain is anchored; node 0 holds that turn.
+const ANCHORING: u64 = START + EPOCH as u64 * DAY + 10;
+
+/// Block zero: no anchor yet.
+fn unanchored() -> Fixture {
+    let keys = (0..5)
+        .map(|i| hex::encode(consensus(i).public_key()))
+        .collect();
+    let genesis = genesis(Some(keys));
     let net = Arc::new(Net {
-        world: Mutex::new(world),
-        now: AtomicU64::new(START + 200),
+        world: Mutex::new(genesis.world()),
+        now: AtomicU64::new(ANCHORING),
         mempool: Mutex::new(Vec::new()),
     });
     let mut f = Fixture {
         net,
         nodes: Vec::new(),
-        env,
-        parent: block1.header,
         genesis,
-        config,
         dirs: (0..5).map(|_| tempfile::tempdir().unwrap()).collect(),
     };
     f.nodes = (0..5).map(|i| f.open(i)).collect();
     f
+}
+
+/// Block 1: the anchor the five validators settle.
+fn fixture() -> (Fixture, Header) {
+    let f = unanchored();
+    let all = f.peers(&[0, 1, 2, 3, 4]);
+    for i in 1..5 {
+        assert_eq!(f.nodes[i].settle(&all).unwrap().0, 0, "not {i}'s turn");
+    }
+    assert_eq!(f.nodes[0].settle(&all).unwrap(), (1, Vec::new()));
+    let block1 = f.seal(&f.genesis.sealed());
+    assert_eq!(block1.header.number, 1);
+    f.at(ANCHORING + 10);
+    (f, block1)
 }
 
 /// Node 0 runs a workload; the issuer meters and bills it.
@@ -255,15 +252,23 @@ fn pair(f: &Fixture, workload: [u8; 32], paid_micro_usd: u64) -> Pair {
     }
 }
 
-/// Epoch 0 is ready and node 0 is its proposer.
-const READY: u64 = START + DAY + SETTLE + 10;
+/// The work's epoch is ready and node 0 is its proposer.
+const READY: u64 = START + (EPOCH as u64 + 1) * DAY + SETTLE + 10;
 
 #[test]
-fn five_validators_seal_block_two_mint() {
-    let f = fixture();
+fn the_chain_under_the_live_upgrade_is_the_live_chain() {
+    assert_eq!(
+        format!("{:#x}", genesis(None).hash()),
+        "0x1ca1d0b12bba5894a57a6cbaf20f774e0659bafed4c2f2d1ddd6f1eed8ac3c9c"
+    );
+}
+
+#[test]
+fn five_validators_seal_the_anchor_then_a_mint() {
+    let (f, block1) = fixture();
     let p = pair(&f, [1; 32], 1_000_000);
-    // Evidence reaches only the node that served the work.
-    f.nodes[0]
+    // Evidence reaches only one validator, not the one that did the work.
+    f.nodes[2]
         .call("poai_evidence", serde_json::to_value(&p).unwrap())
         .expect("accepts");
     f.at(READY);
@@ -275,24 +280,12 @@ fn five_validators_seal_block_two_mint() {
             "not {i}'s turn"
         );
     }
-    let (sent, held) = f.nodes[0].settle(&f.peers(&all)).unwrap();
-    assert_eq!((sent, held), (1, Vec::new()));
-
-    let raw = f.net.mempool.lock().unwrap().pop().unwrap();
-    let tx = LuxTx::decode_2718(&mut raw.as_slice()).expect("decodes");
-    let sender = tx.recover_signer().expect("recovers");
-    let env = f.env_at(&f.parent, f.env.block_gas_cost, READY);
-    let mut world = f.net.world.lock().unwrap();
-    assert_eq!(world.balance(&sender), U256::ZERO);
-    let block2 =
-        execute(&mut world, &f.parent, &env, vec![(tx, sender)]).expect("the mint seals block 2");
-    assert_eq!(block2.header.header.number, 2);
-    assert_eq!(world.balance(&Address::from(USER)), U256::from(AI / 10 * 7));
-    assert_eq!(
-        world.balance(&Address::from(PROVIDER)),
-        U256::from(AI / 10 * 3)
-    );
-    drop(world);
+    assert_eq!(f.nodes[0].settle(&f.peers(&all)).unwrap(), (1, Vec::new()));
+    let block2 = f.seal(&block1);
+    assert_eq!(block2.header.number, 2);
+    let balance = |a: [u8; 20]| f.net.world.lock().unwrap().balance(&Address::from(a));
+    assert_eq!(balance(USER), U256::from(AI / 10 * 7));
+    assert_eq!(balance(PROVIDER), U256::from(AI / 10 * 3));
 
     // The claim is spent: nothing is sent again, by this proposer or the next.
     assert_eq!(f.nodes[0].settle(&f.peers(&all)).unwrap().0, 0);
@@ -302,8 +295,46 @@ fn five_validators_seal_block_two_mint() {
 }
 
 #[test]
+fn an_anchor_is_signed_only_as_pinned_and_as_the_genesis_supply() {
+    let f = unanchored();
+    let all = [0, 1, 2, 3, 4];
+    let view = poai::state::view(f.net.as_ref()).unwrap();
+    let candidate = f.nodes[0].anchor_candidate(&view).unwrap();
+    let mut pinned = policy();
+
+    pinned.anchor = None;
+    let none = f.open_with(1, &pinned);
+    assert!(none
+        .sign_anchor(&candidate)
+        .unwrap_err()
+        .contains("no anchor is pinned"));
+    assert_eq!(none.settle(&f.peers(&[])).unwrap().0, 0);
+
+    pinned.anchor = Some(anchor(SUPPLY + 1));
+    let other = f.open_with(1, &pinned);
+    assert!(other
+        .sign_anchor(&candidate)
+        .unwrap_err()
+        .contains("not the anchor pinned"));
+    let inflated = other.anchor_candidate(&view).unwrap();
+    assert!(other
+        .sign_anchor(&inflated)
+        .unwrap_err()
+        .contains("genesis supply"));
+
+    // Three signatures anchor nothing; four do.
+    let (sent, held) = f.nodes[0].settle(&f.peers(&[1, 2])).unwrap();
+    assert_eq!(sent, 0);
+    assert!(held[0].contains("3 of 4 signatures"), "{held:?}");
+    assert_eq!(f.nodes[0].settle(&f.peers(&all)).unwrap().0, 1);
+    let raw = f.net.mempool.lock().unwrap()[0].clone();
+    let tx = LuxTx::decode_2718(&mut raw.as_slice()).unwrap();
+    assert_eq!(tx.input()[..4], selector::APPLY_ANCHOR.to_be_bytes());
+}
+
+#[test]
 fn three_signatures_are_no_mint_and_four_are() {
-    let f = fixture();
+    let (f, _) = fixture();
     f.nodes[0].put(pair(&f, [1; 32], 1_000_000)).unwrap();
     f.at(READY);
     let (sent, held) = f.nodes[0].settle(&f.peers(&[1, 2])).unwrap();
@@ -316,7 +347,7 @@ fn three_signatures_are_no_mint_and_four_are() {
 
 #[test]
 fn a_signer_signs_one_payload_and_only_what_it_derives() {
-    let f = fixture();
+    let (f, _) = fixture();
     let first = f.nodes[0].put(pair(&f, [1; 32], 1_000_000)).unwrap();
     let second = pair(&f, [2; 32], 2_000_000);
     let second_leaf = f.nodes[0].put(second.clone()).unwrap();
@@ -327,12 +358,12 @@ fn a_signer_signs_one_payload_and_only_what_it_derives() {
     let view = poai::state::view(f.net.as_ref()).unwrap();
     let ask = |seq: u64, leaves: &[String]| -> Candidate {
         f.nodes[0]
-            .candidate(&view, 0, seq, leaves.to_vec())
+            .candidate(&view, EPOCH, seq, leaves.to_vec())
             .unwrap()
     };
     let signer = &f.nodes[1];
 
-    f.at(START + DAY);
+    f.at(START + (EPOCH as u64 + 1) * DAY);
     assert!(signer
         .sign(&ask(1, &both))
         .unwrap_err()
@@ -371,7 +402,7 @@ fn a_signer_signs_one_payload_and_only_what_it_derives() {
         .contains("already signed"));
     assert_eq!(again.sign(&ask(1, &both)).unwrap().1, signatures);
     // The epoch is closed to further evidence of its work.
-    f.at(START + 300);
+    f.at(ANCHORING + 300);
     assert!(again
         .put(pair(&f, [3; 32], 1_000_000))
         .unwrap_err()
@@ -380,7 +411,7 @@ fn a_signer_signs_one_payload_and_only_what_it_derives() {
 
 #[test]
 fn evidence_the_policy_does_not_cover_is_refused() {
-    let f = fixture();
+    let (f, _) = fixture();
     let good = pair(&f, [1; 32], 1_000_000);
     let node = &f.nodes[1];
 
@@ -416,24 +447,26 @@ fn evidence_the_policy_does_not_cover_is_refused() {
     f.at(READY);
     let fresh = f.open(2);
     fresh.put(node.pair(&cheap).unwrap()).unwrap();
-    let c = node.candidate(&view, 0, 1, vec![cheap]).unwrap();
+    let c = node.candidate(&view, EPOCH, 1, vec![cheap]).unwrap();
     assert!(fresh.sign(&c).unwrap_err().contains("covers"));
 }
 
 #[test]
 fn the_node_rpc_serves_the_methods() {
-    let f = fixture();
+    let (f, _) = fixture();
     let node = Arc::new(f.open(0));
     lux_node::rpc::register_method_provider(
+        "hanzo",
         "poai_",
         Arc::new(move |method, params| node.handle(method, params)),
     );
     let server = lux_node::Rpc::new(1, "test")
+        .with("hanzo", Arc::new(lux_node::evm::Evm::new(genesis(None))))
         .listen("127.0.0.1:0".parse().unwrap())
         .unwrap();
     let call = |method: &str, params: Value| -> Value {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": [params] });
-        let text = ureq::post(&format!("http://{}/v1/info", server.addr()))
+        let text = ureq::post(&format!("http://{}/v1/chain/hanzo/rpc", server.addr()))
             .send_string(&body.to_string())
             .unwrap()
             .into_string()
@@ -443,7 +476,7 @@ fn the_node_rpc_serves_the_methods() {
     let p = pair(&f, [1; 32], 1_000_000);
     let kept = call("poai_evidence", serde_json::to_value(&p).unwrap());
     let leaf = kept["result"]["leaf"].as_str().expect("kept").to_string();
-    let status = call("poai_status", json!({ "epoch": 0 }));
+    let status = call("poai_status", json!({ "epoch": EPOCH }));
     assert_eq!(status["result"]["leaves"], json!([leaf]));
     assert!(call("poai_nothing", json!({}))["error"].is_object());
 }

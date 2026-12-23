@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, U256};
 use lux_node::{Identity, Keys};
 use serde_json::{json, Value};
 
@@ -76,18 +76,28 @@ impl Peer for Remote {
     }
 }
 
-/// Open this node's validator for `alias`, serve its `poai_*` methods on the
-/// node RPC and settle until `running` clears. `Ok(None)` when `<data>` holds
-/// no `poai.json`: without a pinned policy nothing is signed.
+/// The native supply `<brand>/<network>` starts with.
+fn genesis_supply(brand: &str, network: &str) -> Result<U256, String> {
+    let entry = lux_node::NetworkRegistry::resolve(brand, network)?;
+    let genesis = lux_node::genesis::parse(entry.network.genesis)?;
+    Ok(genesis.alloc.iter().map(|(_, a)| a.balance).sum())
+}
+
+/// Open this node's validator on `<brand>/<network>`, serve its `poai_*`
+/// methods on that chain's RPC and settle until `running` clears. `Ok(None)`
+/// when `<data>/<brand>/<network>` holds no `poai.json`: without a pinned policy
+/// nothing is signed.
 pub fn start(
     data: &Path,
-    alias: &str,
-    network: u32,
+    brand: &str,
+    network: &str,
+    chain_id: u32,
     rpc_port: u16,
     peers: &[SocketAddr],
     running: Arc<AtomicBool>,
 ) -> Result<Option<Arc<Validator>>, String> {
-    let file = data.join("poai.json");
+    let home = data.join(brand).join(network);
+    let file = home.join("poai.json");
     if !file.exists() {
         return Ok(None);
     }
@@ -101,18 +111,24 @@ pub fn start(
     }
     let consensus = Keys::open(data)?.pq_consensus;
     let identity = Identity::open(data.join("identity.key")).map_err(|e| e.to_string())?;
-    let local = format!("http://127.0.0.1:{rpc_port}/v1/chain/{alias}/rpc");
+    let alias = match network {
+        "mainnet" => brand.to_string(),
+        other => format!("{brand}-{other}"),
+    };
+    let route = format!("/v1/chain/{alias}/rpc");
     let validator = Arc::new(Validator::open(
-        data.join("poai"),
+        home.join("poai"),
         Arc::new(identity),
         consensus,
         &policy,
-        network,
-        Arc::new(Local(local)),
+        chain_id,
+        genesis_supply(brand, network)?,
+        Arc::new(Local(format!("http://127.0.0.1:{rpc_port}{route}"))),
     )?);
 
     let served = validator.clone();
     lux_node::rpc::register_method_provider(
+        &alias,
         "poai_",
         Arc::new(move |method, params| served.handle(method, params)),
     );
@@ -120,10 +136,8 @@ pub fn start(
     let remotes: Vec<Remote> = peers
         .iter()
         .map(|p| {
-            Remote(format!(
-                "http://{}/v1/info",
-                SocketAddr::new(p.ip(), rpc_port)
-            ))
+            let at = SocketAddr::new(p.ip(), rpc_port);
+            Remote(format!("http://{at}{route}"))
         })
         .collect();
     let settling = validator.clone();
@@ -142,7 +156,7 @@ pub fn start(
                     Err(e) => e,
                 };
                 if now != last && !now.is_empty() {
-                    eprintln!("poai: {now}");
+                    eprintln!("poai {alias}: {now}");
                 }
                 last = now;
                 for _ in 0..60 {

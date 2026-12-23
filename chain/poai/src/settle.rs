@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{Bytes, U256};
-use lux_evm::poai::envelope::{signing_bytes, verify_mldsa};
+use lux_evm::poai::envelope::{signing_bytes, verify_mldsa, Message};
 use lux_evm::poai::{selector, ADDRESS};
 use lux_evm::pq_tx::{derive_pq_address, PqSigScheme, TxPq};
 use serde_json::{json, Value};
 
 use crate::evidence::{Pair, SETTLE};
-use crate::{close, envelope, message, records, state, Line, Validator};
+use crate::{attestation, close, envelope, message, records, state, Line, Validator};
 
 /// How long one proposer has before the next attester takes the epoch.
 pub const TURN: u64 = 600;
@@ -45,7 +45,23 @@ impl Validator {
         let mut held_back = Vec::new();
         let address = derive_pq_address(PqSigScheme::MlDsa65, &self.sender_public());
         let mut nonce = self.chain.nonce(address)?;
-        for epoch in 0..view.params.era_epochs {
+        if let Some(a) = self.trust.anchor {
+            if u64::from(a.generation) == view.anchor_gen + 1 {
+                if (now / TURN) % n == me as u64 {
+                    match self.anchor(&view, peers, nonce) {
+                        Ok(()) => sent += 1,
+                        Err(e) => held_back.push(format!("anchor: {e}")),
+                    }
+                }
+                return Ok((sent, held_back));
+            }
+        }
+        if view.anchor_gen == 0 {
+            held_back.push("the chain holds no anchor and none is pinned".into());
+            return Ok((sent, held_back));
+        }
+        // Era 0 epochs the anchor replayed are closed to mints.
+        for epoch in view.anchor_replay as u32..view.params.era_epochs {
             let cutoff = close(&view, epoch) + SETTLE;
             if cutoff > now {
                 break;
@@ -147,14 +163,52 @@ impl Validator {
 
         let candidate = self.candidate(view, epoch, seq_base, leaves)?;
         let candidate = serde_json::to_value(candidate).map_err(|e| e.to_string())?;
-        // Each answer is checked against the pinned key it claims before it
-        // counts.
-        let mut certs: Vec<BTreeMap<usize, Vec<u8>>> = vec![BTreeMap::new(); records.len()];
         let messages: Vec<_> = records.iter().map(|r| message(view, r)).collect();
+        let asked = others.iter().map(|(p, _)| *p).collect();
+        let certs = self.collect(view, asked, "poai_sign", candidate, &messages)?;
+        for &i in &open {
+            let mut data = selector::MINT.to_be_bytes().to_vec();
+            data.extend(envelope(messages[i].clone(), &certs[i]));
+            self.chain
+                .send(&self.transaction(view, *nonce, data.into()))?;
+            *nonce += 1;
+        }
+        Ok(open.len())
+    }
+
+    /// Collect the pinned anchor's signatures and send `applyAnchor`.
+    fn anchor(&self, view: &state::View, peers: &[&dyn Peer], nonce: u64) -> Result<(), String> {
+        let candidate = self.anchor_candidate(view)?;
+        let payload = hex::decode(&candidate.payload).map_err(|e| e.to_string())?;
+        let messages = [attestation(view, payload)];
+        let candidate = serde_json::to_value(candidate).map_err(|e| e.to_string())?;
+        let certs = self.collect(
+            view,
+            peers.to_vec(),
+            "poai_sign_anchor",
+            candidate,
+            &messages,
+        )?;
+        let mut data = selector::APPLY_ANCHOR.to_be_bytes().to_vec();
+        data.extend(envelope(messages[0].clone(), &certs[0]));
+        self.chain.send(&self.transaction(view, nonce, data.into()))
+    }
+
+    /// Ask this validator and `peers` to sign. Each answer is checked against
+    /// the pinned key it claims before it counts; fewer than the threshold is
+    /// no certificate.
+    fn collect(
+        &self,
+        view: &state::View,
+        peers: Vec<&dyn Peer>,
+        method: &str,
+        candidate: Value,
+        messages: &[Message],
+    ) -> Result<Vec<BTreeMap<usize, Vec<u8>>>, String> {
+        let mut certs: Vec<BTreeMap<usize, Vec<u8>>> = vec![BTreeMap::new(); messages.len()];
         let mut refusals = Vec::new();
-        let own = std::iter::once(self as &dyn Peer);
-        for peer in own.chain(others.iter().map(|(p, _)| *p)) {
-            let answer = match peer.call("poai_sign", candidate.clone()) {
+        for peer in std::iter::once(self as &dyn Peer).chain(peers) {
+            let answer = match peer.call(method, candidate.clone()) {
                 Ok(a) => a,
                 Err(e) => {
                     refusals.push(e);
@@ -173,10 +227,10 @@ impl Validator {
                 .flatten()
                 .filter_map(|s| hex::decode(s.as_str()?).ok())
                 .collect();
-            let good = sigs.len() == records.len()
+            let good = sigs.len() == messages.len()
                 && sigs
                     .iter()
-                    .zip(&messages)
+                    .zip(messages)
                     .all(|(s, m)| verify_mldsa(key, &signing_bytes(&m.id()), s));
             if good {
                 for (cert, sig) in certs.iter_mut().zip(sigs) {
@@ -192,14 +246,7 @@ impl Validator {
                 refusals.join("; ")
             ));
         }
-        for &i in &open {
-            let mut data = selector::MINT.to_be_bytes().to_vec();
-            data.extend(envelope(messages[i].clone(), &certs[i]));
-            self.chain
-                .send(&self.transaction(view, *nonce, data.into()))?;
-            *nonce += 1;
-        }
-        Ok(open.len())
+        Ok(certs)
     }
 
     fn sender_public(&self) -> Vec<u8> {
