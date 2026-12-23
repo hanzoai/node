@@ -235,10 +235,10 @@ fn detect_cpu_tee() -> Option<String> {
 }
 
 fn query_nvidia_gpus() -> (Vec<String>, bool) {
-    let Ok(out) = crate::proc::bg_std_cmd("nvidia-smi")
-        .args(["--query-gpu=name", "--format=csv,noheader"])
-        .output()
-    else {
+    let crate::proc::NvidiaSmiOutcome::Output(out) = crate::proc::run_nvidia_smi_sync(
+        &["--query-gpu=name", "--format=csv,noheader"],
+        std::time::Duration::from_secs(4),
+    ) else {
         return (vec![], false);
     };
     if !out.status.success() {
@@ -253,13 +253,15 @@ fn query_nvidia_gpus() -> (Vec<String>, bool) {
         return (vec![], false);
     }
 
-    let cc_active = crate::proc::bg_std_cmd("nvidia-smi")
-        .args(["conf-compute", "-f"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_nvidia_cc_status(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or(false);
+    let cc_active = match crate::proc::run_nvidia_smi_sync(
+        &["conf-compute", "-f"],
+        std::time::Duration::from_secs(4),
+    ) {
+        crate::proc::NvidiaSmiOutcome::Output(o) if o.status.success() => {
+            parse_nvidia_cc_status(&String::from_utf8_lossy(&o.stdout))
+        }
+        _ => false,
+    };
 
     (gpus, cc_active)
 }

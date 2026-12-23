@@ -1,11 +1,199 @@
-//! Child-process helpers shared by the subsystems.
+/// Child-process helpers shared by the subsystems.
 
 use std::ffi::OsStr;
 use std::io;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::process::Child;
+
+/// Process-wide single-flight lock preventing overlapping `nvidia-smi` spawns
+/// across all `hanzod` subsystems (`tasks_worker`, `engine_spec`, `tee`, `hardware`).
+/// If a child blocks in Linux kernel `D` state (e.g. NVIDIA RM write lock),
+/// the reaper holds the guard until that child actually exits so `hanzod` never
+/// piles up hundreds of unkillable `nvidia-smi` children.
+static NVIDIA_SMI_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// RAII guard for `NVIDIA_SMI_IN_FLIGHT`. Resets the atomic on normal exit,
+/// early return, or panic unwind.
+pub struct NvidiaSmiGuard;
+
+impl NvidiaSmiGuard {
+    pub fn try_acquire() -> Option<Self> {
+        NVIDIA_SMI_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for NvidiaSmiGuard {
+    fn drop(&mut self) {
+        NVIDIA_SMI_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+/// Whether an `nvidia-smi` child process is currently in flight in this daemon.
+#[allow(dead_code)]
+pub fn nvidia_smi_in_flight() -> bool {
+    NVIDIA_SMI_IN_FLIGHT.load(Ordering::Acquire)
+}
+
+/// Result of a single-flight guarded `nvidia-smi` invocation.
+#[derive(Debug)]
+pub enum NvidiaSmiOutcome {
+    /// Subprocess exited within the timeout and produced `Output`.
+    Output(std::process::Output),
+    /// Skipped because another `nvidia-smi` is already in flight, or timed out
+    /// (the reaper keeps the guard held until the timed-out child exits).
+    Skipped,
+    /// Binary missing or failed to spawn/wait.
+    Failed,
+}
+
+/// Run `nvidia-smi` asynchronously under the process-wide single-flight guard
+/// with a bounded timeout.
+pub async fn run_nvidia_smi_async(args: &[&str], timeout: Duration) -> NvidiaSmiOutcome {
+    run_guarded_cmd_async("nvidia-smi", args, timeout).await
+}
+
+/// Run `nvidia-smi` synchronously under the process-wide single-flight guard
+/// with a bounded timeout.
+pub fn run_nvidia_smi_sync(args: &[&str], timeout: Duration) -> NvidiaSmiOutcome {
+    run_guarded_cmd_sync("nvidia-smi", args, timeout)
+}
+
+pub(crate) async fn run_guarded_cmd_async(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> NvidiaSmiOutcome {
+    let Some(guard) = NvidiaSmiGuard::try_acquire() else {
+        return NvidiaSmiOutcome::Skipped;
+    };
+    let mut cmd = bg_tokio_cmd(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return NvidiaSmiOutcome::Failed,
+    };
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<NvidiaSmiOutcome>();
+    tokio::spawn(async move {
+        let guard = guard;
+        let stdout_pipe = child.stdout.take();
+        let read_stdout = async move {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut buf).await;
+            }
+            buf
+        };
+        match tokio::time::timeout(timeout, async {
+            let (stdout, status) = tokio::join!(read_stdout, child.wait());
+            status.map(|status| std::process::Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            })
+        })
+        .await
+        {
+            Ok(Ok(output)) => {
+                // Child exited and was reaped; release guard BEFORE waking caller.
+                drop(guard);
+                let _ = tx.send(NvidiaSmiOutcome::Output(output));
+            }
+            Ok(Err(_)) => {
+                drop(guard);
+                let _ = tx.send(NvidiaSmiOutcome::Failed);
+            }
+            Err(_) => {
+                // Timed out: unblock caller immediately, signal kill, and keep
+                // `guard` held until the child actually exits and is reaped.
+                let _ = tx.send(NvidiaSmiOutcome::Skipped);
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                drop(guard);
+            }
+        }
+    });
+
+    rx.await.unwrap_or(NvidiaSmiOutcome::Skipped)
+}
+
+pub(crate) fn run_guarded_cmd_sync(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> NvidiaSmiOutcome {
+    let Some(guard) = NvidiaSmiGuard::try_acquire() else {
+        return NvidiaSmiOutcome::Skipped;
+    };
+    let mut cmd = bg_std_cmd(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<NvidiaSmiOutcome>(1);
+    let spawned = std::thread::Builder::new()
+        .name("nvidia-smi-reap".into())
+        .spawn(move || {
+            let guard = guard;
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(_) => {
+                    drop(guard);
+                    let _ = tx.send(NvidiaSmiOutcome::Failed);
+                    return;
+                }
+            };
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let mut stdout = Vec::new();
+                        if let Some(mut pipe) = child.stdout.take() {
+                            let _ = std::io::Read::read_to_end(&mut pipe, &mut stdout);
+                        }
+                        drop(guard);
+                        let _ = tx.send(NvidiaSmiOutcome::Output(std::process::Output {
+                            status,
+                            stdout,
+                            stderr: Vec::new(),
+                        }));
+                        return;
+                    }
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            let _ = tx.send(NvidiaSmiOutcome::Skipped);
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            drop(guard);
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        drop(guard);
+                        let _ = tx.send(NvidiaSmiOutcome::Failed);
+                        return;
+                    }
+                }
+            }
+        });
+    if spawned.is_err() {
+        return NvidiaSmiOutcome::Failed;
+    }
+    rx.recv().unwrap_or(NvidiaSmiOutcome::Skipped)
+}
 
 /// Win32 `CREATE_NO_WINDOW` process creation flag (`0x0800_0000`).
 #[allow(dead_code)]
@@ -397,5 +585,118 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(!alive, "grandchild pid {gc_pid} survived process-group terminate");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nvidia_smi_single_flight_blocks_overlapping_spawns_and_releases_on_panic() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        // 1. Panic safety: dropping `NvidiaSmiGuard` during unwind clears the atomic.
+        assert!(!nvidia_smi_in_flight());
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = NvidiaSmiGuard::try_acquire().expect("acquire before panic");
+            assert!(nvidia_smi_in_flight());
+            assert!(
+                NvidiaSmiGuard::try_acquire().is_none(),
+                "second acquire must fail while guard is held"
+            );
+            panic!("simulated panic while nvidia-smi guard is held");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            !nvidia_smi_in_flight(),
+            "RAII guard must reset NVIDIA_SMI_IN_FLIGHT on panic unwind"
+        );
+
+        // 2. Concurrent async + sync callers must never spawn overlapping probes.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let count_file = dir.path().join("invocations.log");
+        let script = format!(
+            "echo hit >> '{}' && sleep 0.25 && printf '42\\n'",
+            count_file.display()
+        );
+        let script_arc = Arc::new(script);
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&script_arc);
+            handles.push(tokio::spawn(async move {
+                run_guarded_cmd_async("sh", &["-c", &s], Duration::from_secs(2)).await
+            }));
+        }
+        // Also fire a concurrent synchronous caller on a blocking thread while the async one runs.
+        let s_sync = Arc::clone(&script_arc);
+        let sync_handle = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            run_guarded_cmd_sync("sh", &["-c", &s_sync], Duration::from_secs(2))
+        });
+
+        let ok_count = AtomicUsize::new(0);
+        let skipped_count = AtomicUsize::new(0);
+        for h in handles {
+            match h.await.expect("join async") {
+                NvidiaSmiOutcome::Output(o) => {
+                    assert!(o.status.success());
+                    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "42");
+                    ok_count.fetch_add(1, Ordering::Relaxed);
+                }
+                NvidiaSmiOutcome::Skipped => {
+                    skipped_count.fetch_add(1, Ordering::Relaxed);
+                }
+                NvidiaSmiOutcome::Failed => panic!("unexpected Failed outcome"),
+            }
+        }
+        match sync_handle.await.expect("join sync") {
+            NvidiaSmiOutcome::Skipped => {
+                skipped_count.fetch_add(1, Ordering::Relaxed);
+            }
+            NvidiaSmiOutcome::Output(_) => {
+                ok_count.fetch_add(1, Ordering::Relaxed);
+            }
+            NvidiaSmiOutcome::Failed => panic!("unexpected sync Failed outcome"),
+        }
+        assert_eq!(
+            ok_count.load(Ordering::Relaxed),
+            1,
+            "exactly one probe should execute across all concurrent async/sync callers"
+        );
+        assert_eq!(skipped_count.load(Ordering::Relaxed), 8);
+        let hits = std::fs::read_to_string(&count_file)
+            .expect("read invocations")
+            .lines()
+            .count();
+        assert_eq!(hits, 1, "only 1 subprocess may have been spawned, got {hits}");
+        assert!(
+            !nvidia_smi_in_flight(),
+            "guard must be released cleanly once the in-flight probe finishes"
+        );
+
+        // 3. Timeout: caller unblocks promptly, hung child is killed & reaped, guard resets.
+        let t0 = std::time::Instant::now();
+        let outcome =
+            run_guarded_cmd_async("sh", &["-c", "sleep 10"], Duration::from_millis(80)).await;
+        assert!(matches!(outcome, NvidiaSmiOutcome::Skipped));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "caller must unblock promptly at timeout"
+        );
+        // Wait briefly for the reaper task to finish killing & reaping the timed-out child.
+        let cleared = until(Duration::from_secs(2), || async { !nvidia_smi_in_flight() }).await;
+        assert!(
+            cleared,
+            "guard must reset once the timed-out child is killed and reaped"
+        );
+
+        // 4. Sync runner happy path after reset.
+        match run_guarded_cmd_sync("sh", &["-c", "printf '77\\n'"], Duration::from_secs(2)) {
+            NvidiaSmiOutcome::Output(o) => {
+                assert!(o.status.success());
+                assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "77");
+            }
+            other => panic!("expected Output after reset, got {other:?}"),
+        }
+        assert!(!nvidia_smi_in_flight());
     }
 }

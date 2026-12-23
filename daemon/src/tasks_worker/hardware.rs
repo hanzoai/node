@@ -302,13 +302,13 @@ pub fn detect_hardware() -> HardwareInventory {
     let mut rocm = String::new();
     let mut backends = vec!["CPU".to_string()];
 
-    if let Ok(o) = silent_cmd("nvidia-smi")
-        .args([
+    if let crate::proc::NvidiaSmiOutcome::Output(o) = crate::proc::run_nvidia_smi_sync(
+        &[
             "--query-gpu=name,memory.total,compute_cap,driver_version,uuid",
             "--format=csv,noheader",
-        ])
-        .output()
-    {
+        ],
+        std::time::Duration::from_secs(4),
+    ) {
         if o.status.success() {
             for line in String::from_utf8_lossy(&o.stdout).lines() {
                 let cols: Vec<&str> = line.split(',').map(str::trim).collect();
@@ -351,7 +351,9 @@ pub fn detect_hardware() -> HardwareInventory {
                     backends.push("NVFP4".to_string());
                 }
                 backends.push("VULKAN".to_string());
-                if let Ok(hdr) = silent_cmd("nvidia-smi").output() {
+                if let crate::proc::NvidiaSmiOutcome::Output(hdr) =
+                    crate::proc::run_nvidia_smi_sync(&[], std::time::Duration::from_secs(4))
+                {
                     let txt = String::from_utf8_lossy(&hdr.stdout);
                     if let Some(pos) = txt.find("CUDA Version:") {
                         let after = &txt[pos + "CUDA Version:".len()..];

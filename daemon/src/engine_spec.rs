@@ -1215,19 +1215,26 @@ fn host_gpu_vram_used_bytes() -> u64 {
                 return total;
             }
         }
-        if let Ok(out) = proc::bg_std_cmd("nvidia-smi")
-            .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
-            .output()
-        {
-            if out.status.success() {
+        static LAST_NVIDIA_VRAM_USED_BYTES: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        match proc::run_nvidia_smi_sync(
+            &["--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            std::time::Duration::from_secs(2),
+        ) {
+            proc::NvidiaSmiOutcome::Output(out) if out.status.success() => {
                 let mib: u64 = String::from_utf8_lossy(&out.stdout)
                     .lines()
                     .filter_map(|l| l.trim().parse::<u64>().ok())
                     .sum();
-                if mib > 0 {
-                    return mib << 20;
-                }
+                let bytes = mib << 20;
+                LAST_NVIDIA_VRAM_USED_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+                return bytes;
             }
+            proc::NvidiaSmiOutcome::Skipped => {
+                // Another nvidia-smi is in flight; return stale cached reading instead of piling up children.
+                return LAST_NVIDIA_VRAM_USED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
     0

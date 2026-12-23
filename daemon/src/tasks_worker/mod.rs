@@ -1053,21 +1053,26 @@ impl TasksWorker {
             return None;
         }
         let parsed = if has_cuda {
-            let out = tokio::time::timeout(
+            match crate::proc::run_nvidia_smi_async(
+                &["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
                 Duration::from_secs(2),
-                crate::proc::bg_tokio_cmd("nvidia-smi")
-                    .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
-                    .kill_on_drop(true)
-                    .output(),
             )
             .await
-            .ok()
-            .and_then(|r| r.ok())
-            .filter(|o| o.status.success());
-
-            out.and_then(|o| {
-                gpu_load(&String::from_utf8_lossy(&o.stdout))
-            })
+            {
+                crate::proc::NvidiaSmiOutcome::Output(o) if o.status.success() => {
+                    gpu_load(&String::from_utf8_lossy(&o.stdout))
+                }
+                crate::proc::NvidiaSmiOutcome::Skipped => {
+                    // Another nvidia-smi is still in flight (e.g. blocked in kernel D state);
+                    // return last cached/stale telemetry without spawning an overlapping child.
+                    return self
+                        .gpu_util_cache
+                        .lock()
+                        .unwrap()
+                        .and_then(|(_, cached)| cached);
+                }
+                _ => None,
+            }
         } else if has_rocm {
             hardware::read_rocm_gpu_busy_pct()
         } else {
