@@ -174,6 +174,7 @@ impl Table {
             "apps",
             "mcp",
             "vm",
+            "sandbox",
         ];
 
         let mut violations = Vec::new();

@@ -53,11 +53,13 @@ mod reconcile;
 mod research;
 mod routes;
 mod runtimes;
+mod sandbox_vm;
 mod service;
 mod socket;
 mod storage;
 mod storage_admission;
 mod sync;
+mod system_vm;
 mod table;
 mod tasks_worker;
 mod team;
@@ -477,11 +479,12 @@ async fn run() -> std::io::Result<()> {
             name: "cluster",
         }),
         Arc::new(cluster::ClusterSub {
-            core: cluster_core,
+            core: cluster_core.clone(),
             prefix: "/v1/k3s",
             name: "k3s",
         }),
         vm_manager::VmManager::new(ledger.clone()),
+        sandbox_vm::SandboxManager::new(ledger.clone()),
         engine.clone(),
         Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
         Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
@@ -507,6 +510,7 @@ async fn run() -> std::io::Result<()> {
                 format!("hanzod ha hooks: {e}"),
             )
         })?;
+    cluster_core.autostart_if_enabled().await;
     let _ha_handle = ha_sub.spawn_supervisor();
     let _worker_handle = tasks_worker.spawn();
     let target_runner = gen_runner::maybe_spawn_target_runner();
