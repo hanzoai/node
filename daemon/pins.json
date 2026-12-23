@@ -25,10 +25,16 @@
       "darwin-arm64": "5af4d930c418081534fe12b1716c5ac7876000aa593e4ef359f6b4da7e6b8bd8"
     },
     "hanzo-zt": {
-      "darwin-arm64": "a9c02a5d733b5610ecf1e937bfd3a428f586d4fa90f9eb1aa8901f6ed77da16b",
-      "darwin-amd64": "9223f23d971004ba486e79d07bf59ea2acd633f95a45d99a37d64e7580359692",
-      "linux-arm64": "46621b68c86b1aca27ef652b5d25048c6745248ff39d36f812f71fe6ac6c4efe",
-      "linux-amd64": "2e0c73f9a48d1c2e2f742dde9767045873c0224c47532d1eb5f4de38f36d9c94"
+      "darwin-arm64": "a6e118423fef3e3eeadb3b618581e4fc8aaf473455cfcfaebd338bf84abc968f",
+      "darwin-amd64": "40d298e2eedf6736d845083c8662a77dee1096c806dbe2ed646d5017bee78f1c",
+      "linux-arm64": "4d6dc2414a84d8d5a2d626c5d94a4d7796ae41b89b9d871cb606dfff5411cf28",
+      "linux-amd64": "d080cb74d636d95ddd7fa87c67fa9281b9be860d2f17389ca8369fd6b579b3ed"
+    },
+    "hanzo-zt-slim": {
+      "darwin-arm64": "f9a25528fdc2521a006d9212f5d134a587a107127c7666e57b53a2a432b26efe",
+      "darwin-amd64": "1fcce9252f587aae839e71594e3e87a75a14531bc1d2f732b37b022cda38b8c6",
+      "linux-arm64": "9c79286e2161a09c1f2d79263329ac55d9acbdf9e6eca5d3a864e771d0c5833e",
+      "linux-amd64": "dd5afbd3a6980c035c40c532e0fb7713a1c977e6169e49eec5215f854a8ead46"
     }
   }
 }
