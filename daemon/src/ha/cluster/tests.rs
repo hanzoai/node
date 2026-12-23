@@ -165,10 +165,10 @@ async fn a_claim_is_on_disk_before_any_append_carries_it() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n2").await;
     let t = b.next_term(10);
-    assert_eq!(b.claim_term(t).await.unwrap(), t);
+    assert_eq!(b.claim_term(t, crate::ha::latency::Claim::Elected).await.unwrap(), t);
     assert_eq!(promised(dir.path()), (t, "n2".to_string()));
     assert!(
-        matches!(b.claim_term(t).await, Err(BackendError::NoLeader)),
+        matches!(b.claim_term(t, crate::ha::latency::Claim::Elected).await, Err(BackendError::NoLeader)),
         "a term already held cannot be claimed again"
     );
 
@@ -574,7 +574,7 @@ async fn a_record_from_a_later_term_than_its_frame_is_refused() {
     assert!(send(&b, frame_req("n1", 3, 0, 0, vec![ok])).await.ok);
     let b = restart(b, dir.path(), "n2").await;
     assert_eq!(b.status().term, 3);
-    let claim = b.claim_term(b.next_term(3)).await;
+    let claim = b.claim_term(b.next_term(3), crate::ha::latency::Claim::Elected).await;
     assert!(claim.is_ok(), "{claim:?}");
     StorageBackend::stop(&b).await;
 }
@@ -628,7 +628,7 @@ async fn a_term_past_the_ceiling_in_an_old_log_is_not_carried_into_the_member() 
     let b = open_node(dir.path(), "n0").await;
     assert_eq!(b.status().term, 4, "the member started at a term nobody held");
     let t = b.next_term(b.status().term);
-    assert_eq!(b.claim_term(t).await.unwrap(), t);
+    assert_eq!(b.claim_term(t, crate::ha::latency::Claim::Elected).await.unwrap(), t);
     StorageBackend::stop(&b).await;
 }
 
@@ -640,7 +640,7 @@ async fn the_next_term_never_overflows() {
         let t = b.next_term(seen);
         assert!(t > MAX_TERM, "{seen} -> {t}");
         assert!(
-            b.claim_term(t).await.is_err(),
+            b.claim_term(t, crate::ha::latency::Claim::Elected).await.is_err(),
             "a term past the ceiling was claimed"
         );
     }
