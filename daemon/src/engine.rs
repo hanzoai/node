@@ -149,6 +149,68 @@ struct LocalMetrics {
     cached_tokens: AtomicU64,
 }
 
+fn is_zen7_model_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.contains("zen7") || lower.contains("zen-7")
+}
+
+fn model_id_basename(s: &str) -> &str {
+    let trimmed = s.trim().trim_end_matches(['/', '\\']);
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(trimmed)
+}
+
+fn model_id_stem(s: &str) -> &str {
+    let base = model_id_basename(s);
+    for ext in [".gguf", ".safetensors", ".onnx", ".bin", ".pth", ".pt"] {
+        if let Some(split) = base.len().checked_sub(ext.len()) {
+            if split > 0
+                && base.is_char_boundary(split)
+                && base[split..].eq_ignore_ascii_case(ext)
+            {
+                return &base[..split];
+            }
+        }
+    }
+    base
+}
+
+/// Match a requested model hint against the list of models currently served by a running
+/// `hanzo-engine` instance (exact, case-insensitive, basename, or model-file stem match).
+fn served_model_matches_hint(served: &[String], hint: &str) -> Option<String> {
+    let hint = hint.trim();
+    if hint.is_empty() || served.is_empty() {
+        return None;
+    }
+    if let Some(m) = served.iter().find(|s| s.as_str() == hint) {
+        return Some(m.clone());
+    }
+    if let Some(m) = served.iter().find(|s| s.eq_ignore_ascii_case(hint)) {
+        return Some(m.clone());
+    }
+    let hint_base = model_id_basename(hint);
+    if !hint_base.is_empty() {
+        if let Some(m) = served.iter().find(|s| {
+            let base = model_id_basename(s);
+            !base.is_empty() && base.eq_ignore_ascii_case(hint_base)
+        }) {
+            return Some(m.clone());
+        }
+    }
+    let hint_stem = model_id_stem(hint);
+    if !hint_stem.is_empty() {
+        if let Some(m) = served.iter().find(|s| {
+            let stem = model_id_stem(s);
+            !stem.is_empty() && stem.eq_ignore_ascii_case(hint_stem)
+        }) {
+            return Some(m.clone());
+        }
+    }
+    None
+}
+
 /// What `hanzo-engine` is asked to launch.
 #[derive(Clone, Debug)]
 pub enum ModelLaunchSpec {
@@ -207,12 +269,15 @@ impl ModelLaunchSpec {
         let prefix_cache_n = ecfg
             .get("prefix_cache_n")
             .and_then(|v| v.as_u64())
-            .unwrap_or(8);
+            .unwrap_or(16);
         let ctx_len = ecfg
             .get("context_len")
             .and_then(|v| v.as_u64())
             .unwrap_or(131072);
-        let lsa = ecfg.get("lsa").and_then(|v| v.as_bool()).unwrap_or(false);
+        let lsa = ecfg
+            .get("lsa")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| is_zen7_model_id(self.id()));
         let paged_attn = ecfg
             .get("paged_attn")
             .and_then(|v| v.as_bool())
@@ -777,6 +842,30 @@ impl Engine {
         let _lease = self.lease("load", "operator").await;
         // An explicit operator start is the one thing that lifts a maintenance pause.
         self.maintenance_paused.store(false, Ordering::Release);
+        if let Some(hint) = model_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(port) = self.refresh_liveness().await {
+                let live_handle = self.is_running_embedded() || self.child.lock().await.is_some();
+                if live_handle {
+                    let mut served = self.served_models.lock().unwrap().clone();
+                    for id in self.embedded_models.lock().unwrap().iter() {
+                        if !served.iter().any(|s| s == id) {
+                            served.push(id.clone());
+                        }
+                    }
+                    if let Some(matched) = served_model_matches_hint(&served, hint) {
+                        *self.active_model.lock().unwrap() = Some(matched.clone());
+                        *self.last_used.lock().unwrap() = Instant::now();
+                        self.logs.push(
+                            "INFO",
+                            format!(
+                                "instant zero-restart switch to `{matched}` inside running hanzo-engine on port {port}"
+                            ),
+                        );
+                        return Ok(port);
+                    }
+                }
+            }
+        }
         let _shut = self.drain_default().await?;
         self.start_model_locked(model_hint, None, None, Self::start_timeout())
             .await
@@ -994,6 +1083,49 @@ impl Engine {
                 ),
             );
             cmd.env("HANZO_OPT_PROFILE", &active_profile);
+        }
+        #[cfg(unix)]
+        {
+            // Raise RLIMIT_NOFILE up to 65536 (capped at rl.rlim_max) so sharded safetensors mmap +
+            // 4-worker MADV_WILLNEED prefetch never hits macOS's 256 fd limit under LaunchAgent/GUI.
+            // SAFETY: async-signal-safe syscalls only (`getrlimit`, `setrlimit`).
+            unsafe {
+                cmd.pre_exec(|| {
+                    let mut rl = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+                        let target: libc::rlim_t = 65536;
+                        let desired = if rl.rlim_max == libc::RLIM_INFINITY {
+                            target
+                        } else {
+                            target.min(rl.rlim_max)
+                        };
+                        if rl.rlim_cur < desired {
+                            let updated = libc::rlimit {
+                                rlim_cur: desired,
+                                rlim_max: rl.rlim_max,
+                            };
+                            if libc::setrlimit(libc::RLIMIT_NOFILE, &updated) != 0 {
+                                let fallback = if rl.rlim_max == libc::RLIM_INFINITY {
+                                    10240
+                                } else {
+                                    (10240 as libc::rlim_t).min(rl.rlim_max)
+                                };
+                                if rl.rlim_cur < fallback {
+                                    let fb = libc::rlimit {
+                                        rlim_cur: fallback,
+                                        rlim_max: rl.rlim_max,
+                                    };
+                                    let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &fb);
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+            }
         }
         let mut child = cmd
             .stdin(Stdio::null())
@@ -5326,5 +5458,158 @@ http.server.HTTPServer((host, port), H).serve_forever()
             let out: Value = serde_json::from_slice(&eng.normalize_body_for_active(body)).unwrap();
             assert_eq!(out["model"], "zen7", "alias {alias} should map to served zen7");
         }
+    }
+
+    #[test]
+    fn served_model_matches_hint_handles_exact_case_and_paths() {
+        let served = vec![
+            "zen7".to_string(),
+            "Zen7-Coder-35B-A3B-mlx-4bit".to_string(),
+            "/Users/a/.hanzo/models/Zen7-Cyber-35B-A3B-mlx-4bit".to_string(),
+            "/data/models/Zen7-Mini-35B-A3B-PQ2_0.gguf".to_string(),
+        ];
+
+        // Exact match
+        assert_eq!(
+            served_model_matches_hint(&served, "zen7").as_deref(),
+            Some("zen7")
+        );
+        assert_eq!(
+            served_model_matches_hint(&served, "Zen7-Coder-35B-A3B-mlx-4bit").as_deref(),
+            Some("Zen7-Coder-35B-A3B-mlx-4bit")
+        );
+
+        // Case-insensitive match
+        assert_eq!(
+            served_model_matches_hint(&served, "ZEN7-CODER-35B-A3B-MLX-4BIT").as_deref(),
+            Some("Zen7-Coder-35B-A3B-mlx-4bit")
+        );
+
+        // Path-to-basename match (hint is full path, served is basename)
+        assert_eq!(
+            served_model_matches_hint(
+                &served,
+                "/Users/a/.hanzo/models/Zen7-Coder-35B-A3B-mlx-4bit"
+            )
+            .as_deref(),
+            Some("Zen7-Coder-35B-A3B-mlx-4bit")
+        );
+        assert_eq!(
+            served_model_matches_hint(
+                &served,
+                "/Users/a/.hanzo/models/Zen7-Coder-35B-A3B-mlx-4bit/"
+            )
+            .as_deref(),
+            Some("Zen7-Coder-35B-A3B-mlx-4bit")
+        );
+
+        // Basename-to-path match (served is full path, hint is basename)
+        assert_eq!(
+            served_model_matches_hint(&served, "Zen7-Cyber-35B-A3B-mlx-4bit").as_deref(),
+            Some("/Users/a/.hanzo/models/Zen7-Cyber-35B-A3B-mlx-4bit")
+        );
+
+        // Path-stem match (.gguf stripped)
+        assert_eq!(
+            served_model_matches_hint(&served, "Zen7-Mini-35B-A3B-PQ2_0").as_deref(),
+            Some("/data/models/Zen7-Mini-35B-A3B-PQ2_0.gguf")
+        );
+
+        // Mismatches & empty inputs
+        assert_eq!(served_model_matches_hint(&served, "zen7-unknown"), None);
+        assert_eq!(served_model_matches_hint(&served, ""), None);
+        assert_eq!(served_model_matches_hint(&served, "   "), None);
+        assert_eq!(served_model_matches_hint(&[], "zen7"), None);
+    }
+
+    #[test]
+    fn zen7_launch_spec_args_defaults_and_overrides() {
+        let ecfg = json!({});
+
+        // Zen 7 catalog model: --lsa on by default, --prefix-cache-n 16, --no-advertise
+        let zen7 = catalog::find("zen7").expect("zen7 in catalog");
+        let zen7_args = ModelLaunchSpec::Catalog(zen7).args("127.0.0.1", 36900, &ecfg);
+        assert!(zen7_args.iter().any(|a| a == "--lsa"));
+        assert!(zen7_args.iter().any(|a| a == "--no-advertise"));
+        let pc_pos = zen7_args
+            .iter()
+            .position(|a| a == "--prefix-cache-n")
+            .expect("--prefix-cache-n present");
+        assert_eq!(zen7_args[pc_pos + 1], "16");
+
+        // Local Zen-7 hyphenated model also gets --lsa by default
+        assert!(is_zen7_model_id("Zen7-Coder-35B-A3B-mlx-4bit"));
+        assert!(is_zen7_model_id("zen-7-coder"));
+        assert!(!is_zen7_model_id("zen-eco-3b-agent"));
+
+        // Explicit lsa: false override disables --lsa even for Zen 7
+        let lsa_off = json!({ "lsa": false, "prefix_cache_n": 32 });
+        let overridden_args = ModelLaunchSpec::Catalog(zen7).args("127.0.0.1", 36900, &lsa_off);
+        assert!(!overridden_args.iter().any(|a| a == "--lsa"));
+        let pc_pos = overridden_args
+            .iter()
+            .position(|a| a == "--prefix-cache-n")
+            .expect("--prefix-cache-n present");
+        assert_eq!(overridden_args[pc_pos + 1], "32");
+
+        // Non-Zen 7 model keeps --lsa off by default, still gets --prefix-cache-n 16
+        let eco = catalog::find("zen-eco-3b-agent").expect("zen-eco-3b-agent in catalog");
+        let eco_args = ModelLaunchSpec::Catalog(eco).args("127.0.0.1", 36900, &ecfg);
+        assert!(!eco_args.iter().any(|a| a == "--lsa"));
+        assert!(eco_args.iter().any(|a| a == "--no-advertise"));
+        let pc_pos = eco_args
+            .iter()
+            .position(|a| a == "--prefix-cache-n")
+            .expect("--prefix-cache-n present");
+        assert_eq!(eco_args[pc_pos + 1], "16");
+    }
+
+    #[tokio::test]
+    async fn start_model_instant_zero_restart_switches_within_running_engine() {
+        let eng = Engine::new(Arc::new(Pins::of("{}", "{}")));
+        let child = proc::bg_tokio_cmd("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id().expect("child pid");
+        *eng.child.lock().await = Some(child);
+        *eng.child_pid.lock().unwrap() = Some(pid);
+        *eng.port.lock().unwrap() = Some(36996);
+        *eng.active_model.lock().unwrap() = Some("zen7".into());
+        *eng.served_models.lock().unwrap() = vec![
+            "zen7".into(),
+            "Zen7-Coder-35B-A3B-mlx-4bit".into(),
+        ];
+        eng.maintenance_paused.store(true, Ordering::Release);
+        let gen_before = eng.generation();
+
+        let t0 = Instant::now();
+        let port = eng
+            .start_model(Some("/Users/a/.hanzo/models/Zen7-Coder-35B-A3B-mlx-4bit"))
+            .await
+            .expect("instant switch succeeds");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(port, 36996);
+        assert_eq!(eng.generation(), gen_before, "engine must not restart");
+        assert_eq!(*eng.child_pid.lock().unwrap(), Some(pid));
+        assert_eq!(
+            eng.active_model_id().as_deref(),
+            Some("Zen7-Coder-35B-A3B-mlx-4bit")
+        );
+        assert!(!eng.is_maintenance_paused());
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "hot switch took {elapsed:?}"
+        );
+        let (lines, _) = eng.logs.tail(10);
+        assert!(
+            lines.iter().any(|l| l.contains(
+                "instant zero-restart switch to `Zen7-Coder-35B-A3B-mlx-4bit` inside running hanzo-engine on port 36996"
+            )),
+            "expected hot-switch log line, got: {lines:?}"
+        );
+
+        eng.unload().await;
     }
 }

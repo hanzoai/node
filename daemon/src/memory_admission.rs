@@ -356,9 +356,25 @@ fn live_pid_rss_bytes(pid: u32) -> usize {
     #[cfg(target_os = "macos")]
     {
         let Ok(pid) = libc::pid_t::try_from(pid) else { return 0 };
-        if pid == 0 {
+        if pid <= 0 {
             return 0;
         }
+        // Query XNU's exact `ri_phys_footprint` (physical RAM + wired Metal GPU allocations) via
+        // `proc_pid_rusage` so already-materialized weights in this or peer processes are never
+        // double-subtracted from `vm_stat` available pages.
+        let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                pid as libc::c_int,
+                libc::RUSAGE_INFO_V4,
+                (&mut ri as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+            )
+        };
+        if rc == 0 {
+            let bytes = ri.ri_phys_footprint.max(ri.ri_resident_size);
+            return usize::try_from(bytes).unwrap_or(0);
+        }
+        // Fallback to `proc_pidinfo(PROC_PIDTASKINFO)` if `proc_pid_rusage` fails (e.g. EPERM).
         let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
         let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
         // SAFETY: libproc fills an aligned proc_taskinfo. Only use a complete
@@ -715,6 +731,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn live_pid_rss_bytes_reports_nonzero_for_current_process() {
+        assert!(
+            live_pid_rss_bytes(std::process::id()) > 0,
+            "live_pid_rss_bytes(self) must be > 0 so resident model weights are never double-subtracted"
+        );
+        assert_eq!(live_pid_rss_bytes(0), 0);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
