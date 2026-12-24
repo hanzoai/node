@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const ZAP_HEADER_SIZE: usize = 20;
 pub const ZAP_VERSION: u8 = 1;
-pub const MAX_FRAME_SIZE: usize = 512 * 1024 * 1024; // 512 MiB
+pub const MAX_FRAME_SIZE: usize = 1024 * 1024 * 1024; // 1 GiB
 pub const ZAP_MAGIC: [u8; 4] = *b"ZAP1";
 
 // Persistent WAL / replication record types.

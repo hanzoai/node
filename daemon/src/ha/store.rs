@@ -1184,14 +1184,38 @@ impl MvccStore {
         floor_arcs: Vec<Arc<Entry>>,
         log_arcs: Vec<Arc<Entry>>,
     ) -> SnapshotData {
-        let floor_entries = floor_arcs
-            .iter()
-            .map(|e| e.to_wal_record_with(&self.wal))
-            .collect();
-        let log_entries = log_arcs
-            .iter()
-            .map(|e| e.to_wal_record_with(&self.wal))
-            .collect();
+        let any_offloaded = floor_arcs.iter().any(|e| e.value_on_disk)
+            || log_arcs.iter().any(|e| e.value_on_disk);
+        let floor_vals = if any_offloaded {
+            self.wal.read_all_floor_values().unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
+        let to_rec = |e: &Arc<Entry>| {
+            if e.value_on_disk {
+                let value = floor_vals
+                    .get(&e.key)
+                    .cloned()
+                    .unwrap_or_else(|| e.resolve_value(&self.wal));
+                WalRecord {
+                    rec_type: MSG_LOG_ENTRY,
+                    term: e.term,
+                    revision: e.revision,
+                    create_revision: e.create_revision,
+                    version: e.version,
+                    lease: e.lease,
+                    created: e.created,
+                    deleted: e.deleted,
+                    key: e.key.clone(),
+                    value,
+                    compact_revision: 0,
+                }
+            } else {
+                e.to_wal_record()
+            }
+        };
+        let floor_entries = floor_arcs.iter().map(to_rec).collect();
+        let log_entries = log_arcs.iter().map(to_rec).collect();
         SnapshotData {
             term,
             compact_revision: compact_rev,
@@ -1344,23 +1368,28 @@ impl MvccStore {
         revision: i64,
         keys_only: bool,
     ) -> Result<(i64, Option<KeyValue>), BackendError> {
-        let inner = self.inner.read().unwrap();
-        let rev = self.current_revision.load(Ordering::Acquire);
-        let compact_rev = self.compact_revision.load(Ordering::Acquire);
-        if revision > 0 {
-            if revision > rev {
-                return Err(BackendError::FutureRev);
+        let (rev, entry) = {
+            let inner = self.inner.read().unwrap();
+            let rev = self.current_revision.load(Ordering::Acquire);
+            let compact_rev = self.compact_revision.load(Ordering::Acquire);
+            if revision > 0 {
+                if revision > rev {
+                    return Err(BackendError::FutureRev);
+                }
+                if revision < compact_rev {
+                    return Err(BackendError::Compacted { compact_rev });
+                }
             }
-            if revision < compact_rev {
-                return Err(BackendError::Compacted { compact_rev });
+            let entry = if revision > 0 {
+                at_revision_in(&inner, key, revision)
+            } else {
+                latest_in(&inner, key)
             }
-        }
-        let entry = if revision > 0 {
-            at_revision_in(&inner, key, revision)
-        } else {
-            latest_in(&inner, key)
+            .filter(|e| !e.deleted)
+            .cloned();
+            (rev, entry)
         };
-        let kv = entry.filter(|e| !e.deleted).map(|e| e.to_key_value_with(&self.wal, keys_only));
+        let kv = entry.map(|e| e.to_key_value_with(&self.wal, keys_only));
         Ok((rev, kv))
     }
 
@@ -1372,41 +1401,81 @@ impl MvccStore {
         revision: i64,
         keys_only: bool,
     ) -> Result<(i64, Vec<KeyValue>), BackendError> {
-        let inner = self.inner.read().unwrap();
-        let rev = self.current_revision.load(Ordering::Acquire);
-        let compact_rev = self.compact_revision.load(Ordering::Acquire);
-        if revision > 0 {
-            if revision > rev {
-                return Err(BackendError::FutureRev);
-            }
-            if revision < compact_rev {
-                return Err(BackendError::Compacted { compact_rev });
-            }
-        }
-
-        let mut kvs = Vec::new();
-        let range = inner.keys.range::<str, _>((std::ops::Bound::Included(key), std::ops::Bound::Unbounded));
-        for (k, hist) in range {
-            if k.is_empty() {
-                continue;
-            }
-            if !key_in_range(k, key, end) {
-                break;
-            }
-            let e = if revision > 0 {
-                at_revision_hist(hist, revision)
-            } else {
-                hist.last()
-            };
-            if let Some(e) = e {
-                if !e.deleted {
-                    kvs.push(e.to_key_value_with(&self.wal, keys_only));
+        let (rev, entries) = {
+            let inner = self.inner.read().unwrap();
+            let rev = self.current_revision.load(Ordering::Acquire);
+            let compact_rev = self.compact_revision.load(Ordering::Acquire);
+            if revision > 0 {
+                if revision > rev {
+                    return Err(BackendError::FutureRev);
+                }
+                if revision < compact_rev {
+                    return Err(BackendError::Compacted { compact_rev });
                 }
             }
-            if limit > 0 && kvs.len() as i64 >= limit {
-                break;
+
+            let mut entries = Vec::new();
+            let range = inner.keys.range::<str, _>((std::ops::Bound::Included(key), std::ops::Bound::Unbounded));
+            for (k, hist) in range {
+                if k.is_empty() {
+                    continue;
+                }
+                if !key_in_range(k, key, end) {
+                    break;
+                }
+                let e = if revision > 0 {
+                    at_revision_hist(hist, revision)
+                } else {
+                    hist.last()
+                };
+                if let Some(e) = e {
+                    if !e.deleted {
+                        entries.push(Arc::clone(e));
+                    }
+                }
+                if limit > 0 && entries.len() as i64 >= limit {
+                    break;
+                }
             }
+            (rev, entries)
+        };
+
+        if keys_only {
+            let kvs = entries
+                .iter()
+                .map(|e| e.to_key_value_with(&self.wal, true))
+                .collect();
+            return Ok((rev, kvs));
         }
+
+        let offloaded_count = entries.iter().filter(|e| e.value_on_disk).count();
+        let floor_vals = if offloaded_count >= 4 {
+            self.wal.read_floor_range(key, end).unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        let kvs = entries
+            .iter()
+            .map(|e| {
+                if e.value_on_disk {
+                    let value = floor_vals
+                        .get(&e.key)
+                        .and_then(|v| v.clone())
+                        .unwrap_or_else(|| e.resolve_value(&self.wal).unwrap_or_default());
+                    KeyValue {
+                        key: e.key.clone(),
+                        value,
+                        create_revision: e.create_revision,
+                        mod_revision: e.revision,
+                        version: e.version,
+                        lease: e.lease,
+                    }
+                } else {
+                    e.to_key_value_with(&self.wal, false)
+                }
+            })
+            .collect();
         Ok((rev, kvs))
     }
 
@@ -1416,29 +1485,60 @@ impl MvccStore {
     }
 
     pub fn after(&self, revision: i64) -> Result<(EventBatch, i64), (EventBatch, i64, BackendError)> {
-        let inner = self.inner.read().unwrap();
-        let cur_rev = self.current_revision.load(Ordering::Acquire);
-        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        let (cur_rev, compact_rev, pairs) = {
+            let inner = self.inner.read().unwrap();
+            let cur_rev = self.current_revision.load(Ordering::Acquire);
+            let compact_rev = self.compact_revision.load(Ordering::Acquire);
+            if revision > cur_rev {
+                return Ok((
+                    EventBatch {
+                        events: Vec::new(),
+                        current_rev: cur_rev,
+                    },
+                    compact_rev,
+                ));
+            }
+            if revision < compact_rev - 1 {
+                return Err((
+                    EventBatch {
+                        events: Vec::new(),
+                        current_rev: cur_rev,
+                    },
+                    compact_rev,
+                    BackendError::Compacted { compact_rev },
+                ));
+            }
+            let idx = match log_index_after(revision, compact_rev) {
+                Ok(i) => i,
+                Err(e) => {
+                    return Err((
+                        EventBatch {
+                            events: Vec::new(),
+                            current_rev: cur_rev,
+                        },
+                        compact_rev,
+                        e,
+                    ));
+                }
+            };
+            let pairs: Vec<(Arc<Entry>, Option<Arc<Entry>>)> = inner
+                .log
+                .iter()
+                .skip(idx)
+                .map(|e| (Arc::clone(e), e.prev.as_ref().and_then(|w| w.upgrade())))
+                .collect();
+            (cur_rev, compact_rev, pairs)
+        };
         let mut batch = EventBatch {
-            events: Vec::new(),
+            events: Vec::with_capacity(pairs.len()),
             current_rev: cur_rev,
         };
-        if revision > cur_rev {
-            return Ok((batch, compact_rev));
-        }
-        if revision < compact_rev - 1 {
-            return Err((batch, compact_rev, BackendError::Compacted { compact_rev }));
-        }
-        let idx = match log_index_after(revision, compact_rev) {
-            Ok(i) => i,
-            Err(e) => return Err((batch, compact_rev, e)),
-        };
-        for e in inner.log.iter().skip(idx) {
+        for (e, prev) in pairs {
             batch.events.push(Event {
                 create: e.created,
                 delete: e.deleted,
                 kv: e.to_key_value_with(&self.wal, false),
-                prev_kv: e.prev.as_ref().and_then(|w| w.upgrade()).map(|p| p.to_key_value_with(&self.wal, false)),
+                prev_kv: prev.map(|p| p.to_key_value_with(&self.wal, false)),
             });
             batch.current_rev = e.revision;
         }

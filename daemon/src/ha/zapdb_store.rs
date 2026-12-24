@@ -541,6 +541,54 @@ impl ZapdbWal {
         }
     }
 
+    /// Sequential full scan of `zapdb.floor`, returning `key -> Option<Vec<u8>>`
+    /// in one pass so snapshot hydration reads every SSTable block once instead
+    /// of O(N) point-lookup block-cache thrashing.
+    pub fn read_all_floor_values(&self) -> io::Result<std::collections::HashMap<String, Option<Vec<u8>>>> {
+        let guard = self.inner.read().unwrap();
+        let inner = guard
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
+        let mut out = std::collections::HashMap::new();
+        for item in inner.floor.iter() {
+            let val = item.value().map_err(zapdb_err)?;
+            let rec = decode_entry_bytes(val.as_ref())?;
+            out.insert(rec.key, rec.value);
+        }
+        Ok(out)
+    }
+
+    /// Sequential range scan of `zapdb.floor` for `[start, end)` (or `[start, ..)`
+    /// when `end` is empty), avoiding O(N) point lookups on large `list()` queries.
+    pub fn read_floor_range(
+        &self,
+        start: &str,
+        end: &str,
+    ) -> io::Result<std::collections::HashMap<String, Option<Vec<u8>>>> {
+        use std::ops::Bound;
+        let guard = self.inner.read().unwrap();
+        let inner = guard
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
+        let mut out = std::collections::HashMap::new();
+        let start_b = if start.is_empty() {
+            Bound::Unbounded
+        } else {
+            Bound::Included(start.as_bytes())
+        };
+        let end_b = if end.is_empty() {
+            Bound::Unbounded
+        } else {
+            Bound::Excluded(end.as_bytes())
+        };
+        for item in inner.floor.range::<&[u8], _>((start_b, end_b)) {
+            let val = item.value().map_err(zapdb_err)?;
+            let rec = decode_entry_bytes(val.as_ref())?;
+            out.insert(rec.key, rec.value);
+        }
+        Ok(out)
+    }
+
     pub fn replay(&self) -> io::Result<(SnapshotData, ReplayStats)> {
         let (snap, stats, _) = self.replay_inner(0)?;
         Ok((snap, stats))
