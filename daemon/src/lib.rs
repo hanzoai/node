@@ -26,6 +26,7 @@ pub mod evo_chain;
 pub mod evo_mining;
 mod gen_runner;
 mod ha;
+pub mod hip0310_economics;
 mod http;
 mod inventory;
 mod ledger;

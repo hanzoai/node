@@ -22,6 +22,11 @@ use crate::evo_mining::{
     DEFAULT_MAX_L2_NORM, DEFAULT_MIN_COSINE_TRUST_BPS, EVO_EXPERT_DIFFS_ALLOWED,
     EVO_SUBSPACE_HIERARCHY, EVO_SUBSPACE_TENSOR_COUNT, MAX_ORTHO_LEAK_PPM,
 };
+use crate::hip0310_economics::{
+    DeclaredWindow, MarketRateSchedule, ResourceCommitConfig, RewardMode,
+    DEFAULT_OSS_PROJECTS, FALSIFICATION_TO_DISCOVERY_RATIO, GPU_THROUGHPUT_MULT_MAX,
+    GPU_THROUGHPUT_MULT_MIN, MICRO_UNITS_PER_AI, ORACLE_MAX_EPOCH_DELTA_FRAC, PROTOCOL_ID,
+};
 use crate::paths;
 use crate::si_at_home::{
     validate_wallet_address, GpuBackend, GuardAction, HardwareClass, HardwareProbe, ModelTier,
@@ -99,6 +104,8 @@ Options:
   --status                       Print auto-tuned profile, settlement metadata, and exit 0
   --evo-status                   Print 3-tier uniform subspace & EvoEpochRegistry status and exit 0
   --chain-status                 Print verified Mainnet 36963 contract pins & ABI selectors and exit 0
+  --market-rates                 Print HIP-0310/ZIP-0095 7-resource fair market-rate schedule and exit 0
+  --free-plan                    Print HIP-0310/ZIP-0095 3-axis opt-in Free Plan constitution and exit 0
   --bind-calldata <0x...>        Print verified PouiSettlement.bindNodeWallet(nodeId,wallet) hex
                                  calldata + target address for Pure-PQ 0x50 / Safe execution and exit 0
   --print-qr                     Print hanzo://si-at-home/bind?... pairing URI and exit 0
@@ -169,6 +176,8 @@ pub enum SiAtHomeMode {
     Status,
     EvoStatus,
     ChainStatus,
+    MarketRates,
+    FreePlan,
     BindCalldata,
     PrintQr,
     Help,
@@ -237,6 +246,8 @@ struct RawCliOverrides {
     status: bool,
     evo_status: bool,
     chain_status: bool,
+    market_rates: bool,
+    free_plan: bool,
     print_qr: bool,
     config_path: Option<PathBuf>,
     data_dir: Option<PathBuf>,
@@ -300,6 +311,14 @@ pub fn run(args: &[String]) -> i32 {
                 1
             }
         },
+        SiAtHomeMode::MarketRates => {
+            println!("{}", format_market_rates(&cfg));
+            0
+        }
+        SiAtHomeMode::FreePlan => {
+            println!("{}", format_free_plan(&cfg));
+            0
+        }
         SiAtHomeMode::BindCalldata => match init_service(&cfg) {
             Ok((_svc, node_id)) => {
                 let wallet_hex = cfg.bind_calldata_wallet.as_deref().unwrap_or("");
@@ -418,6 +437,14 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
                 reject_inline(flag)?;
                 cli.chain_status = true;
             }
+            "--market-rates" => {
+                reject_inline(flag)?;
+                cli.market_rates = true;
+            }
+            "--free-plan" => {
+                reject_inline(flag)?;
+                cli.free_plan = true;
+            }
             "--print-qr" => {
                 reject_inline(flag)?;
                 cli.print_qr = true;
@@ -524,11 +551,13 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
     let mode_count = u8::from(cli.status)
         + u8::from(cli.evo_status)
         + u8::from(cli.chain_status)
+        + u8::from(cli.market_rates)
+        + u8::from(cli.free_plan)
         + u8::from(cli.print_qr)
         + u8::from(cli.bind_calldata_wallet.is_some());
     if mode_count > 1 {
         return Err(
-            "--status, --evo-status, --chain-status, --bind-calldata, and --print-qr are mutually exclusive"
+            "--status, --evo-status, --chain-status, --market-rates, --free-plan, --bind-calldata, and --print-qr are mutually exclusive"
                 .to_string(),
         );
     }
@@ -618,6 +647,10 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
         SiAtHomeMode::EvoStatus
     } else if cli.chain_status {
         SiAtHomeMode::ChainStatus
+    } else if cli.market_rates {
+        SiAtHomeMode::MarketRates
+    } else if cli.free_plan {
+        SiAtHomeMode::FreePlan
     } else if cli.bind_calldata_wallet.is_some() {
         SiAtHomeMode::BindCalldata
     } else if cli.print_qr {
@@ -1073,6 +1106,85 @@ pub fn format_chain_status(cfg: &SiAtHomeCliConfig, node_id: &str) -> String {
          active_epoch_calldata:   0x{active_epoch_call}",
         cfg.settlement_contract,
         cfg.evo_registry,
+    )
+}
+
+/// Format the canonical HIP-0310 / ZIP-0095 7-resource fair market-rate oracle schedule.
+pub fn format_market_rates(cfg: &SiAtHomeCliConfig) -> String {
+    let sched = MarketRateSchedule::default();
+    let clamp_pct = (ORACLE_MAX_EPOCH_DELTA_FRAC * 100.0).round() as u32;
+    format!(
+        "SI @ Home 7-Resource Fair Market-Rate Schedule ({PROTOCOL_ID})\n\
+         schema_version:           {}\n\
+         chain_id:                 {POUI_SETTLEMENT_MAINNET_CHAIN_ID}\n\
+         settlement_contract:      {}\n\
+         gpu_usd_per_vram_gb_hr:   {:.4} (ref {:.1} tok/s, throughput clamp [{:.2}, {:.2}])\n\
+         cpu_usd_per_core_hr:      {:.4}\n\
+         npu_usd_per_device_hr:    {:.4}\n\
+         ram_usd_per_gb_hr:        {:.4}\n\
+         storage_usd_per_gb_day:   {:.4} (BLAKE3 Merkle proofs)\n\
+         disk_io_usd_per_tb:       {:.4}\n\
+         bandwidth_usd_per_gb:     {:.4} (capped by max_upload_mbps * active_hours * 3600 / 8000)\n\
+         oracle_epoch_delta_clamp: +/-{clamp_pct}%\n\
+         falsification_ratio:      {:.1} (exact 1:1 discovery/falsification parity)\n\
+         poui_fail_closed:         w_PoUI=0 when unverified or idle (active_hours=0 && storage_gb=0)\n\
+         ai_micro_units_per_ai:    {MICRO_UNITS_PER_AI} (daily AI -> Auto-Stake -> SI, zero dust loss)",
+        sched.schema_version,
+        cfg.settlement_contract,
+        sched.gpu_usd_per_vram_gb_hr,
+        sched.gpu_ref_tok_s,
+        GPU_THROUGHPUT_MULT_MIN,
+        GPU_THROUGHPUT_MULT_MAX,
+        sched.cpu_usd_per_core_hr,
+        sched.npu_usd_per_device_hr,
+        sched.ram_usd_per_gb_hr,
+        sched.storage_usd_per_gb_day,
+        sched.disk_io_usd_per_tb,
+        sched.bandwidth_usd_per_gb,
+        FALSIFICATION_TO_DISCOVERY_RATIO,
+    )
+}
+
+/// Format the canonical HIP-0310 / ZIP-0095 3-axis opt-in Free Plan Constitution status.
+pub fn format_free_plan(cfg: &SiAtHomeCliConfig) -> String {
+    let default_mode = RewardMode::default();
+    let commit = ResourceCommitConfig::default();
+    let overnight = DeclaredWindow::default_overnight(0);
+    let oss_list = DEFAULT_OSS_PROJECTS.join(",");
+    format!(
+        "SI @ Home 3-Axis Opt-In Free Plan Constitution ({PROTOCOL_ID})\n\
+         default_reward_mode:      {} (explicit opt-in only, wallet_required={})\n\
+         axis_1_higher_limits:     {} (wallet_required={}, anon-<16-hex>, zero mining, local PII/DP)\n\
+         axis_2_free_credits:      {} (wallet_required={}, capped idle compute + OSS storage pinning)\n\
+         axis_3_mine_ai_si:        {} | {} (wallet_required={}, Hanzo L1 {POUI_SETTLEMENT_MAINNET_CHAIN_ID})\n\
+         default_oss_projects:     {oss_list}\n\
+         default_resource_caps:    vram<={}%, compute<={}%, cpu<={}, ram<={:.1}GB, storage<={:.1}GB, upload<={:.1}Mbps, hours<={:.1}/day\n\
+         pause_on_battery:         {} (only_on_ac={}, pause_on_game={})\n\
+         default_overnight_window: 03:00-09:00 local ({}..{}, winddown={}m, follow-the-sun UTC)\n\
+         settlement_contract:      {}",
+        default_mode.as_str(),
+        default_mode.wallet_required(),
+        RewardMode::FreePlanHigherLimits.as_str(),
+        RewardMode::FreePlanHigherLimits.wallet_required(),
+        RewardMode::FreePlanCredits.as_str(),
+        RewardMode::FreePlanCredits.wallet_required(),
+        RewardMode::MineAiAndAutoStakeSi.as_str(),
+        RewardMode::SplitCreditsAndAi.as_str(),
+        RewardMode::MineAiAndAutoStakeSi.wallet_required(),
+        commit.max_gpu_vram_pct,
+        commit.max_gpu_compute_pct,
+        commit.max_cpu_cores,
+        commit.max_ram_gb,
+        commit.max_storage_gb,
+        commit.max_upload_mbps,
+        commit.max_hours_per_day,
+        commit.pause_on_battery,
+        cfg.only_on_ac,
+        cfg.pause_on_game_process,
+        overnight.start_local_min,
+        overnight.end_local_min,
+        overnight.winddown_mins,
+        cfg.settlement_contract,
     )
 }
 
@@ -1871,6 +1983,9 @@ mod tests {
         assert!(parse_args(&argv(&["--status", "--evo-status"])).is_err());
         assert!(parse_args(&argv(&["--evo-status", "--print-qr"])).is_err());
         assert!(parse_args(&argv(&["--chain-status", "--evo-status"])).is_err());
+        assert!(parse_args(&argv(&["--market-rates", "--free-plan"])).is_err());
+        assert!(parse_args(&argv(&["--status", "--market-rates"])).is_err());
+        assert!(parse_args(&argv(&["--status", "--free-plan"])).is_err());
         assert!(parse_args(&argv(&["--status", "--bind-calldata", VALID_EVM_WALLET])).is_err());
         assert!(parse_args(&argv(&["--data-dir"])).is_err());
     }
@@ -1944,6 +2059,35 @@ mod tests {
         assert!(chain_out.contains("0x6a9620c4"));
         assert!(chain_out.contains("0x3b9f9b4b"));
         assert!(chain_out.contains("0x049faa74"));
+    }
+
+    #[test]
+    fn market_rates_and_free_plan_flags_parse_and_format_hip0310_constitution() {
+        let rates_cfg = parse_args(&argv(&["--market-rates"]))
+            .expect("--market-rates must parse cleanly");
+        assert_eq!(rates_cfg.mode, SiAtHomeMode::MarketRates);
+        let rates_out = format_market_rates(&rates_cfg);
+        assert!(rates_out.contains("hanzo-open-ai-market-rates/v1"));
+        assert!(rates_out.contains("0.0250"));
+        assert!(rates_out.contains("0.0120"));
+        assert!(rates_out.contains("0.0800"));
+        assert!(rates_out.contains("0.0025"));
+        assert!(rates_out.contains("0.0008"));
+        assert!(rates_out.contains("0.0500"));
+        assert!(rates_out.contains("0.0150"));
+        assert!(rates_out.contains("+/-15%"));
+        assert!(rates_out.contains("1:1 discovery/falsification parity"));
+
+        let free_cfg = parse_args(&argv(&["--free-plan"]))
+            .expect("--free-plan must parse cleanly");
+        assert_eq!(free_cfg.mode, SiAtHomeMode::FreePlan);
+        let free_out = format_free_plan(&free_cfg);
+        assert!(free_out.contains("default_reward_mode:      off"));
+        assert!(free_out.contains("free_plan_higher_limits (wallet_required=false"));
+        assert!(free_out.contains("free_plan_credits (wallet_required=false"));
+        assert!(free_out.contains("mine_ai_and_auto_stake_si | split_credits_and_ai (wallet_required=true"));
+        assert!(free_out.contains("zenlm,zoo-labs,hanzo-oss"));
+        assert!(free_out.contains("03:00-09:00 local (180..540, winddown=15m"));
     }
 
     #[test]

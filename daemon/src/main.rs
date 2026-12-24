@@ -37,6 +37,8 @@ mod evo_chain;
 mod evo_mining;
 mod gen_runner;
 mod ha;
+#[allow(dead_code)]
+mod hip0310_economics;
 mod http;
 mod inventory;
 mod ledger;
