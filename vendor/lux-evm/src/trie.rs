@@ -211,6 +211,36 @@ impl<V: Value> Node<V> {
         name.get_or_init(|| Ref::of(&self.rlp()))
     }
 
+    fn for_each(&self, buf: &mut Vec<u8>, f: &mut impl FnMut(B256, &V)) {
+        match self {
+            Node::Leaf { path, value, .. } => {
+                let saved = buf.len();
+                buf.extend_from_slice(path);
+                let mut key = [0u8; 32];
+                for (i, pair) in buf.chunks_exact(2).enumerate() {
+                    key[i] = (pair[0] << 4) | pair[1];
+                }
+                f(B256::from(key), value);
+                buf.truncate(saved);
+            }
+            Node::Extension { path, child, .. } => {
+                let saved = buf.len();
+                buf.extend_from_slice(path);
+                child.for_each(buf, f);
+                buf.truncate(saved);
+            }
+            Node::Branch { children, .. } => {
+                for (nibble, child) in children.iter().enumerate() {
+                    if let Some(child) = child {
+                        buf.push(nibble as u8);
+                        child.for_each(buf, f);
+                        buf.pop();
+                    }
+                }
+            }
+        }
+    }
+
     fn rlp(&self) -> Vec<u8> {
         let mut body = Vec::with_capacity(532);
         match self {
@@ -324,6 +354,14 @@ impl<V: Value> Trie<V> {
         if let Some(root) = Node::remove(root, &nibbles(key)) {
             self.root = root;
             self.len -= 1;
+        }
+    }
+
+    /// Visit every `(key, value)` pair in the trie in lexicographic key order.
+    pub fn for_each(&self, mut f: impl FnMut(B256, &V)) {
+        if let Some(root) = &self.root {
+            let mut buf = Vec::with_capacity(64);
+            root.for_each(&mut buf, &mut f);
         }
     }
 

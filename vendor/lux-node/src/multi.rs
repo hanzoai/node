@@ -1225,8 +1225,10 @@ fn drive_slot(mut slot: Slot, running: &AtomicBool) -> Result<(), String> {
     }
 
     let mut met = Instant::now();
+    let mut last_ckpt = Instant::now();
     let mut why: Option<String> = None;
     let mut idle_sleep = Duration::from_millis(1);
+    const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30 * 60);
     let tip = slot.chain.get(&slot.chain.last_accepted()).map(|b| b.height()).unwrap_or(0);
     slot.metrics.height.store(tip, Ordering::Relaxed);
     slot.metrics.set_connected_peers(slot.host.mesh().members());
@@ -1251,11 +1253,20 @@ fn drive_slot(mut slot: Slot, running: &AtomicBool) -> Result<(), String> {
             break;
         }
         if step.quiet && step.events.is_empty() {
+            if last_ckpt.elapsed() >= CHECKPOINT_INTERVAL {
+                if let Err(e) = slot.chain.checkpoint() {
+                    eprintln!("[{}] periodic checkpoint failed: {e}", slot.key);
+                }
+                last_ckpt = Instant::now();
+            }
             std::thread::sleep(idle_sleep);
             idle_sleep = next_idle_sleep(idle_sleep, slot.window);
         } else {
             idle_sleep = Duration::from_millis(1);
         }
+    }
+    if let Err(e) = slot.chain.checkpoint() {
+        eprintln!("[{}] shutdown checkpoint failed: {e}", slot.key);
     }
     slot.host.mesh().close();
     match why {

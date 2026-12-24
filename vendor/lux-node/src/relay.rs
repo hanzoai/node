@@ -128,6 +128,10 @@ impl Vm for Relay {
         self.chain.health()
     }
 
+    fn checkpoint(&self) -> Result<(), Error> {
+        self.chain.checkpoint()
+    }
+
     /// Answer one call. A transaction the chain ADMITS is relayed; one it
     /// refuses goes nowhere, so a peer is never sent what this node would not
     /// take itself.

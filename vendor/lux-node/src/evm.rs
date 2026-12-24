@@ -27,9 +27,11 @@ mod ledger;
 mod pool;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::Path;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_consensus::{Block as RlpBlock, BlockBody, Header, Transaction as _};
 use alloy_primitives::{Address, Bloom, BloomInput, Bytes, Log, B256, U256};
@@ -41,6 +43,7 @@ use lux_evm::state::World;
 use revm::context::TxEnv;
 use revm::primitives::TxKind;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::vm::{Block, Error, Id, Vm};
 use ledger::{Files, Ledger, Span};
@@ -109,6 +112,112 @@ const RECOVER_SHARE: usize = 16;
 const BLOCK_MAX: usize = crate::mesh::BLOCK_MAX as usize;
 
 const _: () = assert!(UNDECIDED_MAX >= 2 * crate::mesh::BATCH_MAX as usize);
+
+/// The checkpoint file holding a verified state snapshot + block/tx index so
+/// restarts resume from the tip instead of replaying every historical block.
+const CHECKPOINT_FILE: &str = "checkpoint";
+const CHECKPOINT_TMP: &str = "checkpoint.tmp";
+const CHECKPOINT_MAGIC: &[u8; 8] = b"LUXCKPT1";
+const CHECKPOINT_MIN_DELTA: u64 = 256;
+const CHECKPOINT_MAX_LINKS: u64 = 100_000_000;
+const CHECKPOINT_MAX_TXS: u64 = 200_000_000;
+
+struct HashWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> HashWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, hasher: Sha256::new() }
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        let digest = self.hasher.finalize();
+        self.inner.write_all(&digest)?;
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> Write for HashWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct HashReader<R> {
+    inner: R,
+    hasher: Sha256,
+    remaining: u64,
+}
+
+impl<R: Read> HashReader<R> {
+    fn new(inner: R, payload_len: u64) -> Self {
+        Self { inner, hasher: Sha256::new(), remaining: payload_len }
+    }
+}
+
+impl<R: Read> Read for HashReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let max = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..max])?;
+        self.hasher.update(&buf[..n]);
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+fn read_u8(r: &mut impl Read) -> io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn read_u32(r: &mut impl Read) -> io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64(r: &mut impl Read) -> io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_id(r: &mut impl Read) -> io::Result<Id> {
+    let mut b = [0u8; 32];
+    r.read_exact(&mut b)?;
+    Ok(b)
+}
+
+fn read_span(r: &mut impl Read) -> io::Result<Option<Span>> {
+    match read_u8(r)? {
+        0 => Ok(None),
+        1 => Ok(Some(Span { at: read_u64(r)?, len: read_u32(r)? })),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid span tag")),
+    }
+}
+
+fn write_span(w: &mut impl Write, span: Option<Span>) -> io::Result<()> {
+    match span {
+        None => w.write_all(&[0]),
+        Some(s) => {
+            w.write_all(&[1])?;
+            w.write_all(&s.at.to_le_bytes())?;
+            w.write_all(&s.len.to_le_bytes())
+        }
+    }
+}
 
 /// The version this chain reports.
 ///
@@ -328,6 +437,8 @@ struct Held {
     /// The undecided blocks this node built, each with what it took out of the
     /// pool. A block of its own that is dropped puts that back.
     mine: HashMap<Id, Vec<Pending>>,
+    /// Height recorded in the latest persisted checkpoint (0 if none).
+    checkpoint_height: u64,
     ledger: Ledger,
 }
 
@@ -463,6 +574,10 @@ pub struct Evm {
     /// without the lock — only found under it. None for a chain that keeps
     /// nothing on disk.
     files: Option<Files>,
+    /// Chain directory when backed by disk (used for fast-boot checkpoints).
+    dir: Option<PathBuf>,
+    /// Serializes atomic checkpoint writes off the chain lock.
+    saving: Mutex<()>,
     /// Turns at an `eth_getLogs` range scan.
     scans: Turns,
 }
@@ -471,12 +586,10 @@ impl Evm {
     /// The chain whose directory is `dir`, as it was left.
     ///
     /// This is how a node starts a chain. The directory is created if it is
-    /// absent. Every block in its ledger is executed again, in order, and held
-    /// to what its header claims — so the chain comes back at the same head,
-    /// the same state root, the same receipts and the same transaction index,
-    /// recomputed rather than believed. A record cut short by a crash was
-    /// never accepted and is dropped — and so is the rest of a run of history
-    /// a crash interrupted before its sync, which nothing outside saw.
+    /// absent. When a verified `checkpoint` file matches the ledger and genesis,
+    /// state and indices load directly from it and only blocks appended past
+    /// the checkpoint are replayed; otherwise every block in the ledger is
+    /// executed from genesis and a fresh checkpoint is written.
     ///
     /// From then on [`Vm::accept`] writes each block to the ledger and waits
     /// for the device before accepting it, so a restart finds every block this
@@ -490,8 +603,45 @@ impl Evm {
         let dir = dir.as_ref();
         let ledger = Ledger::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let files = ledger.files().map_err(|e| format!("{}: {e}", dir.display()))?;
-        let chain = Self::start(genesis, ledger, files);
-        chain.replay().map_err(|e| format!("{}: {e}", dir.display()))?;
+        let chain = Self::start(genesis, ledger, files, Some(dir.to_path_buf()));
+        let t0 = Instant::now();
+        let resumed = match chain.load_checkpoint(dir) {
+            Ok(res) => res,
+            Err(reason) => {
+                eprintln!(
+                    "{}: ignoring checkpoint ({reason}); replaying from genesis",
+                    dir.display()
+                );
+                None
+            }
+        };
+        let (from_blocks, from_receipts, loaded_ckpt) = match resumed {
+            Some((b, r, h)) => {
+                eprintln!(
+                    "{}: loaded checkpoint at height {h} in {} ms",
+                    dir.display(),
+                    t0.elapsed().as_millis()
+                );
+                (b, r, true)
+            }
+            None => (0, 0, false),
+        };
+        let replayed = chain
+            .replay_from(from_blocks, from_receipts)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let height = chain.height();
+        if replayed > 0 || !loaded_ckpt {
+            eprintln!(
+                "{}: replayed {replayed} blocks to height {height} in {} ms",
+                dir.display(),
+                t0.elapsed().as_millis()
+            );
+        }
+        if replayed >= CHECKPOINT_MIN_DELTA {
+            if let Err(e) = chain.save_checkpoint() {
+                eprintln!("{}: checkpoint write skipped: {e}", dir.display());
+            }
+        }
         Ok(chain)
     }
 
@@ -500,10 +650,10 @@ impl Evm {
     /// For tests and tools. A node that runs this forgets every block it
     /// accepted the moment it stops.
     pub fn new(genesis: Genesis) -> Self {
-        Self::start(genesis, Ledger::memory(), None)
+        Self::start(genesis, Ledger::memory(), None, None)
     }
 
-    fn start(genesis: Genesis, ledger: Ledger, files: Option<Files>) -> Self {
+    fn start(genesis: Genesis, ledger: Ledger, files: Option<Files>, dir: Option<PathBuf>) -> Self {
         let world = genesis.world();
         let first = Sealed::new(
             Built { header: genesis.sealed(), transactions: Vec::new(), receipts: Vec::new() },
@@ -524,12 +674,285 @@ impl Evm {
             located: HashMap::new(),
             undecided: VecDeque::new(),
             mine: HashMap::new(),
+            checkpoint_height: 0,
             ledger,
         };
-        Self { genesis, env, first, held: Mutex::new(held), files, scans: Turns::new(LOGS_SCANS) }
+        Self {
+            genesis,
+            env,
+            first,
+            held: Mutex::new(held),
+            files,
+            dir,
+            saving: Mutex::new(()),
+            scans: Turns::new(LOGS_SCANS),
+        }
     }
 
-    /// Accept every block in the ledger again.
+    /// Load a verified checkpoint file into `held` when present and consistent
+    /// with the genesis block, `blocks`, `receipts`, and any `blocks.loose` run.
+    fn load_checkpoint(&self, dir: &Path) -> Result<Option<(u64, u64, u64)>, String> {
+        let path = dir.join(CHECKPOINT_FILE);
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("open failed: {e}")),
+        };
+        let file_len = file.metadata().map_err(|e| format!("stat failed: {e}"))?.len();
+        if file_len < 32 + 8 + 32 + 8 + 8 + 8 + 32 + 8 {
+            return Err("checkpoint truncated".into());
+        }
+        let payload_len = file_len - 32;
+        let mut r = HashReader::new(BufReader::with_capacity(256 * 1024, file), payload_len);
+
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic).map_err(|e| format!("read magic: {e}"))?;
+        if &magic != CHECKPOINT_MAGIC {
+            return Err("bad magic".into());
+        }
+        let genesis_id = read_id(&mut r).map_err(|e| format!("read genesis: {e}"))?;
+        if genesis_id != self.first.id() {
+            return Err("genesis mismatch".into());
+        }
+        let blocks_end = read_u64(&mut r).map_err(|e| format!("read blocks_end: {e}"))?;
+        let receipts_end = read_u64(&mut r).map_err(|e| format!("read receipts_end: {e}"))?;
+        let height = read_u64(&mut r).map_err(|e| format!("read height: {e}"))?;
+        let last_id = read_id(&mut r).map_err(|e| format!("read last_id: {e}"))?;
+        let last_cost = read_u64(&mut r).map_err(|e| format!("read last_cost: {e}"))?;
+        if height == 0 {
+            return Err("checkpoint height is zero".into());
+        }
+
+        let (blocks_len, receipts_len, loose, files) = {
+            let held = self.lock();
+            let b_len = held.ledger.blocks.file_len().map_err(|e| format!("blocks stat: {e}"))?;
+            let r_len =
+                held.ledger.receipts.file_len().map_err(|e| format!("receipts stat: {e}"))?;
+            let loose = held.ledger.blocks.loose();
+            let files = self.files.as_ref().ok_or_else(|| "no disk ledger".to_string())?;
+            (b_len, r_len, loose, files)
+        };
+        if blocks_end > blocks_len {
+            return Err(format!("blocks truncated ({blocks_len} < {blocks_end})"));
+        }
+        if let Some(l) = loose {
+            if blocks_end > l {
+                return Err(format!("checkpoint past loose marker ({blocks_end} > {l})"));
+            }
+        }
+        if receipts_end > receipts_len {
+            return Err(format!("receipts truncated ({receipts_len} < {receipts_end})"));
+        }
+
+        let world = World::read_snapshot(&mut r).map_err(|e| format!("read world: {e}"))?;
+
+        let n_links = read_u64(&mut r).map_err(|e| format!("read link count: {e}"))?;
+        let expected_links =
+            height.checked_add(1).ok_or_else(|| "height overflow".to_string())?;
+        if n_links != expected_links || n_links > CHECKPOINT_MAX_LINKS {
+            return Err(format!("bad link count {n_links} for height {height}"));
+        }
+        let mut chain = Vec::with_capacity(n_links as usize);
+        let mut heights = HashMap::with_capacity(n_links as usize);
+        for i in 0..n_links {
+            let id = read_id(&mut r).map_err(|e| format!("read link id {i}: {e}"))?;
+            let cost = read_u64(&mut r).map_err(|e| format!("read link cost {i}: {e}"))?;
+            let block = read_span(&mut r).map_err(|e| format!("read link block {i}: {e}"))?;
+            let receipts = read_span(&mut r).map_err(|e| format!("read link receipts {i}: {e}"))?;
+            if let Some(s) = block {
+                let end = s
+                    .at
+                    .checked_add(4 + u64::from(s.len))
+                    .ok_or_else(|| "block span overflow".to_string())?;
+                if end > blocks_end {
+                    return Err(format!("link {i} block span exceeds blocks_end"));
+                }
+            }
+            if let Some(s) = receipts {
+                let end = s
+                    .at
+                    .checked_add(4 + u64::from(s.len))
+                    .ok_or_else(|| "receipts span overflow".to_string())?;
+                if end > receipts_end {
+                    return Err(format!("link {i} receipts span exceeds receipts_end"));
+                }
+            }
+            chain.push(Link { id, cost, block, receipts });
+            heights.insert(id, i);
+        }
+        if chain[0].id != self.first.id() || chain[0].block.is_some() {
+            return Err("checkpoint genesis link mismatch".into());
+        }
+        let last_link = chain[height as usize];
+        if last_link.id != last_id || last_link.cost != last_cost {
+            return Err("checkpoint tip link mismatch".into());
+        }
+        let last_span = last_link.block.ok_or_else(|| "tip link missing block span".to_string())?;
+        if last_span.at + 4 + u64::from(last_span.len) != blocks_end {
+            return Err("tip block span does not end at blocks_end".into());
+        }
+        let last_r_span =
+            last_link.receipts.ok_or_else(|| "tip link missing receipts span".to_string())?;
+        if last_r_span.at + 4 + u64::from(last_r_span.len) != receipts_end {
+            return Err("tip receipts span does not end at receipts_end".into());
+        }
+
+        let n_txs = read_u64(&mut r).map_err(|e| format!("read tx count: {e}"))?;
+        if n_txs > CHECKPOINT_MAX_TXS {
+            return Err("checkpoint tx count exceeds limit".into());
+        }
+        let mut located = HashMap::with_capacity(n_txs as usize);
+        for _ in 0..n_txs {
+            let tx_hash = B256::from(read_id(&mut r).map_err(|e| format!("read tx hash: {e}"))?);
+            let h = read_u64(&mut r).map_err(|e| format!("read tx height: {e}"))?;
+            let idx = read_u32(&mut r).map_err(|e| format!("read tx idx: {e}"))?;
+            if h > height {
+                return Err(format!("tx height {h} exceeds checkpoint height {height}"));
+            }
+            located.insert(tx_hash, (h, idx));
+        }
+        if r.remaining != 0 {
+            return Err(format!("unexpected {} trailing bytes before digest", r.remaining));
+        }
+        let computed = r.hasher.finalize();
+        let mut stored = [0u8; 32];
+        r.inner.read_exact(&mut stored).map_err(|e| format!("read digest: {e}"))?;
+        if computed.as_slice() != stored {
+            return Err("checksum mismatch".into());
+        }
+
+        let raw_last = files.block(last_span).map_err(|e| format!("read tip block: {e}"))?;
+        let mut last_block =
+            Sealed::read(raw_last).map_err(|e| format!("decode tip block: {e}"))?;
+        if last_block.id() != last_id || last_block.height() != height {
+            return Err("tip block identity mismatch".into());
+        }
+        if world.root() != last_block.header().state_root {
+            return Err(format!(
+                "world state root {} != header {}",
+                world.root(),
+                last_block.header().state_root
+            ));
+        }
+        if !last_block.transactions().is_empty() {
+            let raw_r =
+                files.receipts(last_r_span).map_err(|e| format!("read tip receipts: {e}"))?;
+            last_block.built.receipts = Vec::<LuxReceipt>::decode(&mut &raw_r[..])
+                .map_err(|e| format!("decode tip receipts: {e}"))?;
+        }
+        last_block.cost = Some(last_cost);
+
+        let mut held = self.lock();
+        held.world = world;
+        held.accepted = last_id;
+        held.preferred = last_id;
+        held.blocks.clear();
+        held.blocks.insert(self.first.id(), self.first.clone());
+        held.blocks.insert(last_id, last_block);
+        held.verified.clear();
+        held.chain = chain;
+        held.heights = heights;
+        held.located = located;
+        held.checkpoint_height = height;
+        Ok(Some((blocks_end, receipts_end, height)))
+    }
+
+    /// Persist a checksummed checkpoint of the currently accepted tip atomically
+    /// (`checkpoint.tmp` -> `sync_all` -> `rename` -> `sync_dir`).
+    pub fn save_checkpoint(&self) -> Result<(), String> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        let _saving = self.saving.lock().expect("checkpoint lock is not poisoned");
+        let (genesis_id, height, blocks_end, receipts_end, last_id, last_cost, world, chain, located) = {
+            let held = self.lock();
+            if held.ledger.blocks.loose().is_some() {
+                return Ok(());
+            }
+            let height = held.chain.len() as u64 - 1;
+            if height == 0 || height == held.checkpoint_height {
+                return Ok(());
+            }
+            let last_link = held.chain[height as usize];
+            let Some(b_span) = last_link.block else {
+                return Ok(());
+            };
+            let Some(r_span) = last_link.receipts else {
+                return Ok(());
+            };
+            let blocks_end = b_span.at + 4 + u64::from(b_span.len);
+            let receipts_end = r_span.at + 4 + u64::from(r_span.len);
+            if receipts_end != held.ledger.receipts.end() {
+                return Ok(());
+            }
+            (
+                self.first.id(),
+                height,
+                blocks_end,
+                receipts_end,
+                last_link.id,
+                last_link.cost,
+                held.world.clone(),
+                held.chain.clone(),
+                held.located.clone(),
+            )
+        };
+
+        let tmp = dir.join(CHECKPOINT_TMP);
+        let path = dir.join(CHECKPOINT_FILE);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+        let mut w = HashWriter::new(BufWriter::with_capacity(256 * 1024, file));
+        let write_res = (|| -> io::Result<()> {
+            w.write_all(CHECKPOINT_MAGIC)?;
+            w.write_all(&genesis_id)?;
+            w.write_all(&blocks_end.to_le_bytes())?;
+            w.write_all(&receipts_end.to_le_bytes())?;
+            w.write_all(&height.to_le_bytes())?;
+            w.write_all(&last_id)?;
+            w.write_all(&last_cost.to_le_bytes())?;
+            world.write_snapshot(&mut w)?;
+            w.write_all(&(chain.len() as u64).to_le_bytes())?;
+            for link in &chain {
+                w.write_all(&link.id)?;
+                w.write_all(&link.cost.to_le_bytes())?;
+                write_span(&mut w, link.block)?;
+                write_span(&mut w, link.receipts)?;
+            }
+            w.write_all(&(located.len() as u64).to_le_bytes())?;
+            for (tx_hash, (h, idx)) in &located {
+                w.write_all(tx_hash.as_slice())?;
+                w.write_all(&h.to_le_bytes())?;
+                w.write_all(&idx.to_le_bytes())?;
+            }
+            w.finish()
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("write {}: {e}", tmp.display()));
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .open(&tmp)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("sync {}: {e}", tmp.display())
+            })?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+        ledger::sync_dir(&path).map_err(|e| format!("sync dir {}: {e}", dir.display()))?;
+        self.lock().checkpoint_height = height;
+        Ok(())
+    }
+
+    /// Replay blocks starting at byte offset `from_blocks` (`from_receipts` in
+    /// the receipts file), returning the number of blocks replayed.
     ///
     /// The world is executed in place: nothing here is provisional, and a
     /// block that fails leaves a chain that is refused as a whole. Each block
@@ -537,16 +960,19 @@ impl Evm {
     /// accepted — and its state root, transactions root, receipts root, bloom,
     /// gas and block fee are checked as it runs, so a block whose execution
     /// changed is named.
-    fn replay(&self) -> Result<(), String> {
+    fn replay_from(&self, from_blocks: u64, from_receipts: u64) -> Result<u64, String> {
         let mut guard = self.lock();
         let held = &mut *guard;
-        let mut blocks = held.ledger.blocks.scan().map_err(|e| format!("blocks: {e}"))?;
-        let mut receipts = held.ledger.receipts.scan().map_err(|e| format!("receipts: {e}"))?;
+        let mut blocks =
+            held.ledger.blocks.scan_from(from_blocks).map_err(|e| format!("blocks: {e}"))?;
+        let mut receipts =
+            held.ledger.receipts.scan_from(from_receipts).map_err(|e| format!("receipts: {e}"))?;
         // Where the whole block records end, and where the receipts file is
         // still in step with them.
-        let mut end = 0u64;
-        let mut agreed = 0u64;
+        let mut end = from_blocks;
+        let mut agreed = from_receipts;
         let mut in_step = true;
+        let mut replayed = 0u64;
         // Past here a crash may have cut records written without waiting.
         let loose = held.ledger.blocks.loose().unwrap_or(u64::MAX);
 
@@ -618,6 +1044,7 @@ impl Evm {
             let id = sealed.id();
             let cost = env.block_gas_cost;
             held.settle(sealed, Link { id, cost, block: Some(span), receipts: kept });
+            replayed += 1;
         }
         drop(blocks);
         held.ledger.blocks.cut(end).map_err(|e| format!("blocks: {e}"))?;
@@ -627,7 +1054,7 @@ impl Evm {
             receipts.stop();
             held.ledger.receipts.cut(agreed).map_err(|e| format!("receipts: {e}"))?;
         }
-        Ok(())
+        Ok(replayed)
     }
 
     pub fn chain_id(&self) -> u64 {
@@ -1315,6 +1742,10 @@ impl Vm for Evm {
             .blocks
             .sync()
             .map_err(|e| Error::Invalid(format!("the chain did not reach the disk: {e}")))
+    }
+
+    fn checkpoint(&self) -> Result<(), Error> {
+        self.save_checkpoint().map_err(Error::Invalid)
     }
 
     /// An accepted block is final, and is not let go: forgetting it would
@@ -4264,5 +4695,92 @@ mod durable {
                 .expect("balance"),
             json!("0x12c") // 100 + 200 = 300 = 0x12c
         );
+    }
+
+    #[test]
+    fn checkpoint_resumes_state_and_replays_only_tail() {
+        let dir = tests_support::scratch("ckpt-tail");
+        let genesis = Genesis {
+            alloc: vec![(who(7), lux_evm::Alloc::funded(U256::from(10u64.pow(18))))],
+            fee: tests_support::UNMETERED,
+            ..lux_evm::genesis::localnet()
+        };
+
+        let c = Evm::open(genesis.clone(), &dir).expect("open");
+        let raw0 = raw_transfer(0, c.chain_id(), who(9), U256::from(123u64));
+        let tx0 = c
+            .call("eth_sendRawTransaction", &json!([format!("0x{}", hex(&raw0))]))
+            .expect("tx0");
+        let b1 = c.build().expect("b1");
+        c.verify(&b1.id()).expect("verify b1");
+        c.accept(&b1.id()).expect("accept b1");
+        c.save_checkpoint().expect("save checkpoint at height 1");
+        assert!(dir.join(CHECKPOINT_FILE).exists());
+
+        // Append a second block after the checkpoint (simulates crash before next checkpoint).
+        let raw1 = raw_transfer(1, c.chain_id(), who(9), U256::from(456u64));
+        let tx1 = c
+            .call("eth_sendRawTransaction", &json!([format!("0x{}", hex(&raw1))]))
+            .expect("tx1");
+        let b2 = c.build().expect("b2");
+        c.verify(&b2.id()).expect("verify b2");
+        c.accept(&b2.id()).expect("accept b2");
+        let tip_id = c.last_accepted();
+        drop(c);
+
+        // Reopen loads checkpoint at height 1 and replays only block 2.
+        let reopened = Evm::open(genesis.clone(), &dir).expect("reopen from checkpoint");
+        assert_eq!(reopened.height(), 2);
+        assert_eq!(reopened.last_accepted(), tip_id);
+        assert_eq!(
+            reopened.call("eth_getBalance", &json!([format!("{:#x}", who(9)), "latest"])).unwrap(),
+            json!("0x243") // 123 + 456 = 579 = 0x243
+        );
+        assert!(reopened.call("eth_getTransactionByHash", &json!([tx0])).unwrap().is_object());
+        assert!(reopened.call("eth_getTransactionReceipt", &json!([tx0])).unwrap().is_object());
+        assert!(reopened.call("eth_getTransactionByHash", &json!([tx1])).unwrap().is_object());
+        assert!(reopened.call("eth_getBlockByNumber", &json!(["0x1", true])).unwrap().is_object());
+        // Save checkpoint at height 2, then corrupt 1 byte and verify fallback replay succeeds.
+        reopened.save_checkpoint().expect("save checkpoint at height 2");
+        drop(reopened);
+
+        let ckpt_path = dir.join(CHECKPOINT_FILE);
+        let mut bytes = std::fs::read(&ckpt_path).expect("read ckpt");
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        std::fs::write(&ckpt_path, &bytes).expect("corrupt ckpt");
+
+        let recovered = Evm::open(genesis, &dir).expect("fallback replay recovers");
+        assert_eq!(recovered.height(), 2);
+        assert_eq!(recovered.last_accepted(), tip_id);
+        assert_eq!(
+            recovered.call("eth_getBalance", &json!([format!("{:#x}", who(9)), "latest"])).unwrap(),
+            json!("0x243")
+        );
+    }
+
+    #[test]
+    fn checkpoint_past_loose_marker_is_ignored() {
+        let dir = tests_support::scratch("ckpt-loose");
+        let genesis = Genesis {
+            alloc: vec![(who(7), lux_evm::Alloc::funded(U256::from(10u64.pow(18))))],
+            fee: tests_support::UNMETERED,
+            ..lux_evm::genesis::localnet()
+        };
+        let c = Evm::open(genesis.clone(), &dir).expect("open");
+        let raw0 = raw_transfer(0, c.chain_id(), who(9), U256::from(77u64));
+        c.call("eth_sendRawTransaction", &json!([format!("0x{}", hex(&raw0))])).unwrap();
+        let b1 = c.build().unwrap();
+        c.verify(&b1.id()).unwrap();
+        c.accept(&b1.id()).unwrap();
+        c.save_checkpoint().unwrap();
+        let tip = c.last_accepted();
+        drop(c);
+
+        // Place a blocks.loose marker at offset 0 so checkpoint is strictly past loose.
+        std::fs::write(dir.join("blocks.loose"), 0u64.to_be_bytes()).unwrap();
+        let reopened = Evm::open(genesis, &dir).expect("falls back past loose marker");
+        assert_eq!(reopened.height(), 1);
+        assert_eq!(reopened.last_accepted(), tip);
     }
 }

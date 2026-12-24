@@ -86,6 +86,18 @@ impl Storage {
         self.0.is_empty()
     }
 
+    /// Visit every `(keccak256(slot), value)` entry in lexicographic order.
+    pub fn for_each_hashed(&self, f: impl FnMut(B256, &StorageValue)) {
+        self.0.for_each(f);
+    }
+
+    /// Insert a non-zero slot directly under its pre-hashed trie key.
+    pub fn insert_hashed(&mut self, slot_hash: B256, value: StorageValue) {
+        if !value.is_zero() {
+            self.0.insert(&slot_hash, value);
+        }
+    }
+
     /// The `storageRoot`.
     pub fn root(&self) -> B256 {
         self.0.root()
@@ -279,6 +291,173 @@ impl World {
     /// of its own storage trie.
     pub fn root(&self) -> B256 {
         self.accounts.root()
+    }
+
+    /// Serialize the full world state (accounts, hashed storage tries, contract
+    /// bytecode, and the 256-block `BLOCKHASH` window) in a deterministic
+    /// binary format.
+    pub fn write_snapshot(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        w.write_all(&(self.accounts.len() as u64).to_le_bytes())?;
+        let mut err: Option<std::io::Error> = None;
+        self.accounts.for_each(|addr_hash, acct| {
+            if err.is_some() {
+                return;
+            }
+            let res = (|| -> std::io::Result<()> {
+                w.write_all(addr_hash.as_slice())?;
+                w.write_all(&acct.nonce.to_le_bytes())?;
+                w.write_all(&acct.balance.to_le_bytes::<32>())?;
+                w.write_all(acct.code_hash.as_slice())?;
+                w.write_all(&(acct.storage.len() as u64).to_le_bytes())?;
+                let mut serr: Option<std::io::Error> = None;
+                acct.storage.for_each_hashed(|slot_hash, val| {
+                    if serr.is_some() {
+                        return;
+                    }
+                    if let Err(e) = (|| -> std::io::Result<()> {
+                        w.write_all(slot_hash.as_slice())?;
+                        w.write_all(&val.to_le_bytes::<32>())
+                    })() {
+                        serr = Some(e);
+                    }
+                });
+                match serr {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            })();
+            if let Err(e) = res {
+                err = Some(e);
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+
+        w.write_all(&(self.code.len() as u64).to_le_bytes())?;
+        for (hash, code) in &self.code {
+            let raw = code.original_byte_slice();
+            let len = u32::try_from(raw.len()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "bytecode exceeds u32")
+            })?;
+            w.write_all(hash.as_slice())?;
+            w.write_all(&len.to_le_bytes())?;
+            w.write_all(raw)?;
+        }
+
+        w.write_all(&(self.hashes.len() as u64).to_le_bytes())?;
+        for (num, hash) in &self.hashes {
+            w.write_all(&num.to_le_bytes())?;
+            w.write_all(hash.as_slice())?;
+        }
+        Ok(())
+    }
+
+    /// Deserialize a world state written by [`World::write_snapshot`].
+    pub fn read_snapshot(r: &mut impl std::io::Read) -> std::io::Result<Self> {
+        fn read_u64(r: &mut impl std::io::Read) -> std::io::Result<u64> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        }
+        fn read_u32(r: &mut impl std::io::Read) -> std::io::Result<u32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        }
+        fn read_b256(r: &mut impl std::io::Read) -> std::io::Result<B256> {
+            let mut b = [0u8; 32];
+            r.read_exact(&mut b)?;
+            Ok(B256::from(b))
+        }
+        fn read_u256(r: &mut impl std::io::Read) -> std::io::Result<U256> {
+            let mut b = [0u8; 32];
+            r.read_exact(&mut b)?;
+            Ok(U256::from_le_bytes(b))
+        }
+        const MAX_ACCOUNTS: u64 = 50_000_000;
+        const MAX_SLOTS: u64 = 50_000_000;
+        const MAX_CODE: u64 = 10_000_000;
+        const MAX_CODE_BYTES: usize = 16 << 20;
+
+        let mut world = World::new();
+        let n_accounts = read_u64(r)?;
+        if n_accounts > MAX_ACCOUNTS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "snapshot account count exceeds limit",
+            ));
+        }
+        for _ in 0..n_accounts {
+            let addr_hash = read_b256(r)?;
+            let nonce = read_u64(r)?;
+            let balance = read_u256(r)?;
+            let code_hash = read_b256(r)?;
+            let n_slots = read_u64(r)?;
+            if n_slots > MAX_SLOTS {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "snapshot slot count exceeds limit",
+                ));
+            }
+            let mut storage = Storage::default();
+            for _ in 0..n_slots {
+                let slot_hash = read_b256(r)?;
+                let val = read_u256(r)?;
+                storage.insert_hashed(slot_hash, val);
+            }
+            world.accounts.insert(
+                &addr_hash,
+                Account {
+                    nonce,
+                    balance,
+                    code_hash,
+                    storage,
+                },
+            );
+        }
+
+        let n_code = read_u64(r)?;
+        if n_code > MAX_CODE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "snapshot code count exceeds limit",
+            ));
+        }
+        for _ in 0..n_code {
+            let hash = read_b256(r)?;
+            let len = read_u32(r)? as usize;
+            if len > MAX_CODE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "snapshot bytecode exceeds limit",
+                ));
+            }
+            let mut buf = vec![0u8; len];
+            r.read_exact(&mut buf)?;
+            let code = Bytecode::new_raw(buf.into());
+            if code.hash_slow() != hash {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "snapshot bytecode hash mismatch",
+                ));
+            }
+            world.code.insert(hash, code);
+        }
+
+        let n_hashes = read_u64(r)?;
+        if n_hashes > 256 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "snapshot blockhash window exceeds 256",
+            ));
+        }
+        for _ in 0..n_hashes {
+            let num = read_u64(r)?;
+            let hash = read_b256(r)?;
+            world.hashes.insert(num, hash);
+        }
+        Ok(world)
     }
 
     /// Apply what a transaction did.
@@ -541,5 +720,44 @@ mod tests {
             B256::ZERO,
             "outside the window is zero, which is what BLOCKHASH returns"
         );
+    }
+
+    #[test]
+    fn snapshot_round_trip_preserves_root_code_storage_and_blockhashes() {
+        let mut w = World::allocated([(A, U256::from(12345u64))]);
+        let contract = address!("00000000000000000000000000000000000000c0");
+        let code = Bytecode::new_raw(vec![0x60, 0x00, 0x60, 0x00, 0xf3].into());
+        let code_hash = code.hash_slow();
+        let mut storage = Storage::default();
+        storage.set(&StorageKey::from(7u64), StorageValue::from(42u64));
+        storage.set(&StorageKey::from(99u64), StorageValue::from(u64::MAX));
+        w.insert(
+            contract,
+            Account {
+                nonce: 3,
+                balance: U256::from(999u64),
+                code_hash,
+                storage,
+            },
+            Some(code.clone()),
+        );
+        for n in 10..20u64 {
+            w.remember(n, B256::with_last_byte(n as u8));
+        }
+
+        let mut buf = Vec::new();
+        w.write_snapshot(&mut buf).expect("write snapshot");
+        let mut restored = World::read_snapshot(&mut buf.as_slice()).expect("read snapshot");
+        assert_eq!(restored.root(), w.root());
+        assert_eq!(restored.balance(&A), U256::from(12345u64));
+        assert_eq!(restored.nonce(&contract), 3);
+        assert_eq!(restored.balance(&contract), U256::from(999u64));
+        assert_eq!(restored.code(&contract).original_byte_slice(), code.original_byte_slice());
+        assert_eq!(restored.storage(&contract, StorageKey::from(7u64)), StorageValue::from(42u64));
+        assert_eq!(
+            restored.storage(&contract, StorageKey::from(99u64)),
+            StorageValue::from(u64::MAX)
+        );
+        assert_eq!(restored.block_hash(15).expect("infallible"), B256::with_last_byte(15));
     }
 }

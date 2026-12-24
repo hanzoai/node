@@ -142,15 +142,39 @@ impl Records {
 
     /// Read the records from the start, one at a time.
     pub fn scan(&self) -> io::Result<Scan> {
+        self.scan_from(0)
+    }
+
+    /// Read records starting at byte offset `from` (must be a record boundary).
+    pub fn scan_from(&self, from: u64) -> io::Result<Scan> {
         match &self.backing {
             Backing::Disk(f) => {
                 let mut f = f.try_clone()?;
                 let size = f.seek(SeekFrom::End(0))?;
-                f.seek(SeekFrom::Start(0))?;
-                Ok(Scan { source: Some(BufReader::new(f)), size, at: 0 })
+                if from > size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "scan offset past end of file",
+                    ));
+                }
+                f.seek(SeekFrom::Start(from))?;
+                Ok(Scan { source: Some(BufReader::with_capacity(256 * 1024, f)), size, at: from })
             }
             Backing::Memory(_) => Ok(Scan { source: None, size: 0, at: 0 }),
         }
+    }
+
+    /// Current file size on disk (or buffer length in memory).
+    pub fn file_len(&self) -> io::Result<u64> {
+        match &self.backing {
+            Backing::Disk(f) => Ok(f.metadata()?.len()),
+            Backing::Memory(v) => Ok(v.len() as u64),
+        }
+    }
+
+    /// Offset where the last whole record ends.
+    pub fn end(&self) -> u64 {
+        self.end
     }
 
     /// Cut the file at `at`, a record boundary, and write from there on.
@@ -261,7 +285,7 @@ fn mark(marker: &Path, offset: u64) -> io::Result<()> {
 
 /// Sync the directory `path` is in, so a name created or removed there is on
 /// the device.
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     File::open(dir)?.sync_all()
 }

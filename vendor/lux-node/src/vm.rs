@@ -154,6 +154,11 @@ pub trait Vm: Send + Sync {
         Ok(())
     }
 
+    /// Persist a fast-boot state checkpoint if supported by this VM.
+    fn checkpoint(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Drop a block that lost.
     fn reject(&self, id: &Id) -> Result<(), Error>;
 
