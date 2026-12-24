@@ -34,6 +34,62 @@ pub const SIG_BIND_NODE_WALLET: &str = "bindNodeWallet(string,address)";
 pub const SIG_SETTLE_RECEIPT: &str = "settleReceipt((string,address,string,uint8,bytes32,bytes32,bytes32,uint64,uint32,bytes32,bool,bytes32),bytes32)";
 pub const SIG_SUBMIT_CONTRIBUTION: &str = "submitContribution((string,address,uint64,bytes32,bytes32,bytes32,uint32,uint32,int16,uint32,bytes32,bytes32),bytes32)";
 
+/// Precomputed 4-byte Solidity ABI function selectors (`keccak256(sig)[..4]`).
+pub const SELECTOR_ACTIVE_EPOCH_ID: [u8; 4] = [0xf0, 0xeb, 0xc5, 0xf1];
+pub const SELECTOR_BIND_NODE_WALLET: [u8; 4] = [0x6a, 0x96, 0x20, 0xc4];
+pub const SELECTOR_SETTLE_RECEIPT: [u8; 4] = [0x3b, 0x9f, 0x9b, 0x4b];
+pub const SELECTOR_SUBMIT_CONTRIBUTION: [u8; 4] = [0x04, 0x9f, 0xaa, 0x74];
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+const HEX_NIBBLE_LUT: [u8; 256] = {
+    let mut lut = [0xffu8; 256];
+    let mut i = 0u8;
+    while i < 10 {
+        lut[(b'0' + i) as usize] = i;
+        i += 1;
+    }
+    let mut j = 0u8;
+    while j < 6 {
+        lut[(b'a' + j) as usize] = 10 + j;
+        lut[(b'A' + j) as usize] = 10 + j;
+        j += 1;
+    }
+    lut
+};
+
+const NODE_ID_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let ch = b as u8;
+        if ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.') {
+            lut[b] = 1;
+        }
+        b += 1;
+    }
+    lut
+};
+
+#[inline]
+fn decode_hex_exact<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        let hi = HEX_NIBBLE_LUT[bytes[i * 2] as usize];
+        let lo = HEX_NIBBLE_LUT[bytes[i * 2 + 1] as usize];
+        if (hi | lo) & 0xf0 != 0 {
+            return None;
+        }
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Some(out)
+}
+
 /// Compute standard Ethereum Keccak-256 (NOT NIST SHA3-256).
 pub fn keccak256(data: &[u8]) -> [u8; 32] {
     Keccak256::digest(data).into()
@@ -53,15 +109,9 @@ pub fn parse_evm_address(raw: &str) -> Result<[u8; 20], String> {
             "invalid EVM address '{trimmed}': expected 0x-prefixed 40-char hex"
         ));
     };
-    if hex_part.len() != 40 || !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!(
-            "invalid EVM address '{trimmed}': expected 0x followed by 40 hex characters"
-        ));
-    }
-    let decoded = hex::decode(hex_part).map_err(|e| format!("invalid hex in EVM address: {e}"))?;
-    decoded
-        .try_into()
-        .map_err(|_| "EVM address must decode to exactly 20 bytes".to_string())
+    decode_hex_exact::<20>(hex_part.as_bytes()).ok_or_else(|| {
+        format!("invalid EVM address '{trimmed}': expected 0x followed by 40 hex characters")
+    })
 }
 
 /// Parse a `0x`-prefixed 20-byte EVM address and fail closed on the zero address (`0x00..00`).
@@ -75,12 +125,22 @@ pub fn parse_nonzero_evm_address(raw: &str) -> Result<[u8; 20], String> {
 
 /// Format a 20-byte EVM address as lowercase `0x`-prefixed hex.
 pub fn format_evm_address(addr: &[u8; 20]) -> String {
-    format!("0x{}", hex::encode(addr))
+    let mut buf = [0u8; 42];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut i = 0;
+    while i < 20 {
+        let b = addr[i];
+        buf[2 + i * 2] = HEX_LOWER[(b >> 4) as usize];
+        buf[2 + i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        i += 1;
+    }
+    String::from_utf8(buf.to_vec()).expect("ASCII hex address is valid UTF-8")
 }
 
 /// Encode `EvoEpochRegistry.activeEpochId()` (`0xf0ebc5f1`).
-pub fn encode_active_epoch_id_call() -> [u8; 4] {
-    function_selector(SIG_ACTIVE_EPOCH_ID)
+pub const fn encode_active_epoch_id_call() -> [u8; 4] {
+    SELECTOR_ACTIVE_EPOCH_ID
 }
 
 /// Encode `PouiSettlement.bindNodeWallet(string nodeId, address wallet)` calldata.
@@ -92,15 +152,19 @@ pub fn encode_bind_node_wallet_call(node_id: &str, wallet: [u8; 20]) -> Result<V
         return Err("wallet address must not be zero (fail-closed)".into());
     }
 
-    let node_tail = encode_abi_bytes(node_id.as_bytes());
-    let mut out = Vec::with_capacity(4 + 64 + node_tail.len());
-    out.extend_from_slice(&function_selector(SIG_BIND_NODE_WALLET));
+    let node_bytes = node_id.as_bytes();
+    let node_tail_len = abi_bytes_encoded_len(node_bytes.len());
+    let mut head = [0u8; 4 + 64];
+    head[0..4].copy_from_slice(&SELECTOR_BIND_NODE_WALLET);
     // Head word 0: dynamic offset to `nodeId` (2 head words = 64 = 0x40).
-    out.extend_from_slice(&encode_u256_from_usize(64));
+    head[35] = 64;
     // Head word 1: `address wallet` left-padded with 12 zero bytes.
-    out.extend_from_slice(&encode_address(&wallet));
+    head[48..68].copy_from_slice(&wallet);
+
+    let mut out = Vec::with_capacity(head.len() + node_tail_len);
+    out.extend_from_slice(&head);
     // Tail: `string nodeId`.
-    out.extend_from_slice(&node_tail);
+    append_abi_bytes(&mut out, node_bytes);
     Ok(out)
 }
 
@@ -134,7 +198,8 @@ pub fn encode_settle_receipt_call_with_attestation(
 
     // Mirror `PouiSettlement._validateWalletAlignment`: if wallet_address is EVM `0x...`, it MUST
     // decode to `recipient`.
-    if receipt.wallet_address.starts_with("0x") || receipt.wallet_address.starts_with("0X") {
+    let wallet_bytes = receipt.wallet_address.as_bytes();
+    if wallet_bytes.len() >= 2 && wallet_bytes[0] == b'0' && (wallet_bytes[1] == b'x' || wallet_bytes[1] == b'X') {
         let parsed_wallet = parse_evm_address(&receipt.wallet_address)?;
         if parsed_wallet != recipient {
             return Err(format!(
@@ -157,40 +222,42 @@ pub fn encode_settle_receipt_call_with_attestation(
         WorkClass::NullspaceDeltaStep => 3,
     };
 
-    let node_tail = encode_abi_bytes(receipt.node_id.as_bytes());
-    let wallet_tail = encode_abi_bytes(receipt.wallet_address.as_bytes());
+    let node_bytes = receipt.node_id.as_bytes();
+    let node_tail_len = abi_bytes_encoded_len(node_bytes.len());
+    let wallet_tail_len = abi_bytes_encoded_len(wallet_bytes.len());
 
     // Tuple `PouiWorkReceipt` has 12 fields -> tuple head is 12 * 32 = 384 bytes (0x180).
-    let tuple_head_len = 12 * 32;
-    let node_offset = tuple_head_len;
-    let wallet_offset = tuple_head_len + node_tail.len();
+    const TUPLE_HEAD_LEN: usize = 12 * 32;
+    let node_offset = TUPLE_HEAD_LEN;
+    let wallet_offset = TUPLE_HEAD_LEN + node_tail_len;
 
-    let mut out = Vec::with_capacity(4 + 64 + tuple_head_len + node_tail.len() + wallet_tail.len());
-    out.extend_from_slice(&function_selector(SIG_SETTLE_RECEIPT));
-
+    let mut head = [0u8; 4 + 64 + TUPLE_HEAD_LEN];
+    head[0..4].copy_from_slice(&SELECTOR_SETTLE_RECEIPT);
     // Top-level head (2 words = 64 bytes = 0x40):
     //   arg 0: dynamic tuple `r` -> offset 0x40
     //   arg 1: static `bytes32 expectedDigest`
-    out.extend_from_slice(&encode_u256_from_usize(64));
-    out.extend_from_slice(&expected_digest);
+    head[35] = 64;
+    head[36..68].copy_from_slice(&expected_digest);
 
-    // Tuple `r` head (12 words, offsets relative to start of tuple `r`):
-    out.extend_from_slice(&encode_u256_from_usize(node_offset)); // 0: string nodeId
-    out.extend_from_slice(&encode_address(&recipient)); // 1: address recipient
-    out.extend_from_slice(&encode_u256_from_usize(wallet_offset)); // 2: string walletAddressStr
-    out.extend_from_slice(&encode_u8(work_class_code)); // 3: uint8 workClass
-    out.extend_from_slice(&model_sha256); // 4: bytes32 modelSha256
-    out.extend_from_slice(&input_digest); // 5: bytes32 inputDigest
-    out.extend_from_slice(&output_digest); // 6: bytes32 outputDigest
-    out.extend_from_slice(&encode_u64(receipt.verified_tokens)); // 7: uint64 verifiedTokens
-    out.extend_from_slice(&encode_u32(receipt.verified_rollouts_passed)); // 8: uint32 verifiedRolloutsPassed
-    out.extend_from_slice(&spot_check_seed); // 9: bytes32 spotCheckSeed
-    out.extend_from_slice(&encode_bool(receipt.spot_check_passed)); // 10: bool spotCheckPassed
-    out.extend_from_slice(&pq_attestation_hash); // 11: bytes32 pqAttestationHash
+    // Tuple `r` head (12 words, offsets relative to start of tuple `r` at byte 68):
+    write_u64_word(&mut head, 68, node_offset as u64); // 0: string nodeId
+    head[100 + 12..132].copy_from_slice(&recipient); // 1: address recipient
+    write_u64_word(&mut head, 132, wallet_offset as u64); // 2: string walletAddressStr
+    head[195] = work_class_code; // 3: uint8 workClass
+    head[196..228].copy_from_slice(&model_sha256); // 4: bytes32 modelSha256
+    head[228..260].copy_from_slice(&input_digest); // 5: bytes32 inputDigest
+    head[260..292].copy_from_slice(&output_digest); // 6: bytes32 outputDigest
+    write_u64_word(&mut head, 292, receipt.verified_tokens); // 7: uint64 verifiedTokens
+    write_u32_word(&mut head, 324, receipt.verified_rollouts_passed); // 8: uint32 verifiedRolloutsPassed
+    head[356..388].copy_from_slice(&spot_check_seed); // 9: bytes32 spotCheckSeed
+    head[419] = u8::from(receipt.spot_check_passed); // 10: bool spotCheckPassed
+    head[420..452].copy_from_slice(&pq_attestation_hash); // 11: bytes32 pqAttestationHash
 
+    let mut out = Vec::with_capacity(head.len() + node_tail_len + wallet_tail_len);
+    out.extend_from_slice(&head);
     // Tuple `r` dynamic tails:
-    out.extend_from_slice(&node_tail);
-    out.extend_from_slice(&wallet_tail);
+    append_abi_bytes(&mut out, node_bytes);
+    append_abi_bytes(&mut out, wallet_bytes);
 
     Ok(out)
 }
@@ -217,115 +284,99 @@ pub fn encode_submit_contribution_call(
         ));
     }
 
-    let node_tail = encode_abi_bytes(contribution.node_id.as_bytes());
+    let node_bytes = contribution.node_id.as_bytes();
+    let node_tail_len = abi_bytes_encoded_len(node_bytes.len());
     // Tuple `SubspaceContribution` has 12 fields -> tuple head is 12 * 32 = 384 bytes (0x180).
-    let tuple_head_len = 12 * 32;
+    const TUPLE_HEAD_LEN: usize = 12 * 32;
 
-    let mut out = Vec::with_capacity(4 + 64 + tuple_head_len + node_tail.len());
-    out.extend_from_slice(&function_selector(SIG_SUBMIT_CONTRIBUTION));
-
+    let mut head = [0u8; 4 + 64 + TUPLE_HEAD_LEN];
+    head[0..4].copy_from_slice(&SELECTOR_SUBMIT_CONTRIBUTION);
     // Top-level head (2 words = 64 bytes = 0x40):
     //   arg 0: dynamic tuple `c` -> offset 0x40
     //   arg 1: static `bytes32 expectedDigest`
-    out.extend_from_slice(&encode_u256_from_usize(64));
-    out.extend_from_slice(&expected_digest);
+    head[35] = 64;
+    head[36..68].copy_from_slice(&expected_digest);
 
-    // Tuple `c` head (12 words, offsets relative to start of tuple `c`):
-    out.extend_from_slice(&encode_u256_from_usize(tuple_head_len)); // 0: string nodeId
-    out.extend_from_slice(&encode_address(&contribution.recipient)); // 1: address recipient
-    out.extend_from_slice(&encode_u64(contribution.parent_epoch_id)); // 2: uint64 parentEpochId
-    out.extend_from_slice(&contribution.base_backbone_sha256); // 3: bytes32 baseBackboneSha256
-    out.extend_from_slice(&contribution.parent_delta_sha256); // 4: bytes32 parentDeltaSha256
-    out.extend_from_slice(&contribution.delta_sha256); // 5: bytes32 deltaSha256
-    out.extend_from_slice(&encode_u32(contribution.expert_diff_count)); // 6: uint32 expertDiffCount
-    out.extend_from_slice(&encode_u32(contribution.l2_norm_micro)); // 7: uint32 l2NormMicro
-    out.extend_from_slice(&encode_i16(contribution.cosine_trust_bps)); // 8: int16 cosineTrustBps (sign-extended)
-    out.extend_from_slice(&encode_u32(contribution.ortho_leak_ppm)); // 9: uint32 orthoLeakPpm
-    out.extend_from_slice(&contribution.verifier_receipt_hash); // 10: bytes32 verifierReceiptHash
-    out.extend_from_slice(&contribution.pq_attestation_hash); // 11: bytes32 pqAttestationHash
+    // Tuple `c` head (12 words, offsets relative to start of tuple `c` at byte 68):
+    write_u64_word(&mut head, 68, TUPLE_HEAD_LEN as u64); // 0: string nodeId
+    head[100 + 12..132].copy_from_slice(&contribution.recipient); // 1: address recipient
+    write_u64_word(&mut head, 132, contribution.parent_epoch_id); // 2: uint64 parentEpochId
+    head[164..196].copy_from_slice(&contribution.base_backbone_sha256); // 3: bytes32 baseBackboneSha256
+    head[196..228].copy_from_slice(&contribution.parent_delta_sha256); // 4: bytes32 parentDeltaSha256
+    head[228..260].copy_from_slice(&contribution.delta_sha256); // 5: bytes32 deltaSha256
+    write_u32_word(&mut head, 260, contribution.expert_diff_count); // 6: uint32 expertDiffCount
+    write_u32_word(&mut head, 292, contribution.l2_norm_micro); // 7: uint32 l2NormMicro
+    // 8: int16 cosineTrustBps (big-endian two's complement sign-extended to 256 bits)
+    if contribution.cosine_trust_bps < 0 {
+        head[324..354].fill(0xff);
+    }
+    head[354..356].copy_from_slice(&contribution.cosine_trust_bps.to_be_bytes());
+    write_u32_word(&mut head, 356, contribution.ortho_leak_ppm); // 9: uint32 orthoLeakPpm
+    head[388..420].copy_from_slice(&contribution.verifier_receipt_hash); // 10: bytes32 verifierReceiptHash
+    head[420..452].copy_from_slice(&contribution.pq_attestation_hash); // 11: bytes32 pqAttestationHash
 
+    let mut out = Vec::with_capacity(head.len() + node_tail_len);
+    out.extend_from_slice(&head);
     // Tuple `c` dynamic tail:
-    out.extend_from_slice(&node_tail);
+    append_abi_bytes(&mut out, node_bytes);
 
     Ok(out)
 }
 
+#[inline]
 fn validate_node_id(node_id: &str) -> Result<(), String> {
-    if node_id.is_empty()
-        || node_id.len() > 128
-        || !node_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
+    let bytes = node_id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return Err("invalid node_id: expected 1-128 chars of [A-Za-z0-9._-]".into());
+    }
+    let mut ok = 1u8;
+    for &b in bytes {
+        ok &= NODE_ID_LUT[b as usize];
+    }
+    if ok == 0 {
         return Err("invalid node_id: expected 1-128 chars of [A-Za-z0-9._-]".into());
     }
     Ok(())
 }
 
+#[inline]
 fn parse_hex_bytes32(hex_str: &str, field: &'static str) -> Result<[u8; 32], String> {
     let trimmed = hex_str.strip_prefix("0x").unwrap_or(hex_str);
     if trimmed.len() != 64 {
         return Err(format!("{field} must be 64 hex characters"));
     }
-    let bytes = hex::decode(trimmed).map_err(|e| format!("invalid hex in {field}: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("{field} must decode to exactly 32 bytes"))
+    decode_hex_exact::<32>(trimmed.as_bytes())
+        .ok_or_else(|| format!("invalid hex in {field}: expected 64 hex characters"))
 }
 
-fn encode_u256_from_usize(v: usize) -> [u8; 32] {
-    encode_u64(v as u64)
+#[inline]
+fn write_u64_word(buf: &mut [u8], word_offset: usize, v: u64) {
+    buf[word_offset + 24..word_offset + 32].copy_from_slice(&v.to_be_bytes());
 }
 
-fn encode_u64(v: u64) -> [u8; 32] {
-    let mut word = [0u8; 32];
-    word[24..32].copy_from_slice(&v.to_be_bytes());
-    word
+#[inline]
+fn write_u32_word(buf: &mut [u8], word_offset: usize, v: u32) {
+    buf[word_offset + 28..word_offset + 32].copy_from_slice(&v.to_be_bytes());
 }
 
-fn encode_u32(v: u32) -> [u8; 32] {
-    let mut word = [0u8; 32];
-    word[28..32].copy_from_slice(&v.to_be_bytes());
-    word
+#[inline]
+const fn abi_bytes_encoded_len(len: usize) -> usize {
+    32 + ((len + 31) & !31)
 }
 
-fn encode_u8(v: u8) -> [u8; 32] {
-    let mut word = [0u8; 32];
-    word[31] = v;
-    word
-}
-
-fn encode_bool(v: bool) -> [u8; 32] {
-    encode_u8(u8::from(v))
-}
-
-/// ABI-encode Solidity `int16` as big-endian two's complement sign-extended to 256 bits.
-fn encode_i16(v: i16) -> [u8; 32] {
-    let fill = if v < 0 { 0xffu8 } else { 0x00u8 };
-    let mut word = [fill; 32];
-    word[30..32].copy_from_slice(&v.to_be_bytes());
-    word
-}
-
-fn encode_address(addr: &[u8; 20]) -> [u8; 32] {
-    let mut word = [0u8; 32];
-    word[12..32].copy_from_slice(addr);
-    word
-}
-
-/// ABI-encode dynamic `bytes` / `string`: 32-byte length word followed by right-zero-padded
-/// 32-byte chunks (`0` chunks when `data.is_empty()`).
-fn encode_abi_bytes(data: &[u8]) -> Vec<u8> {
-    let padded_len = if data.is_empty() {
-        0
-    } else {
-        data.len().div_ceil(32) * 32
-    };
-    let mut out = Vec::with_capacity(32 + padded_len);
-    out.extend_from_slice(&encode_u256_from_usize(data.len()));
+/// Directly append ABI-encoded dynamic `bytes` / `string` into `out`:
+/// 32-byte length word followed by right-zero-padded 32-byte chunks (`0` chunks when empty).
+#[inline]
+fn append_abi_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    const ZERO_PAD: [u8; 32] = [0u8; 32];
+    let mut len_word = [0u8; 32];
+    len_word[24..32].copy_from_slice(&(data.len() as u64).to_be_bytes());
+    out.extend_from_slice(&len_word);
     out.extend_from_slice(data);
-    out.resize(32 + padded_len, 0u8);
-    out
+    let rem = data.len() & 31;
+    if rem != 0 {
+        out.extend_from_slice(&ZERO_PAD[..32 - rem]);
+    }
 }
 
 #[cfg(test)]
@@ -369,6 +420,13 @@ mod tests {
         );
 
         // Verified against `EvoEpochRegistry.abi.json`, `PouiSettlement.abi.json`, and `cast sig`.
+        assert_eq!(SELECTOR_ACTIVE_EPOCH_ID, function_selector(SIG_ACTIVE_EPOCH_ID));
+        assert_eq!(SELECTOR_BIND_NODE_WALLET, function_selector(SIG_BIND_NODE_WALLET));
+        assert_eq!(SELECTOR_SETTLE_RECEIPT, function_selector(SIG_SETTLE_RECEIPT));
+        assert_eq!(
+            SELECTOR_SUBMIT_CONTRIBUTION,
+            function_selector(SIG_SUBMIT_CONTRIBUTION)
+        );
         assert_eq!(hex::encode(encode_active_epoch_id_call()), "f0ebc5f1");
         assert_eq!(
             hex::encode(function_selector(SIG_BIND_NODE_WALLET)),
@@ -381,6 +439,11 @@ mod tests {
         assert_eq!(
             hex::encode(function_selector(SIG_SUBMIT_CONTRIBUTION)),
             "049faa74"
+        );
+        let parsed = parse_nonzero_evm_address(POUI_SETTLEMENT_MAINNET).unwrap();
+        assert_eq!(
+            format_evm_address(&parsed),
+            POUI_SETTLEMENT_MAINNET.to_ascii_lowercase()
         );
     }
 
@@ -582,5 +645,94 @@ mod tests {
         bad.cosine_trust_bps = 500;
         bad.recipient = [0u8; 20];
         assert!(encode_submit_contribution_call(&bad, [0u8; 32]).is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_evo_chain_abi() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITERS: usize = 100_000;
+        let wallet =
+            parse_nonzero_evm_address("0x70997970C51812dc3A010C7d01b50e0d17dc79C8").unwrap();
+        let receipt = PouiWorkReceipt::new_sealed(
+            "bc250-home-01",
+            "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+            WorkClass::NullspaceDeltaStep,
+            hex::encode([0x11; 32]),
+            hex::encode([0x22; 32]),
+            hex::encode([0x33; 32]),
+            57,
+            1,
+            hex::encode([0x44; 32]),
+            true,
+        )
+        .unwrap();
+        let contrib = OnchainSubspaceContribution {
+            node_id: "bc250-home-01".to_string(),
+            recipient: wallet,
+            parent_epoch_id: 7,
+            base_backbone_sha256: [0x11; 32],
+            parent_delta_sha256: [0xaa; 32],
+            delta_sha256: [0xbb; 32],
+            expert_diff_count: 2,
+            l2_norm_micro: 125_000,
+            cosine_trust_bps: 8420,
+            ortho_leak_ppm: 3,
+            verifier_receipt_hash: [0x33; 32],
+            pq_attestation_hash: [0x44; 32],
+        };
+        let digest = contrib.compute_digest();
+
+        // Warmup
+        let b0 = encode_bind_node_wallet_call("bc250-home-01", wallet).unwrap();
+        let s0 = encode_settle_receipt_call(&receipt, wallet, [0x55; 32]).unwrap();
+        let c0 = encode_submit_contribution_call(&contrib, digest).unwrap();
+
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            let out =
+                encode_bind_node_wallet_call(black_box("bc250-home-01"), black_box(wallet))
+                    .unwrap();
+            black_box(out);
+        }
+        let ns_bind = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+        let ops_bind = 1e9 / ns_bind;
+
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            let out = encode_settle_receipt_call(
+                black_box(&receipt),
+                black_box(wallet),
+                black_box([0x55; 32]),
+            )
+            .unwrap();
+            black_box(out);
+        }
+        let ns_settle = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+        let ops_settle = 1e9 / ns_settle;
+
+        let t2 = Instant::now();
+        for _ in 0..ITERS {
+            let out =
+                encode_submit_contribution_call(black_box(&contrib), black_box(digest)).unwrap();
+            black_box(out);
+        }
+        let ns_submit = t2.elapsed().as_nanos() as f64 / ITERS as f64;
+        let ops_submit = 1e9 / ns_submit;
+
+        println!(
+            "BENCH evo_chain::encode_bind_node_wallet_call   iters={ITERS}: {ns_bind:.1} ns/op ({ops_bind:.0} ops/s) len={}",
+            b0.len()
+        );
+        println!(
+            "BENCH evo_chain::encode_settle_receipt_call     iters={ITERS}: {ns_settle:.1} ns/op ({ops_settle:.0} ops/s) len={}",
+            s0.len()
+        );
+        println!(
+            "BENCH evo_chain::encode_submit_contribution_call iters={ITERS}: {ns_submit:.1} ns/op ({ops_submit:.0} ops/s) len={}",
+            c0.len()
+        );
     }
 }

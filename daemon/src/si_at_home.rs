@@ -10,8 +10,8 @@
 
 #![deny(warnings)]
 
+use ring::digest as ring_digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 /// Canonical outbound-only SI @ Home Mainnet relay endpoint (zero inbound ports required).
@@ -673,19 +673,59 @@ impl PouiWorkReceipt {
 
     /// Deterministically compute the canonical SHA-256 content digest over all receipt fields.
     pub fn compute_digest(&self) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(POUI_RECEIPT_DOMAIN);
-        update_len_prefixed(&mut hasher, self.node_id.as_bytes());
-        update_len_prefixed(&mut hasher, self.wallet_address.as_bytes());
-        update_len_prefixed(&mut hasher, self.work_class.domain_tag());
-        update_len_prefixed(&mut hasher, self.model_sha256.as_bytes());
-        update_len_prefixed(&mut hasher, self.input_digest.as_bytes());
-        update_len_prefixed(&mut hasher, self.output_digest.as_bytes());
-        hasher.update(self.verified_tokens.to_be_bytes());
-        hasher.update(self.verified_rollouts_passed.to_be_bytes());
-        update_len_prefixed(&mut hasher, self.spot_check_seed.as_bytes());
-        hasher.update([u8::from(self.spot_check_passed)]);
-        hex::encode(hasher.finalize())
+        let hex_bytes = self.compute_digest_hex_bytes();
+        String::from_utf8(hex_bytes.to_vec()).expect("ASCII hex digest is valid UTF-8")
+    }
+
+    #[inline]
+    fn write_receipt_payload(&self, dst: &mut [u8]) -> usize {
+        let mut pos = 0usize;
+        dst[pos..pos + POUI_RECEIPT_DOMAIN.len()].copy_from_slice(POUI_RECEIPT_DOMAIN);
+        pos += POUI_RECEIPT_DOMAIN.len();
+        write_len_prefixed(dst, &mut pos, self.node_id.as_bytes());
+        write_len_prefixed(dst, &mut pos, self.wallet_address.as_bytes());
+        write_len_prefixed(dst, &mut pos, self.work_class.domain_tag());
+        write_len_prefixed(dst, &mut pos, self.model_sha256.as_bytes());
+        write_len_prefixed(dst, &mut pos, self.input_digest.as_bytes());
+        write_len_prefixed(dst, &mut pos, self.output_digest.as_bytes());
+        dst[pos..pos + 8].copy_from_slice(&self.verified_tokens.to_be_bytes());
+        pos += 8;
+        dst[pos..pos + 4].copy_from_slice(&self.verified_rollouts_passed.to_be_bytes());
+        pos += 4;
+        write_len_prefixed(dst, &mut pos, self.spot_check_seed.as_bytes());
+        dst[pos] = u8::from(self.spot_check_passed);
+        pos + 1
+    }
+
+    /// Compute the 64-byte lowercase ASCII hex SHA-256 receipt digest entirely on the stack
+    /// (heap fallback only when the serialized payload exceeds 512 bytes).
+    #[inline]
+    fn compute_digest_hex_bytes(&self) -> [u8; 64] {
+        let domain_tag = self.work_class.domain_tag();
+        let total_len = POUI_RECEIPT_DOMAIN.len()
+            + (7 * 4)
+            + 8
+            + 4
+            + 1
+            + self.node_id.len()
+            + self.wallet_address.len()
+            + domain_tag.len()
+            + self.model_sha256.len()
+            + self.input_digest.len()
+            + self.output_digest.len()
+            + self.spot_check_seed.len();
+
+        let digest = if total_len <= 512 {
+            let mut stack_buf = [0u8; 512];
+            let written = self.write_receipt_payload(&mut stack_buf[..total_len]);
+            ring_digest::digest(&ring_digest::SHA256, &stack_buf[..written])
+        } else {
+            let mut heap_buf = vec![0u8; total_len];
+            let written = self.write_receipt_payload(&mut heap_buf);
+            ring_digest::digest(&ring_digest::SHA256, &heap_buf[..written])
+        };
+
+        encode_hex_32(digest.as_ref())
     }
 
     /// Verify field integrity and constant-time equality of `receipt_digest`.
@@ -696,8 +736,8 @@ impl PouiWorkReceipt {
         if validate_hex_sha256(&self.receipt_digest, "receipt_digest").is_err() {
             return false;
         }
-        let expected = self.compute_digest();
-        bool::from(self.receipt_digest.as_bytes().ct_eq(expected.as_bytes()))
+        let expected = self.compute_digest_hex_bytes();
+        bool::from(self.receipt_digest.as_bytes().ct_eq(&expected))
     }
 
     /// Deterministically compute AI Coin reward micro-units (`1 AI = 1_000_000` micro-units).
@@ -744,18 +784,92 @@ impl PouiWorkReceipt {
     }
 }
 
-fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
-    hasher.update((bytes.len() as u32).to_be_bytes());
-    hasher.update(bytes);
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+const NODE_ID_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            lut[i] = 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
+const HEX_LOWER_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            lut[i] = 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
+const HEX_ANY_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if b.is_ascii_hexdigit() {
+            lut[i] = 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
+const BECH32_CHAR_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+            lut[i] = 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
+#[inline]
+fn write_len_prefixed(dst: &mut [u8], pos: &mut usize, bytes: &[u8]) {
+    dst[*pos..*pos + 4].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+    *pos += 4;
+    dst[*pos..*pos + bytes.len()].copy_from_slice(bytes);
+    *pos += bytes.len();
 }
 
+#[inline]
+fn encode_hex_32(raw: &[u8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut i = 0;
+    while i < 32 {
+        let b = raw[i];
+        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        i += 1;
+    }
+    out
+}
+
+#[inline]
 fn validate_node_id(node_id: &str) -> Result<(), ReceiptValidationError> {
-    if node_id.is_empty()
-        || node_id.len() > 128
-        || !node_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
+    let bytes = node_id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return Err(ReceiptValidationError::InvalidNodeId);
+    }
+    let mut ok = 1u8;
+    for &b in bytes {
+        ok &= NODE_ID_LUT[b as usize];
+    }
+    if ok == 0 {
         return Err(ReceiptValidationError::InvalidNodeId);
     }
     Ok(())
@@ -764,59 +878,106 @@ fn validate_node_id(node_id: &str) -> Result<(), ReceiptValidationError> {
 /// Strictly validate a public wallet address while rejecting empty strings, filesystem paths,
 /// whitespace/control chars, and accidental secret/private-key material.
 pub fn validate_wallet_address(addr: &str) -> Result<(), ReceiptValidationError> {
-    if addr.is_empty() || addr.trim() != addr || !(16..=128).contains(&addr.len()) {
+    let bytes = addr.as_bytes();
+    let len = bytes.len();
+
+    // Fast path — Format 1: EVM `0x` + 40 ASCII hex characters (42 bytes total).
+    // Valid `0x[0-9a-fA-F]{40}` cannot contain whitespace, control chars, filesystem paths,
+    // or any forbidden secret/private-key token (`sk-`, `ghp_`, `nsec1`, `xprv`, etc.).
+    if len == 42 && bytes[0] == b'0' && bytes[1] == b'x' {
+        let mut ok = 1u8;
+        for &b in &bytes[2..] {
+            ok &= HEX_ANY_LUT[b as usize];
+        }
+        return if ok != 0 {
+            Ok(())
+        } else {
+            Err(ReceiptValidationError::InvalidWalletAddress)
+        };
+    }
+
+    // Format 2: Bech32 / Lux / Hanzo / AI Chain public address (20..=128 ASCII chars `[A-Za-z0-9_-]`).
+    if !(20..=128).contains(&len) {
         return Err(ReceiptValidationError::InvalidWalletAddress);
     }
-    if addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+
+    // Single-pass charset check + ASCII lowercase into stack buffer (zero heap allocations).
+    // Strict `[A-Za-z0-9_-]` automatically rejects whitespace, control chars, `/`, `\`, `..`,
+    // `~`, and `://`.
+    let mut lower = [0u8; 128];
+    let mut ok = 1u8;
+    for i in 0..len {
+        let b = bytes[i];
+        ok &= BECH32_CHAR_LUT[b as usize];
+        lower[i] = b.to_ascii_lowercase();
+    }
+    if ok == 0 {
         return Err(ReceiptValidationError::InvalidWalletAddress);
     }
-    // Reject filesystem paths, URLs, and obvious secret/private-key prefixes.
-    let lower = addr.to_ascii_lowercase();
-    for forbidden in [
-        "/", "\\", "..", "~", "://", "sk-", "ghp_", "gho_", "nsec1", "xprv", "private", "secret",
-        "bearer",
-    ] {
-        if lower.contains(forbidden) {
+    let lower = &lower[..len];
+
+    let valid_prefix = lower.starts_with(b"hanzo1")
+        || lower.starts_with(b"lux1")
+        || lower.starts_with(b"ai1")
+        || lower.starts_with(b"x-lux1")
+        || lower.starts_with(b"p-lux1")
+        || lower.starts_with(b"c-lux1");
+    if !valid_prefix {
+        return Err(ReceiptValidationError::InvalidWalletAddress);
+    }
+
+    // Reject forbidden secret/private-key substrings representable in `[a-z0-9_-]`.
+    for i in 0..len {
+        let tail = &lower[i..];
+        let forbidden = match tail[0] {
+            b's' => tail.starts_with(b"sk-") || tail.starts_with(b"secret"),
+            b'g' => tail.starts_with(b"ghp_") || tail.starts_with(b"gho_"),
+            b'n' => tail.starts_with(b"nsec1"),
+            b'x' => tail.starts_with(b"xprv"),
+            b'p' => tail.starts_with(b"private"),
+            b'b' => tail.starts_with(b"bearer"),
+            _ => false,
+        };
+        if forbidden {
             return Err(ReceiptValidationError::InvalidWalletAddress);
         }
     }
 
-    // Format 1: EVM 0x + 40 hex characters (42 chars total).
-    if let Some(hex_part) = addr.strip_prefix("0x") {
-        if hex_part.len() == 40 && hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Ok(());
-        }
-        return Err(ReceiptValidationError::InvalidWalletAddress);
-    }
-
-    // Format 2: Bech32 / Lux / Hanzo / AI Chain public address (e.g., hanzo1..., lux1..., ai1..., X-lux1...).
-    let valid_chars = addr
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
-    let valid_prefix = ["hanzo1", "lux1", "ai1", "x-lux1", "p-lux1", "c-lux1"]
-        .iter()
-        .any(|p| lower.starts_with(p));
-    if valid_chars && valid_prefix && addr.len() >= 20 {
-        return Ok(());
-    }
-
-    Err(ReceiptValidationError::InvalidWalletAddress)
+    Ok(())
 }
 
+#[inline]
 fn validate_hex_sha256(s: &str, field: &'static str) -> Result<(), ReceiptValidationError> {
-    if s.len() != 64
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    let bytes = s.as_bytes();
+    if bytes.len() != 64 {
+        return Err(ReceiptValidationError::InvalidHexDigest(field));
+    }
+    let mut ok = 1u8;
+    for &b in bytes {
+        ok &= HEX_LOWER_LUT[b as usize];
+    }
+    if ok == 0 {
         return Err(ReceiptValidationError::InvalidHexDigest(field));
     }
     Ok(())
 }
 
+#[inline]
 fn validate_nonzero_sha256(s: &str, field: &'static str) -> Result<(), ReceiptValidationError> {
-    validate_hex_sha256(s, field)?;
-    if s.bytes().all(|b| b == b'0') {
+    let bytes = s.as_bytes();
+    if bytes.len() != 64 {
+        return Err(ReceiptValidationError::InvalidHexDigest(field));
+    }
+    let mut ok = 1u8;
+    let mut any_nonzero = 0u8;
+    for &b in bytes {
+        ok &= HEX_LOWER_LUT[b as usize];
+        any_nonzero |= b ^ b'0';
+    }
+    if ok == 0 {
+        return Err(ReceiptValidationError::InvalidHexDigest(field));
+    }
+    if any_nonzero == 0 {
         return Err(ReceiptValidationError::ZeroDigest(field));
     }
     Ok(())
@@ -825,9 +986,95 @@ fn validate_nonzero_sha256(s: &str, field: &'static str) -> Result<(), ReceiptVa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn sha(byte: u8) -> String {
         hex::encode(Sha256::digest([byte]))
+    }
+
+    fn reference_compute_digest_sha2(r: &PouiWorkReceipt) -> String {
+        let mut h = Sha256::new();
+        h.update(POUI_RECEIPT_DOMAIN);
+        for slice in [
+            r.node_id.as_bytes(),
+            r.wallet_address.as_bytes(),
+            r.work_class.domain_tag(),
+            r.model_sha256.as_bytes(),
+            r.input_digest.as_bytes(),
+            r.output_digest.as_bytes(),
+        ] {
+            h.update((slice.len() as u32).to_be_bytes());
+            h.update(slice);
+        }
+        h.update(r.verified_tokens.to_be_bytes());
+        h.update(r.verified_rollouts_passed.to_be_bytes());
+        h.update((r.spot_check_seed.len() as u32).to_be_bytes());
+        h.update(r.spot_check_seed.as_bytes());
+        h.update([u8::from(r.spot_check_passed)]);
+        hex::encode(h.finalize())
+    }
+
+    #[test]
+    fn poui_digest_ring_matches_sha2_reference_for_stack_and_heap_paths() {
+        // Stack path (<= 512 bytes)
+        let small = PouiWorkReceipt::new_sealed(
+            "bc250-livingroom-01",
+            "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            WorkClass::NullspaceDeltaStep,
+            sha(1),
+            sha(2),
+            sha(3),
+            10_000,
+            4,
+            sha(4),
+            true,
+        )
+        .unwrap();
+        assert_eq!(small.compute_digest(), reference_compute_digest_sha2(&small));
+        assert_eq!(
+            small.receipt_digest,
+            "63d2ebba113af90910954d3a57756d8e082c5530fc0213e10aa5e55307c7020f"
+        );
+        assert!(small.verify_digest());
+
+        // Heap fallback path (> 512 bytes: max-length 128B node_id + 128B Bech32 wallet)
+        let long_node = "n".repeat(128);
+        let long_wallet = format!("hanzo1{}", "q".repeat(122));
+        let large = PouiWorkReceipt::new_sealed(
+            long_node,
+            long_wallet,
+            WorkClass::NullspaceDeltaStep,
+            sha(5),
+            sha(6),
+            sha(7),
+            u64::MAX,
+            u32::MAX,
+            sha(8),
+            false,
+        )
+        .unwrap();
+        assert_eq!(large.compute_digest(), reference_compute_digest_sha2(&large));
+        assert!(large.verify_digest());
+
+        // Verify wallet edge cases: embedded secret words inside Bech32 prefix, uppercase 0X, etc.
+        assert!(validate_wallet_address("hanzo1qqqqqqqqqqqqqqsecretqqqqq").is_err());
+        assert!(validate_wallet_address("hanzo1qqqqqqqqqqqqqqPRIVATEqqqq").is_err());
+        assert!(validate_wallet_address("hanzo1qqqqqqqqqqqqqqxprvqqqqqqq").is_err());
+        assert!(validate_wallet_address("hanzo1qqqqqqqqqqqqqqbearerqqqqq").is_err());
+        assert!(validate_wallet_address("0X71C7656EC7ab88b098defB751B7401B5f6d8976F").is_err());
+        assert!(validate_wallet_address("X-lux1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh").is_ok());
+
+        // Verify nonzero vs invalid hex error precedence.
+        assert_eq!(
+            validate_nonzero_sha256(&"0".repeat(64), "model_sha256"),
+            Err(ReceiptValidationError::ZeroDigest("model_sha256"))
+        );
+        let mut bad_hex = "0".repeat(63);
+        bad_hex.push('Z');
+        assert_eq!(
+            validate_nonzero_sha256(&bad_hex, "model_sha256"),
+            Err(ReceiptValidationError::InvalidHexDigest("model_sha256"))
+        );
     }
 
     #[test]
@@ -1338,5 +1585,84 @@ mod tests {
                 "wallet {bad_wallet:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_poui_receipt_digest() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITERS: usize = 100_000;
+        let receipt = PouiWorkReceipt::new_sealed(
+            "bc250-livingroom-01",
+            "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            WorkClass::NullspaceDeltaStep,
+            sha(1),
+            sha(2),
+            sha(3),
+            10_000,
+            4,
+            sha(4),
+            true,
+        )
+        .unwrap();
+        let bech32_wallet = "hanzo1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+
+        // Warmup
+        let expected_digest = receipt.compute_digest();
+        assert_eq!(expected_digest, receipt.receipt_digest);
+        assert!(receipt.verify_digest());
+
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            let d = black_box(&receipt).compute_digest();
+            black_box(d);
+        }
+        let dt_compute = t0.elapsed();
+        let ns_compute = dt_compute.as_nanos() as f64 / ITERS as f64;
+        let ops_compute = 1e9 / ns_compute;
+
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            let ok = black_box(&receipt).verify_digest();
+            black_box(ok);
+        }
+        let dt_verify = t1.elapsed();
+        let ns_verify = dt_verify.as_nanos() as f64 / ITERS as f64;
+        let ops_verify = 1e9 / ns_verify;
+
+        let t2 = Instant::now();
+        for _ in 0..ITERS {
+            let r = black_box(&receipt).validate_fields();
+            let _ = black_box(r);
+        }
+        let dt_validate = t2.elapsed();
+        let ns_validate = dt_validate.as_nanos() as f64 / ITERS as f64;
+        let ops_validate = 1e9 / ns_validate;
+
+        let t3 = Instant::now();
+        for _ in 0..ITERS {
+            let r1 = validate_wallet_address(black_box(&receipt.wallet_address));
+            let r2 = validate_wallet_address(black_box(bech32_wallet));
+            let _ = black_box((r1, r2));
+        }
+        let dt_wallet = t3.elapsed();
+        let ns_wallet = dt_wallet.as_nanos() as f64 / (ITERS * 2) as f64;
+        let ops_wallet = 1e9 / ns_wallet;
+
+        println!(
+            "BENCH si_at_home::compute_digest iters={ITERS}: {ns_compute:.1} ns/op ({ops_compute:.0} ops/s) digest={expected_digest}"
+        );
+        println!(
+            "BENCH si_at_home::verify_digest  iters={ITERS}: {ns_verify:.1} ns/op ({ops_verify:.0} ops/s)"
+        );
+        println!(
+            "BENCH si_at_home::validate_fields iters={ITERS}: {ns_validate:.1} ns/op ({ops_validate:.0} ops/s)"
+        );
+        println!(
+            "BENCH si_at_home::validate_wallet iters={}: {ns_wallet:.1} ns/op ({ops_wallet:.0} ops/s)",
+            ITERS * 2
+        );
     }
 }

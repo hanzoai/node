@@ -11,8 +11,8 @@
 
 #![deny(warnings)]
 
+use ring::digest as ring_digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Canonical schema version for the HIP-0310 / ZIP-0095 7-resource oracle rate schedule.
 pub const SCHEMA_VERSION: &str = "hanzo-open-ai-market-rates/v1";
@@ -278,57 +278,62 @@ impl MarketRateSchedule {
     ///   `ai_usd_price` yields a zero breakdown (`poui_weight = 0`, `ai_micro_units = 0`).
     /// - Whenever `!poui_verified` OR `(active_hours == 0.0 && allocated_storage_gb == 0.0)`,
     ///   `w_PoUI = 0` so `verified_total_usd = 0.0` and `ai_micro_units = 0`.
+    #[inline]
     pub fn compute_fair_payout(
         &self,
         usage: &ResourceUsage,
         poui_verified: bool,
         ai_usd_price: f64,
     ) -> FairPayoutBreakdown {
-        let rates_ok = [
-            self.gpu_usd_per_vram_gb_hr,
-            self.gpu_ref_tok_s,
-            self.cpu_usd_per_core_hr,
-            self.npu_usd_per_device_hr,
-            self.ram_usd_per_gb_hr,
-            self.storage_usd_per_gb_day,
-            self.disk_io_usd_per_tb,
-            self.bandwidth_usd_per_gb,
-        ]
-        .iter()
-        .all(|r| r.is_finite() && *r > 0.0);
+        const MBPS_HR_TO_GB: f64 = 3600.0 / 8000.0;
 
-        let usage_ok = [
-            usage.active_hours,
-            usage.committed_vram_gb,
-            usage.effective_tok_s,
-            usage.committed_cpu_cores,
-            usage.npu_devices,
-            usage.committed_ram_gb,
-            usage.allocated_storage_gb,
-            usage.disk_io_tb,
-            usage.egress_gb,
-            usage.max_upload_mbps,
-        ]
-        .iter()
-        .all(|v| v.is_finite() && *v >= 0.0);
+        #[inline(always)]
+        fn pos_finite(x: f64) -> bool {
+            x.is_finite() & (x > 0.0)
+        }
 
-        if !rates_ok || !usage_ok || !ai_usd_price.is_finite() || ai_usd_price <= 0.0 {
+        #[inline(always)]
+        fn nonneg_finite(x: f64) -> bool {
+            x.is_finite() & (x >= 0.0)
+        }
+
+        // Branchless single-check validation over all 8 rates, 10 usage dimensions, and price.
+        let all_valid = pos_finite(self.gpu_usd_per_vram_gb_hr)
+            & pos_finite(self.gpu_ref_tok_s)
+            & pos_finite(self.cpu_usd_per_core_hr)
+            & pos_finite(self.npu_usd_per_device_hr)
+            & pos_finite(self.ram_usd_per_gb_hr)
+            & pos_finite(self.storage_usd_per_gb_day)
+            & pos_finite(self.disk_io_usd_per_tb)
+            & pos_finite(self.bandwidth_usd_per_gb)
+            & pos_finite(ai_usd_price)
+            & nonneg_finite(usage.active_hours)
+            & nonneg_finite(usage.committed_vram_gb)
+            & nonneg_finite(usage.effective_tok_s)
+            & nonneg_finite(usage.committed_cpu_cores)
+            & nonneg_finite(usage.npu_devices)
+            & nonneg_finite(usage.committed_ram_gb)
+            & nonneg_finite(usage.allocated_storage_gb)
+            & nonneg_finite(usage.disk_io_tb)
+            & nonneg_finite(usage.egress_gb)
+            & nonneg_finite(usage.max_upload_mbps);
+
+        if !all_valid {
             return FairPayoutBreakdown::zero();
         }
 
+        let h = usage.active_hours;
         let gpu_throughput_multiplier = (usage.effective_tok_s / self.gpu_ref_tok_s)
             .clamp(GPU_THROUGHPUT_MULT_MIN, GPU_THROUGHPUT_MULT_MAX);
-        let gpu_usd = usage.committed_vram_gb
-            * usage.active_hours
-            * self.gpu_usd_per_vram_gb_hr
-            * gpu_throughput_multiplier;
-        let cpu_usd = usage.committed_cpu_cores * usage.active_hours * self.cpu_usd_per_core_hr;
-        let npu_usd = usage.npu_devices * usage.active_hours * self.npu_usd_per_device_hr;
-        let ram_usd = usage.committed_ram_gb * usage.active_hours * self.ram_usd_per_gb_hr;
+        let gpu_usd =
+            usage.committed_vram_gb * h * self.gpu_usd_per_vram_gb_hr * gpu_throughput_multiplier;
+        let cpu_usd = usage.committed_cpu_cores * h * self.cpu_usd_per_core_hr;
+        let npu_usd = usage.npu_devices * h * self.npu_usd_per_device_hr;
+        let ram_usd = usage.committed_ram_gb * h * self.ram_usd_per_gb_hr;
         let storage_usd = usage.allocated_storage_gb * self.storage_usd_per_gb_day;
         let disk_io_usd = usage.disk_io_tb * self.disk_io_usd_per_tb;
 
-        let max_egress_gb = usage.max_upload_mbps * usage.active_hours * 3600.0 / 8000.0;
+        let max_egress_gb = usage.max_upload_mbps * h * MBPS_HR_TO_GB;
         let capped_egress_gb = usage.egress_gb.min(max_egress_gb);
         let bandwidth_usd = capped_egress_gb * self.bandwidth_usd_per_gb;
 
@@ -338,16 +343,12 @@ impl MarketRateSchedule {
             return FairPayoutBreakdown::zero();
         }
 
-        let is_idle = usage.active_hours == 0.0 && usage.allocated_storage_gb == 0.0;
-        let poui_weight: u8 = if !poui_verified || is_idle { 0 } else { 1 };
+        let is_idle = (h == 0.0) & (usage.allocated_storage_gb == 0.0);
+        let poui_weight: u8 = u8::from(poui_verified & !is_idle);
 
-        let verified_total_usd = if poui_weight == 0 {
-            0.0
-        } else {
-            raw_total_usd
-        };
+        let verified_total_usd = if poui_weight == 0 { 0.0 } else { raw_total_usd };
 
-        let ai_micro_units = if poui_weight == 0 || verified_total_usd <= 0.0 {
+        let ai_micro_units = if (poui_weight == 0) | (verified_total_usd <= 0.0) {
             0
         } else {
             let micros_f64 = (verified_total_usd / ai_usd_price) * (MICRO_UNITS_PER_AI as f64);
@@ -402,6 +403,7 @@ impl DiscoveryCreditLedger {
     }
 
     /// Record a verified scientific outcome, awarding exact `1` credit at 1:1 parity.
+    #[inline]
     pub fn record(&mut self, kind: ScientificOutcome) -> u64 {
         match kind {
             ScientificOutcome::ConfirmedImprovement => {
@@ -415,6 +417,7 @@ impl DiscoveryCreditLedger {
     }
 
     /// Total symmetric scientific credits accrued across confirmed improvements and falsifications.
+    #[inline]
     pub fn total_credits(&self) -> u64 {
         self.discovery_credits
             .saturating_add(self.falsification_credits)
@@ -439,6 +442,7 @@ pub struct AutoStakeSplit {
 /// with zero dust loss (`staked_for_si_micro_units + liquid_ai_micro_units == net_ai_micro_units`).
 ///
 /// Fails closed if `auto_stake_pct > 100`.
+#[inline]
 pub fn split_daily_auto_stake(
     net_ai_micro_units: u64,
     auto_stake_pct: u8,
@@ -448,8 +452,16 @@ pub fn split_daily_auto_stake(
             "invalid auto_stake_pct {auto_stake_pct}: must be within 0..=100"
         ));
     }
-    let staked_for_si_micro_units =
-        ((u128::from(net_ai_micro_units) * u128::from(auto_stake_pct)) / 100u128) as u64;
+    let pct = u64::from(auto_stake_pct);
+    // Exact 64-bit arithmetic matching `((u128::from(net) * u128::from(pct)) / 100) as u64`
+    // for every `net: u64` and `pct: 0..=100` without invoking 128-bit `__udivti3`.
+    let staked_for_si_micro_units = if net_ai_micro_units <= u64::MAX / 100 {
+        (net_ai_micro_units * pct) / 100
+    } else {
+        let q = net_ai_micro_units / 100;
+        let r = net_ai_micro_units % 100;
+        q * pct + (r * pct) / 100
+    };
     let liquid_ai_micro_units = net_ai_micro_units - staked_for_si_micro_units;
     Ok(AutoStakeSplit {
         net_ai_micro_units,
@@ -502,17 +514,48 @@ impl RewardMode {
     }
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
 /// Derive a one-way ephemeral Axis 1 anonymous batch identifier `"anon-<16-hex>"` using SHA-256,
 /// stripping any persistent `node_id` / `owner_id` before upstream DP aggregation (HIP-0310 §7.1).
 pub fn ephemeral_anon_batch_id(salt: &[u8], batch_sha256: &[u8; 32], nonce: u64) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(ANON_BATCH_DOMAIN);
-    hasher.update((salt.len() as u64).to_be_bytes());
-    hasher.update(salt);
-    hasher.update(batch_sha256);
-    hasher.update(nonce.to_be_bytes());
-    let digest = hasher.finalize();
-    format!("anon-{}", hex::encode(&digest[..8]))
+    const FIXED_OVERHEAD: usize = ANON_BATCH_DOMAIN.len() + 8 + 32 + 8;
+    let total_len = FIXED_OVERHEAD.saturating_add(salt.len());
+    let digest = if total_len <= 256 {
+        let mut buf = [0u8; 256];
+        let mut pos = 0usize;
+        buf[pos..pos + ANON_BATCH_DOMAIN.len()].copy_from_slice(ANON_BATCH_DOMAIN);
+        pos += ANON_BATCH_DOMAIN.len();
+        buf[pos..pos + 8].copy_from_slice(&(salt.len() as u64).to_be_bytes());
+        pos += 8;
+        buf[pos..pos + salt.len()].copy_from_slice(salt);
+        pos += salt.len();
+        buf[pos..pos + 32].copy_from_slice(batch_sha256);
+        pos += 32;
+        buf[pos..pos + 8].copy_from_slice(&nonce.to_be_bytes());
+        pos += 8;
+        ring_digest::digest(&ring_digest::SHA256, &buf[..pos])
+    } else {
+        let mut ctx = ring_digest::Context::new(&ring_digest::SHA256);
+        ctx.update(ANON_BATCH_DOMAIN);
+        ctx.update(&(salt.len() as u64).to_be_bytes());
+        ctx.update(salt);
+        ctx.update(batch_sha256);
+        ctx.update(&nonce.to_be_bytes());
+        ctx.finish()
+    };
+
+    let raw = digest.as_ref();
+    let mut out = [0u8; 21];
+    out[0..5].copy_from_slice(b"anon-");
+    let mut i = 0;
+    while i < 8 {
+        let b = raw[i];
+        out[5 + i * 2] = HEX_LOWER[(b >> 4) as usize];
+        out[5 + i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        i += 1;
+    }
+    String::from_utf8(out.to_vec()).expect("ASCII anon batch id is valid UTF-8")
 }
 
 /// User-declared hardware resource ceilings for Axis 2 & Axis 3 participation (HIP-0310 §7.2).
@@ -633,10 +676,9 @@ impl DeclaredWindow {
         }
     }
 
-    /// Map this local schedule window (including local and UTC midnight wraps) into sorted,
-    /// disjoint, non-empty UTC intervals within `0..=1440`, reserving `winddown_mins` at the
-    /// end of the window for graceful checkpoint drain.
-    pub fn utc_active_intervals(&self) -> Result<Vec<(u16, u16)>, String> {
+    /// Stack-allocated UTC active interval helper (zero heap allocations per window).
+    #[inline]
+    fn utc_active_intervals_inline(&self) -> Result<([(u16, u16); 2], usize), String> {
         if self.start_local_min >= MINUTES_PER_DAY {
             return Err(format!(
                 "invalid start_local_min {}: must be in 0..1440",
@@ -674,7 +716,7 @@ impl DeclaredWindow {
 
         let active_duration = raw_duration - self.winddown_mins;
         if active_duration == MINUTES_PER_DAY {
-            return Ok(vec![(0, MINUTES_PER_DAY)]);
+            return Ok(([(0, MINUTES_PER_DAY), (0, 0)], 1));
         }
 
         let utc_start = (i32::from(self.start_local_min) - i32::from(self.utc_offset_mins))
@@ -682,11 +724,19 @@ impl DeclaredWindow {
         let utc_end = utc_start + active_duration;
 
         if utc_end <= MINUTES_PER_DAY {
-            Ok(vec![(utc_start, utc_end)])
+            Ok(([(utc_start, utc_end), (0, 0)], 1))
         } else {
             let wrap_end = utc_end - MINUTES_PER_DAY;
-            Ok(vec![(0, wrap_end), (utc_start, MINUTES_PER_DAY)])
+            Ok(([(0, wrap_end), (utc_start, MINUTES_PER_DAY)], 2))
         }
+    }
+
+    /// Map this local schedule window (including local and UTC midnight wraps) into sorted,
+    /// disjoint, non-empty UTC intervals within `0..=1440`, reserving `winddown_mins` at the
+    /// end of the window for graceful checkpoint drain.
+    pub fn utc_active_intervals(&self) -> Result<Vec<(u16, u16)>, String> {
+        let (arr, len) = self.utc_active_intervals_inline()?;
+        Ok(arr[..len].to_vec())
     }
 }
 
@@ -695,35 +745,81 @@ impl DeclaredWindow {
 pub fn merge_follow_the_sun_utc_coverage(
     windows: &[DeclaredWindow],
 ) -> Result<Vec<(u16, u16)>, String> {
-    let mut intervals: Vec<(u16, u16)> = Vec::new();
-    for w in windows {
-        intervals.extend(w.utc_active_intervals()?);
-    }
-    if intervals.is_empty() {
+    if windows.is_empty() {
         return Ok(Vec::new());
     }
-    intervals.sort_unstable();
-    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(intervals.len());
-    for (start, end) in intervals {
-        if let Some(last) = merged.last_mut() {
-            if start <= last.1 {
-                if end > last.1 {
-                    last.1 = end;
-                }
-                continue;
-            }
-        }
-        merged.push((start, end));
+    let mut intervals: Vec<(u16, u16)> = Vec::with_capacity(windows.len() * 2);
+    for w in windows {
+        let (arr, len) = w.utc_active_intervals_inline()?;
+        intervals.extend_from_slice(&arr[..len]);
     }
-    Ok(merged)
+    if intervals.is_empty() {
+        return Ok(intervals);
+    }
+    intervals.sort_unstable();
+    // Merge overlapping/adjacent intervals in place (single heap allocation total).
+    let mut write = 0usize;
+    for read in 1..intervals.len() {
+        let (start, end) = intervals[read];
+        if start <= intervals[write].1 {
+            if end > intervals[write].1 {
+                intervals[write].1 = end;
+            }
+        } else {
+            write += 1;
+            intervals[write] = (start, end);
+        }
+    }
+    intervals.truncate(write + 1);
+    Ok(intervals)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
         (a - b).abs() <= eps
+    }
+
+    #[test]
+    fn ephemeral_anon_batch_id_ring_matches_sha2_reference_small_and_large_salt() {
+        let batch_sha = [0xab; 32];
+        for salt in [b"ephemeral-salt-a".as_slice(), &[0x5au8; 512]] {
+            let mut h = Sha256::new();
+            h.update(ANON_BATCH_DOMAIN);
+            h.update((salt.len() as u64).to_be_bytes());
+            h.update(salt);
+            h.update(batch_sha);
+            h.update(42u64.to_be_bytes());
+            let expected = format!("anon-{}", hex::encode(&h.finalize()[..8]));
+            assert_eq!(ephemeral_anon_batch_id(salt, &batch_sha, 42), expected);
+        }
+    }
+
+    #[test]
+    fn split_daily_auto_stake_64bit_matches_u128_reference_across_boundaries() {
+        for net in [
+            0u64,
+            1,
+            99,
+            100,
+            1_000_003,
+            u64::MAX / 100 - 1,
+            u64::MAX / 100,
+            u64::MAX / 100 + 1,
+            u64::MAX - 99,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            for pct in 0u8..=100u8 {
+                let got = split_daily_auto_stake(net, pct).unwrap();
+                let ref_staked = ((u128::from(net) * u128::from(pct)) / 100u128) as u64;
+                assert_eq!(got.staked_for_si_micro_units, ref_staked);
+                assert_eq!(got.liquid_ai_micro_units, net - ref_staked);
+            }
+        }
     }
 
     #[test]
@@ -1128,5 +1224,94 @@ mod tests {
         assert!(DeclaredWindow::default_overnight(900)
             .utc_active_intervals()
             .is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_hip0310_economics() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITERS: usize = 100_000;
+        let sched = MarketRateSchedule::default();
+        let usage = ResourceUsage {
+            active_hours: 4.0,
+            committed_vram_gb: 24.0,
+            effective_tok_s: 200.0,
+            committed_cpu_cores: 8.0,
+            npu_devices: 1.0,
+            committed_ram_gb: 32.0,
+            allocated_storage_gb: 500.0,
+            disk_io_tb: 2.0,
+            egress_gb: 10.0,
+            max_upload_mbps: 100.0,
+        };
+        let batch_sha = [0xab; 32];
+        let global_fleet = [
+            DeclaredWindow::default_overnight(-480),
+            DeclaredWindow::default_overnight(-180),
+            DeclaredWindow::default_overnight(60),
+            DeclaredWindow::default_overnight(330),
+            DeclaredWindow::default_overnight(540),
+            DeclaredWindow::default_overnight(-600),
+        ];
+
+        // Warmup
+        let warm = sched.compute_fair_payout(&usage, true, 2.0);
+        assert_eq!(warm.ai_micro_units, 3_237_000);
+
+        let mut ledger = DiscoveryCreditLedger::new();
+        let mut total_staked = 0u64;
+        let t0 = Instant::now();
+        for i in 0..ITERS {
+            let payout = black_box(&sched).compute_fair_payout(
+                black_box(&usage),
+                black_box(true),
+                black_box(2.0),
+            );
+            let split =
+                split_daily_auto_stake(black_box(payout.ai_micro_units), black_box(33)).unwrap();
+            let outcome = if i & 1 == 0 {
+                ScientificOutcome::ConfirmedImprovement
+            } else {
+                ScientificOutcome::VerifiedFalsification
+            };
+            ledger.record(black_box(outcome));
+            total_staked = total_staked.wrapping_add(split.staked_for_si_micro_units);
+            black_box((payout.ai_micro_units, split.liquid_ai_micro_units));
+        }
+        let ns_combined = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+        let ops_combined = 1e9 / ns_combined;
+        assert_eq!(ledger.total_credits(), ITERS as u64);
+
+        let t1 = Instant::now();
+        for i in 0..ITERS {
+            let id = ephemeral_anon_batch_id(
+                black_box(b"ephemeral-salt-a"),
+                black_box(&batch_sha),
+                black_box(i as u64),
+            );
+            black_box(id);
+        }
+        let ns_anon = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+        let ops_anon = 1e9 / ns_anon;
+
+        let t2 = Instant::now();
+        for _ in 0..ITERS {
+            let cov = merge_follow_the_sun_utc_coverage(black_box(&global_fleet)).unwrap();
+            black_box(cov);
+        }
+        let ns_fts = t2.elapsed().as_nanos() as f64 / ITERS as f64;
+        let ops_fts = 1e9 / ns_fts;
+
+        println!(
+            "BENCH hip0310::payout+split+ledger iters={ITERS}: {ns_combined:.1} ns/op ({ops_combined:.0} ops/s) staked_acc={total_staked}"
+        );
+        println!(
+            "BENCH hip0310::ephemeral_anon_id   iters={ITERS}: {ns_anon:.1} ns/op ({ops_anon:.0} ops/s)"
+        );
+        println!(
+            "BENCH hip0310::merge_follow_sun    iters={ITERS}: {ns_fts:.1} ns/op ({ops_fts:.0} ops/s)"
+        );
     }
 }
