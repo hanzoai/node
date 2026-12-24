@@ -5366,9 +5366,10 @@ dependencies = [
 
 [[package]]
 name = "hanzod"
-version = "0.6.19"
+version = "0.6.20"
 dependencies = [
  "base64 0.22.1",
+ "blake3",
  "blst",
  "bytes",
  "crc32fast",
@@ -5387,6 +5388,7 @@ dependencies = [
  "libc",
  "lux-consensus",
  "ml-dsa",
+ "ml-kem",
  "prost",
  "rcgen 0.13.2",
  "ring",

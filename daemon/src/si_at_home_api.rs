@@ -5,15 +5,21 @@
 //! Scheduling, and Auto-Stake Mined `AI` -> Compound `SI` configuration.
 //!
 //! Routes:
-//! - `GET  /v1/si-at-home/schedule`        — current schedule config, evaluation, auto-stake summary, and persisted PoUI accounting
-//! - `PUT  /v1/si-at-home/schedule`        — validate & atomically persist [`AutopilotScheduleConfig`]
-//! - `POST /v1/si-at-home/schedule/pause`  — persist manual pause override
-//! - `POST /v1/si-at-home/schedule/resume` — clear manual pause override
-//! - `POST /v1/si-at-home/zap`             — JSON-over-ZAP RPC method dispatch (`si_at_home.get_schedule`, `si_at_home.set_schedule`, ...)
+//! - `GET  /v1/si-at-home/schedule`          — current schedule config, evaluation, auto-stake summary, and persisted PoUI accounting
+//! - `PUT  /v1/si-at-home/schedule`          — validate & atomically persist [`AutopilotScheduleConfig`]
+//! - `POST /v1/si-at-home/schedule/pause`    — persist manual pause override
+//! - `POST /v1/si-at-home/schedule/resume`   — clear manual pause override
+//! - `GET  /v1/si-at-home/market-rates`      — current market-rate oracle & schedule-derived earnings estimate
+//! - `GET  /v1/si-at-home/pq/identity`       — node's FIPS 204 ML-DSA-65 + FIPS 203 ML-KEM-1024 public identity
+//! - `POST /v1/si-at-home/pq/verify-receipt` — verify (and optionally settle) an ML-DSA-65 signed PoUI receipt
+//! - `POST /v1/si-at-home/zap`               — JSON-over-ZAP RPC method dispatch (`si_at_home.get_schedule`, `si_at_home.verify_pq_receipt`, ...)
 
 #![deny(warnings)]
 
 use crate::si_at_home::{AutopilotScheduleConfig, ScheduleStoreError, SiAtHomeScheduleStore};
+use crate::si_at_home_pq::{
+    verify_pq_receipt_against_store, PqIdentity, SignedPouiReceipt, VerifyPqReceiptRequest,
+};
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
 use serde::Deserialize;
@@ -62,6 +68,8 @@ impl SiAtHomeApi {
             "/v1/si-at-home/schedule/pause" => self.handle_pause(who, req),
             "/v1/si-at-home/schedule/resume" => self.handle_resume(who, req),
             "/v1/si-at-home/market-rates" => self.handle_market_rates(req),
+            "/v1/si-at-home/pq/identity" => self.handle_pq_identity(req),
+            "/v1/si-at-home/pq/verify-receipt" => self.handle_pq_verify_receipt(who, req),
             "/v1/si-at-home/zap" => self.handle_zap(who, req),
             _ => Response::error(404, "no such si-at-home route"),
         }
@@ -145,6 +153,51 @@ impl SiAtHomeApi {
         let snap = self.store.market_rates_snapshot();
         let value = serde_json::to_value(&snap).unwrap_or_default();
         Response::json(200, &value)
+    }
+
+    fn handle_pq_identity(&self, req: &Request) -> Response {
+        if req.method != "GET" {
+            return Response::error(405, "GET /v1/si-at-home/pq/identity");
+        }
+        match PqIdentity::load_or_create(&self.store.pq_identity_path(), "hanzod-local") {
+            Ok(id) => {
+                let pub_id = id.public_identity();
+                let value = serde_json::to_value(&pub_id).unwrap_or_default();
+                Response::json(200, &value)
+            }
+            Err(e) => Response::error(500, &format!("failed to load PQ identity: {e}")),
+        }
+    }
+
+    fn handle_pq_verify_receipt(&self, who: &str, req: &Request) -> Response {
+        if req.method != "POST" {
+            return Response::error(405, "POST /v1/si-at-home/pq/verify-receipt");
+        }
+        let parsed = match serde_json::from_slice::<VerifyPqReceiptRequest>(&req.body) {
+            Ok(r) => r,
+            Err(_) => match serde_json::from_slice::<SignedPouiReceipt>(&req.body) {
+                Ok(receipt) => VerifyPqReceiptRequest {
+                    receipt,
+                    settle: false,
+                    storage_proof: None,
+                    expected_merkle_root: None,
+                    expected_challenge_nonce: None,
+                },
+                Err(e) => {
+                    return Response::error(
+                        400,
+                        &format!("invalid PQ receipt verification payload: {e}"),
+                    );
+                }
+            },
+        };
+        let res = verify_pq_receipt_against_store(&self.store, &parsed);
+        if res.valid {
+            self.record_ledger(who, "si_at_home.pq.verify_receipt", &res.receipt_id);
+        }
+        let status = if res.valid { 200 } else { 422 };
+        let value = serde_json::to_value(&res).unwrap_or_default();
+        Response::json(status, &value)
     }
 
     fn handle_zap(&self, who: &str, req: &Request) -> Response {
@@ -377,6 +430,24 @@ mod tests {
             api.handle_request("a", &req("POST", "/v1/si-at-home/market-rates", vec![]))
                 .status,
             405
+        );
+        assert_eq!(
+            api.handle_request("a", &req("POST", "/v1/si-at-home/pq/identity", vec![]))
+                .status,
+            405
+        );
+        assert_eq!(
+            api.handle_request("a", &req("GET", "/v1/si-at-home/pq/verify-receipt", vec![]))
+                .status,
+            405
+        );
+        assert_eq!(
+            api.handle_request(
+                "a",
+                &req("POST", "/v1/si-at-home/pq/verify-receipt", b"{not-json".to_vec())
+            )
+            .status,
+            400
         );
     }
 }

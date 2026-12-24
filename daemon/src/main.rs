@@ -60,6 +60,7 @@ mod sandbox_vm;
 mod service;
 pub mod si_at_home;
 pub mod si_at_home_api;
+pub mod si_at_home_pq;
 pub mod si_at_home_zap;
 mod socket;
 mod storage;

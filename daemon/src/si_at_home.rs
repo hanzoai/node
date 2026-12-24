@@ -1874,6 +1874,41 @@ impl SiAtHomeAccounting {
         }
         reward
     }
+
+    /// Deterministically credit a cryptographically verified [`FairPayoutBreakdown`]
+    /// from the Open AI Protocol market-rate meter according to `cfg`'s auto-stake policy.
+    ///
+    /// Fail-closed: if `breakdown.poui_verified_ratio <= 0.0` or non-finite, leaves all
+    /// counters unchanged and returns `0`.
+    pub fn record_verified_market_settlement(
+        &mut self,
+        breakdown: &FairPayoutBreakdown,
+        cfg: &AutopilotScheduleConfig,
+        verified_delta: bool,
+    ) -> u64 {
+        if !breakdown.poui_verified_ratio.is_finite() || breakdown.poui_verified_ratio <= 0.0 {
+            return 0;
+        }
+        if verified_delta {
+            self.verified_deltas_accepted = self.verified_deltas_accepted.saturating_add(1);
+        }
+        let ai_micro = breakdown.total_ai_micro_units;
+        if ai_micro == 0 {
+            return 0;
+        }
+        self.ai_mined_epoch = self.ai_mined_epoch.saturating_add(ai_micro);
+        if cfg.auto_stake_mined_ai && cfg.auto_stake_pct > 0 && breakdown.auto_staked_ai_coin > 0.0
+        {
+            let staked_micro = ((breakdown.auto_staked_ai_coin * (MICRO_UNITS_PER_TOKEN as f64))
+                .round() as u64)
+                .min(ai_micro);
+            self.ai_auto_staked_total = self.ai_auto_staked_total.saturating_add(staked_micro);
+            if cfg.compound_si_rewards {
+                self.si_mined_total = self.si_mined_total.saturating_add(staked_micro);
+            }
+        }
+        ai_micro
+    }
 }
 
 /// Persisted runtime state alongside the schedule configuration (manual pause & PoUI accounting).
@@ -2305,6 +2340,34 @@ impl SiAtHomeScheduleStore {
 
     pub fn market_rates_path(&self) -> &std::path::Path {
         &self.market_rates_path
+    }
+
+    /// Directory owning all SI @ Home persisted files (config, state, market rates, PQ identity).
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.config_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+    }
+
+    /// Path for the node's mode-`0600` persisted post-quantum identity (`si-at-home-pq-identity.json`).
+    pub fn pq_identity_path(&self) -> std::path::PathBuf {
+        self.data_dir()
+            .join(crate::si_at_home_pq::PQ_IDENTITY_FILENAME)
+    }
+
+    /// Persist a cryptographically verified Open AI Protocol market-rate payout settlement.
+    pub fn record_verified_market_settlement(
+        &self,
+        breakdown: &FairPayoutBreakdown,
+        verified_delta: bool,
+    ) -> Result<SiAtHomeAccounting, ScheduleStoreError> {
+        let cfg = self.load_config();
+        let mut state = self.load_state();
+        state
+            .accounting
+            .record_verified_market_settlement(breakdown, &cfg, verified_delta);
+        self.save_state(&state)?;
+        Ok(state.accounting)
     }
 
     /// Load the configurable market-rate oracle JSON, or return sensible cloud-equivalent defaults.

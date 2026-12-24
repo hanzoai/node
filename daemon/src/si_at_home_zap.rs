@@ -12,6 +12,9 @@
 use crate::si_at_home::{
     AutopilotScheduleConfig, ScheduleStoreError, SiAtHomeScheduleStore,
 };
+use crate::si_at_home_pq::{
+    verify_pq_receipt_against_store, PqIdentity, SignedPouiReceipt, VerifyPqReceiptRequest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
@@ -30,6 +33,12 @@ pub const METHOD_RESUME_SCHEDULE: &str = "si_at_home.resume_schedule";
 
 /// ZAP RPC method name for reading configurable Open AI Protocol market rates and schedule estimates.
 pub const METHOD_GET_MARKET_RATES: &str = "si_at_home.get_market_rates";
+
+/// ZAP RPC method name for fetching this node's FIPS 204 ML-DSA-65 + FIPS 203 ML-KEM-1024 public identity.
+pub const METHOD_GET_PQ_IDENTITY: &str = "si_at_home.get_pq_identity";
+
+/// ZAP RPC method name for verifying (and optionally settling) an ML-DSA-65 signed PoUI receipt.
+pub const METHOD_VERIFY_PQ_RECEIPT: &str = "si_at_home.verify_pq_receipt";
 
 /// Structured ZAP RPC invocation envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -152,6 +161,54 @@ pub fn dispatch_zap_method(
             match serde_json::to_value(&snap) {
                 Ok(v) => (200, ZapMethodResponse::success(v)),
                 Err(e) => (500, ZapMethodResponse::err(500, format!("encode error: {e}"))),
+            }
+        }
+        METHOD_GET_PQ_IDENTITY => {
+            match PqIdentity::load_or_create(&store.pq_identity_path(), "hanzod-local") {
+                Ok(id) => match serde_json::to_value(&id.public_identity()) {
+                    Ok(v) => (200, ZapMethodResponse::success(v)),
+                    Err(e) => (500, ZapMethodResponse::err(500, format!("encode error: {e}"))),
+                },
+                Err(e) => (
+                    500,
+                    ZapMethodResponse::err(500, format!("failed to load PQ identity: {e}")),
+                ),
+            }
+        }
+        METHOD_VERIFY_PQ_RECEIPT => {
+            let parsed = match serde_json::from_value::<VerifyPqReceiptRequest>(req.params.clone())
+            {
+                Ok(r) => r,
+                Err(_) => match serde_json::from_value::<SignedPouiReceipt>(req.params.clone()) {
+                    Ok(receipt) => VerifyPqReceiptRequest {
+                        receipt,
+                        settle: false,
+                        storage_proof: None,
+                        expected_merkle_root: None,
+                        expected_challenge_nonce: None,
+                    },
+                    Err(e) => {
+                        return (
+                            400,
+                            ZapMethodResponse::err(
+                                400,
+                                format!("invalid PQ receipt verification params: {e}"),
+                            ),
+                        );
+                    }
+                },
+            };
+            let res = verify_pq_receipt_against_store(store, &parsed);
+            if res.valid {
+                match serde_json::to_value(&res) {
+                    Ok(v) => (200, ZapMethodResponse::success(v)),
+                    Err(e) => (500, ZapMethodResponse::err(500, format!("encode error: {e}"))),
+                }
+            } else {
+                let msg = res
+                    .error
+                    .unwrap_or_else(|| "PQ receipt verification failed".to_string());
+                (422, ZapMethodResponse::err(422, msg))
             }
         }
         other => (
