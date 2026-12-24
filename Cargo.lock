@@ -5366,7 +5366,7 @@ dependencies = [
 
 [[package]]
 name = "hanzod"
-version = "0.6.19"
+version = "0.6.21"
 dependencies = [
  "base64 0.22.1",
  "blst",

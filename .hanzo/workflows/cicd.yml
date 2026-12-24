@@ -1,10 +1,10 @@
 name: CI/CD
 # The one pipeline for hanzod and hanzo-chain. It runs on our own runners against
 # git.hanzo.ai; there is no GitHub CI. Each Linux architecture is built on a runner
-# of that architecture from the same commit, never emulated; Apple silicon, which no
-# runner of ours is, is the one cross-build.
+# of that architecture from the same commit, never emulated; macOS (arm64, amd64)
+# and Windows (amd64), which no runner of ours is, are cross-built with Zig.
 #
-#   gate ─→ build (linux-amd64 | linux-arm64 | darwin-arm64) ─→ release (tags only)
+#   gate ─→ build (linux-amd64 | linux-arm64 | darwin-arm64 | darwin-amd64 | windows-amd64) ─→ release (tags only)
 #
 # A job must name a label a registered runner carries, or the forge fails it
 # unstarted. Every job names a Linux architecture: linux-amd64 or linux-arm64.
@@ -79,14 +79,19 @@ jobs:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: bash .hanzo/scripts/publish.sh dist/${{ matrix.arch }}
 
-  # Apple silicon (isis, ra). The one cross-build: a Linux runner cannot run a
-  # Mach-O, so Zig is the C toolchain and a pinned macOS SDK stands in for the
-  # frameworks Zig does not ship. The native legs above ran the tests.
+  # macOS (Apple silicon arm64 + Intel amd64, required for universal macOS Hanzo
+  # Desktop .dmg). A Linux runner cannot run a Mach-O, so Zig is the C toolchain
+  # and a pinned macOS SDK stands in for the frameworks Zig does not ship. The
+  # native legs above ran the tests.
   build-darwin:
     needs: gate
-    name: build darwin-arm64
+    name: build darwin-${{ matrix.arch }}
     runs-on: [linux-amd64]
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
     env:
       ZIG_VERSION: '0.13.0'
       ZIG_SHA256: 'd45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea'
@@ -122,15 +127,61 @@ jobs:
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: bash .hanzo/scripts/build-darwin.sh
+        run: bash .hanzo/scripts/build-darwin.sh ${{ matrix.arch }}
       - name: Publish to the draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
-        run: bash .hanzo/scripts/publish.sh dist/darwin-arm64
+        run: bash .hanzo/scripts/publish.sh dist/darwin-${{ matrix.arch }}
+
+  # Windows x86_64 (required for Windows Hanzo Desktop NSIS/MSIX). Cross-built
+  # with Zig (MinGW-w64) on a Linux runner. Marked continue-on-error until
+  # vendor/lux-node removes unconditional Unix-only APIs (flock, dlopen,
+  # FileExt/OpenOptionsExt/DirBuilderExt) so Linux + macOS releases never stall.
+  build-windows:
+    needs: gate
+    name: build windows-amd64
+    runs-on: [linux-amd64]
+    timeout-minutes: 90
+    continue-on-error: true
+    env:
+      ZIG_VERSION: '0.13.0'
+      ZIG_SHA256: 'd45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea'
+      ZIGBUILD_VERSION: '0.23.0'
+      ZIGBUILD_SHA256: 'c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373'
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Tag matches the daemon crate
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v=$(grep -m1 '^version' daemon/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          [ "v$v" = "${{ github.ref_name }}" ] || { echo "::error::tag ${{ github.ref_name }} != daemon version v$v"; exit 1; }
+      - name: Zig and cargo-zigbuild, each by checksum
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          echo "${ZIG_SHA256}  zig.tar.xz" | sha256sum -c -
+          mkdir -p "$HOME/zig" && tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
+          curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${ZIGBUILD_VERSION}/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz" -o zigbuild.tar.xz
+          echo "${ZIGBUILD_SHA256}  zigbuild.tar.xz" | sha256sum -c -
+          mkdir -p "$HOME/zigbuild" && tar -xf zigbuild.tar.xz -C "$HOME/zigbuild" --strip-components=1 cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+          echo "$HOME/zigbuild" >> "$GITHUB_PATH"
+          rm -f zig.tar.xz zigbuild.tar.xz
+      - name: Build, package, SBOM, provenance, sign
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: bash .hanzo/scripts/build-windows.sh
+      - name: Publish to the draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: bash .hanzo/scripts/publish.sh dist/windows-amd64
 
   release:
-    needs: [build, build-darwin]
+    needs: [build, build-darwin, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: [linux-amd64]
     steps:
