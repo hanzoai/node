@@ -24,6 +24,7 @@ mod engine_spec;
 mod events;
 pub mod evo_chain;
 pub mod evo_mining;
+pub mod evo_quorum;
 mod gen_runner;
 mod ha;
 pub mod hardening;

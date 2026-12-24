@@ -35,6 +35,8 @@ mod events;
 mod evo_chain;
 #[allow(dead_code)]
 mod evo_mining;
+#[allow(dead_code)]
+mod evo_quorum;
 mod gen_runner;
 mod ha;
 mod hardening;

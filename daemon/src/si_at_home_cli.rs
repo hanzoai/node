@@ -22,6 +22,12 @@ use crate::evo_mining::{
     DEFAULT_MAX_L2_NORM, DEFAULT_MIN_COSINE_TRUST_BPS, EVO_EXPERT_DIFFS_ALLOWED,
     EVO_SUBSPACE_HIERARCHY, EVO_SUBSPACE_TENSOR_COUNT, MAX_ORTHO_LEAK_PPM,
 };
+use crate::evo_quorum::{
+    halt_threshold, quorum_threshold, MAX_CANARY_CRASH_RATE, MAX_HOLDOUT_P_VALUE,
+    MAX_ORTHO_LEAK, MAX_SHADOW_REGRESSION_SIGMA, MIN_HOLDOUT_PERMUTATIONS,
+    QUASAR_EPOCH_CERT_PROTOCOL, QUASAR_EPOCH_CERT_SCHEMA, QUASAR_EPOCH_CERT_SIG_ALG,
+    REQUIRED_GATE_COUNT,
+};
 use crate::hip0310_economics::{
     DeclaredWindow, MarketRateSchedule, ResourceCommitConfig, RewardMode,
     DEFAULT_OSS_PROJECTS, FALSIFICATION_TO_DISCOVERY_RATIO, GPU_THROUGHPUT_MULT_MAX,
@@ -106,6 +112,7 @@ Options:
   --chain-status                 Print verified Mainnet 36963 contract pins & ABI selectors and exit 0
   --market-rates                 Print HIP-0310/ZIP-0095 7-resource fair market-rate schedule and exit 0
   --free-plan                    Print HIP-0310/ZIP-0095 3-axis opt-in Free Plan constitution and exit 0
+  --quorum-status                Print HIP-0310/ZIP-0095 PQ ML-DSA-65 quorum & rollback thresholds and exit 0
   --bind-calldata <0x...>        Print verified PouiSettlement.bindNodeWallet(nodeId,wallet) hex
                                  calldata + target address for Pure-PQ 0x50 / Safe execution and exit 0
   --print-qr                     Print hanzo://si-at-home/bind?... pairing URI and exit 0
@@ -178,6 +185,7 @@ pub enum SiAtHomeMode {
     ChainStatus,
     MarketRates,
     FreePlan,
+    QuorumStatus,
     BindCalldata,
     PrintQr,
     Help,
@@ -248,6 +256,7 @@ struct RawCliOverrides {
     chain_status: bool,
     market_rates: bool,
     free_plan: bool,
+    quorum_status: bool,
     print_qr: bool,
     config_path: Option<PathBuf>,
     data_dir: Option<PathBuf>,
@@ -317,6 +326,10 @@ pub fn run(args: &[String]) -> i32 {
         }
         SiAtHomeMode::FreePlan => {
             println!("{}", format_free_plan(&cfg));
+            0
+        }
+        SiAtHomeMode::QuorumStatus => {
+            println!("{}", format_quorum_status(&cfg));
             0
         }
         SiAtHomeMode::BindCalldata => match init_service(&cfg) {
@@ -445,6 +458,10 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
                 reject_inline(flag)?;
                 cli.free_plan = true;
             }
+            "--quorum-status" => {
+                reject_inline(flag)?;
+                cli.quorum_status = true;
+            }
             "--print-qr" => {
                 reject_inline(flag)?;
                 cli.print_qr = true;
@@ -553,11 +570,12 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
         + u8::from(cli.chain_status)
         + u8::from(cli.market_rates)
         + u8::from(cli.free_plan)
+        + u8::from(cli.quorum_status)
         + u8::from(cli.print_qr)
         + u8::from(cli.bind_calldata_wallet.is_some());
     if mode_count > 1 {
         return Err(
-            "--status, --evo-status, --chain-status, --market-rates, --free-plan, --bind-calldata, and --print-qr are mutually exclusive"
+            "--status, --evo-status, --chain-status, --market-rates, --free-plan, --quorum-status, --bind-calldata, and --print-qr are mutually exclusive"
                 .to_string(),
         );
     }
@@ -651,6 +669,8 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
         SiAtHomeMode::MarketRates
     } else if cli.free_plan {
         SiAtHomeMode::FreePlan
+    } else if cli.quorum_status {
+        SiAtHomeMode::QuorumStatus
     } else if cli.bind_calldata_wallet.is_some() {
         SiAtHomeMode::BindCalldata
     } else if cli.print_qr {
@@ -1185,6 +1205,32 @@ pub fn format_free_plan(cfg: &SiAtHomeCliConfig) -> String {
         overnight.end_local_min,
         overnight.winddown_mins,
         cfg.settlement_contract,
+    )
+}
+
+/// Format the HIP-0310 / ZIP-0095 §4.4–4.5 Pure-PQ ML-DSA-65 validator quorum and instant
+/// content-addressed rollback circuit breaker thresholds.
+pub fn format_quorum_status(cfg: &SiAtHomeCliConfig) -> String {
+    format!(
+        "SI @ Home PQ Validator Quorum & Rollback Constitution ({QUASAR_EPOCH_CERT_PROTOCOL})\n\
+         schema_version:           {QUASAR_EPOCH_CERT_SCHEMA}\n\
+         chain_id:                 {POUI_SETTLEMENT_MAINNET_CHAIN_ID}\n\
+         evo_epoch_registry:       {}\n\
+         signature_alg:            {QUASAR_EPOCH_CERT_SIG_ALG} (NIST FIPS 204 Pure-PQ; classical-only Ed25519/ECDSA/RSA rejected)\n\
+         quorum_threshold:         k = floor(2n/3) + 1 (n=4 -> k={}, n=7 -> k={}, n=10 -> k={})\n\
+         halt_threshold:           h = floor(n/3) + 1 (n=4 -> h={}, n=7 -> h={}, n=10 -> h={})\n\
+         required_gates:           {REQUIRED_GATE_COUNT}/{REQUIRED_GATE_COUNT} hanzo-gate invariants (gate4_static_findings=0, gate12_provenance=true)\n\
+         subspace_invariants:      expert_tensors_touched=0, nan_inf_count=0, max_ortho_leak<{MAX_ORTHO_LEAK:e}\n\
+         blind_holdout_gate:       paired_mean_gain>0, p<{MAX_HOLDOUT_P_VALUE:.2}, permutations>={MIN_HOLDOUT_PERMUTATIONS}, pareto_non_regressing=true\n\
+         rollback_circuit_breaker: atomic E_active <- E_prev (content-addressed, zero base-weight reload)\n\
+         rollback_triggers:        mugen_fault_receipt | halt_sigs>=floor(n/3)+1 | crash_rate>{MAX_CANARY_CRASH_RATE:.3} (0.5%) | gate4/gate5_failure | shadow_regression>{MAX_SHADOW_REGRESSION_SIGMA:.1}sigma",
+        cfg.evo_registry,
+        quorum_threshold(4),
+        quorum_threshold(7),
+        quorum_threshold(10),
+        halt_threshold(4),
+        halt_threshold(7),
+        halt_threshold(10),
     )
 }
 
@@ -1986,6 +2032,8 @@ mod tests {
         assert!(parse_args(&argv(&["--market-rates", "--free-plan"])).is_err());
         assert!(parse_args(&argv(&["--status", "--market-rates"])).is_err());
         assert!(parse_args(&argv(&["--status", "--free-plan"])).is_err());
+        assert!(parse_args(&argv(&["--status", "--quorum-status"])).is_err());
+        assert!(parse_args(&argv(&["--quorum-status", "--free-plan"])).is_err());
         assert!(parse_args(&argv(&["--status", "--bind-calldata", VALID_EVM_WALLET])).is_err());
         assert!(parse_args(&argv(&["--data-dir"])).is_err());
     }
@@ -2088,6 +2136,20 @@ mod tests {
         assert!(free_out.contains("mine_ai_and_auto_stake_si | split_credits_and_ai (wallet_required=true"));
         assert!(free_out.contains("zenlm,zoo-labs,hanzo-oss"));
         assert!(free_out.contains("03:00-09:00 local (180..540, winddown=15m"));
+
+        let quorum_cfg = parse_args(&argv(&["--quorum-status"]))
+            .expect("--quorum-status must parse cleanly");
+        assert_eq!(quorum_cfg.mode, SiAtHomeMode::QuorumStatus);
+        let quorum_out = format_quorum_status(&quorum_cfg);
+        assert!(quorum_out.contains("hanzo-open-si-epoch-cert/v1"));
+        assert!(quorum_out.contains("ML-DSA-65"));
+        assert!(quorum_out.contains("floor(2n/3) + 1"));
+        assert!(quorum_out.contains("n=4 -> k=3, n=7 -> k=5, n=10 -> k=7"));
+        assert!(quorum_out.contains("floor(n/3) + 1"));
+        assert!(quorum_out.contains("12/12"));
+        assert!(quorum_out.contains("0.005 (0.5%)"));
+        assert!(quorum_out.contains("2.0sigma"));
+        assert!(quorum_out.contains("zero base-weight reload"));
     }
 
     #[test]
