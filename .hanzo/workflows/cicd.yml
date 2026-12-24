@@ -50,6 +50,11 @@ jobs:
           cargo test --release --locked -p hanzod --lib ha::
           cargo test --release --locked -p hanzod --lib vm_node::
           cargo test --release --locked -p hanzod --lib cluster::
+      - name: Prepare draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: bash .hanzo/scripts/publish.sh --ensure-draft
 
   build:
     needs: gate
@@ -185,13 +190,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: [linux-amd64]
     steps:
-      - name: Publish the draft
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: Verify required assets and publish the draft
         env:
-          TOKEN: ${{ secrets.GH_PAT }}
-        run: |
-          set -euo pipefail
-          api=https://api.github.com/repos/${{ github.repository }}
-          auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
-          id=$(curl -fsS "${auth[@]}" "$api/releases?per_page=100" | jq -r --arg t "${{ github.ref_name }}" 'first(.[]|select(.tag_name==$t)|.id)//empty')
-          [ -n "$id" ] || { echo "::error::no release for ${{ github.ref_name }}"; exit 1; }
-          curl -fsS -X PATCH "${auth[@]}" -d '{"draft":false}' "$api/releases/$id" | jq -r '"published \(.tag_name)"'
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: bash .hanzo/scripts/publish.sh --publish
