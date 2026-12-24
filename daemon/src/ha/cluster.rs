@@ -1524,10 +1524,7 @@ impl QuasarBackend {
         self.probe_peers().await;
         let mut interval = tokio::time::interval(self.cfg.heartbeat_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let retain_revs: i64 = std::env::var("HANZO_HA_AUTO_COMPACT_RETAIN_REVS")
-            .ok()
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .unwrap_or(8_192);
+        const AUTO_COMPACT_RETAIN_REVS: i64 = 8_192;
         let compact_in_flight = Arc::new(AtomicBool::new(false));
         let mut last_compact_check = Instant::now();
         loop {
@@ -1541,7 +1538,7 @@ impl QuasarBackend {
                         self.recover().await;
                     }
                     self.probe_peers().await;
-                    if retain_revs > 0 && last_compact_check.elapsed() >= Duration::from_secs(30) {
+                    if last_compact_check.elapsed() >= Duration::from_secs(30) {
                         last_compact_check = Instant::now();
                         let target_rev = {
                             let st = self.state.read().unwrap();
@@ -1549,9 +1546,9 @@ impl QuasarBackend {
                                 || st.current_writer == self.cfg.node_id;
                             let (_, local_rev, _, local_compact) = self.store.meta();
                             if is_writer
-                                && local_rev - local_compact > retain_revs.saturating_mul(2)
+                                && local_rev - local_compact > AUTO_COMPACT_RETAIN_REVS * 2
                             {
-                                Some(local_rev - retain_revs)
+                                Some(local_rev - AUTO_COMPACT_RETAIN_REVS)
                             } else {
                                 None
                             }

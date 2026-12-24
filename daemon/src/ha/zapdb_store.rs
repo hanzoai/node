@@ -106,27 +106,15 @@ fn read_i64_be(ks: &Keyspace, key: &[u8]) -> io::Result<Option<i64>> {
     }
 }
 
-const DEFAULT_ZAPDB_CACHE_MB: u64 = 8;
-const DEFAULT_ZAPDB_WRITE_BUF_MB: u64 = 16;
-const DEFAULT_ZAPDB_JOURNAL_MB: u64 = 64;
-
-fn env_mb(var: &str, default_mb: u64) -> u64 {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(default_mb)
-        .saturating_mul(1024 * 1024)
-}
+const ZAPDB_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const ZAPDB_WRITE_BUF_BYTES: u64 = 16 * 1024 * 1024;
+const ZAPDB_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
 fn open_db(path: &Path) -> io::Result<(Database, Keyspace, Keyspace, Keyspace)> {
     let db = Database::builder(path)
-        .cache_size(env_mb("HANZO_HA_ZAPDB_CACHE_MB", DEFAULT_ZAPDB_CACHE_MB))
-        .max_write_buffer_size(Some(env_mb(
-            "HANZO_HA_ZAPDB_WRITE_BUF_MB",
-            DEFAULT_ZAPDB_WRITE_BUF_MB,
-        )))
-        .max_journaling_size(env_mb("HANZO_HA_ZAPDB_JOURNAL_MB", DEFAULT_ZAPDB_JOURNAL_MB).max(64 * 1024 * 1024))
+        .cache_size(ZAPDB_CACHE_BYTES)
+        .max_write_buffer_size(Some(ZAPDB_WRITE_BUF_BYTES))
+        .max_journaling_size(ZAPDB_JOURNAL_BYTES)
         .open()
         .map_err(zapdb_err)?;
     let meta = db
