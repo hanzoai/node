@@ -13,6 +13,11 @@
 
 #![deny(warnings)]
 
+use crate::evo_chain::{
+    encode_active_epoch_id_call, encode_bind_node_wallet_call, function_selector,
+    parse_nonzero_evm_address, EVO_EPOCH_REGISTRY_MAINNET, SAFE_SINGLETON_FACTORY,
+    SIG_ACTIVE_EPOCH_ID, SIG_BIND_NODE_WALLET, SIG_SETTLE_RECEIPT, SIG_SUBMIT_CONTRIBUTION,
+};
 use crate::evo_mining::{
     DEFAULT_MAX_L2_NORM, DEFAULT_MIN_COSINE_TRUST_BPS, EVO_EXPERT_DIFFS_ALLOWED,
     EVO_SUBSPACE_HIERARCHY, EVO_SUBSPACE_TENSOR_COUNT, MAX_ORTHO_LEAK_PPM,
@@ -87,10 +92,15 @@ Options:
   --wallet-address-file <path>   File containing public payout wallet address (LoadCredential)
   --settlement-contract <0x...>  PouiSettlement contract address
                                  (default: 0xc591B82e48bFeCC1c649925FCD11ae90018fd66F)
+  --evo-registry <0x...>         EvoEpochRegistry contract address
+                                 (default: 0xb5A54Dd0488906Ea8214822d2110d29bB3a348Ac)
   --zap-socket <path>            Pure binary ZAP Unix socket path
                                  (default: <data-dir>/hanzod.zap.sock)
   --status                       Print auto-tuned profile, settlement metadata, and exit 0
-  --evo-status                   Print 3-tier uniform subspace & PouiSettlement status and exit 0
+  --evo-status                   Print 3-tier uniform subspace & EvoEpochRegistry status and exit 0
+  --chain-status                 Print verified Mainnet 36963 contract pins & ABI selectors and exit 0
+  --bind-calldata <0x...>        Print verified PouiSettlement.bindNodeWallet(nodeId,wallet) hex
+                                 calldata + target address for Pure-PQ 0x50 / Safe execution and exit 0
   --print-qr                     Print hanzo://si-at-home/bind?... pairing URI and exit 0
   -h, --help                     Print this help message and exit 0";
 
@@ -158,6 +168,8 @@ pub enum SiAtHomeMode {
     Daemon,
     Status,
     EvoStatus,
+    ChainStatus,
+    BindCalldata,
     PrintQr,
     Help,
 }
@@ -179,6 +191,8 @@ pub struct SiAtHomeCliConfig {
     pub pause_on_game_process: bool,
     pub wallet_address_file: Option<PathBuf>,
     pub settlement_contract: String,
+    pub evo_registry: String,
+    pub bind_calldata_wallet: Option<String>,
     pub zap_socket: PathBuf,
     pub power_limit_watts: Option<u16>,
     pub node_id: Option<String>,
@@ -207,6 +221,8 @@ struct SiAtHomeFileConfig {
     wallet_address_file: Option<PathBuf>,
     #[serde(alias = "settlementContract")]
     settlement_contract: Option<String>,
+    #[serde(alias = "evoRegistry")]
+    evo_registry: Option<String>,
     #[serde(alias = "zapSocket")]
     zap_socket: Option<PathBuf>,
     #[serde(alias = "powerLimitWatts")]
@@ -220,6 +236,7 @@ struct RawCliOverrides {
     help: bool,
     status: bool,
     evo_status: bool,
+    chain_status: bool,
     print_qr: bool,
     config_path: Option<PathBuf>,
     data_dir: Option<PathBuf>,
@@ -233,6 +250,8 @@ struct RawCliOverrides {
     pause_on_game_process: bool,
     wallet_address_file: Option<PathBuf>,
     settlement_contract: Option<String>,
+    evo_registry: Option<String>,
+    bind_calldata_wallet: Option<String>,
     zap_socket: Option<PathBuf>,
 }
 
@@ -265,6 +284,35 @@ pub fn run(args: &[String]) -> i32 {
             Ok((svc, node_id)) => {
                 println!("{}", format_evo_status(&cfg, &svc, &node_id));
                 0
+            }
+            Err(msg) => {
+                eprintln!("hanzod si-at-home: {msg}");
+                1
+            }
+        },
+        SiAtHomeMode::ChainStatus => match init_service(&cfg) {
+            Ok((_svc, node_id)) => {
+                println!("{}", format_chain_status(&cfg, &node_id));
+                0
+            }
+            Err(msg) => {
+                eprintln!("hanzod si-at-home: {msg}");
+                1
+            }
+        },
+        SiAtHomeMode::BindCalldata => match init_service(&cfg) {
+            Ok((_svc, node_id)) => {
+                let wallet_hex = cfg.bind_calldata_wallet.as_deref().unwrap_or("");
+                match format_bind_calldata(&cfg, &node_id, wallet_hex) {
+                    Ok(out) => {
+                        println!("{out}");
+                        0
+                    }
+                    Err(msg) => {
+                        eprintln!("hanzod si-at-home: {msg}");
+                        1
+                    }
+                }
             }
             Err(msg) => {
                 eprintln!("hanzod si-at-home: {msg}");
@@ -366,6 +414,10 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
                 reject_inline(flag)?;
                 cli.evo_status = true;
             }
+            "--chain-status" => {
+                reject_inline(flag)?;
+                cli.chain_status = true;
+            }
             "--print-qr" => {
                 reject_inline(flag)?;
                 cli.print_qr = true;
@@ -412,7 +464,15 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
             }
             "--settlement-contract" => {
                 let v = take_val(flag)?;
-                cli.settlement_contract = Some(validate_settlement_contract(&v)?);
+                cli.settlement_contract = Some(validate_evm_address_flag("--settlement-contract", &v)?);
+            }
+            "--evo-registry" => {
+                let v = take_val(flag)?;
+                cli.evo_registry = Some(validate_evm_address_flag("--evo-registry", &v)?);
+            }
+            "--bind-calldata" => {
+                let v = take_val(flag)?;
+                cli.bind_calldata_wallet = Some(validate_evm_address_flag("--bind-calldata", &v)?);
             }
             "--zap-socket" => {
                 cli.zap_socket = Some(PathBuf::from(take_val(flag)?));
@@ -451,15 +511,26 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
             settlement_contract: cli
                 .settlement_contract
                 .unwrap_or_else(|| POUI_SETTLEMENT_MAINNET_ADDRESS.to_string()),
+            evo_registry: cli
+                .evo_registry
+                .unwrap_or_else(|| EVO_EPOCH_REGISTRY_MAINNET.to_string()),
+            bind_calldata_wallet: cli.bind_calldata_wallet,
             zap_socket,
             power_limit_watts: None,
             node_id: None,
         });
     }
 
-    let mode_count = u8::from(cli.status) + u8::from(cli.evo_status) + u8::from(cli.print_qr);
+    let mode_count = u8::from(cli.status)
+        + u8::from(cli.evo_status)
+        + u8::from(cli.chain_status)
+        + u8::from(cli.print_qr)
+        + u8::from(cli.bind_calldata_wallet.is_some());
     if mode_count > 1 {
-        return Err("--status, --evo-status, and --print-qr are mutually exclusive".to_string());
+        return Err(
+            "--status, --evo-status, --chain-status, --bind-calldata, and --print-qr are mutually exclusive"
+                .to_string(),
+        );
     }
 
     let file_cfg = match &cli.config_path {
@@ -523,8 +594,16 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
     let settlement_contract = match cli.settlement_contract {
         Some(addr) => addr,
         None => match file_cfg.settlement_contract.as_deref() {
-            Some(raw) => validate_settlement_contract(raw)?,
+            Some(raw) => validate_evm_address_flag("--settlement-contract", raw)?,
             None => POUI_SETTLEMENT_MAINNET_ADDRESS.to_string(),
+        },
+    };
+
+    let evo_registry = match cli.evo_registry {
+        Some(addr) => addr,
+        None => match file_cfg.evo_registry.as_deref() {
+            Some(raw) => validate_evm_address_flag("--evo-registry", raw)?,
+            None => EVO_EPOCH_REGISTRY_MAINNET.to_string(),
         },
     };
 
@@ -537,6 +616,10 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
         SiAtHomeMode::Status
     } else if cli.evo_status {
         SiAtHomeMode::EvoStatus
+    } else if cli.chain_status {
+        SiAtHomeMode::ChainStatus
+    } else if cli.bind_calldata_wallet.is_some() {
+        SiAtHomeMode::BindCalldata
     } else if cli.print_qr {
         SiAtHomeMode::PrintQr
     } else {
@@ -557,6 +640,8 @@ pub fn parse_args(args: &[String]) -> Result<SiAtHomeCliConfig, String> {
         pause_on_game_process,
         wallet_address_file,
         settlement_contract,
+        evo_registry,
+        bind_calldata_wallet: cli.bind_calldata_wallet,
         zap_socket,
         power_limit_watts: file_cfg.power_limit_watts,
         node_id: file_cfg.node_id,
@@ -636,23 +721,9 @@ fn validate_mainnet_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn validate_settlement_contract(raw: &str) -> Result<String, String> {
+fn validate_evm_address_flag(flag_name: &str, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    let Some(hex_part) = trimmed.strip_prefix("0x") else {
-        return Err(format!(
-            "invalid --settlement-contract '{trimmed}': must be a 0x-prefixed 20-byte EVM address"
-        ));
-    };
-    if hex_part.len() != 40 || !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!(
-            "invalid --settlement-contract '{trimmed}': must be 0x followed by 40 hex characters"
-        ));
-    }
-    if hex_part.bytes().all(|b| b == b'0') {
-        return Err(
-            "invalid --settlement-contract: zero address is not allowed (fail-closed)".to_string(),
-        );
-    }
+    parse_nonzero_evm_address(trimmed).map_err(|e| format!("invalid {flag_name} '{trimmed}': {e}"))?;
     Ok(trimmed.to_string())
 }
 
@@ -884,6 +955,7 @@ pub fn format_status(cfg: &SiAtHomeCliConfig, svc: &SiAtHomeService, node_id: &s
          effective_memory:    {} MiB\n\
          chain_id:            {}\n\
          settlement_contract: {}\n\
+         evo_epoch_registry:  {}\n\
          bound_wallet:        {bound_wallet}\n\
          pairing_uri:         {pairing_uri}\n\
          work_classes:        {work_classes}\n\
@@ -901,6 +973,7 @@ pub fn format_status(cfg: &SiAtHomeCliConfig, svc: &SiAtHomeService, node_id: &s
         snap.profile.effective_memory_mib,
         POUI_SETTLEMENT_MAINNET_CHAIN_ID,
         cfg.settlement_contract,
+        cfg.evo_registry,
         snap.profile.transport.relay_endpoint,
         cfg.local_api_bind,
         cfg.zap_socket.display(),
@@ -934,12 +1007,14 @@ pub fn format_evo_status(cfg: &SiAtHomeCliConfig, svc: &SiAtHomeService, node_id
          zap_opcodes:          0x5C (OP_EVO_COMMIT_REQ) -> 0x5D (OP_EVO_COMMIT_RESP)\n\
          chain_id:             {POUI_SETTLEMENT_MAINNET_CHAIN_ID}\n\
          settlement_contract:  {}\n\
+         evo_epoch_registry:   {}\n\
          bound_wallet:         {bound_wallet}\n\
          slashed:              {}\n\
          guard_state:          {:?} (can_mine={})\n\
          evo_receipts:         {} (micro_units={}, verified_tokens={}, rollouts={})\n\
          total_receipts:       {} (total_micro_units={}, pending_settlements={})",
         cfg.settlement_contract,
+        cfg.evo_registry,
         snap.slashed,
         snap.guard.state,
         snap.guard.can_mine,
@@ -950,6 +1025,54 @@ pub fn format_evo_status(cfg: &SiAtHomeCliConfig, svc: &SiAtHomeService, node_id
         snap.total_receipts,
         snap.total_micro_units,
         snap.pending_settlements,
+    )
+}
+
+/// Format the verified `PouiSettlement.bindNodeWallet(nodeId, wallet)` hex calldata + target
+/// contract address for Pure-PQ `0x50` / Safe execution on Hanzo Mainnet (`36963`).
+pub fn format_bind_calldata(
+    cfg: &SiAtHomeCliConfig,
+    node_id: &str,
+    wallet_hex: &str,
+) -> Result<String, String> {
+    let wallet = parse_nonzero_evm_address(wallet_hex)?;
+    let calldata = encode_bind_node_wallet_call(node_id, wallet)?;
+    let selector = hex::encode(&calldata[..4]);
+    let calldata_hex = hex::encode(&calldata);
+    Ok(format!(
+        "SI @ Home PouiSettlement bindNodeWallet Calldata\n\
+         chain_id:            {POUI_SETTLEMENT_MAINNET_CHAIN_ID}\n\
+         target:              {}\n\
+         function:            {SIG_BIND_NODE_WALLET}\n\
+         selector:            0x{selector}\n\
+         node_id:             {node_id}\n\
+         wallet:              {wallet_hex}\n\
+         calldata:            0x{calldata_hex}\n\
+         tx_type:             0x50 (Pure-PQ ML-DSA-65 / Safe)",
+        cfg.settlement_contract,
+    ))
+}
+
+/// Format the verified Hanzo Mainnet (`36963`) contract addresses and Solidity ABI selectors.
+pub fn format_chain_status(cfg: &SiAtHomeCliConfig, node_id: &str) -> String {
+    let active_epoch_call = hex::encode(encode_active_epoch_id_call());
+    let bind_sel = hex::encode(function_selector(SIG_BIND_NODE_WALLET));
+    let settle_sel = hex::encode(function_selector(SIG_SETTLE_RECEIPT));
+    let submit_sel = hex::encode(function_selector(SIG_SUBMIT_CONTRIBUTION));
+    format!(
+        "SI @ Home Hanzo Mainnet Chain Status\n\
+         node_id:                 {node_id}\n\
+         chain_id:                {POUI_SETTLEMENT_MAINNET_CHAIN_ID}\n\
+         settlement_contract:     {}\n\
+         evo_epoch_registry:      {}\n\
+         safe_singleton_factory:  {SAFE_SINGLETON_FACTORY}\n\
+         selector_active_epoch:   0x{active_epoch_call} ({SIG_ACTIVE_EPOCH_ID})\n\
+         selector_bind_wallet:    0x{bind_sel} ({SIG_BIND_NODE_WALLET})\n\
+         selector_settle_receipt: 0x{settle_sel} (settleReceipt)\n\
+         selector_submit_contrib: 0x{submit_sel} (submitContribution)\n\
+         active_epoch_calldata:   0x{active_epoch_call}",
+        cfg.settlement_contract,
+        cfg.evo_registry,
     )
 }
 
@@ -1732,9 +1855,23 @@ mod tests {
             "0x0000000000000000000000000000000000000000"
         ]))
         .is_err());
+        assert!(parse_args(&argv(&[
+            "--evo-registry",
+            "0x0000000000000000000000000000000000000000"
+        ]))
+        .is_err());
+        assert!(parse_args(&argv(&["--evo-registry", "not-an-address"])).is_err());
+        assert!(parse_args(&argv(&[
+            "--bind-calldata",
+            "0x0000000000000000000000000000000000000000"
+        ]))
+        .is_err());
+        assert!(parse_args(&argv(&["--bind-calldata", "bad"])).is_err());
         assert!(parse_args(&argv(&["--status", "--print-qr"])).is_err());
         assert!(parse_args(&argv(&["--status", "--evo-status"])).is_err());
         assert!(parse_args(&argv(&["--evo-status", "--print-qr"])).is_err());
+        assert!(parse_args(&argv(&["--chain-status", "--evo-status"])).is_err());
+        assert!(parse_args(&argv(&["--status", "--bind-calldata", VALID_EVM_WALLET])).is_err());
         assert!(parse_args(&argv(&["--data-dir"])).is_err());
     }
 
@@ -1750,6 +1887,7 @@ mod tests {
         .expect("--evo-status must parse cleanly");
         assert_eq!(cfg.mode, SiAtHomeMode::EvoStatus);
         assert_eq!(cfg.settlement_contract, POUI_SETTLEMENT_MAINNET_ADDRESS);
+        assert_eq!(cfg.evo_registry, EVO_EPOCH_REGISTRY_MAINNET);
 
         let (svc, node_id) = init_service(&cfg).unwrap();
         let out = format_evo_status(&cfg, &svc, &node_id);
@@ -1759,6 +1897,53 @@ mod tests {
         assert!(out.contains("max_ortho_leak_ppm:   10"));
         assert!(out.contains("0x5C (OP_EVO_COMMIT_REQ) -> 0x5D (OP_EVO_COMMIT_RESP)"));
         assert!(out.contains(POUI_SETTLEMENT_MAINNET_ADDRESS));
+        assert!(out.contains(EVO_EPOCH_REGISTRY_MAINNET));
+    }
+
+    #[test]
+    fn bind_calldata_and_chain_status_flags_emit_verified_abi_calldata_and_pins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let custom_registry = "0x2222222222222222222222222222222222222222";
+        let wallet = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+
+        let bind_cfg = parse_args(&argv(&[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--evo-registry",
+            custom_registry,
+            "--bind-calldata",
+            wallet,
+        ]))
+        .expect("--bind-calldata must parse cleanly");
+        assert_eq!(bind_cfg.mode, SiAtHomeMode::BindCalldata);
+        assert_eq!(bind_cfg.evo_registry, custom_registry);
+        assert_eq!(bind_cfg.bind_calldata_wallet.as_deref(), Some(wallet));
+
+        let bind_out = format_bind_calldata(&bind_cfg, "bc250-home-01", wallet).unwrap();
+        assert!(bind_out.contains(&format!("target:              {POUI_SETTLEMENT_MAINNET_ADDRESS}")));
+        assert!(bind_out.contains("selector:            0x6a9620c4"));
+        assert!(bind_out.contains("node_id:             bc250-home-01"));
+        assert!(bind_out.contains(
+            "calldata:            0x6a9620c4000000000000000000000000000000000000000000000000000000000000004000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8000000000000000000000000000000000000000000000000000000000000000d62633235302d686f6d652d303100000000000000000000000000000000000000"
+        ));
+
+        let chain_cfg = parse_args(&argv(&[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--chain-status",
+        ]))
+        .expect("--chain-status must parse cleanly");
+        assert_eq!(chain_cfg.mode, SiAtHomeMode::ChainStatus);
+        assert_eq!(chain_cfg.evo_registry, EVO_EPOCH_REGISTRY_MAINNET);
+        let chain_out = format_chain_status(&chain_cfg, "bc250-home-01");
+        assert!(chain_out.contains(POUI_SETTLEMENT_MAINNET_ADDRESS));
+        assert!(chain_out.contains(EVO_EPOCH_REGISTRY_MAINNET));
+        assert!(chain_out.contains(SAFE_SINGLETON_FACTORY));
+        assert!(chain_out.contains("0xf0ebc5f1"));
+        assert!(chain_out.contains("0x6a9620c4"));
+        assert!(chain_out.contains("0x3b9f9b4b"));
+        assert!(chain_out.contains("0x049faa74"));
     }
 
     #[test]

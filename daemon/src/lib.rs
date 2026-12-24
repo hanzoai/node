@@ -22,6 +22,7 @@ mod dev_native;
 mod engine;
 mod engine_spec;
 mod events;
+pub mod evo_chain;
 pub mod evo_mining;
 mod gen_runner;
 mod ha;

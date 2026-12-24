@@ -32,6 +32,8 @@ mod engine;
 mod engine_spec;
 mod events;
 #[allow(dead_code)]
+mod evo_chain;
+#[allow(dead_code)]
 mod evo_mining;
 mod gen_runner;
 mod ha;

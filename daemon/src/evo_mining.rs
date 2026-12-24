@@ -370,6 +370,151 @@ impl EvoContribution {
     }
 }
 
+/// Valid signed cosine similarity basis-point bounds (`[-1.0000, +1.0000]`) matching
+/// `EvoEpochRegistry.sol::{MIN_COSINE_BPS, MAX_COSINE_BPS}`.
+pub const MIN_COSINE_TRUST_BPS: i16 = -10_000;
+pub const MAX_COSINE_TRUST_BPS: i16 = 10_000;
+
+/// On-chain `EvoEpochRegistry.SubspaceContribution` payload mirroring `EvoEpochRegistry.sol` 1:1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnchainSubspaceContribution {
+    pub node_id: String,
+    pub recipient: [u8; 20],
+    pub parent_epoch_id: u64,
+    pub base_backbone_sha256: [u8; 32],
+    pub parent_delta_sha256: [u8; 32],
+    pub delta_sha256: [u8; 32],
+    pub expert_diff_count: u32,
+    pub l2_norm_micro: u32,
+    pub cosine_trust_bps: i16,
+    pub ortho_leak_ppm: u32,
+    pub verifier_receipt_hash: [u8; 32],
+    pub pq_attestation_hash: [u8; 32],
+}
+
+impl OnchainSubspaceContribution {
+    /// Build the exact `241 + node_id.len()` byte preimage for `EvoEpochRegistry.sol`.
+    pub fn preimage(&self) -> Vec<u8> {
+        onchain_contribution_preimage(
+            &self.node_id,
+            &self.recipient,
+            self.parent_epoch_id,
+            &self.base_backbone_sha256,
+            &self.parent_delta_sha256,
+            &self.delta_sha256,
+            self.expert_diff_count,
+            self.l2_norm_micro,
+            self.cosine_trust_bps,
+            self.ortho_leak_ppm,
+            &self.verifier_receipt_hash,
+            &self.pq_attestation_hash,
+        )
+    }
+
+    /// Compute the canonical SHA-256 digest matching `EvoEpochRegistry.sol::computeContributionDigest`.
+    pub fn compute_digest(&self) -> [u8; 32] {
+        compute_onchain_contribution_digest(
+            &self.node_id,
+            &self.recipient,
+            self.parent_epoch_id,
+            &self.base_backbone_sha256,
+            &self.parent_delta_sha256,
+            &self.delta_sha256,
+            self.expert_diff_count,
+            self.l2_norm_micro,
+            self.cosine_trust_bps,
+            self.ortho_leak_ppm,
+            &self.verifier_receipt_hash,
+            &self.pq_attestation_hash,
+        )
+    }
+}
+
+/// Build the exact `241 + node_id.len()` byte SHA-256 preimage matching
+/// `EvoEpochRegistry.sol::computeContributionDigest` byte-for-byte:
+///
+/// 1. `EVO_CONTRIBUTION_DOMAIN` : 35 bytes ASCII `"hanzo:evo:subspace-contribution:v1\0"`
+/// 2. `node_id.len()`           :  4 bytes `u32` big-endian
+/// 3. `node_id`                 :  N bytes UTF-8/ASCII
+/// 4. `recipient`               : 20 bytes raw EVM address
+/// 5. `parent_epoch_id`         :  8 bytes `u64` big-endian
+/// 6. `base_backbone_sha256`    : 32 bytes raw SHA-256
+/// 7. `parent_delta_sha256`     : 32 bytes raw SHA-256
+/// 8. `delta_sha256`            : 32 bytes raw SHA-256
+/// 9. `expert_diff_count`       :  4 bytes `u32` big-endian
+/// 10. `l2_norm_micro`          :  4 bytes `u32` big-endian
+/// 11. `cosine_trust_bps`       :  2 bytes `i16` big-endian two's complement
+/// 12. `ortho_leak_ppm`         :  4 bytes `u32` big-endian
+/// 13. `verifier_receipt_hash`  : 32 bytes raw SHA-256
+/// 14. `pq_attestation_hash`    : 32 bytes raw SHA-256
+#[allow(clippy::too_many_arguments)]
+pub fn onchain_contribution_preimage(
+    node_id: &str,
+    recipient: &[u8; 20],
+    parent_epoch_id: u64,
+    base_backbone_sha256: &[u8; 32],
+    parent_delta_sha256: &[u8; 32],
+    delta_sha256: &[u8; 32],
+    expert_diff_count: u32,
+    l2_norm_micro: u32,
+    cosine_trust_bps: i16,
+    ortho_leak_ppm: u32,
+    verifier_receipt_hash: &[u8; 32],
+    pq_attestation_hash: &[u8; 32],
+) -> Vec<u8> {
+    let node_bytes = node_id.as_bytes();
+    let mut preimage = Vec::with_capacity(241 + node_bytes.len());
+    preimage.extend_from_slice(EVO_CONTRIBUTION_DOMAIN);
+    preimage.extend_from_slice(&(node_bytes.len() as u32).to_be_bytes());
+    preimage.extend_from_slice(node_bytes);
+    preimage.extend_from_slice(recipient);
+    preimage.extend_from_slice(&parent_epoch_id.to_be_bytes());
+    preimage.extend_from_slice(base_backbone_sha256);
+    preimage.extend_from_slice(parent_delta_sha256);
+    preimage.extend_from_slice(delta_sha256);
+    preimage.extend_from_slice(&expert_diff_count.to_be_bytes());
+    preimage.extend_from_slice(&l2_norm_micro.to_be_bytes());
+    preimage.extend_from_slice(&cosine_trust_bps.to_be_bytes());
+    preimage.extend_from_slice(&ortho_leak_ppm.to_be_bytes());
+    preimage.extend_from_slice(verifier_receipt_hash);
+    preimage.extend_from_slice(pq_attestation_hash);
+    preimage
+}
+
+/// Compute the canonical SHA-256 digest matching `EvoEpochRegistry.sol::computeContributionDigest`
+/// (EVM precompile `0x02`) byte-for-byte over the exact `241 + node_id.len()` byte preimage.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_onchain_contribution_digest(
+    node_id: &str,
+    recipient: &[u8; 20],
+    parent_epoch_id: u64,
+    base_backbone_sha256: &[u8; 32],
+    parent_delta_sha256: &[u8; 32],
+    delta_sha256: &[u8; 32],
+    expert_diff_count: u32,
+    l2_norm_micro: u32,
+    cosine_trust_bps: i16,
+    ortho_leak_ppm: u32,
+    verifier_receipt_hash: &[u8; 32],
+    pq_attestation_hash: &[u8; 32],
+) -> [u8; 32] {
+    let preimage = onchain_contribution_preimage(
+        node_id,
+        recipient,
+        parent_epoch_id,
+        base_backbone_sha256,
+        parent_delta_sha256,
+        delta_sha256,
+        expert_diff_count,
+        l2_norm_micro,
+        cosine_trust_bps,
+        ortho_leak_ppm,
+        verifier_receipt_hash,
+        pq_attestation_hash,
+    );
+    Sha256::digest(&preimage).into()
+}
+
 /// Canonical domain-separated SHA-256 digest over a subspace contribution commitment.
 ///
 /// Shared between in-memory [`EvoContribution::canonical_digest`] and pure-binary ZAP `0x5C`
@@ -1105,5 +1250,107 @@ mod tests {
             assert_eq!(AggregationMethod::from_wire(i as u8), Some(m));
         }
         assert_eq!(AggregationMethod::from_wire(3), None);
+    }
+
+    #[test]
+    fn onchain_contribution_digest_matches_evo_epoch_registry_sol_vectors() {
+        // Exact cross-language test vectors from `hanzoai/contracts/test/EvoEpochRegistry.t.sol`.
+        let wallet_1: [u8; 20] = hex::decode("70997970C51812dc3A010C7d01b50e0d17dc79C8")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let wallet_2: [u8; 20] = hex::decode("3C44CdDdB6a900fa2b585dd299e03d12FA4293BC")
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        let preimage_pos = onchain_contribution_preimage(
+            "bc250-home-01",
+            &wallet_1,
+            0,
+            &[0x11; 32],
+            &[0x00; 32],
+            &[0x22; 32],
+            0,
+            125_000,
+            8420,
+            3,
+            &[0x33; 32],
+            &[0x44; 32],
+        );
+        assert_eq!(preimage_pos.len(), 241 + "bc250-home-01".len());
+        assert_eq!(EVO_CONTRIBUTION_DOMAIN.len(), 35);
+
+        let digest_pos = compute_onchain_contribution_digest(
+            "bc250-home-01",
+            &wallet_1,
+            0,
+            &[0x11; 32],
+            &[0x00; 32],
+            &[0x22; 32],
+            0,
+            125_000,
+            8420,
+            3,
+            &[0x33; 32],
+            &[0x44; 32],
+        );
+        assert_eq!(
+            hex::encode(digest_pos),
+            "d8770d6efcaa5f66b84f1e06d65b1df1528f99f852ca968e53a5feb35d1b7b94"
+        );
+
+        let preimage_neg = onchain_contribution_preimage(
+            "byzantine-node-99",
+            &wallet_2,
+            7,
+            &[0x11; 32],
+            &[0xaa; 32],
+            &[0xbb; 32],
+            0,
+            250_000,
+            -3500,
+            10,
+            &[0xcc; 32],
+            &[0xdd; 32],
+        );
+        assert_eq!(preimage_neg.len(), 241 + "byzantine-node-99".len());
+
+        let contrib_neg = OnchainSubspaceContribution {
+            node_id: "byzantine-node-99".to_string(),
+            recipient: wallet_2,
+            parent_epoch_id: 7,
+            base_backbone_sha256: [0x11; 32],
+            parent_delta_sha256: [0xaa; 32],
+            delta_sha256: [0xbb; 32],
+            expert_diff_count: 0,
+            l2_norm_micro: 250_000,
+            cosine_trust_bps: -3500,
+            ortho_leak_ppm: 10,
+            verifier_receipt_hash: [0xcc; 32],
+            pq_attestation_hash: [0xdd; 32],
+        };
+        let digest_neg = contrib_neg.compute_digest();
+        assert_eq!(
+            hex::encode(digest_neg),
+            "78d0e2dcf633c1316fa5cb16172b31e1fcbd70e5203eac6cbe1390c6378d073a"
+        );
+
+        // Mutating any single field changes the digest.
+        let digest_mutated = compute_onchain_contribution_digest(
+            "bc250-home-01",
+            &wallet_1,
+            0,
+            &[0x11; 32],
+            &[0x00; 32],
+            &[0x22; 32],
+            0,
+            125_000,
+            8420,
+            4,
+            &[0x33; 32],
+            &[0x44; 32],
+        );
+        assert_ne!(digest_mutated, digest_pos);
     }
 }

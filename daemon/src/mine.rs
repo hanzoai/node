@@ -7,6 +7,7 @@
 //! an A-chain attestation of verified work (HIP-0001, HIP-1479), so the answer
 //! carries `attested: false` until an attestation source is attached.
 
+use crate::evo_chain::EVO_EPOCH_REGISTRY_MAINNET;
 use crate::evo_mining::{
     EVO_EXPERT_DIFFS_ALLOWED, EVO_SUBSPACE_HIERARCHY, EVO_SUBSPACE_TENSOR_COUNT, MAX_ORTHO_LEAK_PPM,
 };
@@ -53,6 +54,7 @@ impl Mine {
                 v["attested_receipts"] = json!(attested_receipts);
                 v["total_earned_micro_units"] = json!(total_earned_micro_units);
                 v["settlement_contract"] = json!(POUI_SETTLEMENT_MAINNET_ADDRESS);
+                v["evo_epoch_registry"] = json!(EVO_EPOCH_REGISTRY_MAINNET);
                 v["evo_subspace"] = evo_subspace;
                 v
             }
@@ -64,6 +66,7 @@ impl Mine {
                 "attested_receipts": attested_receipts,
                 "total_earned_micro_units": total_earned_micro_units,
                 "settlement_contract": POUI_SETTLEMENT_MAINNET_ADDRESS,
+                "evo_epoch_registry": EVO_EPOCH_REGISTRY_MAINNET,
                 "evo_subspace": evo_subspace,
             }),
         }
@@ -255,6 +258,10 @@ mod tests {
             idle["settlement_contract"],
             json!(POUI_SETTLEMENT_MAINNET_ADDRESS)
         );
+        assert_eq!(
+            idle["evo_epoch_registry"],
+            json!(EVO_EPOCH_REGISTRY_MAINNET)
+        );
         assert_eq!(idle["evo_subspace"]["tensor_count"], json!(57));
         assert_eq!(idle["evo_subspace"]["expert_diffs_allowed"], json!(0));
         assert_eq!(idle["evo_subspace"]["max_ortho_leak_ppm"], json!(10));
@@ -290,6 +297,10 @@ mod tests {
         assert_eq!(
             live["settlement_contract"],
             json!(POUI_SETTLEMENT_MAINNET_ADDRESS)
+        );
+        assert_eq!(
+            live["evo_epoch_registry"],
+            json!(EVO_EPOCH_REGISTRY_MAINNET)
         );
         assert_eq!(live["evo_subspace"]["tensor_count"], json!(57));
     }
