@@ -21,7 +21,8 @@
 //!    The leader never takes its turn until every follower is alive, healthy, and
 //!    reports `binary_sha256 == target_sha256`.
 //! 3. **Fail-closed verification**: exact SHA-256 verification, executable +
-//!    `--version` sanity check, and atomic swap preserving `.old` rollback backup.
+//!    `--version` sanity check, and zero-gap atomic swap preserving a rollback
+//!    copy inside hidden `.hanzo-rollback/` (never `.new`/`.old` clutter in `PATH`).
 //! 4. **Clean leadership handoff**: before reloading, the leader releases the
 //!    upgrade lock and invokes `backend.step_down()` so a healthy follower takes
 //!    over seamlessly.
@@ -548,7 +549,7 @@ impl UpgradeInstallOps for DefaultUpgradeInstallOps {
 
 /// Downloads `artifact`, verifies exact SHA-256 (fail-closed), verifies the
 /// staged binary is executable and passes `--version`, and atomically swaps it
-/// into `dest` while preserving a `.old` rollback backup.
+/// into `dest` while preserving a rollback copy under `.hanzo-rollback/`.
 pub fn download_verify_sanity_check_and_swap_path(
     plan: &ClusterUpgradePlan,
     artifact: &UpgradeArtifact,
@@ -968,7 +969,7 @@ impl ClusterUpgradeCoordinator {
                 .await;
 
                 // Perform blocking download + SHA-256 verification + executable --version
-                // sanity check + atomic binary swap (preserving .old backup).
+                // sanity check + zero-gap atomic swap (rollback stored under .hanzo-rollback/).
                 let ops = Arc::clone(&self.ops);
                 let plan_clone = plan.clone();
                 let art_clone = artifact.clone();
@@ -1659,7 +1660,12 @@ mod tests {
         ));
         assert_eq!(evo_reloads.load(Ordering::SeqCst), 1);
         assert_eq!(std::fs::read(&evo_exe).unwrap(), new_bin);
-        assert_eq!(std::fs::read(evo_exe.with_extension("old")).unwrap(), old_bin);
+        assert_eq!(
+            std::fs::read(crate::sync::rollback_path_for(&evo_exe)).unwrap(),
+            old_bin
+        );
+        assert!(!evo_exe.with_extension("old").exists());
+        assert!(!evo_exe.with_extension("new").exists());
         assert!(ClusterUpgradeCoordinator::read_lock(&shared_backend)
             .await
             .unwrap()
@@ -1702,7 +1708,12 @@ mod tests {
         ));
         assert_eq!(van_reloads.load(Ordering::SeqCst), 1);
         assert_eq!(std::fs::read(&van_exe).unwrap(), new_bin);
-        assert_eq!(std::fs::read(van_exe.with_extension("old")).unwrap(), old_bin);
+        assert_eq!(
+            std::fs::read(crate::sync::rollback_path_for(&van_exe)).unwrap(),
+            old_bin
+        );
+        assert!(!van_exe.with_extension("old").exists());
+        assert!(!van_exe.with_extension("new").exists());
 
         // Simulate van restarted cleanly on new binary.
         let van_post = ClusterUpgradeCoordinator::new(
@@ -1740,7 +1751,12 @@ mod tests {
         assert_eq!(step_down_calls.load(Ordering::SeqCst), 1);
         assert_eq!(writer_id.lock().unwrap().as_str(), "evo");
         assert_eq!(std::fs::read(&dgx_exe).unwrap(), new_bin);
-        assert_eq!(std::fs::read(dgx_exe.with_extension("old")).unwrap(), old_bin);
+        assert_eq!(
+            std::fs::read(crate::sync::rollback_path_for(&dgx_exe)).unwrap(),
+            old_bin
+        );
+        assert!(!dgx_exe.with_extension("old").exists());
+        assert!(!dgx_exe.with_extension("new").exists());
 
         let _ = srv.join();
         shared_backend.stop().await;

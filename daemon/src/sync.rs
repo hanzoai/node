@@ -8,10 +8,10 @@
 //! 1. Poll a release manifest (`{cloud_api}/v1/releases/manifest`, custom URL,
 //!    or GitHub Releases fallback) to detect newer verified builds of `hanzod`,
 //!    `hanzo`, and `hanzo-cloud`.
-//! 2. Download artifacts into a staging path, verify SHA-256 checksums before
-//!    touching any live binary, atomically swap binaries (preserving a `.old`
-//!    rollback backup), and trigger a clean reload/restart when `hanzod` itself
-//!    updates.
+//! 2. Download artifacts into a hidden same-FS staging file, verify SHA-256
+//!    checksums before touching any live binary, atomically swap binaries
+//!    (preserving a rollback copy in hidden `.hanzo-rollback/`, never `.old`/`.new`
+//!    siblings in `PATH`), and trigger a graceful reload when `hanzod` updates.
 //! 3. Keep this host live on the cloud: a signed heartbeat to
 //!    `{cloud_api}/v1/devices/{id}/heartbeat` under the host's one device key
 //!    (`crate::machine`, shared with the `hanzo` CLI), so its device row says
@@ -1140,7 +1140,29 @@ fn fetch_manifest(url: &str, bearer: Option<&str>) -> Result<ReleaseManifest, St
         .map_err(|e| format!("parsing release manifest from {url}: {e}"))
 }
 
-/// Download `artifact.url` into a sibling `.staging` file and verify its exact
+/// Hidden rollback directory & file path kept out of `PATH` (never `.old`/`.new`
+/// siblings in `~/.local/bin/`).
+pub fn rollback_path_for(dest: &Path) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("binary");
+    parent.join(".hanzo-rollback").join(format!("{name}.prev"))
+}
+
+/// Hidden same-filesystem staging path so POSIX `rename(2)` is atomic without
+/// dropping visible `.new`/`.staging` entries into `PATH`.
+fn staging_path_for(dest: &Path) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("binary");
+    parent.join(format!(".{name}.staging.{}", std::process::id()))
+}
+
+/// Download `artifact.url` into a hidden same-FS staging file and verify its exact
 /// SHA-256 digest (failing closed on mismatch or invalid hex digest).
 pub fn download_and_verify_to_staging(
     artifact: &ReleaseArtifact,
@@ -1160,7 +1182,7 @@ pub fn download_and_verify_to_staging(
             .map_err(|e| format!("creating {}: {e}", parent.display()))?;
     }
 
-    let staged = dest.with_extension("staging");
+    let staged = staging_path_for(dest);
     let mut req = ureq::get(&artifact.url).timeout(Duration::from_secs(120));
     if let Some(tok) = bearer {
         // Only send bearer token to Hanzo-owned hosts, never to external CDNs.
@@ -1286,9 +1308,13 @@ pub fn sanity_check_executable(staged: &Path) -> Result<String, String> {
     }
 }
 
-/// Atomically move `dest` to `dest.old` and rename `staged` into `dest`.
-/// Rolls back if installation fails. When `keep_backup` is true, retains the
-/// `.old` rollback copy on disk.
+/// Atomically replace `dest` with `staged` without leaving `.new`/`.old` clutter
+/// in `PATH`. When `keep_backup` is true, retains the previous binary in the
+/// hidden `.hanzo-rollback/<name>.prev` directory (`0700` on Unix).
+///
+/// On Unix, the rollback snapshot is hard-linked (or copied on cross-device FS)
+/// before a single atomic `rename(staged, dest)`, eliminating any `ENOENT` window
+/// where `dest` is absent from disk.
 pub fn atomic_swap_binary(
     staged: &Path,
     dest: &Path,
@@ -1301,33 +1327,70 @@ pub fn atomic_swap_binary(
             .map_err(|e| format!("chmod {}: {e}", staged.display()))?;
     }
 
-    let backup = dest.with_extension("old");
-    let _ = std::fs::remove_file(&backup);
-    let mut backed_up = false;
-    if dest.exists() {
-        std::fs::rename(dest, &backup)
-            .map_err(|e| format!("moving {} aside: {e}", dest.display()))?;
-        backed_up = true;
-    }
-    if let Err(e) = std::fs::rename(staged, dest) {
-        // Roll back immediately if swap fails.
-        if backed_up && backup.exists() {
-            let _ = std::fs::rename(&backup, dest);
+    let backup = rollback_path_for(dest);
+    if let Some(rb_dir) = backup.parent() {
+        if keep_backup || !cfg!(unix) {
+            std::fs::create_dir_all(rb_dir)
+                .map_err(|e| format!("creating {}: {e}", rb_dir.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(rb_dir, std::fs::Permissions::from_mode(0o700));
+            }
         }
-        let _ = std::fs::remove_file(staged);
-        return Err(format!("installing {}: {e}", dest.display()));
     }
-    if keep_backup && backed_up {
-        Ok(Some(backup))
-    } else {
+
+    #[cfg(unix)]
+    {
+        let mut backed_up = false;
+        if keep_backup && dest.exists() {
+            let _ = std::fs::remove_file(&backup);
+            if std::fs::hard_link(dest, &backup).is_ok()
+                || std::fs::copy(dest, &backup).is_ok()
+            {
+                backed_up = true;
+            }
+        }
+        if let Err(e) = std::fs::rename(staged, dest) {
+            let _ = std::fs::remove_file(staged);
+            return Err(format!("installing {}: {e}", dest.display()));
+        }
+        if keep_backup && backed_up {
+            Ok(Some(backup))
+        } else {
+            let _ = std::fs::remove_file(&backup);
+            Ok(None)
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
         let _ = std::fs::remove_file(&backup);
-        Ok(None)
+        let mut backed_up = false;
+        if dest.exists() {
+            std::fs::rename(dest, &backup)
+                .map_err(|e| format!("moving {} aside: {e}", dest.display()))?;
+            backed_up = true;
+        }
+        if let Err(e) = std::fs::rename(staged, dest) {
+            if backed_up && backup.exists() {
+                let _ = std::fs::rename(&backup, dest);
+            }
+            let _ = std::fs::remove_file(staged);
+            return Err(format!("installing {}: {e}", dest.display()));
+        }
+        if keep_backup && backed_up {
+            Ok(Some(backup))
+        } else {
+            let _ = std::fs::remove_file(&backup);
+            Ok(None)
+        }
     }
 }
 
-/// Download `artifact.url` to a sibling `.staging` file, verify its SHA-256
+/// Download `artifact.url` to a hidden same-FS staging file, verify its SHA-256
 /// strictly against `artifact.sha256`, and atomically swap it into `dest`
-/// (retaining a `.old` rollback copy on Windows/Unix).
+/// (retaining a rollback copy under `.hanzo-rollback/`).
 pub fn download_verify_and_swap(
     artifact: &ReleaseArtifact,
     dest: &Path,
@@ -1449,9 +1512,11 @@ fn post_heartbeat(
 }
 
 /// Schedule a graceful self-reload after `hanzod` replaces its own binary.
-/// Under systemd (`INVOCATION_ID` present), exiting cleanly lets systemd restart
-/// the new binary immediately. Otherwise, spawns the updated executable in a
-/// detached helper after a short delay so the current HTTP reply can flush.
+/// Under systemd (`INVOCATION_ID` present) on Unix, sends `SIGTERM` to self so
+/// `hanzod`'s signal handler flushes Quasar WAL and drains sockets cleanly before
+/// exiting 0 for systemd (`Restart=always`) to exec the newly swapped binary
+/// (with a 15s failsafe exit). Outside systemd, spawns the updated executable in
+/// a detached helper after a short delay so the current reply can flush.
 pub(crate) fn schedule_self_reload() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -1460,6 +1525,15 @@ pub(crate) fn schedule_self_reload() -> bool {
     let under_systemd = std::env::var_os("INVOCATION_ID").is_some();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(750));
+        #[cfg(unix)]
+        if under_systemd {
+            // SAFETY: delivering SIGTERM to our own PID triggers main()'s graceful shutdown loop.
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGTERM);
+            }
+            std::thread::sleep(Duration::from_secs(15));
+            std::process::exit(0);
+        }
         if !under_systemd {
             let _ = crate::proc::bg_std_cmd(&exe).args(&args).spawn();
         }
@@ -1627,6 +1701,15 @@ mod tests {
         let installed = download_verify_and_swap(&good_art, &dest, None).unwrap();
         assert_eq!(installed, good_sha);
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        // Zero visible .old/.new/.staging siblings left in PATH directory.
+        let visible: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        assert_eq!(visible, vec!["hanzod".to_string()]);
+        assert_eq!(std::fs::read(rollback_path_for(&dest)).unwrap(), b"old-binary-v0.6.1");
 
         let _ = handle.join();
     }
@@ -1940,6 +2023,7 @@ mod tests {
         let bad = dir.path().join("bad.staging");
         std::fs::write(&bad, b"#!/bin/sh\nexit 2\n").unwrap();
         assert!(sanity_check_executable(&bad).is_err());
+        let _ = std::fs::remove_file(&bad);
 
         let good = dir.path().join("hanzod.staging");
         std::fs::write(&good, b"#!/bin/sh\necho 'hanzod 0.6.21'\n").unwrap();
@@ -1947,9 +2031,20 @@ mod tests {
         assert_eq!(ver, "hanzod 0.6.21");
 
         let backup = atomic_swap_binary(&good, &dest, true).unwrap().unwrap();
-        assert_eq!(backup, dest.with_extension("old"));
+        assert_eq!(backup, rollback_path_for(&dest));
         assert_eq!(std::fs::read(&backup).unwrap(), b"#!/bin/sh\necho old\n");
         assert_eq!(std::fs::read(&dest).unwrap(), b"#!/bin/sh\necho 'hanzod 0.6.21'\n");
+        // Zero visible .old/.new/.staging siblings left in PATH directory.
+        assert!(!dest.with_extension("old").exists());
+        assert!(!dest.with_extension("new").exists());
+        assert!(!dest.with_extension("staging").exists());
+        let visible: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        assert_eq!(visible, vec!["hanzod".to_string()]);
     }
 
     #[test]
