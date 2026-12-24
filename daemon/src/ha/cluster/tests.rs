@@ -1197,6 +1197,65 @@ async fn a_batch_at_the_revision_it_was_prepared_on_is_committed() {
     StorageBackend::stop(&b).await;
 }
 
+/// A replica may hand a batch back before the writer has committed it. The same entries count as
+/// committed and what is missing of them is added; anything else is another writer's.
+#[tokio::test]
+async fn a_batch_that_came_back_from_a_replica_is_committed_and_nothing_else_is() {
+    for (what, change) in [
+        ("the same batch", None),
+        ("only its first entry", Some(4)),
+        ("another term", Some(0)),
+        ("another value", Some(1)),
+        ("another key", Some(2)),
+        ("a deletion", Some(3)),
+        ("another first entry alone", Some(5)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = open_node(dir.path(), "n1").await;
+        let first = entry(&b, 4, "/a", "1");
+        let mut second = entry(&b, 4, "/b", "2");
+        second.revision = first.revision + 1;
+        second.create_revision = second.revision;
+        let batch = vec![first, second];
+
+        let mut pulled = batch.clone();
+        match change {
+            Some(0) => pulled[1].term = 5,
+            Some(1) => pulled[1].value = Some(b"3".to_vec()),
+            Some(2) => pulled[1].key = "/c".into(),
+            Some(3) => pulled[1].deleted = true,
+            Some(4) => pulled.truncate(1),
+            Some(5) => {
+                pulled.truncate(1);
+                pulled[0].value = Some(b"3".to_vec());
+            }
+            _ => {}
+        }
+        b.store.commit_records_async(pulled.clone()).await.unwrap();
+        let held = b.store.current_revision();
+        assert_eq!(held, pulled.last().unwrap().revision, "{what}");
+
+        let answer = b.commit_own(0, batch.clone()).await;
+        if matches!(change, None | Some(4)) {
+            assert!(answer.is_ok(), "{what} was refused: {answer:?}");
+            assert_eq!(b.store.current_revision(), batch[1].revision, "{what}");
+            assert!(
+                !b.store.conflicts_with_log(&batch),
+                "{what}: the store does not hold the batch"
+            );
+            assert_eq!(value_of(&b, "/a").as_deref(), Some(&b"1"[..]), "{what}");
+            assert_eq!(value_of(&b, "/b").as_deref(), Some(&b"2"[..]), "{what}");
+        } else {
+            assert!(
+                matches!(answer, Err(BackendError::NoLeader)),
+                "{what} was taken for this batch: {answer:?}"
+            );
+            assert_eq!(b.store.current_revision(), held, "{what} was written over");
+        }
+        StorageBackend::stop(&b).await;
+    }
+}
+
 /// A peer that acknowledges every append, and on the first lets `rival` into
 /// the writer's store first: an append from another writer that passed its
 /// claim check before this writer's claim was set.

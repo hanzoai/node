@@ -2088,33 +2088,33 @@ impl QuasarBackend {
         Ok(())
     }
 
-    /// Commits a batch this node proposed once a quorum holds it. A rival
-    /// writer's append can land between the batch being prepared and committed
-    /// here: one that passed its claim check before this node's claim was set
-    /// finishes under `sync_mu`. The batch is committed only while the store is
-    /// still where it was prepared. Otherwise its revisions hold another
-    /// writer's entries, and acknowledging the batch would acknowledge two
-    /// writers for one revision.
-    /// Commits what a quorum has accepted from this node.
-    ///
-    /// A replica holds the entries before this node does. A read or a heartbeat that asks the
-    /// replica in between finds it ahead and pulls them, so they may be in the log already.
-    /// That is this write, committed, and not a sign of another writer.
-    async fn commit_own(&self, prev_rev: i64, records: Vec<WalRecord>) -> Result<(), BackendError> {
+    /// Commits a batch this node proposed once a quorum holds it. A replica holds
+    /// the batch before this node does, and a read or a heartbeat in between can
+    /// have pulled it back into this log. Those entries are this batch when
+    /// revision, term, key and value are the same, because no two members write
+    /// under one term; what is missing of it is added. Anything else at these
+    /// revisions is another writer's: the batch is refused, because
+    /// acknowledging it would acknowledge two writers for one revision.
+    async fn commit_own(&self, prev_rev: i64, mut records: Vec<WalRecord>) -> Result<(), BackendError> {
         let _apply = self.sync_mu.lock().await;
-        let revision = self.store.current_revision();
-        if revision == prev_rev {
-            return self.store.commit_records_async(records).await;
+        let held = self.store.current_revision();
+        if held != prev_rev {
+            let entries = records
+                .iter()
+                .all(|r| r.rec_type == crate::ha::zap::MSG_LOG_ENTRY);
+            if held < prev_rev || !entries || self.store.conflicts_with_log(&records) {
+                crate::proc::rate_limited_eprintln(
+                    "quasar.taken",
+                    &format!(
+                        "quasar[{}]: revision {held} holds what another writer put after {prev_rev}: the batch is refused",
+                        self.cfg.node_id
+                    ),
+                );
+                return Err(BackendError::NoLeader);
+            }
+            records.retain(|r| r.revision > held);
         }
-        let last = records
-            .iter()
-            .filter(|r| r.rec_type == crate::ha::zap::MSG_LOG_ENTRY)
-            .map(|r| r.revision)
-            .max();
-        if last.is_some_and(|last| last <= revision) && !self.store.conflicts_with_log(&records) {
-            return Ok(());
-        }
-        Err(BackendError::NoLeader)
+        self.store.commit_records_async(records).await
     }
 
     async fn replicate_batch_to_quorum(
