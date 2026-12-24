@@ -52,11 +52,32 @@ pub(super) fn auto_discover_host(
             boot_cmd = Some("/opt/hanzo-stage3/boot-k3s-node.sh".to_string());
         }
     }
-    for rel in ["local-prod", "hanzo-s3"] {
-        let dir = home.join(rel);
-        if dir.is_dir() {
-            mounts.push(format!("{}:{}:rw", dir.display(), dir.display()));
+    let local_prod = home.join("local-prod");
+    if local_prod.is_dir() {
+        mounts.push(format!("{}:{}:rw", local_prod.display(), local_prod.display()));
+    }
+    // Canonical S3 data directory (maps host storage path to guest /data/hanzo-s3).
+    for s3_host in [
+        Path::new("/mnt/nvme0/hanzo-s3").to_path_buf(),
+        Path::new("/data/hanzo-s3").to_path_buf(),
+        home.join("hanzo-s3"),
+    ] {
+        if s3_host.is_dir() {
+            mounts.push(format!("{}:/data/hanzo-s3:rw", s3_host.display()));
+            break;
         }
+    }
+    for host_path in ["/var/lib/rancher/k3s/storage", "/var/lib/hanzo-chains"] {
+        if Path::new(host_path).is_dir() {
+            mounts.push(format!("{host_path}:{host_path}:rw"));
+        }
+    }
+    let local_bin = home.join(".local/bin");
+    if local_bin.is_dir() {
+        mounts.push(format!("{}:{}:ro", local_bin.display(), local_bin.display()));
+    }
+    if Path::new("/data/models").is_dir() {
+        mounts.push("/data/models:/data/models:ro".to_string());
     }
     (tap, mounts, boot_cmd)
 }
@@ -136,6 +157,18 @@ pub(super) fn apply_host_defaults(cfg: &mut super::SystemVmConfig) {
         }
     }
     if cfg.disk_size_mb.is_none() && cfg.has_explicit_config() {
-        cfg.disk_size_mb = Some(DEFAULT_DISK_SIZE_MB);
+        let existing_mb = dirs::home_dir()
+            .and_then(|home| {
+                let disks_dir = home.join(".hanzo/vm/disks");
+                [
+                    disks_dir.join(format!("{}.ext4", cfg.name)),
+                    disks_dir.join(format!("{}.img", cfg.name)),
+                ]
+                .into_iter()
+                .find_map(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len().div_ceil(1024 * 1024))
+            })
+            .unwrap_or(0);
+        cfg.disk_size_mb = Some(existing_mb.max(DEFAULT_DISK_SIZE_MB));
     }
 }
