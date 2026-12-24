@@ -35,7 +35,7 @@ pub(crate) use claim::safe_id;
 pub(crate) use hardware::companion_hanzo_link_running;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -416,7 +416,7 @@ pub struct TasksWorker {
     cached_cli_token: Mutex<Option<(String, i64)>>,
     gpu_lock_path: PathBuf,
     gpu_util_cache: Mutex<Option<(Instant, Option<f64>)>>,
-    pub(super) forbidden_queues: Mutex<HashSet<String>>,
+    pub(super) forbidden_queues: Mutex<HashMap<String, (u32, Instant)>>,
     pub(super) slots: Slots,
     /// Research runs this worker started, so its own jobs do not read as
     /// someone else's work on the host and stop it claiming the next one.
@@ -690,7 +690,7 @@ impl TasksWorker {
             cached_cli_token: Mutex::new(None),
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
-            forbidden_queues: Mutex::new(HashSet::new()),
+            forbidden_queues: Mutex::new(HashMap::new()),
             slots,
             own_research: AtomicUsize::new(0),
         })
@@ -734,7 +734,7 @@ impl TasksWorker {
             cached_cli_token: Mutex::new(None),
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
-            forbidden_queues: Mutex::new(HashSet::new()),
+            forbidden_queues: Mutex::new(HashMap::new()),
             slots,
             own_research: AtomicUsize::new(0),
         })
@@ -1469,6 +1469,8 @@ impl TasksWorker {
                         Ok(resp) => {
                             me.state.lock().unwrap().sse_connected = true;
                             me.wake();
+                            let mut pending_kind = false;
+                            let mut saw_data = false;
                             let reader = BufReader::new(resp.into_reader());
                             for line in reader.lines() {
                                 if me.stopped.load(Ordering::Relaxed) {
@@ -1479,7 +1481,7 @@ impl TasksWorker {
                                 };
                                 if let Some(ev_name) = l.strip_prefix("event:") {
                                     let kind = ev_name.trim();
-                                    if matches!(
+                                    pending_kind = matches!(
                                         kind,
                                         "activity.scheduled"
                                             | "activity.deferred"
@@ -1487,9 +1489,22 @@ impl TasksWorker {
                                             | "activity.timedout"
                                             | "workflow.started"
                                             | "schedule.triggered"
-                                    ) {
-                                        me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
-                                        me.wake();
+                                    );
+                                    saw_data = false;
+                                } else if pending_kind {
+                                    if let Some(raw_data) = l.strip_prefix("data:") {
+                                        saw_data = true;
+                                        if sse_data_matches_job_namespace(raw_data.trim()) {
+                                            me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
+                                            me.wake();
+                                        }
+                                        pending_kind = false;
+                                    } else if l.is_empty() {
+                                        if !saw_data {
+                                            me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
+                                            me.wake();
+                                        }
+                                        pending_kind = false;
                                     }
                                 }
                             }
@@ -1563,6 +1578,27 @@ impl TasksWorker {
                 }
             }
         })
+    }
+}
+
+/// Returns true when an SSE `data:` payload belongs to a job-worker namespace
+/// (`gpu` or `gpu-jobs`), or carries no namespace field (fail-open). Filtering out
+/// unrelated namespaces (`fleet`, `default`, etc.) stops every machine in the fleet
+/// from firing a multi-queue `/activities/claim` storm on heartbeats and cron ticks.
+pub(super) fn sse_data_matches_job_namespace(raw: &str) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return true;
+    };
+    let ns = val
+        .get("namespace")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("ns").and_then(Value::as_str));
+    match ns {
+        Some(n) if !n.is_empty() => n == JOBS_NS || n == LEGACY_JOBS_NS,
+        _ => true,
     }
 }
 

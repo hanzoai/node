@@ -876,9 +876,22 @@ impl TasksWorker {
         let mut forbidden_count = 0usize;
         let mut last_forbidden: Option<String> = None;
 
+        const FORBIDDEN_COOLDOWN: Duration = Duration::from_secs(300);
         'poll_namespaces: for &ns in namespaces {
             let queues = self.claim_queues_for_namespace(linked.as_deref(), ns);
             for (idx, q) in queues.iter().enumerate() {
+                let fkey = format!("{ns}/{q}");
+                {
+                    let mut fq = self.forbidden_queues.lock().unwrap();
+                    if let Some(&(count, since)) = fq.get(&fkey) {
+                        if count >= 2 {
+                            if since.elapsed() < FORBIDDEN_COOLDOWN {
+                                continue;
+                            }
+                            fq.remove(&fkey);
+                        }
+                    }
+                }
                 let wait = if ns == JOBS_NS && idx + 1 == queues.len() {
                     long_poll_wait_secs
                 } else {
@@ -896,13 +909,13 @@ impl TasksWorker {
                 .map_err(|e| e.to_string())??;
                 match got {
                     ClaimOutcome::Claimed(act) => {
-                        self.forbidden_queues.lock().unwrap().remove(q);
+                        self.forbidden_queues.lock().unwrap().remove(&fkey);
                         claimed = Some((ns.to_string(), act));
                         break 'poll_namespaces;
                     }
                     ClaimOutcome::Empty => {
                         attempted_polls += 1;
-                        self.forbidden_queues.lock().unwrap().remove(q);
+                        self.forbidden_queues.lock().unwrap().remove(&fkey);
                         if ns == JOBS_NS && q == &gpu_queue {
                             idle_queue = Some((q.clone(), std::time::Instant::now()));
                         }
@@ -911,9 +924,20 @@ impl TasksWorker {
                     ClaimOutcome::Forbidden(detail) => {
                         attempted_polls += 1;
                         forbidden_count += 1;
-                        if self.forbidden_queues.lock().unwrap().insert(q.clone()) {
+                        let count = {
+                            let mut fq = self.forbidden_queues.lock().unwrap();
+                            let entry = fq.entry(fkey).or_insert((0, std::time::Instant::now()));
+                            entry.0 = entry.0.saturating_add(1);
+                            entry.1 = std::time::Instant::now();
+                            entry.0
+                        };
+                        if count == 1 {
                             eprintln!(
                                 "hanzod tasks_worker: skipping forbidden queue {q} in namespace {ns}: {detail}"
+                            );
+                        } else if count == 2 {
+                            eprintln!(
+                                "hanzod tasks_worker: backing off forbidden queue {q} in namespace {ns} for 5m: {detail}"
                             );
                         }
                         last_forbidden = Some(detail);
