@@ -70,6 +70,16 @@ pub const ZAP_CORRELATED_HDR_SIZE: usize = 8;
 pub const ZAP_REQ_FLAG_REQ: u32 = 1;
 pub const ZAP_REQ_FLAG_RESP: u32 = 2;
 pub const ZAP_MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
+/// Chunk size for streaming framed writes over `tokio::io::split(TlsStream)` so
+/// multi-MB `getChildren` responses never starve concurrent `ReadHalf` draining
+/// or emit tiny 4-byte length-prefix TLS records.
+pub const ZAP_WRITE_CHUNK_SIZE: usize = 64 * 1024;
+/// Default per-chunk write-progress timeout before disconnecting a stalled peer.
+pub const ZAP_DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default per-connection outbound queue byte cap (128 MiB) before slow-consumer eviction.
+pub const ZAP_DEFAULT_MAX_OUTBOUND_BYTES: usize = 128 * 1024 * 1024;
+/// Default per-connection outbound queue frame cap before slow-consumer eviction.
+pub const ZAP_DEFAULT_MAX_OUTBOUND_FRAMES: usize = 16_384;
 
 /// Default Hanzo Network chain ID (`hanzo.network`).
 pub const HANZO_NETWORK_CHAIN_ID: u32 = 36963;
@@ -1569,7 +1579,7 @@ impl QuasarChainTracker {
         backend_term: u64,
         zxid: i64,
         mut frame: Vec<u8>,
-        out_tx: &mpsc::UnboundedSender<Vec<u8>>,
+        out_tx: &OutboundSender,
     ) {
         let mut st = self.inner.lock().unwrap();
         let (epoch, height, state_hash) = self.snapshot_at_locked(&mut st, backend_term, zxid);
@@ -1590,9 +1600,9 @@ impl QuasarChainTracker {
         want_cert: bool,
         req_id: u64,
         results: Vec<QuasarResult>,
-        out_tx: &mpsc::UnboundedSender<Vec<u8>>,
+        out_tx: &OutboundSender,
         watch_payloads: Vec<Vec<u8>>,
-        watch_subs: &Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+        watch_subs: &Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     ) {
         let mut st = self.inner.lock().unwrap();
         let (epoch, height, state_hash, cert) =
@@ -1624,7 +1634,7 @@ impl QuasarChainTracker {
         backend_term: u64,
         committed_zxid: i64,
         payload: Vec<u8>,
-        watch_subs: &Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+        watch_subs: &Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     ) {
         let mut st = self.inner.lock().unwrap();
         let (ep, h, sh, _) = self.record_commit_locked(
@@ -1644,7 +1654,7 @@ impl QuasarChainTracker {
         backend_term: u64,
         zxid: i64,
         payload: Vec<u8>,
-        watch_subs: &Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+        watch_subs: &Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     ) {
         let mut st = self.inner.lock().unwrap();
         let (ep, h, sh) = self.snapshot_at_locked(&mut st, backend_term, zxid);
@@ -1670,6 +1680,12 @@ pub struct QuasarZapServerConfig {
     pub signers: Vec<QuasarValidatorSigner>,
     pub session_reaper_interval: Duration,
     pub max_connections: usize,
+    /// Per-chunk write-progress timeout before disconnecting a stalled peer.
+    pub write_timeout: Duration,
+    /// Per-connection outbound queue byte cap before slow-consumer eviction.
+    pub max_outbound_bytes: usize,
+    /// Per-connection outbound queue frame cap before slow-consumer eviction.
+    pub max_outbound_frames: usize,
 }
 
 impl Default for QuasarZapServerConfig {
@@ -1682,6 +1698,9 @@ impl Default for QuasarZapServerConfig {
             signers: Vec::new(),
             session_reaper_interval: Duration::from_millis(250),
             max_connections: 1024,
+            write_timeout: ZAP_DEFAULT_WRITE_TIMEOUT,
+            max_outbound_bytes: ZAP_DEFAULT_MAX_OUTBOUND_BYTES,
+            max_outbound_frames: ZAP_DEFAULT_MAX_OUTBOUND_FRAMES,
         }
     }
 }
@@ -1693,7 +1712,7 @@ pub struct QuasarZapServerHandle {
     pub validator_mldsa_pub_key_hex: String,
     adapter: Arc<KeeperAdapter>,
     chain: Arc<QuasarChainTracker>,
-    watch_subs: Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     active_connections: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -1805,7 +1824,7 @@ impl QuasarZapServer {
         let init_term = adapter.backend_status().term;
         let _ = chain.snapshot_at(init_term, init_rev);
 
-        let watch_subs: Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>> =
+        let watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>> =
             Arc::new(StdMutex::new(HashMap::new()));
         let local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>> =
             Arc::new(StdMutex::new(BTreeMap::new()));
@@ -1905,6 +1924,11 @@ impl QuasarZapServer {
         let server_node_id = cfg.node_id.clone();
         let tls_cfg = cfg.tls.clone();
         let max_conns = cfg.max_connections.max(1);
+        let conn_limits = ConnIoLimits {
+            write_timeout: cfg.write_timeout.max(Duration::from_millis(50)),
+            max_outbound_bytes: cfg.max_outbound_bytes.max(1024),
+            max_outbound_frames: cfg.max_outbound_frames.max(4),
+        };
 
         let accept_task = tokio::spawn(async move {
             accept_loop(
@@ -1920,6 +1944,7 @@ impl QuasarZapServer {
                 accept_conns,
                 next_conn_id,
                 max_conns,
+                conn_limits,
                 accept_shutdown,
                 accept_notify,
             )
@@ -1958,19 +1983,129 @@ fn was_locally_emitted(map: &Arc<StdMutex<BTreeMap<i64, ()>>>, zxid: i64) -> boo
     map.lock().unwrap().contains_key(&zxid)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ConnIoLimits {
+    write_timeout: Duration,
+    max_outbound_bytes: usize,
+    max_outbound_frames: usize,
+}
+
+/// Non-blocking byte- and frame-bounded per-connection outbound queue sender.
+///
+/// Safe to invoke under `QuasarChainTracker`'s global mutex (never blocks or awaits).
+/// If a slow or stalled consumer exceeds its byte/frame cap, marks the connection
+/// closed and notifies both the read loop and writer task so the zombie socket is
+/// evicted cleanly instead of growing unboundedly in RAM.
+#[derive(Clone)]
+struct OutboundSender {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    queued_bytes: Arc<AtomicUsize>,
+    queued_frames: Arc<AtomicUsize>,
+    max_bytes: usize,
+    max_frames: usize,
+    closed: Arc<AtomicBool>,
+    dead_notify: Arc<Notify>,
+    writer_abort: Arc<AtomicBool>,
+    writer_abort_notify: Arc<Notify>,
+}
+
+struct OutboundReceiver {
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    queued_bytes: Arc<AtomicUsize>,
+    queued_frames: Arc<AtomicUsize>,
+}
+
+impl OutboundSender {
+    fn channel(
+        limits: ConnIoLimits,
+        closed: Arc<AtomicBool>,
+        dead_notify: Arc<Notify>,
+        writer_abort: Arc<AtomicBool>,
+        writer_abort_notify: Arc<Notify>,
+    ) -> (Self, OutboundReceiver) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let queued_frames = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                tx,
+                queued_bytes: Arc::clone(&queued_bytes),
+                queued_frames: Arc::clone(&queued_frames),
+                max_bytes: limits.max_outbound_bytes,
+                max_frames: limits.max_outbound_frames,
+                closed,
+                dead_notify,
+                writer_abort,
+                writer_abort_notify,
+            },
+            OutboundReceiver {
+                rx,
+                queued_bytes,
+                queued_frames,
+            },
+        )
+    }
+
+    fn send(&self, frame: Vec<u8>) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let len = frame.len();
+        let prev_bytes = self.queued_bytes.fetch_add(len, Ordering::AcqRel);
+        let prev_frames = self.queued_frames.fetch_add(1, Ordering::AcqRel);
+        // Always permit a single valid frame on an empty queue (`prev_bytes == 0`) so
+        // large `getChildren` replies up to `ZAP_MAX_FRAME_SIZE` are never falsely evicted.
+        if (prev_bytes > 0 && prev_bytes.saturating_add(len) > self.max_bytes)
+            || prev_frames >= self.max_frames
+        {
+            self.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+            self.queued_frames.fetch_sub(1, Ordering::AcqRel);
+            self.closed.store(true, Ordering::Release);
+            self.writer_abort.store(true, Ordering::Release);
+            self.dead_notify.notify_waiters();
+            self.writer_abort_notify.notify_waiters();
+            return false;
+        }
+        if self.tx.send(frame).is_err() {
+            self.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+            self.queued_frames.fetch_sub(1, Ordering::AcqRel);
+            self.closed.store(true, Ordering::Release);
+            self.dead_notify.notify_waiters();
+            return false;
+        }
+        true
+    }
+}
+
+impl OutboundReceiver {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        let frame = self.rx.recv().await?;
+        self.queued_bytes.fetch_sub(frame.len(), Ordering::AcqRel);
+        self.queued_frames.fetch_sub(1, Ordering::AcqRel);
+        Some(frame)
+    }
+
+    fn try_recv(&mut self) -> Option<Vec<u8>> {
+        let frame = self.rx.try_recv().ok()?;
+        self.queued_bytes.fetch_sub(frame.len(), Ordering::AcqRel);
+        self.queued_frames.fetch_sub(1, Ordering::AcqRel);
+        Some(frame)
+    }
+}
+
 fn broadcast_watch_event(
-    watch_subs: &Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    watch_subs: &Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     epoch: u64,
     height: u64,
     state_hash: [u8; 32],
     payload: Vec<u8>,
 ) {
-    let senders: Vec<mpsc::UnboundedSender<Vec<u8>>> = {
+    let senders: Vec<(u64, OutboundSender)> = {
         let g = watch_subs.lock().unwrap();
         if g.is_empty() {
             return;
         }
-        g.values().cloned().collect()
+        g.iter().map(|(&id, tx)| (id, tx.clone())).collect()
     };
     let ev_bytes = encode_quasar_watch_event(&QuasarWatchEvent {
         epoch,
@@ -1979,8 +2114,17 @@ fn broadcast_watch_event(
         payload,
     });
     let frame = encode_zap_raw(ZAP_OP_CLIENT_WATCH_EVENT, &ev_bytes);
-    for tx in senders {
-        let _ = tx.send(frame.clone());
+    let mut dead_ids = Vec::new();
+    for (id, tx) in senders {
+        if !tx.send(frame.clone()) {
+            dead_ids.push(id);
+        }
+    }
+    if !dead_ids.is_empty() {
+        let mut g = watch_subs.lock().unwrap();
+        for id in dead_ids {
+            g.remove(&id);
+        }
     }
 }
 
@@ -1992,12 +2136,13 @@ async fn accept_loop(
     server_node_id: String,
     adapter: Arc<KeeperAdapter>,
     chain: Arc<QuasarChainTracker>,
-    watch_subs: Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>>,
     apply_gate: Arc<AsyncMutex<()>>,
     active_connections: Arc<AtomicUsize>,
     next_conn_id: Arc<AtomicU64>,
     max_conns: usize,
+    conn_limits: ConnIoLimits,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
 ) {
@@ -2033,6 +2178,7 @@ async fn accept_loop(
         let gate = Arc::clone(&apply_gate);
         let conns = Arc::clone(&active_connections);
         let shut = Arc::clone(&shutdown);
+        let shut_notify = Arc::clone(&shutdown_notify);
 
         conns.fetch_add(1, Ordering::AcqRel);
         tokio::spawn(async move {
@@ -2055,12 +2201,32 @@ async fn accept_loop(
                     return;
                 }
                 serve_connection(
-                    conn_id, tls_stream, &node_id, adapter, chain, subs, emitted, gate, shut,
+                    conn_id,
+                    tls_stream,
+                    &node_id,
+                    adapter,
+                    chain,
+                    subs,
+                    emitted,
+                    gate,
+                    conn_limits,
+                    shut,
+                    shut_notify,
                 )
                 .await;
             } else {
                 serve_connection(
-                    conn_id, stream, &node_id, adapter, chain, subs, emitted, gate, shut,
+                    conn_id,
+                    stream,
+                    &node_id,
+                    adapter,
+                    chain,
+                    subs,
+                    emitted,
+                    gate,
+                    conn_limits,
+                    shut,
+                    shut_notify,
                 )
                 .await;
             }
@@ -2071,7 +2237,7 @@ async fn accept_loop(
 struct ConnGuard {
     conn_id: u64,
     conns: Arc<AtomicUsize>,
-    subs: Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
 }
 
 impl Drop for ConnGuard {
@@ -2111,9 +2277,104 @@ async fn read_le_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec
 
 async fn write_le_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> io::Result<()> {
     let len = frame.len() as u32;
-    w.write_all(&len.to_le_bytes()).await?;
-    w.write_all(frame).await?;
+    let len_bytes = len.to_le_bytes();
+    if 4 + frame.len() <= ZAP_WRITE_CHUNK_SIZE {
+        let mut buf = Vec::with_capacity(4 + frame.len());
+        buf.extend_from_slice(&len_bytes);
+        buf.extend_from_slice(frame);
+        w.write_all(&buf).await?;
+    } else {
+        let first_take = ZAP_WRITE_CHUNK_SIZE - 4;
+        let mut head = Vec::with_capacity(ZAP_WRITE_CHUNK_SIZE);
+        head.extend_from_slice(&len_bytes);
+        head.extend_from_slice(&frame[..first_take]);
+        w.write_all(&head).await?;
+        for chunk in frame[first_take..].chunks(ZAP_WRITE_CHUNK_SIZE) {
+            tokio::task::yield_now().await;
+            w.write_all(chunk).await?;
+        }
+    }
     w.flush().await
+}
+
+async fn write_slice_with_timeout<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    data: &[u8],
+    write_timeout: Duration,
+    writer_abort: &AtomicBool,
+    writer_abort_notify: &Notify,
+) -> io::Result<()> {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let abort_fut = writer_abort_notify.notified();
+        tokio::pin!(abort_fut);
+        if writer_abort.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "quasar-zap: writer aborted",
+            ));
+        }
+        let end = (offset + ZAP_WRITE_CHUNK_SIZE).min(data.len());
+        let chunk = &data[offset..end];
+        tokio::select! {
+            biased;
+            _ = &mut abort_fut => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "quasar-zap: writer aborted",
+                ));
+            }
+            res = tokio::time::timeout(write_timeout, w.write_all(chunk)) => {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "quasar-zap: write progress timeout",
+                        ));
+                    }
+                }
+            }
+        }
+        offset = end;
+        if offset < data.len() {
+            // Yield between 64 KiB chunks so ReadHalf on tokio::io::split(TlsStream)
+            // gets fair mutex access and keeps draining pipelined Recv-Q concurrently.
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(())
+}
+
+async fn flush_with_timeout<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    write_timeout: Duration,
+    writer_abort: &AtomicBool,
+    writer_abort_notify: &Notify,
+) -> io::Result<()> {
+    let abort_fut = writer_abort_notify.notified();
+    tokio::pin!(abort_fut);
+    if writer_abort.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "quasar-zap: writer aborted",
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = &mut abort_fut => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "quasar-zap: writer aborted",
+        )),
+        res = tokio::time::timeout(write_timeout, w.flush()) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "quasar-zap: flush timeout",
+            )),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2123,10 +2384,12 @@ async fn serve_connection<S>(
     server_node_id: &str,
     adapter: Arc<KeeperAdapter>,
     chain: Arc<QuasarChainTracker>,
-    watch_subs: Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
+    watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>>,
     apply_gate: Arc<AsyncMutex<()>>,
+    conn_limits: ConnIoLimits,
     shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -2142,27 +2405,164 @@ async fn serve_connection<S>(
         return;
     }
     let srv_hs = encode_zap_node_id_handshake(server_node_id);
-    if write_le_frame(&mut writer, &srv_hs).await.is_err() {
+    if tokio::time::timeout(
+        conn_limits.write_timeout.min(Duration::from_secs(10)),
+        write_le_frame(&mut writer, &srv_hs),
+    )
+    .await
+    .map_or(true, |r| r.is_err())
+    {
         return;
     }
 
-    // 2. Dedicated outbound writer task so concurrent 0x39 acks, 0x3A reads, 0x3D apply
-    //    replies, and 0x3C watch pushes multiplex on ONE TCP/TLS stream with zero HOL blocking.
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let writer_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if write_le_frame(&mut writer, &frame).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Per-connection session tracking so ephemeral znodes can be refreshed on requests.
+    // Per-connection session & full-duplex lifecycle state.
     let conn_session_id = Arc::new(AtomicU64::new(0));
     let conn_session_ttl_ms = Arc::new(AtomicU64::new(30_000));
     let conn_last_hb_ms = Arc::new(AtomicU64::new(0));
-    let conn_session_dead = Arc::new(AtomicBool::new(false));
+    let conn_closed = Arc::new(AtomicBool::new(false));
+    let conn_session_expired = Arc::new(AtomicBool::new(false));
     let conn_dead_notify = Arc::new(Notify::new());
+    let writer_abort = Arc::new(AtomicBool::new(false));
+    let writer_abort_notify = Arc::new(Notify::new());
+
+    // 2. Dedicated outbound writer task so concurrent 0x39 acks, 0x3A reads, 0x3D apply
+    //    replies, and 0x3C watch pushes multiplex on ONE TCP/TLS stream with zero HOL blocking,
+    //    chunked full-duplex fairness, per-chunk write-progress timeout, and bounded backlog.
+    let (out_tx, mut out_rx) = OutboundSender::channel(
+        conn_limits,
+        Arc::clone(&conn_closed),
+        Arc::clone(&conn_dead_notify),
+        Arc::clone(&writer_abort),
+        Arc::clone(&writer_abort_notify),
+    );
+    let mut writer_task = {
+        let subs_w = Arc::clone(&watch_subs);
+        let closed_w = Arc::clone(&conn_closed);
+        let dead_notify_w = Arc::clone(&conn_dead_notify);
+        let abort_w = Arc::clone(&writer_abort);
+        let abort_notify_w = Arc::clone(&writer_abort_notify);
+        let write_timeout = conn_limits.write_timeout;
+
+        tokio::spawn(async move {
+            let mut batch_buf = Vec::<u8>::with_capacity(ZAP_WRITE_CHUNK_SIZE);
+            let mut pending_frame: Option<Vec<u8>> = None;
+            let mut write_failed = false;
+
+            loop {
+                if abort_w.load(Ordering::Acquire) {
+                    write_failed = true;
+                    break;
+                }
+                let first_frame = match pending_frame.take() {
+                    Some(f) => f,
+                    None => {
+                        let abort_fut = abort_notify_w.notified();
+                        tokio::pin!(abort_fut);
+                        if abort_w.load(Ordering::Acquire) {
+                            write_failed = true;
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = &mut abort_fut => {
+                                write_failed = true;
+                                break;
+                            }
+                            maybe_frame = out_rx.recv() => match maybe_frame {
+                                Some(f) => f,
+                                None => break,
+                            }
+                        }
+                    }
+                };
+                if abort_w.load(Ordering::Acquire) {
+                    write_failed = true;
+                    break;
+                }
+
+                batch_buf.clear();
+                let len_bytes = (first_frame.len() as u32).to_le_bytes();
+
+                if 4 + first_frame.len() <= ZAP_WRITE_CHUNK_SIZE {
+                    batch_buf.extend_from_slice(&len_bytes);
+                    batch_buf.extend_from_slice(&first_frame);
+                    while let Some(next) = out_rx.try_recv() {
+                        if batch_buf.len() + 4 + next.len() <= ZAP_WRITE_CHUNK_SIZE {
+                            batch_buf.extend_from_slice(&(next.len() as u32).to_le_bytes());
+                            batch_buf.extend_from_slice(&next);
+                        } else {
+                            pending_frame = Some(next);
+                            break;
+                        }
+                    }
+                    if write_slice_with_timeout(
+                        &mut writer,
+                        &batch_buf,
+                        write_timeout,
+                        &abort_w,
+                        &abort_notify_w,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        write_failed = true;
+                        break;
+                    }
+                } else {
+                    let first_take = (ZAP_WRITE_CHUNK_SIZE - 4).min(first_frame.len());
+                    batch_buf.extend_from_slice(&len_bytes);
+                    batch_buf.extend_from_slice(&first_frame[..first_take]);
+                    if write_slice_with_timeout(
+                        &mut writer,
+                        &batch_buf,
+                        write_timeout,
+                        &abort_w,
+                        &abort_notify_w,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        write_failed = true;
+                        break;
+                    }
+                    if first_take < first_frame.len() {
+                        tokio::task::yield_now().await;
+                        if write_slice_with_timeout(
+                            &mut writer,
+                            &first_frame[first_take..],
+                            write_timeout,
+                            &abort_w,
+                            &abort_notify_w,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            write_failed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if flush_with_timeout(&mut writer, write_timeout, &abort_w, &abort_notify_w)
+                    .await
+                    .is_err()
+                {
+                    write_failed = true;
+                    break;
+                }
+            }
+
+            // Always remove from `watch_subs` on writer exit; on write failure/timeout also
+            // wake the reader/worker immediately so the dead connection never lingers.
+            subs_w.lock().unwrap().remove(&conn_id);
+            if write_failed {
+                closed_w.store(true, Ordering::Release);
+                dead_notify_w.notify_waiters();
+            } else {
+                let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
+            }
+        })
+    };
 
     // Per-connection FIFO worker: ZooKeeper / ClickHouse Keeper strictly requires
     // pipelined requests on one session/connection (e.g. parent->child creates and
@@ -2188,7 +2588,7 @@ async fn serve_connection<S>(
     }
 
     let (work_tx, mut work_rx) = mpsc::unbounded_channel::<ConnWork>();
-    let worker_task = {
+    let mut worker_task = {
         let adapter_c = Arc::clone(&adapter);
         let chain_c = Arc::clone(&chain);
         let subs_c = Arc::clone(&watch_subs);
@@ -2198,12 +2598,13 @@ async fn serve_connection<S>(
         let sess_c = Arc::clone(&conn_session_id);
         let sess_ttl_c = Arc::clone(&conn_session_ttl_ms);
         let last_hb_c = Arc::clone(&conn_last_hb_ms);
-        let sess_dead_c = Arc::clone(&conn_session_dead);
+        let closed_c = Arc::clone(&conn_closed);
+        let sess_expired_c = Arc::clone(&conn_session_expired);
         let dead_notify_c = Arc::clone(&conn_dead_notify);
 
         tokio::spawn(async move {
             while let Some(work) = work_rx.recv().await {
-                if sess_dead_c.load(Ordering::Acquire) {
+                if closed_c.load(Ordering::Acquire) {
                     break;
                 }
                 match work {
@@ -2268,7 +2669,9 @@ async fn serve_connection<S>(
                                 ZAP_OP_CLIENT_APPLY_REPLY,
                                 &encode_quasar_apply_resp(&reply),
                             );
-                            let _ = out_tx_c.send(reply_zap);
+                            if !out_tx_c.send(reply_zap) {
+                                break;
+                            }
                         } else {
                             let term = adapter_c.backend_status().term;
                             chain_c.commit_and_dispatch(
@@ -2286,7 +2689,8 @@ async fn serve_connection<S>(
                         if saw_expired {
                             // Close connection cleanly so QuasarClient detects ZSESSIONEXPIRED
                             // and opens a fresh session instead of wedging on a reaped session.
-                            sess_dead_c.store(true, Ordering::Release);
+                            sess_expired_c.store(true, Ordering::Release);
+                            closed_c.store(true, Ordering::Release);
                             dead_notify_c.notify_waiters();
                             break;
                         }
@@ -2321,15 +2725,18 @@ async fn serve_connection<S>(
                                     ZAP_OP_CLIENT_READ_LINEARIZABLE,
                                     &encode_quasar_read_resp(&resp),
                                 );
-                                let _ = out_tx_c.send(wrap_zap_correlated(
+                                if !out_tx_c.send(wrap_zap_correlated(
                                     corr_id,
                                     ZAP_REQ_FLAG_RESP,
                                     &rzap,
-                                ));
+                                )) {
+                                    break;
+                                }
                             }
                         }
                         if saw_expired {
-                            sess_dead_c.store(true, Ordering::Release);
+                            sess_expired_c.store(true, Ordering::Release);
+                            closed_c.store(true, Ordering::Release);
                             dead_notify_c.notify_waiters();
                             break;
                         }
@@ -2367,11 +2774,13 @@ async fn serve_connection<S>(
                             ),
                         };
                         let rzap = encode_zap_raw(resp_op, &encode_lease_resp(&resp));
-                        let _ = out_tx_c.send(wrap_zap_correlated(
+                        if !out_tx_c.send(wrap_zap_correlated(
                             corr_id,
                             ZAP_REQ_FLAG_RESP,
                             &rzap,
-                        ));
+                        )) {
+                            break;
+                        }
                     }
                 }
             }
@@ -2379,15 +2788,50 @@ async fn serve_connection<S>(
     };
 
     // 3. Main frame dispatch loop.
-    loop {
-        if shutdown.load(Ordering::Acquire) || conn_session_dead.load(Ordering::Acquire) {
-            break;
+    enum ReadExit {
+        /// Client half-closed cleanly (`Ok(None)`) or worker signaled clean `ZSESSIONEXPIRED`.
+        CleanDrain,
+        /// Transport error, writer failure/overflow, or server shutdown — abort immediately.
+        Abort,
+    }
+    let read_exit = loop {
+        let dead_fut = conn_dead_notify.notified();
+        tokio::pin!(dead_fut);
+        let shut_fut = shutdown_notify.notified();
+        tokio::pin!(shut_fut);
+        if shutdown.load(Ordering::Acquire) {
+            break ReadExit::Abort;
+        }
+        if conn_closed.load(Ordering::Acquire) {
+            break if conn_session_expired.load(Ordering::Acquire)
+                && !writer_abort.load(Ordering::Acquire)
+            {
+                ReadExit::CleanDrain
+            } else {
+                ReadExit::Abort
+            };
         }
         let frame = tokio::select! {
-            _ = conn_dead_notify.notified() => break,
+            _ = &mut shut_fut => {
+                break ReadExit::Abort;
+            }
+            _ = &mut dead_fut => {
+                break if conn_session_expired.load(Ordering::Acquire)
+                    && !writer_abort.load(Ordering::Acquire)
+                {
+                    ReadExit::CleanDrain
+                } else {
+                    ReadExit::Abort
+                };
+            }
             res = read_le_frame(&mut reader) => match res {
                 Ok(Some(f)) => f,
-                _ => break,
+                Ok(None) => {
+                    break ReadExit::CleanDrain;
+                }
+                Err(_) => {
+                    break ReadExit::Abort;
+                }
             }
         };
 
@@ -2411,7 +2855,9 @@ async fn serve_connection<S>(
                         err: "malformed ApplyBatch request".into(),
                     });
                     let z = encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &ack);
-                    let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &z));
+                    if !out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &z)) {
+                        break ReadExit::Abort;
+                    }
                     continue;
                 };
 
@@ -2424,20 +2870,40 @@ async fn serve_connection<S>(
                     err: String::new(),
                 });
                 let ack_zap = encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &ack);
-                let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &ack_zap));
+                if !out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &ack_zap)) {
+                    break ReadExit::Abort;
+                }
 
-                let _ = work_tx.send(ConnWork::ApplyBatch {
-                    req_id,
-                    include_cert,
-                    items,
-                });
+                if work_tx
+                    .send(ConnWork::ApplyBatch {
+                        req_id,
+                        include_cert,
+                        items,
+                    })
+                    .is_err()
+                {
+                    break if conn_session_expired.load(Ordering::Acquire) {
+                        ReadExit::CleanDrain
+                    } else {
+                        ReadExit::Abort
+                    };
+                }
             }
             ZAP_OP_CLIENT_READ_LINEARIZABLE => {
-                let _ = work_tx.send(ConnWork::ReadLinearizable { corr_id, payload });
+                if work_tx
+                    .send(ConnWork::ReadLinearizable { corr_id, payload })
+                    .is_err()
+                {
+                    break if conn_session_expired.load(Ordering::Acquire) {
+                        ReadExit::CleanDrain
+                    } else {
+                        ReadExit::Abort
+                    };
+                }
             }
             ZAP_OP_CLIENT_WATCH_SUBSCRIBE => {
                 let subscribe = payload.first().is_some_and(|&b| b != 0);
-                {
+                if !conn_closed.load(Ordering::Acquire) {
                     let mut g = watch_subs.lock().unwrap();
                     if subscribe {
                         g.insert(conn_id, out_tx.clone());
@@ -2451,14 +2917,21 @@ async fn serve_connection<S>(
                     err: String::new(),
                 });
                 let azap = encode_zap_raw(ZAP_OP_CLIENT_WATCH_SUBSCRIBE, &ack);
-                let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &azap));
+                if !out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &azap)) {
+                    break ReadExit::Abort;
+                }
             }
             ZAP_OP_LEASE_GET | ZAP_OP_LEASE_CREATE | ZAP_OP_LEASE_CAS => {
-                let _ = work_tx.send(ConnWork::LeaseOp {
-                    corr_id,
-                    op,
-                    payload,
-                });
+                if work_tx
+                    .send(ConnWork::LeaseOp {
+                        corr_id,
+                        op,
+                        payload,
+                    })
+                    .is_err()
+                {
+                    break ReadExit::Abort;
+                }
             }
             _ => {
                 let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
@@ -2467,15 +2940,57 @@ async fn serve_connection<S>(
                     err: format!("unsupported Quasar ZAP opcode 0x{op:02x}"),
                 });
                 let azap = encode_zap_raw(op, &ack);
-                let _ = out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &azap));
+                if !out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &azap)) {
+                    break ReadExit::Abort;
+                }
+            }
+        }
+    };
+
+    // 4. Deterministic teardown: unregister from `watch_subs` BEFORE dropping `out_tx` and
+    //    awaiting `writer_task`, so `watch_subs` can never pin `out_tx` open and turn the
+    //    connection into a zombie ESTAB socket with frozen Recv-Q.
+    watch_subs.lock().unwrap().remove(&conn_id);
+    drop(reader);
+    drop(work_tx);
+
+    match read_exit {
+        ReadExit::CleanDrain => {
+            if tokio::time::timeout(conn_limits.write_timeout, &mut worker_task)
+                .await
+                .is_err()
+            {
+                worker_task.abort();
+                let _ = worker_task.await;
+            }
+            drop(out_tx);
+            let drain_cap = conn_limits.write_timeout.min(Duration::from_secs(5));
+            if tokio::time::timeout(drain_cap, &mut writer_task)
+                .await
+                .is_err()
+            {
+                writer_abort.store(true, Ordering::Release);
+                writer_abort_notify.notify_waiters();
+                writer_task.abort();
+                let _ = writer_task.await;
+            }
+        }
+        ReadExit::Abort => {
+            conn_closed.store(true, Ordering::Release);
+            writer_abort.store(true, Ordering::Release);
+            writer_abort_notify.notify_waiters();
+            worker_task.abort();
+            let _ = worker_task.await;
+            drop(out_tx);
+            if tokio::time::timeout(Duration::from_secs(1), &mut writer_task)
+                .await
+                .is_err()
+            {
+                writer_task.abort();
+                let _ = writer_task.await;
             }
         }
     }
-
-    drop(work_tx);
-    let _ = worker_task.await;
-    drop(out_tx);
-    let _ = writer_task.await;
 }
 
 // ── Native Binary Pure-PQ ZAP Lease Codec & Execution (0x40–0x45) ──────────────
@@ -5069,6 +5584,544 @@ pub(crate) mod tests {
         assert_eq!(rop, ZAP_OP_LEASE_GET_RESP);
         assert!(r.ok && r.exists && r.mod_rev == rev2 && r.value == v2);
 
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    // ── Test 12: Full-duplex pipelined >= 2 MB getChildren + concurrent ApplyBatch over Pure-PQ mTLS ──
+
+    #[tokio::test]
+    async fn pipelined_full_duplex_large_get_children_over_pure_pq_mtls_no_deadlock() {
+        let pki = generate_ephemeral_pure_pq_pki("fullduplex-2mb");
+        let srv_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem.clone()),
+            key_pem: Some(pki.server_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-fullduplex".into(),
+            tls: srv_tls,
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+        let addr = handle.listen_addr;
+
+        // Seed /parts with 2,500 children carrying 768B payloads so each
+        // OP_FILTERED_LIST_WITH_STATS_AND_DATA response exceeds 2.5 MB on the wire.
+        let adapter = handle.adapter();
+        adapter
+            .create("/parts", Vec::new(), CreateMode::Persistent, None)
+            .await
+            .unwrap();
+        let part_payload = vec![b'P'; 768];
+        let total_parts = 2_500usize;
+        for chunk_start in (0..total_parts).step_by(250) {
+            let mut ops = Vec::with_capacity(250);
+            for i in chunk_start..(chunk_start + 250).min(total_parts) {
+                ops.push(KeeperOp::Create {
+                    path: format!("/parts/all_{i:06}_{i:06}_0"),
+                    data: part_payload.clone(),
+                    mode: CreateMode::Persistent,
+                    acls: vec![Acl::world_anyone_all()],
+                });
+            }
+            adapter.multi(ops, None).await.unwrap();
+        }
+        adapter
+            .create("/commits", Vec::new(), CreateMode::Persistent, None)
+            .await
+            .unwrap();
+
+        let cli_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.client_cert_pem.clone()),
+            key_pem: Some(pki.client_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let connector = build_pure_pq_client_connector(&cli_tls).unwrap();
+
+        // Connect main full-duplex pipelined client over Pure-PQ mTLS 1.3.
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let _ = tcp.set_nodelay(true);
+        let tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .expect("Pure-PQ mTLS connect");
+        let (mut rd, mut wr) = tokio::io::split(tls);
+
+        // ZAP NodeID handshake.
+        write_le_frame(&mut wr, &encode_zap_node_id_handshake("datastore-pipelined"))
+            .await
+            .unwrap();
+        let peer_hs = read_le_frame(&mut rd).await.unwrap().unwrap();
+        assert_eq!(
+            decode_zap_node_id_handshake(&peer_hs).as_deref(),
+            Some("hanzod-fullduplex")
+        );
+
+        // Create session + subscribe to watches before pipelining.
+        let sess_mut = serde_json::json!({
+            "kind": 2,
+            "session_id": 8801,
+            "timeout_ms": 30_000,
+            "password": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],
+        })
+        .to_string()
+        .into_bytes();
+        write_le_frame(
+            &mut wr,
+            &wrap_zap_correlated(
+                1,
+                ZAP_REQ_FLAG_REQ,
+                &encode_zap_raw(
+                    ZAP_OP_CLIENT_APPLY_BATCH,
+                    &encode_quasar_apply_req(1, false, &[sess_mut]),
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+        write_le_frame(
+            &mut wr,
+            &wrap_zap_correlated(
+                2,
+                ZAP_REQ_FLAG_REQ,
+                &encode_zap_raw(ZAP_OP_CLIENT_WATCH_SUBSCRIBE, &[1]),
+            ),
+        )
+        .await
+        .unwrap();
+
+        // Spawn a background writer connection continuously broadcasting 0x3C watch events.
+        let stop_bg = Arc::new(AtomicBool::new(false));
+        let bg_stop_c = Arc::clone(&stop_bg);
+        let bg_connector = connector.clone();
+        let bg_writer = tokio::spawn(async move {
+            let tcp2 = TcpStream::connect(addr).await.unwrap();
+            let tls2 = bg_connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp2)
+                .await
+                .unwrap();
+            let mut cli2 = TestQuasarClient::handshake(tls2, "datastore-bg-writer").await;
+            assert!(cli2.create_session(8802, 30_000).await.ok);
+            for i in 0..25u32 {
+                if bg_stop_c.load(Ordering::Acquire) {
+                    break;
+                }
+                let m = serde_json::json!({
+                    "kind": 1,
+                    "session_id": 8802,
+                    "request": {
+                        "op": OP_CREATE,
+                        "xid": (i + 1) as i64,
+                        "path": "/commits/bg-",
+                        "flags": 2,
+                        "data": B64.encode(format!("bg-{i}").as_bytes()),
+                    }
+                })
+                .to_string()
+                .into_bytes();
+                let resp = cli2.apply_batch(vec![m], false).await;
+                assert!(resp.ok);
+            }
+        });
+
+        let num_large_reads = 4usize;
+        let num_pipelined_writes = 60usize;
+        let big_list_corr_start = 100u32;
+        let write_corr_start = 200u32;
+        let write_req_start = 200u64;
+
+        // Client writer task: blasts 4 >=2.5 MB getChildren requests interleaved with 60
+        // pipelined 0x39 ApplyBatch commits WITHOUT waiting for replies (classic bidirectional
+        // TCP/TLS deadlock reproducer if server stalls writes or starves ReadHalf).
+        let send_task = tokio::spawn(async move {
+            let list_q = serde_json::json!({
+                "op": OP_FILTERED_LIST_WITH_STATS_AND_DATA,
+                "path": "/parts",
+                "list_filter": 0,
+                "with_stat": true,
+                "with_data": true,
+            })
+            .to_string()
+            .into_bytes();
+            let list_zap = encode_zap_raw(ZAP_OP_CLIENT_READ_LINEARIZABLE, &list_q);
+
+            for r in 0..num_large_reads {
+                let lcid = big_list_corr_start + r as u32;
+                write_le_frame(&mut wr, &wrap_zap_correlated(lcid, ZAP_REQ_FLAG_REQ, &list_zap))
+                    .await
+                    .unwrap();
+
+                let batch_slice = num_pipelined_writes / num_large_reads;
+                for j in 0..batch_slice {
+                    let idx = r * batch_slice + j;
+                    let cid = write_corr_start + idx as u32;
+                    let req_id = write_req_start + idx as u64;
+                    let m = serde_json::json!({
+                        "kind": 1,
+                        "session_id": 8801,
+                        "request": {
+                            "op": OP_CREATE,
+                            "xid": (idx + 1) as i64,
+                            "path": format!("/commits/pipe-{idx:03}"),
+                            "data": B64.encode(vec![b'w'; 4096]),
+                        }
+                    })
+                    .to_string()
+                    .into_bytes();
+                    let raw = encode_quasar_apply_req(req_id, false, &[m]);
+                    let frame = wrap_zap_correlated(
+                        cid,
+                        ZAP_REQ_FLAG_REQ,
+                        &encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &raw),
+                    );
+                    write_le_frame(&mut wr, &frame).await.unwrap();
+                }
+            }
+            wr
+        });
+
+        // Client reader task: concurrently drains EVERY correlated ACK, >= 2.5 MB getChildren
+        // reply, 0x3D ApplyReply, and 0x3C WatchEvent and enforces strict monotonic height!
+        let recv_result = tokio::time::timeout(Duration::from_secs(20), async move {
+            let mut got_large_reads = 0usize;
+            let mut got_write_acks = 0usize;
+            let mut got_write_replies = 0usize;
+            let mut got_watches = 0usize;
+            let mut got_sess_reply = false;
+            let mut got_watch_ack = false;
+            let mut last_epoch = 0u64;
+            let mut last_height = 0u64;
+            let mut last_hash = [0u8; 32];
+            let mut has_hash = false;
+
+            let mut check_mono = |ep: u64, h: u64, sh: [u8; 32]| {
+                assert!(ep >= last_epoch, "epoch regression {ep} < {last_epoch}");
+                if ep == last_epoch {
+                    assert!(h >= last_height, "height regression {h} < {last_height}");
+                    if h == last_height && has_hash {
+                        assert_eq!(sh, last_hash, "StateHash equivocation at ({ep}, {h})");
+                    }
+                }
+                last_epoch = ep;
+                last_height = h;
+                last_hash = sh;
+                has_hash = true;
+            };
+
+            while got_large_reads < num_large_reads
+                || got_write_acks < num_pipelined_writes
+                || got_write_replies < num_pipelined_writes
+                || !got_sess_reply
+                || !got_watch_ack
+            {
+                let frame = read_le_frame(&mut rd)
+                    .await
+                    .expect("TLS read error")
+                    .expect("unexpected EOF before draining pipelined responses");
+                if let Some((cid, flag, inner)) = unwrap_zap_correlated(&frame) {
+                    assert_eq!(flag, ZAP_REQ_FLAG_RESP);
+                    let (op, payload) = decode_zap_raw(inner).unwrap();
+                    match op {
+                        ZAP_OP_CLIENT_WATCH_SUBSCRIBE => {
+                            assert_eq!(cid, 2);
+                            assert!(decode_quasar_finalized_ack(&payload).unwrap().ok);
+                            got_watch_ack = true;
+                        }
+                        ZAP_OP_CLIENT_APPLY_BATCH => {
+                            assert!(decode_quasar_finalized_ack(&payload).unwrap().ok);
+                            if cid >= write_corr_start {
+                                got_write_acks += 1;
+                            }
+                        }
+                        ZAP_OP_CLIENT_READ_LINEARIZABLE => {
+                            assert!(frame.len() >= 2 * 1024 * 1024,
+                                "expected >= 2 MB getChildren frame, got {} B",
+                                frame.len());
+                            let rresp = decode_quasar_read_resp(&payload).unwrap();
+                            assert!(rresp.ok, "large getChildren failed: {}", rresp.err);
+                            check_mono(rresp.epoch, rresp.height, rresp.state_hash);
+                            let kr: WireKeeperResp = serde_json::from_slice(&rresp.data).unwrap();
+                            assert_eq!(kr.Err, ZOK);
+                            assert_eq!(kr.Children.len(), total_parts);
+                            got_large_reads += 1;
+                        }
+                        other => panic!("unexpected correlated op 0x{other:02x}"),
+                    }
+                } else {
+                    let (op, payload) = decode_zap_raw(&frame).unwrap();
+                    match op {
+                        ZAP_OP_CLIENT_APPLY_REPLY => {
+                            let resp = decode_quasar_apply_resp(&payload).unwrap();
+                            assert!(resp.ok, "apply reply failed: {}", resp.err);
+                            check_mono(resp.epoch, resp.height, resp.state_hash);
+                            if resp.req_id == 1 {
+                                got_sess_reply = true;
+                            } else {
+                                let kr: WireKeeperResp =
+                                    serde_json::from_slice(&resp.results[0].data).unwrap();
+                                assert_eq!(kr.Err, ZOK);
+                                got_write_replies += 1;
+                            }
+                        }
+                        ZAP_OP_CLIENT_WATCH_EVENT => {
+                            let ev = decode_quasar_watch_event(&payload).unwrap();
+                            check_mono(ev.epoch, ev.height, ev.state_hash);
+                            got_watches += 1;
+                        }
+                        other => panic!("unexpected push op 0x{other:02x}"),
+                    }
+                }
+            }
+            (got_large_reads, got_write_replies, got_watches)
+        })
+        .await
+        .expect("timed out draining pipelined >= 2 MB getChildren + writes (full-duplex deadlock!)");
+
+        let wr = send_task.await.unwrap();
+        drop(wr);
+        stop_bg.store(true, Ordering::Release);
+        bg_writer.await.unwrap();
+
+        assert_eq!(recv_result.0, num_large_reads);
+        assert_eq!(recv_result.1, num_pipelined_writes);
+        assert!(recv_result.2 > 0, "expected concurrent 0x3C WatchEvents");
+
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    // ── Test 13: Watch-subscribed ZSESSIONEXPIRED MUST close socket (no zombie Recv-Q deadlock) ──
+
+    #[tokio::test]
+    async fn watch_subscribed_session_expiry_closes_socket_without_zombie_deadlock() {
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-zombie-check".into(),
+            session_reaper_interval: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+        let addr = handle.listen_addr;
+
+        // Client 1 subscribes to 0x3B watches and creates a short-lived session (200ms TTL).
+        let mut c1 = TestQuasarClient::handshake(
+            TcpStream::connect(addr).await.unwrap(),
+            "datastore-expiring",
+        )
+        .await;
+        assert!(c1.subscribe_watches().await.ok);
+        assert!(c1.create_session(6161, 200).await.ok);
+        assert_eq!(handle.active_watch_subscribers(), 1);
+        assert_eq!(handle.active_connections(), 1);
+
+        // Client 2 creates a healthy session and continuously emits mutations (0x3C watches).
+        let mut c2 = TestQuasarClient::handshake(
+            TcpStream::connect(addr).await.unwrap(),
+            "datastore-healthy",
+        )
+        .await;
+        assert!(c2.create_session(6262, 30_000).await.ok);
+
+        // Let c1's session expire and be reaped by reaper_task.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+
+        // c1 sends a read on its now-expired session -> must receive ZSESSIONEXPIRED (-112),
+        // followed IMMEDIATELY by clean TCP EOF (NOT a zombie ESTAB socket kept alive by
+        // watch_subs retaining out_tx!).
+        let q = serde_json::json!({"op": OP_EXISTS, "path": "/"})
+            .to_string()
+            .into_bytes();
+        let req_frame = wrap_zap_correlated(
+            c1.next_corr,
+            ZAP_REQ_FLAG_REQ,
+            &encode_zap_raw(ZAP_OP_CLIENT_READ_LINEARIZABLE, &q),
+        );
+        c1.next_corr += 1;
+        write_le_frame(&mut c1.stream, &req_frame).await.unwrap();
+
+        // Trigger additional mutations from c2 while c1 drains — previously these kept
+        // watch_subs pumping 0x3C frames onto c1 forever while c1's Recv-Q stayed frozen!
+        let m = serde_json::json!({
+            "kind": 1,
+            "session_id": 6262,
+            "request": {
+                "op": OP_CREATE,
+                "xid": 1,
+                "path": "/after-expire",
+                "data": B64.encode(b"ok"),
+            }
+        })
+        .to_string()
+        .into_bytes();
+        assert!(c2.apply_batch(vec![m], false).await.ok);
+
+        let mut saw_session_expired = false;
+        let mut saw_eof = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match read_le_frame(&mut c1.stream).await {
+                    Ok(None) | Err(_) => {
+                        saw_eof = true;
+                        break;
+                    }
+                    Ok(Some(frame)) => {
+                        if let Some((_cid, _flag, inner)) = unwrap_zap_correlated(&frame) {
+                            if let Some((ZAP_OP_CLIENT_READ_LINEARIZABLE, payload)) =
+                                decode_zap_raw(inner)
+                            {
+                                let rresp = decode_quasar_read_resp(&payload).unwrap();
+                                let kr: WireKeeperResp =
+                                    serde_json::from_slice(&rresp.data).unwrap();
+                                if kr.Err == ZSESSIONEXPIRED {
+                                    saw_session_expired = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("server failed to close watch-subscribed socket after ZSESSIONEXPIRED (zombie deadlock!)");
+
+        assert!(saw_session_expired, "must deliver ZSESSIONEXPIRED before EOF");
+        assert!(saw_eof, "server must close socket after ZSESSIONEXPIRED");
+
+        // Verify watch_subs and active_connections dropped c1 immediately (only c2 remains).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if handle.active_watch_subscribers() == 0 && handle.active_connections() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(handle.active_watch_subscribers(), 0);
+        assert_eq!(handle.active_connections(), 1);
+
+        drop(c1);
+        drop(c2);
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    // ── Test 14: Stalled zero-window peer evicted via write_timeout / outbound cap ──
+
+    #[tokio::test]
+    async fn stalled_peer_evicted_cleanly_without_blocking_healthy_clients() {
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-evict".into(),
+            write_timeout: Duration::from_millis(300),
+            max_outbound_bytes: 512 * 1024,
+            max_outbound_frames: 64,
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+        let addr = handle.listen_addr;
+
+        // Seed /big with ~1.5 MB payload so pipelined unread getChildren requests quickly
+        // trigger slow-consumer eviction or write_timeout on a non-reading peer.
+        let adapter = handle.adapter();
+        adapter
+            .create("/big", Vec::new(), CreateMode::Persistent, None)
+            .await
+            .unwrap();
+        let mut ops = Vec::with_capacity(1200);
+        for i in 0..1200 {
+            ops.push(KeeperOp::Create {
+                path: format!("/big/item_{i:04}"),
+                data: vec![b'X'; 768],
+                mode: CreateMode::Persistent,
+                acls: vec![Acl::world_anyone_all()],
+            });
+        }
+        adapter.multi(ops, None).await.unwrap();
+
+        // Stalled client: completes handshake, subscribes to watches, fires 8 huge getChildren
+        // requests, and NEVER reads a single response byte.
+        let mut stalled = TcpStream::connect(addr).await.unwrap();
+        write_le_frame(&mut stalled, &encode_zap_node_id_handshake("stalled-peer"))
+            .await
+            .unwrap();
+        let _hs = read_le_frame(&mut stalled).await.unwrap().unwrap();
+        write_le_frame(
+            &mut stalled,
+            &wrap_zap_correlated(
+                1,
+                ZAP_REQ_FLAG_REQ,
+                &encode_zap_raw(ZAP_OP_CLIENT_WATCH_SUBSCRIBE, &[1]),
+            ),
+        )
+        .await
+        .unwrap();
+        let big_q = serde_json::json!({
+            "op": OP_FILTERED_LIST_WITH_STATS_AND_DATA,
+            "path": "/big",
+            "list_filter": 0,
+            "with_stat": true,
+            "with_data": true,
+        })
+        .to_string()
+        .into_bytes();
+        let big_zap = encode_zap_raw(ZAP_OP_CLIENT_READ_LINEARIZABLE, &big_q);
+        for cid in 2..=10u32 {
+            let _ = write_le_frame(
+                &mut stalled,
+                &wrap_zap_correlated(cid, ZAP_REQ_FLAG_REQ, &big_zap),
+            )
+            .await;
+        }
+
+        // Healthy client keeps committing writes & reading concurrently while stalled peer
+        // is backpressured and evicted.
+        let mut healthy = TestQuasarClient::handshake(
+            TcpStream::connect(addr).await.unwrap(),
+            "healthy-peer",
+        )
+        .await;
+        assert!(healthy.create_session(7373, 30_000).await.ok);
+        for i in 0..10u32 {
+            let m = serde_json::json!({
+                "kind": 1,
+                "session_id": 7373,
+                "request": {
+                    "op": OP_CREATE,
+                    "xid": (i + 1) as i64,
+                    "path": format!("/healthy-{i}"),
+                    "data": B64.encode(b"alive"),
+                }
+            })
+            .to_string()
+            .into_bytes();
+            assert!(healthy.apply_batch(vec![m], false).await.ok);
+        }
+
+        // Server MUST evict `stalled` cleanly (watch_subs == 0, active_connections == 1).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if handle.active_watch_subscribers() == 0 && handle.active_connections() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            handle.active_watch_subscribers(),
+            0,
+            "stalled peer must be evicted from watch_subs"
+        );
+        assert_eq!(
+            handle.active_connections(),
+            1,
+            "only healthy peer should remain active after stalled peer eviction"
+        );
+
+        drop(stalled);
+        drop(healthy);
         handle.stop().await;
         backend.stop().await;
     }
