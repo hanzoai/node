@@ -41,8 +41,8 @@ pub use config::{GrantOpError, TrustedGrant, WorkerConfig, WorkerConfigPatch, Wo
 #[cfg(test)]
 pub use hardware::GpuInventory;
 pub use hardware::{
-    canonical_arch, canonical_os, detect_hardware, gpu_backend, parse_memory_gb, sanitize_hostname,
-    uname_arch, HardwareInventory,
+    canonical_arch, canonical_os, ci_labels_for, detect_hardware, gpu_backend, parse_memory_gb,
+    sanitize_hostname, uname_arch, HardwareInventory,
 };
 
 use crate::bot::Bot;

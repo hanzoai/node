@@ -711,13 +711,11 @@ impl MeshFabric {
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
 
-        // `<os>-<arch>` in the one spelling the detector already uses, the hostname, and
-        // the `uname -m` spelling older runner configs still select by (`linux-x86_64`).
-        let mut default_labels = vec![format!("{}-{}", hw.os, hw.arch), hostname.clone()];
-        let legacy = format!("{}-{}", hw.os, crate::tasks_worker::uname_arch(&hw.arch));
-        if legacy != default_labels[0] {
-            default_labels.push(legacy);
-        }
+        // `<os>-<arch>`, the hostname and the `uname -m` spelling older runner configs select
+        // by (`linux-x86_64`); a Mac also answers to `macos`, its arch and its Apple chip
+        // (`m4-max`). One function owns the list so it is the same wherever it is read.
+        let default_labels =
+            crate::tasks_worker::ci_labels_for(&hw.os, &hw.arch, &hostname, &hw.cpu_model);
         let seeds: BTreeSet<String> = cfg.seed_peers.iter().cloned().collect();
         let port = cfg.bind_addr.port() as u64;
 
