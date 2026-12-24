@@ -346,6 +346,7 @@ impl SystemVmConfig {
             .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
         let mut cfg = Self::from_lookup(|k| std::env::var(k).ok());
         if !explicit_disable && (cfg.enabled || cfg.has_explicit_config() || has_sizing_override) {
+            cfg.enabled = true;
             stdio::apply_host_defaults(&mut cfg);
         }
         cfg

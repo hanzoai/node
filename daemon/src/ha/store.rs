@@ -1151,16 +1151,19 @@ impl MvccStore {
         self.wal.sync_writes()
     }
 
-    fn build_snapshot_locked(&self, inner: &StoreInner) -> SnapshotData {
+    fn collect_snapshot_arcs(&self, inner: &StoreInner) -> (u64, i64, i64, u64, Vec<Arc<Entry>>, Vec<Arc<Entry>>) {
+        let term = self.term.load(Ordering::Acquire);
         let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        let cur_rev = self.current_revision.load(Ordering::Acquire);
+        let last_entry_term = self.last_entry_term.load(Ordering::Acquire);
         let log_start_rev = if compact_rev == 0 { 1 } else { compact_rev };
-        let mut floor_entries = Vec::new();
+        let mut floor_arcs = Vec::new();
         if compact_rev > 0 {
             for hist in inner.keys.values() {
                 for e in hist {
                     if e.revision < log_start_rev {
                         if !e.deleted {
-                            floor_entries.push(e.to_wal_record_with(&self.wal));
+                            floor_arcs.push(Arc::clone(e));
                         }
                     } else {
                         break;
@@ -1168,12 +1171,32 @@ impl MvccStore {
                 }
             }
         }
-        let log_entries = inner.log.iter().map(|e| e.to_wal_record_with(&self.wal)).collect();
+        let log_arcs: Vec<Arc<Entry>> = inner.log.iter().map(Arc::clone).collect();
+        (term, compact_rev, cur_rev, last_entry_term, floor_arcs, log_arcs)
+    }
+
+    fn hydrate_snapshot(
+        &self,
+        term: u64,
+        compact_rev: i64,
+        cur_rev: i64,
+        last_entry_term: u64,
+        floor_arcs: Vec<Arc<Entry>>,
+        log_arcs: Vec<Arc<Entry>>,
+    ) -> SnapshotData {
+        let floor_entries = floor_arcs
+            .iter()
+            .map(|e| e.to_wal_record_with(&self.wal))
+            .collect();
+        let log_entries = log_arcs
+            .iter()
+            .map(|e| e.to_wal_record_with(&self.wal))
+            .collect();
         SnapshotData {
-            term: self.term.load(Ordering::Acquire),
+            term,
             compact_revision: compact_rev,
-            current_revision: self.current_revision.load(Ordering::Acquire),
-            last_entry_term: self.last_entry_term.load(Ordering::Acquire),
+            current_revision: cur_rev,
+            last_entry_term,
             floor_entries,
             log_entries,
         }
@@ -1213,54 +1236,101 @@ impl MvccStore {
     }
 
     pub fn sync_payload(&self, from_rev: i64, force_snapshot: bool) -> SyncResp {
-        let inner = self.inner.read().unwrap();
-        let cur_rev = self.current_revision.load(Ordering::Acquire);
-        let compact_rev = self.compact_revision.load(Ordering::Acquire);
-        let term = self.term.load(Ordering::Acquire);
-
-        if force_snapshot || (compact_rev > 0 && from_rev < compact_rev) {
-            return SyncResp {
-                term,
-                compact_revision: compact_rev,
-                current_revision: cur_rev,
-                is_snapshot: true,
-                snapshot: Some(self.build_snapshot_locked(&inner)),
-                entries: Vec::new(),
-            };
+        enum Plan {
+            Empty { term: u64, compact_rev: i64, cur_rev: i64 },
+            Entries { term: u64, compact_rev: i64, cur_rev: i64, arcs: Vec<Arc<Entry>> },
+            Snapshot {
+                term: u64,
+                compact_rev: i64,
+                cur_rev: i64,
+                last_entry_term: u64,
+                floor_arcs: Vec<Arc<Entry>>,
+                log_arcs: Vec<Arc<Entry>>,
+            },
         }
 
-        if from_rev >= cur_rev {
-            return SyncResp {
+        let plan = {
+            let inner = self.inner.read().unwrap();
+            let cur_rev = self.current_revision.load(Ordering::Acquire);
+            let compact_rev = self.compact_revision.load(Ordering::Acquire);
+            let term = self.term.load(Ordering::Acquire);
+
+            if force_snapshot || (compact_rev > 0 && from_rev < compact_rev) {
+                let (sterm, scompact, scur, slast, floor_arcs, log_arcs) =
+                    self.collect_snapshot_arcs(&inner);
+                Plan::Snapshot {
+                    term: sterm,
+                    compact_rev: scompact,
+                    cur_rev: scur,
+                    last_entry_term: slast,
+                    floor_arcs,
+                    log_arcs,
+                }
+            } else if from_rev >= cur_rev {
+                Plan::Empty { term, compact_rev, cur_rev }
+            } else {
+                match log_index_after(from_rev, compact_rev) {
+                    Ok(start_idx) if start_idx <= inner.log.len() => Plan::Entries {
+                        term,
+                        compact_rev,
+                        cur_rev,
+                        arcs: inner.log[start_idx..].iter().map(Arc::clone).collect(),
+                    },
+                    _ => {
+                        let (sterm, scompact, scur, slast, floor_arcs, log_arcs) =
+                            self.collect_snapshot_arcs(&inner);
+                        Plan::Snapshot {
+                            term: sterm,
+                            compact_rev: scompact,
+                            cur_rev: scur,
+                            last_entry_term: slast,
+                            floor_arcs,
+                            log_arcs,
+                        }
+                    }
+                }
+            }
+        };
+
+        // Release store.inner RwLock BEFORE hydrating offloaded floor values from zapdb
+        // or cloning entry payloads so live writes/reads never stall behind snapshot I/O.
+        match plan {
+            Plan::Empty { term, compact_rev, cur_rev } => SyncResp {
                 term,
                 compact_revision: compact_rev,
                 current_revision: cur_rev,
                 is_snapshot: false,
                 snapshot: None,
                 entries: Vec::new(),
-            };
-        }
-
-        match log_index_after(from_rev, compact_rev) {
-            Ok(start_idx) if start_idx <= inner.log.len() => {
-                let entries = inner.log[start_idx..]
-                    .iter()
-                    .map(|e| e.to_wal_record())
-                    .collect();
-                SyncResp {
-                    term,
-                    compact_revision: compact_rev,
-                    current_revision: cur_rev,
-                    is_snapshot: false,
-                    snapshot: None,
-                    entries,
-                }
-            }
-            _ => SyncResp {
+            },
+            Plan::Entries { term, compact_rev, cur_rev, arcs } => SyncResp {
+                term,
+                compact_revision: compact_rev,
+                current_revision: cur_rev,
+                is_snapshot: false,
+                snapshot: None,
+                entries: arcs.iter().map(|e| e.to_wal_record_with(&self.wal)).collect(),
+            },
+            Plan::Snapshot {
+                term,
+                compact_rev,
+                cur_rev,
+                last_entry_term,
+                floor_arcs,
+                log_arcs,
+            } => SyncResp {
                 term,
                 compact_revision: compact_rev,
                 current_revision: cur_rev,
                 is_snapshot: true,
-                snapshot: Some(self.build_snapshot_locked(&inner)),
+                snapshot: Some(self.hydrate_snapshot(
+                    term,
+                    compact_rev,
+                    cur_rev,
+                    last_entry_term,
+                    floor_arcs,
+                    log_arcs,
+                )),
                 entries: Vec::new(),
             },
         }
