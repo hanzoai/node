@@ -2095,12 +2095,26 @@ impl QuasarBackend {
     /// still where it was prepared. Otherwise its revisions hold another
     /// writer's entries, and acknowledging the batch would acknowledge two
     /// writers for one revision.
+    /// Commits what a quorum has accepted from this node.
+    ///
+    /// A replica holds the entries before this node does. A read or a heartbeat that asks the
+    /// replica in between finds it ahead and pulls them, so they may be in the log already.
+    /// That is this write, committed, and not a sign of another writer.
     async fn commit_own(&self, prev_rev: i64, records: Vec<WalRecord>) -> Result<(), BackendError> {
         let _apply = self.sync_mu.lock().await;
-        if self.store.current_revision() != prev_rev {
-            return Err(BackendError::NoLeader);
+        let revision = self.store.current_revision();
+        if revision == prev_rev {
+            return self.store.commit_records_async(records).await;
         }
-        self.store.commit_records_async(records).await
+        let last = records
+            .iter()
+            .filter(|r| r.rec_type == crate::ha::zap::MSG_LOG_ENTRY)
+            .map(|r| r.revision)
+            .max();
+        if last.is_some_and(|last| last <= revision) && !self.store.conflicts_with_log(&records) {
+            return Ok(());
+        }
+        Err(BackendError::NoLeader)
     }
 
     async fn replicate_batch_to_quorum(
