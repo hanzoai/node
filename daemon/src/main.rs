@@ -37,6 +37,7 @@ mod evo_chain;
 mod evo_mining;
 mod gen_runner;
 mod ha;
+mod hardening;
 #[allow(dead_code)]
 mod hip0310_economics;
 mod http;
@@ -188,6 +189,18 @@ fn main() -> ExitCode {
         Some("si-at-home") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             return ExitCode::from(si_at_home_cli::run(&rest) as u8);
+        }
+        Some("harden") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(hardening::run_harden(&rest) as u8);
+        }
+        Some("posture") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(hardening::run_posture(&rest) as u8);
+        }
+        Some("tap-up") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(hardening::run_tap_up(&rest) as u8);
         }
         Some("ha-preflight") => {
             // Read-only: evaluates the HA settings a restart would load.
