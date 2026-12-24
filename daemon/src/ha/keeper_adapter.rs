@@ -22,7 +22,7 @@ use ring::digest::{digest as ring_digest, SHA1_FOR_LEGACY_USE_ONLY, SHA256 as RI
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -896,6 +896,13 @@ pub struct KeeperAdapter {
     last_committed_zxid: Arc<AtomicI64>,
     barrier_notify: Arc<Notify>,
     watch_task: Mutex<Option<JoinHandle<()>>>,
+    /// Tracks `(parent, base_name)` sequential prefixes whose persisted `next_seq`
+    /// has been verified >= max existing direct child since process startup.
+    /// Prevents a lagging non-zero `next_seq` (whose old sequential children were
+    /// already GC'd, so `!collided && seq > 0`) from allocating invisible entries
+    /// behind existing higher-numbered children (e.g. ClickHouse `/log` or
+    /// `/block_numbers/<partition>`).
+    verified_seq_parents: Mutex<HashSet<String>>,
 }
 
 impl KeeperAdapter {
@@ -923,6 +930,7 @@ impl KeeperAdapter {
             last_committed_zxid: Arc::clone(&last_committed_zxid),
             barrier_notify: Arc::clone(&barrier_notify),
             watch_task: Mutex::new(None),
+            verified_seq_parents: Mutex::new(HashSet::new()),
         });
 
         adapter.ensure_root_initialized().await?;
@@ -2526,6 +2534,7 @@ impl KeeperAdapter {
         async fn allocate_sequential_path(
             adapter: &KeeperAdapter,
             overlay: &mut BTreeMap<String, Option<OverlayNode>>,
+            newly_verified_seq_parents: &mut HashSet<String>,
             parent: &str,
             base_name: &str,
             parent_ov: &mut OverlayNode,
@@ -2535,11 +2544,21 @@ impl KeeperAdapter {
             let initial_entry = fetch(adapter, overlay, &initial_candidate).await?;
             let collided = initial_entry.as_ref().is_some_and(|o| !o.deleted);
 
-            // Fast path: non-zero monotonic counter with no collision needs zero prefix scans.
-            // On collision OR on the very first sequential create (seq == 0, covering migrated
-            // trees whose next_seq/cversion started behind existing children like log-0000004889),
-            // scan existing direct children with this prefix and jump strictly past max_seq.
-            if !collided && seq > 0 {
+            let verify_key = format!("{parent}\0{base_name}");
+            let already_verified = newly_verified_seq_parents.contains(&verify_key)
+                || adapter
+                    .verified_seq_parents
+                    .lock()
+                    .unwrap()
+                    .contains(&verify_key);
+
+            // Fast path: non-zero monotonic counter already verified against existing
+            // children in this process needs zero prefix scans.
+            // On collision, seq == 0, or the first sequential create on this (parent, base_name)
+            // after startup (covering lagging non-zero next_seq where lower children were
+            // already GC'd, e.g. log-0000142524 when log-0000642038 exists), scan direct
+            // children once and jump strictly past max_existing.
+            if !collided && seq > 0 && already_verified {
                 parent_ov.node.next_seq = seq.saturating_add(1);
                 return Ok((initial_candidate, initial_entry, seq));
             }
@@ -2598,6 +2617,7 @@ impl KeeperAdapter {
                 };
                 if !entry.as_ref().is_some_and(|o| !o.deleted) {
                     parent_ov.node.next_seq = seq.saturating_add(1);
+                    newly_verified_seq_parents.insert(verify_key);
                     return Ok((candidate, entry, seq));
                 }
                 seq = seq.saturating_add(1);
@@ -2607,6 +2627,7 @@ impl KeeperAdapter {
         const MAX_CAS_RETRIES: u32 = 16;
         for attempt in 0..MAX_CAS_RETRIES {
             let mut overlay: BTreeMap<String, Option<OverlayNode>> = BTreeMap::new();
+            let mut newly_verified_seq_parents: HashSet<String> = HashSet::new();
             let mut batch_checks = Vec::<BatchOp>::new();
             let mut results = Vec::with_capacity(ops.len());
             let ts_ms = now_millis() as i64;
@@ -2691,6 +2712,7 @@ impl KeeperAdapter {
                             let (p, prev, seq) = allocate_sequential_path(
                                 self,
                                 &mut overlay,
+                                &mut newly_verified_seq_parents,
                                 &parent,
                                 &base_name,
                                 &mut parent_ov,
@@ -2925,6 +2947,7 @@ impl KeeperAdapter {
                             let (p, prev, seq) = allocate_sequential_path(
                                 self,
                                 &mut overlay,
+                                &mut newly_verified_seq_parents,
                                 &parent,
                                 &base_name,
                                 &mut parent_ov,
@@ -3255,6 +3278,12 @@ impl KeeperAdapter {
                 .await
                 .map_err(|e| (0, KeeperError::Backend(e)))?;
             if ok {
+                if !newly_verified_seq_parents.is_empty() {
+                    self.verified_seq_parents
+                        .lock()
+                        .unwrap()
+                        .extend(newly_verified_seq_parents);
+                }
                 let zxid = self.read_barrier(Some(rev)).await.map_err(|e| (0, e))?;
                 for res in &mut results {
                     match res {
@@ -3538,6 +3567,149 @@ mod tests {
             }
         }
         assert_eq!(all_created.len(), 16);
+
+        backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn post_startup_lagging_nonzero_next_seq_self_heals_past_max_existing() {
+        let (_dir, backend, adapter) = open_test_adapter().await;
+
+        // Simulate ClickHouse /log where entries 0..642037 were already GC'd and only
+        // log-0000642038..log-0000642039 remain, plus a second distinct prefix `block-`
+        // under a partition parent.
+        adapter
+            .create("/ch_log", Vec::new(), CreateMode::Persistent, None)
+            .await
+            .unwrap();
+        for i in 642_038..=642_039u64 {
+            adapter
+                .create(
+                    &format!("/ch_log/log-{i:010}"),
+                    format!("live-{i}").into_bytes(),
+                    CreateMode::Persistent,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        adapter
+            .create("/block_numbers", Vec::new(), CreateMode::Persistent, None)
+            .await
+            .unwrap();
+        adapter
+            .create("/block_numbers/202612", Vec::new(), CreateMode::Persistent, None)
+            .await
+            .unwrap();
+        adapter
+            .create(
+                "/block_numbers/202612/block-0000009000",
+                b"blk-9000".to_vec(),
+                CreateMode::Persistent,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Corrupt persisted counters to lagging non-zero values whose candidate paths
+        // (log-0000142524 and block-0000001234) were already GC'd (so !collided && seq > 0).
+        overwrite_parent_counters(&backend, "/ch_log", 142_524, 142_524).await;
+        overwrite_parent_counters(&backend, "/block_numbers/202612", 1_234, 1_234).await;
+
+        // Drop the old adapter and start a fresh one to simulate process restart with
+        // an empty `verified_seq_parents` cache.
+        drop(adapter);
+        let restarted = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+
+        // First, an aborted multi() containing a sequential create MUST NOT mark the
+        // prefix verified before the healed next_seq is actually committed.
+        let abort_err = restarted
+            .multi(
+                vec![
+                    KeeperOp::Create {
+                        path: "/ch_log/log-".into(),
+                        data: b"aborted".to_vec(),
+                        mode: CreateMode::PersistentSequential,
+                        acls: vec![Acl::world_anyone_all()],
+                    },
+                    KeeperOp::CheckVersion {
+                        path: "/ch_log".into(),
+                        version: 999_999,
+                    },
+                ],
+                None,
+            )
+            .await
+            .expect_err("multi with bad CheckVersion must abort");
+        assert!(matches!(abort_err, KeeperError::BadVersion { .. }));
+
+        // Persisted counter is still lagging after the aborted tx.
+        let (lagging_parent, _) = restarted.load_znode("/ch_log").await.unwrap().unwrap();
+        assert_eq!(lagging_parent.next_seq, 142_524);
+
+        // First committed post-startup sequential create MUST still scan max_existing
+        // (642039) and allocate log-0000642040 instead of regressing to log-0000142524.
+        let (created_log, _, _) = restarted
+            .create(
+                "/ch_log/log-",
+                b"entry-642040".to_vec(),
+                CreateMode::PersistentSequential,
+                None,
+            )
+            .await
+            .expect("post-startup lagging non-zero next_seq must self-heal");
+        assert_eq!(created_log, "/ch_log/log-0000642040");
+
+        let (healed_parent, _) = restarted.load_znode("/ch_log").await.unwrap().unwrap();
+        assert_eq!(healed_parent.next_seq, 642_041);
+        assert!(healed_parent.stat.cversion >= 642_041);
+        assert!(
+            restarted.load_znode("/ch_log/log-0000142524").await.unwrap().is_none(),
+            "must never allocate invisible regressed entry behind max_existing"
+        );
+
+        // Independent (parent, base_name) watermark on /block_numbers/202612 must also
+        // self-heal past block-0000009000 on its first post-startup allocation.
+        let (created_blk, _, _) = restarted
+            .create(
+                "/block_numbers/202612/block-",
+                b"blk-9001".to_vec(),
+                CreateMode::PersistentSequential,
+                None,
+            )
+            .await
+            .expect("block_numbers lagging non-zero next_seq must self-heal");
+        assert_eq!(created_blk, "/block_numbers/202612/block-0000009001");
+
+        // Subsequent allocations take the fast path and remain strictly monotonic.
+        let (res, _) = restarted
+            .multi(
+                vec![
+                    KeeperOp::Create {
+                        path: "/ch_log/log-".into(),
+                        data: b"entry-642041".to_vec(),
+                        mode: CreateMode::PersistentSequential,
+                        acls: vec![Acl::world_anyone_all()],
+                    },
+                    KeeperOp::Create {
+                        path: "/ch_log/log-".into(),
+                        data: b"entry-642042".to_vec(),
+                        mode: CreateMode::PersistentSequential,
+                        acls: vec![Acl::world_anyone_all()],
+                    },
+                ],
+                None,
+            )
+            .await
+            .expect("subsequent fast-path allocations must stay monotonic");
+        match &res[0] {
+            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/ch_log/log-0000642041"),
+            other => panic!("unexpected op 0 result: {other:?}"),
+        }
+        match &res[1] {
+            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/ch_log/log-0000642042"),
+            other => panic!("unexpected op 1 result: {other:?}"),
+        }
 
         backend.stop().await;
     }
