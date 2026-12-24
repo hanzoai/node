@@ -812,7 +812,12 @@ impl MultiNode {
             u64::from(prepared[0].0.network_id)
         };
 
-        let mut slots = Vec::with_capacity(prepared.len());
+        // Validate committees & peer layouts first, then open all chain
+        // ledgers in parallel before binding any mesh socket. Sequential open
+        // previously bound early slots (19640..19643) and left them deaf in
+        // LISTEN backlog for minutes while large chains (e.g. lux/mainnet)
+        // replayed their block ledger on a single thread.
+        let mut validated = Vec::with_capacity(prepared.len());
         for (slot_idx, (cfg, genesis, chain_id, mesh_bind)) in prepared.into_iter().enumerate() {
             let key = cfg.key();
             let genesis_hash = genesis.hash();
@@ -844,23 +849,53 @@ impl MultiNode {
                 map
             };
 
-            // Isolated durable state per (brand, network).
             let chain_dir = data.join(&cfg.brand).join(&cfg.network);
             std::fs::create_dir_all(&chain_dir)
                 .map_err(|e| format!("cannot create {}: {e}", chain_dir.display()))?;
+            validated.push((cfg, key, genesis, genesis_hash, chain_id, mesh_bind, committee, slot_peers, chain_dir));
+        }
 
-            let chain: Arc<dyn Vm> = Arc::new(Evm::open(genesis, &chain_dir)?);
-            let ledger = Arc::new(
-                Ledger::open(chain_dir.join("certs"))
-                    .map_err(|e| format!("{key}: cannot open certificate ledger: {e}"))?,
-            );
-            let tip = chain.get(&chain.last_accepted()).map(|b| b.height()).unwrap_or(0);
-            let gate = Arc::new(
-                Gate::open(chain_dir.join("uncertified"), tip)
-                    .map_err(|e| format!("{key}: cannot read import gate: {e}"))?,
-            );
-            let held = Held::open(chain_dir.join("held"))
-                .map_err(|e| format!("{key}: cannot read held block: {e}"))?;
+        let opened: Vec<Result<(Arc<dyn Vm>, Arc<Ledger>, u64, Arc<Gate>, Held, Journal), String>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(validated.len());
+                for (_, key, genesis, _, _, _, _, _, chain_dir) in &mut validated {
+                    let key_ref = key.as_str();
+                    let dir_ref = chain_dir.as_path();
+                    let genesis_clone = genesis.clone();
+                    let h = std::thread::Builder::new()
+                        .name(format!("open-{key_ref}"))
+                        .stack_size(WORKER_STACK)
+                        .spawn_scoped(scope, move || {
+                            let chain: Arc<dyn Vm> = Arc::new(Evm::open(genesis_clone, dir_ref)?);
+                            let ledger = Arc::new(
+                                Ledger::open(dir_ref.join("certs"))
+                                    .map_err(|e| format!("{key_ref}: cannot open certificate ledger: {e}"))?,
+                            );
+                            let tip = chain.get(&chain.last_accepted()).map(|b| b.height()).unwrap_or(0);
+                            let gate = Arc::new(
+                                Gate::open(dir_ref.join("uncertified"), tip)
+                                    .map_err(|e| format!("{key_ref}: cannot read import gate: {e}"))?,
+                            );
+                            let held = Held::open(dir_ref.join("held"))
+                                .map_err(|e| format!("{key_ref}: cannot read held block: {e}"))?;
+                            let votes = Journal::open(dir_ref.join("votes"))
+                                .map_err(|e| format!("{key_ref}: cannot open signing journal: {e}"))?;
+                            Ok((chain, ledger, tip, gate, held, votes))
+                        })
+                        .expect("spawn chain open thread");
+                    handles.push(h);
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err("chain open thread panicked".into())))
+                    .collect()
+            });
+
+        let mut slots = Vec::with_capacity(validated.len());
+        for ((cfg, key, _genesis, genesis_hash, chain_id, mesh_bind, committee, slot_peers, _chain_dir), open_res) in
+            validated.into_iter().zip(opened.into_iter())
+        {
+            let (chain, ledger, tip, gate, held, votes) = open_res?;
             let slot_pq_height = pq_finality_heights.get(&key).copied().or(pq_finality_height);
             let engine = if !committee.has_bls_keys() && committee.has_pq_keys() {
                 Engine::new_pq(me, keys.pq_consensus.clone(), committee, 1, chain_id)?
@@ -889,8 +924,6 @@ impl MultiNode {
                 Host::bind(Config { identity: identity.clone(), bind: mesh_bind })
             }
             .map_err(|e| format!("{key}: cannot bind validator mesh at {mesh_bind}: {e}"))?;
-            let votes = Journal::open(chain_dir.join("votes"))
-                .map_err(|e| format!("{key}: cannot open signing journal: {e}"))?;
             let chain: Arc<dyn Vm> = Relay::attach(chain, ledger, &host);
 
             let aliases = cfg.aliases(multi_env);
@@ -1165,6 +1198,14 @@ impl MultiNode {
     }
 }
 
+/// Exponentially back off idle polling between consensus rounds so 9 embedded
+/// chain threads do not wake 9,000 times/sec when quiet, while keeping active
+/// voting rounds at 1ms responsiveness and scaling cleanly for short test windows.
+fn next_idle_sleep(current: Duration, window: Duration) -> Duration {
+    let max_sleep = (window / 20).clamp(Duration::from_millis(1), Duration::from_millis(20));
+    current.saturating_mul(2).min(max_sleep)
+}
+
 /// Consensus driver loop for one chain slot.
 fn drive_slot(mut slot: Slot, running: &AtomicBool) -> Result<(), String> {
     while running.load(Ordering::SeqCst) {
@@ -1185,6 +1226,7 @@ fn drive_slot(mut slot: Slot, running: &AtomicBool) -> Result<(), String> {
 
     let mut met = Instant::now();
     let mut why: Option<String> = None;
+    let mut idle_sleep = Duration::from_millis(1);
     let tip = slot.chain.get(&slot.chain.last_accepted()).map(|b| b.height()).unwrap_or(0);
     slot.metrics.height.store(tip, Ordering::Relaxed);
     slot.metrics.set_connected_peers(slot.host.mesh().members());
@@ -1209,7 +1251,10 @@ fn drive_slot(mut slot: Slot, running: &AtomicBool) -> Result<(), String> {
             break;
         }
         if step.quiet && step.events.is_empty() {
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(idle_sleep);
+            idle_sleep = next_idle_sleep(idle_sleep, slot.window);
+        } else {
+            idle_sleep = Duration::from_millis(1);
         }
     }
     slot.host.mesh().close();
@@ -1542,5 +1587,27 @@ mod tests {
         assert!(reject_single_chain_flags(&flags).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_sleep_backs_off_smoothly_and_caps_by_window() {
+        let mut d = Duration::from_millis(1);
+        let prod_window = Duration::from_millis(1000);
+        let mut seq = Vec::new();
+        for _ in 0..6 {
+            d = next_idle_sleep(d, prod_window);
+            seq.push(d.as_millis());
+        }
+        assert_eq!(seq, vec![2, 4, 8, 16, 20, 20]);
+
+        // Short test windows stay snappy (window / 20, floored at 1ms).
+        assert_eq!(
+            next_idle_sleep(Duration::from_millis(1), Duration::from_millis(50)),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            next_idle_sleep(Duration::from_millis(1), Duration::from_millis(10)),
+            Duration::from_millis(1)
+        );
     }
 }
