@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const ZAP_HEADER_SIZE: usize = 20;
 pub const ZAP_VERSION: u8 = 1;
-pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024; // 64 MiB
+pub const MAX_FRAME_SIZE: usize = 512 * 1024 * 1024; // 512 MiB
 pub const ZAP_MAGIC: [u8; 4] = *b"ZAP1";
 
 // Persistent WAL / replication record types.
@@ -75,7 +75,10 @@ pub fn encode_frame(f: &ZapFrame) -> io::Result<Vec<u8>> {
     if f.payload.len() > MAX_FRAME_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "zap: frame payload exceeds limit",
+            format!(
+                "zap: frame payload exceeds limit ({} > {MAX_FRAME_SIZE} bytes)",
+                f.payload.len()
+            ),
         ));
     }
     let mut buf = vec![0u8; ZAP_HEADER_SIZE + f.payload.len()];

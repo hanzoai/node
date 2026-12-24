@@ -916,7 +916,16 @@ impl KeeperAdapter {
         backend: Arc<dyn StorageBackend>,
         auth_config: KeeperAuthConfig,
     ) -> Result<Arc<Self>, KeeperError> {
-        let cur_rev = backend.current_revision().await?;
+        let cur_rev = match backend.current_revision().await {
+            Ok(rev) => rev,
+            Err(e) => {
+                let local_rev = backend.status().current_revision;
+                eprintln!(
+                    "hanzod ha keeper: initial linearizable revision read deferred on follower boot (using local rev={local_rev}): {e}"
+                );
+                local_rev
+            }
+        };
         let watches = Arc::new(Mutex::new(WatchRegistry::new()));
         let (finalized_events_tx, _) = broadcast::channel(4096);
         let last_committed_zxid = Arc::new(AtomicI64::new(cur_rev));
@@ -963,7 +972,12 @@ impl KeeperAdapter {
             });
         }
 
-        let start_from = adapter.backend.current_revision().await?.saturating_add(1);
+        let start_from = adapter
+            .backend
+            .current_revision()
+            .await
+            .unwrap_or_else(|_| adapter.backend.status().current_revision)
+            .saturating_add(1);
         let mut wr = adapter.backend.watch(start_from).await;
         if let Some(err) = wr.error {
             return Err(KeeperError::Backend(err));

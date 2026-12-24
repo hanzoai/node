@@ -439,13 +439,37 @@ impl ZapTransport {
             };
             let mut resp = backend.handle_frame(req.clone()).await;
             resp.req_id = req.req_id;
+            let write_timeout = if matches!(resp.msg_type, MSG_SYNC_RESP | MSG_BFT_SYNC_RESP) {
+                self.rpc_timeout.max(Duration::from_secs(60))
+            } else {
+                self.rpc_timeout
+            };
             let write_res = tokio::time::timeout(
-                self.rpc_timeout,
+                write_timeout,
                 write_frame_async(br.get_mut(), &resp),
             )
             .await;
-            if !matches!(write_res, Ok(Ok(_))) {
-                return;
+            match write_res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "quasar[{}]: write_frame_async failed (msg_type=0x{:02x} payload={}B): {e}",
+                        backend.cfg.node_id,
+                        resp.msg_type,
+                        resp.payload.len()
+                    );
+                    return;
+                }
+                Err(_) => {
+                    eprintln!(
+                        "quasar[{}]: write_frame_async timed out after {:?} (msg_type=0x{:02x} payload={}B)",
+                        backend.cfg.node_id,
+                        write_timeout,
+                        resp.msg_type,
+                        resp.payload.len()
+                    );
+                    return;
+                }
             }
         }
     }
@@ -1914,7 +1938,7 @@ impl QuasarBackend {
                     from_rev,
                     force_snapshot,
                 }),
-                self.cfg.rpc_timeout,
+                self.cfg.rpc_timeout.max(Duration::from_secs(60)),
             )
             .await
             .map_err(|e| BackendError::Internal(format!("quasar sync rpc: {e}")))?;
