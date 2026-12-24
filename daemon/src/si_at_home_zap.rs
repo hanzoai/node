@@ -125,23 +125,52 @@ pub const fn is_request_op(op: u16) -> bool {
 }
 
 /// Encode a pure binary ZAP v2 frame matching `quasar_zap::encode_zap_raw` byte-for-byte.
+#[inline]
 pub fn encode_frame(op: u16, payload: &[u8]) -> Vec<u8> {
     let total = ZAP_MIN_FRAME_SIZE + payload.len();
-    let mut buf = vec![0u8; total];
-    buf[0..4].copy_from_slice(ZAP_MAGIC);
-    buf[4..6].copy_from_slice(&ZAP_WIRE_VERSION_2.to_le_bytes());
-    buf[6..8].copy_from_slice(&(op << 8).to_le_bytes());
-    buf[8..12].copy_from_slice(&(ZAP_HEADER_SIZE as u32).to_le_bytes());
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(ZAP_MAGIC);
+    buf.extend_from_slice(&ZAP_WIRE_VERSION_2.to_le_bytes());
+    buf.extend_from_slice(&(op << 8).to_le_bytes());
+    buf.extend_from_slice(&(ZAP_HEADER_SIZE as u32).to_le_bytes());
+    buf.extend_from_slice(&(total as u32).to_le_bytes());
+    if payload.is_empty() {
+        buf.extend_from_slice(&[0u8; ZAP_ROOT_SLOT_SIZE]);
+    } else {
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(payload);
+    }
+    buf
+}
+
+/// Encode a pure binary ZAP v2 frame in a single allocation by writing the payload directly
+/// after the 24-byte envelope header and patching the length fields in place.
+#[inline]
+fn encode_frame_with(
+    op: u16,
+    payload_cap: usize,
+    write_payload: impl FnOnce(&mut Vec<u8>),
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(ZAP_MIN_FRAME_SIZE + payload_cap);
+    buf.extend_from_slice(ZAP_MAGIC);
+    buf.extend_from_slice(&ZAP_WIRE_VERSION_2.to_le_bytes());
+    buf.extend_from_slice(&(op << 8).to_le_bytes());
+    buf.extend_from_slice(&(ZAP_HEADER_SIZE as u32).to_le_bytes());
+    buf.extend_from_slice(&[0u8; 12]);
+    write_payload(&mut buf);
+    let total = buf.len();
+    let payload_len = total - ZAP_MIN_FRAME_SIZE;
     buf[12..16].copy_from_slice(&(total as u32).to_le_bytes());
-    if !payload.is_empty() {
+    if payload_len > 0 {
         buf[16..20].copy_from_slice(&8u32.to_le_bytes());
-        buf[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        buf[24..].copy_from_slice(payload);
+        buf[20..24].copy_from_slice(&(payload_len as u32).to_le_bytes());
     }
     buf
 }
 
 /// Decode a pure binary ZAP frame, returning `(op, payload_slice)` with zero copies.
+#[inline]
 pub fn decode_frame(raw: &[u8]) -> Option<(u16, &[u8])> {
     if raw.len() < ZAP_MIN_FRAME_SIZE || &raw[0..4] != ZAP_MAGIC {
         return None;
@@ -371,10 +400,12 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    #[inline]
     const fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
+    #[inline]
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(n)?;
         if end > self.buf.len() {
@@ -385,51 +416,55 @@ impl<'a> Reader<'a> {
         Some(slice)
     }
 
+    #[inline]
     fn read_u8(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
     }
 
+    #[inline]
     fn read_u16_be(&mut self) -> Option<u16> {
         let b = self.take(2)?;
         Some(u16::from_be_bytes([b[0], b[1]]))
     }
 
-    fn read_i16_be(&mut self) -> Option<i16> {
-        let b = self.take(2)?;
-        Some(i16::from_be_bytes([b[0], b[1]]))
-    }
-
+    #[inline]
     fn read_u32_be(&mut self) -> Option<u32> {
         let b = self.take(4)?;
         Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline]
     fn read_u64_be(&mut self) -> Option<u64> {
         let b = self.take(8)?;
         Some(u64::from_be_bytes(b.try_into().ok()?))
     }
 
+    #[inline]
     fn read_u128_be(&mut self) -> Option<u128> {
         let b = self.take(16)?;
         Some(u128::from_be_bytes(b.try_into().ok()?))
     }
 
+    #[inline]
     fn read_bytes32(&mut self) -> Option<[u8; 32]> {
         let b = self.take(32)?;
         b.try_into().ok()
     }
 
+    #[inline]
     fn read_str(&mut self) -> Option<String> {
         let len = usize::from(self.read_u16_be()?);
         let bytes = self.take(len)?;
         std::str::from_utf8(bytes).ok().map(str::to_owned)
     }
 
+    #[inline]
     const fn is_exhausted(&self) -> bool {
         self.pos == self.buf.len()
     }
 }
 
+#[inline]
 fn push_str(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     let clamped_len = if bytes.len() <= usize::from(u16::MAX) {
@@ -532,10 +567,7 @@ impl SiStatusResponse {
         (self.flags & STATUS_FLAG_AC_POWER_REQUIRED) != 0
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            85 + self.node_id.len() + self.bound_wallet.len() + self.relay_endpoint.len(),
-        );
+    fn encode_into(&self, out: &mut Vec<u8>) {
         out.push(self.status);
         out.extend_from_slice(&self.chain_id.to_be_bytes());
         out.push(self.hw_class);
@@ -553,9 +585,16 @@ impl SiStatusResponse {
         out.extend_from_slice(&self.rlvr_micro.to_be_bytes());
         out.extend_from_slice(&self.blind_eval_micro.to_be_bytes());
         out.extend_from_slice(&self.nullspace_micro.to_be_bytes());
-        push_str(&mut out, &self.node_id);
-        push_str(&mut out, &self.bound_wallet);
-        push_str(&mut out, &self.relay_endpoint);
+        push_str(out, &self.node_id);
+        push_str(out, &self.bound_wallet);
+        push_str(out, &self.relay_endpoint);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            85 + self.node_id.len() + self.bound_wallet.len() + self.relay_endpoint.len(),
+        );
+        self.encode_into(&mut out);
         out
     }
 
@@ -610,7 +649,11 @@ impl SiStatusResponse {
     }
 
     pub fn to_frame(&self) -> Vec<u8> {
-        encode_frame(ZAP_OP_SI_STATUS_RESP, &self.encode())
+        encode_frame_with(
+            ZAP_OP_SI_STATUS_RESP,
+            85 + self.node_id.len() + self.bound_wallet.len() + self.relay_endpoint.len(),
+            |out| self.encode_into(out),
+        )
     }
 }
 
@@ -622,10 +665,14 @@ pub struct SiBindRequest {
 }
 
 impl SiBindRequest {
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        push_str(out, &self.node_id);
+        push_str(out, &self.wallet_address);
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(4 + self.node_id.len() + self.wallet_address.len());
-        push_str(&mut out, &self.node_id);
-        push_str(&mut out, &self.wallet_address);
+        self.encode_into(&mut out);
         out
     }
 
@@ -643,7 +690,11 @@ impl SiBindRequest {
     }
 
     pub fn to_frame(&self) -> Vec<u8> {
-        encode_frame(ZAP_OP_SI_BIND, &self.encode())
+        encode_frame_with(
+            ZAP_OP_SI_BIND,
+            4 + self.node_id.len() + self.wallet_address.len(),
+            |out| self.encode_into(out),
+        )
     }
 }
 
@@ -666,12 +717,16 @@ impl SiBindResponse {
         }
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(9 + self.qr_uri.len() + self.err_msg.len());
+    fn encode_into(&self, out: &mut Vec<u8>) {
         out.push(self.status);
         out.extend_from_slice(&self.chain_id.to_be_bytes());
-        push_str(&mut out, &self.qr_uri);
-        push_str(&mut out, &self.err_msg);
+        push_str(out, &self.qr_uri);
+        push_str(out, &self.err_msg);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(9 + self.qr_uri.len() + self.err_msg.len());
+        self.encode_into(&mut out);
         out
     }
 
@@ -693,7 +748,11 @@ impl SiBindResponse {
     }
 
     pub fn to_frame(&self) -> Vec<u8> {
-        encode_frame(ZAP_OP_SI_BIND_RESP, &self.encode())
+        encode_frame_with(
+            ZAP_OP_SI_BIND_RESP,
+            9 + self.qr_uri.len() + self.err_msg.len(),
+            |out| self.encode_into(out),
+        )
     }
 }
 
@@ -708,8 +767,7 @@ pub struct SiGuardStepRequest {
 }
 
 impl SiGuardStepRequest {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(18);
+    fn encode_into(&self, out: &mut Vec<u8>) {
         let mut flags = 0u8;
         if self.game_foreground {
             flags |= GUARD_REQ_FLAG_GAME_FOREGROUND;
@@ -721,6 +779,11 @@ impl SiGuardStepRequest {
         out.push(self.gpu_temp_c);
         out.extend_from_slice(&self.now_ms.to_be_bytes());
         out.extend_from_slice(&self.preemption_elapsed_ms.unwrap_or(u64::MAX).to_be_bytes());
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(18);
+        self.encode_into(&mut out);
         out
     }
 
@@ -743,7 +806,7 @@ impl SiGuardStepRequest {
     }
 
     pub fn to_frame(self) -> Vec<u8> {
-        encode_frame(ZAP_OP_SI_GUARD_STEP, &self.encode())
+        encode_frame_with(ZAP_OP_SI_GUARD_STEP, 18, |out| self.encode_into(out))
     }
 }
 
@@ -776,13 +839,17 @@ impl SiGuardStepResponse {
         (self.flags & GUARD_RESP_FLAG_PREEMPTION_WITHIN_SLA) != 0
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12);
+    fn encode_into(&self, out: &mut Vec<u8>) {
         out.push(self.status);
         out.push(self.action);
         out.push(self.guard_state);
         out.push(self.flags);
         out.extend_from_slice(&self.last_preemption_ms.unwrap_or(u64::MAX).to_be_bytes());
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        self.encode_into(&mut out);
         out
     }
 
@@ -806,7 +873,7 @@ impl SiGuardStepResponse {
     }
 
     pub fn to_frame(self) -> Vec<u8> {
-        encode_frame(ZAP_OP_SI_GUARD_STEP_RESP, &self.encode())
+        encode_frame_with(ZAP_OP_SI_GUARD_STEP_RESP, 12, |out| self.encode_into(out))
     }
 }
 
@@ -828,8 +895,7 @@ pub struct SiReceiptRequest {
 }
 
 impl SiReceiptRequest {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(210 + self.node_id.len() + self.wallet_address.len());
+    fn encode_into(&self, out: &mut Vec<u8>) {
         out.push(self.work_class);
         out.push(u8::from(self.spot_check_passed));
         out.extend_from_slice(&self.verified_tokens.to_be_bytes());
@@ -840,8 +906,13 @@ impl SiReceiptRequest {
         out.extend_from_slice(&self.spot_check_seed);
         out.extend_from_slice(&self.pq_attestation_hash);
         out.extend_from_slice(&self.expected_digest);
-        push_str(&mut out, &self.node_id);
-        push_str(&mut out, &self.wallet_address);
+        push_str(out, &self.node_id);
+        push_str(out, &self.wallet_address);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(210 + self.node_id.len() + self.wallet_address.len());
+        self.encode_into(&mut out);
         out
     }
 
@@ -882,7 +953,11 @@ impl SiReceiptRequest {
     }
 
     pub fn to_frame(&self) -> Vec<u8> {
-        encode_frame(ZAP_OP_SI_RECEIPT, &self.encode())
+        encode_frame_with(
+            ZAP_OP_SI_RECEIPT,
+            210 + self.node_id.len() + self.wallet_address.len(),
+            |out| self.encode_into(out),
+        )
     }
 }
 
@@ -907,13 +982,17 @@ impl SiReceiptResponse {
         }
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(59 + self.err_msg.len());
+    fn encode_into(&self, out: &mut Vec<u8>) {
         out.push(self.status);
         out.extend_from_slice(&self.receipt_digest);
         out.extend_from_slice(&self.reward_micro_units.to_be_bytes());
         out.extend_from_slice(&self.reward_wei.to_be_bytes());
-        push_str(&mut out, &self.err_msg);
+        push_str(out, &self.err_msg);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(59 + self.err_msg.len());
+        self.encode_into(&mut out);
         out
     }
 
@@ -937,7 +1016,9 @@ impl SiReceiptResponse {
     }
 
     pub fn to_frame(&self) -> Vec<u8> {
-        encode_frame(ZAP_OP_SI_RECEIPT_RESP, &self.encode())
+        encode_frame_with(ZAP_OP_SI_RECEIPT_RESP, 59 + self.err_msg.len(), |out| {
+            self.encode_into(out)
+        })
     }
 }
 
@@ -949,10 +1030,14 @@ pub struct SiSlashRequest {
 }
 
 impl SiSlashRequest {
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.reason_hash);
+        push_str(out, &self.node_id);
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(34 + self.node_id.len());
-        out.extend_from_slice(&self.reason_hash);
-        push_str(&mut out, &self.node_id);
+        self.encode_into(&mut out);
         out
     }
 
@@ -970,7 +1055,9 @@ impl SiSlashRequest {
     }
 
     pub fn to_frame(&self) -> Vec<u8> {
-        encode_frame(ZAP_OP_SI_SLASH, &self.encode())
+        encode_frame_with(ZAP_OP_SI_SLASH, 34 + self.node_id.len(), |out| {
+            self.encode_into(out)
+        })
     }
 }
 
@@ -991,11 +1078,15 @@ impl SiSlashResponse {
         }
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(35 + self.err_msg.len());
+    fn encode_into(&self, out: &mut Vec<u8>) {
         out.push(self.status);
         out.extend_from_slice(&self.reason_hash);
-        push_str(&mut out, &self.err_msg);
+        push_str(out, &self.err_msg);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(35 + self.err_msg.len());
+        self.encode_into(&mut out);
         out
     }
 
@@ -1015,7 +1106,9 @@ impl SiSlashResponse {
     }
 
     pub fn to_frame(&self) -> Vec<u8> {
-        encode_frame(ZAP_OP_SI_SLASH_RESP, &self.encode())
+        encode_frame_with(ZAP_OP_SI_SLASH_RESP, 35 + self.err_msg.len(), |out| {
+            self.encode_into(out)
+        })
     }
 }
 
@@ -1033,16 +1126,20 @@ pub struct SiPromoteRequest {
 }
 
 impl SiPromoteRequest {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(110 + self.sku_id.len() + self.namespace.len());
+    fn encode_into(&self, out: &mut Vec<u8>) {
         out.push(self.asset_kind);
         out.extend_from_slice(&self.content_sha256);
         out.extend_from_slice(&self.parent_sha256);
         out.extend_from_slice(&self.base_expert_bank_sha256);
         out.extend_from_slice(&self.max_overlay_bytes.to_be_bytes());
         out.push(u8::from(self.rollback_on_canary_fail));
-        push_str(&mut out, &self.sku_id);
-        push_str(&mut out, &self.namespace);
+        push_str(out, &self.sku_id);
+        push_str(out, &self.namespace);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(110 + self.sku_id.len() + self.namespace.len());
+        self.encode_into(&mut out);
         out
     }
 
@@ -1075,7 +1172,11 @@ impl SiPromoteRequest {
     }
 
     pub fn to_frame(&self) -> Vec<u8> {
-        encode_frame(ZAP_OP_SI_PROMOTE, &self.encode())
+        encode_frame_with(
+            ZAP_OP_SI_PROMOTE,
+            110 + self.sku_id.len() + self.namespace.len(),
+            |out| self.encode_into(out),
+        )
     }
 }
 
@@ -1098,12 +1199,16 @@ impl SiPromoteResponse {
         }
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(67 + self.err_msg.len());
+    fn encode_into(&self, out: &mut Vec<u8>) {
         out.push(self.status);
         out.extend_from_slice(&self.manifest_digest);
         out.extend_from_slice(&self.overlay_digest);
-        push_str(&mut out, &self.err_msg);
+        push_str(out, &self.err_msg);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(67 + self.err_msg.len());
+        self.encode_into(&mut out);
         out
     }
 
@@ -1125,7 +1230,9 @@ impl SiPromoteResponse {
     }
 
     pub fn to_frame(&self) -> Vec<u8> {
-        encode_frame(ZAP_OP_SI_PROMOTE_RESP, &self.encode())
+        encode_frame_with(ZAP_OP_SI_PROMOTE_RESP, 67 + self.err_msg.len(), |out| {
+            self.encode_into(out)
+        })
     }
 }
 
@@ -1150,41 +1257,54 @@ pub struct EvoCommitRequest {
 }
 
 impl EvoCommitRequest {
+    #[inline]
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        let mut fixed = [0u8; 193];
+        fixed[0..8].copy_from_slice(&self.parent_epoch_id.to_be_bytes());
+        fixed[8..10].copy_from_slice(&self.tensor_count.to_be_bytes());
+        fixed[10..14].copy_from_slice(&self.expert_diff_count.to_be_bytes());
+        fixed[14..18].copy_from_slice(&self.ortho_leak_ppm.to_be_bytes());
+        fixed[18..20].copy_from_slice(&self.cosine_trust_bps.to_be_bytes());
+        fixed[20] = self.aggregation_method;
+        fixed[21..29].copy_from_slice(&self.verified_tokens.to_be_bytes());
+        fixed[29..33].copy_from_slice(&self.verified_rollouts_passed.to_be_bytes());
+        fixed[33..65].copy_from_slice(&self.base_backbone_sha256);
+        fixed[65..97].copy_from_slice(&self.parent_delta_sha256);
+        fixed[97..129].copy_from_slice(&self.delta_sha256);
+        fixed[129..161].copy_from_slice(&self.verifier_receipt_hash);
+        fixed[161..193].copy_from_slice(&self.pq_attestation_hash);
+        out.extend_from_slice(&fixed);
+        push_str(out, &self.node_id);
+        push_str(out, &self.wallet_address);
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(197 + self.node_id.len() + self.wallet_address.len());
-        out.extend_from_slice(&self.parent_epoch_id.to_be_bytes());
-        out.extend_from_slice(&self.tensor_count.to_be_bytes());
-        out.extend_from_slice(&self.expert_diff_count.to_be_bytes());
-        out.extend_from_slice(&self.ortho_leak_ppm.to_be_bytes());
-        out.extend_from_slice(&self.cosine_trust_bps.to_be_bytes());
-        out.push(self.aggregation_method);
-        out.extend_from_slice(&self.verified_tokens.to_be_bytes());
-        out.extend_from_slice(&self.verified_rollouts_passed.to_be_bytes());
-        out.extend_from_slice(&self.base_backbone_sha256);
-        out.extend_from_slice(&self.parent_delta_sha256);
-        out.extend_from_slice(&self.delta_sha256);
-        out.extend_from_slice(&self.verifier_receipt_hash);
-        out.extend_from_slice(&self.pq_attestation_hash);
-        push_str(&mut out, &self.node_id);
-        push_str(&mut out, &self.wallet_address);
+        self.encode_into(&mut out);
         out
     }
 
     pub fn decode(payload: &[u8]) -> Option<Self> {
-        let mut r = Reader::new(payload);
-        let parent_epoch_id = r.read_u64_be()?;
-        let tensor_count = r.read_u16_be()?;
-        let expert_diff_count = r.read_u32_be()?;
-        let ortho_leak_ppm = r.read_u32_be()?;
-        let cosine_trust_bps = r.read_i16_be()?;
-        let aggregation_method = r.read_u8()?;
-        let verified_tokens = r.read_u64_be()?;
-        let verified_rollouts_passed = r.read_u32_be()?;
-        let base_backbone_sha256 = r.read_bytes32()?;
-        let parent_delta_sha256 = r.read_bytes32()?;
-        let delta_sha256 = r.read_bytes32()?;
-        let verifier_receipt_hash = r.read_bytes32()?;
-        let pq_attestation_hash = r.read_bytes32()?;
+        if payload.len() < 197 {
+            return None;
+        }
+        let parent_epoch_id = u64::from_be_bytes(payload[0..8].try_into().ok()?);
+        let tensor_count = u16::from_be_bytes([payload[8], payload[9]]);
+        let expert_diff_count =
+            u32::from_be_bytes([payload[10], payload[11], payload[12], payload[13]]);
+        let ortho_leak_ppm =
+            u32::from_be_bytes([payload[14], payload[15], payload[16], payload[17]]);
+        let cosine_trust_bps = i16::from_be_bytes([payload[18], payload[19]]);
+        let aggregation_method = payload[20];
+        let verified_tokens = u64::from_be_bytes(payload[21..29].try_into().ok()?);
+        let verified_rollouts_passed =
+            u32::from_be_bytes([payload[29], payload[30], payload[31], payload[32]]);
+        let base_backbone_sha256: [u8; 32] = payload[33..65].try_into().ok()?;
+        let parent_delta_sha256: [u8; 32] = payload[65..97].try_into().ok()?;
+        let delta_sha256: [u8; 32] = payload[97..129].try_into().ok()?;
+        let verifier_receipt_hash: [u8; 32] = payload[129..161].try_into().ok()?;
+        let pq_attestation_hash: [u8; 32] = payload[161..193].try_into().ok()?;
+        let mut r = Reader::new(&payload[193..]);
         let node_id = r.read_str()?;
         let wallet_address = r.read_str()?;
         if !r.is_exhausted() {
@@ -1209,8 +1329,13 @@ impl EvoCommitRequest {
         })
     }
 
+    #[inline]
     pub fn to_frame(&self) -> Vec<u8> {
-        encode_frame(OP_EVO_COMMIT_REQ, &self.encode())
+        encode_frame_with(
+            OP_EVO_COMMIT_REQ,
+            197 + self.node_id.len() + self.wallet_address.len(),
+            |out| self.encode_into(out),
+        )
     }
 }
 
@@ -1252,27 +1377,37 @@ impl EvoCommitResponse {
         }
     }
 
+    #[inline]
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        let mut fixed = [0u8; 74];
+        fixed[0] = self.status;
+        fixed[1] = u8::from(self.accepted);
+        fixed[2..34].copy_from_slice(&self.contribution_digest);
+        fixed[34..66].copy_from_slice(&self.receipt_digest);
+        fixed[66..74].copy_from_slice(&self.reward_micro_units.to_be_bytes());
+        out.extend_from_slice(&fixed);
+        push_str(out, &self.reject_reason);
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(76 + self.reject_reason.len());
-        out.push(self.status);
-        out.push(u8::from(self.accepted));
-        out.extend_from_slice(&self.contribution_digest);
-        out.extend_from_slice(&self.receipt_digest);
-        out.extend_from_slice(&self.reward_micro_units.to_be_bytes());
-        push_str(&mut out, &self.reject_reason);
+        self.encode_into(&mut out);
         out
     }
 
     pub fn decode(payload: &[u8]) -> Option<Self> {
-        let mut r = Reader::new(payload);
-        let status = r.read_u8()?;
-        let accepted_raw = r.read_u8()?;
+        if payload.len() < 76 {
+            return None;
+        }
+        let status = payload[0];
+        let accepted_raw = payload[1];
         if accepted_raw > 1 {
             return None;
         }
-        let contribution_digest = r.read_bytes32()?;
-        let receipt_digest = r.read_bytes32()?;
-        let reward_micro_units = r.read_u64_be()?;
+        let contribution_digest: [u8; 32] = payload[2..34].try_into().ok()?;
+        let receipt_digest: [u8; 32] = payload[34..66].try_into().ok()?;
+        let reward_micro_units = u64::from_be_bytes(payload[66..74].try_into().ok()?);
+        let mut r = Reader::new(&payload[74..]);
         let reject_reason = r.read_str()?;
         if !r.is_exhausted() {
             return None;
@@ -1287,8 +1422,11 @@ impl EvoCommitResponse {
         })
     }
 
+    #[inline]
     pub fn to_frame(&self) -> Vec<u8> {
-        encode_frame(OP_EVO_COMMIT_RESP, &self.encode())
+        encode_frame_with(OP_EVO_COMMIT_RESP, 76 + self.reject_reason.len(), |out| {
+            self.encode_into(out)
+        })
     }
 }
 
@@ -2499,5 +2637,103 @@ mod tests {
 
         // Total receipts must remain 1 (none of the rejected commits leaked into ledger).
         assert_eq!(svc.status_snapshot().total_receipts, 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_evo_commit_0x5c_roundtrip() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = SiAtHomeService::new(tmp.path().to_path_buf(), bc250_probe());
+
+        let req = EvoCommitRequest {
+            parent_epoch_id: 7,
+            tensor_count: EVO_SUBSPACE_TENSOR_COUNT as u16,
+            expert_diff_count: 0,
+            ortho_leak_ppm: 3,
+            cosine_trust_bps: 8500,
+            aggregation_method: AggregationMethod::TrimmedMean.to_wire(),
+            verified_tokens: 57,
+            verified_rollouts_passed: 1,
+            base_backbone_sha256: [0x11; 32],
+            parent_delta_sha256: [0x22; 32],
+            delta_sha256: [0x33; 32],
+            verifier_receipt_hash: [0x44; 32],
+            pq_attestation_hash: [0x55; 32],
+            node_id: "bc250-evo-01".into(),
+            wallet_address: VEC_OPEN_INFERENCE_WALLET.into(),
+        };
+
+        // Warmup (first submission writes 1 receipt; subsequent calls exercise the full in-memory
+        // encode -> dispatch -> decode_frame -> EvoCommitRequest::decode -> canonical_commitment_digest
+        // -> submit_receipt_direct -> PouiWorkReceipt::new_sealed -> replay guard -> EvoCommitResponse::to_frame -> decode path).
+        let warm_frame = req.to_frame();
+        let warm_resp = dispatch(Some(&svc), &warm_frame).expect("0x5C must dispatch");
+        let (warm_op, warm_pl) = decode_frame(&warm_resp).unwrap();
+        assert_eq!(warm_op, OP_EVO_COMMIT_RESP);
+        let warm_dec = EvoCommitResponse::decode(warm_pl).unwrap();
+        assert_eq!(warm_dec.status, STATUS_OK);
+
+        let iters = 10_000usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let req_frame = black_box(&req).to_frame();
+            let resp_frame = dispatch(Some(&svc), black_box(&req_frame)).expect("0x5C dispatch");
+            let (op, pl) = decode_frame(&resp_frame).expect("decode resp frame");
+            debug_assert_eq!(op, OP_EVO_COMMIT_RESP);
+            let resp = EvoCommitResponse::decode(pl).expect("decode resp payload");
+            black_box(resp);
+        }
+        let elapsed = t0.elapsed();
+        let total_ms = elapsed.as_secs_f64() * 1_000.0;
+        let us_per_frame = (elapsed.as_secs_f64() * 1_000_000.0) / (iters as f64);
+        let frames_per_sec = (iters as f64) / elapsed.as_secs_f64();
+        println!(
+            "BENCH si_at_home_zap::0x5C_dispatch_roundtrip iters={iters}: total={total_ms:.3} ms ({frames_per_sec:.0} frames/s, {us_per_frame:.3} us/frame)"
+        );
+
+        // Pure wire codec + canonical commitment digest roundtrip (no service mutex/PouiWorkReceipt hex).
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let req_frame = black_box(&req).to_frame();
+            let (op, pl) = decode_frame(&req_frame).expect("decode req frame");
+            debug_assert_eq!(op, OP_EVO_COMMIT_REQ);
+            let dec_req = EvoCommitRequest::decode(pl).expect("decode req payload");
+            let digest = canonical_commitment_digest(
+                &dec_req.node_id,
+                &dec_req.wallet_address,
+                dec_req.parent_epoch_id,
+                &dec_req.base_backbone_sha256,
+                &dec_req.parent_delta_sha256,
+                &dec_req.delta_sha256,
+                usize::from(dec_req.tensor_count),
+                dec_req.expert_diff_count,
+                dec_req.ortho_leak_ppm,
+                &dec_req.verifier_receipt_hash,
+                &dec_req.pq_attestation_hash,
+            );
+            let resp_frame = EvoCommitResponse {
+                status: STATUS_OK,
+                accepted: true,
+                contribution_digest: digest,
+                receipt_digest: warm_dec.receipt_digest,
+                reward_micro_units: warm_dec.reward_micro_units,
+                reject_reason: String::new(),
+            }
+            .to_frame();
+            let (rop, rpl) = decode_frame(&resp_frame).expect("decode resp frame");
+            debug_assert_eq!(rop, OP_EVO_COMMIT_RESP);
+            let dec_resp = EvoCommitResponse::decode(rpl).expect("decode resp payload");
+            black_box(dec_resp);
+        }
+        let elapsed_wire = t1.elapsed();
+        let wire_ms = elapsed_wire.as_secs_f64() * 1_000.0;
+        let wire_us = (elapsed_wire.as_secs_f64() * 1_000_000.0) / (iters as f64);
+        let wire_fps = (iters as f64) / elapsed_wire.as_secs_f64();
+        println!(
+            "BENCH si_at_home_zap::0x5C_wire_codec_roundtrip iters={iters}: total={wire_ms:.3} ms ({wire_fps:.0} frames/s, {wire_us:.3} us/frame)"
+        );
     }
 }

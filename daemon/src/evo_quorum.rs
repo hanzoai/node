@@ -334,31 +334,73 @@ impl QuasarEpochCert {
 
         // 7. Verify every validator signature in `mldsa_sigs` against `active_validators` using
         //    the real NIST FIPS 204 ML-DSA-65 verifier in `crate::ha::quasar_zap`.
+        //    Check validator membership first in deterministic `BTreeMap` order so unknown
+        //    validators fail closed before spawning worker threads.
         let digest = self.canonical_epoch_digest();
-        let mut verified_validators = Vec::with_capacity(self.quorum.mldsa_sigs.len());
+        let mut entries: Vec<(&String, &[u8], &str)> =
+            Vec::with_capacity(self.quorum.mldsa_sigs.len());
         for (validator_id, sig_hex) in &self.quorum.mldsa_sigs {
             let Some(pubkey_raw) = active_validators.get(validator_id) else {
                 return Err(format!(
                     "FAIL-CLOSED: signature from unknown or inactive validator '{validator_id}'"
                 ));
             };
-            let sig_bytes = hex::decode(sig_hex).map_err(|e| {
-                format!(
-                    "FAIL-CLOSED: malformed hex ML-DSA-65 signature for validator '{validator_id}': {e}"
-                )
-            })?;
-            if !verify_mldsa65_signature(
-                pubkey_raw,
-                &digest,
-                &sig_bytes,
-                QUASAR_FIPS_MLDSA_CONTEXT,
-            ) {
-                return Err(format!(
-                    "FAIL-CLOSED: NIST FIPS 204 ML-DSA-65 signature verification failed for validator '{validator_id}'"
-                ));
-            }
-            verified_validators.push(validator_id.clone());
+            entries.push((validator_id, pubkey_raw.as_slice(), sig_hex.as_str()));
         }
+
+        let max_threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        if entries.len() >= 2 && max_threads >= 2 {
+            // Keep chunk 0 on the calling thread and spawn at most `workers - 1` threads.
+            // Each FIPS 204 ML-DSA-65 verify is ~80-100 us on Apple Silicon, so capping workers
+            // to `min(entries.len(), max_threads)` parallelizes quorum checks without extra deps.
+            let workers = entries.len().min(max_threads);
+            let chunk_size = entries.len().div_ceil(workers);
+            let mut outcomes: Vec<Result<(), String>> =
+                (0..entries.len()).map(|_| Ok(())).collect();
+            let digest_ref = &digest;
+            std::thread::scope(|s| {
+                let mut entry_chunks = entries.chunks(chunk_size);
+                let mut outcome_chunks = outcomes.chunks_mut(chunk_size);
+                let first_entries = entry_chunks.next();
+                let first_outcomes = outcome_chunks.next();
+                for (ec, oc) in entry_chunks.zip(outcome_chunks) {
+                    s.spawn(move || {
+                        for ((validator_id, pubkey_raw, sig_hex), slot) in
+                            ec.iter().zip(oc.iter_mut())
+                        {
+                            *slot = verify_mldsa65_entry(
+                                validator_id,
+                                pubkey_raw,
+                                sig_hex,
+                                digest_ref,
+                            );
+                        }
+                    });
+                }
+                if let (Some(ec), Some(oc)) = (first_entries, first_outcomes) {
+                    for ((validator_id, pubkey_raw, sig_hex), slot) in
+                        ec.iter().zip(oc.iter_mut())
+                    {
+                        *slot =
+                            verify_mldsa65_entry(validator_id, pubkey_raw, sig_hex, digest_ref);
+                    }
+                }
+            });
+            for outcome in outcomes {
+                outcome?;
+            }
+        } else {
+            for (validator_id, pubkey_raw, sig_hex) in &entries {
+                verify_mldsa65_entry(validator_id, pubkey_raw, sig_hex, &digest)?;
+            }
+        }
+
+        let verified_validators: Vec<String> = entries
+            .into_iter()
+            .map(|(validator_id, _, _)| validator_id.clone())
+            .collect();
 
         if verified_validators.len() < required_k || verified_validators.len() < self.quorum.quorum_k
         {
@@ -644,6 +686,39 @@ impl EpochPointerState {
 }
 
 // ── Internal Hex / Digest Helpers ────────────────────────────────────────────────
+
+/// Canonical NIST FIPS 204 ML-DSA-65 signature byte length (`3309` bytes = `6618` hex chars).
+const MLDSA65_SIG_BYTES: usize = 3309;
+
+fn verify_mldsa65_entry(
+    validator_id: &str,
+    pubkey_raw: &[u8],
+    sig_hex: &str,
+    digest: &[u8; 32],
+) -> Result<(), String> {
+    let ok = if sig_hex.len() == MLDSA65_SIG_BYTES * 2 {
+        let mut sig_buf = [0u8; MLDSA65_SIG_BYTES];
+        hex::decode_to_slice(sig_hex, &mut sig_buf).map_err(|e| {
+            format!(
+                "FAIL-CLOSED: malformed hex ML-DSA-65 signature for validator '{validator_id}': {e}"
+            )
+        })?;
+        verify_mldsa65_signature(pubkey_raw, digest, &sig_buf, QUASAR_FIPS_MLDSA_CONTEXT)
+    } else {
+        let sig_bytes = hex::decode(sig_hex).map_err(|e| {
+            format!(
+                "FAIL-CLOSED: malformed hex ML-DSA-65 signature for validator '{validator_id}': {e}"
+            )
+        })?;
+        verify_mldsa65_signature(pubkey_raw, digest, &sig_bytes, QUASAR_FIPS_MLDSA_CONTEXT)
+    };
+    if !ok {
+        return Err(format!(
+            "FAIL-CLOSED: NIST FIPS 204 ML-DSA-65 signature verification failed for validator '{validator_id}'"
+        ));
+    }
+    Ok(())
+}
 
 fn parse_sha256_hex(field_name: &str, raw: &str) -> Result<[u8; 32], String> {
     if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -1139,5 +1214,50 @@ mod tests {
         }
         assert_eq!(no_prev.pending_halt_events.len(), 1);
         assert_eq!(no_prev.pending_halt_events[0].restored_epoch, None);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_verify_quorum_mldsa65() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let cluster_seed = b"hanzo-hip0310-quasar-bench-v1";
+        for &(n, iters) in &[(10usize, 10usize), (21usize, 10usize)] {
+            let k = quorum_threshold(n);
+            let mut signers = Vec::with_capacity(n);
+            let mut active_validators = BTreeMap::new();
+            for idx in 1..=n {
+                let id = format!("val-{idx:02}");
+                let signer = QuasarValidatorSigner::derive(cluster_seed, &id)
+                    .expect("ML-DSA-65 keygen must succeed");
+                active_validators.insert(id, signer.mldsa_public_key_raw().to_vec());
+                signers.push(signer);
+            }
+            let mut cert = unsigned_valid_cert(n);
+            sign_cert_with_validators(&mut cert, &signers[..k]);
+
+            // Warmup
+            let warm = cert
+                .verify_quorum(&active_validators)
+                .expect("warmup verify_quorum must succeed");
+            assert_eq!(warm.valid_signature_count, k);
+
+            let start = Instant::now();
+            for _ in 0..iters {
+                let rep = cert
+                    .verify_quorum(black_box(&active_validators))
+                    .expect("bench verify_quorum must succeed");
+                black_box(rep);
+            }
+            let elapsed = start.elapsed();
+            let avg_ms = elapsed.as_secs_f64() * 1_000.0 / (iters as f64);
+            let certs_per_sec = 1_000.0 / avg_ms;
+            let sigs_per_sec = certs_per_sec * (k as f64);
+            println!(
+                "BENCH evo_quorum::verify_quorum n={n} k={k} iters={iters}: avg={avg_ms:.3} ms ({certs_per_sec:.1} certs/s, {sigs_per_sec:.1} sigs/s) digest={}",
+                &warm.canonical_digest_hex[..16]
+            );
+        }
     }
 }

@@ -14,8 +14,8 @@
 #![deny(warnings)]
 
 use crate::si_at_home::{validate_wallet_address, PouiWorkReceipt, WorkClass};
+use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Canonical tensor count for the L24..35 dense subspace (`0` routed experts).
 pub const EVO_SUBSPACE_TENSOR_COUNT: usize = 57;
@@ -46,6 +46,13 @@ pub const DEFAULT_MAX_L2_NORM: f64 = 10.0;
 
 /// Numerical zero tolerance for norms and linear dependence checks.
 const NORM_EPS: f64 = 1e-12;
+
+/// Minimum FP64 element count to fan out across `std::thread::scope` workers.
+const PARALLEL_ELEM_THRESHOLD: usize = 65_536;
+
+/// Stack buffer size (bytes) for batched `SubspaceDelta::sha256` hashing (512 FP64s per update).
+const SHA256_STACK_BUF_BYTES: usize = 4096;
+const SHA256_STACK_CHUNK_ELEMS: usize = SHA256_STACK_BUF_BYTES / 8;
 
 /// Dense uniform-subspace weight delta (`57` tensors in L24..35, `0` routed expert diffs).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,20 +95,20 @@ impl SubspaceDelta {
 
     /// Canonical domain-separated SHA-256 digest over `(tensor_count, expert_diff_count, weights)`.
     pub fn sha256(&self) -> [u8; 32] {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Context::new(&SHA256);
         hasher.update(EVO_DELTA_DOMAIN);
-        hasher.update((self.tensor_count as u64).to_be_bytes());
-        hasher.update(self.expert_diff_count.to_be_bytes());
-        hasher.update((self.weights.len() as u64).to_be_bytes());
-        for &w in &self.weights {
-            let canonical_bits = if w == 0.0 {
-                0.0f64.to_bits()
-            } else {
-                w.to_bits()
-            };
-            hasher.update(canonical_bits.to_be_bytes());
+        hasher.update(&(self.tensor_count as u64).to_be_bytes());
+        hasher.update(&self.expert_diff_count.to_be_bytes());
+        hasher.update(&(self.weights.len() as u64).to_be_bytes());
+        let mut buf = [0u8; SHA256_STACK_BUF_BYTES];
+        for chunk in self.weights.chunks(SHA256_STACK_CHUNK_ELEMS) {
+            for (slot, &w) in buf.as_chunks_mut::<8>().0.iter_mut().zip(chunk.iter()) {
+                let canonical_bits = if w == 0.0 { 0u64 } else { w.to_bits() };
+                *slot = canonical_bits.to_be_bytes();
+            }
+            hasher.update(&buf[..chunk.len() * 8]);
         }
-        hasher.finalize().into()
+        digest_to_array(hasher.finish())
     }
 }
 
@@ -125,12 +132,7 @@ pub fn project_orthogonal(delta: &[f64], basis: &[Vec<f64>]) -> Result<(Vec<f64>
     if delta.is_empty() {
         return Err("delta vector must not be empty".into());
     }
-    if delta.iter().any(|x| !x.is_finite()) {
-        return Err("delta vector contains NaN or Inf".into());
-    }
     let dim = delta.len();
-
-    let mut ortho_basis: Vec<Vec<f64>> = Vec::with_capacity(basis.len());
     for (idx, b) in basis.iter().enumerate() {
         if b.len() != dim {
             return Err(format!(
@@ -138,61 +140,126 @@ pub fn project_orthogonal(delta: &[f64], basis: &[Vec<f64>]) -> Result<(Vec<f64>
                 b.len()
             ));
         }
-        if b.iter().any(|x| !x.is_finite()) {
-            return Err(format!("basis vector {idx} contains NaN or Inf"));
+    }
+
+    if basis.is_empty() {
+        let delta_sum_sq = sum_sq_slice(delta);
+        if !delta_sum_sq.is_finite() {
+            if delta.iter().any(|x| !x.is_finite()) {
+                return Err("delta vector contains NaN or Inf".into());
+            }
+            return Err("non-finite delta L2 norm".into());
         }
+        let delta_norm = delta_sum_sq.sqrt();
+        let mut projected = delta.to_vec();
+        if delta_norm <= NORM_EPS {
+            projected.fill(0.0);
+        }
+        return Ok((projected, 0.0));
+    }
+
+    let workers = parallel_worker_count(dim, PARALLEL_ELEM_THRESHOLD / 2);
+    if dim >= PARALLEL_ELEM_THRESHOLD && workers >= 2 {
+        return project_orthogonal_parallel(delta, basis, workers);
+    }
+
+    project_orthogonal_serial(delta, basis)
+}
+
+fn project_orthogonal_serial(delta: &[f64], basis: &[Vec<f64>]) -> Result<(Vec<f64>, f64), String> {
+    let delta_sum_sq = sum_sq_serial(delta);
+    if !delta_sum_sq.is_finite() {
+        if delta.iter().any(|x| !x.is_finite()) {
+            return Err("delta vector contains NaN or Inf".into());
+        }
+        return Err("non-finite delta L2 norm".into());
+    }
+    let delta_norm = delta_sum_sq.sqrt();
+
+    let mut ortho_basis: Vec<Vec<f64>> = Vec::with_capacity(basis.len());
+    let mut raw_basis_norms: Vec<f64> = Vec::with_capacity(basis.len());
+
+    for (idx, b) in basis.iter().enumerate() {
+        let b_sum_sq = sum_sq_serial(b);
+        if !b_sum_sq.is_finite() {
+            if b.iter().any(|x| !x.is_finite()) {
+                return Err(format!("basis vector {idx} contains NaN or Inf"));
+            }
+            return Err("non-finite basis norm during Gram-Schmidt".into());
+        }
+        let b_norm = b_sum_sq.sqrt();
+        raw_basis_norms.push(b_norm);
 
         let mut v = b.clone();
-        // Two passes of Modified Gram-Schmidt for machine-epsilon orthogonality.
-        for _ in 0..2 {
-            for u in &ortho_basis {
-                let coeff = dot_product(&v, u);
-                if !coeff.is_finite() {
-                    return Err("non-finite Gram-Schmidt projection coefficient".into());
-                }
-                for (vi, &ui) in v.iter_mut().zip(u.iter()) {
-                    *vi -= coeff * ui;
+        let norm = if ortho_basis.is_empty() {
+            b_norm
+        } else {
+            let mut sum_sq = 0.0f64;
+            for pass in 0..2 {
+                let m = ortho_basis.len();
+                for (u_idx, u) in ortho_basis.iter().enumerate() {
+                    let coeff = dot_product_serial(&v, u);
+                    if !coeff.is_finite() {
+                        return Err("non-finite Gram-Schmidt projection coefficient".into());
+                    }
+                    if pass == 1 && u_idx + 1 == m {
+                        sum_sq = axpy_sub_and_sum_sq_serial(&mut v, coeff, u);
+                    } else {
+                        axpy_sub_serial(&mut v, coeff, u);
+                    }
                 }
             }
-        }
-        let norm = l2_norm_slice(&v);
+            if !sum_sq.is_finite() {
+                return Err("non-finite basis norm during Gram-Schmidt".into());
+            }
+            sum_sq.sqrt()
+        };
         if !norm.is_finite() {
             return Err("non-finite basis norm during Gram-Schmidt".into());
         }
         if norm > NORM_EPS {
-            for vi in &mut v {
-                *vi /= norm;
-            }
+            scale_in_place_serial(&mut v, 1.0 / norm);
             ortho_basis.push(v);
         }
     }
 
-    let delta_norm = l2_norm_slice(delta);
-    if !delta_norm.is_finite() {
-        return Err("non-finite delta L2 norm".into());
-    }
-
     let mut projected = delta.to_vec();
-    for _ in 0..2 {
-        for u in &ortho_basis {
-            let coeff = dot_product(&projected, u);
-            if !coeff.is_finite() {
-                return Err("non-finite projection coefficient".into());
-            }
-            for (pi, &ui) in projected.iter_mut().zip(u.iter()) {
-                *pi -= coeff * ui;
+    let proj_sum_sq = if ortho_basis.is_empty() {
+        delta_sum_sq
+    } else {
+        let m = ortho_basis.len();
+        let mut coeff = dot_product_serial(&projected, &ortho_basis[0]);
+        let mut final_sum_sq = 0.0f64;
+        for pass in 0..2 {
+            for u_idx in 0..m {
+                if !coeff.is_finite() {
+                    return Err("non-finite projection coefficient".into());
+                }
+                let next_u = if u_idx + 1 < m {
+                    Some(ortho_basis[u_idx + 1].as_slice())
+                } else if pass == 0 {
+                    Some(ortho_basis[0].as_slice())
+                } else {
+                    None
+                };
+                if let Some(nu) = next_u {
+                    coeff = axpy_sub_and_dot_serial(&mut projected, coeff, &ortho_basis[u_idx], nu);
+                } else {
+                    final_sum_sq =
+                        axpy_sub_and_sum_sq_serial(&mut projected, coeff, &ortho_basis[u_idx]);
+                }
             }
         }
-    }
+        final_sum_sq
+    };
 
-    if projected.iter().any(|x| !x.is_finite()) {
-        return Err("projected delta contains NaN or Inf".into());
-    }
-
-    let proj_norm = l2_norm_slice(&projected);
-    if !proj_norm.is_finite() {
+    if !proj_sum_sq.is_finite() {
+        if projected.iter().any(|x| !x.is_finite()) {
+            return Err("projected delta contains NaN or Inf".into());
+        }
         return Err("non-finite projected delta norm".into());
     }
+    let proj_norm = proj_sum_sq.sqrt();
 
     // If `delta` lies completely within `span(basis)`, zero out floating-point roundoff dust.
     if delta_norm <= NORM_EPS || proj_norm <= NORM_EPS * delta_norm {
@@ -202,7 +269,7 @@ pub fn project_orthogonal(delta: &[f64], basis: &[Vec<f64>]) -> Result<(Vec<f64>
 
     let mut max_leak = 0.0f64;
     for u in &ortho_basis {
-        let leak = dot_product(&projected, u).abs() / proj_norm;
+        let leak = dot_product_serial(&projected, u).abs() / proj_norm;
         if !leak.is_finite() {
             return Err("non-finite orthogonality leak against orthonormal basis".into());
         }
@@ -210,10 +277,9 @@ pub fn project_orthogonal(delta: &[f64], basis: &[Vec<f64>]) -> Result<(Vec<f64>
             max_leak = leak;
         }
     }
-    for b in basis {
-        let b_norm = l2_norm_slice(b);
+    for (b, &b_norm) in basis.iter().zip(raw_basis_norms.iter()) {
         if b_norm > NORM_EPS {
-            let leak = dot_product(&projected, b).abs() / (proj_norm * b_norm);
+            let leak = dot_product_serial(&projected, b).abs() / (proj_norm * b_norm);
             if !leak.is_finite() {
                 return Err("non-finite orthogonality leak against raw basis".into());
             }
@@ -230,6 +296,344 @@ pub fn project_orthogonal(delta: &[f64], basis: &[Vec<f64>]) -> Result<(Vec<f64>
     }
 
     Ok((projected, max_leak))
+}
+
+fn project_orthogonal_parallel(
+    delta: &[f64],
+    basis: &[Vec<f64>],
+    workers: usize,
+) -> Result<(Vec<f64>, f64), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Barrier;
+
+    let dim = delta.len();
+    let k = basis.len();
+    let chunk_size = dim.div_ceil(workers);
+    let actual_workers = dim.div_ceil(chunk_size);
+    if actual_workers < 2 {
+        return project_orthogonal_serial(delta, basis);
+    }
+
+    let mut work_basis: Vec<Vec<f64>> = basis.to_vec();
+    let mut projected: Vec<f64> = delta.to_vec();
+
+    let mut per_worker_basis: Vec<Vec<&mut [f64]>> = (0..actual_workers)
+        .map(|_| Vec::with_capacity(k))
+        .collect();
+    for v in &mut work_basis {
+        for (w, chunk) in v.chunks_mut(chunk_size).enumerate() {
+            per_worker_basis[w].push(chunk);
+        }
+    }
+    let mut per_worker_raw: Vec<Vec<&[f64]>> = (0..actual_workers)
+        .map(|_| Vec::with_capacity(k))
+        .collect();
+    for b in basis {
+        for (w, chunk) in b.chunks(chunk_size).enumerate() {
+            per_worker_raw[w].push(chunk);
+        }
+    }
+    let proj_chunks: Vec<&mut [f64]> = projected.chunks_mut(chunk_size).collect();
+    let delta_chunks: Vec<&[f64]> = delta.chunks(chunk_size).collect();
+
+    // Double-buffered multi-slot atomic reduction table: flipping `buf ^= 1` across consecutive
+    // barriers guarantees fast workers entering step `s + 1` never overwrite slots still being
+    // read by slower workers completing step `s`.
+    let max_slots = (2 * k).max(k + 1);
+    let buf_stride = max_slots * actual_workers;
+    let partials: Vec<AtomicU64> = (0..2 * buf_stride)
+        .map(|_| AtomicU64::new(0))
+        .collect();
+    let barrier = Barrier::new(actual_workers);
+
+    struct BarrierReducer<'a> {
+        partials: &'a [AtomicU64],
+        barrier: &'a Barrier,
+        tid: usize,
+        workers: usize,
+        stride: usize,
+        buf: usize,
+    }
+
+    impl<'a> BarrierReducer<'a> {
+        #[inline]
+        fn reduce_one(&mut self, val: f64) -> f64 {
+            let offset = self.buf * self.stride;
+            self.buf ^= 1;
+            self.partials[offset + self.tid].store(val.to_bits(), Ordering::Release);
+            self.barrier.wait();
+            let mut total = 0.0f64;
+            for w in 0..self.workers {
+                total += f64::from_bits(self.partials[offset + w].load(Ordering::Acquire));
+            }
+            total
+        }
+
+        #[inline]
+        fn reduce_many(&mut self, vals: &[f64], out: &mut [f64]) {
+            let offset = self.buf * self.stride;
+            self.buf ^= 1;
+            for (slot, &v) in vals.iter().enumerate() {
+                self.partials[offset + slot * self.workers + self.tid]
+                    .store(v.to_bits(), Ordering::Release);
+            }
+            self.barrier.wait();
+            for (slot, dst) in out.iter_mut().enumerate() {
+                let base = offset + slot * self.workers;
+                let mut total = 0.0f64;
+                for w in 0..self.workers {
+                    total += f64::from_bits(self.partials[base + w].load(Ordering::Acquire));
+                }
+                *dst = total;
+            }
+        }
+    }
+
+    // Every worker takes identical deterministic branches after summing `partials` in index order
+    // `0..actual_workers`, guaranteeing lockstep barrier participation and zero deadlock risk.
+    let worker_results: Vec<Result<f64, u8>> = std::thread::scope(|s| {
+        let partials_ref = &partials;
+        let barrier_ref = &barrier;
+        let mut handles = Vec::with_capacity(actual_workers - 1);
+
+        let run_worker = move |tid: usize,
+                               delta_c: &[f64],
+                               raw_c: Vec<&[f64]>,
+                               mut wb_c: Vec<&mut [f64]>,
+                               proj_c: &mut [f64]|
+              -> Result<f64, u8> {
+            let mut reducer = BarrierReducer {
+                partials: partials_ref,
+                barrier: barrier_ref,
+                tid,
+                workers: actual_workers,
+                stride: buf_stride,
+                buf: 0,
+            };
+
+            // Phase 0: Fused finiteness + L2 norm^2 for `delta` and every raw basis vector `b[0..k]`.
+            let mut local_norms_sq = Vec::with_capacity(1 + k);
+            local_norms_sq.push(sum_sq_serial(delta_c));
+            for b in &raw_c {
+                local_norms_sq.push(sum_sq_serial(b));
+            }
+            let mut global_norms_sq = vec![0.0f64; 1 + k];
+            reducer.reduce_many(&local_norms_sq, &mut global_norms_sq);
+
+            let delta_sum_sq = global_norms_sq[0];
+            if !delta_sum_sq.is_finite() {
+                return Err(1);
+            }
+            let delta_norm = delta_sum_sq.sqrt();
+            let mut raw_basis_norms = Vec::with_capacity(k);
+            for &b_sq in &global_norms_sq[1..] {
+                if !b_sq.is_finite() {
+                    return Err(2);
+                }
+                raw_basis_norms.push(b_sq.sqrt());
+            }
+
+            // Phase 1: Two-pass Modified Gram-Schmidt orthonormalization of `wb_c[0..k]`.
+            let mut active: Vec<usize> = Vec::with_capacity(k);
+            for idx in 0..k {
+                let norm = if active.is_empty() {
+                    raw_basis_norms[idx]
+                } else {
+                    let m = active.len();
+                    let mut coeff =
+                        reducer.reduce_one(dot_product_serial(wb_c[idx], wb_c[active[0]]));
+                    let mut final_sq = 0.0f64;
+                    for pass in 0..2 {
+                        for pos in 0..m {
+                            if !coeff.is_finite() {
+                                return Err(3);
+                            }
+                            let u_i = active[pos];
+                            let next_u = if pos + 1 < m {
+                                Some(active[pos + 1])
+                            } else if pass == 0 {
+                                Some(active[0])
+                            } else {
+                                None
+                            };
+                            let (left, right) = wb_c.split_at_mut(idx);
+                            let v_slice = &mut right[0];
+                            let u_slice = &left[u_i];
+                            if let Some(nu_i) = next_u {
+                                let nu_slice = &left[nu_i];
+                                let local_next =
+                                    axpy_sub_and_dot_serial(v_slice, coeff, u_slice, nu_slice);
+                                coeff = reducer.reduce_one(local_next);
+                            } else {
+                                let local_sq =
+                                    axpy_sub_and_sum_sq_serial(v_slice, coeff, u_slice);
+                                final_sq = reducer.reduce_one(local_sq);
+                            }
+                        }
+                    }
+                    if !final_sq.is_finite() {
+                        return Err(4);
+                    }
+                    final_sq.sqrt()
+                };
+                if !norm.is_finite() {
+                    return Err(4);
+                }
+                if norm > NORM_EPS {
+                    scale_in_place_serial(wb_c[idx], 1.0 / norm);
+                    active.push(idx);
+                }
+            }
+
+            // Phase 2: Two-pass MGS projection of `proj_c` against active orthonormal basis.
+            let proj_sum_sq = if active.is_empty() {
+                delta_sum_sq
+            } else {
+                let m = active.len();
+                let mut coeff = reducer.reduce_one(dot_product_serial(proj_c, wb_c[active[0]]));
+                let mut final_sq = 0.0f64;
+                for pass in 0..2 {
+                    for pos in 0..m {
+                        if !coeff.is_finite() {
+                            return Err(5);
+                        }
+                        let u_slice = &wb_c[active[pos]];
+                        let next_u = if pos + 1 < m {
+                            Some(&wb_c[active[pos + 1]])
+                        } else if pass == 0 {
+                            Some(&wb_c[active[0]])
+                        } else {
+                            None
+                        };
+                        if let Some(nu_slice) = next_u {
+                            let local_next =
+                                axpy_sub_and_dot_serial(proj_c, coeff, u_slice, nu_slice);
+                            coeff = reducer.reduce_one(local_next);
+                        } else {
+                            let local_sq = axpy_sub_and_sum_sq_serial(proj_c, coeff, u_slice);
+                            final_sq = reducer.reduce_one(local_sq);
+                        }
+                    }
+                }
+                final_sq
+            };
+
+            if !proj_sum_sq.is_finite() {
+                return Err(6);
+            }
+            let proj_norm = proj_sum_sq.sqrt();
+
+            if delta_norm <= NORM_EPS || proj_norm <= NORM_EPS * delta_norm {
+                proj_c.fill(0.0);
+                return Ok(0.0);
+            }
+
+            // Phase 3: Compute all orthogonality leak inner products in one batched reduction.
+            let total_dots = active.len() + k;
+            let mut local_dots = Vec::with_capacity(total_dots);
+            for &u_i in &active {
+                local_dots.push(dot_product_serial(proj_c, wb_c[u_i]));
+            }
+            for (b_idx, &b_norm) in raw_basis_norms.iter().enumerate() {
+                if b_norm > NORM_EPS {
+                    local_dots.push(dot_product_serial(proj_c, raw_c[b_idx]));
+                } else {
+                    local_dots.push(0.0);
+                }
+            }
+            let mut global_dots = vec![0.0f64; total_dots];
+            reducer.reduce_many(&local_dots, &mut global_dots);
+
+            let mut max_leak = 0.0f64;
+            for &d in &global_dots[..active.len()] {
+                let leak = d.abs() / proj_norm;
+                if !leak.is_finite() {
+                    return Err(7);
+                }
+                if leak > max_leak {
+                    max_leak = leak;
+                }
+            }
+            for (&d, &b_norm) in global_dots[active.len()..]
+                .iter()
+                .zip(raw_basis_norms.iter())
+            {
+                if b_norm > NORM_EPS {
+                    let leak = d.abs() / (proj_norm * b_norm);
+                    if !leak.is_finite() {
+                        return Err(8);
+                    }
+                    if leak > max_leak {
+                        max_leak = leak;
+                    }
+                }
+            }
+            Ok(max_leak)
+        };
+
+        let mut iter_delta = delta_chunks.into_iter();
+        let mut iter_raw = per_worker_raw.into_iter();
+        let mut iter_wb = per_worker_basis.into_iter();
+        let mut iter_proj = proj_chunks.into_iter();
+
+        let d0 = iter_delta.next().unwrap();
+        let r0 = iter_raw.next().unwrap();
+        let w0 = iter_wb.next().unwrap();
+        let p0 = iter_proj.next().unwrap();
+
+        for tid in 1..actual_workers {
+            let dc = iter_delta.next().unwrap();
+            let rc = iter_raw.next().unwrap();
+            let wc = iter_wb.next().unwrap();
+            let pc = iter_proj.next().unwrap();
+            handles.push(s.spawn(move || run_worker(tid, dc, rc, wc, pc)));
+        }
+
+        let mut results = Vec::with_capacity(actual_workers);
+        results.push(run_worker(0, d0, r0, w0, p0));
+        for h in handles {
+            results.push(h.join().expect("project_orthogonal worker panicked"));
+        }
+        results
+    });
+
+    match worker_results[0] {
+        Ok(max_leak) => {
+            if !max_leak.is_finite() || max_leak >= MAX_ORTHO_LEAK {
+                return Err(format!(
+                    "orthogonality leak {max_leak:.3e} >= MAX_ORTHO_LEAK ({MAX_ORTHO_LEAK:.1e})"
+                ));
+            }
+            Ok((projected, max_leak))
+        }
+        Err(1) => {
+            if delta.iter().any(|x| !x.is_finite()) {
+                Err("delta vector contains NaN or Inf".into())
+            } else {
+                Err("non-finite delta L2 norm".into())
+            }
+        }
+        Err(2) => {
+            for (idx, b) in basis.iter().enumerate() {
+                if b.iter().any(|x| !x.is_finite()) {
+                    return Err(format!("basis vector {idx} contains NaN or Inf"));
+                }
+            }
+            Err("non-finite basis norm during Gram-Schmidt".into())
+        }
+        Err(3) => Err("non-finite Gram-Schmidt projection coefficient".into()),
+        Err(4) => Err("non-finite basis norm during Gram-Schmidt".into()),
+        Err(5) => Err("non-finite projection coefficient".into()),
+        Err(6) => {
+            if projected.iter().any(|x| !x.is_finite()) {
+                Err("projected delta contains NaN or Inf".into())
+            } else {
+                Err("non-finite projected delta norm".into())
+            }
+        }
+        Err(7) => Err("non-finite orthogonality leak against orthonormal basis".into()),
+        _ => Err("non-finite orthogonality leak against raw basis".into()),
+    }
 }
 
 /// Compose the 3-tier hierarchical uniform subspace:
@@ -512,7 +916,7 @@ pub fn compute_onchain_contribution_digest(
         verifier_receipt_hash,
         pq_attestation_hash,
     );
-    Sha256::digest(&preimage).into()
+    digest_to_array(ring::digest::digest(&SHA256, &preimage))
 }
 
 /// Canonical domain-separated SHA-256 digest over a subspace contribution commitment.
@@ -533,20 +937,46 @@ pub fn canonical_commitment_digest(
     verifier_receipt_hash: &[u8; 32],
     pq_attestation_hash: &[u8; 32],
 ) -> [u8; 32] {
-    let mut h = Sha256::new();
+    let node_bytes = node_id.as_bytes();
+    let wallet_bytes = wallet_address.as_bytes();
+    let total_len = EVO_CONTRIBUTION_DOMAIN.len() + 4 + node_bytes.len() + 4 + wallet_bytes.len() + 184;
+    if total_len <= 512 {
+        let mut buf = [0u8; 512];
+        let mut pos = 0usize;
+        let mut push = |bytes: &[u8]| {
+            buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+            pos += bytes.len();
+        };
+        push(EVO_CONTRIBUTION_DOMAIN);
+        push(&(node_bytes.len() as u32).to_be_bytes());
+        push(node_bytes);
+        push(&(wallet_bytes.len() as u32).to_be_bytes());
+        push(wallet_bytes);
+        push(&parent_epoch_id.to_be_bytes());
+        push(base_backbone_sha256);
+        push(parent_delta_sha256);
+        push(delta_sha256);
+        push(&(tensor_count as u64).to_be_bytes());
+        push(&expert_diff_count.to_be_bytes());
+        push(&ortho_leak_ppm.to_be_bytes());
+        push(verifier_receipt_hash);
+        push(pq_attestation_hash);
+        return digest_to_array(ring::digest::digest(&SHA256, &buf[..pos]));
+    }
+    let mut h = Sha256Context::new(&SHA256);
     h.update(EVO_CONTRIBUTION_DOMAIN);
-    update_len_prefixed(&mut h, node_id.as_bytes());
-    update_len_prefixed(&mut h, wallet_address.as_bytes());
-    h.update(parent_epoch_id.to_be_bytes());
+    update_len_prefixed(&mut h, node_bytes);
+    update_len_prefixed(&mut h, wallet_bytes);
+    h.update(&parent_epoch_id.to_be_bytes());
     h.update(base_backbone_sha256);
     h.update(parent_delta_sha256);
     h.update(delta_sha256);
-    h.update((tensor_count as u64).to_be_bytes());
-    h.update(expert_diff_count.to_be_bytes());
-    h.update(ortho_leak_ppm.to_be_bytes());
+    h.update(&(tensor_count as u64).to_be_bytes());
+    h.update(&expert_diff_count.to_be_bytes());
+    h.update(&ortho_leak_ppm.to_be_bytes());
     h.update(verifier_receipt_hash);
     h.update(pq_attestation_hash);
-    h.finalize().into()
+    digest_to_array(h.finish())
 }
 
 /// Audit record for a contribution rejected fail-closed at Tier-0.
@@ -584,10 +1014,14 @@ pub fn aggregate_contributions(
     if reference.is_empty() {
         return Err("reference delta must not be empty".into());
     }
-    if reference.iter().any(|x| !x.is_finite()) {
-        return Err("reference delta contains NaN or Inf".into());
+    let ref_sum_sq = sum_sq_slice(reference);
+    if !ref_sum_sq.is_finite() {
+        if reference.iter().any(|x| !x.is_finite()) {
+            return Err("reference delta contains NaN or Inf".into());
+        }
+        return Err("reference delta must have non-zero L2 norm".into());
     }
-    let ref_norm = l2_norm_slice(reference);
+    let ref_norm = ref_sum_sq.sqrt();
     if !ref_norm.is_finite() || ref_norm <= NORM_EPS {
         return Err("reference delta must have non-zero L2 norm".into());
     }
@@ -604,40 +1038,99 @@ pub fn aggregate_contributions(
     let min_cosine = f64::from(min_cosine_trust_bps) / 10_000.0;
     let dim = reference.len();
 
-    let mut accepted: Vec<&EvoContribution> = Vec::new();
-    let mut clipped_vecs: Vec<Vec<f64>> = Vec::new();
+    // Parallelize per-contributor Tier-0 validation + optional L2 clipping across contributors
+    // for large deltas. `canonical_digest()` is computed lazily ONLY for rejected contributors.
+    fn eval_tier0<'a>(
+        c: &'a EvoContribution,
+        reference: &[f64],
+        ref_norm: f64,
+        dim: usize,
+        min_cosine: f64,
+        max_l2_norm: f64,
+    ) -> Result<WeightSlice<'a>, RejectedContribution> {
+        match validate_and_clip_tier0(c, reference, ref_norm, dim, min_cosine, max_l2_norm) {
+            Ok(w) => Ok(w),
+            Err(reason) => Err(RejectedContribution {
+                node_id: c.node_id.clone(),
+                contribution_digest: c.canonical_digest(),
+                reason,
+            }),
+        }
+    }
+
+    let max_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let outcomes: Vec<Result<WeightSlice<'_>, RejectedContribution>> =
+        if contributions.len() >= 2 && dim >= 4_096 && max_threads >= 2 {
+            let workers = contributions.len().min(max_threads);
+            let chunk_size = contributions.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut chunks = contributions.chunks(chunk_size);
+                let first = chunks.next().unwrap();
+                let mut handles = Vec::new();
+                for chunk in chunks {
+                    handles.push(s.spawn(move || {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for c in chunk {
+                            local.push(eval_tier0(
+                                c,
+                                reference,
+                                ref_norm,
+                                dim,
+                                min_cosine,
+                                max_l2_norm,
+                            ));
+                        }
+                        local
+                    }));
+                }
+                let mut all = Vec::with_capacity(contributions.len());
+                for c in first {
+                    all.push(eval_tier0(
+                        c,
+                        reference,
+                        ref_norm,
+                        dim,
+                        min_cosine,
+                        max_l2_norm,
+                    ));
+                }
+                for h in handles {
+                    all.extend(h.join().expect("tier0 validation worker panicked"));
+                }
+                all
+            })
+        } else {
+            contributions
+                .iter()
+                .map(|c| eval_tier0(c, reference, ref_norm, dim, min_cosine, max_l2_norm))
+                .collect()
+        };
+
+    let mut accepted: Vec<&EvoContribution> = Vec::with_capacity(contributions.len());
+    let mut clipped_refs: Vec<WeightSlice<'_>> = Vec::with_capacity(contributions.len());
     let mut rejected: Vec<RejectedContribution> = Vec::new();
 
-    for c in contributions {
-        let digest = c.canonical_digest();
-        if let Err(reason) = validate_tier0(c, reference, dim, min_cosine) {
-            rejected.push(RejectedContribution {
-                node_id: c.node_id.clone(),
-                contribution_digest: digest,
-                reason,
-            });
-            continue;
+    for (c, outcome) in contributions.iter().zip(outcomes) {
+        match outcome {
+            Ok(w) => {
+                accepted.push(c);
+                clipped_refs.push(w);
+            }
+            Err(rej) => rejected.push(rej),
         }
-
-        let norm = c.delta.l2_norm();
-        let clipped = if norm > max_l2_norm {
-            let scale = max_l2_norm / norm;
-            c.delta.weights.iter().map(|&w| w * scale).collect()
-        } else {
-            c.delta.weights.clone()
-        };
-        accepted.push(c);
-        clipped_vecs.push(clipped);
     }
 
     if accepted.is_empty() {
         return Err("no contributions passed Byzantine Tier-0 filter".into());
     }
 
+    let slices: Vec<&[f64]> = clipped_refs.iter().map(WeightSlice::as_slice).collect();
     let mut agg_weights = match method {
-        AggregationMethod::TrimmedMean => aggregate_trimmed_mean(&clipped_vecs, dim),
-        AggregationMethod::Krum => aggregate_krum(&clipped_vecs),
-        AggregationMethod::TiesRobust => aggregate_ties_robust(&clipped_vecs, dim),
+        AggregationMethod::TrimmedMean => aggregate_trimmed_mean(&slices, dim),
+        AggregationMethod::Krum => aggregate_krum(&slices),
+        AggregationMethod::TiesRobust => aggregate_ties_robust(&slices, dim),
     };
 
     if dp_sigma > 0.0 {
@@ -689,12 +1182,29 @@ pub fn aggregate_contributions(
     })
 }
 
-fn validate_tier0(
-    c: &EvoContribution,
+enum WeightSlice<'a> {
+    Borrowed(&'a [f64]),
+    Owned(Vec<f64>),
+}
+
+impl<'a> WeightSlice<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[f64] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+fn validate_and_clip_tier0<'a>(
+    c: &'a EvoContribution,
     reference: &[f64],
+    ref_norm: f64,
     dim: usize,
     min_cosine: f64,
-) -> Result<(), String> {
+    max_l2_norm: f64,
+) -> Result<WeightSlice<'a>, String> {
     if !is_valid_node_id(&c.node_id) {
         return Err("invalid node_id".into());
     }
@@ -725,8 +1235,15 @@ fn validate_tier0(
             c.delta.weights.len()
         ));
     }
-    if c.delta.has_non_finite() {
-        return Err("delta contains NaN or Inf".into());
+
+    // Single fused 8-way unrolled pass computes both `dot(weights, reference)` and `sum_sq(weights)`.
+    // If `sum_sq` is finite, every element of `weights` is mathematically guaranteed finite.
+    let (dot, sum_sq) = dot_and_sum_sq_a_serial(&c.delta.weights, reference);
+    if !sum_sq.is_finite() {
+        if c.delta.has_non_finite() {
+            return Err("delta contains NaN or Inf".into());
+        }
+        return Err("zero L2 norm delta".into());
     }
     if c.ortho_leak_ppm > MAX_ORTHO_LEAK_PPM {
         return Err(format!(
@@ -734,21 +1251,66 @@ fn validate_tier0(
             c.ortho_leak_ppm
         ));
     }
-    let norm = c.delta.l2_norm();
+    let norm = sum_sq.sqrt();
     if !norm.is_finite() || norm <= NORM_EPS {
         return Err("zero L2 norm delta".into());
     }
-    let cos = cosine_similarity_slice(&c.delta.weights, reference)
-        .ok_or_else(|| "cannot compute cosine similarity against reference".to_string())?;
-    if !cos.is_finite() || cos < min_cosine {
+    let cos = dot / (norm * ref_norm);
+    if !cos.is_finite() {
+        return Err("cannot compute cosine similarity against reference".into());
+    }
+    let cos = cos.clamp(-1.0, 1.0);
+    if cos < min_cosine {
         return Err(format!(
             "cosine similarity {cos:.4} < trust threshold {min_cosine:.4} (Byzantine/sign-flip guard)"
         ));
     }
-    Ok(())
+    if norm > max_l2_norm {
+        let scale = max_l2_norm / norm;
+        let scaled: Vec<f64> = c.delta.weights.iter().map(|&w| w * scale).collect();
+        Ok(WeightSlice::Owned(scaled))
+    } else {
+        Ok(WeightSlice::Borrowed(&c.delta.weights))
+    }
 }
 
-fn aggregate_trimmed_mean(vecs: &[Vec<f64>], dim: usize) -> Vec<f64> {
+#[inline]
+fn sort_f64_total(slice: &mut [f64]) {
+    if slice.len() <= 32 {
+        for i in 1..slice.len() {
+            let key = slice[i];
+            let mut j = i;
+            while j > 0 && slice[j - 1].total_cmp(&key) == std::cmp::Ordering::Greater {
+                slice[j] = slice[j - 1];
+                j -= 1;
+            }
+            slice[j] = key;
+        }
+    } else {
+        slice.sort_by(f64::total_cmp);
+    }
+}
+
+fn aggregate_trimmed_mean_range(vecs: &[&[f64]], out: &mut [f64], start: usize, trim: usize) {
+    let n = vecs.len();
+    let kept_end = n - trim;
+    let kept_len = (kept_end - trim) as f64;
+    let mut col = vec![0.0f64; n];
+    for (offset, slot) in out.iter_mut().enumerate() {
+        let j = start + offset;
+        for (dst, v) in col.iter_mut().zip(vecs.iter()) {
+            *dst = v[j];
+        }
+        sort_f64_total(&mut col);
+        let mut sum = 0.0f64;
+        for &val in &col[trim..kept_end] {
+            sum += val;
+        }
+        *slot = sum / kept_len;
+    }
+}
+
+fn aggregate_trimmed_mean(vecs: &[&[f64]], dim: usize) -> Vec<f64> {
     let n = vecs.len();
     let trim = if n >= 3 {
         (n / 5).max(1).min((n - 1) / 2)
@@ -756,27 +1318,80 @@ fn aggregate_trimmed_mean(vecs: &[Vec<f64>], dim: usize) -> Vec<f64> {
         0
     };
     let mut out = vec![0.0f64; dim];
-    let mut col = Vec::with_capacity(n);
-    for (j, slot) in out.iter_mut().enumerate() {
-        col.clear();
-        for v in vecs {
-            col.push(v[j]);
-        }
-        col.sort_by(f64::total_cmp);
-        let kept = &col[trim..(n - trim)];
-        let sum: f64 = kept.iter().copied().sum();
-        *slot = sum / (kept.len() as f64);
+    let workers = parallel_worker_count(dim, 8_192);
+    if workers >= 2 {
+        let chunk_size = dim.div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut chunks = out.chunks_mut(chunk_size).enumerate();
+            let first = chunks.next();
+            for (idx, chunk) in chunks {
+                let start = idx * chunk_size;
+                s.spawn(move || aggregate_trimmed_mean_range(vecs, chunk, start, trim));
+            }
+            if let Some((idx, chunk)) = first {
+                aggregate_trimmed_mean_range(vecs, chunk, idx * chunk_size, trim);
+            }
+        });
+    } else {
+        aggregate_trimmed_mean_range(vecs, &mut out, 0, trim);
     }
     out
 }
 
-fn aggregate_krum(vecs: &[Vec<f64>]) -> Vec<f64> {
+fn aggregate_krum(vecs: &[&[f64]]) -> Vec<f64> {
     let n = vecs.len();
     if n == 1 {
-        return vecs[0].clone();
+        return vecs[0].to_vec();
     }
     let f = if n >= 5 { (n - 3) / 2 } else { 0 };
     let neighbors = n.saturating_sub(f).saturating_sub(2).max(1);
+
+    // Compute upper-triangle pairwise squared-L2 distances once (d(i, j) == d(j, i) bit-identically).
+    let num_pairs = n * (n - 1) / 2;
+    let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(num_pairs);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            pairs.push((i, j));
+        }
+    }
+
+    let dim = vecs[0].len();
+    let max_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let mut pair_dists = vec![0.0f64; num_pairs];
+    if num_pairs >= 2 && dim >= 4_096 && max_threads >= 2 {
+        let workers = num_pairs.min(max_threads);
+        let chunk_size = num_pairs.div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut p_chunks = pairs.chunks(chunk_size);
+            let mut d_chunks = pair_dists.chunks_mut(chunk_size);
+            let first_p = p_chunks.next();
+            let first_d = d_chunks.next();
+            for (pc, dc) in p_chunks.zip(d_chunks) {
+                s.spawn(move || {
+                    for (&(i, j), dst) in pc.iter().zip(dc.iter_mut()) {
+                        *dst = squared_distance_serial(vecs[i], vecs[j]);
+                    }
+                });
+            }
+            if let (Some(pc), Some(dc)) = (first_p, first_d) {
+                for (&(i, j), dst) in pc.iter().zip(dc.iter_mut()) {
+                    *dst = squared_distance_serial(vecs[i], vecs[j]);
+                }
+            }
+        });
+    } else {
+        for (&(i, j), dst) in pairs.iter().zip(pair_dists.iter_mut()) {
+            *dst = squared_distance(vecs[i], vecs[j]);
+        }
+    }
+
+    let mut dist_matrix = vec![0.0f64; n * n];
+    for (&(i, j), &d) in pairs.iter().zip(pair_dists.iter()) {
+        dist_matrix[i * n + j] = d;
+        dist_matrix[j * n + i] = d;
+    }
 
     let mut best_idx = 0usize;
     let mut best_score = f64::INFINITY;
@@ -784,13 +1399,13 @@ fn aggregate_krum(vecs: &[Vec<f64>]) -> Vec<f64> {
 
     for i in 0..n {
         dists.clear();
-        for j in 0..n {
-            if i == j {
-                continue;
+        let row = &dist_matrix[i * n..(i + 1) * n];
+        for (j, &d) in row.iter().enumerate() {
+            if i != j {
+                dists.push(d);
             }
-            dists.push(squared_distance(&vecs[i], &vecs[j]));
         }
-        dists.sort_by(f64::total_cmp);
+        sort_f64_total(&mut dists);
         let score: f64 = dists.iter().take(neighbors).copied().sum();
         if score < best_score {
             best_score = score;
@@ -798,18 +1413,21 @@ fn aggregate_krum(vecs: &[Vec<f64>]) -> Vec<f64> {
         }
     }
 
-    vecs[best_idx].clone()
+    vecs[best_idx].to_vec()
 }
 
-fn aggregate_ties_robust(vecs: &[Vec<f64>], dim: usize) -> Vec<f64> {
-    let mut out = vec![0.0f64; dim];
-    let mut agreeing = Vec::with_capacity(vecs.len());
-    for (j, slot) in out.iter_mut().enumerate() {
+fn aggregate_ties_robust_range(vecs: &[&[f64]], out: &mut [f64], start: usize) {
+    let n = vecs.len();
+    let mut vals = vec![0.0f64; n];
+    let mut agreeing = Vec::with_capacity(n);
+    for (offset, slot) in out.iter_mut().enumerate() {
+        let j = start + offset;
         let mut pos_count = 0usize;
         let mut neg_count = 0usize;
         let mut sum_all = 0.0f64;
-        for v in vecs {
+        for (dst, v) in vals.iter_mut().zip(vecs.iter()) {
             let val = v[j];
+            *dst = val;
             sum_all += val;
             if val > 0.0 {
                 pos_count += 1;
@@ -833,8 +1451,7 @@ fn aggregate_ties_robust(vecs: &[Vec<f64>], dim: usize) -> Vec<f64> {
             continue;
         }
         agreeing.clear();
-        for v in vecs {
-            let val = v[j];
+        for &val in &vals {
             if val * elected_sign > 0.0 {
                 agreeing.push(val);
             }
@@ -849,10 +1466,34 @@ fn aggregate_ties_robust(vecs: &[Vec<f64>], dim: usize) -> Vec<f64> {
         } else {
             0
         };
-        agreeing.sort_by(f64::total_cmp);
+        sort_f64_total(&mut agreeing);
         let kept = &agreeing[trim..(m - trim)];
-        let agree_sum: f64 = kept.iter().copied().sum();
+        let mut agree_sum = 0.0f64;
+        for &val in kept {
+            agree_sum += val;
+        }
         *slot = agree_sum / (kept.len() as f64);
+    }
+}
+
+fn aggregate_ties_robust(vecs: &[&[f64]], dim: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; dim];
+    let workers = parallel_worker_count(dim, 8_192);
+    if workers >= 2 {
+        let chunk_size = dim.div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut chunks = out.chunks_mut(chunk_size).enumerate();
+            let first = chunks.next();
+            for (idx, chunk) in chunks {
+                let start = idx * chunk_size;
+                s.spawn(move || aggregate_ties_robust_range(vecs, chunk, start));
+            }
+            if let Some((idx, chunk)) = first {
+                aggregate_ties_robust_range(vecs, chunk, idx * chunk_size);
+            }
+        });
+    } else {
+        aggregate_ties_robust_range(vecs, &mut out, 0);
     }
     out
 }
@@ -900,42 +1541,439 @@ impl SplitMix64 {
     }
 }
 
+#[inline]
+fn parallel_worker_count(work_items: usize, min_per_worker: usize) -> usize {
+    let max_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    if max_threads <= 1 || work_items < min_per_worker.saturating_mul(2) {
+        return 1;
+    }
+    (work_items / min_per_worker.max(1))
+        .min(max_threads)
+        .max(1)
+}
+
+#[inline]
+fn dot_product_serial(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let a = &a[..n];
+    let b = &b[..n];
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut s4, mut s5, mut s6, mut s7) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (chunks_a, rem_a) = a.as_chunks::<8>();
+    let (chunks_b, rem_b) = b.as_chunks::<8>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
+        s0 += ca[0] * cb[0];
+        s1 += ca[1] * cb[1];
+        s2 += ca[2] * cb[2];
+        s3 += ca[3] * cb[3];
+        s4 += ca[4] * cb[4];
+        s5 += ca[5] * cb[5];
+        s6 += ca[6] * cb[6];
+        s7 += ca[7] * cb[7];
+    }
+    for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
+        s0 += x * y;
+    }
+    ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+}
+
+#[allow(dead_code)]
 fn dot_product(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+    let n = a.len().min(b.len());
+    let workers = parallel_worker_count(n, PARALLEL_ELEM_THRESHOLD / 2);
+    if n >= PARALLEL_ELEM_THRESHOLD && workers >= 2 {
+        let a = &a[..n];
+        let b = &b[..n];
+        let chunk_size = n.div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut ca = a.chunks(chunk_size);
+            let mut cb = b.chunks(chunk_size);
+            let first = ca.next().zip(cb.next());
+            let mut handles = Vec::new();
+            for (xa, xb) in ca.zip(cb) {
+                handles.push(s.spawn(move || dot_product_serial(xa, xb)));
+            }
+            let mut total = first.map_or(0.0, |(xa, xb)| dot_product_serial(xa, xb));
+            for h in handles {
+                total += h.join().expect("dot_product worker panicked");
+            }
+            total
+        })
+    } else {
+        dot_product_serial(a, b)
+    }
+}
+
+#[inline]
+fn sum_sq_serial(v: &[f64]) -> f64 {
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut s4, mut s5, mut s6, mut s7) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (chunks, rem) = v.as_chunks::<8>();
+    for c in chunks {
+        s0 += c[0] * c[0];
+        s1 += c[1] * c[1];
+        s2 += c[2] * c[2];
+        s3 += c[3] * c[3];
+        s4 += c[4] * c[4];
+        s5 += c[5] * c[5];
+        s6 += c[6] * c[6];
+        s7 += c[7] * c[7];
+    }
+    for &x in rem {
+        s0 += x * x;
+    }
+    ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+}
+
+fn sum_sq_slice(v: &[f64]) -> f64 {
+    let n = v.len();
+    let workers = parallel_worker_count(n, PARALLEL_ELEM_THRESHOLD / 2);
+    if n >= PARALLEL_ELEM_THRESHOLD && workers >= 2 {
+        let chunk_size = n.div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut chunks = v.chunks(chunk_size);
+            let first = chunks.next();
+            let mut handles = Vec::new();
+            for c in chunks {
+                handles.push(s.spawn(move || sum_sq_serial(c)));
+            }
+            let mut total = first.map_or(0.0, sum_sq_serial);
+            for h in handles {
+                total += h.join().expect("sum_sq_slice worker panicked");
+            }
+            total
+        })
+    } else {
+        sum_sq_serial(v)
+    }
 }
 
 fn l2_norm_slice(v: &[f64]) -> f64 {
-    v.iter().map(|&x| x * x).sum::<f64>().sqrt()
+    sum_sq_slice(v).sqrt()
+}
+
+#[inline]
+fn dot_and_sum_sq_a_serial(a: &[f64], b: &[f64]) -> (f64, f64) {
+    let n = a.len().min(b.len());
+    let a = &a[..n];
+    let b = &b[..n];
+    let (mut d0, mut d1, mut d2, mut d3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut d4, mut d5, mut d6, mut d7) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut n0, mut n1, mut n2, mut n3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut n4, mut n5, mut n6, mut n7) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (chunks_a, rem_a) = a.as_chunks::<8>();
+    let (chunks_b, rem_b) = b.as_chunks::<8>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
+        let (a0, a1, a2, a3) = (ca[0], ca[1], ca[2], ca[3]);
+        let (a4, a5, a6, a7) = (ca[4], ca[5], ca[6], ca[7]);
+        d0 += a0 * cb[0];
+        d1 += a1 * cb[1];
+        d2 += a2 * cb[2];
+        d3 += a3 * cb[3];
+        d4 += a4 * cb[4];
+        d5 += a5 * cb[5];
+        d6 += a6 * cb[6];
+        d7 += a7 * cb[7];
+        n0 += a0 * a0;
+        n1 += a1 * a1;
+        n2 += a2 * a2;
+        n3 += a3 * a3;
+        n4 += a4 * a4;
+        n5 += a5 * a5;
+        n6 += a6 * a6;
+        n7 += a7 * a7;
+    }
+    for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
+        d0 += x * y;
+        n0 += x * x;
+    }
+    let dot = ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7));
+    let norm_sq = ((n0 + n1) + (n2 + n3)) + ((n4 + n5) + (n6 + n7));
+    (dot, norm_sq)
+}
+
+#[inline]
+fn dot_and_norms_serial(a: &[f64], b: &[f64]) -> (f64, f64, f64) {
+    let n = a.len().min(b.len());
+    let a = &a[..n];
+    let b = &b[..n];
+    let (mut d0, mut d1, mut d2, mut d3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut b0, mut b1, mut b2, mut b3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (chunks_a, rem_a) = a.as_chunks::<4>();
+    let (chunks_b, rem_b) = b.as_chunks::<4>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
+        let (x0, x1, x2, x3) = (ca[0], ca[1], ca[2], ca[3]);
+        let (y0, y1, y2, y3) = (cb[0], cb[1], cb[2], cb[3]);
+        d0 += x0 * y0;
+        d1 += x1 * y1;
+        d2 += x2 * y2;
+        d3 += x3 * y3;
+        a0 += x0 * x0;
+        a1 += x1 * x1;
+        a2 += x2 * x2;
+        a3 += x3 * x3;
+        b0 += y0 * y0;
+        b1 += y1 * y1;
+        b2 += y2 * y2;
+        b3 += y3 * y3;
+    }
+    for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
+        d0 += x * y;
+        a0 += x * x;
+        b0 += y * y;
+    }
+    (
+        (d0 + d1) + (d2 + d3),
+        (a0 + a1) + (a2 + a3),
+        (b0 + b1) + (b2 + b3),
+    )
+}
+
+#[inline]
+fn axpy_sub_serial(dst: &mut [f64], coeff: f64, u: &[f64]) {
+    let n = dst.len().min(u.len());
+    let dst = &mut dst[..n];
+    let u = &u[..n];
+    let (chunks_d, rem_d) = dst.as_chunks_mut::<8>();
+    let (chunks_u, rem_u) = u.as_chunks::<8>();
+    for (cd, cu) in chunks_d.iter_mut().zip(chunks_u.iter()) {
+        cd[0] -= coeff * cu[0];
+        cd[1] -= coeff * cu[1];
+        cd[2] -= coeff * cu[2];
+        cd[3] -= coeff * cu[3];
+        cd[4] -= coeff * cu[4];
+        cd[5] -= coeff * cu[5];
+        cd[6] -= coeff * cu[6];
+        cd[7] -= coeff * cu[7];
+    }
+    for (di, &ui) in rem_d.iter_mut().zip(rem_u.iter()) {
+        *di -= coeff * ui;
+    }
+}
+
+#[inline]
+fn axpy_sub_and_dot_serial(dst: &mut [f64], coeff: f64, u: &[f64], next_u: &[f64]) -> f64 {
+    let n = dst.len().min(u.len()).min(next_u.len());
+    let dst = &mut dst[..n];
+    let u = &u[..n];
+    let next_u = &next_u[..n];
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut s4, mut s5, mut s6, mut s7) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (chunks_d, rem_d) = dst.as_chunks_mut::<8>();
+    let (chunks_u, rem_u) = u.as_chunks::<8>();
+    let (chunks_n, rem_n) = next_u.as_chunks::<8>();
+    for ((cd, cu), cn) in chunks_d
+        .iter_mut()
+        .zip(chunks_u.iter())
+        .zip(chunks_n.iter())
+    {
+        let v0 = cd[0] - coeff * cu[0];
+        let v1 = cd[1] - coeff * cu[1];
+        let v2 = cd[2] - coeff * cu[2];
+        let v3 = cd[3] - coeff * cu[3];
+        let v4 = cd[4] - coeff * cu[4];
+        let v5 = cd[5] - coeff * cu[5];
+        let v6 = cd[6] - coeff * cu[6];
+        let v7 = cd[7] - coeff * cu[7];
+        cd[0] = v0;
+        cd[1] = v1;
+        cd[2] = v2;
+        cd[3] = v3;
+        cd[4] = v4;
+        cd[5] = v5;
+        cd[6] = v6;
+        cd[7] = v7;
+        s0 += v0 * cn[0];
+        s1 += v1 * cn[1];
+        s2 += v2 * cn[2];
+        s3 += v3 * cn[3];
+        s4 += v4 * cn[4];
+        s5 += v5 * cn[5];
+        s6 += v6 * cn[6];
+        s7 += v7 * cn[7];
+    }
+    for ((di, &ui), &ni) in rem_d.iter_mut().zip(rem_u.iter()).zip(rem_n.iter()) {
+        let v = *di - coeff * ui;
+        *di = v;
+        s0 += v * ni;
+    }
+    ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+}
+
+#[inline]
+fn axpy_sub_and_sum_sq_serial(dst: &mut [f64], coeff: f64, u: &[f64]) -> f64 {
+    let n = dst.len().min(u.len());
+    let dst = &mut dst[..n];
+    let u = &u[..n];
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut s4, mut s5, mut s6, mut s7) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (chunks_d, rem_d) = dst.as_chunks_mut::<8>();
+    let (chunks_u, rem_u) = u.as_chunks::<8>();
+    for (cd, cu) in chunks_d.iter_mut().zip(chunks_u.iter()) {
+        let v0 = cd[0] - coeff * cu[0];
+        let v1 = cd[1] - coeff * cu[1];
+        let v2 = cd[2] - coeff * cu[2];
+        let v3 = cd[3] - coeff * cu[3];
+        let v4 = cd[4] - coeff * cu[4];
+        let v5 = cd[5] - coeff * cu[5];
+        let v6 = cd[6] - coeff * cu[6];
+        let v7 = cd[7] - coeff * cu[7];
+        cd[0] = v0;
+        cd[1] = v1;
+        cd[2] = v2;
+        cd[3] = v3;
+        cd[4] = v4;
+        cd[5] = v5;
+        cd[6] = v6;
+        cd[7] = v7;
+        s0 += v0 * v0;
+        s1 += v1 * v1;
+        s2 += v2 * v2;
+        s3 += v3 * v3;
+        s4 += v4 * v4;
+        s5 += v5 * v5;
+        s6 += v6 * v6;
+        s7 += v7 * v7;
+    }
+    for (di, &ui) in rem_d.iter_mut().zip(rem_u.iter()) {
+        let v = *di - coeff * ui;
+        *di = v;
+        s0 += v * v;
+    }
+    ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+}
+
+#[inline]
+fn scale_in_place_serial(dst: &mut [f64], factor: f64) {
+    let (chunks, rem) = dst.as_chunks_mut::<8>();
+    for c in chunks {
+        c[0] *= factor;
+        c[1] *= factor;
+        c[2] *= factor;
+        c[3] *= factor;
+        c[4] *= factor;
+        c[5] *= factor;
+        c[6] *= factor;
+        c[7] *= factor;
+    }
+    for x in rem {
+        *x *= factor;
+    }
+}
+
+#[inline]
+fn squared_distance_serial(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let a = &a[..n];
+    let b = &b[..n];
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut s4, mut s5, mut s6, mut s7) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (chunks_a, rem_a) = a.as_chunks::<8>();
+    let (chunks_b, rem_b) = b.as_chunks::<8>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
+        let d0 = ca[0] - cb[0];
+        let d1 = ca[1] - cb[1];
+        let d2 = ca[2] - cb[2];
+        let d3 = ca[3] - cb[3];
+        let d4 = ca[4] - cb[4];
+        let d5 = ca[5] - cb[5];
+        let d6 = ca[6] - cb[6];
+        let d7 = ca[7] - cb[7];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+        s4 += d4 * d4;
+        s5 += d5 * d5;
+        s6 += d6 * d6;
+        s7 += d7 * d7;
+    }
+    for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
+        let d = x - y;
+        s0 += d * d;
+    }
+    ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
 }
 
 fn squared_distance(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| {
-            let d = x - y;
-            d * d
+    let n = a.len().min(b.len());
+    let workers = parallel_worker_count(n, PARALLEL_ELEM_THRESHOLD / 2);
+    if n >= PARALLEL_ELEM_THRESHOLD && workers >= 2 {
+        let a = &a[..n];
+        let b = &b[..n];
+        let chunk_size = n.div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut ca = a.chunks(chunk_size);
+            let mut cb = b.chunks(chunk_size);
+            let first = ca.next().zip(cb.next());
+            let mut handles = Vec::new();
+            for (xa, xb) in ca.zip(cb) {
+                handles.push(s.spawn(move || squared_distance_serial(xa, xb)));
+            }
+            let mut total = first.map_or(0.0, |(xa, xb)| squared_distance_serial(xa, xb));
+            for h in handles {
+                total += h.join().expect("squared_distance worker panicked");
+            }
+            total
         })
-        .sum()
+    } else {
+        squared_distance_serial(a, b)
+    }
 }
 
 fn cosine_similarity_slice(a: &[f64], b: &[f64]) -> Option<f64> {
     if a.is_empty() || a.len() != b.len() {
         return None;
     }
-    let na = l2_norm_slice(a);
-    let nb = l2_norm_slice(b);
+    let n = a.len();
+    let workers = parallel_worker_count(n, PARALLEL_ELEM_THRESHOLD / 2);
+    let (dot, sa, sb) = if n >= PARALLEL_ELEM_THRESHOLD && workers >= 2 {
+        let chunk_size = n.div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut ca = a.chunks(chunk_size);
+            let mut cb = b.chunks(chunk_size);
+            let first = ca.next().zip(cb.next());
+            let mut handles = Vec::new();
+            for (xa, xb) in ca.zip(cb) {
+                handles.push(s.spawn(move || dot_and_norms_serial(xa, xb)));
+            }
+            let (mut td, mut ta, mut tb) =
+                first.map_or((0.0, 0.0, 0.0), |(xa, xb)| dot_and_norms_serial(xa, xb));
+            for h in handles {
+                let (d, na, nb) = h.join().expect("cosine_similarity worker panicked");
+                td += d;
+                ta += na;
+                tb += nb;
+            }
+            (td, ta, tb)
+        })
+    } else {
+        dot_and_norms_serial(a, b)
+    };
+    let na = sa.sqrt();
+    let nb = sb.sqrt();
     if !na.is_finite() || !nb.is_finite() || na <= NORM_EPS || nb <= NORM_EPS {
         return None;
     }
-    let cos = dot_product(a, b) / (na * nb);
+    let cos = dot / (na * nb);
     if !cos.is_finite() {
         return None;
     }
     Some(cos.clamp(-1.0, 1.0))
 }
 
-fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
-    hasher.update((bytes.len() as u32).to_be_bytes());
+#[inline]
+fn digest_to_array(d: ring::digest::Digest) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+fn update_len_prefixed(hasher: &mut Sha256Context, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u32).to_be_bytes());
     hasher.update(bytes);
 }
 
@@ -1016,7 +2054,8 @@ mod tests {
 
         // Dependent vector lying fully in span(basis) projects cleanly to zero with 0 leak.
         let scaled_global: Vec<f64> = global.iter().map(|&x| x * 3.5).collect();
-        let (proj_zero, leak_zero) = project_orthogonal(&scaled_global, &[global.clone()]).unwrap();
+        let (proj_zero, leak_zero) =
+            project_orthogonal(&scaled_global, std::slice::from_ref(&global)).unwrap();
         assert!(proj_zero.iter().all(|&x| x == 0.0));
         assert_eq!(leak_zero, 0.0);
 
@@ -1157,7 +2196,7 @@ mod tests {
 
         let clipped = aggregate_contributions(
             &reference,
-            &[huge.clone()],
+            std::slice::from_ref(&huge),
             AggregationMethod::TrimmedMean,
             2.5,
             DEFAULT_MIN_COSINE_TRUST_BPS,
@@ -1171,7 +2210,7 @@ mod tests {
         // Deterministic seeded Box-Muller Gaussian DP noise: identical seed -> identical delta & digest.
         let dp1 = aggregate_contributions(
             &reference,
-            &[huge.clone()],
+            std::slice::from_ref(&huge),
             AggregationMethod::TrimmedMean,
             2.5,
             DEFAULT_MIN_COSINE_TRUST_BPS,
@@ -1181,7 +2220,7 @@ mod tests {
         .unwrap();
         let dp2 = aggregate_contributions(
             &reference,
-            &[huge.clone()],
+            std::slice::from_ref(&huge),
             AggregationMethod::TrimmedMean,
             2.5,
             DEFAULT_MIN_COSINE_TRUST_BPS,
@@ -1352,5 +2391,204 @@ mod tests {
             &[0x44; 32],
         );
         assert_ne!(digest_mutated, digest_pos);
+    }
+
+    #[test]
+    fn batched_sha256_and_parallel_kernels_preserve_exact_parity() {
+        // 1. Byte-exact SubspaceDelta::sha256() parity across chunk boundary sizes (512 f64s = 4096 B).
+        let reference_sha256 = |d: &SubspaceDelta| -> [u8; 32] {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(EVO_DELTA_DOMAIN);
+            h.update((d.tensor_count as u64).to_be_bytes());
+            h.update(d.expert_diff_count.to_be_bytes());
+            h.update((d.weights.len() as u64).to_be_bytes());
+            for &w in &d.weights {
+                let bits = if w == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    w.to_bits()
+                };
+                h.update(bits.to_be_bytes());
+            }
+            h.finalize().into()
+        };
+
+        for &len in &[0usize, 1, 7, 8, 511, 512, 513, 1024, 2049] {
+            let mut rng = SplitMix64::new(0x5A17_0000 + len as u64);
+            let mut w: Vec<f64> = (0..len)
+                .map(|i| match i % 11 {
+                    0 => -0.0,
+                    1 => 0.0,
+                    2 => f64::MIN_POSITIVE / 2.0, // subnormal
+                    _ => rng.next_open_unit_f64() * 2.0 - 1.0,
+                })
+                .collect();
+            if len >= 5 {
+                w[3] = f64::NAN;
+                w[4] = f64::NEG_INFINITY;
+            }
+            let delta = SubspaceDelta::new(EVO_SUBSPACE_TENSOR_COUNT, 0, w);
+            assert_eq!(
+                delta.sha256(),
+                reference_sha256(&delta),
+                "SubspaceDelta::sha256 mismatch at len={len}"
+            );
+        }
+
+        // 2. Parallel project_orthogonal (dim >= PARALLEL_ELEM_THRESHOLD) matches serial & fails closed.
+        let dim = PARALLEL_ELEM_THRESHOLD + 137;
+        let mut rng = SplitMix64::new(0x00BE_EF42);
+        let mk_v = |r: &mut SplitMix64| -> Vec<f64> {
+            (0..dim).map(|_| r.next_open_unit_f64() * 2.0 - 1.0).collect()
+        };
+        let d = mk_v(&mut rng);
+        let b0 = mk_v(&mut rng);
+        let b1 = mk_v(&mut rng);
+        let basis = vec![b0, b1];
+        let (p_par, leak_par) = project_orthogonal(&d, &basis).expect("parallel ortho must pass");
+        let (p_ser, leak_ser) =
+            project_orthogonal_serial(&d, &basis).expect("serial ortho must pass");
+        assert!(leak_par < MAX_ORTHO_LEAK, "leak_par={leak_par:e}");
+        assert!(leak_ser < MAX_ORTHO_LEAK, "leak_ser={leak_ser:e}");
+        let max_diff = p_par
+            .iter()
+            .zip(p_ser.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_diff < 1e-12, "parallel vs serial max_diff={max_diff:e}");
+
+        // Parallel NaN fail-closed check.
+        let mut d_nan = d.clone();
+        d_nan[dim - 3] = f64::NAN;
+        assert!(project_orthogonal(&d_nan, &basis)
+            .unwrap_err()
+            .contains("NaN"));
+
+        // Parallel linearly dependent vector projects to exact zeros.
+        let dep: Vec<f64> = basis[0]
+            .iter()
+            .zip(basis[1].iter())
+            .map(|(&x, &y)| 2.0 * x - 3.5 * y)
+            .collect();
+        let (p_zero, leak_zero) = project_orthogonal(&dep, &basis).expect("dep must project to 0");
+        assert_eq!(leak_zero, 0.0);
+        assert!(p_zero.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_evo_mining_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn gen_vec(len: usize, seed: u64) -> Vec<f64> {
+            let mut rng = SplitMix64::new(seed);
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                // Values in (-1.0, 1.0)
+                v.push(rng.next_open_unit_f64() * 2.0 - 1.0);
+            }
+            v
+        }
+
+        // 1. SubspaceDelta::sha256 — 1,048,576 FP64 elements (8 MiB), avg over 20 iters
+        let sha_dim = 1_048_576usize;
+        let sha_delta = SubspaceDelta::new(EVO_SUBSPACE_TENSOR_COUNT, 0, gen_vec(sha_dim, 0xA11CE));
+        let ref_digest = sha_delta.sha256(); // warmup
+        let sha_iters = 20usize;
+        let t0 = Instant::now();
+        for _ in 0..sha_iters {
+            let d = black_box(&sha_delta).sha256();
+            black_box(d);
+        }
+        let sha_avg_ms = t0.elapsed().as_secs_f64() * 1_000.0 / (sha_iters as f64);
+        let sha_bytes = (sha_dim * 8) as f64;
+        let sha_mb_s = (sha_bytes / 1_000_000.0) / (sha_avg_ms / 1_000.0);
+        let sha_mib_s = (sha_bytes / (1024.0 * 1024.0)) / (sha_avg_ms / 1_000.0);
+        println!(
+            "BENCH evo_mining::SubspaceDelta::sha256 dim={sha_dim} (8 MiB) iters={sha_iters}: avg={sha_avg_ms:.3} ms ({sha_mb_s:.1} MB/s, {sha_mib_s:.1} MiB/s) digest={}",
+            hex::encode(ref_digest)
+        );
+
+        // 2. project_orthogonal — 1,048,576 FP64 elements against 2 basis vectors, avg over 10 iters
+        let ortho_dim = 1_048_576usize;
+        let ortho_delta = gen_vec(ortho_dim, 0xB0B01);
+        let basis = vec![gen_vec(ortho_dim, 0xB0B02), gen_vec(ortho_dim, 0xB0B03)];
+        let (warm_proj, warm_leak) =
+            project_orthogonal(&ortho_delta, &basis).expect("warmup project_orthogonal");
+        assert!(warm_leak < MAX_ORTHO_LEAK);
+        let ortho_iters = 10usize;
+        let t0 = Instant::now();
+        for _ in 0..ortho_iters {
+            let out = project_orthogonal(black_box(&ortho_delta), black_box(&basis))
+                .expect("bench project_orthogonal");
+            black_box(out);
+        }
+        let ortho_avg_ms = t0.elapsed().as_secs_f64() * 1_000.0 / (ortho_iters as f64);
+        let ortho_melems_s = (ortho_dim as f64 / 1_000_000.0) / (ortho_avg_ms / 1_000.0);
+        println!(
+            "BENCH evo_mining::project_orthogonal dim={ortho_dim} basis=2 iters={ortho_iters}: avg={ortho_avg_ms:.3} ms ({ortho_melems_s:.2} M elem/s) leak={warm_leak:.3e} norm={:.6}",
+            l2_norm_slice(&warm_proj)
+        );
+
+        // 3. aggregate_contributions — 8 contributors x 262,144 FP64 elements, avg over 5 iters
+        let agg_dim = 262_144usize;
+        let reference = gen_vec(agg_dim, 0xC0FFE);
+        let wallets = [WALLET_A, WALLET_B, WALLET_C, WALLET_D, WALLET_E];
+        let mut contributions = Vec::with_capacity(8);
+        for idx in 0..8usize {
+            let noise = gen_vec(agg_dim, 0xD000 + idx as u64);
+            let scale = 0.005 * (1.0 + 0.05 * idx as f64);
+            let weights: Vec<f64> = reference
+                .iter()
+                .zip(noise.iter())
+                .map(|(&r, &n)| (r + 0.25 * n) * scale)
+                .collect();
+            let node_id = format!("bench-miner-{idx:02}");
+            contributions.push(mk_contrib(&node_id, wallets[idx % wallets.len()], weights, 0, 2));
+        }
+
+        let agg_iters = 5usize;
+        for method in [
+            AggregationMethod::TrimmedMean,
+            AggregationMethod::TiesRobust,
+            AggregationMethod::Krum,
+        ] {
+            let warm = aggregate_contributions(
+                &reference,
+                &contributions,
+                method,
+                DEFAULT_MAX_L2_NORM,
+                DEFAULT_MIN_COSINE_TRUST_BPS,
+                0.0,
+                0,
+            )
+            .expect("warmup aggregate_contributions");
+            assert_eq!(warm.accepted_node_ids.len(), 8);
+
+            let t0 = Instant::now();
+            for _ in 0..agg_iters {
+                let res = aggregate_contributions(
+                    black_box(&reference),
+                    black_box(&contributions),
+                    method,
+                    DEFAULT_MAX_L2_NORM,
+                    DEFAULT_MIN_COSINE_TRUST_BPS,
+                    0.0,
+                    0,
+                )
+                .expect("bench aggregate_contributions");
+                black_box(res);
+            }
+            let avg_ms = t0.elapsed().as_secs_f64() * 1_000.0 / (agg_iters as f64);
+            let total_elems = (8 * agg_dim) as f64;
+            let melems_s = (total_elems / 1_000_000.0) / (avg_ms / 1_000.0);
+            println!(
+                "BENCH evo_mining::aggregate_contributions method={method:?} n=8 dim={agg_dim} iters={agg_iters}: avg={avg_ms:.3} ms ({melems_s:.2} M elem/s) norm={:.6} digest={}",
+                warm.aggregated_delta.l2_norm(),
+                &hex::encode(warm.aggregated_delta_sha256)[..16]
+            );
+        }
     }
 }
