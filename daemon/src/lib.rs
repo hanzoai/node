@@ -19,6 +19,7 @@ mod computer;
 mod daemon;
 mod dev;
 mod dev_native;
+pub mod disagg_router;
 mod engine;
 mod engine_spec;
 mod events;
@@ -210,7 +211,8 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     sync::SyncCore::new(mesh_fabric.clone(), ledger.clone(), engine.clone());
                 sync_core.attach_ha(ha_sub.clone());
                 let apps_sub = Arc::new(app_services::AppServices::new());
-                let si_at_home = Arc::new(si_at_home_api::SiAtHomeService::open_default(data.clone()));
+                let si_at_home =
+                    Arc::new(si_at_home_api::SiAtHomeService::open_default(data.clone()));
                 let subs: Vec<Arc<dyn table::Subsystem>> = vec![
                     Arc::new(routes::Platform {
                         table: table_cell.clone(),
@@ -275,7 +277,11 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
                     Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
                     si_at_home.clone(),
-                    Arc::new(chain::Chain { steward, ledger, embedded: None }),
+                    Arc::new(chain::Chain {
+                        steward,
+                        ledger,
+                        embedded: None,
+                    }),
                 ];
                 let table = Arc::new(table::Table::new(subs));
                 if let Err(violations) = table.validate_canonical_prefixes() {
@@ -404,6 +410,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
         "port": port,
         "dataDir": data_dir,
         "sole_desktop_backend": true,
+        "disagg_routing": disagg_router::disagg_routing_summary(),
         "capabilities": {
             "dev": dev_native::HARNESS_NAME,
             "coding": dev_native::HARNESS_NAME,
@@ -558,7 +565,11 @@ mod route_conformance_tests {
             Arc::new(si_at_home_api::SiAtHomeService::open_default(
                 tmp.path().to_path_buf(),
             )),
-            Arc::new(chain::Chain { steward, ledger, embedded: None }),
+            Arc::new(chain::Chain {
+                steward,
+                ledger,
+                embedded: None,
+            }),
         ];
 
         let table = table::Table::new(subs);

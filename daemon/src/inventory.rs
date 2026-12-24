@@ -204,11 +204,11 @@ pub fn parse_kubepod_from_cgroup(cgroup_text: &str) -> Option<(String, String, S
                     pod_uid = Some(raw_uid.replace('_', "-"));
                 }
             }
-            if seg.starts_with("cri-containerd-") || seg.starts_with("docker-") || seg.starts_with("crio-") {
-                container_id = seg
-                    .strip_suffix(".scope")
-                    .unwrap_or(seg)
-                    .to_string();
+            if seg.starts_with("cri-containerd-")
+                || seg.starts_with("docker-")
+                || seg.starts_with("crio-")
+            {
+                container_id = seg.strip_suffix(".scope").unwrap_or(seg).to_string();
             }
         }
         if let Some(uid) = pod_uid {
@@ -285,8 +285,14 @@ pub fn parse_kubeconfig_yaml(path: &Path, yaml_str: &str) -> Option<KubeconfigSu
             let name = ctx.get("name").and_then(|v| v.as_str());
             if current_context.is_none() || name == current_context.as_deref() {
                 if let Some(inner) = ctx.get("context") {
-                    cluster_name = inner.get("cluster").and_then(|v| v.as_str()).map(str::to_string);
-                    user_name = inner.get("user").and_then(|v| v.as_str()).map(str::to_string);
+                    cluster_name = inner
+                        .get("cluster")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    user_name = inner
+                        .get("user")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
                 }
                 break;
             }
@@ -372,9 +378,13 @@ fn unit_file_exists(unit_dirs: &[PathBuf], unit: &str) -> bool {
     unit_dirs.iter().any(|dir| dir.join(unit).is_file())
 }
 
-async fn probe_http_health(endpoint: &str, health_path: &str) -> (bool, bool, Option<u16>, Option<u64>) {
+async fn probe_http_health(
+    endpoint: &str,
+    health_path: &str,
+) -> (bool, bool, Option<u16>, Option<u64>) {
     let started = Instant::now();
-    let Ok(Ok(mut stream)) = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(endpoint)).await
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(endpoint)).await
     else {
         return (false, false, None, None);
     };
@@ -387,7 +397,12 @@ async fn probe_http_health(endpoint: &str, health_path: &str) -> (bool, bool, Op
         .and_then(Result::ok)
         .is_none()
     {
-        return (true, false, None, Some(started.elapsed().as_millis() as u64));
+        return (
+            true,
+            false,
+            None,
+            Some(started.elapsed().as_millis() as u64),
+        );
     }
     let mut buf = [0u8; 256];
     let n = tokio::time::timeout(PROBE_TIMEOUT, stream.read(&mut buf))
@@ -520,7 +535,11 @@ pub async fn collect_inventory(
     for (svc, handle) in cfg.native_services.iter().zip(probe_handles) {
         let (reachable, healthy, http_status, latency_ms) =
             handle.await.unwrap_or((false, false, None, None));
-        let pids = cgroups.unit_pids.get(&svc.unit).cloned().unwrap_or_default();
+        let pids = cgroups
+            .unit_pids
+            .get(&svc.unit)
+            .cloned()
+            .unwrap_or_default();
         let installed = unit_file_exists(&cfg.systemd_unit_dirs, &svc.unit);
         let systemd_state = if !pids.is_empty() {
             "active"
@@ -620,6 +639,7 @@ pub async fn collect_inventory(
         "native_services": native_reports,
         "kubernetes": k8s_report,
         "ha": ha_status,
+        "disagg_routing": crate::disagg_router::disagg_routing_summary(),
         "summary": {
             "native_services_total": native_reports.len(),
             "native_services_healthy": native_healthy,
@@ -705,7 +725,10 @@ users:
         let summary = parse_kubeconfig_yaml(Path::new("/tmp/hanzo.yaml"), yaml).unwrap();
         assert_eq!(summary.current_context.as_deref(), Some("hanzo-prod"));
         assert_eq!(summary.cluster_name.as_deref(), Some("hanzo-prod"));
-        assert_eq!(summary.api_server.as_deref(), Some("https://127.0.0.1:6443"));
+        assert_eq!(
+            summary.api_server.as_deref(),
+            Some("https://127.0.0.1:6443")
+        );
         assert_eq!(summary.auth_mode, "client-cert");
         assert_eq!(
             url_to_host_port("https://127.0.0.1:6443").as_deref(),
@@ -743,7 +766,11 @@ users:
         )
         .unwrap();
         std::fs::create_dir_all(proc_dir.join("202")).unwrap();
-        std::fs::write(proc_dir.join("202/cgroup"), "0::/system.slice/k3s.service\n").unwrap();
+        std::fs::write(
+            proc_dir.join("202/cgroup"),
+            "0::/system.slice/k3s.service\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(proc_dir.join("303")).unwrap();
         std::fs::write(
             proc_dir.join("303/cgroup"),

@@ -33,7 +33,7 @@ impl TasksWorker {
             "heartbeats": self.metrics.heartbeats.load(Ordering::Relaxed),
             "sse_events": self.metrics.sse_events.load(Ordering::Relaxed),
         });
-        json!({
+        let mut out = json!({
             "ok": true,
             "enabled": cfg.enabled,
             "linked": st.linked,
@@ -75,7 +75,10 @@ impl TasksWorker {
             "last_heartbeat": st.last_heartbeat,
             "last_error": st.last_error,
             "metrics": metrics,
-        })
+        });
+        out["nic_link_gbps"] = json!(crate::disagg_router::detect_host_nic_link_gbps());
+        out["disagg_routing"] = crate::disagg_router::disagg_routing_summary();
+        out
     }
 
     pub fn summary_json(&self) -> Value {
@@ -93,6 +96,7 @@ impl TasksWorker {
             "capabilities": self.capabilities(),
             "active_model": self.engine.active_model_id(),
             "gpu_lease": self.gpu_lease.snapshot_json(),
+            "disagg_routing": crate::disagg_router::disagg_routing_summary(),
         })
     }
 
@@ -264,6 +268,7 @@ impl TasksWorker {
             "version": format!("hanzod/{}", env!("CARGO_PKG_VERSION")),
             "jobQueue": JOBS_NS,
             "gpus": gpus,
+            "nicLinkGbps": crate::disagg_router::detect_host_nic_link_gbps(),
             "capabilities": self.capabilities(),
         });
         if !self.hw.cuda.is_empty() {
