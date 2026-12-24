@@ -933,7 +933,35 @@ impl KeeperAdapter {
             verified_seq_parents: Mutex::new(HashSet::new()),
         });
 
-        adapter.ensure_root_initialized().await?;
+        let mut root_err = None;
+        for attempt in 0..5 {
+            match adapter.ensure_root_initialized().await {
+                Ok(()) => {
+                    root_err = None;
+                    break;
+                }
+                Err(e) => {
+                    root_err = Some(e);
+                    if attempt < 4 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+        }
+        if let Some(e) = root_err {
+            eprintln!(
+                "hanzod ha keeper: deferring root znode init after transient boot error (keeping :2379/:9182 live): {e}"
+            );
+            let adapter_bg = Arc::clone(&adapter);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if adapter_bg.ensure_root_initialized().await.is_ok() {
+                        break;
+                    }
+                }
+            });
+        }
 
         let start_from = adapter.backend.current_revision().await?.saturating_add(1);
         let mut wr = adapter.backend.watch(start_from).await;

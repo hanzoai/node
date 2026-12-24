@@ -333,10 +333,19 @@ impl Default for SystemVmConfig {
 }
 
 impl SystemVmConfig {
-    /// Load configuration with out-of-the-box host defaults; only `HANZO_K3S_VM=1` is needed.
+    /// Load configuration with out-of-the-box host defaults; only `HANZO_K3S_VM=1`
+    /// (or any `HANZO_K3S_VM_*` override such as `HANZO_K3S_VM_MEMORY_MB`) is needed,
+    /// unless explicitly disabled with `HANZO_K3S_VM=0`.
     pub fn from_env() -> Self {
+        let explicit_disable = std::env::var("HANZO_K3S_VM")
+            .or_else(|_| std::env::var("HANZO_K3S_VM_ENABLED"))
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"));
+        let has_sizing_override = ["HANZO_K3S_VM_MEMORY_MB", "HANZO_K3S_VM_CPUS", "HANZO_K3S_VM_NAME"]
+            .iter()
+            .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
         let mut cfg = Self::from_lookup(|k| std::env::var(k).ok());
-        if cfg.enabled || cfg.has_explicit_config() {
+        if !explicit_disable && (cfg.enabled || cfg.has_explicit_config() || has_sizing_override) {
             stdio::apply_host_defaults(&mut cfg);
         }
         cfg
