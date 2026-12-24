@@ -461,6 +461,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
     let cfg = WorkerConfig {
         enabled: true,
         cloud_api: srv.addr.clone(),
+        zap_pq_endpoint: None,
         worker_id: "dgx-hanzod".into(),
         when_idle_only: true,
         targeted_only: false,

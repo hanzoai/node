@@ -123,12 +123,102 @@ pub(super) fn capacity_mismatch(
     None
 }
 
+/// Returns `true` iff `url` uses `http://` targeting a loopback host
+/// (`127.0.0.1`, `localhost`, or `[::1]`).
+pub(crate) fn is_loopback_http(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((host, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        return host == "::1";
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    matches!(host, "127.0.0.1" | "localhost")
+}
+
+/// Fail-closed Pure-PQ ZAP transport guard for `tasks_worker`.
+///
+/// Rules:
+/// - Plain `zap://` is ALWAYS rejected (fail-closed: must use `zap+pq://` ML-KEM-1024 + ML-DSA-65).
+/// - Non-loopback plaintext `http://` is ALWAYS rejected.
+/// - `zap+pq://` requires a non-empty host authority.
+/// - When `pq_zap_configured` is `true`, only `zap+pq://` (or local loopback `http://` for
+///   in-process test harnesses) is permitted; plain `zap://`, non-loopback `http://`, and
+///   non-PQ `https://` downgrades are rejected.
+pub(crate) fn validate_transport_endpoint(url: &str, pq_zap_configured: bool) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("fail-closed: transport endpoint must not be empty".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("zap://") {
+        return Err(format!(
+            "fail-closed: plain zap:// transport is forbidden ({trimmed}); use zap+pq:// (ML-KEM-1024 + ML-DSA-65)"
+        ));
+    }
+    if let Some(rest) = lower.strip_prefix("zap+pq://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return Err("fail-closed: zap+pq:// endpoint is missing host".to_string());
+        }
+        return Ok(());
+    }
+    if lower.starts_with("http://") {
+        if is_loopback_http(trimmed) {
+            return Ok(());
+        }
+        return Err(format!(
+            "fail-closed: non-loopback plaintext http:// transport is forbidden ({trimmed}); use zap+pq://"
+        ));
+    }
+    if let Some(rest) = lower.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return Err("fail-closed: https:// endpoint is missing host".to_string());
+        }
+        if pq_zap_configured {
+            return Err(format!(
+                "fail-closed: Pure-PQ ZAP is configured; refusing non-PQ https:// endpoint ({trimmed})"
+            ));
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "fail-closed: unsupported transport scheme ({trimmed}); expected zap+pq://"
+    ))
+}
+
+/// Validates an explicit `zap_pq_endpoint` value: must be `zap+pq://<host>[:port]`.
+pub(crate) fn validate_pq_zap_endpoint(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("zap+pq://") {
+        return Err(format!(
+            "fail-closed: zap_pq_endpoint must use zap+pq:// (ML-KEM-1024 + ML-DSA-65), got {trimmed}"
+        ));
+    }
+    validate_transport_endpoint(trimmed, true)
+}
+
 pub(super) fn http_json_post(
     api: &str,
     auth: &str,
     path: &str,
     body: &Value,
 ) -> Result<Value, String> {
+    validate_transport_endpoint(api, false)?;
     let url = format!("{api}{path}");
     match ureq::post(&url)
         .timeout(Duration::from_secs(12))
@@ -166,6 +256,7 @@ pub(super) fn claim_one(
     lease_secs: u64,
     wait_secs: u64,
 ) -> Result<ClaimOutcome, String> {
+    validate_transport_endpoint(api, false)?;
     let url = format!("{api}{ENGINE_API}/namespaces/{namespace}/activities/claim");
     let body = json!({
         "taskQueue": queue,

@@ -36,6 +36,7 @@ mod ledger;
 mod lifecycle;
 mod link;
 mod local_models;
+pub mod local_zap;
 mod machine;
 mod me;
 mod memory_admission;
@@ -314,13 +315,28 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     verifier: Arc::new(auth::Verifier::new(origin)),
                     engine: engine.clone(),
                     apps: apps_sub,
-                    events: events_bus,
+                    events: events_bus.clone(),
                     si_at_home: Some(si_at_home),
                 });
 
                 if let Ok(sock) = socket::bind().await {
                     tokio::spawn(socket::serve(sock, d.clone()));
                 }
+                #[cfg(unix)]
+                let local_zap_sock_path = {
+                    let p = local_zap::socket_path();
+                    if p != paths::socket() {
+                        match local_zap::bind_at(&p).await {
+                            Ok(l) => {
+                                tokio::spawn(local_zap::serve(l, events_bus.clone()));
+                                Some(p)
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
                 let _ = mesh_fabric.spawn_background().await;
                 storage_core.spawn_watcher();
                 sync_core.spawn_background();
@@ -347,6 +363,10 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 table.stop_all().await;
                 engine.unload().await;
                 let _ = std::fs::remove_file(paths::socket());
+                #[cfg(unix)]
+                if let Some(p) = local_zap_sock_path {
+                    let _ = std::fs::remove_file(p);
+                }
                 RUNNING.store(false, Ordering::SeqCst);
             });
         });

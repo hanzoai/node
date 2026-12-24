@@ -147,6 +147,7 @@ struct LocalMetrics {
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
     cached_tokens: AtomicU64,
+    avg_tps_milli: AtomicU64,
 }
 
 fn is_zen7_model_id(id: &str) -> bool {
@@ -2718,6 +2719,10 @@ impl Engine {
         self.metrics
             .completion_tokens
             .fetch_add(comp_toks, Ordering::Relaxed);
+        if gen_tps.is_finite() && gen_tps > 0.0 {
+            let milli = (gen_tps * 1000.0).round().clamp(0.0, u32::MAX as f64) as u64;
+            self.metrics.avg_tps_milli.store(milli, Ordering::Relaxed);
+        }
 
         Response::json(
             200,
@@ -3186,7 +3191,44 @@ impl Engine {
                     self.metrics.cached_tokens.fetch_add(k, Ordering::Relaxed);
                 }
             }
+            if let Some(tps) = v
+                .pointer("/timings/predicted_per_second")
+                .or_else(|| v.pointer("/usage/avg_compl_tok_per_sec"))
+                .and_then(|x| x.as_f64())
+                .filter(|x| x.is_finite() && *x > 0.0)
+            {
+                let milli = (tps * 1000.0).round().clamp(0.0, u32::MAX as f64) as u64;
+                self.metrics.avg_tps_milli.store(milli, Ordering::Relaxed);
+            }
         }
+    }
+
+    /// Lock-free / zero-HTTP binary telemetry summary for local ZAP push frames:
+    /// `(engine_rss_bytes, avg_tps_milli, cache_hit_bps)`.
+    pub fn binary_telemetry(&self) -> (u64, u32, u16) {
+        let rss = self
+            .child_pid
+            .lock()
+            .unwrap()
+            .map(process_rss_bytes)
+            .unwrap_or(0);
+        let avg_tps_milli = self
+            .metrics
+            .avg_tps_milli
+            .load(Ordering::Relaxed)
+            .min(u32::MAX as u64) as u32;
+        let prompt = self.metrics.prompt_tokens.load(Ordering::Relaxed);
+        let cached = self.metrics.cached_tokens.load(Ordering::Relaxed);
+        let cache_hit_bps = if prompt > 0 {
+            cached
+                .saturating_mul(10_000)
+                .checked_div(prompt)
+                .unwrap_or(0)
+                .min(10_000) as u16
+        } else {
+            0
+        };
+        (rss, avg_tps_milli, cache_hit_bps)
     }
 }
 

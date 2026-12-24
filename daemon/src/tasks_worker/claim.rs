@@ -21,8 +21,9 @@ pub(super) use super::delivery::{capacity_mismatch, heartbeat_body, safe_id};
 #[cfg(not(test))]
 use super::delivery::{capacity_mismatch, heartbeat_body, safe_id};
 use super::delivery::{
-    claim_one, http_json_post, post_terminal_with_retry, terminal_report, ClaimOutcome,
-    ClaimedActivity, TERMINAL_DELIVERY_ATTEMPTS, TERMINAL_DELIVERY_BASE_BACKOFF,
+    claim_one, http_json_post, post_terminal_with_retry, terminal_report,
+    validate_transport_endpoint, ClaimOutcome, ClaimedActivity, TERMINAL_DELIVERY_ATTEMPTS,
+    TERMINAL_DELIVERY_BASE_BACKOFF,
 };
 use super::gpu_lease::{
     self, ExclusiveWriterGuard, GpuJobMode, SharedReaderGuard, SuspendedEngineGuard,
@@ -130,6 +131,10 @@ impl TasksWorker {
         if !cfg.enabled || (!self.slots.any_free() && !self.gpu_lease.can_admit_shared()) {
             return Ok(None);
         }
+        if let Err(err) = validate_transport_endpoint(&cfg.cloud_api, cfg.zap_pq_configured()) {
+            self.state.lock().unwrap().last_error = Some(err.clone());
+            return Err(err);
+        }
 
         let (busy_reason, gpu_util) = self.busy_status().await;
         {
@@ -166,19 +171,19 @@ impl TasksWorker {
         let mut forbidden_count = 0usize;
         let mut last_forbidden: Option<String> = None;
 
-        const FORBIDDEN_COOLDOWN: Duration = Duration::from_secs(300);
+        const FORBIDDEN_COOLDOWN: Duration = Duration::from_secs(3600);
+        const PERMANENT_FORBIDDEN: u32 = u32::MAX;
         'poll_namespaces: for &ns in namespaces {
             let queues = self.claim_queues_for_namespace(linked.as_deref(), ns);
             for (idx, q) in queues.iter().enumerate() {
                 let fkey = format!("{ns}/{q}");
                 {
-                    let mut fq = self.forbidden_queues.lock().unwrap();
+                    let fq = self.forbidden_queues.lock().unwrap();
                     if let Some(&(count, since)) = fq.get(&fkey) {
-                        if count >= 2 {
-                            if since.elapsed() < FORBIDDEN_COOLDOWN {
-                                continue;
-                            }
-                            fq.remove(&fkey);
+                        if count == PERMANENT_FORBIDDEN
+                            || (count >= 2 && since.elapsed() < FORBIDDEN_COOLDOWN)
+                        {
+                            continue;
                         }
                     }
                 }
@@ -214,21 +219,31 @@ impl TasksWorker {
                     ClaimOutcome::Forbidden(detail) => {
                         attempted_polls += 1;
                         forbidden_count += 1;
-                        let count = {
+                        let lower = detail.to_ascii_lowercase();
+                        let permanent = lower.contains("not a queue name")
+                            || lower.contains("by its device id");
+                        let prev = {
                             let mut fq = self.forbidden_queues.lock().unwrap();
                             let entry = fq.entry(fkey).or_insert((0, std::time::Instant::now()));
-                            entry.0 = entry.0.saturating_add(1);
+                            let prev = entry.0;
+                            entry.0 = if permanent {
+                                PERMANENT_FORBIDDEN
+                            } else {
+                                entry.0.saturating_add(1).min(PERMANENT_FORBIDDEN - 1)
+                            };
                             entry.1 = std::time::Instant::now();
-                            entry.0
+                            prev
                         };
-                        if count == 1 {
-                            eprintln!(
-                                "hanzod tasks_worker: skipping forbidden queue {q} in namespace {ns}: {detail}"
-                            );
-                        } else if count == 2 {
-                            eprintln!(
-                                "hanzod tasks_worker: backing off forbidden queue {q} in namespace {ns} for 5m: {detail}"
-                            );
+                        if prev == 0 {
+                            if permanent {
+                                eprintln!(
+                                    "hanzod tasks_worker: permanently suppressing forbidden queue {q} in namespace {ns}: {detail}"
+                                );
+                            } else {
+                                eprintln!(
+                                    "hanzod tasks_worker: skipping forbidden queue {q} in namespace {ns}: {detail}"
+                                );
+                            }
                         }
                         last_forbidden = Some(detail);
                     }

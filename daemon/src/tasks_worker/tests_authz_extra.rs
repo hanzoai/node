@@ -128,6 +128,7 @@ fn build_named_test_worker(
     let cfg = WorkerConfig {
         enabled: true,
         cloud_api: api.to_string(),
+        zap_pq_endpoint: None,
         worker_id: worker_id.into(),
         when_idle_only: false,
         targeted_only: true,

@@ -539,6 +539,7 @@ fn build_multi_gpu_test_worker(
     let cfg = WorkerConfig {
         enabled: true,
         cloud_api: api.to_string(),
+        zap_pq_endpoint: None,
         worker_id: "multi-gpu".into(),
         when_idle_only: true,
         targeted_only: false,
@@ -601,11 +602,11 @@ async fn canonical_gpu_namespace_is_default_with_rolling_gpu_jobs_fallback() {
         }),
     ));
     srv.queued.lock().unwrap().push((
-        "gpu:any".into(),
+        "gpu".into(),
         json!({
             "execution": { "workflowId": "canonical-job-1", "runId": "r-can-1" },
             "type": { "name": "echo" },
-            "taskQueue": "gpu:any",
+            "taskQueue": "gpu",
             "input": { "origin": "canonical" }
         }),
     ));
@@ -700,24 +701,24 @@ fn multi_gpu_queue_matching_and_per_gpu_grant_scoping() {
     let g0_q = format!("gpu:{gpu0_id}");
     let g1_q = format!("gpu:{gpu1_id}");
     let dev_q = format!("gpu:{DEVICE}");
-    assert!(queues.contains(&g0_q), "missing {g0_q} in {queues:?}");
-    assert!(queues.contains(&g1_q), "missing {g1_q} in {queues:?}");
-    assert!(queues.contains(&dev_q), "missing {dev_q} in {queues:?}");
     assert!(
-        queues.contains(&"gpu:any".to_string()),
-        "missing gpu:any in {queues:?}"
+        !queues.contains(&g0_q) && !queues.contains(&g1_q),
+        "per-GPU suffix queues must not be polled (Cloud 403): {queues:?}"
     );
+    assert!(
+        !queues.contains(&"gpu:any".to_string()),
+        "forbidden gpu:any must not be polled (Cloud 403): {queues:?}"
+    );
+    assert!(queues.contains(&dev_q), "missing {dev_q} in {queues:?}");
     assert!(
         queues.contains(&"gpu".to_string()),
         "missing gpu in {queues:?}"
     );
 
-    // Per-GPU queues drain ahead of device-level and shared `gpu:any`.
-    let pos_g0 = queues.iter().position(|q| q == &g0_q).unwrap();
-    let pos_g1 = queues.iter().position(|q| q == &g1_q).unwrap();
+    // Device-level queue drains ahead of shared `gpu`.
     let pos_dev = queues.iter().position(|q| q == &dev_q).unwrap();
-    let pos_any = queues.iter().position(|q| q == "gpu:any").unwrap();
-    assert!(pos_g0 < pos_g1 && pos_g1 < pos_dev && pos_dev < pos_any);
+    let pos_shared = queues.iter().position(|q| q == "gpu").unwrap();
+    assert!(pos_dev < pos_shared);
 
     // Target GPU resolution across per-GPU, device-level, shared, input, and error paths.
     assert_eq!(
@@ -851,9 +852,6 @@ async fn multi_gpu_lock_isolation_and_single_gpu_lock_compatibility() {
     let (worker, _) = build_multi_gpu_test_worker(dir.path(), &srv.addr, 2, "CUDA");
     assert_eq!(worker.status_json()["slots"]["gpu"]["limit"], 2);
 
-    let g0_q = format!("gpu:{}", crate::machine::gpu_id(DEVICE, 0));
-    let g1_q = format!("gpu:{}", crate::machine::gpu_id(DEVICE, 1));
-
     // Hold gpu-0.lock externally: GPU 0 job is released, GPU 1 job still runs and completes!
     let lock0_path = dir.path().join("gpu-0.lock");
     let holder0 = std::fs::OpenOptions::new()
@@ -867,21 +865,21 @@ async fn multi_gpu_lock_isolation_and_single_gpu_lock_compatibility() {
     );
 
     srv.queued.lock().unwrap().push((
-        g0_q.clone(),
+        GPU.to_string(),
         json!({
             "execution": { "workflowId": "on-gpu0", "runId": "r-g0" },
             "type": { "name": "echo" },
-            "taskQueue": g0_q,
-            "input": {}
+            "taskQueue": GPU,
+            "input": { "gpu_index": 0 }
         }),
     ));
     srv.queued.lock().unwrap().push((
-        g1_q.clone(),
+        GPU.to_string(),
         json!({
             "execution": { "workflowId": "on-gpu1", "runId": "r-g1" },
             "type": { "name": "echo" },
-            "taskQueue": g1_q,
-            "input": {}
+            "taskQueue": GPU,
+            "input": { "gpu_index": 1 }
         }),
     ));
 
@@ -904,15 +902,16 @@ async fn multi_gpu_lock_isolation_and_single_gpu_lock_compatibility() {
     drop(holder0);
 
     // Concurrent GPU 0 and GPU 1 jobs both run at once while a second GPU 0 job is held off!
-    let mk_held = |id: &str, tq: &str| {
+    let mk_held = |id: &str, gpu_index: usize| {
         let d = dir.path().display();
         (
-            tq.to_string(),
+            GPU.to_string(),
             json!({
                 "execution": { "workflowId": id, "runId": format!("r-{id}") },
                 "type": { "name": "research.bench" },
-                "taskQueue": tq,
+                "taskQueue": GPU,
                 "input": {
+                    "gpu_index": gpu_index,
                     "benchmark": "multi-gpu",
                     "command": format!(
                         "touch {d}/started-{id}; while [ ! -e {d}/release-{id} ]; do sleep 0.05; done"
@@ -923,8 +922,8 @@ async fn multi_gpu_lock_isolation_and_single_gpu_lock_compatibility() {
             }),
         )
     };
-    srv.queued.lock().unwrap().push(mk_held("mg0", &g0_q));
-    srv.queued.lock().unwrap().push(mk_held("mg1", &g1_q));
+    srv.queued.lock().unwrap().push(mk_held("mg0", 0));
+    srv.queued.lock().unwrap().push(mk_held("mg1", 1));
     assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
     until("gpu0 job starts", || started(dir.path(), "mg0")).await;
     assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
@@ -969,14 +968,14 @@ async fn multi_gpu_visibility_scoping_sets_cuda_and_rocm_visible_devices() {
 
     // End-to-end subprocess check: a job targeting gpu1 on a 2-GPU CUDA worker receives CUDA_VISIBLE_DEVICES=1.
     let marker = dir_cuda.path().join("visible-gpu.txt");
-    let g1_q = format!("gpu:{}", crate::machine::gpu_id(DEVICE, 1));
     srv.queued.lock().unwrap().push((
-        g1_q.clone(),
+        GPU.to_string(),
         json!({
             "execution": { "workflowId": "cuda-scope-1", "runId": "r-cs-1" },
             "type": { "name": "research.bench" },
-            "taskQueue": g1_q,
+            "taskQueue": GPU,
             "input": {
+                "gpu_index": 1,
                 "benchmark": "cuda-scope",
                 "command": format!("printf '%s' \"$CUDA_VISIBLE_DEVICES\" > '{}'", marker.display()),
                 "sandbox": "workspace",

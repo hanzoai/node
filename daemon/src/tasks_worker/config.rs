@@ -134,6 +134,11 @@ impl TrustedGrant {
 pub struct WorkerConfig {
     pub enabled: bool,
     pub cloud_api: String,
+    /// Optional Pure-PQ ZAP endpoint (`zap+pq://host:port`, ML-KEM-1024 + ML-DSA-65).
+    /// When configured, the fail-closed transport guard rejects plain `zap://` and
+    /// non-loopback `http://` links.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub zap_pq_endpoint: Option<String>,
     pub worker_id: String,
     pub when_idle_only: bool,
     /// Take only work addressed to this machine. Off, the worker also polls
@@ -215,6 +220,20 @@ pub struct WorkerConfig {
     pub compat_legacy_gpu_jobs: bool,
 }
 
+impl WorkerConfig {
+    /// Returns `true` when Pure-PQ ZAP (`zap+pq://`) is configured for this worker.
+    pub fn zap_pq_configured(&self) -> bool {
+        self.zap_pq_endpoint
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .cloud_api
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("zap+pq://")
+    }
+}
+
 fn default_cpu_slots() -> usize {
     DEFAULT_CPU_SLOTS
 }
@@ -231,6 +250,7 @@ fn default_true() -> bool {
 pub struct WorkerConfigPatch {
     pub enabled: Option<bool>,
     pub cloud_api: Option<String>,
+    pub zap_pq_endpoint: Option<Option<String>>,
     pub worker_id: Option<String>,
     pub when_idle_only: Option<bool>,
     pub targeted_only: Option<bool>,
@@ -307,6 +327,18 @@ pub(super) fn load_worker_config_at(
         .trim_end_matches('/')
         .to_string();
 
+    let zap_pq_endpoint = std::env::var("HANZOD_ZAP_PQ_ENDPOINT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            tw.get("zap_pq_endpoint")
+                .or_else(|| file_cfg.get("zap_pq_endpoint"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .map(|s| s.trim().trim_end_matches('/').to_string());
+
     let explicit_id = std::env::var("HANZOD_WORKER_ID")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -350,6 +382,7 @@ pub(super) fn load_worker_config_at(
     WorkerConfig {
         enabled,
         cloud_api,
+        zap_pq_endpoint,
         worker_id,
         when_idle_only,
         targeted_only,
@@ -484,6 +517,7 @@ pub(super) fn persist_worker_config_at(
         &[
             ("enabled", json!(cfg.enabled)),
             ("cloud_api", json!(cfg.cloud_api)),
+            ("zap_pq_endpoint", json!(cfg.zap_pq_endpoint)),
             ("worker_id", json!(cfg.worker_id)),
             ("when_idle_only", json!(cfg.when_idle_only)),
             ("targeted_only", json!(cfg.targeted_only)),

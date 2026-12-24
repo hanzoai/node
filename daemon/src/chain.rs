@@ -368,6 +368,23 @@ impl EmbeddedMultiChain {
         }
     }
 
+    /// Zero-JSON chain summary counts for binary ZAP push frames:
+    /// `(chain_running, chain_count, peers_connected, peers_expected)`.
+    pub fn binary_counts(&self) -> (bool, u16, u16, u16) {
+        let Ok(guard) = self.state.read() else {
+            return (false, 0, 0, 0);
+        };
+        match &*guard {
+            EmbeddedState::Running(m) => (
+                true,
+                m.slots.len().min(u16::MAX as usize) as u16,
+                m.total_peers_connected().min(u16::MAX as usize) as u16,
+                m.total_peers_expected().min(u16::MAX as usize) as u16,
+            ),
+            _ => (false, 0, 0, 0),
+        }
+    }
+
     /// Concise one-line status for tray menus and tooltips.
     pub fn summary_line(&self) -> String {
         let guard = match self.state.read() {

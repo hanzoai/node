@@ -506,20 +506,12 @@ impl TasksWorker {
             return q;
         }
 
-        let mut embedded_bases = Vec::with_capacity(4 + self.hw.gpus.len());
+        let mut embedded_bases = Vec::with_capacity(4);
         if let Some(id) = device {
-            if namespace == JOBS_NS {
-                for index in 0..self.hw.gpus.len() {
-                    embedded_bases.push(format!("gpu:{}", crate::machine::gpu_id(id, index)));
-                }
-            }
             embedded_bases.push(format!("gpu:{id}"));
             embedded_bases.push(format!("hanzod:{id}"));
         }
         if !cfg.targeted_only {
-            if namespace == JOBS_NS {
-                embedded_bases.push("gpu:any".to_string());
-            }
             embedded_bases.push(namespace.to_string());
         }
 
@@ -797,6 +789,15 @@ impl TasksWorker {
                     };
                     if !cfg.enabled {
                         std::thread::sleep(Duration::from_secs(3));
+                        continue;
+                    }
+                    if let Err(err) = delivery::validate_transport_endpoint(
+                        &cfg.cloud_api,
+                        cfg.zap_pq_configured(),
+                    ) {
+                        me.state.lock().unwrap().last_error = Some(err);
+                        me.state.lock().unwrap().sse_connected = false;
+                        std::thread::sleep(Duration::from_secs(10));
                         continue;
                     }
                     let url = format!("{}{ENGINE_API}/events", cfg.cloud_api);

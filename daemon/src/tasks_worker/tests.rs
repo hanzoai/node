@@ -420,6 +420,7 @@ pub(super) fn build_test_worker(
     let cfg = WorkerConfig {
         enabled: true,
         cloud_api: api.to_string(),
+        zap_pq_endpoint: None,
         worker_id: "dgx-hanzod".into(),
         when_idle_only: true,
         targeted_only: false,
@@ -629,7 +630,6 @@ async fn claim_order_is_ordered_p1_to_p4_then_high_normal_low() {
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     let own = |tier: &str| format!("queue:{DEVICE}.{tier}");
-    let gpu0 = |tier: &str| format!("gpu:{DEVICE}-gpu0{tier}");
     let gpu = |tier: &str| format!("gpu:{DEVICE}{tier}");
     let host = |tier: &str| format!("hanzod:{DEVICE}{tier}");
     assert_eq!(
@@ -643,23 +643,157 @@ async fn claim_order_is_ordered_p1_to_p4_then_high_normal_low() {
             "queue:any.p3".into(),
             own("p4"),
             "queue:any.p4".into(),
-            gpu0(".high"),
             gpu(".high"),
             host(".high"),
-            "gpu:any.high".into(),
             "gpu.high".into(),
-            gpu0(""),
             gpu(""),
             host(""),
-            "gpu:any".into(),
             "gpu".into(),
-            gpu0(".low"),
             gpu(".low"),
             host(".low"),
-            "gpu:any.low".into(),
             "gpu.low".into(),
         ]
     );
+}
+
+#[tokio::test]
+async fn claim_queues_never_polls_forbidden_gpu_any_or_per_gpu_suffix_queues() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+
+    for ns in [JOBS_NS, LEGACY_JOBS_NS] {
+        let queues = worker.claim_queues_for_namespace(Some(DEVICE), ns);
+        assert!(
+            !queues.iter().any(|q| q == "gpu:any" || q.starts_with("gpu:any.")),
+            "forbidden gpu:any* must never be polled in {ns}: {queues:?}"
+        );
+        assert!(
+            !queues.iter().any(|q| q.contains("-gpu0") || q.contains("-gpu1")),
+            "forbidden gpu:dev_*-gpuN* must never be polled in {ns}: {queues:?}"
+        );
+    }
+
+    // Permanent suppression when Cloud returns HTTP 403 for an invalid queue name.
+    srv.claim_status_overrides.lock().unwrap().push((
+        GPU.to_string(),
+        403,
+        "that is not a queue name a worker polls: a machine is named in one by its device id, never by what it is called".to_string(),
+    ));
+    assert!(!worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+    let first_hits = srv
+        .polled_queues
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|q| q.as_str() == GPU)
+        .count();
+    assert!(first_hits >= 1);
+
+    srv.polled_queues.lock().unwrap().clear();
+    assert!(!worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+    let second_hits = srv
+        .polled_queues
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|q| q.as_str() == GPU)
+        .count();
+    assert_eq!(
+        second_hits, 0,
+        "queue rejected with 403 invalid-queue-name must be permanently suppressed on subsequent polls"
+    );
+}
+
+#[tokio::test]
+async fn pure_pq_zap_transport_guard_fails_closed_on_plain_zap_and_non_loopback_http() {
+    use super::delivery::{validate_pq_zap_endpoint, validate_transport_endpoint};
+
+    // Valid endpoints.
+    assert!(validate_transport_endpoint("zap+pq://tasks.hanzo.ai:3691", true).is_ok());
+    assert!(validate_transport_endpoint("zap+pq://tasks.hanzo.ai:3691", false).is_ok());
+    assert!(validate_pq_zap_endpoint("zap+pq://tasks.hanzo.ai:3691").is_ok());
+    assert!(validate_transport_endpoint("https://api.hanzo.ai", false).is_ok());
+    assert!(validate_transport_endpoint("http://127.0.0.1:3690", false).is_ok());
+    assert!(validate_transport_endpoint("http://localhost:3690", true).is_ok());
+    assert!(validate_transport_endpoint("http://[::1]:3690", true).is_ok());
+
+    // Fail-closed on plain zap:// (always, even on loopback).
+    for bad in ["zap://tasks.hanzo.ai:3691", "zap://127.0.0.1:3691", "ZAP://host:3691"] {
+        assert!(validate_transport_endpoint(bad, false).is_err(), "{bad}");
+        assert!(validate_transport_endpoint(bad, true).is_err(), "{bad}");
+        assert!(validate_pq_zap_endpoint(bad).is_err(), "{bad}");
+    }
+
+    // Fail-closed on non-loopback plaintext http:// (always).
+    for bad in [
+        "http://api.hanzo.ai",
+        "http://10.0.0.19:3690",
+        "http://192.168.1.50:8080",
+        "http://user@127.0.0.1:3690",
+    ] {
+        assert!(validate_transport_endpoint(bad, false).is_err(), "{bad}");
+        assert!(validate_transport_endpoint(bad, true).is_err(), "{bad}");
+    }
+
+    // Fail-closed on non-PQ https:// downgrade when zap+pq:// is configured.
+    assert!(validate_transport_endpoint("https://api.hanzo.ai", true).is_err());
+    assert!(validate_pq_zap_endpoint("https://api.hanzo.ai").is_err());
+    assert!(validate_pq_zap_endpoint("zap+pq://").is_err());
+
+    // Worker patch & claim paths enforce the guard fail-closed.
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    assert!(worker
+        .apply_patch(
+            WorkerConfigPatch {
+                zap_pq_endpoint: Some(Some("zap://plain.hanzo.ai:3691".into())),
+                ..Default::default()
+            },
+            false,
+        )
+        .is_err());
+    assert!(worker
+        .apply_patch(
+            WorkerConfigPatch {
+                cloud_api: Some("http://api.hanzo.ai".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .is_err());
+    worker
+        .apply_patch(
+            WorkerConfigPatch {
+                zap_pq_endpoint: Some(Some("zap+pq://tasks.hanzo.ai:3691".into())),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(worker.status_json()["pq_zap_enforced"], true);
+    assert!(worker
+        .apply_patch(
+            WorkerConfigPatch {
+                cloud_api: Some("https://api.hanzo.ai".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .is_err());
+    worker.cfg.lock().unwrap().cloud_api = "zap://downgraded.hanzo.ai:3691".into();
+    let err = worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap_err();
+    assert!(err.contains("fail-closed"), "unexpected error: {err}");
 }
 
 #[tokio::test]

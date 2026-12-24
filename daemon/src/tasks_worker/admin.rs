@@ -76,6 +76,8 @@ impl TasksWorker {
             "last_error": st.last_error,
             "metrics": metrics,
         });
+        out["zap_pq_endpoint"] = json!(cfg.zap_pq_endpoint);
+        out["pq_zap_enforced"] = json!(cfg.zap_pq_configured());
         out["nic_link_gbps"] = json!(crate::disagg_router::detect_host_nic_link_gbps());
         out["disagg_routing"] = crate::disagg_router::disagg_routing_summary();
         out
@@ -106,8 +108,23 @@ impl TasksWorker {
             if let Some(en) = patch.enabled {
                 cfg.enabled = en;
             }
+            if let Some(ep_opt) = patch.zap_pq_endpoint {
+                let normalized = ep_opt
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(ref ep) = normalized {
+                    super::delivery::validate_pq_zap_endpoint(ep)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+                }
+                cfg.zap_pq_endpoint = normalized;
+            }
             if let Some(api) = patch.cloud_api.filter(|s| !s.trim().is_empty()) {
-                cfg.cloud_api = api.trim_end_matches('/').to_string();
+                let trimmed = api.trim().trim_end_matches('/').to_string();
+                let require_pq = cfg.zap_pq_endpoint.is_some()
+                    || trimmed.to_ascii_lowercase().starts_with("zap+pq://");
+                super::delivery::validate_transport_endpoint(&trimmed, require_pq)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+                cfg.cloud_api = trimmed;
             }
             if let Some(id) = patch.worker_id.filter(|s| !s.trim().is_empty()) {
                 cfg.worker_id = sanitize_hostname(&id);

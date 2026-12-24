@@ -50,6 +50,8 @@ mod ledger;
 mod lifecycle;
 mod link;
 mod local_models;
+#[allow(dead_code)]
+mod local_zap;
 mod machine;
 mod me;
 mod memory_admission;
@@ -599,6 +601,24 @@ async fn run() -> std::io::Result<()> {
     let pidfile = paths::data().join("hanzod.pid");
     std::fs::write(&pidfile, std::process::id().to_string())?;
     tokio::spawn(socket::serve(sock, d.clone()));
+    #[cfg(unix)]
+    let local_zap_sock_path = {
+        let p = local_zap::socket_path();
+        if p != paths::socket() {
+            match local_zap::bind_at(&p).await {
+                Ok(l) => {
+                    tokio::spawn(local_zap::serve(l, events_bus.clone()));
+                    Some(p)
+                }
+                Err(e) => {
+                    eprintln!("hanzod: local binary ZAP socket {}: {e}", p.display());
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
     if let Some(l) = http_listener {
         tokio::spawn(http::serve(l, d.clone()));
     }
@@ -662,6 +682,10 @@ async fn run() -> std::io::Result<()> {
     })
     .await;
     let _ = std::fs::remove_file(paths::socket());
+    #[cfg(unix)]
+    if let Some(p) = local_zap_sock_path {
+        let _ = std::fs::remove_file(p);
+    }
     let _ = std::fs::remove_file(pidfile);
     Ok(())
 }

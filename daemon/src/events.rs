@@ -48,8 +48,12 @@ pub struct LocalServiceInfo {
     pub active: bool,
 }
 
-/// Authoritative coalesced daemon state pushed over `GET /v1/events` SSE and
-/// consumed in-process by the native system tray.
+fn default_gpu_available() -> bool {
+    true
+}
+
+/// Authoritative coalesced daemon state pushed over local binary ZAP (`0x61`),
+/// `GET /v1/events` SSE, and consumed in-process by the native system tray.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeEventSnapshot {
     pub seq: u64,
@@ -66,12 +70,40 @@ pub struct NodeEventSnapshot {
     pub ram_total_gib: Option<f64>,
     pub self_card: Option<serde_json::Value>,
     pub peers: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub engine_running: bool,
+    #[serde(default = "default_gpu_available")]
+    pub gpu_available: bool,
+    #[serde(default)]
+    pub chain_running: bool,
+    #[serde(default)]
+    pub chain_count: u16,
+    #[serde(default)]
+    pub peers_connected: u16,
+    #[serde(default)]
+    pub peers_expected: u16,
+    #[serde(default)]
+    pub engine_rss_bytes: u64,
+    #[serde(default)]
+    pub avg_tps_milli: u32,
+    #[serde(default)]
+    pub cache_hit_bps: u16,
+    #[serde(default)]
+    pub cpu_model: String,
+    #[serde(default)]
+    pub active_model: String,
+    #[serde(default)]
+    pub ci_labels: Vec<String>,
+    #[serde(skip)]
+    pub binary_peers: Vec<(String, String, String, String)>,
+    #[serde(skip)]
+    pub binary_active_models: Vec<(String, String)>,
 }
 
 impl NodeEventSnapshot {
     /// Compares material content only — ignores `seq`, `ts_ms`, and peer
-    /// heartbeat timestamp / sub-millisecond RTT churn so SSE frames only fire
-    /// when something meaningful actually changed.
+    /// heartbeat timestamp / sub-millisecond RTT churn so SSE & ZAP push frames
+    /// only fire when something meaningful actually changed.
     pub fn content_eq(&self, other: &Self) -> bool {
         self.node == other.node
             && self.version == other.version
@@ -83,6 +115,20 @@ impl NodeEventSnapshot {
             && self.gpu_mem_gib == other.gpu_mem_gib
             && self.ram_used_gib == other.ram_used_gib
             && self.ram_total_gib == other.ram_total_gib
+            && self.engine_running == other.engine_running
+            && self.gpu_available == other.gpu_available
+            && self.chain_running == other.chain_running
+            && self.chain_count == other.chain_count
+            && self.peers_connected == other.peers_connected
+            && self.peers_expected == other.peers_expected
+            && self.engine_rss_bytes == other.engine_rss_bytes
+            && self.avg_tps_milli == other.avg_tps_milli
+            && self.cache_hit_bps == other.cache_hit_bps
+            && self.cpu_model == other.cpu_model
+            && self.active_model == other.active_model
+            && self.ci_labels == other.ci_labels
+            && self.binary_peers == other.binary_peers
+            && self.binary_active_models == other.binary_active_models
             && stable_card(&self.self_card) == stable_card(&other.self_card)
             && stable_peers(&self.peers) == stable_peers(&other.peers)
     }
@@ -482,6 +528,51 @@ fn collect_snapshot(
         None => (None, Vec::new()),
     };
 
+    let engine_running = engine.port().is_some();
+    let gpu_available = crate::capacity::gpu_allowed();
+    let (chain_running, chain_count, peers_connected, peers_expected) =
+        crate::chain::active_embedded()
+            .map(|e| e.binary_counts())
+            .unwrap_or((false, 0, 0, 0));
+    let (engine_rss_bytes, avg_tps_milli, cache_hit_bps) = engine.binary_telemetry();
+    let active_model = engine
+        .active_model_id()
+        .map(|id| canonical_model_id(&id))
+        .or_else(|| loaded.first().map(|m| m.id.clone()))
+        .unwrap_or_default();
+    let binary_active_models: Vec<(String, String)> = loaded
+        .iter()
+        .map(|m| (m.id.clone(), m.source.clone()))
+        .collect();
+    let cpu_model = self_card
+        .as_ref()
+        .and_then(|c| c.get("cpu_model"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ci_labels: Vec<String> = self_card
+        .as_ref()
+        .and_then(|c| c.get("ci_labels"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let binary_peers: Vec<(String, String, String, String)> = peers
+        .iter()
+        .map(|p| {
+            let get = |k: &str| {
+                p.get(k)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            (get("hostname"), get("os"), get("arch"), get("gpu_model"))
+        })
+        .collect();
+
     NodeEventSnapshot {
         seq: 0,
         ts_ms: now_ms(),
@@ -497,6 +588,20 @@ fn collect_snapshot(
         ram_total_gib,
         self_card,
         peers,
+        engine_running,
+        gpu_available,
+        chain_running,
+        chain_count,
+        peers_connected,
+        peers_expected,
+        engine_rss_bytes,
+        avg_tps_milli,
+        cache_hit_bps,
+        cpu_model,
+        active_model,
+        ci_labels,
+        binary_peers,
+        binary_active_models,
     }
 }
 
@@ -529,6 +634,7 @@ impl StateBus {
             version: env!("CARGO_PKG_VERSION").into(),
             http_addr: crate::paths::HTTP_ADDR.into(),
             cloud_url: DEFAULT_CLOUD_URL.into(),
+            gpu_available: true,
             ..Default::default()
         };
         let (tx, _rx) = watch::channel(Arc::new(initial));
@@ -565,30 +671,16 @@ impl StateBus {
 
         let producer = bus.clone();
         tokio::spawn(async move {
-            let mut reconcile_count: u64 = 0;
             loop {
-                // Only run gentle 15s safety reconcile when at least one viewer
-                // (tray, CLI, or hanzo.app SSE) is subscribed; when idle with 0
-                // subscribers, sleep purely on event notifications (zero CPU).
-                let active = producer.subscribers.load(Ordering::Relaxed);
-                let forced = if active > 0 {
-                    tokio::select! {
-                        _ = producer.nudge.notified() => true,
-                        _ = tokio::time::sleep(Duration::from_secs(15)) => false,
-                    }
-                } else {
-                    producer.nudge.notified().await;
-                    true
-                };
+                // Pure push-driven: zero polling timers. Sleep until an in-process
+                // state-change notifier (mesh gossip, engine load/unload, capacity
+                // toggle, first subscriber connect) wakes us.
+                producer.nudge.notified().await;
 
-                // Debounce bursts (e.g. multiple mesh gossip cards arriving together)
-                // into a single coalesced snapshot.
-                if forced {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                }
+                // Coalesce bursty notifications (e.g. multiple mesh gossip cards)
+                // into a single snapshot update.
+                tokio::time::sleep(Duration::from_millis(50)).await;
 
-                reconcile_count = reconcile_count.wrapping_add(1);
-                let refresh_disk = forced || reconcile_count % 4 == 0;
                 let prev = producer.snapshot();
                 let prev_disk = prev.disk_models.clone();
                 let node_c = node.clone();
@@ -597,7 +689,7 @@ impl StateBus {
                 let mesh_c = mesh.clone();
 
                 let next = match tokio::task::spawn_blocking(move || {
-                    collect_snapshot(&node_c, &http_c, &eng_c, mesh_c.as_ref(), &prev_disk, refresh_disk)
+                    collect_snapshot(&node_c, &http_c, &eng_c, mesh_c.as_ref(), &prev_disk, true)
                 })
                 .await
                 {
@@ -646,6 +738,17 @@ impl StateBus {
                 count: self.subscribers.clone(),
             },
         )
+    }
+
+    /// Immediately updates `gpu_available` on the cached snapshot and wakes all
+    /// subscribers without waiting for a background probe. Returns `true` if the
+    /// flag changed.
+    pub fn set_gpu_available(&self, gpu_available: bool) -> bool {
+        let mut next = (*self.snapshot()).clone();
+        next.gpu_available = gpu_available;
+        let changed = self.publish_if_changed(next);
+        self.notify();
+        changed
     }
 
     /// Publishes `next` only when its material content differs from the current
