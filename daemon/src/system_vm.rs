@@ -7,12 +7,10 @@
 //! `/v1/sandbox` (`sandbox_vm.rs`):
 //! - Driven by `HANZO_K3S_VM_*` environment configuration.
 //! - Boots `hanzo-vm run --stdio [--persist=<name> | --no-copy-rootfs] --allow-absolute-mounts`
-//!   with optional `--nested-virt`, `--no-balloon` / `--balloon-size` (balloon enabled by default),
-//!   `--kernel`, `--initrd`, `--rootfs`, `--net-tap` (`IFACE[:MAC]`), repeatable `--disk`
-//!   (`PATH[:ro|:rw][:direct|:cached][:discard|:nodiscard]`), `--mount`
+//!   with optional `--nested-virt`, `--kernel`, `--initrd`, `--rootfs`, `--net-tap` (`IFACE[:MAC]`),
+//!   repeatable `--disk` (`PATH[:ro|:rw][:direct|:cached][:discard|:nodiscard]`), `--mount`
 //!   (`HOST:GUEST[:ro|:rw][:nocache|:cache=never|auto|always]`), and `--expose-host`
-//!   (omitted when `--net-tap` is active).
-//! - Forwards optional `HANZO_K3S_VM_VIRTIOFS_CACHE` (`never|auto|always`) to `HANZO_VM_VIRTIOFS_CACHE`.
+//!   (omitted when `--net-tap` is active). Virtio-balloon is always enabled in `hanzo-vm`.
 //! - Prefers native binary ZAP (`zap+unix://<home>/vm.zap.sock`) for control frames when
 //!   exposed by `hanzo-vm`, with quiet stdio lifecycle handling.
 //! - Reserves guest RAM + VMM overhead through the shared `memory_admission` ledger with
@@ -62,14 +60,6 @@ fn parse_bool(raw: Option<String>) -> bool {
         raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
         Some("1" | "true" | "yes" | "on")
     )
-}
-
-fn parse_bool_default(raw: Option<String>, default: bool) -> bool {
-    match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "true" | "yes" | "on") => true,
-        Some("0" | "false" | "no" | "off") => false,
-        _ => default,
-    }
 }
 
 /// Parse a size in MiB from either a plain integer (`49152`) or human unit (`48GiB`, `48G`, `49152MiB`, `49152M`).
@@ -159,10 +149,6 @@ fn valid_expose_spec(spec: &str) -> bool {
         [h, g] => h.parse::<u16>().is_ok_and(|n| n > 0) && g.parse::<u16>().is_ok_and(|n| n > 0),
         _ => false,
     }
-}
-
-fn valid_cache_mode(val: &str) -> bool {
-    matches!(val, "never" | "auto" | "always")
 }
 
 fn parse_mount_cache_opt(opt: &str) -> Option<&'static str> {
@@ -305,12 +291,6 @@ pub struct SystemVmConfig {
     pub memory_mb: u64,
     pub headroom_mb: Option<u64>,
     pub nested_virt: bool,
-    /// Virtio-balloon enabled (default `true`, matching `hanzo-vm`). Set `false` to pass `--no-balloon`.
-    pub balloon: bool,
-    /// Optional initial virtio-balloon size in MiB (`--balloon-size=<mb>`, must be `< memory_mb`).
-    pub balloon_size_mb: Option<u64>,
-    /// Optional default `virtiofsd --cache` policy (`never` | `auto` | `always`) forwarded via `HANZO_VM_VIRTIOFS_CACHE`.
-    pub virtiofs_cache: Option<String>,
     pub disk_size_mb: Option<u64>,
     pub boot_cmd: Option<String>,
     pub kernel: Option<PathBuf>,
@@ -335,9 +315,6 @@ impl Default for SystemVmConfig {
             memory_mb: DEFAULT_SYSTEM_VM_MEMORY_MB,
             headroom_mb: None,
             nested_virt: false,
-            balloon: true,
-            balloon_size_mb: None,
-            virtiofs_cache: None,
             disk_size_mb: None,
             boot_cmd: None,
             kernel: None,
@@ -380,11 +357,6 @@ impl SystemVmConfig {
             .unwrap_or(DEFAULT_SYSTEM_VM_MEMORY_MB);
         let headroom_mb = parse_size_mb(get("HANZO_K3S_VM_HEADROOM_MB"));
         let nested_virt = parse_bool(get("HANZO_K3S_VM_NESTED_VIRT"));
-        let balloon = parse_bool_default(get("HANZO_K3S_VM_BALLOON"), true);
-        let balloon_size_mb = parse_size_mb(get("HANZO_K3S_VM_BALLOON_SIZE_MB"));
-        let virtiofs_cache = get("HANZO_K3S_VM_VIRTIOFS_CACHE")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
         let disk_size_mb = parse_size_mb(get("HANZO_K3S_VM_DISK_SIZE_MB")).filter(|&m| m >= 1024);
         let boot_cmd = get("HANZO_K3S_VM_BOOT_CMD")
             .map(|s| s.trim().to_string())
@@ -423,9 +395,6 @@ impl SystemVmConfig {
             memory_mb,
             headroom_mb,
             nested_virt,
-            balloon,
-            balloon_size_mb,
-            virtiofs_cache,
             disk_size_mb,
             boot_cmd,
             kernel,
@@ -466,27 +435,6 @@ impl SystemVmConfig {
             return Err(format!(
                 "HANZO_K3S_VM_MEMORY_MB must be >= {MIN_SYSTEM_VM_MEMORY_MB}"
             ));
-        }
-        if let Some(balloon_mb) = self.balloon_size_mb {
-            if !self.balloon {
-                return Err(
-                    "HANZO_K3S_VM_BALLOON_SIZE_MB cannot be set when HANZO_K3S_VM_BALLOON is disabled"
-                        .into(),
-                );
-            }
-            if balloon_mb >= self.memory_mb {
-                return Err(format!(
-                    "HANZO_K3S_VM_BALLOON_SIZE_MB ({balloon_mb}) must be smaller than HANZO_K3S_VM_MEMORY_MB ({})",
-                    self.memory_mb
-                ));
-            }
-        }
-        if let Some(ref cache) = self.virtiofs_cache {
-            if !valid_cache_mode(cache) {
-                return Err(format!(
-                    "invalid HANZO_K3S_VM_VIRTIOFS_CACHE '{cache}' (expected never, auto, or always)"
-                ));
-            }
         }
         if let Some(ref cmd) = self.boot_cmd {
             if cmd.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
@@ -537,11 +485,6 @@ impl SystemVmConfig {
             format!("--cpus={}", self.cpus),
             format!("--memory={}", self.memory_mb),
         ]);
-        if !self.balloon {
-            args.push("--no-balloon".to_string());
-        } else if let Some(balloon_mb) = self.balloon_size_mb {
-            args.push(format!("--balloon-size={balloon_mb}"));
-        }
         if self.nested_virt {
             args.push("--nested-virt".to_string());
         }
@@ -619,9 +562,6 @@ pub struct SystemVmStatus {
     pub headroom_mb: Option<u64>,
     pub disk_size_mb: Option<u64>,
     pub nested_virt: bool,
-    pub balloon: bool,
-    pub balloon_size_mb: Option<u64>,
-    pub virtiofs_cache: Option<String>,
     pub reserved_bytes: usize,
     pub tap: Option<String>,
     pub disks: Vec<String>,
@@ -769,9 +709,6 @@ impl SystemVm {
             headroom_mb: st.config.headroom_mb,
             disk_size_mb: st.config.disk_size_mb,
             nested_virt: st.config.nested_virt,
-            balloon: st.config.balloon,
-            balloon_size_mb: st.config.balloon_size_mb,
-            virtiofs_cache: st.config.virtiofs_cache.clone(),
             reserved_bytes: st.config.reserved_bytes(),
             tap: st.config.tap.clone(),
             disks: st.config.disks.clone(),
@@ -1241,9 +1178,6 @@ async fn supervise_loop(
         let args = cfg.build_args();
         let mut cmd = proc::bg_tokio_cmd(&vm_bin);
         cmd.env("HANZO_VM_ZAP_SOCKET", &zap_sock);
-        if let Some(ref cache) = cfg.virtiofs_cache {
-            cmd.env("HANZO_VM_VIRTIOFS_CACHE", cache);
-        }
         cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

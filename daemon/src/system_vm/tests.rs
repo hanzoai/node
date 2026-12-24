@@ -479,67 +479,15 @@ printf 'eof\n' >> "$ev"
 }
 
 #[test]
-fn balloon_default_enabled_and_opt_out_emits_no_balloon() {
-    let default_cfg = SystemVmConfig::default();
-    assert!(default_cfg.balloon);
-    assert_eq!(default_cfg.balloon_size_mb, None);
-    assert!(!default_cfg.build_args().iter().any(|a| a == "--no-balloon"));
-    assert!(!default_cfg.build_args().iter().any(|a| a.starts_with("--balloon-size=")));
-
-    let explicit_on = SystemVmConfig::from_lookup(lookup_map(&[
-        ("HANZO_K3S_VM_ENABLED", "1"),
-        ("HANZO_K3S_VM_BALLOON", "1"),
-    ]));
-    assert!(explicit_on.balloon);
-    assert!(!explicit_on.build_args().iter().any(|a| a == "--no-balloon"));
-
-    let sized = SystemVmConfig::from_lookup(lookup_map(&[
-        ("HANZO_K3S_VM_ENABLED", "1"),
-        ("HANZO_K3S_VM_MEMORY_MB", "4GiB"),
-        ("HANZO_K3S_VM_BALLOON_SIZE_MB", "512MiB"),
-    ]));
-    assert!(sized.validate().is_ok());
-    assert_eq!(sized.balloon_size_mb, Some(512));
-    assert!(sized.build_args().iter().any(|a| a == "--balloon-size=512"));
-
-    // Balloon size >= memory or combined with balloon=0 must be rejected.
-    let too_big = SystemVmConfig::from_lookup(lookup_map(&[
-        ("HANZO_K3S_VM_MEMORY_MB", "2GiB"),
-        ("HANZO_K3S_VM_BALLOON_SIZE_MB", "2GiB"),
-    ]));
-    assert!(too_big.validate().is_err());
-
-    let conflict = SystemVmConfig::from_lookup(lookup_map(&[
-        ("HANZO_K3S_VM_BALLOON", "0"),
-        ("HANZO_K3S_VM_BALLOON_SIZE_MB", "512"),
-    ]));
-    assert!(conflict.validate().is_err());
-
-    for off in ["0", "false", "no", "off", "FALSE"] {
-        let disabled = SystemVmConfig::from_lookup(lookup_map(&[
-            ("HANZO_K3S_VM_ENABLED", "1"),
-            ("HANZO_K3S_VM_BALLOON", off),
-        ]));
-        assert!(!disabled.balloon, "expected balloon=false for {off}");
-        assert!(
-            disabled.build_args().iter().any(|a| a == "--no-balloon"),
-            "expected --no-balloon for {off}"
-        );
-    }
-}
-
-#[test]
 fn mount_cache_flag_passthrough_and_rw_detection() {
     let cfg = SystemVmConfig::from_lookup(lookup_map(&[
         ("HANZO_K3S_VM_ENABLED", "1"),
-        ("HANZO_K3S_VM_VIRTIOFS_CACHE", "never"),
         (
             "HANZO_K3S_VM_MOUNTS",
             "/data/hanzo-s3:/data/hanzo-s3:rw:cache=never,/var/log/k3s:/var/log/k3s:nocache:rw,/home/z/.hanzo/stage3:/opt/hanzo-stage3:ro:cache=auto,/data/ro:/data/ro:cache=always",
         ),
     ]));
     assert!(cfg.validate().is_ok(), "unexpected error: {:?}", cfg.validate());
-    assert_eq!(cfg.virtiofs_cache.as_deref(), Some("never"));
 
     let args = cfg.build_args();
     assert!(args.iter().any(|a| a == "--mount=/data/hanzo-s3:/data/hanzo-s3:rw:cache=never"));
@@ -559,7 +507,7 @@ fn mount_cache_flag_passthrough_and_rw_detection() {
     assert!(ro_only.validate().is_ok());
     assert!(!ro_only.build_args().iter().any(|a| a == "--allow-host-writes"));
 
-    // Invalid or conflicting mount options and invalid global virtiofs_cache must be rejected.
+    // Invalid or conflicting mount options must be rejected.
     for bad in [
         "/a:/b:rw:cache=bogus",
         "/a:/b:ro:rw",
@@ -569,10 +517,6 @@ fn mount_cache_flag_passthrough_and_rw_detection() {
         bad_mount.mounts = vec![bad.into()];
         assert!(bad_mount.validate().is_err(), "expected mount '{bad}' to be rejected");
     }
-
-    let mut bad_global = SystemVmConfig::default();
-    bad_global.virtiofs_cache = Some("writeback".into());
-    assert!(bad_global.validate().is_err());
 }
 
 #[test]
@@ -631,7 +575,6 @@ fn dgx_full_parity_config_tap_mac_units_and_args() {
     assert_eq!(cfg.headroom_mb, Some(12288));
     assert_eq!(cfg.disk_size_mb, Some(98304));
     assert_eq!(cfg.shutdown_grace, Duration::from_secs(60));
-    assert!(cfg.balloon);
 
     let args = cfg.build_args();
     assert!(args.iter().any(|a| a == "--persist=dgx-k3s"));
@@ -681,13 +624,12 @@ fn cmdline_persist_conflict_detection_handles_both_flag_forms() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn supervisor_forwards_virtiofs_cache_env_and_enforces_exclusive_vm_lock() {
+async fn supervisor_enforces_exclusive_vm_lock() {
     let dir = tempfile::tempdir().unwrap();
     let script = write_script(
         dir.path(),
-        "env-check-hanzo-vm",
+        "lock-check-hanzo-vm",
         r#"#!/bin/sh
-printf '%s\n' "${HANZO_VM_VIRTIOFS_CACHE:-unset}" > "$(dirname "$HANZO_VM_ZAP_SOCKET")/cache_env"
 printf '{"method":"ready"}\n'
 while IFS= read -r _line; do
   :
@@ -699,7 +641,6 @@ done
     let mut cfg = SystemVmConfig::from_lookup(lookup_map(&[
         ("HANZO_K3S_VM_ENABLED", "1"),
         ("HANZO_K3S_VM_NAME", "dgx-k3s"),
-        ("HANZO_K3S_VM_VIRTIOFS_CACHE", "never"),
     ]));
     cfg.ready_timeout = Duration::from_secs(5);
     cfg.shutdown_grace = Duration::from_secs(3);
@@ -731,15 +672,10 @@ done
     .await;
     assert!(locked_backoff, "expected lock contention backoff: {:?}", svm.status());
 
-    // Release lock -> supervisor boots and forwards HANZO_VM_VIRTIOFS_CACHE=never.
+    // Release lock -> supervisor boots cleanly.
     drop(held_lock);
     let ready = proc::until(Duration::from_secs(3), || async { svm.is_ready() }).await;
     assert!(ready, "expected recovery after vm.lock released: {:?}", svm.status());
-    let cache_env = std::fs::read_to_string(vm_dir.join("cache_env")).unwrap();
-    assert_eq!(cache_env.trim(), "never");
-    let st = svm.status();
-    assert!(st.balloon);
-    assert_eq!(st.virtiofs_cache.as_deref(), Some("never"));
 
     let stopped = svm.stop("test").await;
     assert_eq!(stopped.state, "stopped");
