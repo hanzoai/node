@@ -22,6 +22,33 @@ const GIB: usize = 1024 * 1024 * 1024;
 const MIB: usize = 1024 * 1024;
 const MIN_INFRA_RESERVE_BYTES: usize = 2 * GIB;
 
+/// Default post-`MemAvailable` OS safety floor on `>= 64 GiB` unified-memory hosts.
+///
+/// Linux `/proc/meminfo` `MemAvailable` (and macOS `vm_stat` available pages) ALREADY
+/// exclude the kernel, `k3s` VM, `hanzod`, and running host services; subtracting an
+/// infrastructure-sized reserve again double-counts host services. Keep only a compact
+/// `4..8 GiB` OS safety margin on top of `MemAvailable`.
+pub const DEFAULT_OS_SAFETY_FLOOR_GIB: u64 = 8;
+
+/// Post-`MemAvailable` OS safety floor in bytes for a host with `total_bytes` physical RAM:
+/// - `>= 64 GiB`: `8 GiB`
+/// - `16..64 GiB`: `4 GiB`
+/// - `< 16 GiB`: `total_bytes / 4` (capped at `4 GiB`)
+pub fn default_os_safety_floor_bytes(total_bytes: usize) -> usize {
+    if total_bytes >= 64 * GIB {
+        (DEFAULT_OS_SAFETY_FLOOR_GIB as usize) * GIB
+    } else if total_bytes >= 16 * GIB {
+        4 * GIB
+    } else {
+        (total_bytes / 4).min(4 * GIB)
+    }
+}
+
+/// Whole-GiB post-`MemAvailable` OS safety floor for `total_bytes`.
+pub fn default_os_safety_floor_gib(total_bytes: usize) -> u64 {
+    (default_os_safety_floor_bytes(total_bytes) / GIB) as u64
+}
+
 /// Models with weight footprint >= 8 GiB count as a "large inference instance".
 /// By default, at most 1 large inference instance may run concurrently on a unified-memory node
 /// (small sidecars such as 2 GiB classifiers still coexist cleanly within the physical budget).
@@ -162,22 +189,7 @@ pub struct AdmissionPolicy {
 
 impl AdmissionPolicy {
     pub fn for_host(phys: PhysicalMemory) -> Self {
-        #[cfg(target_os = "macos")]
-        let default_reserve = if phys.total_bytes >= 16 * GIB {
-            // macOS `vm_stat` available bytes already exclude wired kernel + active desktop apps;
-            // reserve 12.5% (min 4 GiB, e.g. 8 GiB on 64 GiB Mac) as an untouched safety buffer.
-            (4 * GIB).max(phys.total_bytes / 8)
-        } else {
-            phys.total_bytes / 4
-        };
-        #[cfg(not(target_os = "macos"))]
-        let default_reserve = if phys.total_bytes >= 64 * GIB {
-            (24 * GIB).max(phys.total_bytes / 5)
-        } else if phys.total_bytes >= 16 * GIB {
-            (4 * GIB).max(phys.total_bytes / 4)
-        } else {
-            phys.total_bytes / 4
-        };
+        let default_reserve = default_os_safety_floor_bytes(phys.total_bytes);
 
         let env_reserve = std::env::var("HANZO_INFRA_RESERVE_MIB")
             .ok()
@@ -208,7 +220,8 @@ impl AdmissionPolicy {
             .unwrap_or(0.85);
 
         let frac_budget = (phys.total_bytes as f64 * fraction) as usize;
-        let host_budget_bytes = frac_budget.min(phys.total_bytes.saturating_sub(infra_reserve_bytes));
+        let host_budget_bytes =
+            frac_budget.min(phys.total_bytes.saturating_sub(infra_reserve_bytes));
 
         let max_concurrent_large_models = std::env::var("HANZO_MAX_CONCURRENT_LARGE_MODELS")
             .ok()
@@ -355,7 +368,9 @@ fn live_pid_rss_bytes(pid: u32) -> usize {
     }
     #[cfg(target_os = "macos")]
     {
-        let Ok(pid) = libc::pid_t::try_from(pid) else { return 0 };
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return 0;
+        };
         if pid <= 0 {
             return 0;
         }
@@ -380,7 +395,13 @@ fn live_pid_rss_bytes(pid: u32) -> usize {
         // SAFETY: libproc fills an aligned proc_taskinfo. Only use a complete
         // record. A vanished process or denied query gives no resident credit.
         unsafe {
-            let n = libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, info.as_mut_ptr().cast(), size);
+            let n = libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            );
             if n != size {
                 return 0;
             }
@@ -453,7 +474,10 @@ pub fn gtt_used_bytes() -> usize {
         if let Ok(rd) = fs::read_dir("/sys/class/drm") {
             for e in rd.flatten() {
                 let p = e.path().join("device/mem_info_gtt_used");
-                if let Some(v) = fs::read_to_string(p).ok().and_then(|t| t.trim().parse::<usize>().ok()) {
+                if let Some(v) = fs::read_to_string(p)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<usize>().ok())
+                {
                     worst = worst.max(v);
                 }
             }
@@ -510,7 +534,11 @@ fn write_ledger(path: &Path, l: &AdmissionLedgerFile) -> io::Result<()> {
 /// memory. `headroom_bytes` is what must remain after the reservation. The lease
 /// carries zero weights, so a job never counts as a large served model.
 /// The node capacity policy's memory is a ceiling on everything reserved at once.
-pub fn reserve_job(job_id: &str, bytes: usize, headroom_bytes: usize) -> io::Result<JobReservation> {
+pub fn reserve_job(
+    job_id: &str,
+    bytes: usize,
+    headroom_bytes: usize,
+) -> io::Result<JobReservation> {
     reserve_job_at(
         default_ledger_path(),
         job_id,
@@ -520,7 +548,7 @@ pub fn reserve_job(job_id: &str, bytes: usize, headroom_bytes: usize) -> io::Res
     )
 }
 
-pub(crate) fn reserve_job_at(
+pub fn reserve_job_at(
     ledger_path: PathBuf,
     job_id: &str,
     bytes: usize,
@@ -530,7 +558,9 @@ pub(crate) fn reserve_job_at(
     let phys = PhysicalMemory::read_host()?;
     let _g = FlockGuard::lock(&ledger_path)?;
     let mut ledger = read_ledger(&ledger_path);
-    ledger.leases.retain(|l| is_pid_alive(l.pid, l.process_start_ticks));
+    ledger
+        .leases
+        .retain(|l| is_pid_alive(l.pid, l.process_start_ticks));
     if let Some(cap) = ceiling {
         let reserved = ledger
             .leases
@@ -575,7 +605,68 @@ pub(crate) fn reserve_job_at(
         updated_at_unix: 0,
     });
     write_ledger(&ledger_path, &ledger)?;
-    Ok(JobReservation { ledger_path, lease_id })
+    Ok(JobReservation {
+        ledger_path,
+        lease_id,
+    })
+}
+
+/// Maximum concurrent large-model leases (`weights_bytes >= 8 GiB`) allowed by host policy.
+pub fn max_concurrent_large_models() -> usize {
+    std::env::var("HANZO_MAX_CONCURRENT_LARGE_MODELS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+}
+
+/// Returns all live leases currently recorded in `ledger_path`, auto-reaping dead PIDs.
+pub fn active_leases_at(ledger_path: &Path) -> io::Result<Vec<MemoryLeaseRecord>> {
+    let _g = FlockGuard::lock(ledger_path)?;
+    Ok(read_live_leases_locked(ledger_path))
+}
+
+/// Filters `leases` to active large-model instances (`weights_bytes >= 8 GiB`), excluding
+/// an optional `managed_engine_pid` owned by this daemon.
+pub fn filter_unmanaged_large_models(
+    leases: &[MemoryLeaseRecord],
+    managed_engine_pid: Option<u32>,
+) -> Vec<MemoryLeaseRecord> {
+    leases
+        .iter()
+        .filter(|l| {
+            l.weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES
+                && managed_engine_pid.map_or(true, |mpid| l.pid != mpid)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Returns live unmanaged peer large-model leases in `ledger_path`, excluding `managed_engine_pid`.
+pub fn unmanaged_large_model_leases_at(
+    ledger_path: &Path,
+    managed_engine_pid: Option<u32>,
+) -> io::Result<Vec<MemoryLeaseRecord>> {
+    let leases = active_leases_at(ledger_path)?;
+    Ok(filter_unmanaged_large_models(&leases, managed_engine_pid))
+}
+
+/// Estimated physical bytes currently occupied by `pid` (max of its live RSS and its
+/// recorded ledger leases), used to judge whether unloading an idle managed engine frees
+/// enough headroom for a queued exclusive GPU job.
+pub fn pid_reclaimable_bytes_at(ledger_path: &Path, pid: u32) -> usize {
+    let rss = live_pid_rss_bytes(pid);
+    let leased = active_leases_at(ledger_path)
+        .ok()
+        .map(|leases| {
+            leases
+                .iter()
+                .filter(|l| l.pid == pid)
+                .map(|l| l.total_bytes)
+                .fold(0usize, usize::saturating_add)
+        })
+        .unwrap_or(0);
+    rss.max(leased)
 }
 
 /// Measured availability for a pre-check (leases read under the lock).
@@ -583,7 +674,7 @@ pub fn measured_available() -> io::Result<usize> {
     measured_available_at(&default_ledger_path())
 }
 
-fn measured_available_at(ledger_path: &Path) -> io::Result<usize> {
+pub fn measured_available_at(ledger_path: &Path) -> io::Result<usize> {
     let phys = PhysicalMemory::read_host()?;
     let _g = FlockGuard::lock(ledger_path)?;
     let leases = read_live_leases_locked(ledger_path);
@@ -729,176 +820,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn live_pid_rss_bytes_reports_nonzero_for_current_process() {
-        assert!(
-            live_pid_rss_bytes(std::process::id()) > 0,
-            "live_pid_rss_bytes(self) must be > 0 so resident model weights are never double-subtracted"
-        );
-        assert_eq!(live_pid_rss_bytes(0), 0);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn reads_current_macos_rss_and_gives_no_credit_for_invalid_pid() {
-        assert!(live_pid_rss_bytes(std::process::id()) > 0);
-        assert_eq!(live_pid_rss_bytes(0), 0);
-        assert_eq!(live_pid_rss_bytes(u32::MAX), 0);
-    }
-
-    #[test]
-    fn deducts_resident_engine_ram_only_once_and_keeps_job_reservations() {
-        let mut leases = vec![MemoryLeaseRecord {
-            lease_id: "engine".into(),
-            pid: 101,
-            process_start_ticks: None,
-            model_id: "test".into(),
-            weights_bytes: 55 * GIB,
-            kv_bytes: 0,
-            overhead_bytes: 2 * GIB,
-            total_bytes: 57 * GIB,
-            updated_at_unix: 0,
-        }];
-        assert_eq!(outstanding_bytes(&leases, |_| 0), 57 * GIB);
-        assert_eq!(outstanding_bytes(&leases, |_| 17 * GIB), 40 * GIB);
-        assert_eq!(outstanding_bytes(&leases, |_| 60 * GIB), 0);
-        leases.push(MemoryLeaseRecord {
-            lease_id: "second".into(),
-            weights_bytes: 4 * GIB,
-            total_bytes: 6 * GIB,
-            ..leases[0].clone()
-        });
-        leases.push(MemoryLeaseRecord {
-            lease_id: "job".into(),
-            pid: 102,
-            weights_bytes: 0,
-            total_bytes: 2 * GIB,
-            ..leases[0].clone()
-        });
-        let mut calls = 0;
-        let pending = outstanding_bytes(&leases, |pid| {
-            assert_eq!(pid, 101);
-            calls += 1;
-            17 * GIB
-        });
-        assert_eq!(calls, 1);
-        assert_eq!(pending, 48 * GIB);
-    }
-
-    #[test]
-    fn hanzod_denies_duplicate_model_spawn_when_physical_headroom_insufficient() {
-        let phys = PhysicalMemory {
-            total_bytes: 121 * GIB,
-            available_bytes: 48 * GIB,
-            swap_used_bytes: 26 * GIB,
-        };
-        let policy = AdmissionPolicy {
-            infra_reserve_bytes: 24 * GIB,
-            host_budget_bytes: 96 * GIB,
-            max_concurrent_large_models: 1,
-        };
-        let active = vec![MemoryLeaseRecord {
-            lease_id: "prod-1234".into(),
-            pid: 1001,
-            process_start_ticks: Some(11),
-            model_id: "Qwen4-35B-A3B".into(),
-            weights_bytes: 32 * GIB,
-            kv_bytes: 4 * GIB,
-            overhead_bytes: 2 * GIB,
-            total_bytes: 38 * GIB,
-            updated_at_unix: 1,
-        }];
-        let err = check_admission_math(
-            "Qwen4-35B-A3B-bench",
-            32 * GIB,
-            34 * GIB,
-            phys,
-            policy,
-            &active,
-            |_| 38 * GIB,
-        )
-        .expect_err("duplicate 34 GiB spawn must be denied")
-        .to_string();
-        assert!(err.contains("ERR_UNIFIED_MEMORY_ADMISSION_DENIED"), "{err}");
-
-        // Small sidecar (2 GiB < 8 GiB threshold) still coexists cleanly when physical headroom allows.
-        check_admission_math(
-            "small-sidecar",
-            2 * GIB,
-            4 * GIB,
-            phys,
-            policy,
-            &active,
-            |_| 38 * GIB,
-        )
-        .expect("small 2 GiB sidecar must coexist cleanly alongside 1 large model");
-    }
-
-    #[test]
-    fn hanzod_allows_spawn_within_physical_budget_and_reserve() {
-        let phys = PhysicalMemory {
-            total_bytes: 121 * GIB,
-            available_bytes: 80 * GIB,
-            swap_used_bytes: 0,
-        };
-        let policy = AdmissionPolicy {
-            infra_reserve_bytes: 24 * GIB,
-            host_budget_bytes: 96 * GIB,
-            max_concurrent_large_models: 1,
-        };
-        check_admission_math("Qwen4-35B-A3B", 32 * GIB, 34 * GIB, phys, policy, &[], |_| 0)
-            .expect("single 34 GiB model fits cleanly in 80 GiB available");
-    }
-
-    #[test]
-    fn a_job_reservation_holds_until_dropped_and_refuses_the_overcommit() {
-        let dir = std::env::temp_dir().join(format!("hanzo-resv-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let ledger = dir.join("m.json");
-        let avail = measured_available_at(&ledger).unwrap();
-        // Half of what is free is admitted and held ...
-        let half = avail / 2;
-        let held = reserve_job_at(ledger.clone(), "a", half, 0, None).unwrap();
-        // ... so asking for most of the free memory again is refused: the reservation holds.
-        assert!(reserve_job_at(ledger.clone(), "b", avail - half / 2, 0, None).is_err());
-        assert!(measured_available_at(&ledger).unwrap() < avail - half / 2);
-        // An oversize ask is refused outright.
-        assert!(reserve_job_at(ledger.clone(), "c", avail.saturating_add(1 << 30), 0, None).is_err());
-        drop(held);
-        // Released: the same ask fits again.
-        assert!(reserve_job_at(ledger.clone(), "d", half, 0, None).is_ok());
-    }
-
-    #[test]
-    fn the_capacity_ceiling_bounds_everything_reserved_at_once() {
-        let dir = std::env::temp_dir().join(format!("hanzo-resv-cap-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let ledger = dir.join("m.json");
-        let ceiling = Some(2 * MIB);
-        let held = reserve_job_at(ledger.clone(), "a", MIB + MIB / 2, 0, ceiling).unwrap();
-        let err = reserve_job_at(ledger.clone(), "b", MIB, 0, ceiling)
-            .err()
-            .expect("past the ceiling")
-            .to_string();
-        assert!(err.contains("node capacity policy"), "{err}");
-        assert!(reserve_job_at(ledger.clone(), "c", MIB / 2, 0, ceiling).is_ok());
-        drop(held);
-        assert!(reserve_job_at(ledger.clone(), "d", MIB, 0, ceiling).is_ok());
-    }
-
-    #[test]
-    fn the_capacity_ceiling_lowers_the_engine_budget() {
-        let p = AdmissionPolicy {
-            infra_reserve_bytes: 24 * GIB,
-            host_budget_bytes: 96 * GIB,
-            max_concurrent_large_models: 1,
-        };
-        assert_eq!(p.within(None), p);
-        assert_eq!(p.within(Some(48 * GIB)).host_budget_bytes, 48 * GIB);
-        assert_eq!(p.within(Some(200 * GIB)).host_budget_bytes, 96 * GIB);
-    }
-}
+#[path = "memory_admission_tests.rs"]
+mod tests;

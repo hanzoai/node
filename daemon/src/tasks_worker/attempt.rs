@@ -1,7 +1,7 @@
 //! A lease redelivery is one attempt. A new claim is a different observation.
 use sha2::{Digest, Sha256};
 
-pub(super) fn receipt_id(workflow: &str, run: &str, attempt: u32) -> String {
+pub(crate) fn receipt_id(workflow: &str, run: &str, attempt: u32) -> String {
     // Preserve existing short first-attempt IDs. Use a distinct namespace for
     // subsequent attempts and for workflows with independently named runs.
     if attempt.max(1) == 1 && workflow == run && workflow.len() <= 123 {

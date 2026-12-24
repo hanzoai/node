@@ -82,7 +82,11 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
                 }
             }
             "--class" => prio = val()?.to_ascii_lowercase(),
-            "--attempts" => attempts = val()?.parse().map_err(|_| "--attempts must be a whole number".to_string())?,
+            "--attempts" => {
+                attempts = val()?
+                    .parse()
+                    .map_err(|_| "--attempts must be a whole number".to_string())?
+            }
             "--backend" => input["required_backend"] = json!(val()?.to_ascii_uppercase()),
             "--cpus" | "--memory-gb" | "--disk-gb" | "--timeout" => {
                 let key = match f.as_str() {
@@ -91,7 +95,9 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
                     "--disk-gb" => "disk_gb",
                     _ => "max_compute_seconds",
                 };
-                let n: u64 = val()?.parse().map_err(|_| format!("{f} must be a whole number"))?;
+                let n: u64 = val()?
+                    .parse()
+                    .map_err(|_| format!("{f} must be a whole number"))?;
                 input[key] = json!(n);
             }
             "--model" => input["model_path"] = json!(val()?),
@@ -141,7 +147,10 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
         cmd.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" ")
     };
     if let Some(dir) = input.get("outputs_dir").and_then(Value::as_str) {
-        command = format!("mkdir -p {d} && OUTPUTS_DIR={d} && export OUTPUTS_DIR && {command}", d = shq(dir));
+        command = format!(
+            "mkdir -p {d} && OUTPUTS_DIR={d} && export OUTPUTS_DIR && {command}",
+            d = shq(dir)
+        );
     }
     input["command"] = json!(command);
     Ok(Submission {
@@ -383,7 +392,13 @@ fn get_activity(base_url: &str, tok: &str, id: &str) -> Result<Value, String> {
     if !crate::tasks_worker::safe_id(id) {
         return Err(format!("invalid activity id: {id}"));
     }
-    match request_json(base_url, tok, "GET", &format!("/activities/{id}/{id}"), None) {
+    match request_json(
+        base_url,
+        tok,
+        "GET",
+        &format!("/activities/{id}/{id}"),
+        None,
+    ) {
         Ok(v) => Ok(v),
         Err(ApiError::NotFound(orig)) => {
             let (wf_id, run_id) = resolve_execution(base_url, tok, id)?;
@@ -448,7 +463,9 @@ fn now() -> u64 {
 }
 
 fn flag(args: &[String], name: &str) -> Option<u64> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)?.parse().ok())
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1)?.parse().ok())
 }
 
 /// `hanzod admit`: exit 0 when the host has the headroom, 1 when the caller must wait.
@@ -459,10 +476,12 @@ pub fn admit(args: &[String]) -> i32 {
         .unwrap_or_default();
     let tw = cfg.get("tasks_worker").cloned().unwrap_or_default();
     let floors = crate::admit::Floors {
-        p1_reserve_gb: flag(args, "--p1-reserve-gb").or_else(|| tw.get("p1_reserve_gb").and_then(Value::as_u64)).unwrap_or(0),
+        p1_reserve_gb: flag(args, "--p1-reserve-gb")
+            .or_else(|| tw.get("p1_reserve_gb").and_then(Value::as_u64))
+            .unwrap_or(0),
         min_free_memory_gb: flag(args, "--min-memory-gb")
             .or_else(|| tw.get("min_free_memory_gb").and_then(Value::as_u64))
-            .unwrap_or(24),
+            .unwrap_or(crate::memory_admission::DEFAULT_OS_SAFETY_FLOOR_GIB),
         min_free_disk_gb: flag(args, "--min-disk-gb")
             .or_else(|| tw.get("min_free_disk_gb").and_then(Value::as_u64)),
     };
@@ -545,7 +564,11 @@ mod tests {
         assert_eq!(s.input["memory_gb"], 30);
         assert_eq!(s.input["max_compute_seconds"], 900);
         assert_eq!(s.input["command"], "./check.sh");
-        let q = build(&["--".into(), "echo".into(), "a b".into(), "it's".into()], 1).unwrap();
+        let q = build(
+            &["--".into(), "echo".into(), "a b".into(), "it's".into()],
+            1,
+        )
+        .unwrap();
         assert_eq!(q.input["command"], "'echo' 'a b' 'it'\\''s'");
         let t = build(&a(&format!("--target {DGX} -- x")), 1).unwrap();
         assert_eq!(t.queue, format!("queue:{DGX}.p3"));
@@ -553,13 +576,26 @@ mod tests {
 
     #[test]
     fn a_machine_is_targeted_by_its_id_never_its_name() {
-        for name in ["dgx", "dgx.local", "dev_short", "queue:any", "dev_0123456789ABCDEF0123456789abcdef"] {
+        for name in [
+            "dgx",
+            "dgx.local",
+            "dev_short",
+            "queue:any",
+            "dev_0123456789ABCDEF0123456789abcdef",
+        ] {
             assert!(
-                build(&["--target".into(), name.into(), "--".into(), "x".into()], 1).is_err(),
+                build(
+                    &["--target".into(), name.into(), "--".into(), "x".into()],
+                    1
+                )
+                .is_err(),
                 "{name} was taken for a machine"
             );
         }
-        assert!(build(&a("--org acme -- x"), 1).is_err(), "an org no longer names a queue");
+        assert!(
+            build(&a("--org acme -- x"), 1).is_err(),
+            "an org no longer names a queue"
+        );
     }
 
     #[test]
@@ -927,7 +963,9 @@ mod tests {
 
         let gpu_target = format!("{DGX}-gpu1");
         let s = build(
-            &a(&format!("--name train --target {gpu_target} --memory-gb 48 -- ./train.sh")),
+            &a(&format!(
+                "--name train --target {gpu_target} --memory-gb 48 -- ./train.sh"
+            )),
             42,
         )
         .unwrap();
@@ -944,7 +982,11 @@ mod tests {
             "dgx-gpu0".to_string(),
         ] {
             assert!(
-                build(&["--target".into(), bad.clone(), "--".into(), "x".into()], 1).is_err(),
+                build(
+                    &["--target".into(), bad.clone(), "--".into(), "x".into()],
+                    1
+                )
+                .is_err(),
                 "expected invalid target {bad} to fail"
             );
         }

@@ -1,5 +1,4 @@
 /// Child-process helpers shared by the subsystems.
-
 use std::ffi::OsStr;
 use std::io;
 use std::net::TcpListener;
@@ -338,32 +337,190 @@ pub fn free_port() -> io::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
-/// SIGTERM the process group (and child PID), then SIGKILL the process group after `grace`.
-/// Signaling `-pid` guarantees grandchildren spawned by a child do not survive as orphans.
-pub async fn terminate(child: &mut Child, grace: Duration) {
-    #[cfg(unix)]
-    let saved_pid = child.id();
-    #[cfg(unix)]
-    if let Some(pid) = saved_pid {
+/// Default grace period between `SIGTERM` and `SIGKILL` during process-group teardown.
+pub const PGID_TERM_GRACE: Duration = Duration::from_secs(3);
+
+/// Returns `true` if any process in Unix process group `pgid` still exists.
+#[cfg(unix)]
+pub fn process_group_alive(pgid: u32) -> bool {
+    if pgid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+    if rc == 0 {
+        true
+    } else {
+        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+/// On Linux, walks `/proc` to collect every descendant PID of `root_pid` (breadth-first)
+/// so grandchildren that created their own process group/session (e.g. `hanzo-gate` ->
+/// `hanzo-engine`) are also terminated alongside `-pgid`.
+#[cfg(target_os = "linux")]
+pub fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    use std::collections::{HashMap, VecDeque};
+    let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            continue;
+        };
+        // Field 4 of /proc/<pid>/stat is PPID (index 1 after ') <state> ').
+        if let Some(ppid) = stat
+            .get(rparen + 2..)
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            children_of.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut out = Vec::new();
+    let mut q = VecDeque::new();
+    q.push_back(root_pid);
+    while let Some(cur) = q.pop_front() {
+        if let Some(kids) = children_of.get(&cur) {
+            for &kid in kids {
+                if kid != root_pid && !out.contains(&kid) {
+                    out.push(kid);
+                    q.push_back(kid);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn collect_descendant_pids(_root_pid: u32) -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn signal_group_and_descendants(pgid: u32, extra_pids: &[u32], sig: libc::c_int) {
+    let my_pgid = unsafe { libc::getpgrp() };
+    let target_pgid = pgid as libc::pid_t;
+    if target_pgid > 0 && target_pgid != my_pgid {
         unsafe {
-            let _ = libc::kill(-(pid as i32), libc::SIGTERM);
-            let _ = libc::kill(pid as i32, libc::SIGTERM);
+            let _ = libc::kill(-target_pgid, sig);
+        }
+    }
+    for &pid in extra_pids {
+        if pid == 0 {
+            continue;
+        }
+        let p = pid as libc::pid_t;
+        unsafe {
+            let dpgid = libc::getpgid(p);
+            if dpgid > 0 && dpgid != my_pgid && dpgid != target_pgid {
+                let _ = libc::kill(-dpgid, sig);
+            }
+            let _ = libc::kill(p, sig);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn any_target_alive(pgid: u32, extra_pids: &[u32]) -> bool {
+    if process_group_alive(pgid) {
+        return true;
+    }
+    extra_pids.iter().any(|&pid| {
+        if pid == 0 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    })
+}
+
+/// Cleanly tears down a child and its entire Unix process group (`-pgid`, plus any
+/// Linux `/proc` descendants that created nested process groups):
+/// `SIGTERM` -> brief grace period (polling until child + group exit) -> `SIGKILL` -> reap.
+pub async fn terminate_process_group(child: &mut Child, pgid: Option<u32>, grace: Duration) {
+    #[cfg(unix)]
+    let pgid = pgid.or_else(|| child.id());
+    #[cfg(unix)]
+    let extra = pgid.map(collect_descendant_pids).unwrap_or_default();
+    #[cfg(unix)]
+    if let Some(pg) = pgid {
+        signal_group_and_descendants(pg, &extra, libc::SIGTERM);
+        unsafe {
+            let _ = libc::kill(pg as libc::pid_t, libc::SIGTERM);
         }
     }
     #[cfg(not(unix))]
     {
+        let _ = (pgid, grace);
         let _ = child.kill().await;
     }
-    if tokio::time::timeout(grace, child.wait()).await.is_err() {
-        #[cfg(unix)]
-        if let Some(pid) = saved_pid {
-            unsafe {
-                let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+
+    let deadline = tokio::time::Instant::now() + grace;
+    let reaped = tokio::time::timeout(grace, child.wait()).await.is_ok();
+
+    #[cfg(unix)]
+    if let Some(pg) = pgid {
+        if reaped {
+            // Child itself exited; give remaining group members the remainder of `grace`
+            // to honor SIGTERM before escalating to SIGKILL.
+            while any_target_alive(pg, &extra) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
+        if !reaped || any_target_alive(pg, &extra) {
+            signal_group_and_descendants(pg, &extra, libc::SIGKILL);
+        }
+        if !reaped {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        // Re-check briefly after SIGKILL so callers observe zero surviving group members.
+        let kill_wait = tokio::time::Instant::now() + Duration::from_millis(500);
+        while any_target_alive(pg, &extra) && tokio::time::Instant::now() < kill_wait {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    #[cfg(not(unix))]
+    if !reaped {
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
+}
+
+/// Drop-safe background process-group teardown (`SIGTERM` -> grace -> `SIGKILL` to `-pgid`
+/// and captured descendants) for cancelled/dropped tasks.
+pub fn spawn_process_group_teardown(pgid: u32, extra_pids: Vec<u32>, grace: Duration) {
+    #[cfg(unix)]
+    {
+        signal_group_and_descendants(pgid, &extra_pids, libc::SIGTERM);
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + grace;
+            while any_target_alive(pgid, &extra_pids) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if any_target_alive(pgid, &extra_pids) {
+                signal_group_and_descendants(pgid, &extra_pids, libc::SIGKILL);
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = (pgid, extra_pids, grace);
+}
+
+/// SIGTERM the process group (and child PID), then SIGKILL the process group after `grace`.
+/// Signaling `-pid` guarantees grandchildren spawned by a child do not survive as orphans.
+pub async fn terminate(child: &mut Child, grace: Duration) {
+    let saved_pid = child.id();
+    terminate_process_group(child, saved_pid, grace).await;
 }
 
 /// `~/.hanzo/bin/<name>`, else beside this executable.
@@ -396,7 +553,10 @@ pub fn owned_by_us_alone(path: &Path) -> io::Result<()> {
     let m = std::fs::metadata(path)?;
     let me = unsafe { libc::geteuid() };
     if (m.uid() != me && m.uid() != 0) || m.permissions().mode() & 0o022 != 0 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is writable by someone else", path.display())));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is writable by someone else", path.display()),
+        ));
     }
     Ok(())
 }
@@ -515,18 +675,16 @@ mod tests {
                         continue;
                     }
                     if line.contains(&needle) {
-                        violations.push(format!(
-                            "{}:{}: {}",
-                            path.display(),
-                            lineno + 1,
-                            trimmed
-                        ));
+                        violations.push(format!("{}:{}: {}", path.display(), lineno + 1, trimmed));
                     }
                 }
             }
         }
 
-        assert!(scanned >= 25, "expected daemon/src/*.rs files, scanned {scanned}");
+        assert!(
+            scanned >= 25,
+            "expected daemon/src/*.rs files, scanned {scanned}"
+        );
         assert!(
             violations.is_empty(),
             "all daemon/src subprocesses must use proc::bg_std_cmd or proc::bg_tokio_cmd (CREATE_NO_WINDOW on Windows); found unguarded Command::new:\n{}",
@@ -548,10 +706,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_terminate_reaps_process_group_grandchildren() {
-        let pid_file = std::env::temp_dir().join(format!(
-            "hanzod-pg-test-{}.pid",
-            std::process::id()
-        ));
+        let pid_file =
+            std::env::temp_dir().join(format!("hanzod-pg-test-{}.pid", std::process::id()));
         let _ = std::fs::remove_file(&pid_file);
         let script = format!("sleep 30 & echo $! > {} && wait", pid_file.display());
         let mut child = bg_tokio_cmd("sh")
@@ -584,7 +740,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(!alive, "grandchild pid {gc_pid} survived process-group terminate");
+        assert!(
+            !alive,
+            "grandchild pid {gc_pid} survived process-group terminate"
+        );
     }
 
     #[cfg(unix)]
@@ -667,7 +826,10 @@ mod tests {
             .expect("read invocations")
             .lines()
             .count();
-        assert_eq!(hits, 1, "only 1 subprocess may have been spawned, got {hits}");
+        assert_eq!(
+            hits, 1,
+            "only 1 subprocess may have been spawned, got {hits}"
+        );
         assert!(
             !nvidia_smi_in_flight(),
             "guard must be released cleanly once the in-flight probe finishes"
@@ -698,5 +860,78 @@ mod tests {
             other => panic!("expected Output after reset, got {other:?}"),
         }
         assert!(!nvidia_smi_in_flight());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_process_group_kills_background_child_and_sigterm_trapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let bg_pid_file = dir.path().join("bg.pid");
+        let trap_pid_file = dir.path().join("trap.pid");
+        let script = format!(
+            "sleep 300 & echo $! > '{}'; \
+             sh -c \"trap '' TERM; sleep 300\" & echo $! > '{}'; \
+             sleep 300",
+            bg_pid_file.display(),
+            trap_pid_file.display(),
+        );
+        let mut cmd = bg_tokio_cmd("sh");
+        cmd.arg("-c").arg(&script);
+        let mut child = cmd.spawn().expect("spawn shell");
+        let pgid = child.id().expect("child pid");
+
+        let ready = until(Duration::from_secs(3), || {
+            let a = bg_pid_file.clone();
+            let b = trap_pid_file.clone();
+            async move {
+                std::fs::read_to_string(&a)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .is_some()
+                    && std::fs::read_to_string(&b)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .is_some()
+            }
+        })
+        .await;
+        assert!(ready, "background child pids were not written");
+        let bg_pid: i32 = std::fs::read_to_string(&bg_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let trap_pid: i32 = std::fs::read_to_string(&trap_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::kill(bg_pid, 0) },
+            0,
+            "bg child alive before teardown"
+        );
+        assert_eq!(
+            unsafe { libc::kill(trap_pid, 0) },
+            0,
+            "trapper alive before teardown"
+        );
+
+        terminate_process_group(&mut child, Some(pgid), Duration::from_millis(150)).await;
+
+        assert!(
+            !process_group_alive(pgid),
+            "process group {pgid} must be dead"
+        );
+        assert_ne!(
+            unsafe { libc::kill(bg_pid, 0) },
+            0,
+            "background child {bg_pid} survived"
+        );
+        assert_ne!(
+            unsafe { libc::kill(trap_pid, 0) },
+            0,
+            "sigterm-trapping child {trap_pid} survived"
+        );
     }
 }

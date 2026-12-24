@@ -63,7 +63,9 @@ impl Gate {
     /// `shut` closes it before the count is read: one of the two sees the other.
     pub(super) fn admit(self: &Arc<Self>) -> Option<Flight> {
         self.inflight.fetch_add(1, Ordering::SeqCst);
-        let flight = Flight { gate: Arc::clone(self) };
+        let flight = Flight {
+            gate: Arc::clone(self),
+        };
         if self.closed.load(Ordering::SeqCst) {
             return None;
         }
@@ -82,7 +84,9 @@ impl Gate {
     /// again and the count still in flight is the error.
     async fn shut(self: &Arc<Self>, limit: Duration) -> Result<Shut, usize> {
         self.closed.store(true, Ordering::SeqCst);
-        let shut = Shut { gate: Arc::clone(self) };
+        let shut = Shut {
+            gate: Arc::clone(self),
+        };
         let end = Instant::now() + limit;
         loop {
             let ended = self.idle.notified();
@@ -171,7 +175,10 @@ pub enum SwapError {
     /// An unload cancelled the swap; nothing was restored.
     Cancelled,
     /// The new engine failed; the previous plan runs again when `restored`.
-    RolledBack { cause: String, restored: bool },
+    RolledBack {
+        cause: String,
+        restored: bool,
+    },
     Failed(String),
 }
 
@@ -182,7 +189,10 @@ impl SwapError {
             Self::Unknown(m) => (404, json!({ "status": "unknown", "error": m })),
             Self::Busy(m) => (409, json!({ "status": "busy", "error": m })),
             Self::Foreign(m) => (409, json!({ "status": "foreign", "error": m })),
-            Self::Cancelled => (409, json!({ "status": "cancelled", "error": "an unload cancelled the swap" })),
+            Self::Cancelled => (
+                409,
+                json!({ "status": "cancelled", "error": "an unload cancelled the swap" }),
+            ),
             Self::RolledBack { cause, restored } => (
                 502,
                 json!({ "status": "rolled_back", "restored": restored, "error": cause }),
@@ -196,12 +206,16 @@ impl SwapError {
 /// The 503 a request gets while the engine changes.
 pub(super) fn changing() -> Response {
     let mut r = Response::error(503, "the engine is changing; retry shortly");
-    r.headers.push(("Retry-After".into(), RETRY_AFTER_SECS.to_string()));
+    r.headers
+        .push(("Retry-After".into(), RETRY_AFTER_SECS.to_string()));
     r
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// A version names a binary beside the engine in use, nothing else.
@@ -209,22 +223,169 @@ fn valid_version(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 128
         && !v.starts_with(['.', '-'])
-        && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
 }
 
 fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Saved resident-engine plan captured by [`Engine::suspend_if_idle`].
+struct SavedSuspension {
+    plan: Plan,
+    epoch: u64,
+}
+
+static SUSPENDED_PLANS: std::sync::OnceLock<
+    StdMutex<std::collections::HashMap<u64, SavedSuspension>>,
+> = std::sync::OnceLock::new();
+static NEXT_SUSPEND_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn suspended_map() -> &'static StdMutex<std::collections::HashMap<u64, SavedSuspension>> {
+    SUSPENDED_PLANS.get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+}
+
 impl Engine {
+    /// OS PID of the managed `hanzo-engine` child process, when running.
+    pub fn child_pid(&self) -> Option<u32> {
+        *self.child_pid.lock().unwrap()
+    }
+
+    /// Number of inference requests / shared reader flights currently active on the gate.
+    pub fn inflight_requests(&self) -> usize {
+        self.gate.inflight()
+    }
+
+    /// Acquires a [`Target`] carrying an active [`Flight`] on the running managed engine.
+    pub fn serving_target(&self) -> Option<Target> {
+        let (port, flight) = self.serving()?;
+        Some(Target {
+            port,
+            runtime: "hanzo-engine".to_string(),
+            flight: Some(flight),
+        })
+    }
+
+    /// True if the managed resident engine is currently running and serves `model`.
+    pub fn serves_model(&self, model: &str) -> bool {
+        if self.port().is_none() {
+            return false;
+        }
+        let target = model.trim();
+        if target.is_empty() {
+            return false;
+        }
+        if self.active_model_id().as_deref() == Some(target)
+            || self.launch_hint.lock().unwrap().as_deref() == Some(target)
+        {
+            return true;
+        }
+        if self
+            .served_models
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == target)
+        {
+            return true;
+        }
+        self.loaded_model_ids().iter().any(|m| m == target)
+    }
+
+    /// Loopback URL of the running managed resident engine, if any.
+    pub fn resident_model_url(&self) -> Option<String> {
+        self.port().map(|p| format!("http://127.0.0.1:{p}"))
+    }
+
+    /// Cleanly unloads the managed resident serving engine if it is loaded and idle (0 active
+    /// requests after waiting up to `drain`), pausing autostart so the exclusive GPU job can
+    /// use the host's unified memory and `max_concurrent_large_models=1` slot without races.
+    ///
+    /// Returns:
+    /// - `Ok(None)` if no managed resident engine is currently running.
+    /// - `Ok(Some(token))` once unloaded and reaped; pass `token` to [`Self::restore_suspended`].
+    /// - `Err(WouldBlock)` if requests are still in flight past `drain` (engine untouched).
+    pub async fn suspend_if_idle(&self, who: &str, drain: Duration) -> io::Result<Option<u64>> {
+        let lease = self.lease("job_suspend", who).await;
+        if self.port().is_none() {
+            return Ok(None);
+        }
+        lease.phase("draining");
+        let _shut = self.drain(drain).await?;
+        let plan = self.plan();
+        lease.phase("unloading");
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.unload_locked(true).await;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let token = NEXT_SUSPEND_TOKEN.fetch_add(1, Ordering::Relaxed);
+        suspended_map()
+            .lock()
+            .unwrap()
+            .insert(token, SavedSuspension { plan, epoch });
+        self.logs.push(
+            "INFO",
+            format!("suspended idle resident hanzo-engine for exclusive GPU job `{who}`"),
+        );
+        Ok(Some(token))
+    }
+
+    /// Restores the resident engine plan previously suspended under `token`.
+    /// No-ops cleanly if an operator explicitly loaded, unloaded, or swapped the engine
+    /// while the exclusive job was running (`epoch` changed or engine already serving).
+    pub async fn restore_suspended(&self, token: u64) -> io::Result<Option<u16>> {
+        let Some(saved) = suspended_map().lock().unwrap().remove(&token) else {
+            return Ok(self.port());
+        };
+        let lease = self.lease("job_restore", "tasks-worker").await;
+        if self.epoch.load(Ordering::Acquire) != saved.epoch || self.port().is_some() {
+            return Ok(self.port());
+        }
+        lease.phase("restoring");
+        self.maintenance_paused.store(false, Ordering::Release);
+        self.stage(&saved.plan, Duration::from_secs(30));
+        let res = self
+            .start_model_locked(
+                saved.plan.hint.as_deref(),
+                None,
+                None,
+                Engine::start_timeout(),
+            )
+            .await;
+        *self.staged.lock().unwrap() = None;
+        match res {
+            Ok(port) => {
+                self.logs.push(
+                    "INFO",
+                    format!("restored resident hanzo-engine on :{port} after exclusive GPU job"),
+                );
+                Ok(Some(port))
+            }
+            Err(e) => {
+                self.logs.push(
+                    "ERROR",
+                    format!("failed to restore resident hanzo-engine after exclusive GPU job: {e}"),
+                );
+                Err(e)
+            }
+        }
+    }
+
     /// The lease on the GPU. Waits behind whoever holds it, in order.
     pub(super) async fn lease(&self, what: &'static str, who: &str) -> Lease<'_> {
         self.queued.fetch_add(1, Ordering::SeqCst);
         let guard = self.lifecycle.lock().await;
         self.queued.fetch_sub(1, Ordering::SeqCst);
-        *self.lease.lock().unwrap() =
-            Some(Holder { what, who: who.to_string(), since: now_unix(), phase: "held" });
-        Lease { engine: self, _guard: guard }
+        *self.lease.lock().unwrap() = Some(Holder {
+            what,
+            who: who.to_string(),
+            since: now_unix(),
+            phase: "held",
+        });
+        Lease {
+            engine: self,
+            _guard: guard,
+        }
     }
 
     /// A flight on the engine that serves now, with its port.
@@ -236,7 +397,8 @@ impl Engine {
     /// `engine` in `hanzod.json`, with the plan a swap has staged over it.
     pub(super) fn engine_config(&self) -> Value {
         let mut cfg = config().get("engine").cloned().unwrap_or_default();
-        if let (Some(over), Some(map)) = (self.staged.lock().unwrap().as_ref(), cfg.as_object_mut()) {
+        if let (Some(over), Some(map)) = (self.staged.lock().unwrap().as_ref(), cfg.as_object_mut())
+        {
             for (k, v) in over.as_object().into_iter().flatten() {
                 map.insert(k.clone(), v.clone());
             }
@@ -262,7 +424,10 @@ impl Engine {
             Ok(shut) => Ok(Some(shut)),
             Err(n) => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!("{n} request(s) still in flight after {}s; the engine is untouched", limit.as_secs()),
+                format!(
+                    "{n} request(s) still in flight after {}s; the engine is untouched",
+                    limit.as_secs()
+                ),
             )),
         }
     }
@@ -280,16 +445,23 @@ impl Engine {
         ecfg: &Value,
         epoch: u64,
     ) -> io::Result<()> {
-        let wait = ecfg.get("admit_wait_secs").and_then(Value::as_u64).unwrap_or(0);
+        let wait = ecfg
+            .get("admit_wait_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let end = Instant::now() + Duration::from_secs(wait);
         let mut told = Instant::now() - Duration::from_secs(3600);
         loop {
-            let err = match crate::memory_admission::check_spawn_admission(spec.id(), spec.estimated_weights_bytes()) {
+            let err = match crate::memory_admission::check_spawn_admission(
+                spec.id(),
+                spec.estimated_weights_bytes(),
+            ) {
                 Ok(()) => return Ok(()),
                 Err(e) => e,
             };
             if err.kind() != io::ErrorKind::OutOfMemory || Instant::now() >= end {
-                self.logs.push("ERROR", format!("unified-memory admission denied: {err}"));
+                self.logs
+                    .push("ERROR", format!("unified-memory admission denied: {err}"));
                 return Err(err);
             }
             if self.epoch.load(Ordering::Acquire) != epoch {
@@ -300,7 +472,10 @@ impl Engine {
             }
             if told.elapsed() >= Duration::from_secs(60) {
                 told = Instant::now();
-                self.logs.push("INFO", format!("waiting for unified-memory admission: {err}"));
+                self.logs.push(
+                    "INFO",
+                    format!("waiting for unified-memory admission: {err}"),
+                );
                 if let Some(h) = self.lease.lock().unwrap().as_mut() {
                     h.phase = "awaiting_admission";
                 }
@@ -311,9 +486,10 @@ impl Engine {
 
     /// The lease, the gate and the last swap, for `GET /v1/ai/status`.
     pub(super) fn lease_json(&self) -> Value {
-        let holder = self.lease.lock().unwrap().clone().map(|h| {
-            json!({ "what": h.what, "who": h.who, "since": h.since, "phase": h.phase })
-        });
+        let holder =
+            self.lease.lock().unwrap().clone().map(
+                |h| json!({ "what": h.what, "who": h.who, "since": h.since, "phase": h.phase }),
+            );
         let cfg = config();
         json!({
             "gpu": cfg.pointer("/engine/gpu").and_then(Value::as_str).unwrap_or("0"),
@@ -355,31 +531,45 @@ impl Engine {
         let mut next = prev.clone();
         if let Some(sha) = &req.sha256 {
             if !is_sha256(sha) {
-                return Err(SwapError::Invalid("sha256 must be 64 lowercase hex digits".into()));
+                return Err(SwapError::Invalid(
+                    "sha256 must be 64 lowercase hex digits".into(),
+                ));
             }
         }
         if let Some(v) = &req.version {
             if !valid_version(v) {
-                return Err(SwapError::Invalid(format!("`{v}` is not an engine version")));
+                return Err(SwapError::Invalid(format!(
+                    "`{v}` is not an engine version"
+                )));
             }
             let dir = prev
                 .bin
                 .as_deref()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf)
-                .ok_or_else(|| SwapError::Invalid("no engine binary is configured to sit beside".into()))?;
+                .ok_or_else(|| {
+                    SwapError::Invalid("no engine binary is configured to sit beside".into())
+                })?;
             let bin = dir.join(format!("hanzo-engine-{v}"));
             if !bin.is_file() {
-                return Err(SwapError::Unknown(format!("{} is not installed", bin.display())));
+                return Err(SwapError::Unknown(format!(
+                    "{} is not installed",
+                    bin.display()
+                )));
             }
             next.bin = Some(bin);
         }
         if let Some(dir) = &req.checkpoint {
             if !dir.is_absolute() {
-                return Err(SwapError::Invalid("checkpoint must be an absolute path".into()));
+                return Err(SwapError::Invalid(
+                    "checkpoint must be an absolute path".into(),
+                ));
             }
             if !dir.is_dir() {
-                return Err(SwapError::Unknown(format!("{} is not a directory", dir.display())));
+                return Err(SwapError::Unknown(format!(
+                    "{} is not a directory",
+                    dir.display()
+                )));
             }
             match &prev.config_file {
                 Some(cfg) => next.config_file = Some(reroot(cfg, dir)?),
@@ -411,7 +601,12 @@ impl Engine {
         let auth = runtimes::upstream_auth_header("hanzo-engine");
         let reply = crate::attest::engine_identity(port, auth.as_deref(), None)
             .await
-            .map_err(|e| io::Error::other(format!("the engine did not say what it loaded: {}", e.reason())))?;
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "the engine did not say what it loaded: {}",
+                    e.reason()
+                ))
+            })?;
         Ok((port, reply))
     }
 
@@ -441,15 +636,26 @@ impl Engine {
             .drain(drain)
             .await
             .map_err(|e| SwapError::Busy(e.to_string()))?;
-        self.logs.push("INFO", format!("engine swap by `{}`: {prev:?} -> {next:?}", req.who));
+        self.logs.push(
+            "INFO",
+            format!("engine swap by `{}`: {prev:?} -> {next:?}", req.who),
+        );
         self.maintenance_paused.store(false, Ordering::Release);
         let epoch = self.epoch.load(Ordering::Acquire);
 
         lease.phase("starting");
         let started = self.bring_up(&next, admit).await;
         let verified = match started {
-            Ok((port, reply)) => verify(&req, &next, &before, &served_before, port, &reply, &self.served_models.lock().unwrap())
-                .map(|()| (port, reply)),
+            Ok((port, reply)) => verify(
+                &req,
+                &next,
+                &before,
+                &served_before,
+                port,
+                &reply,
+                &self.served_models.lock().unwrap(),
+            )
+            .map(|()| (port, reply)),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 *self.staged.lock().unwrap() = None;
                 self.record(json!({ "status": "cancelled", "who": req.who, "at": now_unix() }));
@@ -462,7 +668,9 @@ impl Engine {
                 lease.phase("persisting");
                 if let Err(e) = self.persist_plan(&next) {
                     *self.staged.lock().unwrap() = None;
-                    return Err(SwapError::Failed(format!("the engine is up but the plan was not saved: {e}")));
+                    return Err(SwapError::Failed(format!(
+                        "the engine is up but the plan was not saved: {e}"
+                    )));
                 }
                 *self.staged.lock().unwrap() = None;
                 self.reload_count.fetch_add(1, Ordering::Relaxed);
@@ -480,7 +688,10 @@ impl Engine {
                 Ok(out)
             }
             Err(cause) => {
-                self.logs.push("ERROR", format!("engine swap failed ({cause}); restoring the previous plan"));
+                self.logs.push(
+                    "ERROR",
+                    format!("engine swap failed ({cause}); restoring the previous plan"),
+                );
                 lease.phase("rolling_back");
                 self.unload_locked(false).await;
                 *self.staged.lock().unwrap() = None;
@@ -497,7 +708,10 @@ impl Engine {
                             .as_ref()
                             .map_or(true, |b| base_sha(b) == base_sha(&reply)),
                         Err(e) => {
-                            self.logs.push("ERROR", format!("the previous engine did not come back: {e}"));
+                            self.logs.push(
+                                "ERROR",
+                                format!("the previous engine did not come back: {e}"),
+                            );
                             false
                         }
                     }
@@ -518,7 +732,9 @@ impl Engine {
     pub(super) async fn identity_reply(&self) -> Option<Value> {
         let port = self.port()?;
         let auth = runtimes::upstream_auth_header("hanzo-engine");
-        crate::attest::engine_identity(port, auth.as_deref(), None).await.ok()
+        crate::attest::engine_identity(port, auth.as_deref(), None)
+            .await
+            .ok()
     }
 
     fn persist_plan(&self, plan: &Plan) -> io::Result<()> {
@@ -562,13 +778,17 @@ fn verify(
         .ok_or_else(|| format!("the engine on :{port} reports no base_model_sha256"))?;
     if let Some(want) = &req.sha256 {
         if sha != want {
-            return Err(format!("base_model_sha256 is {sha}, not the {want} asked for"));
+            return Err(format!(
+                "base_model_sha256 is {sha}, not the {want} asked for"
+            ));
         }
     } else if req.checkpoint.is_none() {
         // The same checkpoint on another binary: the weights it measured must not change.
         if let Some(was) = before.as_ref().and_then(base_sha) {
             if was != sha {
-                return Err(format!("base_model_sha256 changed from {was} to {sha} without a new checkpoint"));
+                return Err(format!(
+                    "base_model_sha256 changed from {was} to {sha} without a new checkpoint"
+                ));
             }
         }
     }
@@ -581,15 +801,25 @@ fn verify(
         if said != want {
             return Err(format!("engine_version is {said}, not {want}"));
         }
-        if let (Some(theirs), Some(bin)) = (reply.get("binary_sha256").and_then(Value::as_str), &next.bin) {
-            let ours = crate::pins::sha256_file(bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+        if let (Some(theirs), Some(bin)) = (
+            reply.get("binary_sha256").and_then(Value::as_str),
+            &next.bin,
+        ) {
+            let ours =
+                crate::pins::sha256_file(bin).map_err(|e| format!("{}: {e}", bin.display()))?;
             if theirs != ours {
-                return Err(format!("binary_sha256 is {theirs}, not {ours} of {}", bin.display()));
+                return Err(format!(
+                    "binary_sha256 is {theirs}, not {ours} of {}",
+                    bin.display()
+                ));
             }
         }
     }
     if req.checkpoint.is_none() {
-        let missing: Vec<_> = served_before.iter().filter(|m| !served.contains(m)).collect();
+        let missing: Vec<_> = served_before
+            .iter()
+            .filter(|m| !served.contains(m))
+            .collect();
         if !missing.is_empty() {
             return Err(format!("the new engine no longer serves {missing:?}"));
         }
@@ -632,22 +862,35 @@ fn reroot(config: &Path, checkpoint: &Path) -> Result<PathBuf, SwapError> {
         .replace(&format!("\"{old}\""), &format!("\"{new}\""))
         .replace(&format!("\"{old}/"), &format!("\"{new}/"));
     let dir = paths::data().join("engine");
-    std::fs::create_dir_all(&dir).map_err(|e| SwapError::Failed(format!("{}: {e}", dir.display())))?;
-    let stem = checkpoint.file_name().and_then(|s| s.to_str()).unwrap_or("checkpoint");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| SwapError::Failed(format!("{}: {e}", dir.display())))?;
+    let stem = checkpoint
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("checkpoint");
     let tag = {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(rooted.as_bytes()))[..12].to_string()
     };
     let file = dir.join(format!("{stem}-{tag}.toml"));
-    std::fs::write(&file, rooted).map_err(|e| SwapError::Failed(format!("{}: {e}", file.display())))?;
+    std::fs::write(&file, rooted)
+        .map_err(|e| SwapError::Failed(format!("{}: {e}", file.display())))?;
     Ok(file)
 }
 
 impl Engine {
     /// `POST /v1/ai/swap`: `{ "version"?, "checkpoint"?, "sha256"?, "drain_secs"?, "admit_secs"? }`.
-    pub(super) async fn handle_swap(&self, who: &str, standing: Standing<'_>, req: &Request) -> Response {
+    pub(super) async fn handle_swap(
+        &self,
+        who: &str,
+        standing: Standing<'_>,
+        req: &Request,
+    ) -> Response {
         if let Err(resp) = authorize_lifecycle_caller(standing) {
-            self.logs.push("WARN", format!("rejected unauthorized engine swap by `{who}`"));
+            self.logs.push(
+                "WARN",
+                format!("rejected unauthorized engine swap by `{who}`"),
+            );
             return resp;
         }
         let body: Value = match serde_json::from_slice(&req.body) {
