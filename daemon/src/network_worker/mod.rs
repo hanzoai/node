@@ -352,14 +352,14 @@ impl NetworkWorker {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .or_else(|| active_id.as_ref().map(me::label))
-            .unwrap_or_else(|| format!("node/{device_id}"));
+            .unwrap_or_default();
         let org_id = policy
             .org_id
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .or_else(|| active_id.as_ref().map(|i| i.owner.clone()))
-            .unwrap_or_else(|| "community".to_string());
+            .unwrap_or_default();
         (device_id, owner_subject, org_id)
     }
 

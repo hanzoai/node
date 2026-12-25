@@ -278,7 +278,9 @@ pub fn detect_community_profile_with_vm(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Zen8ContributorDevice {
     pub device_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub owner_subject: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub org_id: String,
     pub opted_in: bool,
     pub consent_signed: bool,
@@ -303,6 +305,7 @@ pub struct Zen8Heartbeat {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommunityNodeRegistration {
+    #[serde(flatten)]
     pub device: Zen8ContributorDevice,
     pub share_scope: String,
     pub public_key: String,

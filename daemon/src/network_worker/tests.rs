@@ -489,8 +489,11 @@ impl MockNetworkCloud {
                     ("POST", "/v1/network/nodes/register") => {
                         regs_c.fetch_add(1, Ordering::SeqCst);
                         let v: Value = serde_json::from_str(&body_str).unwrap_or_default();
-                        // Enforce zero personal provider_accounts leakage & share_scope == "network".
+                        // Enforce flat wire contract matching Cloud CommunityNodeRegisterIn
+                        // plus zero personal provider_accounts leakage & share_scope == "network".
                         assert_eq!(v["share_scope"], "network");
+                        assert!(v["device_id"].as_str().is_some_and(|s| !s.is_empty()));
+                        assert!(v.get("device").is_none());
                         assert!(v.get("provider_accounts").is_none());
                         if let Some(pk) = v.get("public_key").and_then(Value::as_str) {
                             *pk_c.lock().unwrap() = Some(pk.to_string());
@@ -498,7 +501,7 @@ impl MockNetworkCloud {
                         (
                             201,
                             json!({
-                                "device_id": v["device"]["device_id"],
+                                "device_id": v["device_id"],
                                 "share_scope": "network",
                                 "backend": v["backend"],
                                 "tier": v["tier"],
