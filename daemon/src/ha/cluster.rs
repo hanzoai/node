@@ -2146,6 +2146,12 @@ impl QuasarBackend {
             }
         }
         let _apply = self.sync_mu.lock().await;
+        // While the sync RPC was in flight a pushed commit can have met
+        // this read barrier. Discard the obsolete response under the same
+        // lock as push delivery. Never resubmit its already committed tip.
+        if min_rev > 0 && self.store.current_revision() >= min_rev {
+            return Ok(());
+        }
         for (cert_bytes, rec_bytes) in resp.bundles {
             let cert = decode_quorum_cert(&cert_bytes).map_err(BackendError::from)?;
             let records = decode_records_bundle(&rec_bytes)
