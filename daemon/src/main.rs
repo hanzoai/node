@@ -52,6 +52,8 @@ mod link;
 mod local_models;
 #[allow(dead_code)]
 mod local_zap;
+#[allow(dead_code)]
+mod zap_ws;
 mod machine;
 mod me;
 mod memory_admission;

@@ -62,11 +62,9 @@ use config::{load_worker_config, WorkerLiveState};
 #[cfg(test)]
 use config::{load_worker_config_at, persist_worker_config_at};
 pub(crate) use delivery::safe_id;
-use delivery::sse_data_matches_job_namespace;
 pub(crate) use hardware::companion_hanzo_link_running;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -776,94 +774,141 @@ impl TasksWorker {
             .unwrap_or(0)
     }
 
-    fn spawn_sse_listener(self: &Arc<Self>) {
+    /// Maintains ONE persistent native bidirectional ZAP stream to
+    /// `/v1/workflow/zap/<worker_id>` (zero HTTP SSE threads, zero polling).
+    fn spawn_zap_listener(self: &Arc<Self>) {
+        const METHOD_WF_ATTACH: u32 = 0x0300;
+        const METHOD_WF_READY: u32 = 0x0301;
+        const METHOD_WF_WAKE_PUSH: u32 = 0x0302;
+        const ATTACH_PROMISE: u32 = 1;
+
         let me = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("hanzod-tasks-sse".into())
-            .spawn(move || {
-                while !me.stopped.load(Ordering::Relaxed) {
-                    let cfg = me.cfg.lock().unwrap().clone();
-                    let Some(tok) = me.active_token() else {
-                        std::thread::sleep(Duration::from_secs(5));
-                        continue;
-                    };
-                    if !cfg.enabled {
-                        std::thread::sleep(Duration::from_secs(3));
-                        continue;
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_secs(1);
+            while !me.stopped.load(Ordering::Relaxed) {
+                let cfg = me.cfg.lock().unwrap().clone();
+                if !cfg.enabled {
+                    me.state.lock().unwrap().sse_connected = false;
+                    tokio::select! {
+                        _ = me.wake_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     }
-                    if let Err(err) = delivery::validate_transport_endpoint(
-                        &cfg.cloud_api,
-                        cfg.zap_pq_configured(),
-                    ) {
-                        me.state.lock().unwrap().last_error = Some(err);
-                        me.state.lock().unwrap().sse_connected = false;
-                        std::thread::sleep(Duration::from_secs(10));
-                        continue;
+                    continue;
+                }
+                let Some(tok) = me.active_token() else {
+                    me.state.lock().unwrap().sse_connected = false;
+                    tokio::select! {
+                        _ = me.wake_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     }
-                    let url = format!("{}{ENGINE_API}/events", cfg.cloud_api);
-                    let req = ureq::get(&url)
-                        .set("Authorization", &format!("Bearer {tok}"))
-                        .set("Accept", "text/event-stream")
-                        .timeout(Duration::from_secs(300));
-                    match req.call() {
-                        Ok(resp) => {
-                            me.state.lock().unwrap().sse_connected = true;
-                            me.wake();
-                            let mut pending_kind = false;
-                            let mut saw_data = false;
-                            let reader = BufReader::new(resp.into_reader());
-                            for line in reader.lines() {
-                                if me.stopped.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let Ok(l) = line else {
-                                    break;
-                                };
-                                if let Some(ev_name) = l.strip_prefix("event:") {
-                                    let kind = ev_name.trim();
-                                    pending_kind = matches!(
-                                        kind,
-                                        "activity.scheduled"
-                                            | "activity.deferred"
-                                            | "activity.retrying"
-                                            | "activity.timedout"
-                                            | "workflow.started"
-                                            | "schedule.triggered"
-                                    );
-                                    saw_data = false;
-                                } else if pending_kind {
-                                    if let Some(raw_data) = l.strip_prefix("data:") {
-                                        saw_data = true;
-                                        if sse_data_matches_job_namespace(raw_data.trim()) {
-                                            me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
-                                            me.wake();
+                    continue;
+                };
+                if let Err(err) = delivery::validate_transport_endpoint(
+                    &cfg.cloud_api,
+                    cfg.zap_pq_configured(),
+                ) {
+                    me.state.lock().unwrap().last_error = Some(err);
+                    me.state.lock().unwrap().sse_connected = false;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+
+                let path = format!("/v1/workflow/zap/{}", cfg.worker_id);
+                let Ok(ws_url) = crate::zap_ws::ws_url_for(&cfg.cloud_api, &path) else {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    continue;
+                };
+
+                match crate::zap_ws::ZapWsStream::connect(&ws_url).await {
+                    Ok(mut ws) => {
+                        let queues = me.claim_queues();
+                        let (busy, _) = me.busy_status().await;
+                        let attach_body = serde_json::to_vec(&json!({
+                            "worker_id": cfg.worker_id,
+                            "queues": queues,
+                            "idle": busy.is_none(),
+                        }))
+                        .unwrap_or_default();
+                        let attach_frame = zaphttp::router_request(
+                            METHOD_WF_ATTACH,
+                            ATTACH_PROMISE,
+                            tok.as_bytes(),
+                            &attach_body,
+                        );
+                        if ws.send_binary(&attach_frame).await.is_err() {
+                            me.state.lock().unwrap().sse_connected = false;
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(30));
+                            continue;
+                        }
+                        let attached = match ws.recv_binary().await {
+                            Ok(Some(raw)) => zaphttp::router_response_parts(&raw)
+                                .map(|(status, _, _)| status == 200)
+                                .unwrap_or(false),
+                            _ => false,
+                        };
+                        if !attached {
+                            me.state.lock().unwrap().sse_connected = false;
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(30));
+                            continue;
+                        }
+
+                        backoff = Duration::from_secs(1);
+                        me.state.lock().unwrap().sse_connected = true;
+                        me.wake();
+
+                        let mut promise: u32 = ATTACH_PROMISE + 1;
+                        while !me.stopped.load(Ordering::Relaxed) {
+                            tokio::select! {
+                                frame = ws.recv_binary() => {
+                                    match frame {
+                                        Ok(Some(raw)) => {
+                                            if let Ok((200, p, body)) = zaphttp::router_response_parts(&raw) {
+                                                if p == ATTACH_PROMISE && body.len() >= 4 {
+                                                    let op = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                                                    if op == METHOD_WF_WAKE_PUSH {
+                                                        me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
+                                                        me.wake();
+                                                    }
+                                                }
+                                            }
                                         }
-                                        pending_kind = false;
-                                    } else if l.is_empty() {
-                                        if !saw_data {
-                                            me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
-                                            me.wake();
-                                        }
-                                        pending_kind = false;
+                                        Ok(None) | Err(_) => break,
                                     }
                                 }
+                                _ = me.idle_notify.notified() => {
+                                    let ready_body = serde_json::to_vec(&json!({
+                                        "queues": me.claim_queues(),
+                                        "idle": true,
+                                    }))
+                                    .unwrap_or_default();
+                                    let req = zaphttp::router_request(METHOD_WF_READY, promise, &[], &ready_body);
+                                    promise = promise.wrapping_add(1).max(2);
+                                    if ws.send_binary(&req).await.is_err() {
+                                        break;
+                                    }
+                                    me.wake();
+                                }
                             }
-                            me.state.lock().unwrap().sse_connected = false;
                         }
-                        Err(_) => {
-                            me.state.lock().unwrap().sse_connected = false;
-                        }
+                        me.state.lock().unwrap().sse_connected = false;
                     }
-                    if !me.stopped.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_secs(3));
+                    Err(_) => {
+                        me.state.lock().unwrap().sse_connected = false;
                     }
                 }
-            })
-            .ok();
+                if !me.stopped.load(Ordering::Relaxed) {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
+            }
+        });
     }
 
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        self.spawn_sse_listener();
+        self.spawn_zap_listener();
         let me = Arc::clone(self);
         tokio::spawn(async move {
             let mut hb_tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
@@ -895,10 +940,9 @@ impl TasksWorker {
                     registered = true;
                 }
 
+                // Pure push-triggered non-blocking drain (wait_secs = 0; zero long-polling).
                 while !me.stopped.load(Ordering::Relaxed) {
-                    let sse_up = me.state.lock().unwrap().sse_connected;
-                    let wait_secs = if sse_up { 0 } else { 2 };
-                    match me.poll_and_dispatch(&tok, wait_secs).await {
+                    match me.poll_and_dispatch(&tok, 0).await {
                         Ok(true) => match me.active_token() {
                             Some(next) => tok = next,
                             None => break,

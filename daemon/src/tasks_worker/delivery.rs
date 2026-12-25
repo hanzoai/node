@@ -13,6 +13,7 @@ use std::time::Duration;
 /// (`gpu` or `gpu-jobs`), or carries no namespace field (fail-open). Filtering out
 /// unrelated namespaces (`fleet`, `default`, etc.) stops every machine in the fleet
 /// from firing a multi-queue `/activities/claim` storm on heartbeats and cron ticks.
+#[allow(dead_code)]
 pub(super) fn sse_data_matches_job_namespace(raw: &str) -> bool {
     if raw.is_empty() {
         return true;

@@ -826,23 +826,239 @@ impl NetworkWorker {
         })
     }
 
-    /// Spawns the background pull-loop alongside `TasksWorker`, with clean shutdown support.
+    /// Runs one persistent native bidirectional ZAP session (`/v1/network/zap/<device_id>`).
+    /// Zero HTTP polling loops: tasks and settlement events are pushed straight
+    /// from Cloud to this worker over the open full-duplex ZAP stream, and signed
+    /// receipts + idle state changes flow back over the same stream.
+    pub async fn run_zap_session_once(&self) -> Result<(), String> {
+        const METHOD_NET_ATTACH: u32 = 0x0200;
+        const METHOD_NET_STATE: u32 = 0x0201;
+        const METHOD_NET_TASK_PUSH: u32 = 0x0202;
+        const METHOD_NET_SUBMIT: u32 = 0x0203;
+        const METHOD_NET_SETTLE_PUSH: u32 = 0x0204;
+        const ATTACH_PROMISE: u32 = 1;
+
+        let policy = match self.load_active_policy() {
+            Ok(p) => p,
+            Err(why) => {
+                self.metrics.dormant_skips.fetch_add(1, Ordering::Relaxed);
+                let mut st = self.state.lock().unwrap();
+                st.dormant = true;
+                st.dormant_reason = Some(why.clone());
+                st.registered = false;
+                return Err(why);
+            }
+        };
+        let Some(tok) = self.active_token() else {
+            return Err("network_worker: no active IAM token".to_string());
+        };
+        let kp = self.ensure_keypair()?;
+        let profile = self.hardware_profile(&policy);
+        let (device_id, _, _) = self.resolve_device_identity(&policy, &kp);
+        let api = self.cfg.lock().unwrap().cloud_api.clone();
+        let ws_url = crate::zap_ws::ws_url_for(&api, &format!("/v1/network/zap/{device_id}"))?;
+
+        let mut ws = crate::zap_ws::ZapWsStream::connect(&ws_url)
+            .await
+            .map_err(|e| format!("network_worker zap connect {ws_url}: {e}"))?;
+
+        let (busy_reason, gpu_util) = self.busy_status(&policy).await;
+        let is_idle = busy_reason.is_none();
+        let attach_payload = serde_json::to_vec(&json!({
+            "device_id": device_id,
+            "share_scope": COMMUNITY_SHARE_SCOPE,
+            "public_key": kp.public_key_base64url(),
+            "backend": profile.backend.as_str(),
+            "memory_gb": profile.memory_gb,
+            "opted_in": true,
+            "consent_signed": true,
+            "heartbeats": [{
+                "device_id": device_id,
+                "timestamp": rfc3339_now_utc(),
+                "opted_in": true,
+                "idle": is_idle,
+                "signed": true,
+            }],
+        }))
+        .map_err(|e| e.to_string())?;
+
+        ws.send_binary(&zaphttp::router_request(
+            METHOD_NET_ATTACH,
+            ATTACH_PROMISE,
+            tok.as_bytes(),
+            &attach_payload,
+        ))
+        .await
+        .map_err(|e| format!("network_worker zap attach send: {e}"))?;
+
+        let ack_raw = ws
+            .recv_binary()
+            .await
+            .map_err(|e| format!("network_worker zap attach recv: {e}"))?
+            .ok_or_else(|| "network_worker zap closed before attach ack".to_string())?;
+        let (status, _, body) = zaphttp::router_response_parts(&ack_raw)
+            .map_err(|e| format!("network_worker zap attach decode: {e}"))?;
+        if status != 200 {
+            return Err(format!(
+                "network_worker zap attach refused ({status}): {}",
+                String::from_utf8_lossy(body)
+            ));
+        }
+
+        self.metrics.registrations.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.dormant = false;
+            st.dormant_reason = None;
+            st.registered = true;
+            st.device_id = Some(device_id.clone());
+            st.public_key_hex = Some(kp.public_key_hex());
+            st.public_key_b64url = Some(kp.public_key_base64url());
+            st.backend = Some(profile.backend);
+            st.tier = Some(profile.tier);
+            st.memory_gb = profile.memory_gb;
+            st.busy = !is_idle;
+            st.busy_reason = busy_reason;
+            st.gpu_util_pct = gpu_util;
+            st.last_heartbeat = Some(rfc3339_now_utc());
+            st.last_error = None;
+        }
+
+        let mut next_promise: u32 = ATTACH_PROMISE + 1;
+        while !self.stopped.load(Ordering::Relaxed) {
+            tokio::select! {
+                incoming = ws.recv_binary() => {
+                    let Some(raw) = incoming.map_err(|e| format!("network_worker zap recv: {e}"))? else {
+                        return Ok(());
+                    };
+                    let Ok((resp_status, resp_promise, resp_body)) = zaphttp::router_response_parts(&raw) else {
+                        continue;
+                    };
+                    if resp_promise != ATTACH_PROMISE || resp_status != 200 || resp_body.len() < 4 {
+                        continue;
+                    }
+                    let op = u32::from_le_bytes(resp_body[0..4].try_into().unwrap());
+                    let payload_bytes = &resp_body[4..];
+                    match op {
+                        METHOD_NET_TASK_PUSH => {
+                            let Ok(lease) = serde_json::from_slice::<TaskLease>(payload_bytes) else {
+                                continue;
+                            };
+                            self.metrics.tasks_leased.fetch_add(1, Ordering::Relaxed);
+                            let kind = match validate_leased_task(&lease, &device_id, &profile) {
+                                Ok(k) => k,
+                                Err(err) => {
+                                    self.metrics.tasks_rejected_local.fetch_add(1, Ordering::Relaxed);
+                                    self.state.lock().unwrap().last_error = Some(err.to_string());
+                                    continue;
+                                }
+                            };
+                            let output = execute_validated_typed_task(&lease, kind, &profile);
+                            let receipt_payload = ReceiptPayload {
+                                lease_id: lease.lease_id.clone(),
+                                task_id: lease.task_id.clone(),
+                                task_kind: lease.task_kind.trim().to_ascii_lowercase(),
+                                device_id: device_id.clone(),
+                                epoch_date: lease.epoch_date.clone(),
+                                nonce: lease.nonce.clone(),
+                                output_digest: output.output_digest,
+                                verifier_passed: output.verifier_passed,
+                                verifier_pass_rate: output.verifier_pass_rate,
+                                frobenius_norm: output.frobenius_norm,
+                                cosine_similarity: output.cosine_similarity,
+                                issued_at: rfc3339_now_utc(),
+                            };
+                            let (receipt_id, signature) = sign_community_receipt(&kp, &receipt_payload)?;
+                            verify_community_receipt(
+                                &kp.public_key_base64url(),
+                                &receipt_id,
+                                &receipt_payload,
+                                &signature,
+                            )?;
+                            let submit_req = SubmitReceiptRequest {
+                                receipt_id: receipt_id.clone(),
+                                payload: receipt_payload,
+                                signature,
+                                observed_frobenius_norm: None,
+                            };
+                            let submit_bytes = serde_json::to_vec(&submit_req).map_err(|e| e.to_string())?;
+                            let p = next_promise;
+                            next_promise = next_promise.wrapping_add(1).max(2);
+                            ws.send_binary(&zaphttp::router_request(METHOD_NET_SUBMIT, p, &[], &submit_bytes))
+                                .await
+                                .map_err(|e| format!("network_worker zap submit send: {e}"))?;
+                            self.metrics.receipts_submitted.fetch_add(1, Ordering::Relaxed);
+                            self.state.lock().unwrap().last_receipt_id = Some(receipt_id);
+                        }
+                        METHOD_NET_SETTLE_PUSH => {
+                            if let Some(ref sc) = self.settlement {
+                                let sc_clone = Arc::clone(sc);
+                                let _ = tokio::task::spawn_blocking(move || sc_clone.poll_and_settle_once()).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ = self.idle_notify.notified() => {
+                    let (b_reason, util) = self.busy_status(&policy).await;
+                    let idle_now = b_reason.is_none();
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.busy = !idle_now;
+                        st.busy_reason = b_reason;
+                        st.gpu_util_pct = util;
+                        st.last_heartbeat = Some(rfc3339_now_utc());
+                    }
+                    let state_bytes = serde_json::to_vec(&json!({
+                        "device_id": device_id,
+                        "timestamp": rfc3339_now_utc(),
+                        "opted_in": true,
+                        "idle": idle_now,
+                        "signed": true,
+                    }))
+                    .map_err(|e| e.to_string())?;
+                    let p = next_promise;
+                    next_promise = next_promise.wrapping_add(1).max(2);
+                    ws.send_binary(&zaphttp::router_request(METHOD_NET_STATE, p, &[], &state_bytes))
+                        .await
+                        .map_err(|e| format!("network_worker zap state send: {e}"))?;
+                    self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
+                }
+                _ = self.wake_notify.notified() => {
+                    // Re-check policy on wake; drop session cleanly if user opted out.
+                    if self.load_active_policy().is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Spawns the native bidirectional ZAP session manager (zero HTTP polling loops).
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            let interval_dur = me.cfg.lock().unwrap().heartbeat_interval;
-            let mut ticker = tokio::time::interval(interval_dur);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
+            let mut backoff = Duration::from_secs(1);
             while !me.stopped.load(Ordering::Relaxed) {
-                let _ = me.run_once().await;
-                if me.stopped.load(Ordering::Relaxed) {
-                    break;
+                if me.load_active_policy().is_err() {
+                    me.metrics.dormant_skips.fetch_add(1, Ordering::Relaxed);
+                    tokio::select! {
+                        _ = me.wake_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
+                    continue;
                 }
-                tokio::select! {
-                    _ = me.wake_notify.notified() => {}
-                    _ = me.idle_notify.notified() => {}
-                    _ = ticker.tick() => {}
+                match me.run_zap_session_once().await {
+                    Ok(()) => backoff = Duration::from_secs(1),
+                    Err(e) => {
+                        me.state.lock().unwrap().last_error = Some(e);
+                        tokio::select! {
+                            _ = me.wake_notify.notified() => {}
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                    }
                 }
             }
         })
