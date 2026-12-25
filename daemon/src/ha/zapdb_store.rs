@@ -106,7 +106,7 @@ fn read_i64_be(ks: &Keyspace, key: &[u8]) -> io::Result<Option<i64>> {
     }
 }
 
-const ZAPDB_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const ZAPDB_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const ZAPDB_WRITE_BUF_BYTES: u64 = 16 * 1024 * 1024;
 const ZAPDB_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -558,33 +558,46 @@ impl ZapdbWal {
         Ok(out)
     }
 
-    /// Sequential range scan of `zapdb.floor` for `[start, end)` (or `[start, ..)`
-    /// when `end` is empty), avoiding O(N) point lookups on large `list()` queries.
-    pub fn read_floor_range(
+    /// Bounded sequential scan of `zapdb.floor` across `[start, end_inclusive]`
+    /// returning only records whose keys are in `wanted`, skipping decode/alloc
+    /// for all other keys and stopping as soon as all wanted keys are loaded.
+    pub fn read_floor_subset(
         &self,
         start: &str,
-        end: &str,
+        end_inclusive: &str,
+        wanted: &HashSet<&str>,
     ) -> io::Result<std::collections::HashMap<String, Option<Vec<u8>>>> {
         use std::ops::Bound;
+        if wanted.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
         let guard = self.inner.read().unwrap();
         let inner = guard
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
-        let mut out = std::collections::HashMap::new();
-        let start_b = if start.is_empty() {
-            Bound::Unbounded
-        } else {
-            Bound::Included(start.as_bytes())
-        };
-        let end_b = if end.is_empty() {
-            Bound::Unbounded
-        } else {
-            Bound::Excluded(end.as_bytes())
-        };
-        for item in inner.floor.range::<&[u8], _>((start_b, end_b)) {
-            let val = item.value().map_err(zapdb_err)?;
+        let mut out = std::collections::HashMap::with_capacity(wanted.len());
+        let range = inner
+            .floor
+            .range::<&[u8], _>((
+                Bound::Included(start.as_bytes()),
+                Bound::Included(end_inclusive.as_bytes()),
+            ));
+        for item in range {
+            let (_key, Some(val)) = item
+                .into_inner_if(|k| {
+                    std::str::from_utf8(k.as_ref())
+                        .ok()
+                        .is_some_and(|s| wanted.contains(s))
+                })
+                .map_err(zapdb_err)?
+            else {
+                continue;
+            };
             let rec = decode_entry_bytes(val.as_ref())?;
             out.insert(rec.key, rec.value);
+            if out.len() >= wanted.len() {
+                break;
+            }
         }
         Ok(out)
     }

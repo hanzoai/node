@@ -1448,9 +1448,18 @@ impl MvccStore {
             return Ok((rev, kvs));
         }
 
-        let offloaded_count = entries.iter().filter(|e| e.value_on_disk).count();
-        let floor_vals = if offloaded_count >= 4 {
-            self.wal.read_floor_range(key, end).unwrap_or_default()
+        let wanted: HashSet<&str> = entries
+            .iter()
+            .filter(|e| e.value_on_disk)
+            .map(|e| e.key.as_str())
+            .collect();
+        let mut floor_vals = if wanted.len() >= 4 {
+            let first = entries.iter().find(|e| e.value_on_disk).map(|e| e.key.as_str());
+            let last = entries.iter().rev().find(|e| e.value_on_disk).map(|e| e.key.as_str());
+            match (first, last) {
+                (Some(s), Some(e)) => self.wal.read_floor_subset(s, e, &wanted).unwrap_or_default(),
+                _ => std::collections::HashMap::new(),
+            }
         } else {
             std::collections::HashMap::new()
         };
@@ -1460,8 +1469,8 @@ impl MvccStore {
             .map(|e| {
                 if e.value_on_disk {
                     let value = floor_vals
-                        .get(&e.key)
-                        .and_then(|v| v.clone())
+                        .remove(e.key.as_str())
+                        .flatten()
                         .unwrap_or_else(|| e.resolve_value(&self.wal).unwrap_or_default());
                     KeyValue {
                         key: e.key.clone(),
@@ -2318,5 +2327,31 @@ mod floor_offload_tests {
             .get("/lp0400/znodes/datastore/tables/big", 0, false)
             .unwrap();
         assert_eq!(got2.unwrap().value, big_v2);
+    }
+
+    #[test]
+    fn list_with_limit_reads_only_requested_offloaded_subset() {
+        let dir = TempDir::new().unwrap();
+        let store = MvccStore::open(dir.path(), false).unwrap();
+        let mut last_rev = 0;
+        for i in 0..10 {
+            let k = format!("/registry/items/{i:02}");
+            let v = vec![b'a' + (i as u8); 256];
+            let (rec, _, _) = store.prepare_create(1, &k, v, 0).unwrap();
+            last_rev = rec.revision;
+            store.commit_records(&[rec]).unwrap();
+        }
+        let (crec, _, _) = store.prepare_compact(1, last_rev).unwrap();
+        store.commit_records(&[crec]).unwrap();
+
+        let (_, page) = store
+            .list("/registry/items/", "/registry/items0", 5, 0, false)
+            .unwrap();
+        assert_eq!(page.len(), 5);
+        for (i, kv) in page.iter().enumerate() {
+            assert_eq!(kv.key, format!("/registry/items/{i:02}"));
+            assert_eq!(kv.value, vec![b'a' + (i as u8); 256]);
+        }
+        store.close().unwrap();
     }
 }
