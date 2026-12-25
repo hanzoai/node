@@ -826,18 +826,15 @@ impl NetworkWorker {
         })
     }
 
-    /// Runs one persistent zero-JSON native bidirectional ZAP session
-    /// (`ZapTransport`: QUIC WebTransport ML-KEM-1024 primary -> binary ZAP WS fallback)
-    /// to `/v1/network/zap/<device_id>`.
-    /// Zero HTTP polling loops, zero JSON serialization on the wire.
+    /// Share one binary ZAP session with the tasks worker for this credential.
     pub async fn run_zap_session_once(&self) -> Result<(), String> {
         use crate::zap_ws::{
             decode_net_submit_ack_view, decode_net_task_push_bin, encode_net_attach_bin,
             encode_net_state_bin, encode_net_submit_bin, format_unix_nanos_rfc3339, now_unix_nanos,
-            ZapTransport, METHOD_NET_ATTACH, METHOD_NET_SETTLE_PUSH, METHOD_NET_STATE,
+            METHOD_NET_ATTACH, METHOD_NET_SETTLE_PUSH, METHOD_NET_STATE,
             METHOD_NET_SUBMIT, METHOD_NET_TASK_PUSH,
         };
-        const ATTACH_PROMISE: u32 = 1;
+        use crate::zap_client::WorkerChannel;
 
         let policy = match self.load_active_policy() {
             Ok(p) => p,
@@ -857,11 +854,6 @@ impl NetworkWorker {
         let profile = self.hardware_profile(&policy);
         let (device_id, _, _) = self.resolve_device_identity(&policy, &kp);
         let api = self.cfg.lock().unwrap().cloud_api.clone();
-        let path = crate::zap_client::CANONICAL_ZAP_PATH;
-
-        let mut zap = ZapTransport::connect_auto(&api, path)
-            .await
-            .map_err(|e| format!("network_worker zap connect {api}{path}: {e}"))?;
 
         let (busy_reason, gpu_util) = self.busy_status(&policy).await;
         let is_idle = busy_reason.is_none();
@@ -878,28 +870,9 @@ impl NetworkWorker {
             now_unix_nanos(),
         );
 
-        zap.send_binary(&zaphttp::router_request(
-            METHOD_NET_ATTACH,
-            ATTACH_PROMISE,
-            tok.as_bytes(),
-            &attach_payload,
-        ))
-        .await
-        .map_err(|e| format!("network_worker zap attach send: {e}"))?;
-
-        let ack_raw = zap
-            .recv_binary()
+        let mut zap = WorkerChannel::attach(&api, &tok, METHOD_NET_ATTACH, &attach_payload)
             .await
-            .map_err(|e| format!("network_worker zap attach recv: {e}"))?
-            .ok_or_else(|| "network_worker zap closed before attach ack".to_string())?;
-        let (status, _, body) = zaphttp::router_response_parts(&ack_raw)
-            .map_err(|e| format!("network_worker zap attach decode: {e}"))?;
-        if status != 200 {
-            return Err(format!(
-                "network_worker zap attach refused ({status}): {}",
-                String::from_utf8_lossy(body)
-            ));
-        }
+            .map_err(|e| format!("network_worker zap attach: {e}"))?;
 
         self.metrics.registrations.fetch_add(1, Ordering::Relaxed);
         {
@@ -920,19 +893,13 @@ impl NetworkWorker {
             st.last_error = None;
         }
 
-        let mut next_promise: u32 = ATTACH_PROMISE + 1;
         while !self.stopped.load(Ordering::Relaxed) {
             tokio::select! {
-                incoming = zap.recv_binary() => {
-                    let Some(raw) = incoming.map_err(|e| format!("network_worker zap recv: {e}"))? else {
-                        return Ok(());
+                incoming = zap.receive() => {
+                    let Some(resp_body) = incoming else {
+                        return Err("network_worker zap connection closed".into());
                     };
-                    let Ok((resp_status, resp_promise, resp_body)) = zaphttp::router_response_parts(&raw) else {
-                        continue;
-                    };
-                    if resp_promise != ATTACH_PROMISE || resp_status != 200 || resp_body.len() < 5 {
-                        continue;
-                    }
+                    if resp_body.len() < 5 { continue; }
                     let op = u32::from_le_bytes(resp_body[0..4].try_into().unwrap());
                     let payload_bytes = &resp_body[4..];
                     match op {
@@ -1032,30 +999,19 @@ impl NetworkWorker {
                                 &signature,
                                 HANZO_L1_MAINNET_CHAIN_ID,
                             );
-                            let p = next_promise;
-                            next_promise = next_promise.wrapping_add(1).max(2);
-                            zap.send_binary(&zaphttp::router_request(METHOD_NET_SUBMIT, p, &[], &submit_bytes))
-                                .await
-                                .map_err(|e| format!("network_worker zap submit send: {e}"))?;
-                            // Require explicit server ACK correlated by promise `p` before
-                            // counting submission/acceptance (guaranteed delivery).
-                            let ack_env = tokio::time::timeout(Duration::from_secs(15), zap.recv_binary())
-                                .await
-                                .map_err(|_| "network_worker zap submit ack timed out".to_string())?
-                                .map_err(|e| format!("network_worker zap submit ack recv: {e}"))?;
-                            if let Some(ack_env) = ack_env {
-                                if let Ok((200, ack_p, ack_body)) = zaphttp::router_response_parts(&ack_env) {
-                                    if ack_p == p {
-                                        if let Ok((accepted, _, _, _, _, _)) = decode_net_submit_ack_view(ack_body) {
-                                            self.metrics.receipts_submitted.fetch_add(1, Ordering::Relaxed);
-                                            if accepted {
-                                                self.metrics.receipts_accepted.fetch_add(1, Ordering::Relaxed);
-                                            }
-                                            self.state.lock().unwrap().last_receipt_id = Some(receipt_id);
-                                        }
-                                    }
-                                }
+                            // The dispatcher continues routing pushes while this ACK is pending.
+                            let ack = zap.call(METHOD_NET_SUBMIT, &submit_bytes).await
+                                .map_err(|e| format!("network_worker zap submit: {e}"))?;
+                            let (accepted, _, _, ack_id, _, _) = decode_net_submit_ack_view(&ack)
+                                .map_err(|e| format!("network_worker zap submit ack: {e}"))?;
+                            if ack_id != receipt_id {
+                                return Err("network_worker zap receipt ID mismatch".into());
                             }
+                            self.metrics.receipts_submitted.fetch_add(1, Ordering::Relaxed);
+                            if accepted {
+                                self.metrics.receipts_accepted.fetch_add(1, Ordering::Relaxed);
+                            }
+                            self.state.lock().unwrap().last_receipt_id = Some(receipt_id);
                         }
                         METHOD_NET_SETTLE_PUSH => {
                             if let Some(ref sc) = self.settlement {
@@ -1077,11 +1033,9 @@ impl NetworkWorker {
                         st.last_heartbeat = Some(rfc3339_now_utc());
                     }
                     let state_bytes = encode_net_state_bin(&device_id, true, idle_now, true, now_unix_nanos());
-                    let p = next_promise;
-                    next_promise = next_promise.wrapping_add(1).max(2);
-                    zap.send_binary(&zaphttp::router_request(METHOD_NET_STATE, p, &[], &state_bytes))
+                    zap.call(METHOD_NET_STATE, &state_bytes)
                         .await
-                        .map_err(|e| format!("network_worker zap state send: {e}"))?;
+                        .map_err(|e| format!("network_worker zap state: {e}"))?;
                     self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
                 }
                 _ = self.wake_notify.notified() => {
