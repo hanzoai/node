@@ -10,16 +10,16 @@ say() { echo "hanzo-node: $*"; }
 
 cfg=/etc/hanzo/node
 disk=/dev/vdb
-rancher=/var/lib/rancher
+hanzo_data=/var/lib/hanzo/k3s
 
 [ -b "$disk" ] || die "data disk $disk is absent"
-mkdir -p "$rancher"
-mount -t ext4 -o noatime "$disk" "$rancher" || die "cannot mount $disk on $rancher: no ext4 filesystem or a damaged one (fsck is not run here; hanzod formats a new disk on the host)"
-grep -q " $rancher ext4 " /proc/mounts || die "$rancher is not the data disk"
+mkdir -p "$hanzo_data"
+mount -t ext4 -o noatime "$disk" "$hanzo_data" || die "cannot mount $disk on $hanzo_data: no ext4 filesystem or a damaged one (fsck is not run here; hanzod formats a new disk on the host)"
+grep -q " $hanzo_data ext4 " /proc/mounts || die "$hanzo_data is not the data disk"
 
-mkdir -p "$rancher/kubelet-state" "$rancher/log" /var/lib/kubelet /var/log/pods
-mount --bind "$rancher/kubelet-state" /var/lib/kubelet || die "cannot bind /var/lib/kubelet"
-mount --bind "$rancher/log" /var/log/pods || die "cannot bind /var/log/pods"
+mkdir -p "$hanzo_data/kubelet-state" "$hanzo_data/log" /var/lib/kubelet /var/log/pods
+mount --bind "$hanzo_data/kubelet-state" /var/lib/kubelet || die "cannot bind /var/lib/kubelet"
+mount --bind "$hanzo_data/log" /var/log/pods || die "cannot bind /var/log/pods"
 
 grep -qw overlay /proc/filesystems || die "the guest kernel has no overlay filesystem"
 [ -w /proc/sys/net/bridge/bridge-nf-call-iptables ] || die "the guest kernel has no bridge netfilter"
@@ -29,19 +29,19 @@ echo 1 > /proc/sys/net/bridge/bridge-nf-call-iptables || die "cannot enable brid
 command -v nft > /dev/null 2>&1 || die "nft is absent: this node does not serve unguarded"
 nft -f "$cfg/guard.nft" || die "the guard rules did not load: this node does not serve unguarded"
 
-mkdir -p /etc/rancher/k3s
-cp "$cfg/registries.yaml" /etc/rancher/k3s/registries.yaml || die "cannot place registries.yaml"
+mkdir -p /etc/hanzo/k3s
+cp "$cfg/registries.yaml" /etc/hanzo/k3s/registries.yaml || die "cannot place registries.yaml"
 echo -900 > /proc/self/oom_score_adj || say "oom_score_adj is not set"
 
 cleanup() {
 	sync
-	for m in /var/log/pods /var/lib/kubelet "$rancher"; do
+	for m in /var/log/pods /var/lib/kubelet "$hanzo_data"; do
 		umount "$m" 2> /dev/null || umount -l "$m" 2> /dev/null || say "$m stays mounted"
 	done
 	sync
 }
 
-/opt/host-bin/k3s server --config "$cfg/config.yaml" &
+/opt/host-bin/k3s server --data-dir "$hanzo_data" --default-local-storage-path "$hanzo_data/storage" --private-registry /etc/hanzo/k3s/registries.yaml --config "$cfg/config.yaml" &
 k3s=$!
 
 stop() {

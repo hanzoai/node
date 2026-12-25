@@ -67,7 +67,7 @@ pub(super) fn auto_discover_host(
             break;
         }
     }
-    for host_path in ["/var/lib/rancher/k3s/storage", "/var/lib/hanzo-chains"] {
+    for host_path in ["/var/lib/hanzo/storage", "/var/lib/hanzo-chains"] {
         if Path::new(host_path).is_dir() {
             mounts.push(format!("{host_path}:{host_path}:rw"));
         }

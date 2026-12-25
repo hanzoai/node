@@ -14,10 +14,14 @@ use std::path::{Path, PathBuf};
 
 /// The one Linux systemd unit name.
 pub const LINUX_UNIT_NAME: &str = "hanzo.service";
-/// Dedicated unprivileged OS account for system-level `hanzod` isolation.
+/// Dedicated unprivileged OS account for system-level `hanzod` isolation on Linux.
 pub const LINUX_SERVICE_USER: &str = "hanzo";
-/// Jailed home directory for the `hanzo` system account (all other `/home/*` hidden via `ProtectHome=tmpfs`).
+/// Jailed home directory for the `hanzo` system account on Linux (all other `/home/*` hidden via `ProtectHome=tmpfs`).
 pub const LINUX_SERVICE_HOME: &str = "/home/hanzo";
+/// Dedicated unprivileged OS account for system-level `hanzod` isolation on macOS.
+pub const MACOS_SERVICE_USER: &str = "hanzo";
+/// Jailed home directory for the `hanzo` system account on macOS (`/Users/hanzo`, isolated from human `/Users/*`).
+pub const MACOS_SERVICE_HOME: &str = "/Users/hanzo";
 /// Canonical independent Linux systemd unit name for the `hanzo-vm` k3s guest.
 #[allow(dead_code)]
 pub const LINUX_VM_UNIT_NAME: &str = "hanzo-vm-k3s.service";
@@ -67,7 +71,7 @@ ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={LINUX_SERVICE_HOME}\n\
 InaccessiblePaths=/root /boot\n\
-ReadWritePaths={LINUX_SERVICE_HOME} -/data/models -/var/lib/hanzo-chains -/var/lib/rancher/k3s/storage -/mnt/nvme0/hanzo-s3\n\
+ReadWritePaths={LINUX_SERVICE_HOME} -/data/models -/var/lib/hanzo -/var/lib/hanzo-chains -/mnt/nvme0/hanzo-s3\n\
 ProtectProc=invisible\n\
 ProcSubset=pid\n\
 ProtectKernelTunables=true\n\
@@ -231,11 +235,24 @@ WantedBy={wanted_by}\n"
 pub const MACOS_DESKTOP_BUNDLE_ID: &str = "ai.hanzo.desktop";
 
 /// Renders the canonical macOS `ai.hanzo.hanzod.plist` launchd property list.
+///
+/// When `system == true` (`/Library/LaunchDaemons/ai.hanzo.hanzod.plist`), `hanzod`
+/// is jailed to the dedicated unprivileged `hanzo` OS user in `/Users/hanzo`
+/// (`UserName=hanzo`, `GroupName=hanzo`, `WorkingDirectory=/Users/hanzo`,
+/// `HOME=/Users/hanzo`, `Umask=0027`, zero root privileges, no access to human
+/// `/Users/*` home directories).
 pub fn render_macos_plist(exe: &Path, home: &Path, system: bool) -> String {
     let exe_str = xml_escape(&exe.display().to_string());
-    let home_str = xml_escape(&home.display().to_string());
+    let effective_home = if system {
+        MACOS_SERVICE_HOME.to_string()
+    } else {
+        home.display().to_string()
+    };
+    let home_str = xml_escape(&effective_home);
     let path_env = xml_escape(&if system {
-        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string()
+        format!(
+            "{MACOS_SERVICE_HOME}/.hanzo/bin:{MACOS_SERVICE_HOME}/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+        )
     } else {
         format!(
             "{}/.hanzo/bin:{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -243,15 +260,16 @@ pub fn render_macos_plist(exe: &Path, home: &Path, system: bool) -> String {
             home.display()
         )
     });
-    let log_dir = if system {
-        "/Library/Logs/Hanzo".to_string()
-    } else {
-        format!("{}/Library/Logs/Hanzo", home.display())
-    };
+    let log_dir = format!("{effective_home}/Library/Logs/Hanzo");
     let out_log = xml_escape(&format!("{log_dir}/hanzod.out.log"));
     let err_log = xml_escape(&format!("{log_dir}/hanzod.err.log"));
-    let assoc_block = if system {
-        String::new()
+    let identity_block = if system {
+        format!(
+            "  <key>UserName</key><string>{MACOS_SERVICE_USER}</string>\n\
+  <key>GroupName</key><string>{MACOS_SERVICE_USER}</string>\n\
+  <key>WorkingDirectory</key><string>{MACOS_SERVICE_HOME}</string>\n\
+  <key>Umask</key><integer>23</integer>\n"
+        )
     } else {
         format!(
             "  <key>AssociatedBundleIdentifiers</key>\n\
@@ -260,12 +278,17 @@ pub fn render_macos_plist(exe: &Path, home: &Path, system: bool) -> String {
   </array>\n"
         )
     };
+    let zt_env = if system {
+        "    <key>HANZOD_ZT</key><string>1</string>\n"
+    } else {
+        ""
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n\
 <dict>\n\
-{assoc_block}\
+{identity_block}\
   <key>Label</key><string>{MACOS_LABEL}</string>\n\
   <key>ProgramArguments</key>\n\
   <array>\n\
@@ -274,6 +297,7 @@ pub fn render_macos_plist(exe: &Path, home: &Path, system: bool) -> String {
   <key>EnvironmentVariables</key>\n\
   <dict>\n\
     <key>HANZO_BRAND</key><string>hanzo</string>\n\
+{zt_env}\
     <key>HOME</key><string>{home_str}</string>\n\
     <key>PATH</key><string>{path_env}</string>\n\
   </dict>\n\
@@ -554,14 +578,90 @@ fn uninstall_platform(home: &Path, system: bool) -> Result<String, String> {
 }
 
 #[cfg(target_os = "macos")]
+fn ensure_macos_service_user() -> Result<(), String> {
+    let exists = std::process::Command::new("id")
+        .args(["-u", MACOS_SERVICE_USER])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !exists {
+        let mut chosen_id = 450u32;
+        while chosen_id < 499 {
+            let uid_taken = std::process::Command::new("dscl")
+                .args([".", "-search", "/Users", "UniqueID", &chosen_id.to_string()])
+                .output()
+                .map(|o| !o.stdout.is_empty())
+                .unwrap_or(true);
+            let gid_taken = std::process::Command::new("dscl")
+                .args([".", "-search", "/Groups", "PrimaryGroupID", &chosen_id.to_string()])
+                .output()
+                .map(|o| !o.stdout.is_empty())
+                .unwrap_or(true);
+            if !uid_taken && !gid_taken {
+                break;
+            }
+            chosen_id += 1;
+        }
+        let id_s = chosen_id.to_string();
+        let grp_path = format!("/Groups/{MACOS_SERVICE_USER}");
+        let usr_path = format!("/Users/{MACOS_SERVICE_USER}");
+        for args in [
+            vec![".", "-create", &grp_path],
+            vec![".", "-create", &grp_path, "PrimaryGroupID", &id_s],
+            vec![".", "-create", &grp_path, "RealName", "Hanzo Daemon Group"],
+            vec![".", "-create", &usr_path],
+            vec![".", "-create", &usr_path, "UniqueID", &id_s],
+            vec![".", "-create", &usr_path, "PrimaryGroupID", &id_s],
+            vec![".", "-create", &usr_path, "UserShell", "/usr/bin/false"],
+            vec![".", "-create", &usr_path, "RealName", "Hanzo Daemon"],
+            vec![".", "-create", &usr_path, "NFSHomeDirectory", MACOS_SERVICE_HOME],
+            vec![".", "-create", &usr_path, "IsHidden", "1"],
+        ] {
+            let st = std::process::Command::new("dscl")
+                .args(&args)
+                .status()
+                .map_err(|e| format!("dscl {}: {e}", args.join(" ")))?;
+            if !st.success() {
+                return Err(format!("dscl {} exited with {st}", args.join(" ")));
+            }
+        }
+    }
+    let jail = Path::new(MACOS_SERVICE_HOME);
+    std::fs::create_dir_all(jail.join("Library/Logs/Hanzo"))
+        .map_err(|e| format!("mkdir {}: {e}", jail.display()))?;
+    let _ = std::process::Command::new("chown")
+        .args([
+            "-R",
+            &format!("{MACOS_SERVICE_USER}:{MACOS_SERVICE_USER}"),
+            MACOS_SERVICE_HOME,
+        ])
+        .status();
+    let _ = std::process::Command::new("chmod")
+        .args(["0750", MACOS_SERVICE_HOME])
+        .status();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, String> {
+    if system {
+        let exe_s = exe.display().to_string();
+        if exe_s.starts_with("/Users/") && !exe_s.starts_with(&format!("{MACOS_SERVICE_HOME}/")) {
+            return Err(format!(
+                "refusing system install for binary inside human home directory ({exe_s}); copy hanzod to /usr/local/bin/hanzod or {MACOS_SERVICE_HOME}/.local/bin/hanzod first"
+            ));
+        }
+        ensure_macos_service_user()?;
+    }
     let dir = if system {
         PathBuf::from("/Library/LaunchDaemons")
     } else {
         home.join("Library/LaunchAgents")
     };
     let log_dir = if system {
-        PathBuf::from("/Library/Logs/Hanzo")
+        PathBuf::from(MACOS_SERVICE_HOME).join("Library/Logs/Hanzo")
     } else {
         home.join("Library/Logs/Hanzo")
     };
@@ -572,6 +672,14 @@ fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, Str
     let content = render_macos_plist(exe, home, system);
     std::fs::write(&plist_path, content)
         .map_err(|e| format!("write {}: {e}", plist_path.display()))?;
+    if system {
+        let _ = std::process::Command::new("chown")
+            .args(["root:wheel", &plist_path.display().to_string()])
+            .status();
+        let _ = std::process::Command::new("chmod")
+            .args(["0644", &plist_path.display().to_string()])
+            .status();
+    }
 
     let domain = if system {
         "system".to_string()
@@ -762,11 +870,11 @@ mod tests {
         let mut sys_cfg = cfg;
         sys_cfg.system = true;
         sys_cfg.env_file = None;
-        sys_cfg.args = vec!["run".into(), "--mount".into(), "/data/k3s with space:/var/lib/rancher:rw".into()];
+        sys_cfg.args = vec!["run".into(), "--mount".into(), "/data/k3s with space:/var/lib/hanzo/k3s:rw".into()];
         let sys_u = render_linux_vm_systemd_unit(&sys_cfg);
         assert!(sys_u.contains("WantedBy=multi-user.target"));
         assert!(!sys_u.contains("EnvironmentFile="));
-        assert!(sys_u.contains("\"/data/k3s with space:/var/lib/rancher:rw\""));
+        assert!(sys_u.contains("\"/data/k3s with space:/var/lib/hanzo/k3s:rw\""));
     }
 
     #[test]
@@ -792,7 +900,15 @@ mod tests {
             true,
         );
         assert!(!sys.contains("<key>AssociatedBundleIdentifiers</key>"));
-        assert!(sys.contains("/Library/Logs/Hanzo/hanzod.out.log"));
+        assert!(sys.contains("<key>UserName</key><string>hanzo</string>"));
+        assert!(sys.contains("<key>GroupName</key><string>hanzo</string>"));
+        assert!(sys.contains("<key>WorkingDirectory</key><string>/Users/hanzo</string>"));
+        assert!(sys.contains("<key>Umask</key><integer>23</integer>"));
+        assert!(sys.contains("<key>HOME</key><string>/Users/hanzo</string>"));
+        assert!(sys.contains("<key>HANZOD_ZT</key><string>1</string>"));
+        assert!(sys.contains("/Users/hanzo/Library/Logs/Hanzo/hanzod.out.log"));
+        assert!(!sys.contains("/var/root"));
+        assert!(!sys.contains("/Users/a"));
     }
 
     #[test]

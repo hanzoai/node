@@ -1,7 +1,7 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! The data disk: one file the guest sees as `/dev/vdb`, holding `/var/lib/rancher`.
+//! The data disk: one file the guest sees as `/dev/vdb`, holding `/var/lib/hanzo/k3s`.
 
 use crate::proc;
 use crate::storage_admission::{self, StorageMetrics, StoragePolicy};
