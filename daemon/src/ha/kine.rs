@@ -104,6 +104,7 @@ impl KineAdapter {
         listen_addr: &str,
         metrics_addr: &str,
     ) -> Result<KineServerHandle, String> {
+        let mut handle = KineServerHandle::metrics_only(Arc::clone(&self.backend), metrics_addr).await?;
         let ln = bind_reuseaddr(listen_addr)
             .await
             .map_err(|e| format!("kine grpc {e}"))?;
@@ -134,11 +135,22 @@ impl KineAdapter {
                 .await;
         });
 
+        handle.grpc_addr = Some(grpc_addr);
+        handle.shutdown_tx = StdMutex::new(Some(shutdown_tx));
+        handle.grpc_task = Some(grpc_task);
+        Ok(handle)
+    }
+}
+
+impl KineServerHandle {
+    pub(super) async fn metrics_only(
+        backend: Arc<dyn StorageBackend>,
+        metrics_addr: &str,
+    ) -> Result<Self, String> {
         let metrics_task = if !metrics_addr.is_empty() && metrics_addr != "0" {
             let mln = bind_reuseaddr(metrics_addr)
                 .await
                 .map_err(|e| format!("kine metrics {e}"))?;
-            let backend = Arc::clone(&self.backend);
             Some(tokio::spawn(async move {
                 serve_metrics_http(mln, backend).await;
             }))
@@ -147,30 +159,49 @@ impl KineAdapter {
         };
 
         Ok(KineServerHandle {
-            grpc_addr,
-            shutdown_tx: StdMutex::new(Some(shutdown_tx)),
-            grpc_task,
+            grpc_addr: None,
+            shutdown_tx: StdMutex::new(None),
+            grpc_task: None,
             metrics_task,
+            #[cfg(unix)]
+            bootstrap: None,
         })
     }
 }
 
 pub struct KineServerHandle {
-    pub grpc_addr: SocketAddr,
+    pub grpc_addr: Option<SocketAddr>,
     shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
-    grpc_task: JoinHandle<()>,
+    grpc_task: Option<JoinHandle<()>>,
     metrics_task: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    pub(super) bootstrap: Option<super::bootstrap_zap::Server>,
+}
+
+impl Drop for KineServerHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.metrics_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.grpc_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl KineServerHandle {
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
-        if let Some(mt) = self.metrics_task {
+        if let Some(mt) = self.metrics_task.take() {
             mt.abort();
         }
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.grpc_task).await;
+        if let Some(mut task) = self.grpc_task.take() {
+            if tokio::time::timeout(Duration::from_secs(3), &mut task).await.is_err() {
+                task.abort();
+            }
+        }
     }
 }
 
