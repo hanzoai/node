@@ -85,6 +85,43 @@ impl HookConfig {
     }
 }
 
+/// Dedicated Tokio runtime shared by the loopback HA hooks so stalls on the main
+/// `hanzod` runtime cannot pause `:9731` / `:9732` keepalives or promotions.
+struct HookRuntime(Option<Arc<tokio::runtime::Runtime>>);
+
+impl HookRuntime {
+    fn new() -> Result<Self, String> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("hanzo-ha-hook")
+            .enable_all()
+            .build()
+            .map(|rt| Self(Some(Arc::new(rt))))
+            .map_err(|e| format!("ha hook runtime: {e}"))
+    }
+
+    fn share(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(rt) = self.0.take().and_then(Arc::into_inner) {
+            let _ = tokio::task::spawn_blocking(move || {
+                rt.shutdown_timeout(Duration::from_secs(2));
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for HookRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take().and_then(Arc::into_inner) {
+            rt.shutdown_background();
+        }
+    }
+}
+
 /// Handle to a running loopback HA hook server + its dead-man watchdog.
 /// Dropping or calling [`Self::shutdown`] cleanly terminates both tasks.
 pub struct HookHandle {
@@ -92,6 +129,7 @@ pub struct HookHandle {
     addr: SocketAddr,
     stop: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    rt: HookRuntime,
 }
 
 impl HookHandle {
@@ -110,6 +148,7 @@ impl HookHandle {
         if let Some(task) = self.task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
+        self.rt.shutdown().await;
     }
 }
 
@@ -132,24 +171,59 @@ pub async fn serve(cfg: HookConfig, api: Arc<dyn Api>) -> std::io::Result<()> {
 /// serves Quasar-kine for k3s), the hook binds and completes `init()` in the background
 /// once the engine comes up so boot never deadlocks.
 pub async fn spawn_from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<HookHandle>, String> {
+    let mut rt: Option<HookRuntime> = None;
     let mut out = Vec::new();
     for svc in ["pg", "kv"] {
         let Some(cfg) = HookConfig::from_env(svc, get)? else { continue };
         let api = cfg.build(get)?;
-        let l = TcpListener::bind(cfg.bind).await.map_err(|e| format!("{svc} hook bind {}: {e}", cfg.bind))?;
-        let addr = l.local_addr().map_err(|e| format!("{svc} hook addr: {e}"))?;
-        let initialized = match api.init().await {
-            Ok(()) => true,
-            Err(HookError::Engine(m)) => {
-                eprintln!("hanzod ha hook: {svc} deferred init (waiting for local engine): {m}");
-                false
+        let hook_rt = match &rt {
+            Some(r) => r.share(),
+            None => {
+                let r = HookRuntime::new()?;
+                let shared = r.share();
+                rt = Some(r);
+                shared
             }
-            Err(e) => return Err(format!("{svc} hook init: {}", e.message())),
         };
+        let (init_tx, init_rx) = tokio::sync::oneshot::channel();
+        let bind_addr = cfg.bind;
         let (stop, rx) = watch::channel(false);
-        eprintln!("hanzod ha hook: serving {svc} on {addr}");
-        let task = tokio::spawn(serve_until_with_init(l, cfg, api, rx, Arc::new(AtomicBool::new(initialized))));
-        out.push(HookHandle { service: svc, addr, stop, task: Some(task) });
+        let task = hook_rt.0.as_ref().expect("hook runtime").spawn(async move {
+            let l = match TcpListener::bind(bind_addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!("{svc} hook bind {bind_addr}: {e}")));
+                    return Ok(());
+                }
+            };
+            let addr = match l.local_addr() {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!("{svc} hook addr: {e}")));
+                    return Ok(());
+                }
+            };
+            let initialized = match api.init().await {
+                Ok(()) => true,
+                Err(HookError::Engine(m)) => {
+                    eprintln!("hanzod ha hook: {svc} deferred init (waiting for local engine): {m}");
+                    false
+                }
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!("{svc} hook init: {}", e.message())));
+                    return Ok(());
+                }
+            };
+            eprintln!("hanzod ha hook: serving {svc} on {addr}");
+            if init_tx.send(Ok(addr)).is_err() {
+                return Ok(());
+            }
+            serve_until_with_init(l, cfg, api, rx, Arc::new(AtomicBool::new(initialized))).await
+        });
+        let addr = init_rx
+            .await
+            .map_err(|_| format!("{svc} hook runtime exited during startup"))??;
+        out.push(HookHandle { service: svc, addr, stop, task: Some(task), rt: hook_rt });
     }
     Ok(out)
 }
@@ -483,6 +557,15 @@ mod tests {
         let (code, pos) = http(addr, "GET", "/position", Some("hook-tok"), "").await;
         assert_eq!(code, 200);
         assert_eq!(pos["position"].as_u64(), Some(42));
+        #[cfg(target_os = "linux")]
+        {
+            let has_hook_thread = std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
+                .any(|c| c.trim() == "hanzo-ha-hook");
+            assert!(has_hook_thread, "expected dedicated hanzo-ha-hook worker thread");
+        }
 
         // Clean shutdown closes the listener.
         h.shutdown().await;

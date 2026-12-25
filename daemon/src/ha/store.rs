@@ -187,6 +187,14 @@ pub struct MvccStore {
     pub replay_stats: ReplayStats,
 }
 
+/// Result of comparing incoming log entries against this store's retained log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogCheck {
+    Ok,
+    CompactedPast { compact_rev: i64 },
+    Conflict,
+}
+
 impl MvccStore {
     pub fn open(dir: &Path, sync_writes: bool) -> io::Result<Arc<Self>> {
         let wal = ZapdbWal::open(dir, sync_writes)?;
@@ -1226,25 +1234,28 @@ impl MvccStore {
         }
     }
 
-    /// True when an incoming log entry names a revision this store already
-    /// holds but differs from the entry held there (term, key, value or
-    /// deletion). A writer whose log forked from the committed one must not be
-    /// acknowledged: an acknowledgement would count its entry toward a quorum
-    /// although this replica kept the other. An entry that is already
-    /// compacted cannot be compared and is treated as conflicting.
-    pub fn conflicts_with_log(&self, records: &[WalRecord]) -> bool {
+    /// Compare incoming log entries against this store's retained log.
+    /// Entries past `compact_revision` cannot be compared and yield
+    /// `LogCheck::CompactedPast` unless another entry actually forks.
+    pub fn check_log(&self, records: &[WalRecord]) -> LogCheck {
         let inner = self.inner.read().unwrap();
         let cur_rev = self.current_revision.load(Ordering::Acquire);
         let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        let mut compacted_past = None;
         for rec in records {
             if rec.rec_type != MSG_LOG_ENTRY || rec.revision > cur_rev {
                 continue;
             }
-            let held = log_index_after(rec.revision - 1, compact_rev)
-                .ok()
-                .and_then(|i| inner.log.get(i));
-            let Some(held) = held else {
-                return true;
+            let idx = match log_index_after(rec.revision - 1, compact_rev) {
+                Ok(i) => i,
+                Err(_) if compact_rev > 0 && rec.revision > 0 && rec.revision < compact_rev => {
+                    compacted_past = Some(compact_rev);
+                    continue;
+                }
+                Err(_) => return LogCheck::Conflict,
+            };
+            let Some(held) = inner.log.get(idx) else {
+                return LogCheck::Conflict;
             };
             let held = held.to_wal_record_with(&self.wal);
             if held.revision != rec.revision
@@ -1253,10 +1264,23 @@ impl MvccStore {
                 || held.value != rec.value
                 || held.deleted != rec.deleted
             {
-                return true;
+                return LogCheck::Conflict;
             }
         }
-        false
+        match compacted_past {
+            Some(compact_rev) => LogCheck::CompactedPast { compact_rev },
+            None => LogCheck::Ok,
+        }
+    }
+
+    /// True when an incoming log entry names a revision this store already
+    /// holds but differs from the entry held there (term, key, value or
+    /// deletion). A writer whose log forked from the committed one must not be
+    /// acknowledged: an acknowledgement would count its entry toward a quorum
+    /// although this replica kept the other. An entry that is already
+    /// compacted cannot be compared and is treated as conflicting.
+    pub fn conflicts_with_log(&self, records: &[WalRecord]) -> bool {
+        self.check_log(records) != LogCheck::Ok
     }
 
     pub fn sync_payload(&self, from_rev: i64, force_snapshot: bool) -> SyncResp {
@@ -2352,6 +2376,44 @@ mod floor_offload_tests {
             assert_eq!(kv.key, format!("/registry/items/{i:02}"));
             assert_eq!(kv.value, vec![b'a' + (i as u8); 256]);
         }
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn check_log_distinguishes_compaction_race_from_fork() {
+        let dir = TempDir::new().unwrap();
+        let store = MvccStore::open(dir.path(), false).unwrap();
+        let mut recs = Vec::new();
+        for i in 0..4 {
+            let (rec, _, _) = store
+                .prepare_create(1, &format!("/k/{i}"), format!("v{i}").into_bytes(), 0)
+                .unwrap();
+            store.commit_records(&[rec.clone()]).unwrap();
+            recs.push(rec);
+        }
+        let target = recs[2].revision;
+        let (crec, _, _) = store.prepare_compact(1, target).unwrap();
+        store.commit_records(&[crec]).unwrap();
+
+        assert_eq!(store.check_log(&[recs[2].clone()]), LogCheck::Ok);
+        assert_eq!(
+            store.check_log(&[recs[0].clone()]),
+            LogCheck::CompactedPast {
+                compact_rev: target
+            }
+        );
+        assert!(store.conflicts_with_log(&[recs[0].clone()]));
+
+        let mut forked = recs[3].clone();
+        forked.term = 99;
+        assert_eq!(
+            store.check_log(&[recs[0].clone(), forked]),
+            LogCheck::Conflict
+        );
+
+        let mut zero_rev = recs[0].clone();
+        zero_rev.revision = 0;
+        assert_eq!(store.check_log(&[zero_rev]), LogCheck::Conflict);
         store.close().unwrap();
     }
 }

@@ -12,7 +12,9 @@ use crate::ha::quasar_bft::{
     compute_records_digest, decode_quorum_cert, encode_quorum_cert, BftError, QuasarBftConfig,
     QuasarBftEngine, MIN_BFT_COMMITTEE,
 };
-use crate::ha::store::{records_fit, snapshot_fits, GroupOp, GroupOut, GroupResult, MvccStore};
+use crate::ha::store::{
+    records_fit, snapshot_fits, GroupOp, GroupOut, GroupResult, LogCheck, MvccStore,
+};
 use crate::ha::zap::{
     code_to_error, decode_append_req, decode_append_resp, decode_batch_ops,
     decode_bft_commit_req, decode_bft_sync_req, decode_bft_sync_resp, decode_bft_vote_req,
@@ -1828,12 +1830,14 @@ impl QuasarBackend {
         if !resp.entries.is_empty() {
             let committed = {
                 let _apply = self.sync_mu.lock().await;
-                if self.store.conflicts_with_log(&resp.entries) {
-                    Err(BackendError::Internal(
+                match self.store.check_log(&resp.entries) {
+                    LogCheck::Ok => self.store.commit_records_async(resp.entries).await,
+                    LogCheck::CompactedPast { compact_rev } => {
+                        Err(BackendError::Compacted { compact_rev })
+                    }
+                    LogCheck::Conflict => Err(BackendError::Internal(
                         "quasar: a peer's log forks from this node's".into(),
-                    ))
-                } else {
-                    self.store.commit_records_async(resp.entries).await
+                    )),
                 }
             };
             if let Err(commit_err) = committed {
