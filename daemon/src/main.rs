@@ -58,6 +58,7 @@ mod memory_admission;
 mod mesh;
 mod mesh_cloud;
 mod mine;
+mod network_worker;
 mod o11y;
 mod paths;
 mod pins;
@@ -455,6 +456,11 @@ async fn run() -> std::io::Result<()> {
         team_sub.clone(),
         engine.clone(),
         cluster_core.clone(),
+        idle_notify.clone(),
+    );
+    let network_worker = network_worker::NetworkWorker::new(
+        dev_sub.clone(),
+        research_sub.clone(),
         idle_notify,
     );
     let mesh_fabric = mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
@@ -475,6 +481,7 @@ async fn run() -> std::io::Result<()> {
             upstream: upstream.clone(),
             ledger: ledger.clone(),
             tasks_worker: tasks_worker.clone(),
+            network_worker: network_worker.clone(),
             engine: Some(engine.clone()),
             mesh: mesh_fabric.clone(),
             sync: sync_core.clone(),
@@ -556,6 +563,7 @@ async fn run() -> std::io::Result<()> {
     let o11y_handle = o11y::maybe_spawn(&config());
     let zt_handle = zt::maybe_spawn(&config());
     let _worker_handle = tasks_worker.spawn();
+    let _network_worker_handle = network_worker.spawn();
     cluster_core.spawn_vm_node();
     let target_runner = gen_runner::maybe_spawn_target_runner();
 
@@ -668,6 +676,7 @@ async fn run() -> std::io::Result<()> {
     sync_core.stop();
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
+    network_worker.shutdown();
     chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = tokio::time::timeout(system_vm::shutdown_budget(), async {
         table.stop_all().await;

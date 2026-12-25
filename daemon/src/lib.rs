@@ -43,6 +43,7 @@ mod memory_admission;
 mod mesh;
 mod mesh_cloud;
 mod mine;
+pub mod network_worker;
 mod o11y;
 mod paths;
 mod pins;
@@ -203,6 +204,11 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     team_sub.clone(),
                     engine.clone(),
                     cluster_core.clone(),
+                    idle_notify.clone(),
+                );
+                let network_worker = network_worker::NetworkWorker::new(
+                    dev_sub.clone(),
+                    research_sub.clone(),
                     idle_notify,
                 );
                 let mesh_fabric =
@@ -225,6 +231,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         upstream: upstream.clone(),
                         ledger: ledger.clone(),
                         tasks_worker: tasks_worker.clone(),
+                        network_worker: network_worker.clone(),
                         engine: Some(engine.clone()),
                         mesh: mesh_fabric.clone(),
                         sync: sync_core.clone(),
@@ -296,6 +303,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 cluster_core.autostart_if_enabled().await;
                 let _ha_handle = ha_sub.spawn_supervisor();
                 let _worker_handle = tasks_worker.spawn();
+                let _network_worker_handle = network_worker.spawn();
                 cluster_core.spawn_vm_node();
                 let target_runner = gen_runner::maybe_spawn_target_runner();
 
@@ -360,6 +368,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 sync_core.stop();
                 mesh_fabric.shutdown();
                 tasks_worker.shutdown();
+                network_worker.shutdown();
                 table.stop_all().await;
                 engine.unload().await;
                 let _ = std::fs::remove_file(paths::socket());
@@ -448,7 +457,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "apps": "dir+zip+mcp",
             "zap": true
         },
-        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/capacity", "/v1/node/worker", "/v1/node/worker/grants", "/v1/node/mine", "/v1/node/share-policy", "/v1/iam", "/v1/apps", "/v1/mcp", "/apps/{id}/", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/research/harnesses", "/v1/research/bench", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles", "/v1/si-at-home"],
+        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/capacity", "/v1/node/worker", "/v1/node/network-worker", "/v1/node/worker/grants", "/v1/node/mine", "/v1/node/share-policy", "/v1/iam", "/v1/apps", "/v1/mcp", "/apps/{id}/", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/research/harnesses", "/v1/research/bench", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles", "/v1/si-at-home"],
     });
     match CString::new(payload.to_string()) {
         Ok(cs) => cs.into_raw(),
@@ -513,6 +522,11 @@ mod route_conformance_tests {
             team_sub.clone(),
             engine.clone(),
             cluster_core.clone(),
+            idle_notify.clone(),
+        );
+        let network_worker = network_worker::NetworkWorker::new(
+            dev_sub.clone(),
+            research_sub.clone(),
             idle_notify,
         );
         let mesh_fabric =
@@ -532,6 +546,7 @@ mod route_conformance_tests {
                 upstream: upstream.clone(),
                 ledger: ledger.clone(),
                 tasks_worker,
+                network_worker,
                 engine: Some(engine.clone()),
                 mesh: mesh_fabric.clone(),
                 sync: sync_core.clone(),

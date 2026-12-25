@@ -66,6 +66,33 @@ pub fn share_policy() -> PathBuf {
     resolve_share_policy(std::env::var("HANZO_SHARE_POLICY_PATH").ok().as_deref())
 }
 
+fn resolve_contribute_file(override_path: Option<&str>, filename: &str) -> PathBuf {
+    if let Some(trimmed) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(trimmed);
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".hanzo")
+        .join("contribute")
+        .join(filename)
+}
+
+/// `~/.hanzo/contribute/policy.json`: opt-in Zen 8 Open Network contribution policy.
+pub fn contribute_policy() -> PathBuf {
+    resolve_contribute_file(
+        std::env::var("HANZO_CONTRIBUTE_POLICY_PATH").ok().as_deref(),
+        "policy.json",
+    )
+}
+
+/// `~/.hanzo/contribute/node.ed25519`: persistent Ed25519 community node signing key (mode 0600).
+pub fn contribute_key() -> PathBuf {
+    resolve_contribute_file(
+        std::env::var("HANZO_CONTRIBUTE_KEY_PATH").ok().as_deref(),
+        "node.ed25519",
+    )
+}
+
 /// Loopback HTTP view of the same routes, for callers that cannot speak ZAP.
 pub const HTTP_ADDR: &str = "127.0.0.1:3690";
 
@@ -126,6 +153,20 @@ mod tests {
         assert_eq!(cloud_socket(), d.join("host").join("host.zap.sock"));
         assert!(bin().ends_with(PathBuf::from(".hanzo").join("bin")));
         assert!(!share_policy().as_os_str().is_empty());
+        assert_eq!(
+            resolve_contribute_file(Some(" /tmp/policy.json "), "policy.json"),
+            PathBuf::from("/tmp/policy.json")
+        );
+        assert!(contribute_policy().ends_with(
+            PathBuf::from(".hanzo")
+                .join("contribute")
+                .join("policy.json")
+        ));
+        assert!(contribute_key().ends_with(
+            PathBuf::from(".hanzo")
+                .join("contribute")
+                .join("node.ed25519")
+        ));
         assert_eq!(HTTP_ADDR, "127.0.0.1:3690");
         assert_eq!(resolve_http_addr_from(None, None, None), "127.0.0.1:3690");
         assert_eq!(

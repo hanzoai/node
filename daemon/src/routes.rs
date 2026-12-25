@@ -180,6 +180,7 @@ pub struct Hanzod {
     pub upstream: crate::cloud::Upstream,
     pub ledger: Arc<crate::ledger::Ledger>,
     pub tasks_worker: Arc<crate::tasks_worker::TasksWorker>,
+    pub network_worker: Arc<crate::network_worker::NetworkWorker>,
     pub engine: Option<Arc<crate::engine::Engine>>,
     pub mesh: Arc<crate::mesh::MeshFabric>,
     pub sync: Arc<crate::sync::SyncCore>,
@@ -453,8 +454,24 @@ impl Subsystem for Hanzod {
                     ))),
                 };
             }
+            if req.path() == "/v1/node/network-worker" {
+                return match req.method.as_str() {
+                    "GET" => Ok(Reply::Whole(Response::json(
+                        200,
+                        &self.network_worker.status_json(),
+                    ))),
+                    _ => Ok(Reply::Whole(Response::error(
+                        405,
+                        "GET /v1/node/network-worker",
+                    ))),
+                };
+            }
             if req.path() == "/v1/node/share-policy" {
-                return Ok(Reply::Whole(self.research.handle_share_policy(who, &req)));
+                let resp = self.research.handle_share_policy(who, &req);
+                if req.method == "PUT" && resp.status == 200 {
+                    self.network_worker.wake();
+                }
+                return Ok(Reply::Whole(resp));
             }
             if req.path() == "/v1/node/mine" {
                 let mine = crate::mine::Mine::local();
@@ -558,6 +575,7 @@ impl Subsystem for Hanzod {
                     "sync": self.sync.summary_json(),
                     "confidential_compute": tee.to_json(),
                     "tasks_worker": self.tasks_worker.summary_json(),
+                    "network_worker": self.network_worker.summary_json(),
                     "share_policy": self.research.share_policy_summary(),
                     "chain_validator": chain_validator,
                     "routes": routes
@@ -788,12 +806,17 @@ mod tests {
         let team_sub = Arc::new(Team::new(ledger.clone(), upstream.clone()));
         let cluster_core = ClusterCore::new(ledger.clone(), upstream.clone());
         let tasks_worker = TasksWorker::new(
-            dev_sub,
+            dev_sub.clone(),
             research.clone(),
             bot_sub,
             team_sub,
             engine.clone(),
             cluster_core,
+            idle.clone(),
+        );
+        let network_worker = crate::network_worker::NetworkWorker::new(
+            dev_sub,
+            research.clone(),
             idle,
         );
         let mesh = MeshFabric::new(MeshConfig::from_env_and_disk(), ledger.clone());
@@ -804,6 +827,7 @@ mod tests {
             upstream,
             ledger,
             tasks_worker,
+            network_worker,
             engine: Some(engine),
             mesh,
             sync,
@@ -932,6 +956,18 @@ mod tests {
 
         let w_405 = call_sub(node.as_ref(), "DELETE", "/v1/node/worker", vec![]).await;
         assert_eq!(w_405.status, 405);
+
+        let nw_get = call_sub(node.as_ref(), "GET", "/v1/node/network-worker", vec![]).await;
+        assert_eq!(nw_get.status, 200);
+        let nw_doc: serde_json::Value = serde_json::from_slice(&nw_get.body).unwrap();
+        assert_eq!(nw_doc["ok"], true);
+        assert_eq!(nw_doc["dormant"], true);
+        assert_eq!(
+            call_sub(node.as_ref(), "POST", "/v1/node/network-worker", vec![])
+                .await
+                .status,
+            405
+        );
 
         // /v1/node/worker/grants: GET empty, POST invalid/malformed -> 400, POST valid upsert & persist,
         // GET lists grant, DELETE revokes immediately & persists, DELETE unknown -> 404, wrong methods -> 405

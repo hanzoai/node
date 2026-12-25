@@ -290,6 +290,7 @@ impl Daemon {
                     | "/v1/node/inventory"
                     | "/v1/node/capacity"
                     | "/v1/node/worker"
+                    | "/v1/node/network-worker"
                     | "/v1/node/share-policy"
                     | "/v1/node/tee"
                     | "/v1/dev/health"

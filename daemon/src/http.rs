@@ -721,12 +721,17 @@ mod tests {
         let team_sub = Arc::new(Team::new(ledger.clone(), upstream.clone()));
         let cluster_core = ClusterCore::new(ledger.clone(), upstream.clone());
         let tasks_worker = TasksWorker::new(
-            dev_sub,
+            dev_sub.clone(),
             research_sub.clone(),
             bot_sub,
             team_sub,
             engine.clone(),
             cluster_core,
+            idle.clone(),
+        );
+        let network_worker = crate::network_worker::NetworkWorker::new(
+            dev_sub,
+            research_sub.clone(),
             idle,
         );
         let mesh = MeshFabric::new(MeshConfig::from_env_and_disk(), ledger.clone());
@@ -737,6 +742,7 @@ mod tests {
             upstream,
             ledger,
             tasks_worker,
+            network_worker,
             engine: Some(engine.clone()),
             mesh,
             sync,
@@ -906,12 +912,17 @@ echo "ok"
         let team_sub = Arc::new(Team::new(ledger.clone(), upstream.clone()));
         let cluster_core = ClusterCore::new(ledger.clone(), upstream.clone());
         let tasks_worker = TasksWorker::new(
-            dev_sub,
+            dev_sub.clone(),
             research_sub.clone(),
             bot_sub,
             team_sub,
             engine.clone(),
             cluster_core,
+            idle.clone(),
+        );
+        let network_worker = crate::network_worker::NetworkWorker::new(
+            dev_sub,
+            research_sub.clone(),
             idle,
         );
         let mesh = MeshFabric::new(MeshConfig::from_env_and_disk(), ledger.clone());
@@ -922,6 +933,7 @@ echo "ok"
             upstream,
             ledger,
             tasks_worker,
+            network_worker,
             engine: Some(engine.clone()),
             mesh,
             sync,

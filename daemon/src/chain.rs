@@ -4,6 +4,15 @@
 //! `/v1/chain`: validator custody — in-process unified 9-chain
 //! [`EmbeddedMultiChain`] (when configured via `HANZO_CHAIN_*`) or opt-in
 //! `steward` custody.
+//!
+//! Also re-exports the opt-in on-chain Stake-for-SI & Byzantine slashing
+//! settlement relay client (`SettlementClient`) for Hanzo L1 (`36963`) / Lux (`96369`).
+
+#[allow(unused_imports)]
+pub use crate::network_worker::{
+    SettlementClient, SettlementConfig, SettlementCycleReport, SettlementKind, SettlementRecord,
+    SettlementRpcPayload,
+};
 
 use crate::brand::Brand;
 use crate::ledger::Ledger;
