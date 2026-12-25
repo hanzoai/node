@@ -561,8 +561,8 @@ pub enum ZapTransport {
 }
 
 impl ZapTransport {
-    /// Connects over native QUIC WebTransport first (with a fast 2s connect budget)
-    /// when a `zap.<apex>` endpoint is derivable, then falls back to binary ZAP WS.
+    /// Connects over native QUIC WebTransport first (`/v1/zap`, with a fast 2s connect budget)
+    /// when a `zap.<apex>` endpoint is derivable, then falls back to explicit binary ZAP WS (`/v1/ws`).
     pub async fn connect_auto(api_base: &str, path: &str) -> io::Result<Self> {
         if let Some(wt_url) = quic_url_for(api_base, path) {
             if let Ok(Ok(stream)) =
@@ -571,7 +571,8 @@ impl ZapTransport {
                 return Ok(stream);
             }
         }
-        let ws_url = ws_url_for(api_base, path)
+        let ws_path = if path == "/v1/zap" { "/v1/ws" } else { path };
+        let ws_url = ws_url_for(api_base, ws_path)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         Ok(Self::Ws(ZapWsStream::connect(&ws_url).await?))
     }

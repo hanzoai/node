@@ -199,6 +199,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     ledger.clone(),
                 ));
                 let supervisor = lifecycle_sub.spawn_supervisor(std::time::Duration::from_secs(1));
+                let shared_zap = zap_client::ZapClient::spawn_default();
                 let tasks_worker = tasks_worker::TasksWorker::new(
                     dev_sub.clone(),
                     research_sub.clone(),
@@ -208,11 +209,13 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     cluster_core.clone(),
                     idle_notify.clone(),
                 );
+                tasks_worker.set_shared_zap(shared_zap.clone());
                 let network_worker = network_worker::NetworkWorker::new(
                     dev_sub.clone(),
                     research_sub.clone(),
                     idle_notify,
                 );
+                network_worker.set_shared_zap(shared_zap);
                 let mesh_fabric =
                     mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
                 let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
@@ -517,6 +520,7 @@ mod route_conformance_tests {
             dev_sub.clone(),
             ledger.clone(),
         ));
+        let shared_zap = zap_client::ZapClient::spawn_default();
         let tasks_worker = tasks_worker::TasksWorker::new(
             dev_sub.clone(),
             research_sub.clone(),
@@ -526,11 +530,13 @@ mod route_conformance_tests {
             cluster_core.clone(),
             idle_notify.clone(),
         );
+        tasks_worker.set_shared_zap(shared_zap.clone());
         let network_worker = network_worker::NetworkWorker::new(
             dev_sub.clone(),
             research_sub.clone(),
             idle_notify,
         );
+        network_worker.set_shared_zap(shared_zap);
         let mesh_fabric =
             mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
         let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());

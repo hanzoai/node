@@ -205,6 +205,8 @@ pub struct TasksWorker {
     /// Research runs this worker started, so its own jobs do not read as
     /// someone else's work on the host and stop it claiming the next one.
     pub(super) own_research: AtomicUsize,
+    /// Optional daemon-wide shared multiplexed `/v1/zap` client (`ZapClient`).
+    shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
 }
 
 /// One bad device reading makes the host load unknown.
@@ -312,7 +314,15 @@ impl TasksWorker {
             forbidden_queues: Mutex::new(HashMap::new()),
             slots,
             own_research: AtomicUsize::new(0),
+            shared_zap: Mutex::new(None),
         })
+    }
+
+    /// Attaches the daemon-wide shared multiplexed `/v1/zap` client so workflow
+    /// wake pushes and ready updates share one authenticated connection with
+    /// `network_worker` and other subsystems.
+    pub fn set_shared_zap(&self, client: Arc<crate::zap_client::ZapClient>) {
+        *self.shared_zap.lock().unwrap() = Some(client);
     }
 
     #[cfg(test)]
@@ -364,6 +374,7 @@ impl TasksWorker {
             forbidden_queues: Mutex::new(HashMap::new()),
             slots,
             own_research: AtomicUsize::new(0),
+            shared_zap: Mutex::new(None),
         })
     }
 
@@ -812,6 +823,59 @@ impl TasksWorker {
                     me.state.lock().unwrap().last_error = Some(err);
                     me.state.lock().unwrap().sse_connected = false;
                     tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+
+                // Prefer the daemon-wide shared multiplexed `/v1/zap` client when attached.
+                let shared = me.shared_zap.lock().unwrap().clone();
+                if let Some(zap_client) = shared {
+                    let Some(epoch) = zap_client.wait_connected().await else {
+                        break;
+                    };
+                    let queues = me.claim_queues();
+                    let (busy, _) = me.busy_status().await;
+                    let attach_body =
+                        encode_wf_attach_bin(&cfg.worker_id, &queues, busy.is_none());
+                    let attached = matches!(
+                        zap_client
+                            .call_ack(METHOD_WF_ATTACH, &attach_body, Duration::from_secs(10))
+                            .await,
+                        Ok((200, _))
+                    );
+                    if !attached {
+                        me.state.lock().unwrap().sse_connected = false;
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                        continue;
+                    }
+                    backoff = Duration::from_secs(1);
+                    me.state.lock().unwrap().sse_connected = true;
+                    me.wake();
+
+                    let mut wake_rx = zap_client.subscribe_opcode(METHOD_WF_WAKE_PUSH);
+                    let state_notify = zap_client.state_notify();
+                    while !me.stopped.load(Ordering::Relaxed)
+                        && zap_client.is_connected()
+                        && zap_client.connect_epoch() == epoch
+                    {
+                        tokio::select! {
+                            Some(payload) = wake_rx.recv() => {
+                                if decode_wf_wake_push_view(&payload).is_ok() {
+                                    me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
+                                    me.wake();
+                                }
+                            }
+                            _ = me.idle_notify.notified() => {
+                                let ready_body = encode_wf_ready_bin(&me.claim_queues(), true);
+                                if zap_client.call_ack(METHOD_WF_READY, &ready_body, Duration::from_secs(10)).await.is_err() {
+                                    break;
+                                }
+                                me.wake();
+                            }
+                            _ = state_notify.notified() => {}
+                        }
+                    }
+                    me.state.lock().unwrap().sse_connected = false;
                     continue;
                 }
 

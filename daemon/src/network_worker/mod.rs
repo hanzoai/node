@@ -201,6 +201,7 @@ pub struct NetworkWorker {
     gpu_util_cache: Mutex<Option<(Instant, Option<f64>)>>,
     keypair: Mutex<Option<Arc<NodeKeypair>>>,
     settlement: Option<Arc<SettlementClient>>,
+    shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
 }
 
 impl NetworkWorker {
@@ -238,7 +239,15 @@ impl NetworkWorker {
             gpu_util_cache: Mutex::new(None),
             keypair: Mutex::new(None),
             settlement,
+            shared_zap: Mutex::new(None),
         })
+    }
+
+    /// Attaches the daemon-wide shared multiplexed `/v1/zap` client so community
+    /// network compute tasks and receipt ACKs share one authenticated connection
+    /// with `tasks_worker` and other subsystems.
+    pub fn set_shared_zap(&self, client: Arc<crate::zap_client::ZapClient>) {
+        *self.shared_zap.lock().unwrap() = Some(client);
     }
 
     #[cfg(test)]
@@ -272,6 +281,7 @@ impl NetworkWorker {
             gpu_util_cache: Mutex::new(None),
             keypair: Mutex::new(None),
             settlement: None,
+            shared_zap: Mutex::new(None),
         })
     }
 
@@ -856,13 +866,6 @@ impl NetworkWorker {
         let kp = self.ensure_keypair()?;
         let profile = self.hardware_profile(&policy);
         let (device_id, _, _) = self.resolve_device_identity(&policy, &kp);
-        let api = self.cfg.lock().unwrap().cloud_api.clone();
-        let path = crate::zap_client::CANONICAL_ZAP_PATH;
-
-        let mut zap = ZapTransport::connect_auto(&api, path)
-            .await
-            .map_err(|e| format!("network_worker zap connect {api}{path}: {e}"))?;
-
         let (busy_reason, gpu_util) = self.busy_status(&policy).await;
         let is_idle = busy_reason.is_none();
         let attach_payload = encode_net_attach_bin(
@@ -877,6 +880,199 @@ impl NetworkWorker {
             is_idle,
             now_unix_nanos(),
         );
+
+        // Prefer the daemon-wide shared multiplexed `/v1/zap` client when attached.
+        let shared = self.shared_zap.lock().unwrap().clone();
+        if let Some(zap_client) = shared {
+            let Some(epoch) = zap_client.wait_connected().await else {
+                return Ok(());
+            };
+            let (status, body) = zap_client
+                .call_ack(METHOD_NET_ATTACH, &attach_payload, Duration::from_secs(10))
+                .await
+                .map_err(|e| format!("network_worker shared zap attach: {e}"))?;
+            if status != 200 {
+                return Err(format!(
+                    "network_worker shared zap attach refused ({status}): {}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+            self.metrics.registrations.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut st = self.state.lock().unwrap();
+                st.dormant = false;
+                st.dormant_reason = None;
+                st.registered = true;
+                st.device_id = Some(device_id.clone());
+                st.public_key_hex = Some(kp.public_key_hex());
+                st.public_key_b64url = Some(kp.public_key_base64url());
+                st.backend = Some(profile.backend);
+                st.tier = Some(profile.tier);
+                st.memory_gb = profile.memory_gb;
+                st.busy = !is_idle;
+                st.busy_reason = busy_reason;
+                st.gpu_util_pct = gpu_util;
+                st.last_heartbeat = Some(rfc3339_now_utc());
+                st.last_error = None;
+            }
+            let mut task_rx = zap_client.subscribe_opcode(METHOD_NET_TASK_PUSH);
+            let mut settle_rx = zap_client.subscribe_opcode(METHOD_NET_SETTLE_PUSH);
+            let state_notify = zap_client.state_notify();
+            while !self.stopped.load(Ordering::Relaxed)
+                && zap_client.is_connected()
+                && zap_client.connect_epoch() == epoch
+            {
+                tokio::select! {
+                    Some(payload_bytes) = task_rx.recv() => {
+                        let Ok(dec) = decode_net_task_push_bin(&payload_bytes) else {
+                            continue;
+                        };
+                        let parsed_tier = match dec.tier.as_str() {
+                            "tier0_edge" => Some(DeviceTier::Tier0Edge),
+                            "tier1_cpu" => Some(DeviceTier::Tier1Cpu),
+                            "tier2_gpu" => Some(DeviceTier::Tier2Gpu),
+                            "tier3_high_vram" => Some(DeviceTier::Tier3HighVram),
+                            _ => None,
+                        };
+                        let parsed_backend = match dec.backend.as_str() {
+                            "metal" => Some(ComputeBackend::Metal),
+                            "cuda" => Some(ComputeBackend::Cuda),
+                            "rocm" => Some(ComputeBackend::Rocm),
+                            "wgpu" => Some(ComputeBackend::Wgpu),
+                            "ios-metal" => Some(ComputeBackend::IosMetal),
+                            "cpu" => Some(ComputeBackend::Cpu),
+                            _ => None,
+                        };
+                        let lease = TaskLease {
+                            lease_id: dec.lease_id,
+                            task_id: dec.task_id,
+                            task_kind: dec.task_kind,
+                            device_id: dec.device_id,
+                            epoch_date: dec.epoch_date,
+                            tier: parsed_tier,
+                            backend: parsed_backend,
+                            model_id: dec.model_id,
+                            model_params_b: dec.model_params_b,
+                            required_memory_gb: None,
+                            payload_hash: dec.payload_hash,
+                            requires_full_precision: dec.requires_full_precision,
+                            consolidation_shard: dec.consolidation_shard,
+                            orthogonal_composition: dec.orthogonal_composition,
+                            blind_holdout: false,
+                            vm_image_digest: None,
+                            vm_cpus: None,
+                            vm_memory_mb: None,
+                            vm_gpu_mode: None,
+                            nonce: dec.nonce,
+                            issued_at: dec.issued_at,
+                            expires_at: dec.expires_at,
+                            extra: std::collections::BTreeMap::new(),
+                        };
+                        self.metrics.tasks_leased.fetch_add(1, Ordering::Relaxed);
+                        let kind = match validate_leased_task(&lease, &device_id, &profile) {
+                            Ok(k) => k,
+                            Err(err) => {
+                                self.metrics.tasks_rejected_local.fetch_add(1, Ordering::Relaxed);
+                                self.state.lock().unwrap().last_error = Some(err.to_string());
+                                continue;
+                            }
+                        };
+                        let output = execute_validated_typed_task(&lease, kind, &profile);
+                        let issued_ns = now_unix_nanos();
+                        let issued_at = format_unix_nanos_rfc3339(issued_ns);
+                        let task_kind_norm = lease.task_kind.trim().to_ascii_lowercase();
+                        let receipt_payload = ReceiptPayload {
+                            lease_id: lease.lease_id.clone(),
+                            task_id: lease.task_id.clone(),
+                            task_kind: task_kind_norm.clone(),
+                            device_id: device_id.clone(),
+                            epoch_date: lease.epoch_date.clone(),
+                            nonce: lease.nonce.clone(),
+                            output_digest: output.output_digest.clone(),
+                            verifier_passed: output.verifier_passed,
+                            verifier_pass_rate: output.verifier_pass_rate,
+                            frobenius_norm: output.frobenius_norm,
+                            cosine_similarity: output.cosine_similarity,
+                            issued_at,
+                        };
+                        let (receipt_id, signature) = sign_community_receipt(&kp, &receipt_payload)?;
+                        verify_community_receipt(
+                            &kp.public_key_base64url(),
+                            &receipt_id,
+                            &receipt_payload,
+                            &signature,
+                        )?;
+                        let submit_bytes = encode_net_submit_bin(
+                            &receipt_id,
+                            &lease.lease_id,
+                            &lease.task_id,
+                            &task_kind_norm,
+                            &device_id,
+                            &lease.epoch_date,
+                            &lease.nonce,
+                            &output.output_digest,
+                            output.verifier_passed,
+                            output.verifier_pass_rate,
+                            output.frobenius_norm,
+                            output.cosine_similarity,
+                            issued_ns,
+                            &signature,
+                            HANZO_L1_MAINNET_CHAIN_ID,
+                        );
+                        let (ack_st, ack_body) = zap_client
+                            .call_ack(METHOD_NET_SUBMIT, &submit_bytes, Duration::from_secs(15))
+                            .await
+                            .map_err(|e| format!("network_worker shared zap submit ack: {e}"))?;
+                        if ack_st == 200 {
+                            if let Ok((accepted, _, _, _, _, _)) = decode_net_submit_ack_view(&ack_body) {
+                                self.metrics.receipts_submitted.fetch_add(1, Ordering::Relaxed);
+                                if accepted {
+                                    self.metrics.receipts_accepted.fetch_add(1, Ordering::Relaxed);
+                                }
+                                self.state.lock().unwrap().last_receipt_id = Some(receipt_id);
+                            }
+                        }
+                    }
+                    Some(_) = settle_rx.recv() => {
+                        if let Some(ref sc) = self.settlement {
+                            let sc_clone = Arc::clone(sc);
+                            let _ = tokio::task::spawn_blocking(move || sc_clone.poll_and_settle_once()).await;
+                        }
+                    }
+                    _ = self.idle_notify.notified() => {
+                        let (b_reason, util) = self.busy_status(&policy).await;
+                        let idle_now = b_reason.is_none();
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            st.busy = !idle_now;
+                            st.busy_reason = b_reason;
+                            st.gpu_util_pct = util;
+                            st.last_heartbeat = Some(rfc3339_now_utc());
+                        }
+                        let state_bytes = encode_net_state_bin(&device_id, true, idle_now, true, now_unix_nanos());
+                        zap_client
+                            .call_ack(METHOD_NET_STATE, &state_bytes, Duration::from_secs(10))
+                            .await
+                            .map_err(|e| format!("network_worker shared zap state: {e}"))?;
+                        self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ = self.wake_notify.notified() => {
+                        if self.load_active_policy().is_err() {
+                            return Ok(());
+                        }
+                    }
+                    _ = state_notify.notified() => {}
+                }
+            }
+            return Ok(());
+        }
+
+        let api = self.cfg.lock().unwrap().cloud_api.clone();
+        let path = crate::zap_client::CANONICAL_ZAP_PATH;
+
+        let mut zap = ZapTransport::connect_auto(&api, path)
+            .await
+            .map_err(|e| format!("network_worker zap connect {api}{path}: {e}"))?;
 
         zap.send_binary(&zaphttp::router_request(
             METHOD_NET_ATTACH,
