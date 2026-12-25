@@ -774,15 +774,13 @@ impl TasksWorker {
             .unwrap_or(0)
     }
 
-    /// Maintains ONE persistent zero-JSON native bidirectional ZAP stream
-    /// (`ZapTransport`: QUIC WebTransport ML-KEM-1024 primary -> binary ZAP WS fallback)
-    /// to `/v1/workflow/zap/<worker_id>` (zero HTTP SSE threads, zero polling, zero JSON).
+    /// Share one binary ZAP session with the network worker for this credential.
     fn spawn_zap_listener(self: &Arc<Self>) {
         use crate::zap_ws::{
-            decode_wf_wake_push_view, encode_wf_attach_bin, encode_wf_ready_bin, ZapTransport,
+            decode_wf_wake_push_view, encode_wf_attach_bin, encode_wf_ready_bin,
             METHOD_WF_ATTACH, METHOD_WF_READY, METHOD_WF_WAKE_PUSH,
         };
-        const ATTACH_PROMISE: u32 = 1;
+        use crate::zap_client::WorkerChannel;
 
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -815,66 +813,30 @@ impl TasksWorker {
                     continue;
                 }
 
-                let path = crate::zap_client::CANONICAL_ZAP_PATH;
-                match ZapTransport::connect_auto(&cfg.cloud_api, path).await {
+                let queues = me.claim_queues();
+                let (busy, _) = me.busy_status().await;
+                let attach_body = encode_wf_attach_bin(&cfg.worker_id, &queues, busy.is_none());
+                match WorkerChannel::attach(&cfg.cloud_api, &tok, METHOD_WF_ATTACH, &attach_body).await {
                     Ok(mut zap) => {
-                        let queues = me.claim_queues();
-                        let (busy, _) = me.busy_status().await;
-                        let attach_body =
-                            encode_wf_attach_bin(&cfg.worker_id, &queues, busy.is_none());
-                        let attach_frame = zaphttp::router_request(
-                            METHOD_WF_ATTACH,
-                            ATTACH_PROMISE,
-                            tok.as_bytes(),
-                            &attach_body,
-                        );
-                        if zap.send_binary(&attach_frame).await.is_err() {
-                            me.state.lock().unwrap().sse_connected = false;
-                            tokio::time::sleep(backoff).await;
-                            backoff = (backoff * 2).min(Duration::from_secs(30));
-                            continue;
-                        }
-                        let attached = match zap.recv_binary().await {
-                            Ok(Some(raw)) => zaphttp::router_response_parts(&raw)
-                                .map(|(status, _, _)| status == 200)
-                                .unwrap_or(false),
-                            _ => false,
-                        };
-                        if !attached {
-                            me.state.lock().unwrap().sse_connected = false;
-                            tokio::time::sleep(backoff).await;
-                            backoff = (backoff * 2).min(Duration::from_secs(30));
-                            continue;
-                        }
-
                         backoff = Duration::from_secs(1);
                         me.state.lock().unwrap().sse_connected = true;
                         me.wake();
 
-                        let mut promise: u32 = ATTACH_PROMISE + 1;
                         while !me.stopped.load(Ordering::Relaxed) {
                             tokio::select! {
-                                frame = zap.recv_binary() => {
-                                    match frame {
-                                        Ok(Some(raw)) => {
-                                            if let Ok((200, p, body)) = zaphttp::router_response_parts(&raw) {
-                                                if p == ATTACH_PROMISE && body.len() >= 5 {
-                                                    let op = u32::from_le_bytes(body[0..4].try_into().unwrap());
-                                                    if op == METHOD_WF_WAKE_PUSH && decode_wf_wake_push_view(&body[4..]).is_ok() {
-                                                        me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
-                                                        me.wake();
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Ok(None) | Err(_) => break,
+                                frame = zap.receive() => {
+                                    let Some(body) = frame else { break };
+                                    if body.len() >= 5
+                                        && body[..4] == METHOD_WF_WAKE_PUSH.to_le_bytes()
+                                        && decode_wf_wake_push_view(&body[4..]).is_ok()
+                                    {
+                                        me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
+                                        me.wake();
                                     }
                                 }
                                 _ = me.idle_notify.notified() => {
                                     let ready_body = encode_wf_ready_bin(&me.claim_queues(), true);
-                                    let req = zaphttp::router_request(METHOD_WF_READY, promise, &[], &ready_body);
-                                    promise = promise.wrapping_add(1).max(2);
-                                    if zap.send_binary(&req).await.is_err() {
+                                    if zap.call(METHOD_WF_READY, &ready_body).await.is_err() {
                                         break;
                                     }
                                     me.wake();
