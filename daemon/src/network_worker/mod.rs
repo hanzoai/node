@@ -201,6 +201,7 @@ pub struct NetworkWorker {
     gpu_util_cache: Mutex<Option<(Instant, Option<f64>)>>,
     keypair: Mutex<Option<Arc<NodeKeypair>>>,
     settlement: Option<Arc<SettlementClient>>,
+    shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
 }
 
 impl NetworkWorker {
@@ -238,7 +239,15 @@ impl NetworkWorker {
             gpu_util_cache: Mutex::new(None),
             keypair: Mutex::new(None),
             settlement,
+            shared_zap: Mutex::new(None),
         })
+    }
+
+    /// Attaches the daemon-wide shared multiplexed `/v1/zap` client so community
+    /// network compute tasks and receipt ACKs share one authenticated connection
+    /// with `tasks_worker` and other subsystems.
+    pub fn set_shared_zap(&self, client: Arc<crate::zap_client::ZapClient>) {
+        *self.shared_zap.lock().unwrap() = Some(client);
     }
 
     #[cfg(test)]
@@ -272,6 +281,7 @@ impl NetworkWorker {
             gpu_util_cache: Mutex::new(None),
             keypair: Mutex::new(None),
             settlement: None,
+            shared_zap: Mutex::new(None),
         })
     }
 
@@ -870,7 +880,8 @@ impl NetworkWorker {
             now_unix_nanos(),
         );
 
-        let mut zap = WorkerChannel::attach(&api, &tok, METHOD_NET_ATTACH, &attach_payload)
+        let shared = self.shared_zap.lock().unwrap().clone();
+        let mut zap = WorkerChannel::attach(shared, &api, &tok, METHOD_NET_ATTACH, &attach_payload)
             .await
             .map_err(|e| format!("network_worker zap attach: {e}"))?;
 

@@ -205,6 +205,8 @@ pub struct TasksWorker {
     /// Research runs this worker started, so its own jobs do not read as
     /// someone else's work on the host and stop it claiming the next one.
     pub(super) own_research: AtomicUsize,
+    /// Optional daemon-wide shared multiplexed `/v1/zap` client (`ZapClient`).
+    shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
 }
 
 /// One bad device reading makes the host load unknown.
@@ -312,7 +314,15 @@ impl TasksWorker {
             forbidden_queues: Mutex::new(HashMap::new()),
             slots,
             own_research: AtomicUsize::new(0),
+            shared_zap: Mutex::new(None),
         })
+    }
+
+    /// Attaches the daemon-wide shared multiplexed `/v1/zap` client so workflow
+    /// wake pushes and ready updates share one authenticated connection with
+    /// `network_worker` and other subsystems.
+    pub fn set_shared_zap(&self, client: Arc<crate::zap_client::ZapClient>) {
+        *self.shared_zap.lock().unwrap() = Some(client);
     }
 
     #[cfg(test)]
@@ -364,6 +374,7 @@ impl TasksWorker {
             forbidden_queues: Mutex::new(HashMap::new()),
             slots,
             own_research: AtomicUsize::new(0),
+            shared_zap: Mutex::new(None),
         })
     }
 
@@ -816,7 +827,8 @@ impl TasksWorker {
                 let queues = me.claim_queues();
                 let (busy, _) = me.busy_status().await;
                 let attach_body = encode_wf_attach_bin(&cfg.worker_id, &queues, busy.is_none());
-                match WorkerChannel::attach(&cfg.cloud_api, &tok, METHOD_WF_ATTACH, &attach_body).await {
+                let shared = me.shared_zap.lock().unwrap().clone();
+                match WorkerChannel::attach(shared, &cfg.cloud_api, &tok, METHOD_WF_ATTACH, &attach_body).await {
                     Ok(mut zap) => {
                         backoff = Duration::from_secs(1);
                         me.state.lock().unwrap().sse_connected = true;
