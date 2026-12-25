@@ -61,7 +61,7 @@ impl InventoryConfig {
         }
         kubeconfig_candidates.push(home.join(".kube").join("hanzo.yaml"));
         kubeconfig_candidates.push(home.join(".kube").join("config"));
-        kubeconfig_candidates.push(PathBuf::from("/etc/rancher/k3s/k3s.yaml"));
+        kubeconfig_candidates.push(PathBuf::from("/etc/hanzo/k3s/k3s.yaml"));
 
         let k8s_api_override = std::env::var("HANZO_INVENTORY_K8S_API")
             .ok()

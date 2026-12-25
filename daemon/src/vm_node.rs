@@ -127,8 +127,8 @@ pub struct HostFiles {
 impl HostFiles {
     fn machine() -> HostFiles {
         HostFiles {
-            k3s: PathBuf::from("/etc/rancher/k3s/config.yaml"),
-            registries: PathBuf::from("/etc/rancher/k3s/registries.yaml"),
+            k3s: PathBuf::from("/etc/hanzo/k3s/config.yaml"),
+            registries: PathBuf::from("/etc/hanzo/k3s/registries.yaml"),
         }
     }
 }

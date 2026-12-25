@@ -256,7 +256,7 @@ a value), `peers [ip]` (must hold the VM's ip and gw), `guard {lan?, extra}`, `t
 `stop_timeout_s`, `autostart`.
 
 **Mounts.** `mounts[].guest` may be any path outside the guest's own (`/proc /sys /dev /run /etc/hanzo
-/etc/rancher /opt/host-bin /var/lib/rancher /var/lib/kubelet /var/log/pods`). Host directories live
+/etc/hanzo /opt/host-bin /var/lib/hanzo /var/lib/kubelet /var/log/pods`). Host directories live
 under `/srv/hanzo-host/<name>` in the guest; a cutover starts with guest path equal to host path so
 existing hostPath volumes resolve unchanged.
 
@@ -289,7 +289,7 @@ hanzo --json`, writes it 0600 beside `config.yaml` (`token-file`), and removes b
 on the data disk, so a joined node never asks KMS again. The token is in no argv, env, log or error.
 
 **Data disk.** One preallocated file (`data.path`, ext4, label `hanzo-node`) the guest sees as
-`/dev/vdb` under `/var/lib/rancher`, with the kubelet state and pod logs bound from it. Made once,
+`/dev/vdb` under `/var/lib/hanzo/k3s`, with the kubelet state and pod logs bound from it. Made once,
 whole or not at all, and refused when the host would pass the storage admission rule (95% full, with
 the protected floor). An existing file is never touched.
 

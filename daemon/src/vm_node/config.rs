@@ -21,15 +21,14 @@ pub const GUEST_CONFIG: &str = "/etc/hanzo/node";
 pub const GUEST_OUT: &str = "/run/hanzo-out";
 pub const GUEST_BIN: &str = "/opt/host-bin";
 /// Guest directories a mount may not cover or sit inside.
-const RESERVED: [&str; 10] = [
+const RESERVED: [&str; 9] = [
     "/proc",
     "/sys",
     "/dev",
     "/run",
     "/etc/hanzo",
-    "/etc/rancher",
     "/opt/host-bin",
-    "/var/lib/rancher",
+    "/var/lib/hanzo",
     "/var/lib/kubelet",
     "/var/log/pods",
 ];
@@ -1086,7 +1085,7 @@ pub(crate) mod tests {
             "/run/x",
             "/etc/hanzo/node",
             "/opt/host-bin",
-            "/var/lib/rancher/x",
+            "/var/lib/hanzo/x",
             "/var/log/pods",
         ] {
             refused(

@@ -565,7 +565,7 @@ fn dgx_full_parity_config_tap_mac_units_and_args() {
         ("HANZO_K3S_VM_BOOT_CMD", "/run/hanzo-guest/boot-dgx-k3s.sh"),
         (
             "HANZO_K3S_VM_MOUNTS",
-            "/home/z/.hanzo/vm-k3s/secret:/run/hanzo-join:ro,/home/z/.hanzo/vm-k3s/guest:/run/hanzo-guest:ro,/var/lib/rancher/k3s/storage:/var/lib/rancher/k3s/storage:rw,/data/hanzo-s3:/data/hanzo-s3:rw",
+            "/home/hanzo/.hanzo/vm-k3s/secret:/run/hanzo-join:ro,/home/hanzo/.hanzo/vm-k3s/guest:/run/hanzo-guest:ro,/var/lib/hanzo/storage:/var/lib/hanzo/storage:rw,/data/hanzo-s3:/data/hanzo-s3:rw",
         ),
     ]));
     assert!(cfg.validate().is_ok(), "dgx config failed validation: {:?}", cfg.validate());

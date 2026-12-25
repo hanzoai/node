@@ -595,19 +595,19 @@ pub(crate) mod tests {
         let has = |line: &str| lines.iter().any(|l| l.trim_start() == line);
         // The data disk is mounted or the VM stops.
         assert!(has("set -eu"));
-        assert!(BOOT.contains("mount -t ext4 -o noatime \"$disk\" \"$rancher\" || die"));
+        assert!(BOOT.contains("mount -t ext4 -o noatime \"$disk\" \"$hanzo_data\" || die"));
         assert!(has(
-            "grep -q \" $rancher ext4 \" /proc/mounts || die \"$rancher is not the data disk\""
+            "grep -q \" $hanzo_data ext4 \" /proc/mounts || die \"$hanzo_data is not the data disk\""
         ));
         assert!(BOOT.contains("[ -b \"$disk\" ] || die"));
-        assert!(BOOT.contains("mount --bind \"$rancher/kubelet-state\" /var/lib/kubelet || die"));
-        assert!(BOOT.contains("mount --bind \"$rancher/log\" /var/log/pods || die"));
+        assert!(BOOT.contains("mount --bind \"$hanzo_data/kubelet-state\" /var/lib/kubelet || die"));
+        assert!(BOOT.contains("mount --bind \"$hanzo_data/log\" /var/log/pods || die"));
         // The guard loads or the VM stops, before k3s starts.
         let nft = BOOT
             .find("nft -f \"$cfg/guard.nft\" || die")
             .expect("the guard is loaded or the VM stops");
         let k3s = BOOT
-            .find("/opt/host-bin/k3s server --config \"$cfg/config.yaml\" &")
+            .find("/opt/host-bin/k3s server --data-dir \"$hanzo_data\"")
             .expect("k3s runs as a child");
         assert!(nft < k3s && BOOT.find("mount -t ext4").unwrap() < nft);
         // The guest has no modprobe and no mke2fs, and the script calls neither.
