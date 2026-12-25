@@ -360,6 +360,14 @@ impl ZapClient {
                         } else if let Some(id)=restoring.remove(&promise) {
                             if status!=200 {self.topic_subs.lock().unwrap().remove(&id);}
                         } else if status!=200 {
+                            // A terminal response on an attached worker's original
+                            // promise retires this credential-scoped link. Both
+                            // managers reload policy and the current IAM token
+                            // before reattaching, even if Cloud keeps the WS open.
+                            if self.workers.lock().unwrap().contains_key(&promise) {
+                                self.stopped.store(true, Ordering::Release);
+                                return Err(closed());
+                            }
                             self.topic_subs.lock().unwrap().retain(|_, sub| sub.promise != promise);
                         } else {
                             if let Some(id)=self.deliver(promise,body)? {
@@ -523,7 +531,9 @@ impl WorkerChannel {
     }
 
     pub(crate) async fn receive(&mut self) -> Option<Vec<u8>> {
-        self.incoming.recv().await
+        let body = self.incoming.recv().await?;
+        // Do not start queued work after a terminal authorization error.
+        (!self.link.client.stopped.load(Ordering::Acquire)).then_some(body)
     }
 
     pub(crate) async fn call(&self, method: u32, body: &[u8]) -> io::Result<Vec<u8>> {
@@ -753,6 +763,49 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_worker_status_retires_session_before_socket_close() {
+        for status in [401, 503] {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (wire, mut server) = tokio::io::duplex(4096);
+                let link = WorkerLink::start(ZapTransport::Ws(ZapWsStream::test_wire(wire)))
+                    .await
+                    .unwrap();
+                let (worker, promise) = tokio::join!(
+                    WorkerChannel::on_link(link.clone(), "test-token", 0x0300, b"workflow"),
+                    async {
+                        let request = read_ws_bin(&mut server).await;
+                        let (_, promise, _, _) = router_request_parts(&request).unwrap();
+                        write_ws_bin(&mut server, &router_response(200, promise, &[])).await;
+                        promise
+                    }
+                );
+                let mut worker = worker.unwrap();
+                // Verify the terminal frame cancels even a pending READY RPC
+                // and prevents execution of an earlier queued wake.
+                let (ready, ()) = tokio::join!(worker.call(0x0301, b"ready"), async {
+                    let request = read_ws_bin(&mut server).await;
+                    let (method, rpc, _, _) = router_request_parts(&request).unwrap();
+                    assert_eq!(method, 0x0301);
+                    assert_ne!(promise, rpc);
+                    write_ws_bin(
+                        &mut server,
+                        &router_response(200, promise, &[2, 3, 0, 0, 1]),
+                    )
+                    .await;
+                    write_ws_bin(&mut server, &router_response(status, promise, &[])).await;
+                });
+                assert!(ready.is_err());
+                assert!(worker.receive().await.is_none());
+                assert!(!link.client.is_connected());
+                assert!(link.client.workers.lock().unwrap().is_empty());
+                drop(server);
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]
