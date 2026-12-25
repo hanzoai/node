@@ -808,7 +808,7 @@ impl TasksWorker {
                     }
                     continue;
                 }
-                let Some(tok) = me.active_token() else {
+                let Some(_tok) = me.active_token() else {
                     me.state.lock().unwrap().sse_connected = false;
                     tokio::select! {
                         _ = me.wake_notify.notified() => {}
@@ -826,135 +826,70 @@ impl TasksWorker {
                     continue;
                 }
 
-                // Prefer the daemon-wide shared multiplexed `/v1/zap` client when attached.
-                let shared = me.shared_zap.lock().unwrap().clone();
-                if let Some(zap_client) = shared {
-                    let Some(epoch) = zap_client.wait_connected().await else {
-                        break;
-                    };
-                    let queues = me.claim_queues();
-                    let (busy, _) = me.busy_status().await;
-                    let attach_body =
-                        encode_wf_attach_bin(&cfg.worker_id, &queues, busy.is_none());
-                    let attached = matches!(
-                        zap_client
-                            .call_ack(METHOD_WF_ATTACH, &attach_body, Duration::from_secs(10))
-                            .await,
-                        Ok((200, _))
-                    );
-                    if !attached {
-                        me.state.lock().unwrap().sse_connected = false;
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(30));
-                        continue;
-                    }
-                    backoff = Duration::from_secs(1);
-                    me.state.lock().unwrap().sse_connected = true;
-                    me.wake();
-
-                    let mut wake_rx = zap_client.subscribe_opcode(METHOD_WF_WAKE_PUSH);
-                    let state_notify = zap_client.state_notify();
-                    while !me.stopped.load(Ordering::Relaxed)
-                        && zap_client.is_connected()
-                        && zap_client.connect_epoch() == epoch
-                    {
-                        tokio::select! {
-                            Some(payload) = wake_rx.recv() => {
-                                if decode_wf_wake_push_view(&payload).is_ok() {
-                                    me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
-                                    me.wake();
-                                }
-                            }
-                            _ = me.idle_notify.notified() => {
-                                let ready_body = encode_wf_ready_bin(&me.claim_queues(), true);
-                                if zap_client.call_ack(METHOD_WF_READY, &ready_body, Duration::from_secs(10)).await.is_err() {
-                                    break;
-                                }
-                                me.wake();
-                            }
-                            _ = state_notify.notified() => {}
-                        }
-                    }
-                    me.state.lock().unwrap().sse_connected = false;
-                    continue;
-                }
-
-                let path = crate::zap_client::CANONICAL_ZAP_PATH;
-                match ZapTransport::connect_auto(&cfg.cloud_api, path).await {
-                    Ok(mut zap) => {
-                        let queues = me.claim_queues();
-                        let (busy, _) = me.busy_status().await;
-                        let attach_body =
-                            encode_wf_attach_bin(&cfg.worker_id, &queues, busy.is_none());
-                        let attach_frame = zaphttp::router_request(
-                            METHOD_WF_ATTACH,
-                            ATTACH_PROMISE,
-                            tok.as_bytes(),
-                            &attach_body,
+                // ONE transport path: strictly the shared multiplexed `ZapClient`
+                // (`/v1/zap` QUIC WebTransport primary -> `/v1/ws` binary WS fallback).
+                let zap_client = {
+                    let mut guard = me.shared_zap.lock().unwrap();
+                    if let Some(ref c) = *guard {
+                        Arc::clone(c)
+                    } else {
+                        let me_tok = Arc::clone(&me);
+                        let c = crate::zap_client::ZapClient::spawn(
+                            cfg.cloud_api.clone(),
+                            Arc::new(move || me_tok.active_token()),
                         );
-                        if zap.send_binary(&attach_frame).await.is_err() {
-                            me.state.lock().unwrap().sse_connected = false;
-                            tokio::time::sleep(backoff).await;
-                            backoff = (backoff * 2).min(Duration::from_secs(30));
-                            continue;
-                        }
-                        let attached = match zap.recv_binary().await {
-                            Ok(Some(raw)) => zaphttp::router_response_parts(&raw)
-                                .map(|(status, _, _)| status == 200)
-                                .unwrap_or(false),
-                            _ => false,
-                        };
-                        if !attached {
-                            me.state.lock().unwrap().sse_connected = false;
-                            tokio::time::sleep(backoff).await;
-                            backoff = (backoff * 2).min(Duration::from_secs(30));
-                            continue;
-                        }
-
-                        backoff = Duration::from_secs(1);
-                        me.state.lock().unwrap().sse_connected = true;
-                        me.wake();
-
-                        let mut promise: u32 = ATTACH_PROMISE + 1;
-                        while !me.stopped.load(Ordering::Relaxed) {
-                            tokio::select! {
-                                frame = zap.recv_binary() => {
-                                    match frame {
-                                        Ok(Some(raw)) => {
-                                            if let Ok((200, p, body)) = zaphttp::router_response_parts(&raw) {
-                                                if p == ATTACH_PROMISE && body.len() >= 5 {
-                                                    let op = u32::from_le_bytes(body[0..4].try_into().unwrap());
-                                                    if op == METHOD_WF_WAKE_PUSH && decode_wf_wake_push_view(&body[4..]).is_ok() {
-                                                        me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
-                                                        me.wake();
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Ok(None) | Err(_) => break,
-                                    }
-                                }
-                                _ = me.idle_notify.notified() => {
-                                    let ready_body = encode_wf_ready_bin(&me.claim_queues(), true);
-                                    let req = zaphttp::router_request(METHOD_WF_READY, promise, &[], &ready_body);
-                                    promise = promise.wrapping_add(1).max(2);
-                                    if zap.send_binary(&req).await.is_err() {
-                                        break;
-                                    }
-                                    me.wake();
-                                }
-                            }
-                        }
-                        me.state.lock().unwrap().sse_connected = false;
+                        *guard = Some(Arc::clone(&c));
+                        c
                     }
-                    Err(_) => {
-                        me.state.lock().unwrap().sse_connected = false;
-                    }
-                }
-                if !me.stopped.load(Ordering::Relaxed) {
+                };
+
+                let Some(epoch) = zap_client.wait_connected().await else {
+                    break;
+                };
+                let queues = me.claim_queues();
+                let (busy, _) = me.busy_status().await;
+                let attach_body =
+                    encode_wf_attach_bin(&cfg.worker_id, &queues, busy.is_none());
+                let attached = matches!(
+                    zap_client
+                        .call_ack(METHOD_WF_ATTACH, &attach_body, Duration::from_secs(10))
+                        .await,
+                    Ok((200, _))
+                );
+                if !attached {
+                    me.state.lock().unwrap().sse_connected = false;
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
+                    continue;
                 }
+                backoff = Duration::from_secs(1);
+                me.state.lock().unwrap().sse_connected = true;
+                me.wake();
+
+                let mut wake_rx = zap_client.subscribe_opcode(METHOD_WF_WAKE_PUSH);
+                let state_notify = zap_client.state_notify();
+                while !me.stopped.load(Ordering::Relaxed)
+                    && zap_client.is_connected()
+                    && zap_client.connect_epoch() == epoch
+                {
+                    tokio::select! {
+                        Some(payload) = wake_rx.recv() => {
+                            if decode_wf_wake_push_view(&payload).is_ok() {
+                                me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
+                                me.wake();
+                            }
+                        }
+                        _ = me.idle_notify.notified() => {
+                            let ready_body = encode_wf_ready_bin(&me.claim_queues(), true);
+                            if zap_client.call_ack(METHOD_WF_READY, &ready_body, Duration::from_secs(10)).await.is_err() {
+                                break;
+                            }
+                            me.wake();
+                        }
+                        _ = state_notify.notified() => {}
+                    }
+                }
+                me.state.lock().unwrap().sse_connected = false;
             }
         });
     }

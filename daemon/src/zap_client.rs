@@ -236,7 +236,7 @@ impl ZapClient {
                 continue;
             };
             let api = self.api_base.lock().unwrap().clone();
-            match ZapTransport::connect_auto(&api, CANONICAL_ZAP_PATH).await {
+            match ZapTransport::connect_auto(&api).await {
                 Ok(mut zap) => {
                     // Authenticate once for the entire multiplexed session.
                     let auth_p = self.next_promise();
@@ -550,8 +550,6 @@ mod tests {
             sock.write_all(resp.as_bytes()).await.unwrap();
 
             let mut seen_promises = Vec::new();
-            let mut wf_attach_p = 0u32;
-            let mut net_attach_p = 0u32;
             for _ in 0..4 {
                 let raw = read_ws_bin(&mut sock).await;
                 let (method, promise, _, _) = router_request_parts(&raw).unwrap();
@@ -561,9 +559,7 @@ mod tests {
                         write_ws_bin(&mut sock, &router_response(200, promise, &[ZAP_WIRE_V1])).await;
                     }
                     METHOD_WF_ATTACH => {
-                        wf_attach_p = promise;
                         write_ws_bin(&mut sock, &router_response(200, promise, &[ZAP_WIRE_V1])).await;
-                        // Push a workflow wake frame on the shared socket
                         let mut wake = BinWriter::with_capacity(32);
                         wake.u32(METHOD_WF_WAKE_PUSH);
                         wake.u8(ZAP_WIRE_V1);
@@ -571,17 +567,15 @@ mod tests {
                         wake.str("hanzo");
                         wake.str("gpu-jobs");
                         wake.str("wf-99");
-                        write_ws_bin(&mut sock, &router_response(200, wf_attach_p, &wake.finish())).await;
+                        write_ws_bin(&mut sock, &router_response(200, promise, &wake.finish())).await;
                     }
                     METHOD_NET_ATTACH => {
-                        net_attach_p = promise;
                         write_ws_bin(&mut sock, &router_response(200, promise, &[ZAP_WIRE_V1])).await;
-                        // Push a network task frame on the exact same shared socket
                         let mut push = BinWriter::with_capacity(32);
                         push.u32(METHOD_NET_TASK_PUSH);
                         push.u8(ZAP_WIRE_V1);
                         push.str("task-1");
-                        write_ws_bin(&mut sock, &router_response(200, net_attach_p, &push.finish())).await;
+                        write_ws_bin(&mut sock, &router_response(200, promise, &push.finish())).await;
                     }
                     METHOD_NET_SUBMIT => {
                         write_ws_bin(&mut sock, &router_response(200, promise, &[ZAP_WIRE_V1, 1])).await;
