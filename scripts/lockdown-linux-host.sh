@@ -109,6 +109,15 @@ for rel in local-prod .hanzo .luxd-fleet hanzo-s3; do
     rsync -a "$HUMAN_HOME/$rel/" "/home/hanzo/$rel/"
   fi
 done
+# Update guest boot scripts copied into /home/hanzo to reference /home/hanzo and /var/lib/hanzo/storage
+for gscript in /home/hanzo/.hanzo/stage3/boot-k3s-node.sh /home/hanzo/.hanzo/vm-k3s/join-dgx-vm.sh; do
+  if [[ -f "$gscript" ]]; then
+    sed -i \
+      -e "s|$HUMAN_HOME/|/home/hanzo/|g" \
+      -e 's|/var/lib/rancher/k3s/storage|/var/lib/hanzo/storage|g' \
+      "$gscript"
+  fi
+done
 chown -R hanzo:hanzo /home/hanzo
 chmod 0750 /home/hanzo
 chmod 0700 "$HUMAN_HOME"
@@ -215,6 +224,25 @@ for conf in "$HUMAN_HOME"/.config/systemd/user/hanzo.service.d/*.conf; do
     -e 's|/var/lib/rancher/k3s/storage|/var/lib/hanzo/storage|g' \
     "$conf" >"/etc/systemd/system/hanzo.service.d/$base"
 done
+
+# If this node previously ran a standalone hanzo-vm-k3s.service (e.g. dgx), fold it into hanzod natively
+if [[ -f "$HUMAN_HOME/.config/systemd/user/hanzo-vm-k3s.service" && ! -f /etc/systemd/system/hanzo.service.d/70-k3s-vm-memory.conf ]]; then
+  cat >/etc/systemd/system/hanzo.service.d/70-k3s-vm-dgx.conf <<'VMEOF'
+[Service]
+Environment="HANZO_K3S_VM=1"
+Environment="HANZO_K3S_VM_NAME=dgx-k3s"
+Environment="HANZO_K3S_VM_CPUS=12"
+Environment="HANZO_K3S_VM_MEMORY_MB=48GiB"
+Environment="HANZO_K3S_VM_HEADROOM_MB=12GiB"
+Environment="HANZO_K3S_VM_DISK_SIZE_MB=96GiB"
+Environment="HANZO_K3S_VM_SHUTDOWN_GRACE_SECS=60"
+Environment="HANZO_K3S_VM_KERNEL=/home/hanzo/.hanzo/vm-k3s/Image"
+Environment="HANZO_K3S_VM_INITRD=/home/hanzo/.hanzo/vm-k3s/initramfs.cpio.gz"
+Environment="HANZO_K3S_VM_ROOTFS=/home/hanzo/.hanzo/vm-k3s/dgx-rootfs.ext4"
+Environment="HANZO_K3S_VM_TAP=hanzo-k3s0:02:aa:bb:cc:dd:22"
+Environment="HANZO_K3S_VM_MOUNTS=/home/hanzo/.hanzo/vm-k3s/secret:/run/hanzo-join:ro,/home/hanzo/.hanzo/vm-k3s/guest:/run/hanzo-guest:ro,/var/lib/hanzo/storage:/var/lib/hanzo/storage:rw,/data/hanzo-s3:/data/hanzo-s3:rw,/data/archive/s3-backups:/data/archive/s3-backups:rw,/home/hanzo/local-prod/pg18-data:/home/hanzo/local-prod/pg18-data:rw,/home/hanzo/local-prod/zt-data:/home/hanzo/local-prod/zt-data:rw,/home/hanzo/local-prod/zt-edge-data:/home/hanzo/local-prod/zt-edge-data:rw,/var/lib/hanzo-chains:/var/lib/hanzo-chains:rw,/home/hanzo/local-prod/o11y-web:/home/hanzo/local-prod/o11y-web:ro"
+VMEOF
+fi
 
 # Delete old user-level hanzo units completely
 rm -rf \
