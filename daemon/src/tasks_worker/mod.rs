@@ -774,12 +774,14 @@ impl TasksWorker {
             .unwrap_or(0)
     }
 
-    /// Maintains ONE persistent native bidirectional ZAP stream to
-    /// `/v1/workflow/zap/<worker_id>` (zero HTTP SSE threads, zero polling).
+    /// Maintains ONE persistent zero-JSON native bidirectional ZAP stream
+    /// (`ZapTransport`: QUIC WebTransport ML-KEM-1024 primary -> binary ZAP WS fallback)
+    /// to `/v1/workflow/zap/<worker_id>` (zero HTTP SSE threads, zero polling, zero JSON).
     fn spawn_zap_listener(self: &Arc<Self>) {
-        const METHOD_WF_ATTACH: u32 = 0x0300;
-        const METHOD_WF_READY: u32 = 0x0301;
-        const METHOD_WF_WAKE_PUSH: u32 = 0x0302;
+        use crate::zap_ws::{
+            decode_wf_wake_push_view, encode_wf_attach_bin, encode_wf_ready_bin, ZapTransport,
+            METHOD_WF_ATTACH, METHOD_WF_READY, METHOD_WF_WAKE_PUSH,
+        };
         const ATTACH_PROMISE: u32 = 1;
 
         let me = Arc::clone(self);
@@ -813,36 +815,26 @@ impl TasksWorker {
                     continue;
                 }
 
-                let path = format!("/v1/workflow/zap/{}", cfg.worker_id);
-                let Ok(ws_url) = crate::zap_ws::ws_url_for(&cfg.cloud_api, &path) else {
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
-                    continue;
-                };
-
-                match crate::zap_ws::ZapWsStream::connect(&ws_url).await {
-                    Ok(mut ws) => {
+                let path = crate::zap_client::CANONICAL_ZAP_PATH;
+                match ZapTransport::connect_auto(&cfg.cloud_api, path).await {
+                    Ok(mut zap) => {
                         let queues = me.claim_queues();
                         let (busy, _) = me.busy_status().await;
-                        let attach_body = serde_json::to_vec(&json!({
-                            "worker_id": cfg.worker_id,
-                            "queues": queues,
-                            "idle": busy.is_none(),
-                        }))
-                        .unwrap_or_default();
+                        let attach_body =
+                            encode_wf_attach_bin(&cfg.worker_id, &queues, busy.is_none());
                         let attach_frame = zaphttp::router_request(
                             METHOD_WF_ATTACH,
                             ATTACH_PROMISE,
                             tok.as_bytes(),
                             &attach_body,
                         );
-                        if ws.send_binary(&attach_frame).await.is_err() {
+                        if zap.send_binary(&attach_frame).await.is_err() {
                             me.state.lock().unwrap().sse_connected = false;
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(Duration::from_secs(30));
                             continue;
                         }
-                        let attached = match ws.recv_binary().await {
+                        let attached = match zap.recv_binary().await {
                             Ok(Some(raw)) => zaphttp::router_response_parts(&raw)
                                 .map(|(status, _, _)| status == 200)
                                 .unwrap_or(false),
@@ -862,13 +854,13 @@ impl TasksWorker {
                         let mut promise: u32 = ATTACH_PROMISE + 1;
                         while !me.stopped.load(Ordering::Relaxed) {
                             tokio::select! {
-                                frame = ws.recv_binary() => {
+                                frame = zap.recv_binary() => {
                                     match frame {
                                         Ok(Some(raw)) => {
                                             if let Ok((200, p, body)) = zaphttp::router_response_parts(&raw) {
-                                                if p == ATTACH_PROMISE && body.len() >= 4 {
+                                                if p == ATTACH_PROMISE && body.len() >= 5 {
                                                     let op = u32::from_le_bytes(body[0..4].try_into().unwrap());
-                                                    if op == METHOD_WF_WAKE_PUSH {
+                                                    if op == METHOD_WF_WAKE_PUSH && decode_wf_wake_push_view(&body[4..]).is_ok() {
                                                         me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
                                                         me.wake();
                                                     }
@@ -879,14 +871,10 @@ impl TasksWorker {
                                     }
                                 }
                                 _ = me.idle_notify.notified() => {
-                                    let ready_body = serde_json::to_vec(&json!({
-                                        "queues": me.claim_queues(),
-                                        "idle": true,
-                                    }))
-                                    .unwrap_or_default();
+                                    let ready_body = encode_wf_ready_bin(&me.claim_queues(), true);
                                     let req = zaphttp::router_request(METHOD_WF_READY, promise, &[], &ready_body);
                                     promise = promise.wrapping_add(1).max(2);
-                                    if ws.send_binary(&req).await.is_err() {
+                                    if zap.send_binary(&req).await.is_err() {
                                         break;
                                     }
                                     me.wake();

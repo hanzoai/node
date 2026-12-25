@@ -826,16 +826,17 @@ impl NetworkWorker {
         })
     }
 
-    /// Runs one persistent native bidirectional ZAP session (`/v1/network/zap/<device_id>`).
-    /// Zero HTTP polling loops: tasks and settlement events are pushed straight
-    /// from Cloud to this worker over the open full-duplex ZAP stream, and signed
-    /// receipts + idle state changes flow back over the same stream.
+    /// Runs one persistent zero-JSON native bidirectional ZAP session
+    /// (`ZapTransport`: QUIC WebTransport ML-KEM-1024 primary -> binary ZAP WS fallback)
+    /// to `/v1/network/zap/<device_id>`.
+    /// Zero HTTP polling loops, zero JSON serialization on the wire.
     pub async fn run_zap_session_once(&self) -> Result<(), String> {
-        const METHOD_NET_ATTACH: u32 = 0x0200;
-        const METHOD_NET_STATE: u32 = 0x0201;
-        const METHOD_NET_TASK_PUSH: u32 = 0x0202;
-        const METHOD_NET_SUBMIT: u32 = 0x0203;
-        const METHOD_NET_SETTLE_PUSH: u32 = 0x0204;
+        use crate::zap_ws::{
+            decode_net_submit_ack_view, decode_net_task_push_bin, encode_net_attach_bin,
+            encode_net_state_bin, encode_net_submit_bin, format_unix_nanos_rfc3339, now_unix_nanos,
+            ZapTransport, METHOD_NET_ATTACH, METHOD_NET_SETTLE_PUSH, METHOD_NET_STATE,
+            METHOD_NET_SUBMIT, METHOD_NET_TASK_PUSH,
+        };
         const ATTACH_PROMISE: u32 = 1;
 
         let policy = match self.load_active_policy() {
@@ -856,33 +857,28 @@ impl NetworkWorker {
         let profile = self.hardware_profile(&policy);
         let (device_id, _, _) = self.resolve_device_identity(&policy, &kp);
         let api = self.cfg.lock().unwrap().cloud_api.clone();
-        let ws_url = crate::zap_ws::ws_url_for(&api, &format!("/v1/network/zap/{device_id}"))?;
+        let path = crate::zap_client::CANONICAL_ZAP_PATH;
 
-        let mut ws = crate::zap_ws::ZapWsStream::connect(&ws_url)
+        let mut zap = ZapTransport::connect_auto(&api, path)
             .await
-            .map_err(|e| format!("network_worker zap connect {ws_url}: {e}"))?;
+            .map_err(|e| format!("network_worker zap connect {api}{path}: {e}"))?;
 
         let (busy_reason, gpu_util) = self.busy_status(&policy).await;
         let is_idle = busy_reason.is_none();
-        let attach_payload = serde_json::to_vec(&json!({
-            "device_id": device_id,
-            "share_scope": COMMUNITY_SHARE_SCOPE,
-            "public_key": kp.public_key_base64url(),
-            "backend": profile.backend.as_str(),
-            "memory_gb": profile.memory_gb,
-            "opted_in": true,
-            "consent_signed": true,
-            "heartbeats": [{
-                "device_id": device_id,
-                "timestamp": rfc3339_now_utc(),
-                "opted_in": true,
-                "idle": is_idle,
-                "signed": true,
-            }],
-        }))
-        .map_err(|e| e.to_string())?;
+        let attach_payload = encode_net_attach_bin(
+            &device_id,
+            COMMUNITY_SHARE_SCOPE,
+            &kp.public_key_base64url(),
+            profile.backend.as_str(),
+            profile.memory_gb,
+            HANZO_L1_MAINNET_CHAIN_ID,
+            true,
+            true,
+            is_idle,
+            now_unix_nanos(),
+        );
 
-        ws.send_binary(&zaphttp::router_request(
+        zap.send_binary(&zaphttp::router_request(
             METHOD_NET_ATTACH,
             ATTACH_PROMISE,
             tok.as_bytes(),
@@ -891,7 +887,7 @@ impl NetworkWorker {
         .await
         .map_err(|e| format!("network_worker zap attach send: {e}"))?;
 
-        let ack_raw = ws
+        let ack_raw = zap
             .recv_binary()
             .await
             .map_err(|e| format!("network_worker zap attach recv: {e}"))?
@@ -927,22 +923,63 @@ impl NetworkWorker {
         let mut next_promise: u32 = ATTACH_PROMISE + 1;
         while !self.stopped.load(Ordering::Relaxed) {
             tokio::select! {
-                incoming = ws.recv_binary() => {
+                incoming = zap.recv_binary() => {
                     let Some(raw) = incoming.map_err(|e| format!("network_worker zap recv: {e}"))? else {
                         return Ok(());
                     };
                     let Ok((resp_status, resp_promise, resp_body)) = zaphttp::router_response_parts(&raw) else {
                         continue;
                     };
-                    if resp_promise != ATTACH_PROMISE || resp_status != 200 || resp_body.len() < 4 {
+                    if resp_promise != ATTACH_PROMISE || resp_status != 200 || resp_body.len() < 5 {
                         continue;
                     }
                     let op = u32::from_le_bytes(resp_body[0..4].try_into().unwrap());
                     let payload_bytes = &resp_body[4..];
                     match op {
                         METHOD_NET_TASK_PUSH => {
-                            let Ok(lease) = serde_json::from_slice::<TaskLease>(payload_bytes) else {
+                            let Ok(dec) = decode_net_task_push_bin(payload_bytes) else {
                                 continue;
+                            };
+                            let parsed_tier = match dec.tier.as_str() {
+                                "tier0_edge" => Some(DeviceTier::Tier0Edge),
+                                "tier1_cpu" => Some(DeviceTier::Tier1Cpu),
+                                "tier2_gpu" => Some(DeviceTier::Tier2Gpu),
+                                "tier3_high_vram" => Some(DeviceTier::Tier3HighVram),
+                                _ => None,
+                            };
+                            let parsed_backend = match dec.backend.as_str() {
+                                "metal" => Some(ComputeBackend::Metal),
+                                "cuda" => Some(ComputeBackend::Cuda),
+                                "rocm" => Some(ComputeBackend::Rocm),
+                                "wgpu" => Some(ComputeBackend::Wgpu),
+                                "ios-metal" => Some(ComputeBackend::IosMetal),
+                                "cpu" => Some(ComputeBackend::Cpu),
+                                _ => None,
+                            };
+                            let lease = TaskLease {
+                                lease_id: dec.lease_id,
+                                task_id: dec.task_id,
+                                task_kind: dec.task_kind,
+                                device_id: dec.device_id,
+                                epoch_date: dec.epoch_date,
+                                tier: parsed_tier,
+                                backend: parsed_backend,
+                                model_id: dec.model_id,
+                                model_params_b: dec.model_params_b,
+                                required_memory_gb: None,
+                                payload_hash: dec.payload_hash,
+                                requires_full_precision: dec.requires_full_precision,
+                                consolidation_shard: dec.consolidation_shard,
+                                orthogonal_composition: dec.orthogonal_composition,
+                                blind_holdout: false,
+                                vm_image_digest: None,
+                                vm_cpus: None,
+                                vm_memory_mb: None,
+                                vm_gpu_mode: None,
+                                nonce: dec.nonce,
+                                issued_at: dec.issued_at,
+                                expires_at: dec.expires_at,
+                                extra: std::collections::BTreeMap::new(),
                             };
                             self.metrics.tasks_leased.fetch_add(1, Ordering::Relaxed);
                             let kind = match validate_leased_task(&lease, &device_id, &profile) {
@@ -954,19 +991,22 @@ impl NetworkWorker {
                                 }
                             };
                             let output = execute_validated_typed_task(&lease, kind, &profile);
+                            let issued_ns = now_unix_nanos();
+                            let issued_at = format_unix_nanos_rfc3339(issued_ns);
+                            let task_kind_norm = lease.task_kind.trim().to_ascii_lowercase();
                             let receipt_payload = ReceiptPayload {
                                 lease_id: lease.lease_id.clone(),
                                 task_id: lease.task_id.clone(),
-                                task_kind: lease.task_kind.trim().to_ascii_lowercase(),
+                                task_kind: task_kind_norm.clone(),
                                 device_id: device_id.clone(),
                                 epoch_date: lease.epoch_date.clone(),
                                 nonce: lease.nonce.clone(),
-                                output_digest: output.output_digest,
+                                output_digest: output.output_digest.clone(),
                                 verifier_passed: output.verifier_passed,
                                 verifier_pass_rate: output.verifier_pass_rate,
                                 frobenius_norm: output.frobenius_norm,
                                 cosine_similarity: output.cosine_similarity,
-                                issued_at: rfc3339_now_utc(),
+                                issued_at,
                             };
                             let (receipt_id, signature) = sign_community_receipt(&kp, &receipt_payload)?;
                             verify_community_receipt(
@@ -975,20 +1015,47 @@ impl NetworkWorker {
                                 &receipt_payload,
                                 &signature,
                             )?;
-                            let submit_req = SubmitReceiptRequest {
-                                receipt_id: receipt_id.clone(),
-                                payload: receipt_payload,
-                                signature,
-                                observed_frobenius_norm: None,
-                            };
-                            let submit_bytes = serde_json::to_vec(&submit_req).map_err(|e| e.to_string())?;
+                            let submit_bytes = encode_net_submit_bin(
+                                &receipt_id,
+                                &lease.lease_id,
+                                &lease.task_id,
+                                &task_kind_norm,
+                                &device_id,
+                                &lease.epoch_date,
+                                &lease.nonce,
+                                &output.output_digest,
+                                output.verifier_passed,
+                                output.verifier_pass_rate,
+                                output.frobenius_norm,
+                                output.cosine_similarity,
+                                issued_ns,
+                                &signature,
+                                HANZO_L1_MAINNET_CHAIN_ID,
+                            );
                             let p = next_promise;
                             next_promise = next_promise.wrapping_add(1).max(2);
-                            ws.send_binary(&zaphttp::router_request(METHOD_NET_SUBMIT, p, &[], &submit_bytes))
+                            zap.send_binary(&zaphttp::router_request(METHOD_NET_SUBMIT, p, &[], &submit_bytes))
                                 .await
                                 .map_err(|e| format!("network_worker zap submit send: {e}"))?;
-                            self.metrics.receipts_submitted.fetch_add(1, Ordering::Relaxed);
-                            self.state.lock().unwrap().last_receipt_id = Some(receipt_id);
+                            // Require explicit server ACK correlated by promise `p` before
+                            // counting submission/acceptance (guaranteed delivery).
+                            let ack_env = tokio::time::timeout(Duration::from_secs(15), zap.recv_binary())
+                                .await
+                                .map_err(|_| "network_worker zap submit ack timed out".to_string())?
+                                .map_err(|e| format!("network_worker zap submit ack recv: {e}"))?;
+                            if let Some(ack_env) = ack_env {
+                                if let Ok((200, ack_p, ack_body)) = zaphttp::router_response_parts(&ack_env) {
+                                    if ack_p == p {
+                                        if let Ok((accepted, _, _, _, _, _)) = decode_net_submit_ack_view(ack_body) {
+                                            self.metrics.receipts_submitted.fetch_add(1, Ordering::Relaxed);
+                                            if accepted {
+                                                self.metrics.receipts_accepted.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            self.state.lock().unwrap().last_receipt_id = Some(receipt_id);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         METHOD_NET_SETTLE_PUSH => {
                             if let Some(ref sc) = self.settlement {
@@ -1009,23 +1076,15 @@ impl NetworkWorker {
                         st.gpu_util_pct = util;
                         st.last_heartbeat = Some(rfc3339_now_utc());
                     }
-                    let state_bytes = serde_json::to_vec(&json!({
-                        "device_id": device_id,
-                        "timestamp": rfc3339_now_utc(),
-                        "opted_in": true,
-                        "idle": idle_now,
-                        "signed": true,
-                    }))
-                    .map_err(|e| e.to_string())?;
+                    let state_bytes = encode_net_state_bin(&device_id, true, idle_now, true, now_unix_nanos());
                     let p = next_promise;
                     next_promise = next_promise.wrapping_add(1).max(2);
-                    ws.send_binary(&zaphttp::router_request(METHOD_NET_STATE, p, &[], &state_bytes))
+                    zap.send_binary(&zaphttp::router_request(METHOD_NET_STATE, p, &[], &state_bytes))
                         .await
                         .map_err(|e| format!("network_worker zap state send: {e}"))?;
                     self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
                 }
                 _ = self.wake_notify.notified() => {
-                    // Re-check policy on wake; drop session cleanly if user opted out.
                     if self.load_active_policy().is_err() {
                         return Ok(());
                     }
