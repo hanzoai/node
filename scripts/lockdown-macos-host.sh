@@ -110,6 +110,16 @@ cat >"$PLIST" <<'EOF'
   <dict>
     <key>HANZO_BRAND</key><string>hanzo</string>
     <key>HANZOD_ZT</key><string>1</string>
+    <key>HANZO_K3S_VM</key><string>0</string>
+    <key>HANZO_CHAIN_MULTI</key><string>1</string>
+    <key>HANZO_CHAIN_DATA</key><string>/Users/hanzo/.luxd-fleet</string>
+    <key>HANZO_CHAIN_COMMITTEE</key><string>/Users/hanzo/.luxd-fleet/committee.txt</string>
+    <key>HANZO_CHAIN_PEERS</key><string>10.0.0.57:19640,10.0.0.19:19640,10.0.0.235:19640,10.0.0.31:19640,10.0.0.42:19640</string>
+    <key>HANZO_CHAIN_RPC</key><string>0.0.0.0:19630</string>
+    <key>HANZO_CHAIN_MESH</key><string>0.0.0.0:19640</string>
+    <key>HANZO_CHAIN_PQ_FINALITY_HEIGHT</key><string>hanzo/devnet=1161,hanzo/mainnet=1,hanzo/testnet=1280,lux/devnet=1,lux/mainnet=1083868,lux/testnet=1306,zoo/devnet=1159,zoo/mainnet=1886,zoo/testnet=1171</string>
+    <key>HANZO_CHAIN_STRICT_SEALED</key><string>1</string>
+    <key>HANZO_CHAIN_UPGRADE_DIR</key><string>/Users/hanzo/.luxd-fleet/upgrades</string>
     <key>HOME</key><string>/Users/hanzo</string>
     <key>PATH</key><string>/Users/hanzo/.hanzo/bin:/Users/hanzo/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
   </dict>

@@ -106,7 +106,7 @@ rm -rf /etc/rancher 2>/dev/null || true
 echo "=== 7. Migrate hanzod & VM state into /home/hanzo & lock /home/$HUMAN to 0700 ==="
 for rel in local-prod .hanzo .luxd-fleet hanzo-s3; do
   if [[ -d "$HUMAN_HOME/$rel" ]]; then
-    rsync -a "$HUMAN_HOME/$rel/" "/home/hanzo/$rel/"
+    rsync -a --sparse "$HUMAN_HOME/$rel/" "/home/hanzo/$rel/"
   fi
 done
 # Update guest boot scripts copied into /home/hanzo to reference /home/hanzo and /var/lib/hanzo/storage
