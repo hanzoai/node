@@ -36,6 +36,7 @@ struct OutboundFrame {
 }
 
 struct TopicSub {
+    promise: u32,
     topic: String,
     cursor: u64,
     tx: mpsc::Sender<ZapBusEvent>,
@@ -78,9 +79,23 @@ impl ZapClient {
         )
     }
 
+    /// A public feed does not send an AUTH RPC. Authenticated sessions never
+    /// automatically fall back to this mode.
+    pub fn public(api_base: impl Into<String>) -> Arc<Self> {
+        Self::spawn_with_mode(api_base, Arc::new(|| Some(String::new())), true)
+    }
+
     pub fn spawn(
         api_base: impl Into<String>,
         token_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    ) -> Arc<Self> {
+        Self::spawn_with_mode(api_base, token_fn, false)
+    }
+
+    fn spawn_with_mode(
+        api_base: impl Into<String>,
+        token_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        public: bool,
     ) -> Arc<Self> {
         let (client, mut outbound) = Self::new();
         let api = api_base.into();
@@ -94,6 +109,7 @@ impl ZapClient {
                         if let Some(tok) = token_fn() {
                             let connect = async {
                                 let mut zap = ZapTransport::connect_auto(&api, CANONICAL_ZAP_PATH).await?;
+                                if public { return Ok(zap); }
                                 let p = c.next_promise();
                                 zap.send_binary(&zaphttp::router_request(METHOD_ZAP_AUTH, p, tok.as_bytes(), &[])).await?;
                                 let auth = zap.recv_binary().await?.ok_or_else(closed)?;
@@ -197,12 +213,14 @@ impl ZapClient {
             ));
         }
         let sub_id = self.next_sub.fetch_add(1, Ordering::Relaxed);
+        let promise = self.next_promise();
         let (tx, rx) = mpsc::channel(64);
         let already_connected = {
             let mut subs = self.topic_subs.lock().unwrap();
             subs.insert(
                 sub_id,
                 TopicSub {
+                    promise,
                     topic: topic.clone(),
                     cursor: 0,
                     tx,
@@ -213,7 +231,8 @@ impl ZapClient {
         if already_connected {
             let payload = encode_subscribe_bin(sub_id, 0, &topic);
             if !matches!(
-                self.call_ack(METHOD_ZAP_SUBSCRIBE, &payload, TIMEOUT).await,
+                self.request(promise, METHOD_ZAP_SUBSCRIBE, &[], &payload, TIMEOUT)
+                    .await,
                 Ok((200, _))
             ) {
                 self.topic_subs.lock().unwrap().remove(&sub_id);
@@ -236,13 +255,13 @@ impl ZapClient {
             let Some(sub) = subs.get_mut(&sub_id) else {
                 return Ok(None);
             };
-            if sub.topic != topic {
+            if sub.topic != topic || sub.promise != promise {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "ZAP topic mismatch",
                 ));
             }
-            if seq <= sub.cursor {
+            if seq != 0 && seq <= sub.cursor {
                 return Ok(None);
             }
             let ev = ZapBusEvent {
@@ -288,8 +307,16 @@ impl ZapClient {
             let mut subs = self.topic_subs.lock().unwrap();
             subs.retain(|_, s| !s.tx.is_closed());
             self.connected.store(true, Ordering::Release);
-            subs.iter()
-                .map(|(&id, s)| (id, encode_subscribe_bin(id, s.cursor, &s.topic)))
+            subs.iter_mut()
+                .map(|(&id, s)| {
+                    s.promise = self.next_promise();
+                    // The public leaderboard is a process-local window.
+                    // Its display IDs cannot be resumed on another replica.
+                    if s.topic == "leaderboard.feed" {
+                        s.cursor = 0;
+                    }
+                    (id, s.promise, encode_subscribe_bin(id, s.cursor, &s.topic))
+                })
                 .collect()
         };
         if let Some(ready) = ready {
@@ -297,8 +324,7 @@ impl ZapClient {
         }
         let dispatch = async {
             let mut restoring = HashMap::new();
-            for (id, payload) in replay {
-                let promise = self.next_promise();
+            for (id, promise, payload) in replay {
                 restoring.insert(promise, id);
                 writer
                     .send(zaphttp::router_request(
@@ -331,7 +357,9 @@ impl ZapClient {
                             let _=reply.send(Ok((status,body.to_vec())));
                         } else if let Some(id)=restoring.remove(&promise) {
                             if status!=200 {self.topic_subs.lock().unwrap().remove(&id);}
-                        } else if status==200 {
+                        } else if status!=200 {
+                            self.topic_subs.lock().unwrap().retain(|_, sub| sub.promise != promise);
+                        } else {
                             if let Some(id)=self.deliver(promise,body)? {
                                 let mut payload=vec![1];
                                 payload.extend_from_slice(&id.to_le_bytes());
@@ -737,7 +765,7 @@ mod tests {
             w.u32(1);
             w.str("leaderboard.feed");
             w.u32(0);
-            client.deliver(42, &w.finish())
+            client.deliver(1, &w.finish())
         };
         for seq in 1..=64 {
             push(seq).unwrap();
@@ -753,5 +781,40 @@ mod tests {
         assert!(rx.try_recv().is_err());
         drop(rx);
         assert_eq!(push(66).unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn snapshot_subscription_consumes_terminal_response() {
+        let (wire, mut server) = tokio::io::duplex(1024);
+        let (client, mut commands) = ZapClient::new();
+        let mut feed = client.subscribe_topic("leaderboard.feed").await.unwrap();
+        client
+            .topic_subs
+            .lock()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .cursor = 100;
+        let c = client.clone();
+        let driver = tokio::spawn(async move {
+            c.run_session(
+                ZapTransport::Ws(ZapWsStream::test_wire(wire)),
+                &mut commands,
+                None,
+            )
+            .await
+        });
+        let frame = read_ws_bin(&mut server).await;
+        let (method, p, cap, payload) = router_request_parts(&frame).unwrap();
+        assert_eq!(method, METHOD_ZAP_SUBSCRIBE);
+        assert!(cap.is_empty());
+        assert_eq!(payload, encode_subscribe_bin(1, 0, "leaderboard.feed"));
+        write_ws_bin(&mut server, &router_response(200, p, &[])).await;
+        write_ws_bin(&mut server, &router_response(204, p, &[])).await;
+        assert!(tokio::time::timeout(Duration::from_secs(1), feed.recv())
+            .await
+            .unwrap()
+            .is_none());
+        driver.abort();
     }
 }
