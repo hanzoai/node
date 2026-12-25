@@ -1062,7 +1062,9 @@ impl NetworkWorker {
                     }
                     continue;
                 }
-                match me.run_zap_session_once().await {
+                let result = me.run_zap_session_once().await;
+                me.state.lock().unwrap().registered = false;
+                match result {
                     Ok(()) => backoff = Duration::from_secs(1),
                     Err(e) => {
                         me.state.lock().unwrap().last_error = Some(e);
