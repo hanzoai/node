@@ -261,7 +261,8 @@ impl ZapClient {
                     "ZAP topic mismatch",
                 ));
             }
-            if seq != 0 && seq <= sub.cursor {
+            let replayable = seq != 0 && topic != "leaderboard.feed";
+            if replayable && seq <= sub.cursor {
                 return Ok(None);
             }
             let ev = ZapBusEvent {
@@ -271,7 +272,8 @@ impl ZapClient {
                 payload: bytes.to_vec(),
             };
             match sub.tx.try_send(ev) {
-                Ok(()) => sub.cursor = seq,
+                Ok(()) if replayable => sub.cursor = seq,
+                Ok(()) => {}
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     subs.remove(&sub_id);
                     return Ok(Some(sub_id));
@@ -756,14 +758,14 @@ mod tests {
     #[tokio::test]
     async fn full_queue_keeps_previous_cursor_for_replay() {
         let (client, _out) = ZapClient::new();
-        let mut rx = client.subscribe_topic("leaderboard.feed").await.unwrap();
+        let mut rx = client.subscribe_topic("workflow.gpu").await.unwrap();
         let push = |seq| {
             let mut w = BinWriter::with_capacity(44);
             w.u32(METHOD_ZAP_EVENT_PUSH);
             w.u8(1);
             w.u64(seq);
             w.u32(1);
-            w.str("leaderboard.feed");
+            w.str("workflow.gpu");
             w.u32(0);
             client.deliver(1, &w.finish())
         };
@@ -810,6 +812,19 @@ mod tests {
         assert!(cap.is_empty());
         assert_eq!(payload, encode_subscribe_bin(1, 0, "leaderboard.feed"));
         write_ws_bin(&mut server, &router_response(200, p, &[])).await;
+        // Display IDs are allocated before timestamp sorting. A snapshot
+        // may arrive out of order and a zero sequence is not a duplicate.
+        for seq in [7, 3, 0, 0] {
+            let mut w = BinWriter::with_capacity(48);
+            w.u32(METHOD_ZAP_EVENT_PUSH);
+            w.u8(1);
+            w.u64(seq);
+            w.u32(1);
+            w.str("leaderboard.feed");
+            w.u32(0);
+            write_ws_bin(&mut server, &router_response(200, p, &w.finish())).await;
+            assert_eq!(feed.recv().await.unwrap().seq, seq);
+        }
         write_ws_bin(&mut server, &router_response(204, p, &[])).await;
         assert!(tokio::time::timeout(Duration::from_secs(1), feed.recv())
             .await
