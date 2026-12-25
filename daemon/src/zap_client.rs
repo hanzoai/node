@@ -344,7 +344,16 @@ impl ZapClient {
         };
         // Poll the I/O pump continuously. An outbound command must not cancel
         // an in-progress read of a fragmented WebSocket or QUIC message.
-        let result = tokio::select! { r=zap.pump(input,output)=>r, r=dispatch=>r };
+        tokio::pin!(dispatch);
+        let result = tokio::select! {
+            r = zap.pump(input, output) => {
+                // A server may close immediately after sending its last ACK.
+                // Drain any fully received frames before dropping their promises.
+                let _ = dispatch.await;
+                r
+            },
+            r = &mut dispatch => r,
+        };
         self.connected.store(false, Ordering::Release);
         self.workers.lock().unwrap().clear();
         result
@@ -422,6 +431,7 @@ pub(crate) struct WorkerChannel {
     link: Arc<WorkerLink>,
     promise: u32,
     incoming: mpsc::Receiver<Vec<u8>>,
+    attached: bool,
 }
 
 impl WorkerChannel {
@@ -456,10 +466,11 @@ impl WorkerChannel {
         let promise = link.client.next_promise();
         let (tx, incoming) = mpsc::channel(64);
         link.client.workers.lock().unwrap().insert(promise, tx);
-        let channel = Self {
+        let mut channel = Self {
             link,
             promise,
             incoming,
+            attached: false,
         };
         let (status, _) = channel
             .link
@@ -467,7 +478,10 @@ impl WorkerChannel {
             .request(promise, method, token.as_bytes(), body, TIMEOUT)
             .await?;
         match status {
-            200 => Ok(channel),
+            200 => {
+                channel.attached = true;
+                Ok(channel)
+            }
             501 => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "unsupported worker method",
@@ -501,6 +515,14 @@ impl Drop for WorkerChannel {
             .lock()
             .unwrap()
             .remove(&self.promise);
+        // V1 worker attachments last until disconnect. When one worker opts
+        // out, terminate the transport so Cloud releases its registration.
+        // Remaining workers re-check policy and reattach on a fresh session.
+        if self.attached {
+            self.link.client.connected.store(false, Ordering::Release);
+            self.link.driver.abort();
+            self.link.client.workers.lock().unwrap().clear();
+        }
     }
 }
 async fn sleep_jitter(base_ms: u64) {
@@ -686,8 +708,7 @@ mod tests {
                 )
                 .await;
                 write_ws_bin(&mut server, &router_response(200, p, b"ack")).await;
-                // Don't close before the client drains its incoming frames.
-                let _ = server.read_u8().await;
+                // Close immediately after the ACK. The client must still deliver it.
             });
             let (a, b) = tokio::join!(
                 WorkerChannel::on_link(link.clone(), "worker-test", 0x0200, b"net"),
