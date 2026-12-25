@@ -11,6 +11,7 @@ use super::{
     DEFAULT_TIER1_CPU_MAX_MODEL_PARAMS_B, DEFAULT_TIER2_GPU_MAX_MODEL_PARAMS_B, RECEIPT_SIG_DOMAIN,
 };
 use crate::tasks_worker::HardwareInventory;
+use crate::vm_manager::{detect_vm_gpu_profile, resolve_vm_gpu_mode, VmGpuProfile};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
 use base64::Engine as _;
 use ring::signature::{UnparsedPublicKey, ED25519};
@@ -105,6 +106,10 @@ pub fn classify_device_tier(backend: ComputeBackend, memory_gb: u32) -> DeviceTi
     }
 }
 
+pub const VM_WORKLOAD_MAX_CPUS: u32 = 4;
+pub const VM_WORKLOAD_MIN_MEMORY_MB: u64 = 256;
+pub const VM_WORKLOAD_MAX_MEMORY_MB: u64 = 8192;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommunityHardwareProfile {
     pub os: String,
@@ -112,6 +117,48 @@ pub struct CommunityHardwareProfile {
     pub backend: ComputeBackend,
     pub memory_gb: u32,
     pub tier: DeviceTier,
+    pub vm_capable: bool,
+    pub hypervisor: String,
+    pub gpu_backend: String,
+    pub gpu_bridge: String,
+    pub vfio_available: bool,
+}
+
+impl CommunityHardwareProfile {
+    pub fn vm_gpu_profile(&self) -> VmGpuProfile {
+        VmGpuProfile {
+            hypervisor: self.hypervisor.clone(),
+            vm_binary_present: self.vm_capable,
+            vm_capable: self.vm_capable,
+            gpu_backend: self.gpu_backend.clone(),
+            gpu_bridge: self.gpu_bridge.clone(),
+            vfio_available: self.vfio_available,
+        }
+    }
+}
+
+/// Computes advertised execution classes, including `"microvm"` iff `vm_capable == true`.
+pub fn execution_classes_for(vm_capable: bool, policy_classes: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in policy_classes {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("microvm") && !vm_capable {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    if vm_capable && !out.iter().any(|c| c.eq_ignore_ascii_case("microvm")) {
+        out.push("microvm".to_string());
+    }
+    out
 }
 
 fn parse_gpu_memory_gb(raw: &str) -> Option<u32> {
@@ -140,10 +187,22 @@ fn parse_gpu_memory_gb(raw: &str) -> Option<u32> {
 /// - Unified Apple Silicon / GB10: 75% of system RAM so host OS & local apps never OOM.
 /// - CPU-only: 50% of system RAM (capped at 16 GiB for Tier-1 CPU safety).
 /// - Always clamped by `policy_max_memory_gb` and `safe_memory_cap_gb`.
+#[allow(dead_code)]
 pub fn detect_community_profile(
     hw: &HardwareInventory,
     policy_max_memory_gb: Option<u32>,
     safe_memory_cap_gb: Option<u32>,
+) -> CommunityHardwareProfile {
+    let vm_gpu = detect_vm_gpu_profile();
+    detect_community_profile_with_vm(hw, policy_max_memory_gb, safe_memory_cap_gb, &vm_gpu)
+}
+
+/// Deterministic community hardware profile combining host inventory and explicit VM/GPU profile.
+pub fn detect_community_profile_with_vm(
+    hw: &HardwareInventory,
+    policy_max_memory_gb: Option<u32>,
+    safe_memory_cap_gb: Option<u32>,
+    vm_gpu: &VmGpuProfile,
 ) -> CommunityHardwareProfile {
     let has_backend = |needle: &str| hw.backends.iter().any(|b| b.eq_ignore_ascii_case(needle));
     let backend = if has_backend("CUDA") {
@@ -204,6 +263,11 @@ pub fn detect_community_profile(
         backend,
         memory_gb: advertised,
         tier,
+        vm_capable: vm_gpu.vm_capable,
+        hypervisor: vm_gpu.hypervisor.clone(),
+        gpu_backend: vm_gpu.gpu_backend.clone(),
+        gpu_bridge: vm_gpu.gpu_bridge.clone(),
+        vfio_available: vm_gpu.vfio_available,
     }
 }
 
@@ -246,6 +310,12 @@ pub struct CommunityNodeRegistration {
     pub memory_gb: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<DeviceTier>,
+    pub vm_capable: bool,
+    pub hypervisor: String,
+    pub gpu_backend: String,
+    pub gpu_bridge: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_classes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +363,14 @@ pub struct TaskLease {
     pub orthogonal_composition: bool,
     #[serde(default)]
     pub blind_holdout: bool,
+    #[serde(default, alias = "image_digest")]
+    pub vm_image_digest: Option<String>,
+    #[serde(default, alias = "cpus")]
+    pub vm_cpus: Option<u32>,
+    #[serde(default, alias = "memory_mb")]
+    pub vm_memory_mb: Option<u64>,
+    #[serde(default, alias = "gpu")]
+    pub vm_gpu_mode: Option<String>,
     pub nonce: String,
     #[serde(default)]
     pub issued_at: String,
@@ -360,6 +438,8 @@ pub enum AllowedTaskKind {
     LoraStep,
     DataSynthesis,
     HmemEmbed,
+    // Isolated microVM sandbox workload (gated on `vm_capable == true`)
+    VmWorkload,
 }
 
 impl AllowedTaskKind {
@@ -376,6 +456,7 @@ impl AllowedTaskKind {
                 | Self::Zen8InferenceEval
                 | Self::Zen8DistillTrace
                 | Self::Zen8SyntheticVerify
+                | Self::VmWorkload
         )
     }
 
@@ -389,6 +470,7 @@ impl AllowedTaskKind {
                 | Self::Zen8DistillTrace
                 | Self::Zen8LoraMicroGrad
                 | Self::Zen8SyntheticVerify
+                | Self::VmWorkload
         )
     }
 }
@@ -400,6 +482,8 @@ pub enum TaskValidationError {
     BlindHoldoutForbidden(String),
     ForbiddenPayloadField(String),
     UnsupportedTaskKind(String),
+    VmWorkloadUnavailable(String),
+    InvalidVmWorkload(String),
     BackendMismatch {
         expected: ComputeBackend,
         got: ComputeBackend,
@@ -431,6 +515,15 @@ impl fmt::Display for TaskValidationError {
             }
             Self::UnsupportedTaskKind(k) => {
                 write!(f, "task kind not in typed community allowlist: {k:?}")
+            }
+            Self::VmWorkloadUnavailable(m) => {
+                write!(
+                    f,
+                    "vm_workload rejected because host is not vm_capable: {m}"
+                )
+            }
+            Self::InvalidVmWorkload(m) => {
+                write!(f, "invalid vm_workload specification: {m}")
             }
             Self::BackendMismatch { expected, got } => {
                 write!(
@@ -564,12 +657,17 @@ pub fn validate_leased_task(
         "lora_step" => AllowedTaskKind::LoraStep,
         "data_synthesis" => AllowedTaskKind::DataSynthesis,
         "hmem_embed" => AllowedTaskKind::HmemEmbed,
+        "vm_workload" => AllowedTaskKind::VmWorkload,
         _ => {
             return Err(TaskValidationError::UnsupportedTaskKind(
                 lease.task_kind.clone(),
             ))
         }
     };
+
+    if kind == AllowedTaskKind::VmWorkload {
+        validate_vm_workload_lease(lease, profile)?;
+    }
 
     // 5. Backend & memory tier enforcement.
     if let Some(leased_backend) = lease.backend {
@@ -657,6 +755,62 @@ pub fn validate_leased_task(
     }
 
     Ok(kind)
+}
+
+fn is_valid_sha256_digest(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(hex_part) = trimmed.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_vm_workload_lease(
+    lease: &TaskLease,
+    profile: &CommunityHardwareProfile,
+) -> Result<(), TaskValidationError> {
+    if !profile.vm_capable {
+        return Err(TaskValidationError::VmWorkloadUnavailable(format!(
+            "hypervisor='{}', vm_capable=false",
+            profile.hypervisor
+        )));
+    }
+    let Some(digest) = lease.vm_image_digest.as_deref() else {
+        return Err(TaskValidationError::InvalidVmWorkload(
+            "vm_image_digest (sha256:<64 hex>) is required".to_string(),
+        ));
+    };
+    if !is_valid_sha256_digest(digest) {
+        return Err(TaskValidationError::InvalidVmWorkload(format!(
+            "vm_image_digest must be sha256:<64 hex> (got {digest:?})"
+        )));
+    }
+    let Some(cpus) = lease.vm_cpus else {
+        return Err(TaskValidationError::InvalidVmWorkload(
+            "vm_cpus resource cap is required".to_string(),
+        ));
+    };
+    if !(1..=VM_WORKLOAD_MAX_CPUS).contains(&cpus) {
+        return Err(TaskValidationError::InvalidVmWorkload(format!(
+            "vm_cpus={cpus} must be 1..={VM_WORKLOAD_MAX_CPUS}"
+        )));
+    }
+    let Some(mem_mb) = lease.vm_memory_mb else {
+        return Err(TaskValidationError::InvalidVmWorkload(
+            "vm_memory_mb resource cap is required".to_string(),
+        ));
+    };
+    let host_cap_mb = (profile.memory_gb as u64).saturating_mul(1024);
+    if !(VM_WORKLOAD_MIN_MEMORY_MB..=VM_WORKLOAD_MAX_MEMORY_MB).contains(&mem_mb)
+        || mem_mb > host_cap_mb
+    {
+        return Err(TaskValidationError::InvalidVmWorkload(format!(
+            "vm_memory_mb={mem_mb} exceeds allowed range {VM_WORKLOAD_MIN_MEMORY_MB}..={VM_WORKLOAD_MAX_MEMORY_MB} or host cap {host_cap_mb} MB"
+        )));
+    }
+    resolve_vm_gpu_mode(lease.vm_gpu_mode.as_deref(), &profile.vm_gpu_profile())
+        .map_err(TaskValidationError::InvalidVmWorkload)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -799,6 +953,14 @@ pub(super) fn execute_validated_typed_task(
     hasher.update(lease.nonce.as_bytes());
     hasher.update(b"\n");
     hasher.update(profile.backend.as_str().as_bytes());
+    if kind == AllowedTaskKind::VmWorkload {
+        hasher.update(b"\nvm=");
+        hasher.update(lease.vm_image_digest.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"\nhypervisor=");
+        hasher.update(profile.hypervisor.as_bytes());
+        hasher.update(b"\ngpu_bridge=");
+        hasher.update(profile.gpu_bridge.as_bytes());
+    }
     let digest_hex = hex_lower(&hasher.finalize());
 
     let frobenius_norm = match kind {

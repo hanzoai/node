@@ -25,6 +25,8 @@ mod protocol;
 mod settlement;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_vm;
 
 #[allow(unused_imports)]
 pub use policy::{
@@ -34,11 +36,11 @@ pub use policy::{
 #[allow(unused_imports)]
 pub use protocol::{
     canonical_receipt_payload, classify_device_tier, compute_receipt_id, detect_community_profile,
-    sign_community_receipt, validate_leased_task, verify_community_receipt, AllowedTaskKind,
-    CommunityHardwareProfile, CommunityNodeRegistration, ComputeBackend, DeviceTier,
-    HeartbeatBatchRequest, LeaseRequest, ReceiptPayload, SubmitReceiptRequest,
-    SubmitReceiptResponse, TaskExecutionOutput, TaskLease, TaskValidationError,
-    Zen8ContributorDevice, Zen8Heartbeat,
+    detect_community_profile_with_vm, execution_classes_for, sign_community_receipt,
+    validate_leased_task, verify_community_receipt, AllowedTaskKind, CommunityHardwareProfile,
+    CommunityNodeRegistration, ComputeBackend, DeviceTier, HeartbeatBatchRequest, LeaseRequest,
+    ReceiptPayload, SubmitReceiptRequest, SubmitReceiptResponse, TaskExecutionOutput, TaskLease,
+    TaskValidationError, Zen8ContributorDevice, Zen8Heartbeat,
 };
 #[allow(unused_imports)]
 pub use settlement::{
@@ -51,6 +53,7 @@ use crate::me;
 use crate::paths;
 use crate::research::Research;
 use crate::tasks_worker::{detect_hardware, HardwareInventory};
+use crate::vm_manager::{detect_vm_gpu_profile, VmGpuProfile};
 use policy::{now_secs, rfc3339_now_utc};
 use protocol::execute_validated_typed_task;
 use serde_json::{json, Value};
@@ -184,6 +187,7 @@ pub enum TickOutcome {
 pub struct NetworkWorker {
     cfg: Mutex<NetworkWorkerConfig>,
     hw: HardwareInventory,
+    vm_gpu: Mutex<VmGpuProfile>,
     started_at: Instant,
     state: Mutex<NetworkWorkerState>,
     pub metrics: NetworkWorkerMetrics,
@@ -202,6 +206,7 @@ pub struct NetworkWorker {
 impl NetworkWorker {
     pub fn new(dev: Arc<Dev>, research: Arc<Research>, idle_notify: Arc<Notify>) -> Arc<Self> {
         let hw = detect_hardware();
+        let vm_gpu = detect_vm_gpu_profile();
         let cfg = NetworkWorkerConfig::default();
         let settlement = load_settlement_config_from_hanzod_json()
             .filter(|sc| sc.enabled)
@@ -215,6 +220,7 @@ impl NetworkWorker {
         Arc::new(Self {
             cfg: Mutex::new(cfg),
             hw,
+            vm_gpu: Mutex::new(vm_gpu),
             started_at: Instant::now(),
             state: Mutex::new(NetworkWorkerState {
                 dormant: true,
@@ -248,6 +254,7 @@ impl NetworkWorker {
         Arc::new(Self {
             cfg: Mutex::new(cfg),
             hw,
+            vm_gpu: Mutex::new(detect_vm_gpu_profile()),
             started_at: Instant::now(),
             state: Mutex::new(NetworkWorkerState {
                 dormant: true,
@@ -266,6 +273,11 @@ impl NetworkWorker {
             keypair: Mutex::new(None),
             settlement: None,
         })
+    }
+
+    #[cfg(test)]
+    pub fn set_vm_gpu_profile(&self, profile: VmGpuProfile) {
+        *self.vm_gpu.lock().unwrap() = profile;
     }
 
     pub fn wake(&self) {
@@ -452,7 +464,16 @@ impl NetworkWorker {
 
     fn hardware_profile(&self, policy: &ContributionPolicy) -> CommunityHardwareProfile {
         let cap = self.cfg.lock().unwrap().safe_memory_cap_gb;
-        detect_community_profile(&self.hw, policy.max_memory_gb, cap)
+        let vm_gpu = self.vm_gpu.lock().unwrap().clone();
+        detect_community_profile_with_vm(&self.hw, policy.max_memory_gb, cap, &vm_gpu)
+    }
+
+    fn advertised_execution_classes(&self, policy: Option<&ContributionPolicy>) -> Vec<String> {
+        let vm_capable = self.vm_gpu.lock().unwrap().vm_capable;
+        let base = policy
+            .map(|p| p.execution_classes.as_slice())
+            .unwrap_or(&[]);
+        execution_classes_for(vm_capable, base)
     }
 
     fn base_compute_score(profile: &CommunityHardwareProfile) -> f64 {
@@ -491,6 +512,11 @@ impl NetworkWorker {
             backend: profile.backend,
             memory_gb: profile.memory_gb,
             tier: Some(profile.tier),
+            vm_capable: profile.vm_capable,
+            hypervisor: profile.hypervisor.clone(),
+            gpu_backend: profile.gpu_backend.clone(),
+            gpu_bridge: profile.gpu_bridge.clone(),
+            execution_classes: execution_classes_for(profile.vm_capable, &policy.execution_classes),
         };
 
         let api = self.cfg.lock().unwrap().cloud_api.clone();
@@ -824,6 +850,9 @@ impl NetworkWorker {
 
     pub fn summary_json(&self) -> Value {
         let st = self.state.lock().unwrap().clone();
+        let vm_gpu = self.vm_gpu.lock().unwrap().clone();
+        let policy = self.load_active_policy().ok();
+        let execution_classes = self.advertised_execution_classes(policy.as_ref());
         json!({
             "dormant": st.dormant,
             "dormant_reason": st.dormant_reason,
@@ -832,6 +861,11 @@ impl NetworkWorker {
             "backend": st.backend.map(|b| b.as_str()),
             "tier": st.tier.map(|t| t.as_str()),
             "memory_gb": st.memory_gb,
+            "vm_capable": vm_gpu.vm_capable,
+            "hypervisor": vm_gpu.hypervisor,
+            "gpu_backend": vm_gpu.gpu_backend,
+            "gpu_bridge": vm_gpu.gpu_bridge,
+            "execution_classes": execution_classes,
             "busy": st.busy,
             "busy_reason": st.busy_reason,
         })
@@ -840,9 +874,10 @@ impl NetworkWorker {
     pub fn status_json(&self) -> Value {
         let cfg = self.cfg.lock().unwrap().clone();
         let st = self.state.lock().unwrap().clone();
-        let policy_active = self
-            .load_active_policy()
-            .is_ok_and(|p| p.is_network_opted_in());
+        let vm_gpu = self.vm_gpu.lock().unwrap().clone();
+        let policy = self.load_active_policy().ok();
+        let policy_active = policy.as_ref().is_some_and(|p| p.is_network_opted_in());
+        let execution_classes = self.advertised_execution_classes(policy.as_ref());
         json!({
             "ok": true,
             "policy_opted_in": policy_active,
@@ -858,6 +893,11 @@ impl NetworkWorker {
             "backend": st.backend.map(|b| b.as_str()),
             "tier": st.tier.map(|t| t.as_str()),
             "memory_gb": st.memory_gb,
+            "vm_capable": vm_gpu.vm_capable,
+            "hypervisor": vm_gpu.hypervisor,
+            "gpu_backend": vm_gpu.gpu_backend,
+            "gpu_bridge": vm_gpu.gpu_bridge,
+            "execution_classes": execution_classes,
             "max_gpu_util_pct": cfg.max_gpu_util_pct,
             "busy": st.busy,
             "busy_reason": st.busy_reason,
