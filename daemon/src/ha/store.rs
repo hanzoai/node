@@ -164,8 +164,16 @@ const FULL: u8 = 1;
 const BROKEN: u8 = 2;
 
 struct StoreInner {
+    // Local only. A repaired fork may reuse an existing revision for a different key.
+    generation: u64,
     log: Vec<Arc<Entry>>,
     keys: BTreeMap<String, Vec<Arc<Entry>>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LeaseCursor {
+    pub(super) generation: u64,
+    revision: i64,
 }
 
 pub struct MvccStore {
@@ -332,7 +340,9 @@ impl MvccStore {
                 "quasar store: the reopened log lacks an acknowledged entry",
             ));
         }
+        let generation = inner.generation.wrapping_add(1);
         *inner = loaded.inner;
+        inner.generation = generation;
         self.set_term(loaded.term);
         self.compact_revision
             .store(loaded.compact_rev, Ordering::Release);
@@ -382,6 +392,32 @@ impl MvccStore {
 
     pub fn subscribe_rev(&self) -> watch::Receiver<i64> {
         self.notify_tx.subscribe()
+    }
+
+    /// Changes since the last applied revision, or just live leases when
+    /// starting up or catching up across compaction. Never load value bytes.
+    pub(super) fn lease_changes(
+        &self,
+        since: Option<LeaseCursor>,
+    ) -> (LeaseCursor, bool, Vec<Arc<Entry>>) {
+        let inner = self.inner.read().unwrap();
+        let rev = self.current_revision.load(Ordering::Acquire);
+        let cursor = LeaseCursor { generation: inner.generation, revision: rev };
+        let floor = self.compact_revision.load(Ordering::Acquire);
+        if let Some(idx) = since
+            .filter(|c| c.generation == cursor.generation && c.revision <= rev)
+            .and_then(|c| log_index_after(c.revision, floor).ok())
+        {
+            if let Some(delta) = inner.log.get(idx..) {
+                return (cursor, false, delta.to_vec());
+            }
+        }
+        let live = inner.keys.values()
+            .filter_map(|hist| hist.last())
+            .filter(|e| !e.deleted && e.lease > 0)
+            .cloned()
+            .collect();
+        (cursor, true, live)
     }
 
     // ── Write Preparation (caller holds cluster write_mu) ────────────────────
@@ -641,7 +677,13 @@ impl MvccStore {
                     results.push(Ok(GroupOut::Changed(rev, Some(kv(key, &next)), true)));
                     seen.insert(key.clone(), Some(next));
                 }
-                GroupOp::Delete { key, revision } => {
+                // A queued expiry can outlive a snapshot installed during
+                // writer catch-up. Check its origin under the same read lock
+                // as the revision comparison before preparing any deletion.
+                GroupOp::Expire { generation, .. } if *generation != inner.generation => {
+                    results.push(Ok(GroupOut::Changed(rev, None, false)));
+                }
+                GroupOp::Delete { key, revision } | GroupOp::Expire { key, revision, .. } => {
                     let Some(c) = current(&mut seen, key).filter(|c| !c.deleted) else {
                         results.push(Ok(GroupOut::Changed(rev, None, false)));
                         continue;
@@ -1128,6 +1170,7 @@ impl MvccStore {
             let mut rev = 0i64;
             let mut last_term = 0u64;
             load_snapshot_into(&mut inner, &mut term, &mut crev, &mut rev, &mut last_term, snap, None, floor_offload_min_bytes());
+            inner.generation = inner.generation.wrapping_add(1);
             self.set_term(term);
             self.compact_revision.store(crev, Ordering::Release);
             self.current_revision.store(rev, Ordering::Release);
@@ -1649,6 +1692,7 @@ struct Loaded {
 impl Loaded {
     fn from(snap: &SnapshotData, pre_offloaded: Option<&HashSet<String>>) -> Self {
         let mut inner = StoreInner {
+            generation: 0,
             log: Vec::new(),
             keys: BTreeMap::new(),
         };
@@ -1853,6 +1897,7 @@ pub enum GroupOp {
     Create { key: String, value: Vec<u8>, lease: i64 },
     Update { key: String, value: Vec<u8>, revision: i64, lease: i64 },
     Delete { key: String, revision: i64 },
+    Expire { key: String, revision: i64, generation: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -1936,6 +1981,54 @@ mod fault_tests {
                 .unwrap();
         }
         (dir, store)
+    }
+
+    #[test]
+    fn snapshot_reusing_revisions_rebuilds_leases_and_rejects_queued_expiry() {
+        let (_dir, store) = open_with(0);
+        let mut old = entry(1, 1, "/same", "old");
+        old.lease = 1;
+        store.commit_records(&[old, entry(1, 2, "/other", "x")]).unwrap();
+        let (before, _, live) = store.lease_changes(None);
+        assert_eq!(live.len(), 1);
+        let stale = GroupOp::Expire {
+            key: "/same".into(),
+            revision: 1,
+            generation: before.generation,
+        };
+        let mut replacement = entry(2, 1, "/same", "new");
+        replacement.lease = 300;
+        let mut added = entry(2, 2, "/added", "new");
+        added.lease = 5;
+        let snapshot = SnapshotData {
+            term: 2,
+            compact_revision: 0,
+            current_revision: 2,
+            last_entry_term: 2,
+            floor_entries: Vec::new(),
+            log_entries: vec![replacement, added],
+        };
+        assert!(store.install_snapshot(&snapshot).unwrap());
+        // Another commit may coalesce the replacement notification.
+        store.commit_records(&[entry(2, 3, "/ordinary", "x")]).unwrap();
+        let (after, reset, live) = store.lease_changes(Some(before));
+        assert!(reset);
+        assert_ne!(before.generation, after.generation);
+        assert_eq!(live.len(), 2);
+        assert!(live.iter().any(|e| e.key == "/same" && e.lease == 300));
+        assert!(live.iter().any(|e| e.key == "/added" && e.lease == 5));
+        let (_, reset, delta) = store.lease_changes(Some(after));
+        assert!(!reset && delta.is_empty());
+        let valid = GroupOp::Expire {
+            key: "/added".into(),
+            revision: 2,
+            generation: after.generation,
+        };
+        let (records, _, _, results) = store.prepare_group(2, &[stale, valid]);
+        assert!(matches!(results[0], Ok(GroupOut::Changed(_, _, false))));
+        assert_eq!(records.len(), 1);
+        assert!(records[0].deleted && records[0].key == "/added");
+        store.close().unwrap();
     }
 
     #[test]
@@ -2158,11 +2251,15 @@ mod fault_tests {
     fn a_store_that_ran_out_of_room_comes_back_with_everything_it_held() {
         let (_dir, store) = open_with(3);
         let before = keys(&store);
+        let (cursor, _, _) = store.lease_changes(None);
         store.log_failed(&enospc());
         assert_eq!(store.fault(), Some(Fault::Full));
         assert!(store.failed());
         store.recover().unwrap();
         assert!(!store.failed());
+        let (recovered, reset, _) = store.lease_changes(Some(cursor));
+        assert!(reset);
+        assert_ne!(recovered.generation, cursor.generation);
         assert_eq!(
             keys(&store),
             before,

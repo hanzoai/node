@@ -12,6 +12,54 @@ use crate::ha::zap::SnapshotData;
 use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
 
+#[tokio::test]
+async fn acknowledged_snapshot_can_take_longer_than_the_first_response_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut frame, _) = read_frame_async(&mut socket).await.unwrap().unwrap();
+        assert_eq!(frame.flags, SYNC_WANT_ACK);
+        frame.flags = SYNC_ACCEPTED;
+        frame.payload.clear();
+        write_frame_async(&mut socket, &frame).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        frame.flags = 0;
+        frame.msg_type = MSG_SYNC_RESP;
+        frame.payload = vec![42];
+        write_frame_async(&mut socket, &frame).await.unwrap();
+    });
+    let transport = ZapTransport::new(Duration::from_millis(200));
+    let result = transport.call(&addr, MSG_SYNC_REQ, vec![], Duration::from_secs(3)).await.unwrap();
+    assert_eq!(result.payload, vec![42]);
+    peer.await.unwrap();
+    transport.close().await;
+}
+
+#[tokio::test]
+async fn committed_changes_reschedule_expiry_without_deleting_a_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("quasar://{}?node-id=ttl&sync=false", dir.path().display());
+    let b = QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap()).await.unwrap();
+    b.start().await.unwrap();
+    let rev = b.create("/keep", vec![1], 1).await.unwrap();
+    assert!(b.update("/keep", vec![2], rev, 0).await.unwrap().2);
+    b.create("/later", vec![3], 60).await.unwrap();
+    let mut events = b.watch_with_range(0, "/soon", "").await.events;
+    b.create("/soon", vec![4], 1).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(batch) = events.recv().await {
+            if batch.events.iter().any(|e| e.delete && e.kv.key == "/soon") {
+                return;
+            }
+        }
+        panic!("event stream ended before expiry");
+    }).await.unwrap();
+    assert_eq!(b.get("/keep", 0, false).await.unwrap().1.unwrap().value, vec![2]);
+    assert!(b.get("/later", 0, true).await.unwrap().1.is_some());
+    b.stop().await;
+}
+
 fn peer(id: &str, addr: &str) -> PeerInfo {
     PeerInfo {
         id: id.to_string(),
