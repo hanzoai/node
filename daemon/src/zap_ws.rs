@@ -105,7 +105,10 @@ impl<'a> BinReader<'a> {
     }
     pub fn u16(&mut self) -> io::Result<u16> {
         if self.off + 2 > self.b.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u16"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated u16",
+            ));
         }
         let v = u16::from_le_bytes(self.b[self.off..self.off + 2].try_into().unwrap());
         self.off += 2;
@@ -113,7 +116,10 @@ impl<'a> BinReader<'a> {
     }
     pub fn u64(&mut self) -> io::Result<u64> {
         if self.off + 8 > self.b.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u64"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated u64",
+            ));
         }
         let v = u64::from_le_bytes(self.b[self.off..self.off + 8].try_into().unwrap());
         self.off += 8;
@@ -132,7 +138,10 @@ impl<'a> BinReader<'a> {
     pub fn str_ref(&mut self) -> io::Result<&'a str> {
         let n = self.u16()? as usize;
         if self.off + n > self.b.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated str"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated str",
+            ));
         }
         let s = std::str::from_utf8(&self.b[self.off..self.off + n])
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -142,12 +151,18 @@ impl<'a> BinReader<'a> {
     /// Zero-copy borrowed length-prefixed (`u32 LE`) byte slice directly into the wire buffer.
     pub fn bytes32_ref(&mut self) -> io::Result<&'a [u8]> {
         if self.off + 4 > self.b.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u32"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated u32",
+            ));
         }
         let n = u32::from_le_bytes(self.b[self.off..self.off + 4].try_into().unwrap()) as usize;
         self.off += 4;
         if self.off + n > self.b.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated bytes"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated bytes",
+            ));
         }
         let slice = &self.b[self.off..self.off + n];
         self.off += n;
@@ -176,12 +191,18 @@ pub fn encode_subscribe_bin(sub_id: u32, cursor_seq: u64, topic: &str) -> Vec<u8
 pub fn decode_event_push_view<'a>(raw: &'a [u8]) -> io::Result<(u64, u32, &'a str, &'a [u8])> {
     let mut r = BinReader::new(raw);
     if r.u8()? != ZAP_WIRE_V1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad event push version"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad event push version",
+        ));
     }
     let seq = r.u64()?;
     let sub_id = {
         if r.off + 4 > r.b.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated sub_id"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated sub_id",
+            ));
         }
         let v = u32::from_le_bytes(r.b[r.off..r.off + 4].try_into().unwrap());
         r.off += 4;
@@ -193,10 +214,15 @@ pub fn decode_event_push_view<'a>(raw: &'a [u8]) -> io::Result<(u64, u32, &'a st
 }
 
 /// Zero-copy borrowed decode of `METHOD_WF_WAKE_PUSH` (after stripping 4-byte opcode).
-pub fn decode_wf_wake_push_view<'a>(payload: &'a [u8]) -> io::Result<(u8, &'a str, &'a str, &'a str)> {
+pub fn decode_wf_wake_push_view<'a>(
+    payload: &'a [u8],
+) -> io::Result<(u8, &'a str, &'a str, &'a str)> {
     let mut r = BinReader::new(payload);
     if r.u8()? != ZAP_WIRE_V1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad wake version"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad wake version",
+        ));
     }
     let reason = r.u8()?;
     let ns = r.str_ref()?;
@@ -206,10 +232,15 @@ pub fn decode_wf_wake_push_view<'a>(payload: &'a [u8]) -> io::Result<(u8, &'a st
 }
 
 /// Zero-copy borrowed decode of `METHOD_NET_SUBMIT` ACK.
-pub fn decode_net_submit_ack_view<'a>(raw: &'a [u8]) -> io::Result<(bool, bool, bool, &'a str, &'a str, &'a str)> {
+pub fn decode_net_submit_ack_view<'a>(
+    raw: &'a [u8],
+) -> io::Result<(bool, bool, bool, &'a str, &'a str, &'a str)> {
     let mut r = BinReader::new(raw);
     if r.u8()? != ZAP_WIRE_V1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad submit ack version"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad submit ack version",
+        ));
     }
     let flags = r.u8()?;
     let _si_weight = r.f64()?;
@@ -218,7 +249,14 @@ pub fn decode_net_submit_ack_view<'a>(raw: &'a [u8]) -> io::Result<(bool, bool, 
     let receipt_id = r.str_ref()?;
     let receipt_sha = r.str_ref()?;
     let state = r.str_ref()?;
-    Ok(((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0, receipt_id, receipt_sha, state))
+    Ok((
+        (flags & 1) != 0,
+        (flags & 2) != 0,
+        (flags & 4) != 0,
+        receipt_id,
+        receipt_sha,
+        state,
+    ))
 }
 
 pub fn now_unix_nanos() -> i64 {
@@ -276,7 +314,10 @@ pub fn decode_wf_wake_push_bin(payload: &[u8]) -> io::Result<(u8, String, String
     let mut r = BinReader::new(payload);
     let ver = r.u8()?;
     if ver != ZAP_WIRE_V1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad wake version"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad wake version",
+        ));
     }
     let reason = r.u8()?;
     let ns = r.str()?;
@@ -391,7 +432,13 @@ pub fn encode_net_attach_bin(
     w.finish()
 }
 
-pub fn encode_net_state_bin(device_id: &str, opted_in: bool, idle: bool, signed: bool, unix_ns: i64) -> Vec<u8> {
+pub fn encode_net_state_bin(
+    device_id: &str,
+    opted_in: bool,
+    idle: bool,
+    signed: bool,
+    unix_ns: i64,
+) -> Vec<u8> {
     let mut w = BinWriter::with_capacity(32 + device_id.len());
     w.u8(ZAP_WIRE_V1);
     let mut flags = 0u8;
@@ -433,7 +480,10 @@ pub fn decode_net_task_push_bin(payload: &[u8]) -> io::Result<DecodedNetTaskPush
     let mut r = BinReader::new(payload);
     let ver = r.u8()?;
     if ver != ZAP_WIRE_V1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad task push version"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad task push version",
+        ));
     }
     let kind_code = r.u8()?;
     let tier_code = r.u8()?;
@@ -571,7 +621,12 @@ impl ZapTransport {
                 return Ok(stream);
             }
         }
-        let ws_url = ws_url_for(api_base, path)
+        let ws_path = if path == crate::zap_client::CANONICAL_ZAP_PATH {
+            crate::zap_client::CANONICAL_WS_PATH
+        } else {
+            path
+        };
+        let ws_url = ws_url_for(api_base, ws_path)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         Ok(Self::Ws(ZapWsStream::connect(&ws_url).await?))
     }
@@ -597,6 +652,113 @@ impl ZapTransport {
             send,
             recv,
         })
+    }
+
+    /// Keep the reader pinned across writes. Cancelling read_exact after a
+    /// partial header corrupts the next frame when several apps share a socket.
+    pub(crate) async fn pump(
+        self,
+        mut input: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        output: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> io::Result<()> {
+        let (mut reader, mut writer, _quic): (
+            Box<dyn AsyncRead + Send + Unpin>,
+            Box<dyn AsyncWrite + Send + Unpin>,
+            _,
+        ) = match self {
+            Self::Quic {
+                _endpoint,
+                _conn,
+                send,
+                recv,
+            } => (Box::new(recv), Box::new(send), Some((_endpoint, _conn))),
+            Self::Ws(ws) => {
+                let (rx, tx) = tokio::io::split(ws.io);
+                (Box::new(rx), Box::new(tx), None)
+            }
+        };
+        let is_quic = _quic.is_some();
+        let (control, mut ctrl) = tokio::sync::mpsc::channel(8);
+        let incoming = async {
+            let mut assembled: Option<Vec<u8>> = None;
+            loop {
+                let packet = if is_quic {
+                    let n = reader.read_u32_le().await? as usize;
+                    if n > MAX_ZAP_FRAME {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "oversize ZAP frame",
+                        ));
+                    }
+                    let mut frame = vec![0; n];
+                    reader.read_exact(&mut frame).await?;
+                    frame
+                } else {
+                    let Some((fin, opcode, data)) = read_ws_frame(&mut reader).await? else {
+                        return Ok(());
+                    };
+                    match opcode {
+                        OP_PING => {
+                            if control.send(data).await.is_err() {
+                                return Ok(());
+                            };
+                            continue;
+                        }
+                        OP_CLOSE => return Ok(()),
+                        OP_PONG => continue,
+                        OP_BIN if assembled.is_none() => {
+                            if !fin {
+                                assembled = Some(data);
+                                continue;
+                            }
+                            data
+                        }
+                        OP_CONT if assembled.is_some() => {
+                            let fragment = assembled.as_mut().unwrap();
+                            if fragment.len() + data.len() > MAX_ZAP_FRAME {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "oversize fragmented ZAP frame",
+                                ));
+                            }
+                            fragment.extend_from_slice(&data);
+                            if !fin {
+                                continue;
+                            }
+                            assembled.take().unwrap()
+                        }
+                        _ => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "expected binary ZAP frame",
+                            ))
+                        }
+                    }
+                };
+                if output.send(packet).await.is_err() {
+                    return Ok(());
+                }
+            }
+        };
+        let outgoing = async {
+            let rng = SystemRandom::new();
+            loop {
+                tokio::select! {
+                    Some(ping) = ctrl.recv() => write_ws_frame(&mut writer, &rng, OP_PONG, &ping).await?,
+                    frame = input.recv() => {
+                        let Some(frame) = frame else { return Ok(()) };
+                        if frame.len() > MAX_ZAP_FRAME { return Err(io::Error::new(io::ErrorKind::InvalidInput,"oversize ZAP frame")); }
+                        if is_quic {
+                            writer.write_u32_le(frame.len() as u32).await?;
+                            writer.write_all(&frame).await?;
+                        } else {
+                            write_ws_frame(&mut writer, &rng, OP_BIN, &frame).await?;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::select! { result = incoming => result, result = outgoing => result }
     }
 
     pub async fn send_binary(&mut self, env: &[u8]) -> io::Result<()> {
@@ -626,7 +788,10 @@ impl ZapTransport {
                 }
                 let n = u32::from_le_bytes(head) as usize;
                 if n > MAX_ZAP_FRAME {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "ZAP frame too large"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ZAP frame too large",
+                    ));
                 }
                 let mut buf = vec![0u8; n];
                 recv.read_exact(&mut buf)
@@ -724,7 +889,10 @@ impl ZapWsStream {
         let status_line = hdr_str.lines().next().unwrap_or("");
         if !status_line.contains(" 101 ") {
             return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
+                match status_line.split_whitespace().nth(1) {
+                    Some("404" | "405" | "501") => io::ErrorKind::Unsupported,
+                    _ => io::ErrorKind::ConnectionRefused,
+                },
                 format!("zap_ws: server refused upgrade ({status_line})"),
             ));
         }
@@ -732,7 +900,8 @@ impl ZapWsStream {
         let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
         ctx.update(key.as_bytes());
         ctx.update(WS_GUID.as_bytes());
-        let expected_accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
+        let expected_accept =
+            base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
         let accept_ok = hdr_str.lines().any(|line| {
             let Some((k, v)) = line.split_once(':') else {
                 return false;
@@ -747,6 +916,14 @@ impl ZapWsStream {
         }
 
         Ok(Self { io: io_box, rng })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_wire(io: tokio::io::DuplexStream) -> Self {
+        Self {
+            io: Box::new(io),
+            rng: SystemRandom::new(),
+        }
     }
 
     pub async fn send_binary(&mut self, payload: &[u8]) -> io::Result<()> {
@@ -805,76 +982,90 @@ impl ZapWsStream {
     }
 
     async fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
-        let mut mask = [0u8; 4];
-        self.rng
-            .fill(&mut mask)
-            .map_err(|_| io::Error::other("zap_ws: mask RNG failure"))?;
-
-        let mut header = Vec::with_capacity(14);
-        header.push(0x80 | (opcode & 0x0F));
-        let len = payload.len();
-        if len < 126 {
-            header.push(0x80 | (len as u8));
-        } else if len <= 65535 {
-            header.push(0x80 | 126);
-            header.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            header.push(0x80 | 127);
-            header.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        header.extend_from_slice(&mask);
-
-        let mut masked = payload.to_vec();
-        for (i, byte) in masked.iter_mut().enumerate() {
-            *byte ^= mask[i & 3];
-        }
-
-        self.io.write_all(&header).await?;
-        self.io.write_all(&masked).await?;
-        self.io.flush().await
+        write_ws_frame(&mut self.io, &self.rng, opcode, payload).await
     }
 
     async fn read_frame(&mut self) -> io::Result<Option<(bool, u8, Vec<u8>)>> {
-        let mut head = [0u8; 2];
-        match self.io.read_exact(&mut head).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e),
-        }
-        let fin = (head[0] & 0x80) != 0;
-        let opcode = head[0] & 0x0F;
-        let masked = (head[1] & 0x80) != 0;
-        let mut len = (head[1] & 0x7F) as usize;
-        if len == 126 {
-            let mut ext = [0u8; 2];
-            self.io.read_exact(&mut ext).await?;
-            len = u16::from_be_bytes(ext) as usize;
-        } else if len == 127 {
-            let mut ext = [0u8; 8];
-            self.io.read_exact(&mut ext).await?;
-            len = u64::from_be_bytes(ext) as usize;
-        }
-        if len > MAX_ZAP_FRAME {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "zap_ws: frame exceeds limit",
-            ));
-        }
-        let mut mask = [0u8; 4];
-        if masked {
-            self.io.read_exact(&mut mask).await?;
-        }
-        let mut payload = vec![0u8; len];
-        if len > 0 {
-            self.io.read_exact(&mut payload).await?;
-        }
-        if masked {
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte ^= mask[i & 3];
-            }
-        }
-        Ok(Some((fin, opcode, payload)))
+        read_ws_frame(&mut self.io).await
     }
+}
+
+async fn write_ws_frame(
+    io: &mut (impl AsyncWrite + Unpin),
+    rng: &SystemRandom,
+    opcode: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut mask = [0u8; 4];
+    rng.fill(&mut mask)
+        .map_err(|_| io::Error::other("zap_ws: mask RNG failure"))?;
+
+    let mut header = Vec::with_capacity(14);
+    header.push(0x80 | (opcode & 0x0F));
+    let len = payload.len();
+    if len < 126 {
+        header.push(0x80 | (len as u8));
+    } else if len <= 65535 {
+        header.push(0x80 | 126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(0x80 | 127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    header.extend_from_slice(&mask);
+
+    let mut masked = payload.to_vec();
+    for (i, byte) in masked.iter_mut().enumerate() {
+        *byte ^= mask[i & 3];
+    }
+
+    io.write_all(&header).await?;
+    io.write_all(&masked).await?;
+    io.flush().await
+}
+
+async fn read_ws_frame(
+    io: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Option<(bool, u8, Vec<u8>)>> {
+    let mut head = [0u8; 2];
+    match io.read_exact(&mut head).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let fin = (head[0] & 0x80) != 0;
+    let opcode = head[0] & 0x0F;
+    let masked = (head[1] & 0x80) != 0;
+    let mut len = (head[1] & 0x7F) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        io.read_exact(&mut ext).await?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        io.read_exact(&mut ext).await?;
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    if len > MAX_ZAP_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "zap_ws: frame exceeds limit",
+        ));
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        io.read_exact(&mut mask).await?;
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        io.read_exact(&mut payload).await?;
+    }
+    if masked {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i & 3];
+        }
+    }
+    Ok(Some((fin, opcode, payload)))
 }
 
 fn parse_host_port(authority: &str, default_port: u16) -> io::Result<(String, u16)> {
@@ -923,7 +1114,11 @@ mod tests {
 
     #[test]
     fn binary_zap_codecs_roundtrip_without_json() {
-        let attach = encode_wf_attach_bin("isis-hanzod", &["gpu:dev_isis".into(), "gpu-jobs".into()], true);
+        let attach = encode_wf_attach_bin(
+            "isis-hanzod",
+            &["gpu:dev_isis".into(), "gpu-jobs".into()],
+            true,
+        );
         assert_eq!(attach[0], ZAP_WIRE_V1);
         assert_eq!(attach[1], 1);
         assert!(!attach.contains(&b'{'));
@@ -935,7 +1130,10 @@ mod tests {
         wake.str("gpu:dev_isis");
         wake.str("wf-zen8-v7");
         let (reason, ns, q, wf) = decode_wf_wake_push_bin(&wake.finish()).unwrap();
-        assert_eq!((reason, ns.as_str(), q.as_str(), wf.as_str()), (1, "gpu-jobs", "gpu:dev_isis", "wf-zen8-v7"));
+        assert_eq!(
+            (reason, ns.as_str(), q.as_str(), wf.as_str()),
+            (1, "gpu-jobs", "gpu:dev_isis", "wf-zen8-v7")
+        );
 
         let state = encode_net_state_bin("dev_1", true, true, true, 1_700_000_000_000_000_000);
         assert_eq!(state.len(), 1 + 1 + 8 + 2 + 5);
@@ -1018,7 +1216,9 @@ mod tests {
             assert_eq!(cap, b"tok");
             assert_eq!(body[0], ZAP_WIRE_V1);
 
-            sock.write_all(&[0x80 | OP_PING, 2, b'h', b'i']).await.unwrap();
+            sock.write_all(&[0x80 | OP_PING, 2, b'h', b'i'])
+                .await
+                .unwrap();
             let ack = router_response(200, 1, &[ZAP_WIRE_V1, 1]);
             let mut out = vec![0x80 | OP_BIN, ack.len() as u8];
             out.extend_from_slice(&ack);
@@ -1029,9 +1229,10 @@ mod tests {
             assert_eq!(ph[0] & 0x0F, OP_PONG);
         });
 
-        let mut client = ZapTransport::connect_auto(&format!("http://{addr}"), "/v1/network/zap/dev_1")
-            .await
-            .unwrap();
+        let mut client =
+            ZapTransport::connect_auto(&format!("http://{addr}"), "/v1/network/zap/dev_1")
+                .await
+                .unwrap();
         let attach = encode_wf_attach_bin("dev_1", &["gpu:dev_1".into()], true);
         client
             .send_binary(&router_request(METHOD_NET_ATTACH, 1, b"tok", &attach))
