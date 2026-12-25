@@ -275,9 +275,9 @@ fn header(rev: i64) -> Option<ResponseHeader> {
     })
 }
 
-fn to_pb_kv(kv: &BackendKv) -> KeyValue {
-    let mut key = kv.key.as_bytes().to_vec();
-    let mut value = kv.value.clone();
+fn to_pb_kv(kv: BackendKv) -> KeyValue {
+    let mut key = kv.key.into_bytes();
+    let mut value = kv.value;
     let mut version = kv.version;
     if key == COMPACT_REV_API {
         key = COMPACT_REV_KEY.to_vec();
@@ -295,18 +295,18 @@ fn to_pb_kv(kv: &BackendKv) -> KeyValue {
     }
 }
 
-fn to_pb_event(ev: &BackendEvent) -> Event {
+fn to_pb_event(ev: BackendEvent) -> Event {
     Event {
         r#type: if ev.delete {
             EVENT_TYPE_DELETE
         } else {
             EVENT_TYPE_PUT
         },
-        kv: Some(to_pb_kv(&ev.kv)),
+        kv: Some(to_pb_kv(ev.kv)),
         prev_kv: if ev.create {
             None
         } else {
-            ev.prev_kv.as_ref().map(to_pb_kv)
+            ev.prev_kv.map(to_pb_kv)
         },
     }
 }
@@ -381,7 +381,7 @@ impl KineAdapter {
                 .await
                 .map_err(|e| e.to_tonic_status())?;
             let (kvs, count) = match kv {
-                Some(k) => (vec![to_pb_kv(&k)], 1),
+                Some(k) => (vec![to_pb_kv(k)], 1),
                 None => (Vec::new(), 0),
             };
             return Ok(RangeResponse {
@@ -436,7 +436,7 @@ impl KineAdapter {
 
         Ok(RangeResponse {
             header: header(current_rev),
-            kvs: kvs.iter().map(to_pb_kv).collect(),
+            kvs: kvs.into_iter().map(to_pb_kv).collect(),
             more,
             count,
         })
@@ -511,7 +511,7 @@ impl KineAdapter {
                 })),
             }]
         } else {
-            let kvs: Vec<KeyValue> = kv.iter().map(to_pb_kv).collect();
+            let kvs: Vec<KeyValue> = kv.into_iter().map(to_pb_kv).collect();
             let count = kvs.len() as i64;
             vec![ResponseOp {
                 response: Some(ResponseOpKind::ResponseRange(RangeResponse {
@@ -542,7 +542,7 @@ impl KineAdapter {
             .await
             .map_err(|e| e.to_tonic_status())?;
         if !ok {
-            let kvs: Vec<KeyValue> = kv.iter().map(to_pb_kv).collect();
+            let kvs: Vec<KeyValue> = kv.into_iter().map(to_pb_kv).collect();
             let count = kvs.len() as i64;
             return Ok(TxnResponse {
                 header: header(rev),
@@ -567,7 +567,7 @@ impl KineAdapter {
                     .await
                     .unwrap_or((rev, Some(deleted_kv)));
                 rev = rev.max(r);
-                fetched.iter().map(to_pb_kv).collect()
+                fetched.into_iter().map(to_pb_kv).collect()
             } else {
                 Vec::new()
             }
@@ -742,7 +742,7 @@ impl KineAdapter {
                     .await
                     .map_err(|e| e.to_tonic_status())?;
                 if r.prev_kv {
-                    prev_kv = Some(to_pb_kv(&existing));
+                    prev_kv = Some(to_pb_kv(existing));
                 }
                 new_rev
             }
@@ -1097,7 +1097,7 @@ impl WatchSession {
         let start_rev = req.start_revision;
         let has_progress = req.progress_notify;
 
-        let mut wr = self.backend.watch(start_rev).await;
+        let mut wr = self.backend.watch_with_range(start_rev, &key, &end).await;
         let ok = self
             .sender
             .send(
@@ -1156,7 +1156,7 @@ impl WatchSession {
                         let rev = batch.current_rev;
                         let events: Vec<Event> = batch
                             .events
-                            .iter()
+                            .into_iter()
                             .filter(|e| e.in_range(&key, &end) && e.kv.mod_revision >= start_rev)
                             .map(to_pb_event)
                             .collect();

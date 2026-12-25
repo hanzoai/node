@@ -1417,6 +1417,55 @@ impl MvccStore {
         Ok((rev, kv))
     }
 
+    // Count and list must see the same revision and tombstones. Keep the
+    // visitor cheap under the read lock and hydrate values only after release.
+    fn scan_visible(
+        &self,
+        key: &str,
+        end: &str,
+        limit: i64,
+        revision: i64,
+        mut visit: impl FnMut(&Arc<Entry>),
+    ) -> Result<(i64, i64), BackendError> {
+        let inner = self.inner.read().unwrap();
+        let rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        if revision > 0 {
+            if revision > rev {
+                return Err(BackendError::FutureRev);
+            }
+            if revision < compact_rev {
+                return Err(BackendError::Compacted { compact_rev });
+            }
+        }
+
+        let mut count = 0;
+        let range = inner.keys.range::<str, _>((std::ops::Bound::Included(key), std::ops::Bound::Unbounded));
+        for (k, hist) in range {
+            if k.is_empty() {
+                continue;
+            }
+            if !key_in_range(k, key, end) {
+                break;
+            }
+            let e = if revision > 0 {
+                at_revision_hist(hist, revision)
+            } else {
+                hist.last()
+            };
+            if let Some(e) = e {
+                if !e.deleted {
+                    visit(e);
+                    count += 1;
+                }
+            }
+            if limit > 0 && count >= limit {
+                break;
+            }
+        }
+        Ok((rev, count))
+    }
+
     pub fn list(
         &self,
         key: &str,
@@ -1425,44 +1474,10 @@ impl MvccStore {
         revision: i64,
         keys_only: bool,
     ) -> Result<(i64, Vec<KeyValue>), BackendError> {
-        let (rev, entries) = {
-            let inner = self.inner.read().unwrap();
-            let rev = self.current_revision.load(Ordering::Acquire);
-            let compact_rev = self.compact_revision.load(Ordering::Acquire);
-            if revision > 0 {
-                if revision > rev {
-                    return Err(BackendError::FutureRev);
-                }
-                if revision < compact_rev {
-                    return Err(BackendError::Compacted { compact_rev });
-                }
-            }
-
-            let mut entries = Vec::new();
-            let range = inner.keys.range::<str, _>((std::ops::Bound::Included(key), std::ops::Bound::Unbounded));
-            for (k, hist) in range {
-                if k.is_empty() {
-                    continue;
-                }
-                if !key_in_range(k, key, end) {
-                    break;
-                }
-                let e = if revision > 0 {
-                    at_revision_hist(hist, revision)
-                } else {
-                    hist.last()
-                };
-                if let Some(e) = e {
-                    if !e.deleted {
-                        entries.push(Arc::clone(e));
-                    }
-                }
-                if limit > 0 && entries.len() as i64 >= limit {
-                    break;
-                }
-            }
-            (rev, entries)
-        };
+        let mut entries = Vec::new();
+        let (rev, _) = self.scan_visible(key, end, limit, revision, |e| {
+            entries.push(Arc::clone(e));
+        })?;
 
         if keys_only {
             let kvs = entries
@@ -1513,11 +1528,19 @@ impl MvccStore {
     }
 
     pub fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
-        let (rev, kvs) = self.list(key, end, 0, revision, true)?;
-        Ok((rev, kvs.len() as i64))
+        self.scan_visible(key, end, 0, revision, |_| {})
     }
 
     pub fn after(&self, revision: i64) -> Result<(EventBatch, i64), (EventBatch, i64, BackendError)> {
+        self.after_range(revision, "", "")
+    }
+
+    pub fn after_range(
+        &self,
+        revision: i64,
+        key: &str,
+        end: &str,
+    ) -> Result<(EventBatch, i64), (EventBatch, i64, BackendError)> {
         let (cur_rev, compact_rev, pairs) = {
             let inner = self.inner.read().unwrap();
             let cur_rev = self.current_revision.load(Ordering::Acquire);
@@ -1558,9 +1581,12 @@ impl MvccStore {
                 .log
                 .iter()
                 .skip(idx)
+                .filter(|e| key_in_range(&e.key, key, end))
                 .map(|e| (Arc::clone(e), e.prev.as_ref().and_then(|w| w.upgrade())))
                 .collect();
-            (cur_rev, compact_rev, pairs)
+            // Advance through all scanned revisions, even for an empty match.
+            let through = inner.log.get(idx..).and_then(|log| log.last());
+            (through.map_or(cur_rev, |e| e.revision), compact_rev, pairs)
         };
         let mut batch = EventBatch {
             events: Vec::with_capacity(pairs.len()),
@@ -1573,7 +1599,6 @@ impl MvccStore {
                 kv: e.to_key_value_with(&self.wal, false),
                 prev_kv: prev.map(|p| p.to_key_value_with(&self.wal, false)),
             });
-            batch.current_rev = e.revision;
         }
         Ok((batch, compact_rev))
     }
@@ -1911,6 +1936,50 @@ mod fault_tests {
                 .unwrap();
         }
         (dir, store)
+    }
+
+    #[test]
+    fn range_watch_matches_late_filter_and_advances_over_unrelated_events() {
+        let (_dir, store) = open_with(5);
+        let (record, ..) = store.prepare_update(1, "/k2", b"updated".to_vec(), 2, 0);
+        store.commit_records(&[record.unwrap()]).unwrap();
+        let (record, ..) = store.prepare_delete(1, "/k3", 3);
+        store.commit_records(&[record.unwrap()]).unwrap();
+        let (all, compact) = store.after(0).unwrap();
+        assert_eq!(all.current_rev, 7);
+        for (key, end) in [("", ""), ("/k2", ""), ("/k1", "/k4"), ("/none", "")] {
+            let (filtered, floor) = store.after_range(0, key, end).unwrap();
+            let expected: Vec<_> = all.events.iter().filter(|e| e.in_range(key, end)).cloned().collect();
+            assert_eq!(filtered.events, expected);
+            assert_eq!(filtered.current_rev, all.current_rev);
+            assert_eq!(floor, compact);
+        }
+        let (later, _) = store.after_range(6, "/k2", "").unwrap();
+        assert!(later.events.is_empty());
+        assert_eq!(later.current_rev, 7);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn count_visible_keys_across_revisions_and_compaction() {
+        let (_dir, store) = open_with(5);
+        let (record, ..) = store.prepare_delete(1, "/k2", 2);
+        store.commit_records(&[record.unwrap()]).unwrap();
+        assert_eq!(store.count("", "", 0).unwrap(), (6, 4));
+        assert_eq!(store.count("/k2", "", 0).unwrap(), (6, 0));
+        assert_eq!(store.count("/k2", "", 2).unwrap(), (6, 1));
+        assert_eq!(store.count("/k1", "/k4", 0).unwrap(), (6, 2));
+        assert_eq!(store.count("/k1", "/k4", 3).unwrap(), (6, 3));
+        assert!(matches!(store.count("", "", 7), Err(BackendError::FutureRev)));
+        let (rec, _, _) = store.prepare_compact(1, 5).unwrap();
+        store.commit_records(&[rec]).unwrap();
+        assert!(matches!(
+            store.count("", "", 4),
+            Err(BackendError::Compacted { .. })
+        ));
+        assert_eq!(store.count("", "", 5).unwrap().1, 5);
+        assert_eq!(store.count("", "", 0).unwrap().1, 4);
+        store.close().unwrap();
     }
 
     fn keys(store: &MvccStore) -> Vec<(String, i64, Vec<u8>)> {

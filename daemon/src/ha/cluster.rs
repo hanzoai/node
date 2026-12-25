@@ -4217,6 +4217,10 @@ impl StorageBackend for Arc<QuasarBackend> {
     }
 
     async fn watch(&self, revision: i64) -> WatchResult {
+        self.watch_with_range(revision, "", "").await
+    }
+
+    async fn watch_with_range(&self, revision: i64, key: &str, end: &str) -> WatchResult {
         if self.cfg.is_clustered() && (revision == 0 || revision > self.store.current_revision()) {
             let _ = self.ensure_linearizable_read().await;
         }
@@ -4234,7 +4238,7 @@ impl StorageBackend for Arc<QuasarBackend> {
                 None,
             )
         } else {
-            match self.store.after(revision - 1) {
+            match self.store.after_range(revision - 1, key, end) {
                 Ok((batch, _)) => {
                     let cur = batch.current_rev;
                     (batch, cur, 0, None)
@@ -4252,6 +4256,7 @@ impl StorageBackend for Arc<QuasarBackend> {
             let store = Arc::clone(&self.store);
             let mut rev_rx = store.subscribe_rev();
             let mut polled_rev = current_rev;
+            let (key, end) = (key.to_owned(), end.to_owned());
             tokio::spawn(async move {
                 loop {
                     if store.current_revision() <= polled_rev {
@@ -4264,7 +4269,7 @@ impl StorageBackend for Arc<QuasarBackend> {
                             _ = tx.closed() => return,
                         }
                     }
-                    match store.after(polled_rev) {
+                    match store.after_range(polled_rev, &key, &end) {
                         Ok((batch, _)) => {
                             if batch.current_rev > polled_rev {
                                 polled_rev = batch.current_rev;

@@ -222,6 +222,11 @@ pub trait StorageBackend: Send + Sync {
         Err(BackendError::Unsupported("commit_batch not supported".into()))
     }
     async fn watch(&self, revision: i64) -> WatchResult;
+    /// A hint for backends that can skip unrelated payloads before hydration.
+    /// The adapter still filters deliveries so unfiltered backends work too.
+    async fn watch_with_range(&self, revision: i64, _key: &str, _end: &str) -> WatchResult {
+        self.watch(revision).await
+    }
     async fn db_size(&self) -> Result<i64, BackendError>;
     /// Voluntarily step down from the Quasar leader/writer role before a planned
     /// rolling restart so a healthy peer can take leadership cleanly.
