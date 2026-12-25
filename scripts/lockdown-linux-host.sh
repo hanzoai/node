@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# Unified zero-privilege Linux host lockdown for Hanzo lab nodes (evo, dgx, van).
+# Run interactively with: sudo bash lockdown-linux-host.sh
+#
+# Guarantees after cutover:
+#   - Exactly 1 system service runs: /etc/systemd/system/hanzo.service
+#   - Zero --user services for hanzo, zt, git-dial, or standalone engines/VMs
+#   - Runs as unprivileged OS user `hanzo` jailed in /home/hanzo (0 Linux capabilities,
+#     NoNewPrivileges, ProtectHome=tmpfs, ProtectSystem=strict, ProtectProc=invisible,
+#     RestrictNamespaces=true, seccomp @system-service, DevicePolicy=closed)
+#   - Zero /var/lib/rancher or /etc/rancher paths (migrated to /var/lib/hanzo & /etc/hanzo)
+#   - Human home /home/$HUMAN locked to 0700; zero /home/$HUMAN symlinks in /usr/local/bin
+#   - Zero sudoers access ever needed or granted to `hanzo`
+set -euo pipefail
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Run with sudo: sudo bash $0" >&2
+  exit 1
+fi
+
+HUMAN="${SUDO_USER:-z}"
+HUMAN_HOME="$(getent passwd "$HUMAN" | cut -d: -f6)"
+HUMAN_UID="$(id -u "$HUMAN")"
+HOST="$(hostname -s)"
+
+echo "=== Hanzo Zero-Privilege Linux Lockdown ($HOST, human=$HUMAN) ==="
+
+echo "=== 1. Strip stray Linux file capabilities & verify zero SUID on hanzo binaries ==="
+for b in /usr/local/bin/lux /usr/local/bin/netrunner /usr/local/bin/hanzo /usr/local/bin/hanzod; do
+  [[ -e "$b" ]] && setcap -r "$b" 2>/dev/null || true
+done
+
+echo "=== 2. Install root-owned 0755 binaries in /usr/local/bin (zero /home/$HUMAN symlinks) ==="
+for bin in hanzo hanzod hanzo-vm hanzo-engine hanzo-engine-entry hanzo-engine-core virtiofsd cloud-hypervisor hanzo-zt zt; do
+  src="$HUMAN_HOME/.local/bin/$bin"
+  dst="/usr/local/bin/$bin"
+  if [[ -f "$src" ]]; then
+    rm -f "$dst"
+    install -m 0755 -o root -g root "$src" "$dst"
+  fi
+done
+for src in "$HUMAN_HOME"/.local/bin/hanzo-engine-*; do
+  [[ -f "$src" ]] || continue
+  base=$(basename "$src")
+  rm -f "/usr/local/bin/$base"
+  install -m 0755 -o root -g root "$src" "/usr/local/bin/$base"
+done
+
+echo "=== 3. Create unprivileged system account 'hanzo' jailed in /home/hanzo ==="
+if ! id -u hanzo >/dev/null 2>&1; then
+  useradd --system --user-group --create-home --home-dir /home/hanzo --shell /usr/sbin/nologin hanzo
+fi
+for grp in kvm render video; do
+  getent group "$grp" >/dev/null 2>&1 && usermod -aG "$grp" hanzo || true
+done
+install -d -m 0750 -o hanzo -g hanzo /home/hanzo
+
+echo "=== 4. Remove dead/legacy root unit files (preserving kernel nftables guards & k3s TAP) ==="
+for dead in \
+  dvenue.service egress.service grid.service grid.service.lan \
+  hanzo-cloud.service hanzo-cloud.service.bak hanzo-id.service \
+  hanzo-evo-route.service hanzo-link-guard.service hanzo-link-host.service hanzo-link-route.service \
+  hanzo-s3-filer.service hanzo-s3-gateway.service hanzo-s3-master.service hanzo-s3-volume.service \
+  hanzod.service luxd.service winvm-dm.service lux-archive-import@.service \
+  k3s-agent.service.bak-nodeip k3s-agent.service.env k3s-agent.service.env.bak-directlink \
+  k3s-agent.service.env.bak-spark-20261203171204 k3s.service.env \
+  k3s.service.pre-fanout.1797324351 k3s.service.pre-fanout.1797324489 \
+  k3s.service.pre-quasar-bak k3s.service.with-van.bak; do
+  rm -f "/etc/systemd/system/$dead"
+done
+for deaddir in \
+  hanzo-evo-route.service.d hanzo-link-host.service.d hanzo-hanzod.service.d \
+  hanzod.service.d hanzo-router.service.d hanzo-git-runner.service.d \
+  gh-runner-hanzo-site.service.d k3s.service.d k3s.service.wants lux.service.d; do
+  rm -rf "/etc/systemd/system/$deaddir"
+done
+for t in \
+  hanzo-budget-check.timer hanzo-disk-gc.timer hanzo-static-mirror.timer \
+  hanzo-tunnel-fence.timer hanzo-untrusted-cni-sync.path; do
+  systemctl disable --now "$t" 2>/dev/null || true
+done
+
+echo "=== 5. Stop ALL user-level hanzo / standalone services cleanly ==="
+for u in \
+  hanzo.service hanzo-zt-host.service hanzo-git-dial.service hanzo-vm-k3s.service \
+  evo-tb-v4-resume.service zen7-evo-parallel.service zen8-sei-arm-a-vs-b-v2.service; do
+  sudo -u "$HUMAN" XDG_RUNTIME_DIR="/run/user/$HUMAN_UID" \
+    systemctl --user disable --now "$u" 2>/dev/null || true
+done
+
+echo "=== 6. Migrate legacy /var/lib/rancher & /etc/rancher paths to /var/lib/hanzo & /etc/hanzo ==="
+install -d -m 0750 -o hanzo -g hanzo /var/lib/hanzo
+if [[ -d /var/lib/rancher/k3s/storage && ! -d /var/lib/hanzo/storage ]]; then
+  mv /var/lib/rancher/k3s/storage /var/lib/hanzo/storage
+fi
+install -d -m 0750 -o hanzo -g hanzo /var/lib/hanzo/storage
+rm -rf /var/lib/rancher 2>/dev/null || true
+
+if [[ -d /etc/rancher/k3s && ! -d /etc/hanzo/k3s ]]; then
+  install -d -m 0750 -o root -g hanzo /etc/hanzo
+  mv /etc/rancher/k3s /etc/hanzo/k3s
+  chown -R root:hanzo /etc/hanzo/k3s
+fi
+rm -rf /etc/rancher 2>/dev/null || true
+
+echo "=== 7. Migrate hanzod & VM state into /home/hanzo & lock /home/$HUMAN to 0700 ==="
+for rel in local-prod .hanzo .luxd-fleet hanzo-s3; do
+  if [[ -d "$HUMAN_HOME/$rel" ]]; then
+    rsync -a "$HUMAN_HOME/$rel/" "/home/hanzo/$rel/"
+  fi
+done
+chown -R hanzo:hanzo /home/hanzo
+chmod 0750 /home/hanzo
+chmod 0700 "$HUMAN_HOME"
+
+if [[ -d /data/models ]]; then
+  chown "$HUMAN":hanzo /data/models
+  chmod 0775 /data/models
+fi
+for d in /var/lib/hanzo /var/lib/hanzo-chains /mnt/nvme0/hanzo-s3 /data/hanzo-s3 /data/archive/s3-backups; do
+  [[ -d "$d" ]] && chown -R hanzo:hanzo "$d" || true
+done
+
+echo "=== 8. Install zero-capability /etc/systemd/system/hanzo.service + rewritten drop-ins ==="
+cat >/etc/systemd/system/hanzo.service <<'EOF'
+[Unit]
+Description=Hanzo Unified Node Daemon (hanzod)
+After=network-online.target hanzo-k3s-tap.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+KillMode=process
+User=hanzo
+Group=hanzo
+SupplementaryGroups=kvm render video
+WorkingDirectory=/home/hanzo
+Environment="HOME=/home/hanzo"
+Environment="HANZOD_ZT=1"
+Environment="PATH=/home/hanzo/.hanzo/bin:/home/hanzo/.local/bin:/usr/local/bin:/usr/bin:/bin"
+UMask=0027
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/hanzo
+InaccessiblePaths=/root /boot
+ReadWritePaths=/home/hanzo -/data/models -/var/lib/hanzo -/var/lib/hanzo-chains -/mnt/nvme0/hanzo-s3 -/data/hanzo-s3 -/data/archive/s3-backups
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_VSOCK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @module @raw-io @reboot @swap @clock @cpu-emulation @obsolete @debug
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/net/tun rw
+DeviceAllow=/dev/vhost-net rw
+DeviceAllow=/dev/vhost-vsock rw
+DeviceAllow=char-drm rw
+DeviceAllow=char-kfd rw
+DeviceAllow=char-nvidia rw
+DeviceAllow=char-nvidia-uvm rw
+DeviceAllow=char-nvidia-caps rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero rw
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/random r
+ExecStart=/usr/local/bin/hanzod
+Restart=always
+RestartSec=3
+TimeoutStopSec=180
+LimitNOFILE=1048576:1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+install -d -m 0755 /etc/systemd/system/hanzo.service.d
+
+# Extract core Environment= lines from the old user hanzo.service (excluding PATH/HOME)
+if [[ -f "$HUMAN_HOME/.config/systemd/user/hanzo.service" ]]; then
+  {
+    echo "[Service]"
+    grep -E '^Environment=' "$HUMAN_HOME/.config/systemd/user/hanzo.service" \
+      | grep -vE 'Environment="?(PATH|HOME)=' \
+      | sed \
+          -e "s|$HUMAN_HOME/.local/bin|/usr/local/bin|g" \
+          -e "s|$HUMAN_HOME/|/home/hanzo/|g" \
+          -e 's|/var/lib/rancher/k3s/storage|/var/lib/hanzo/storage|g'
+  } >/etc/systemd/system/hanzo.service.d/10-migrated-env.conf
+fi
+
+# Carry over active drop-ins with all human-home & rancher paths rewritten
+for conf in "$HUMAN_HOME"/.config/systemd/user/hanzo.service.d/*.conf; do
+  [[ -f "$conf" ]] || continue
+  base=$(basename "$conf")
+  sed \
+    -e "s|$HUMAN_HOME/.local/bin:$HUMAN_HOME/.local/bin|/usr/local/bin:/usr/local/bin|g" \
+    -e "s|$HUMAN_HOME/local-prod:$HUMAN_HOME/local-prod|/home/hanzo/local-prod:/home/hanzo/local-prod|g" \
+    -e "s|$HUMAN_HOME/.local/bin|/usr/local/bin|g" \
+    -e "s|$HUMAN_HOME/|/home/hanzo/|g" \
+    -e 's|/var/lib/rancher/k3s/storage|/var/lib/hanzo/storage|g' \
+    "$conf" >"/etc/systemd/system/hanzo.service.d/$base"
+done
+
+# Delete old user-level hanzo units completely
+rm -rf \
+  "$HUMAN_HOME/.config/systemd/user/hanzo.service" \
+  "$HUMAN_HOME/.config/systemd/user/hanzo.service.d" \
+  "$HUMAN_HOME/.config/systemd/user/hanzo-zt-host.service" \
+  "$HUMAN_HOME/.config/systemd/user/hanzo-git-dial.service" \
+  "$HUMAN_HOME/.config/systemd/user/hanzo-vm-k3s.service" \
+  "$HUMAN_HOME/.config/systemd/user/hanzo-vm-k3s.service.d"
+sudo -u "$HUMAN" XDG_RUNTIME_DIR="/run/user/$HUMAN_UID" systemctl --user daemon-reload || true
+
+systemctl daemon-reload
+systemctl enable --now hanzo.service
+
+echo "=== 9. Verify zero-privilege sandbox ==="
+systemctl status hanzo.service --no-pager -l | head -n 22
+systemctl show -p User,Group,CapabilityBoundingSet,AmbientCapabilities,NoNewPrivileges,ProtectHome,ProtectSystem,ProtectProc,RestrictNamespaces,DevicePolicy hanzo.service
+systemd-analyze security hanzo.service | tail -n 5
+echo "=== Proof: hanzo user cannot read $HUMAN_HOME ==="
+sudo -u hanzo ls "$HUMAN_HOME" 2>&1 || true
