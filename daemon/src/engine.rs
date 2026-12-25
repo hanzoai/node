@@ -63,6 +63,25 @@ mod swap;
 pub use swap::Target;
 
 const MAX_LOG_LINES: usize = 1000;
+
+/// Environment variables forwarded from the daemon into child `hanzo-engine`
+/// processes after `env_clear()`.
+const ENGINE_ENV_PASSTHROUGH: &[&str] = &[
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    "XDG_RUNTIME_DIR",
+    "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "HANZO_INFRA_RESERVE_GIB",
+    "HANZO_INFRA_RESERVE_MIB",
+    "HANZO_MAX_CONCURRENT_LARGE_MODELS",
+    "HANZO_NO_MMAP_PREFETCH",
+    "HANZO_PARALLEL_LOAD",
+    "HANZO_RESIDENT_CONTENT_DEDUP",
+    "IGPU_MEMORY_FRACTION",
+];
 const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 pub const DEFAULT_ENGINE_PORT: u16 = 36900;
 
@@ -1052,21 +1071,9 @@ impl Engine {
             cmd.env("HSA_XNACK", "1");
         }
         cmd.envs(
-            [
-                "HF_HOME",
-                "HF_HUB_CACHE",
-                "XDG_RUNTIME_DIR",
-                "CUDA_VISIBLE_DEVICES",
-                "HIP_VISIBLE_DEVICES",
-                "ROCR_VISIBLE_DEVICES",
-                "HSA_OVERRIDE_GFX_VERSION",
-                "HANZO_INFRA_RESERVE_GIB",
-                "HANZO_INFRA_RESERVE_MIB",
-                "HANZO_MAX_CONCURRENT_LARGE_MODELS",
-                "IGPU_MEMORY_FRACTION",
-            ]
-            .iter()
-            .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
+            ENGINE_ENV_PASSTHROUGH
+                .iter()
+                .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
         );
         if let Some(env_map) = ecfg.get("env").and_then(|v| v.as_object()) {
             for (k, v) in env_map {
@@ -5653,5 +5660,19 @@ http.server.HTTPServer((host, port), H).serve_forever()
         );
 
         eng.unload().await;
+    }
+
+    #[test]
+    fn engine_env_passthrough_includes_fast_load_tuning_vars() {
+        for key in [
+            "HANZO_NO_MMAP_PREFETCH",
+            "HANZO_PARALLEL_LOAD",
+            "HANZO_RESIDENT_CONTENT_DEDUP",
+        ] {
+            assert!(
+                ENGINE_ENV_PASSTHROUGH.contains(&key),
+                "missing fast-load env var {key} from ENGINE_ENV_PASSTHROUGH"
+            );
+        }
     }
 }

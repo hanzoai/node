@@ -35,10 +35,7 @@ impl DiscoveredApp {
         let endpoints = vec![
             format!("http://{}.hanzo.localhost", self.slug),
             format!("http://127.0.0.1:{port}"),
-            format!(
-                "http://{}.{}.svc.cluster.local:{port}",
-                self.slug, self.namespace
-            ),
+            format!("http://{}.zt:{port}", self.slug),
         ];
         (port, endpoints)
     }
