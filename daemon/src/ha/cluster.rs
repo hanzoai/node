@@ -42,7 +42,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -569,18 +569,26 @@ impl ZapTransport {
         // whatever happens next.
         let mut fate = Fate::NotSent;
         let mut last_err = None;
+        // A snapshot may take a minute to transfer. A silent socket must not
+        // monopolize pull_mu and block writer recovery for that whole minute.
+        let start_budget = match msg_type {
+            MSG_SYNC_REQ | MSG_BFT_SYNC_REQ => timeout.min(self.rpc_timeout),
+            _ => timeout,
+        };
         for attempt in 0..attempts {
             let pooled = if attempt == 0 { self.take_pooled(addr) } else { None };
             let mut pc = match pooled {
                 Some(c) => c,
-                None => match self.dial(addr, timeout).await {
+                None => match self.dial(addr, start_budget).await {
                     Ok(c) => c,
                     Err(err) => return Err(CallFail { fate, err }),
                 },
             };
 
-            let deadline = tokio::time::Instant::now() + timeout;
-            match tokio::time::timeout_at(deadline, write_frame_async(pc.stream.get_mut(), &frame))
+            let started = tokio::time::Instant::now();
+            let deadline = started + timeout;
+            let start_deadline = started + start_budget;
+            match tokio::time::timeout_at(start_deadline, write_frame_async(pc.stream.get_mut(), &frame))
                 .await
             {
                 Ok(Ok(_)) => fate = Fate::Unknown,
@@ -594,6 +602,23 @@ impl ZapTransport {
                         format!("quasar rpc to {addr} timed out writing"),
                     ));
                     continue;
+                }
+            }
+            if start_deadline < deadline {
+                // fill_buf leaves the first frame bytes for the decoder.
+                match tokio::time::timeout_at(start_deadline, pc.stream.fill_buf()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("quasar rpc to {addr} timed out before response"),
+                        ));
+                        continue;
+                    }
                 }
             }
             match tokio::time::timeout_at(deadline, read_frame_async(&mut pc.stream)).await {
