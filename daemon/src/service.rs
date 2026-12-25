@@ -59,23 +59,50 @@ SupplementaryGroups=kvm render video\n\
 WorkingDirectory={LINUX_SERVICE_HOME}\n\
 Environment=\"HOME={LINUX_SERVICE_HOME}\"\n\
 UMask=0027\n\
+CapabilityBoundingSet=\n\
+AmbientCapabilities=\n\
 NoNewPrivileges=true\n\
 PrivateTmp=true\n\
 ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={LINUX_SERVICE_HOME}\n\
-InaccessiblePaths=/root\n\
+InaccessiblePaths=/root /boot\n\
 ReadWritePaths={LINUX_SERVICE_HOME} -/data/models -/var/lib/hanzo-chains -/var/lib/rancher/k3s/storage -/mnt/nvme0/hanzo-s3\n\
+ProtectProc=invisible\n\
+ProcSubset=pid\n\
 ProtectKernelTunables=true\n\
 ProtectKernelModules=true\n\
+ProtectKernelLogs=true\n\
 ProtectControlGroups=true\n\
+ProtectClock=true\n\
+ProtectHostname=true\n\
 LockPersonality=true\n\
 RestrictRealtime=true\n\
-RestrictSUIDSGID=true\n"
+RestrictSUIDSGID=true\n\
+RestrictNamespaces=true\n\
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_VSOCK\n\
+SystemCallArchitectures=native\n\
+SystemCallFilter=@system-service\n\
+SystemCallFilter=~@privileged @mount @module @raw-io @reboot @swap @clock @cpu-emulation @obsolete @debug\n\
+DevicePolicy=closed\n\
+DeviceAllow=/dev/kvm rw\n\
+DeviceAllow=/dev/net/tun rw\n\
+DeviceAllow=/dev/vhost-net rw\n\
+DeviceAllow=/dev/vhost-vsock rw\n\
+DeviceAllow=char-drm rw\n\
+DeviceAllow=char-kfd rw\n\
+DeviceAllow=char-nvidia rw\n\
+DeviceAllow=char-nvidia-uvm rw\n\
+DeviceAllow=char-nvidia-caps rw\n\
+DeviceAllow=/dev/null rw\n\
+DeviceAllow=/dev/zero rw\n\
+DeviceAllow=/dev/urandom r\n\
+DeviceAllow=/dev/random r\n"
         )
     } else {
         String::new()
     };
+    let nice_line = if system { "" } else { "Nice=-10\n" };
     format!(
         "[Unit]\n\
 Description=Hanzo Unified Node Daemon (hanzod)\n\
@@ -92,8 +119,7 @@ Restart=always\n\
 RestartSec=3\n\
 TimeoutStopSec=90\n\
 LimitNOFILE=1048576:1048576\n\
-Nice=-10\n\
-\n\
+{nice_line}\n\
 [Install]\n\
 WantedBy={wanted_by}\n"
     )
@@ -673,17 +699,29 @@ mod tests {
         assert!(u.contains("Environment=\"HOME=/home/hanzo\""));
         assert!(u.contains("ProtectHome=tmpfs"));
         assert!(u.contains("BindPaths=/home/hanzo"));
-        assert!(u.contains("InaccessiblePaths=/root"));
+        assert!(u.contains("InaccessiblePaths=/root /boot"));
         assert!(u.contains("ProtectSystem=strict"));
+        assert!(u.contains("CapabilityBoundingSet=\n"));
+        assert!(u.contains("AmbientCapabilities=\n"));
         assert!(u.contains("NoNewPrivileges=true"));
         assert!(u.contains("PrivateTmp=true"));
+        assert!(u.contains("ProtectProc=invisible"));
+        assert!(u.contains("ProcSubset=pid"));
         assert!(u.contains("ProtectKernelTunables=true"));
         assert!(u.contains("ProtectKernelModules=true"));
+        assert!(u.contains("ProtectKernelLogs=true"));
         assert!(u.contains("ProtectControlGroups=true"));
+        assert!(u.contains("ProtectClock=true"));
+        assert!(u.contains("ProtectHostname=true"));
         assert!(u.contains("LockPersonality=true"));
         assert!(u.contains("RestrictRealtime=true"));
         assert!(u.contains("RestrictSUIDSGID=true"));
+        assert!(u.contains("RestrictNamespaces=true"));
+        assert!(u.contains("SystemCallFilter=@system-service"));
+        assert!(u.contains("DevicePolicy=closed"));
+        assert!(u.contains("DeviceAllow=/dev/kvm rw"));
         assert!(u.contains("UMask=0027"));
+        assert!(!u.contains("Nice=-10"));
         assert!(
             !u.contains("HOME=/root"),
             "system unit must never run with HOME=/root"
