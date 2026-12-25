@@ -1903,9 +1903,17 @@ impl QuasarBackend {
                     LogCheck::CompactedPast { compact_rev } => {
                         Err(BackendError::Compacted { compact_rev })
                     }
-                    LogCheck::Conflict => Err(BackendError::Internal(
-                        "quasar: a peer's log forks from this node's".into(),
-                    )),
+                    LogCheck::Conflict {
+                        reason,
+                        rev,
+                        local_rev,
+                        compact_rev,
+                        log_len,
+                        local_term,
+                        peer_term,
+                    } => Err(BackendError::Internal(format!(
+                        "quasar: a peer's log forks from this node's ({reason}: rev={rev} local_rev={local_rev} compact_rev={compact_rev} log_len={log_len} local_term={local_term} peer_term={peer_term})"
+                    ))),
                 }
             };
             if let Err(commit_err) = committed {

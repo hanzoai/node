@@ -199,8 +199,18 @@ pub struct MvccStore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogCheck {
     Ok,
-    CompactedPast { compact_rev: i64 },
-    Conflict,
+    CompactedPast {
+        compact_rev: i64,
+    },
+    Conflict {
+        reason: &'static str,
+        rev: i64,
+        local_rev: i64,
+        compact_rev: i64,
+        log_len: usize,
+        local_term: u64,
+        peer_term: u64,
+    },
 }
 
 impl MvccStore {
@@ -1284,30 +1294,76 @@ impl MvccStore {
         let inner = self.inner.read().unwrap();
         let cur_rev = self.current_revision.load(Ordering::Acquire);
         let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        let log_len = inner.log.len();
         let mut compacted_past = None;
         for rec in records {
             if rec.rec_type != MSG_LOG_ENTRY || rec.revision > cur_rev {
                 continue;
             }
+            if rec.revision <= 0 {
+                return LogCheck::Conflict {
+                    reason: "invalid_rev",
+                    rev: rec.revision,
+                    local_rev: cur_rev,
+                    compact_rev,
+                    log_len,
+                    local_term: 0,
+                    peer_term: rec.term,
+                };
+            }
             let idx = match log_index_after(rec.revision - 1, compact_rev) {
                 Ok(i) => i,
-                Err(_) if compact_rev > 0 && rec.revision > 0 && rec.revision < compact_rev => {
+                Err(_) if compact_rev > 0 && rec.revision < compact_rev => {
                     compacted_past = Some(compact_rev);
                     continue;
                 }
-                Err(_) => return LogCheck::Conflict,
+                Err(_) => {
+                    return LogCheck::Conflict {
+                        reason: "invalid_rev",
+                        rev: rec.revision,
+                        local_rev: cur_rev,
+                        compact_rev,
+                        log_len,
+                        local_term: 0,
+                        peer_term: rec.term,
+                    };
+                }
             };
             let Some(held) = inner.log.get(idx) else {
-                return LogCheck::Conflict;
+                return LogCheck::Conflict {
+                    reason: "missing_slot",
+                    rev: rec.revision,
+                    local_rev: cur_rev,
+                    compact_rev,
+                    log_len,
+                    local_term: 0,
+                    peer_term: rec.term,
+                };
             };
             let held = held.to_wal_record_with(&self.wal);
-            if held.revision != rec.revision
-                || held.term != rec.term
-                || held.key != rec.key
-                || held.value != rec.value
-                || held.deleted != rec.deleted
-            {
-                return LogCheck::Conflict;
+            let reason = if held.revision != rec.revision {
+                Some("revision_mismatch")
+            } else if held.term != rec.term {
+                Some("term_mismatch")
+            } else if held.key != rec.key {
+                Some("key_mismatch")
+            } else if held.value != rec.value {
+                Some("value_mismatch")
+            } else if held.deleted != rec.deleted {
+                Some("deleted_mismatch")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return LogCheck::Conflict {
+                    reason,
+                    rev: rec.revision,
+                    local_rev: cur_rev,
+                    compact_rev,
+                    log_len,
+                    local_term: held.term,
+                    peer_term: rec.term,
+                };
             }
         }
         match compacted_past {
@@ -2572,14 +2628,26 @@ mod floor_offload_tests {
 
         let mut forked = recs[3].clone();
         forked.term = 99;
-        assert_eq!(
+        assert!(matches!(
             store.check_log(&[recs[0].clone(), forked]),
-            LogCheck::Conflict
-        );
+            LogCheck::Conflict {
+                reason: "term_mismatch",
+                local_term: 1,
+                peer_term: 99,
+                ..
+            }
+        ));
 
         let mut zero_rev = recs[0].clone();
         zero_rev.revision = 0;
-        assert_eq!(store.check_log(&[zero_rev]), LogCheck::Conflict);
+        assert!(matches!(
+            store.check_log(&[zero_rev]),
+            LogCheck::Conflict {
+                reason: "invalid_rev",
+                rev: 0,
+                ..
+            }
+        ));
         store.close().unwrap();
     }
 }
