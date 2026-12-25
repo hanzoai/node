@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified zero-privilege Linux host lockdown for Hanzo lab nodes (evo, dgx, van).
+# Zero-privilege Linux host provisioning for empty nodes only.
 # Run interactively with: sudo bash lockdown-linux-host.sh
 #
 # Guarantees after cutover:
@@ -8,7 +8,7 @@
 #   - Runs as unprivileged OS user `hanzo` jailed in /home/hanzo (0 Linux capabilities,
 #     NoNewPrivileges, ProtectHome=tmpfs, ProtectSystem=strict, ProtectProc=invisible,
 #     RestrictNamespaces=true, seccomp @system-service, DevicePolicy=closed)
-#   - Zero /var/lib/rancher or /etc/rancher paths (migrated to /var/lib/hanzo & /etc/hanzo)
+#   - New storage uses /var/lib/hanzo and /etc/hanzo. Existing trees are preserved.
 #   - Human home /home/$HUMAN locked to 0700; zero /home/$HUMAN symlinks in /usr/local/bin
 #   - Zero sudoers access ever needed or granted to `hanzo`
 set -euo pipefail
@@ -22,6 +22,19 @@ HUMAN="${SUDO_USER:-z}"
 HUMAN_HOME="$(getent passwd "$HUMAN" | cut -d: -f6)"
 HUMAN_UID="$(id -u "$HUMAN")"
 HOST="$(hostname -s)"
+
+# Refuse before touching binaries or services. A second run after a partial
+# copy cannot determine which store is authoritative. PV ownership belongs
+# to the workload inside the VM and must survive any host migration.
+for path in /var/lib/rancher/k3s /var/lib/hanzo/storage /etc/rancher/k3s /etc/hanzo/k3s \
+  "$HUMAN_HOME/local-prod" "$HUMAN_HOME/.luxd-fleet" "$HUMAN_HOME/hanzo-s3" \
+  /home/hanzo/local-prod /home/hanzo/.luxd-fleet /home/hanzo/.hanzo \
+  /mnt/nvme0/hanzo-s3 /data/hanzo-s3 /var/lib/hanzo-chains; do
+  if [[ -e "$path" || -L "$path" ]]; then
+    printf 'Refusing provisioning on a stateful node (%s). Existing data and services left untouched.\n' "$path" >&2
+    exit 1
+  fi
+done
 
 echo "=== Hanzo Zero-Privilege Linux Lockdown ($HOST, human=$HUMAN) ==="
 
@@ -88,27 +101,14 @@ for u in \
     systemctl --user disable --now "$u" 2>/dev/null || true
 done
 
-echo "=== 6. Migrate legacy /var/lib/rancher & /etc/rancher paths to /var/lib/hanzo & /etc/hanzo ==="
+echo "=== 6. Prepare empty Hanzo storage ==="
 install -d -m 0750 -o hanzo -g hanzo /var/lib/hanzo
-if [[ -d /var/lib/rancher/k3s/storage && ! -d /var/lib/hanzo/storage ]]; then
-  mv /var/lib/rancher/k3s/storage /var/lib/hanzo/storage
-fi
 install -d -m 0750 -o hanzo -g hanzo /var/lib/hanzo/storage
-rm -rf /var/lib/rancher 2>/dev/null || true
 
-if [[ -d /etc/rancher/k3s && ! -d /etc/hanzo/k3s ]]; then
-  install -d -m 0750 -o root -g hanzo /etc/hanzo
-  mv /etc/rancher/k3s /etc/hanzo/k3s
-  chown -R root:hanzo /etc/hanzo/k3s
+echo "=== 7. Copy initial Hanzo files into /home/hanzo & lock /home/$HUMAN to 0700 ==="
+if [[ -d "$HUMAN_HOME/.hanzo" ]]; then
+  rsync -a --sparse --chown=hanzo:hanzo "$HUMAN_HOME/.hanzo/" /home/hanzo/.hanzo/
 fi
-rm -rf /etc/rancher 2>/dev/null || true
-
-echo "=== 7. Migrate hanzod & VM state into /home/hanzo & lock /home/$HUMAN to 0700 ==="
-for rel in local-prod .hanzo .luxd-fleet hanzo-s3; do
-  if [[ -d "$HUMAN_HOME/$rel" ]]; then
-    rsync -a --sparse "$HUMAN_HOME/$rel/" "/home/hanzo/$rel/"
-  fi
-done
 # Update guest boot scripts copied into /home/hanzo to reference /home/hanzo and /var/lib/hanzo/storage
 for gscript in /home/hanzo/.hanzo/stage3/boot-k3s-node.sh /home/hanzo/.hanzo/vm-k3s/join-dgx-vm.sh; do
   if [[ -f "$gscript" ]]; then
@@ -118,7 +118,6 @@ for gscript in /home/hanzo/.hanzo/stage3/boot-k3s-node.sh /home/hanzo/.hanzo/vm-
       "$gscript"
   fi
 done
-chown -R hanzo:hanzo /home/hanzo
 chmod 0750 /home/hanzo
 chmod 0700 "$HUMAN_HOME"
 
@@ -126,9 +125,6 @@ if [[ -d /data/models ]]; then
   chown "$HUMAN":hanzo /data/models
   chmod 0775 /data/models
 fi
-for d in /var/lib/hanzo /var/lib/hanzo-chains /mnt/nvme0/hanzo-s3 /data/hanzo-s3 /data/archive/s3-backups; do
-  [[ -d "$d" ]] && chown -R hanzo:hanzo "$d" || true
-done
 
 echo "=== 8. Install zero-capability /etc/systemd/system/hanzo.service + rewritten drop-ins ==="
 cat >/etc/systemd/system/hanzo.service <<'EOF'
