@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 
 /// The one Linux systemd unit name.
 pub const LINUX_UNIT_NAME: &str = "hanzo.service";
+/// Dedicated unprivileged OS account for system-level `hanzod` isolation.
+pub const LINUX_SERVICE_USER: &str = "hanzo";
+/// Jailed home directory for the `hanzo` system account (all other `/home/*` hidden via `ProtectHome=tmpfs`).
+pub const LINUX_SERVICE_HOME: &str = "/home/hanzo";
 /// Canonical independent Linux systemd unit name for the `hanzo-vm` k3s guest.
 #[allow(dead_code)]
 pub const LINUX_VM_UNIT_NAME: &str = "hanzo-vm-k3s.service";
@@ -26,11 +30,19 @@ pub const WINDOWS_TASK_NAME: &str = "HanzoNode";
 ///
 /// Uses `KillMode=process` so restarting `hanzo.service` during rolling upgrades
 /// never sends SIGTERM/SIGKILL to child or sibling `hanzo-vm` / `k3s-node` processes.
+///
+/// When `system == true`, `hanzod` is locked down as the dedicated unprivileged
+/// `hanzo` system user jailed in `/home/hanzo` (`ProtectHome=tmpfs` +
+/// `BindPaths=/home/hanzo` + `ProtectSystem=strict` + `NoNewPrivileges=true` +
+/// `PrivateTmp=true`), so neither `hanzod`, `hanzo-engine`, `hanzo-vm`, nor any
+/// dispatched Science job can ever read or traverse human user home directories.
 pub fn render_linux_systemd_unit(exe: &Path, home: &Path, system: bool) -> String {
     let exe_str = exe.display();
     let home_str = home.display();
     let path_env = if system {
-        "/usr/local/bin:/usr/bin:/bin".to_string()
+        format!(
+            "{LINUX_SERVICE_HOME}/.hanzo/bin:{LINUX_SERVICE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+        )
     } else {
         format!("{home_str}/.hanzo/bin:{home_str}/.local/bin:{home_str}/.cargo/bin:/usr/local/bin:/usr/bin:/bin")
     };
@@ -38,6 +50,31 @@ pub fn render_linux_systemd_unit(exe: &Path, home: &Path, system: bool) -> Strin
         "multi-user.target"
     } else {
         "default.target"
+    };
+    let sandbox_block = if system {
+        format!(
+            "User={LINUX_SERVICE_USER}\n\
+Group={LINUX_SERVICE_USER}\n\
+SupplementaryGroups=kvm render video\n\
+WorkingDirectory={LINUX_SERVICE_HOME}\n\
+Environment=\"HOME={LINUX_SERVICE_HOME}\"\n\
+UMask=0027\n\
+NoNewPrivileges=true\n\
+PrivateTmp=true\n\
+ProtectSystem=strict\n\
+ProtectHome=tmpfs\n\
+BindPaths={LINUX_SERVICE_HOME}\n\
+InaccessiblePaths=/root\n\
+ReadWritePaths={LINUX_SERVICE_HOME} -/data/models -/var/lib/hanzo-chains -/var/lib/rancher/k3s/storage -/mnt/nvme0/hanzo-s3\n\
+ProtectKernelTunables=true\n\
+ProtectKernelModules=true\n\
+ProtectControlGroups=true\n\
+LockPersonality=true\n\
+RestrictRealtime=true\n\
+RestrictSUIDSGID=true\n"
+        )
+    } else {
+        String::new()
     };
     format!(
         "[Unit]\n\
@@ -48,6 +85,7 @@ Wants=network-online.target\n\
 [Service]\n\
 Type=simple\n\
 KillMode=process\n\
+{sandbox_block}\
 Environment=\"PATH={path_env}\"\n\
 ExecStart={exe_str}\n\
 Restart=always\n\
@@ -363,7 +401,71 @@ pub fn run_uninstall(args: &[String]) -> i32 {
 }
 
 #[cfg(target_os = "linux")]
+fn ensure_linux_service_user() -> Result<(), String> {
+    let exists = std::process::Command::new("id")
+        .arg("-u")
+        .arg(LINUX_SERVICE_USER)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !exists {
+        let st = std::process::Command::new("useradd")
+            .args([
+                "--system",
+                "--home-dir",
+                LINUX_SERVICE_HOME,
+                "--create-home",
+                "--shell",
+                "/usr/sbin/nologin",
+                LINUX_SERVICE_USER,
+            ])
+            .status()
+            .map_err(|e| format!("useradd {LINUX_SERVICE_USER}: {e}"))?;
+        if !st.success() {
+            return Err(format!("useradd {LINUX_SERVICE_USER} exited with {st}"));
+        }
+    }
+    for grp in ["kvm", "render", "video"] {
+        let has_grp = std::process::Command::new("getent")
+            .args(["group", grp])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if has_grp {
+            let _ = std::process::Command::new("usermod")
+                .args(["-aG", grp, LINUX_SERVICE_USER])
+                .status();
+        }
+    }
+    let jail = Path::new(LINUX_SERVICE_HOME);
+    std::fs::create_dir_all(jail).map_err(|e| format!("mkdir {}: {e}", jail.display()))?;
+    let _ = std::process::Command::new("chown")
+        .args([
+            &format!("{LINUX_SERVICE_USER}:{LINUX_SERVICE_USER}"),
+            LINUX_SERVICE_HOME,
+        ])
+        .status();
+    let _ = std::process::Command::new("chmod")
+        .args(["0750", LINUX_SERVICE_HOME])
+        .status();
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, String> {
+    if system {
+        let exe_s = exe.display().to_string();
+        if exe_s.starts_with("/home/") && !exe_s.starts_with(&format!("{LINUX_SERVICE_HOME}/")) {
+            return Err(format!(
+                "refusing system install for binary inside human home directory ({exe_s}); copy hanzod to /usr/local/bin/hanzod or {LINUX_SERVICE_HOME}/.local/bin/hanzod first"
+            ));
+        }
+        ensure_linux_service_user()?;
+    }
     let unit_dir = if system {
         PathBuf::from("/etc/systemd/system")
     } else {
@@ -564,6 +666,32 @@ mod tests {
         assert!(u.contains("KillMode=process"));
         assert!(u.contains("WantedBy=multi-user.target"));
         assert!(u.contains("ExecStart=/usr/local/bin/hanzod"));
+        assert!(u.contains("User=hanzo"));
+        assert!(u.contains("Group=hanzo"));
+        assert!(u.contains("SupplementaryGroups=kvm render video"));
+        assert!(u.contains("WorkingDirectory=/home/hanzo"));
+        assert!(u.contains("Environment=\"HOME=/home/hanzo\""));
+        assert!(u.contains("ProtectHome=tmpfs"));
+        assert!(u.contains("BindPaths=/home/hanzo"));
+        assert!(u.contains("InaccessiblePaths=/root"));
+        assert!(u.contains("ProtectSystem=strict"));
+        assert!(u.contains("NoNewPrivileges=true"));
+        assert!(u.contains("PrivateTmp=true"));
+        assert!(u.contains("ProtectKernelTunables=true"));
+        assert!(u.contains("ProtectKernelModules=true"));
+        assert!(u.contains("ProtectControlGroups=true"));
+        assert!(u.contains("LockPersonality=true"));
+        assert!(u.contains("RestrictRealtime=true"));
+        assert!(u.contains("RestrictSUIDSGID=true"));
+        assert!(u.contains("UMask=0027"));
+        assert!(
+            !u.contains("HOME=/root"),
+            "system unit must never run with HOME=/root"
+        );
+        assert!(
+            !u.contains("/home/z"),
+            "system unit must never reference a human user home"
+        );
     }
 
     #[test]
