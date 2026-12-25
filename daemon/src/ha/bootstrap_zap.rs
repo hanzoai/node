@@ -1,7 +1,8 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Private K3s bootstrap transport. The socket owner is the trust boundary.
+//! Private K3s bootstrap transport. Cross-VM connections require a dedicated
+//! mutual TLS identity in addition to the hypervisor's host socket ownership.
 //! These operations use the same flat MVCC keys and consensus as the API server.
 //! They are deliberately unavailable on the network-facing Keeper endpoint.
 
@@ -18,11 +19,60 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
+use tokio_rustls::TlsAcceptor;
+
+fn tls_acceptor(dir: &std::path::Path) -> io::Result<TlsAcceptor> {
+    use rustls::crypto::{aws_lc_rs, CryptoProvider};
+    use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    // The client CA is dedicated to K3s bootstrap. Do not inherit the
+    // datastore or system trust roots, or accept a shared writable key.
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let folder = fs::symlink_metadata(dir)?;
+    if !dir.is_absolute() || !folder.is_dir() || folder.uid() != uid || folder.mode() & 0o077 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    for name in ["ca.crt", "tls.crt", "tls.key"] {
+        let metadata = fs::symlink_metadata(dir.join(name))?;
+        let forbidden = if name == "tls.key" { 0o077 } else { 0o022 };
+        if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & forbidden != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    let certs = |name: &str| -> io::Result<Vec<_>> {
+        CertificateDer::pem_file_iter(dir.join(name))
+            .map_err(io::Error::other)?
+            .collect::<Result<_, _>>()
+            .map_err(io::Error::other)
+    };
+    let provider = Arc::new(CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
+    });
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in certs("ca.crt")? {
+        roots.add(cert).map_err(io::Error::other)?;
+    }
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .map_err(io::Error::other)?;
+    let key = PrivateKeyDer::from_pem_file(dir.join("tls.key")).map_err(io::Error::other)?;
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs("tls.crt")?, key)
+        .map_err(io::Error::other)?;
+    Ok(TlsAcceptor::from(Arc::new(cfg)))
+}
 
 const MAX_FRAME: usize = 16 << 20;
 const REQUEST: u16 = 0x46;
@@ -58,7 +108,17 @@ impl Server {
         path: PathBuf,
         id: String,
         backend: Arc<dyn StorageBackend>,
+        tls_dir: Option<&std::path::Path>,
     ) -> io::Result<Self> {
+        let tls = tls_dir.map(tls_acceptor).transpose()?;
+        // Cloud Hypervisor forwards CID 2 port P to <vsock socket>_P.
+        // Unix peer credentials then identify the VMM, not the guest process.
+        if tls.is_none() && path.extension().is_none_or(|ext| ext != "sock") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "only private .sock endpoints may omit bootstrap mTLS",
+            ));
+        }
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let dir = fs::symlink_metadata(parent)?;
         // SAFETY: geteuid takes no arguments and cannot fail.
@@ -95,7 +155,15 @@ impl Server {
                         if !socket.peer_cred().is_ok_and(|cred| cred.uid() == owner) { continue; }
                         let db = Arc::clone(&backend);
                         let hello = encode_zap_node_id_handshake(&id);
-                        clients.spawn(async move { serve(socket, db, hello).await });
+                        let tls = tls.clone();
+                        clients.spawn(async move {
+                            if let Some(acceptor) = tls {
+                                let stream = timeout(IO_TIMEOUT, acceptor.accept(socket)).await??;
+                                serve(stream, db, hello).await
+                            } else {
+                                serve(socket, db, hello).await
+                            }
+                        });
                     }
                 }
             }
@@ -104,7 +172,7 @@ impl Server {
     }
 }
 
-async fn read(socket: &mut UnixStream, max: usize) -> io::Result<Vec<u8>> {
+async fn read(socket: &mut (impl AsyncRead + Unpin), max: usize) -> io::Result<Vec<u8>> {
     let len = socket.read_u32_le().await? as usize;
     if len == 0 || len > max {
         return Err(io::ErrorKind::InvalidData.into());
@@ -114,13 +182,13 @@ async fn read(socket: &mut UnixStream, max: usize) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-async fn write(socket: &mut UnixStream, data: &[u8]) -> io::Result<()> {
+async fn write(socket: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> io::Result<()> {
     socket.write_u32_le(data.len() as u32).await?;
     socket.write_all(data).await
 }
 
 async fn serve(
-    mut socket: UnixStream,
+    mut socket: impl AsyncRead + AsyncWrite + Unpin,
     db: Arc<dyn StorageBackend>,
     hello: Vec<u8>,
 ) -> io::Result<()> {
@@ -294,17 +362,36 @@ mod tests {
         let db = open(dir.path()).await;
         let socket = dir.path().join("boot.sock");
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(Server::bind(socket.clone(), "test".into(), db.clone())
-            .await
-            .is_err());
+        assert!(
+            Server::bind(socket.clone(), "test".into(), db.clone(), None)
+                .await
+                .is_err()
+        );
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let server = Server::bind(socket.clone(), "test".into(), db.clone())
+        let forwarded = dir.path().join("vsock.sock_3692");
+        assert!(
+            Server::bind(forwarded.clone(), "test".into(), db.clone(), None)
+                .await
+                .is_err()
+        );
+        assert!(Server::bind(
+            forwarded.clone(),
+            "test".into(),
+            db.clone(),
+            Some(dir.path())
+        )
+        .await
+        .is_err());
+        assert!(!forwarded.exists());
+        let server = Server::bind(socket.clone(), "test".into(), db.clone(), None)
             .await
             .unwrap();
         assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o777, 0o600);
-        assert!(Server::bind(socket.clone(), "test".into(), db.clone())
-            .await
-            .is_err());
+        assert!(
+            Server::bind(socket.clone(), "test".into(), db.clone(), None)
+                .await
+                .is_err()
+        );
         for key in [
             "/registry/pods",
             "/bootstrap/",
@@ -328,16 +415,56 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires a K3S_SOURCE checkout containing the native bootstrap client"]
     async fn k3s_go_interop() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let db = open(dir.path()).await;
         let path = dir.path().join("boot.sock");
-        let _server = Server::bind(path.clone(), "bootstrap-test".into(), db.clone())
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let signer = KeyPair::generate().unwrap();
+        let ca = params.self_signed(&signer).unwrap();
+        let issue = |name: &str| {
+            let path = dir.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let key = KeyPair::generate().unwrap();
+            let cert = CertificateParams::new(vec![name.to_owned()])
+                .unwrap()
+                .signed_by(&key, &ca, &signer)
+                .unwrap();
+            for (file, data) in [
+                ("ca.crt", ca.pem()),
+                ("tls.crt", cert.pem()),
+                ("tls.key", key.serialize_pem()),
+            ] {
+                fs::write(path.join(file), data).unwrap();
+                fs::set_permissions(path.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            path
+        };
+        let server = issue("k3s-bootstrap.hanzo.internal");
+        let client = issue("k3s-client.hanzo.internal");
+        let _server = Server::bind(
+            path.clone(),
+            "bootstrap-test".into(),
+            db.clone(),
+            Some(&server),
+        )
+        .await
+        .unwrap();
+        let mut plain = UnixStream::connect(&path).await.unwrap();
+        write(&mut plain, &encode_zap_node_id_handshake("k3s-bootstrap"))
             .await
             .unwrap();
+        assert!(timeout(Duration::from_secs(3), read(&mut plain, 256))
+            .await
+            .unwrap()
+            .is_err());
         let status = tokio::process::Command::new("go")
             .current_dir(std::env::var("K3S_SOURCE").unwrap())
             .env("K3S_BOOTSTRAP_ZAP_TEST_SOCKET", path)
+            .env("K3S_BOOTSTRAP_ZAP_TLS_DIR", client)
             .args([
                 "test",
                 "-count=1",

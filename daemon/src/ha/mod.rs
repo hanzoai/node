@@ -76,6 +76,7 @@ pub struct HaConfig {
     pub backend: BackendKind,
     pub adapter: String,
     pub bootstrap_zap_socket: Option<String>,
+    pub bootstrap_zap_tls_dir: Option<String>,
     pub node_id: String,
     pub listen_addr: String,
     pub metrics_addr: String,
@@ -646,7 +647,19 @@ impl HaConfig {
             &["HANZO_HA_BOOTSTRAP_ZAP_SOCKET"],
             "bootstrap_zap_socket",
         );
+        let bootstrap_zap_tls_dir = str_opt(
+            &["HANZO_HA_BOOTSTRAP_ZAP_TLS_DIR"],
+            "bootstrap_zap_tls_dir",
+        );
+        if let Some(dir) = &bootstrap_zap_tls_dir {
+            if !std::path::Path::new(dir).is_absolute() || bootstrap_zap_socket.is_none() {
+                keeper_config_errors.push("bootstrap mTLS requires an absolute TLS directory and a socket".into());
+            }
+        }
         if let Some(path) = &bootstrap_zap_socket {
+            if !path.ends_with(".sock") && bootstrap_zap_tls_dir.is_none() {
+                keeper_config_errors.push("bootstrap VSOCK requires dedicated mTLS credentials".into());
+            }
             if !cfg!(unix) || !std::path::Path::new(path).is_absolute() {
                 keeper_config_errors.push("bootstrap ZAP requires an absolute Unix socket path".into());
             }
@@ -689,6 +702,7 @@ impl HaConfig {
             backend,
             adapter,
             bootstrap_zap_socket,
+            bootstrap_zap_tls_dir,
             node_id,
             listen_addr,
             metrics_addr,
@@ -1028,6 +1042,8 @@ impl Ha {
         let zap_only = self.cfg.adapter == "zap-only";
         #[cfg(unix)]
         let bootstrap = self.cfg.bootstrap_zap_socket.clone().map(|p| (p, self.cfg.node_id.clone()));
+        #[cfg(unix)]
+        let bootstrap_tls = self.cfg.bootstrap_zap_tls_dir.clone();
         let metrics_addr = self.cfg.metrics_addr.clone();
         let keeper_listen = self.cfg.keeper_listen.clone();
         let keeper_auth = KeeperAuthConfig {
@@ -1091,7 +1107,8 @@ impl Ha {
                 };
                 #[cfg(unix)]
                 if let Some((path, id)) = bootstrap {
-                    match bootstrap_zap::Server::bind(path.into(), id, Arc::clone(&backend)).await {
+                    let tls = bootstrap_tls.as_deref().map(std::path::Path::new);
+                    match bootstrap_zap::Server::bind(path.into(), id, Arc::clone(&backend), tls).await {
                         Ok(s) => server.bootstrap = Some(s),
                         Err(e) => {
                             server.stop().await;
@@ -2870,6 +2887,7 @@ mod tests {
             backend: BackendKind::Quasar,
             adapter: "kine".into(),
             bootstrap_zap_socket: None,
+            bootstrap_zap_tls_dir: None,
             node_id: "route-node".into(),
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
@@ -4187,6 +4205,7 @@ mod tests {
             backend: BackendKind::Quasar,
             adapter: "kine".into(),
             bootstrap_zap_socket: None,
+            bootstrap_zap_tls_dir: None,
             node_id: "rebind-node".into(),
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
@@ -4408,6 +4427,7 @@ mod tests {
             backend: BackendKind::Quasar,
             adapter: "kine".into(),
             bootstrap_zap_socket: None,
+            bootstrap_zap_tls_dir: None,
             node_id: "sigterm-cancel-node".into(),
             listen_addr: format!("127.0.0.1:{gp}"),
             metrics_addr: format!("127.0.0.1:{mp}"),
