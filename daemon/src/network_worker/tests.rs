@@ -534,9 +534,11 @@ impl MockNetworkCloud {
                             &req.signature,
                         )
                         .expect("receipt ML-DSA-65 signature and rcpt-<sha256[:16]> must verify");
+                        assert_eq!(req.version, POAI_RECEIPT_VERSION);
+                        assert_eq!(req.sig_alg, POAI_SIG_ALG_MLDSA65);
                         if let Some(ref poai) = req.poai_receipt {
-                            poai.verify_v2(Some("mainnet"), 0, 0, None, None)
-                                .expect("unified PoAI v2 ML-DSA-65 receipt must verify");
+                            poai.verify(Some("mainnet"), 0, 0, None, None)
+                                .expect("unified PoAI v1 ML-DSA-65 receipt must verify");
                         }
                         (
                             200,
@@ -680,6 +682,7 @@ async fn full_mock_http_round_trip_register_heartbeat_lease_sign_submit_and_busy
     // 4. Clean status JSON never exposes private key material.
     let st = worker.status_json();
     assert_eq!(st["registered"], true);
+    assert_eq!(st["receipt_version"], POAI_RECEIPT_VERSION);
     assert_eq!(st["sig_alg"], POAI_SIG_ALG_MLDSA65);
     assert_eq!(st["mldsa65_public_key"], kp.public_key_hex());
     assert!(st.get("private_key").is_none());
@@ -735,9 +738,9 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
     let equiv_sha_a = "1111111111111111111111111111111111111111111111111111111111111111";
     let equiv_sha_b = "2222222222222222222222222222222222222222222222222222222222222222";
     let equiv_sig_a = bad_operator_kp
-        .sign_b64(format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{equiv_sha_a}").as_bytes());
+        .sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{equiv_sha_a}").as_bytes());
     let equiv_sig_b = bad_operator_kp
-        .sign_b64(format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{equiv_sha_b}").as_bytes());
+        .sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{equiv_sha_b}").as_bytes());
     let rec_slash = sign_settlement(
         &auth_kp,
         SettlementRecord {
