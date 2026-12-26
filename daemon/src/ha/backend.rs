@@ -67,6 +67,17 @@ pub fn key_in_range(k: &str, key: &str, end: &str) -> bool {
     key.is_empty() || (!end.is_empty() && k >= key && k < end) || k == key
 }
 
+/// The first key after all that begin with `prefix`, which ends in '/'.
+pub fn below(prefix: &str) -> String {
+    debug_assert!(prefix.ends_with('/'));
+    format!("{}0", prefix.strip_suffix('/').unwrap_or(prefix))
+}
+
+/// Whether `key` is one level below `prefix`.
+pub fn is_child(key: &str, prefix: &str) -> bool {
+    key.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EventBatch {
     pub events: Vec<Event>,
@@ -206,6 +217,19 @@ pub trait StorageBackend: Send + Sync {
         revision: i64,
         keys_only: bool,
     ) -> Result<(i64, Vec<KeyValue>), BackendError>;
+    /// The keys one level below `prefix`, which ends in '/'. A store that keeps its keys in order
+    /// steps over what lies below them instead of reading it.
+    async fn children(
+        &self,
+        prefix: &str,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Vec<KeyValue>), BackendError> {
+        let end = below(prefix);
+        let (rev, mut kvs) = self.list(prefix, &end, 0, revision, keys_only).await?;
+        kvs.retain(|kv| is_child(&kv.key, prefix));
+        Ok((rev, kvs))
+    }
     async fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError>;
     async fn create(&self, key: &str, value: Vec<u8>, lease: i64) -> Result<i64, BackendError>;
     async fn update(

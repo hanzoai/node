@@ -22,7 +22,7 @@ use ring::digest::{digest as ring_digest, SHA1_FOR_LEGACY_USE_ONLY, SHA256 as RI
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -357,6 +357,15 @@ fn generate_session_password() -> Result<[u8; SESSION_PASSWORD_LEN], KeeperError
     Err(KeeperError::Backend(BackendError::Internal(
         "CSPRNG produced degenerate zero session password".into(),
     )))
+}
+
+/// What the keys of a znode's children begin with.
+fn children_prefix(path: &str) -> String {
+    let mut prefix = znode_key(path);
+    if !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    prefix
 }
 
 fn znode_key(path: &str) -> String {
@@ -903,6 +912,30 @@ pub struct KeeperAdapter {
     /// behind existing higher-numbered children (e.g. ClickHouse `/log` or
     /// `/block_numbers/<partition>`).
     verified_seq_parents: Mutex<HashSet<String>>,
+    /// What the last pass of the session reaper saw.
+    reaped: tokio::sync::Mutex<Reaped>,
+    /// How often the ephemeral znodes were read.
+    #[cfg(test)]
+    pub(crate) sweeps: std::sync::atomic::AtomicU64,
+}
+
+/// How long an ephemeral znode may outlive a session whose end no pass of the reaper saw.
+const ORPHAN_SWEEP: Duration = Duration::from_secs(60);
+
+/// How long the reaper waits after a pass that could not remove a session.
+const REAP_RETRY: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct Reaped {
+    active: HashSet<i64>,
+    swept: Option<std::time::Instant>,
+    /// Whether that sweep left a session behind.
+    failed: bool,
+}
+
+struct Ephemeral {
+    path: String,
+    revision: i64,
 }
 
 impl KeeperAdapter {
@@ -949,6 +982,9 @@ impl KeeperAdapter {
             barrier_notify: Arc::clone(&barrier_notify),
             watch_task: Mutex::new(None),
             verified_seq_parents: Mutex::new(HashSet::new()),
+            reaped: tokio::sync::Mutex::default(),
+            #[cfg(test)]
+            sweeps: Default::default(),
         });
 
         let mut root_err = None;
@@ -1666,65 +1702,100 @@ impl KeeperAdapter {
     }
 
     /// Reaps any expired sessions and returns `(session_id, deleted_ephemeral_paths)` for each.
+    ///
+    /// Every pass reads the sessions. The znodes are read, once for all sessions of the pass, only
+    /// when a session has ended since the last one, and every [`ORPHAN_SWEEP`] for what no pass saw.
+    /// After a pass that left a session behind the next one waits [`REAP_RETRY`].
     pub async fn reap_expired_sessions_with_paths(
         &self,
     ) -> Result<Vec<(i64, Vec<String>)>, KeeperError> {
+        let mut last = self.reaped.lock().await;
         let now = now_millis();
         let (_, sess_kvs) = self
             .backend
             .list(&format!("{SESSION_PREFIX}/"), &format!("{SESSION_PREFIX}0"), 0, 0, false)
             .await?;
-        let mut active_sessions = HashMap::new();
-        let mut expired_ids = Vec::new();
+        let mut active = HashSet::new();
+        let mut ended = BTreeSet::new();
         for kv in sess_kvs {
             if let Ok(sess) = StoredSession::decode(&kv.value) {
                 if sess.expires_at_ms <= now {
-                    expired_ids.push(sess.session_id);
+                    ended.insert(sess.session_id);
                 } else {
-                    active_sessions.insert(sess.session_id, ());
+                    active.insert(sess.session_id);
                 }
             }
         }
-        let mut out = Vec::new();
-        for sid in &expired_ids {
-            let paths = match self.destroy_session_and_ephemerals_with_paths(*sid).await {
-                Ok((_, paths)) => paths,
-                Err(_) => Vec::new(),
-            };
-            out.push((*sid, paths));
+        let vanished = last.active.iter().any(|sid| !active.contains(sid) && !ended.contains(sid));
+        let wait = if last.failed { REAP_RETRY } else { ORPHAN_SWEEP };
+        let due = last.swept.is_none_or(|at| at.elapsed() >= wait);
+        if !due && (last.failed || (ended.is_empty() && !vanished)) {
+            last.active = active;
+            return Ok(Vec::new());
         }
 
-        // Also sweep any orphaned ephemeral znodes whose session key already expired via TTL.
-        let (_, znode_kvs) = self
+        let mut owned = self.ephemerals().await?;
+        for sid in owned.keys() {
+            // The session may have been opened after the listing above.
+            if !active.contains(sid) && !ended.contains(sid) && self.load_session(*sid).await?.is_none() {
+                ended.insert(*sid);
+            }
+        }
+        let mut out = Vec::with_capacity(ended.len());
+        let mut failed = false;
+        for sid in ended {
+            let found = owned.remove(&sid).unwrap_or_default();
+            match self.destroy_session(sid, Some(found)).await {
+                Ok((_, paths)) => out.push((sid, paths)),
+                Err(_) => {
+                    failed = true;
+                    out.push((sid, Vec::new()));
+                }
+            }
+        }
+        *last = Reaped { active, swept: Some(std::time::Instant::now()), failed };
+        Ok(out)
+    }
+
+    /// The ephemeral znodes by the session that owns them.
+    async fn ephemerals(&self) -> Result<HashMap<i64, Vec<Ephemeral>>, KeeperError> {
+        #[cfg(test)]
+        self.sweeps.fetch_add(1, Ordering::Relaxed);
+        let (_, kvs) = self
             .backend
             .list(&format!("{ZNODE_PREFIX}/"), &format!("{ZNODE_PREFIX}0"), 0, 0, false)
             .await?;
-        let mut orphaned_sids = Vec::new();
-        for kv in znode_kvs {
-            if let Ok(zn) = StoredZNode::decode(&kv.value) {
-                let owner = zn.stat.ephemeral_owner;
-                if owner != 0 && !active_sessions.contains_key(&owner) && !orphaned_sids.contains(&owner) {
-                    if self.load_session(owner).await?.is_none() {
-                        orphaned_sids.push(owner);
-                    }
-                }
-            }
-        }
-        for sid in &orphaned_sids {
-            let paths = match self.destroy_session_and_ephemerals_with_paths(*sid).await {
-                Ok((_, paths)) => paths,
-                Err(_) => Vec::new(),
+        let mut owned: HashMap<i64, Vec<Ephemeral>> = HashMap::new();
+        for kv in kvs {
+            let Some(path) = kv.key.strip_prefix(ZNODE_PREFIX).filter(|path| *path != "/") else {
+                continue;
             };
-            if !expired_ids.contains(sid) {
-                out.push((*sid, paths));
+            let Ok(zn) = StoredZNode::decode(&kv.value) else {
+                continue;
+            };
+            if zn.stat.ephemeral_owner != 0 {
+                owned.entry(zn.stat.ephemeral_owner).or_default().push(Ephemeral {
+                    path: path.to_string(),
+                    revision: kv.mod_revision,
+                });
             }
         }
-        Ok(out)
+        Ok(owned)
     }
 
     async fn destroy_session_and_ephemerals_with_paths(
         &self,
         session_id: i64,
+    ) -> Result<(i64, Vec<String>), KeeperError> {
+        self.destroy_session(session_id, None).await
+    }
+
+    /// Deletes a session and the ephemeral znodes it owns, atomically. `found` are those znodes
+    /// where the caller has them; they are read again when something changed meanwhile.
+    async fn destroy_session(
+        &self,
+        session_id: i64,
+        mut found: Option<Vec<Ephemeral>>,
     ) -> Result<(i64, Vec<String>), KeeperError> {
         const MAX_CAS_RETRIES: u32 = 8;
         for attempt in 0..MAX_CAS_RETRIES {
@@ -1735,37 +1806,17 @@ impl KeeperAdapter {
                     expected_rev: Some(sess_kv.mod_revision),
                 });
             }
-            let (_, znode_kvs) = self
-                .backend
-                .list(
-                    &format!("{ZNODE_PREFIX}/"),
-                    &format!("{ZNODE_PREFIX}0"),
-                    0,
-                    0,
-                    false,
-                )
-                .await?;
+            let owned = match found.take() {
+                Some(owned) => owned,
+                None => self.ephemerals().await?.remove(&session_id).unwrap_or_default(),
+            };
 
             let mut parent_decrements: BTreeMap<String, i32> = BTreeMap::new();
-            let mut ephem_deletes = Vec::new();
-            for kv in znode_kvs {
-                let Some(zpath) = kv.key.strip_prefix(ZNODE_PREFIX) else {
-                    continue;
-                };
-                if zpath == "/" {
-                    continue;
-                }
-                if let Ok(zn) = StoredZNode::decode(&kv.value) {
-                    if zn.stat.ephemeral_owner == session_id {
-                        let zpath_owned = zpath.to_string();
-                        if let Ok((parent, _)) = parent_and_name(&zpath_owned) {
-                            *parent_decrements.entry(parent).or_insert(0) += 1;
-                        }
-                        ephem_deletes.push((zpath_owned, kv.key, kv.mod_revision));
-                    }
+            for node in &owned {
+                if let Ok((parent, _)) = parent_and_name(&node.path) {
+                    *parent_decrements.entry(parent).or_insert(0) += 1;
                 }
             }
-
             for (parent, dec) in parent_decrements {
                 if let Some((mut pnode, pkv)) = self.load_znode(&parent).await? {
                     pnode.stat.num_children = (pnode.stat.num_children - dec).max(0);
@@ -1778,13 +1829,13 @@ impl KeeperAdapter {
                     });
                 }
             }
-            let mut deleted_paths = Vec::with_capacity(ephem_deletes.len());
-            for (zpath, key, mod_rev) in ephem_deletes {
-                deleted_paths.push(zpath);
+            let mut deleted_paths = Vec::with_capacity(owned.len());
+            for node in owned {
                 ops.push(BatchOp::Delete {
-                    key,
-                    expected_rev: Some(mod_rev),
+                    key: format!("{ZNODE_PREFIX}{}", node.path),
+                    expected_rev: Some(node.revision),
                 });
+                deleted_paths.push(node.path);
             }
 
             if ops.is_empty() {
@@ -2234,25 +2285,9 @@ impl KeeperAdapter {
     }
 
     async fn list_direct_children(&self, norm: &str) -> Result<Vec<String>, KeeperError> {
-        let prefix = if norm == "/" {
-            format!("{ZNODE_PREFIX}/")
-        } else {
-            format!("{ZNODE_PREFIX}{norm}/")
-        };
-        let mut end = prefix.clone();
-        let last = end.pop().unwrap();
-        end.push(char::from_u32(last as u32 + 1).unwrap());
-        let (_, kvs) = self.backend.list(&prefix, &end, 0, 0, true).await?;
-        let mut children = Vec::new();
-        for kv in kvs {
-            if let Some(rest) = kv.key.strip_prefix(&prefix) {
-                if !rest.is_empty() && !rest.contains('/') {
-                    children.push(rest.to_string());
-                }
-            }
-        }
-        children.sort();
-        Ok(children)
+        let prefix = children_prefix(norm);
+        let (_, kvs) = self.backend.children(&prefix, 0, true).await?;
+        Ok(kvs.iter().map(|kv| kv.key[prefix.len()..].to_string()).collect())
     }
 
     /// Lists direct children with ClickHouse Keeper filtering (`0` = all, `1` = persistent,
@@ -2278,28 +2313,13 @@ impl KeeperAdapter {
         };
         self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
 
-        let prefix = if norm == "/" {
-            format!("{ZNODE_PREFIX}/")
-        } else {
-            format!("{ZNODE_PREFIX}{norm}/")
-        };
-        let mut end = prefix.clone();
-        let last = end.pop().unwrap();
-        end.push(char::from_u32(last as u32 + 1).unwrap());
+        let prefix = children_prefix(&norm);
         let need_values = list_filter != 0 || with_stat || with_data;
-        let (_, kvs) = self
-            .backend
-            .list(&prefix, &end, 0, 0, !need_values)
-            .await?;
+        let (_, kvs) = self.backend.children(&prefix, 0, !need_values).await?;
 
         let mut rows: Vec<(String, Option<ZNodeStat>, Option<Vec<u8>>)> = Vec::new();
         for kv in kvs {
-            let Some(rest) = kv.key.strip_prefix(&prefix) else {
-                continue;
-            };
-            if rest.is_empty() || rest.contains('/') {
-                continue;
-            }
+            let rest = &kv.key[prefix.len()..];
             if !need_values {
                 rows.push((rest.to_string(), None, None));
                 continue;
@@ -2328,7 +2348,6 @@ impl KeeperAdapter {
                 if with_data { Some(zn.data) } else { None },
             ));
         }
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut names = Vec::with_capacity(rows.len());
         let mut stats = if with_stat {
@@ -2562,11 +2581,8 @@ impl KeeperAdapter {
                     }
                 }
             }
-            let kv_prefix = format!("{ZNODE_PREFIX}{prefix}");
-            let mut kv_end = kv_prefix.clone();
-            let last = kv_end.pop().unwrap();
-            kv_end.push(char::from_u32(last as u32 + 1).unwrap());
-            let (_, kvs) = adapter.backend.list(&kv_prefix, &kv_end, 0, 0, true).await?;
+            let kv_prefix = children_prefix(path);
+            let (_, kvs) = adapter.backend.children(&kv_prefix, 0, true).await?;
             for kv in kvs {
                 let zpath = kv.key.strip_prefix(ZNODE_PREFIX).unwrap_or("");
                 if overlay
@@ -3362,12 +3378,15 @@ impl KeeperAdapter {
 }
 
 #[cfg(test)]
+mod reaper_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ha::cluster::{QuasarBackend, QuasarConfig};
     use tempfile::TempDir;
 
-    async fn open_test_adapter() -> (TempDir, Arc<dyn StorageBackend>, Arc<KeeperAdapter>) {
+    pub(super) async fn open_test_adapter() -> (TempDir, Arc<dyn StorageBackend>, Arc<KeeperAdapter>) {
         let dir = TempDir::new().unwrap();
         let cfg = QuasarConfig {
             data_dir: dir.path().to_path_buf(),

@@ -2874,6 +2874,12 @@ impl QuasarBackend {
         Err(BackendError::NoLeader)
     }
 
+    /// The keys this member's child listings have looked at.
+    #[cfg(test)]
+    pub(crate) fn steps(&self) -> u64 {
+        self.store.steps.load(Ordering::Relaxed)
+    }
+
     async fn ensure_revision(&self, min_rev: i64) -> Result<(), BackendError> {
         if !self.cfg.is_clustered() || min_rev <= 0 || self.store.current_revision() >= min_rev {
             return Ok(());
@@ -4427,6 +4433,24 @@ impl StorageBackend for Arc<QuasarBackend> {
         tokio::task::spawn_blocking(move || store.list(&key, &end, limit, revision, keys_only))
             .await
             .map_err(|e| BackendError::Internal(format!("quasar list join: {e}")))?
+    }
+
+    async fn children(
+        &self,
+        prefix: &str,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Vec<KeyValue>), BackendError> {
+        if revision == 0 {
+            self.ensure_linearizable_read().await?;
+        } else {
+            self.ensure_revision(revision).await?;
+        }
+        let store = Arc::clone(&self.store);
+        let prefix = prefix.to_string();
+        tokio::task::spawn_blocking(move || store.children(&prefix, revision, keys_only))
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar children join: {e}")))?
     }
 
     async fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
