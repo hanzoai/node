@@ -4574,13 +4574,8 @@ impl StorageBackend for Arc<QuasarBackend> {
                                 }
                             }
                         }
-                        Err((_, crev, BackendError::Compacted { .. })) => {
-                            polled_rev = if crev > 0 {
-                                crev - 1
-                            } else {
-                                store.current_revision()
-                            };
-                        }
+                        // Compaction overtook this watcher: changes it has not seen
+                        // are gone. The end of the stream makes it list again.
                         Err(_) => return,
                     }
                 }

@@ -87,6 +87,14 @@ impl Entry {
         }
     }
 
+    /// The record of a key's oldest kept version: nothing precedes it.
+    fn to_floor_record(&self) -> WalRecord {
+        WalRecord {
+            created: !self.deleted,
+            ..self.to_wal_record()
+        }
+    }
+
     pub fn to_wal_record_with(&self, wal: &ZapdbWal) -> WalRecord {
         WalRecord {
             rec_type: MSG_LOG_ENTRY,
@@ -1283,7 +1291,13 @@ impl MvccStore {
                 e.to_wal_record()
             }
         };
-        let floor_entries = floor_arcs.iter().map(to_rec).collect();
+        let floor_entries = floor_arcs
+            .iter()
+            .map(|e| WalRecord {
+                created: !e.deleted,
+                ..to_rec(e)
+            })
+            .collect();
         let log_entries = log_arcs.iter().map(to_rec).collect();
         SnapshotData {
             term,
@@ -1737,6 +1751,16 @@ impl MvccStore {
                 .filter(|e| key_in_range(&e.key, key, end))
                 .map(|e| (Arc::clone(e), e.prev.as_ref().and_then(|w| w.upgrade())))
                 .collect();
+            if pairs.iter().any(|(e, prev)| !e.created && prev.is_none()) {
+                return Err((
+                    EventBatch {
+                        events: Vec::new(),
+                        current_rev: cur_rev,
+                    },
+                    compact_rev,
+                    BackendError::Compacted { compact_rev },
+                ));
+            }
             // Advance through all scanned revisions, even for an empty match.
             let through = inner.log.get(idx..).and_then(|log| log.last());
             (through.map_or(cur_rev, |e| e.revision), compact_rev, pairs)
@@ -1973,7 +1997,9 @@ fn apply_compact_into(
             to_remove.push(k.clone());
             removed_floor_keys.push(k.clone());
         } else if !hist.is_empty() {
-            if start > 0 && hist[0].prev.is_some() {
+            // The entry after the floor points at the floor: replacing the floor
+            // would take the previous value from that entry's watchers.
+            if start > 0 && hist.len() == 1 && hist[0].prev.is_some() {
                 let mut first = (*hist[0]).clone();
                 first.prev = None;
                 first.created = !first.deleted;
@@ -1983,7 +2009,7 @@ fn apply_compact_into(
             if first.revision < revision {
                 if !first.deleted {
                     if !first.value_on_disk && (start > 0 || first.revision >= old_compact_rev) {
-                        promoted_floor.push(first.to_wal_record());
+                        promoted_floor.push(first.to_floor_record());
                     }
                 } else if !k.starts_with(LEDGER_IMMUTABLE_PREFIX) {
                     removed_floor_keys.push(k.clone());
@@ -2173,6 +2199,53 @@ mod fault_tests {
         let (later, _) = store.after_range(6, "/k2", "").unwrap();
         assert!(later.events.is_empty());
         assert_eq!(later.current_rev, 7);
+        store.close().unwrap();
+    }
+
+    /// "/k2" is written at 2, 6, 7 and 9, "/k3" at 8.
+    fn open_with_updates() -> (tempfile::TempDir, Arc<MvccStore>) {
+        let (dir, store) = open_with(5);
+        let mut last = std::collections::HashMap::from([("/k2", 2), ("/k3", 3)]);
+        for (key, value) in [("/k2", b"b"), ("/k2", b"c"), ("/k3", b"x"), ("/k2", b"d")] {
+            let (record, ..) = store.prepare_update(1, key, value.to_vec(), last[key], 0);
+            let record = record.unwrap();
+            last.insert(key, record.revision);
+            store.commit_records(&[record]).unwrap();
+        }
+        (dir, store)
+    }
+
+    #[test]
+    fn an_update_keeps_its_previous_value_when_that_becomes_the_floor() {
+        let (_dir, store) = open_with_updates();
+        let (rec, _, _) = store.prepare_compact(1, 8).unwrap();
+        store.commit_records(&[rec]).unwrap();
+
+        let (batch, _) = store.after_range(8, "/k2", "").unwrap();
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].kv.value, b"d");
+        assert_eq!(batch.events[0].prev_kv.as_ref().expect("previous value").value, b"c");
+
+        // The floor goes to disk and to peers as a created entry.
+        let snap = store.sync_payload(0, true).snapshot.unwrap();
+        assert!(snap.floor_entries.iter().all(|r| r.created));
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn an_update_that_lost_its_previous_value_is_answered_as_compacted() {
+        let (_dir, store) = open_with_updates();
+        let (rec, _, _) = store.prepare_compact(1, 7).unwrap();
+        store.commit_records(&[rec]).unwrap();
+
+        // The entry at 7 is the floor: a watcher that asks for it must list again.
+        assert!(matches!(
+            store.after_range(6, "/k2", ""),
+            Err((_, 7, BackendError::Compacted { compact_rev: 7 }))
+        ));
+        // Later entries, and other keys, are served.
+        assert_eq!(store.after_range(7, "/k2", "").unwrap().0.events.len(), 1);
+        assert_eq!(store.after_range(6, "/k3", "").unwrap().0.events.len(), 1);
         store.close().unwrap();
     }
 
