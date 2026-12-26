@@ -104,6 +104,7 @@ impl KineAdapter {
         listen_addr: &str,
         metrics_addr: &str,
     ) -> Result<KineServerHandle, String> {
+        let mut handle = KineServerHandle::metrics_only(Arc::clone(&self.backend), metrics_addr).await?;
         let ln = bind_reuseaddr(listen_addr)
             .await
             .map_err(|e| format!("kine grpc {e}"))?;
@@ -134,11 +135,22 @@ impl KineAdapter {
                 .await;
         });
 
+        handle.grpc_addr = Some(grpc_addr);
+        handle.shutdown_tx = StdMutex::new(Some(shutdown_tx));
+        handle.grpc_task = Some(grpc_task);
+        Ok(handle)
+    }
+}
+
+impl KineServerHandle {
+    pub(super) async fn metrics_only(
+        backend: Arc<dyn StorageBackend>,
+        metrics_addr: &str,
+    ) -> Result<Self, String> {
         let metrics_task = if !metrics_addr.is_empty() && metrics_addr != "0" {
             let mln = bind_reuseaddr(metrics_addr)
                 .await
                 .map_err(|e| format!("kine metrics {e}"))?;
-            let backend = Arc::clone(&self.backend);
             Some(tokio::spawn(async move {
                 serve_metrics_http(mln, backend).await;
             }))
@@ -147,30 +159,49 @@ impl KineAdapter {
         };
 
         Ok(KineServerHandle {
-            grpc_addr,
-            shutdown_tx: StdMutex::new(Some(shutdown_tx)),
-            grpc_task,
+            grpc_addr: None,
+            shutdown_tx: StdMutex::new(None),
+            grpc_task: None,
             metrics_task,
+            #[cfg(unix)]
+            bootstrap: None,
         })
     }
 }
 
 pub struct KineServerHandle {
-    pub grpc_addr: SocketAddr,
+    pub grpc_addr: Option<SocketAddr>,
     shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
-    grpc_task: JoinHandle<()>,
+    grpc_task: Option<JoinHandle<()>>,
     metrics_task: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    pub(super) bootstrap: Option<super::bootstrap_zap::Server>,
+}
+
+impl Drop for KineServerHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.metrics_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.grpc_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl KineServerHandle {
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
-        if let Some(mt) = self.metrics_task {
+        if let Some(mt) = self.metrics_task.take() {
             mt.abort();
         }
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.grpc_task).await;
+        if let Some(mut task) = self.grpc_task.take() {
+            if tokio::time::timeout(Duration::from_secs(3), &mut task).await.is_err() {
+                task.abort();
+            }
+        }
     }
 }
 
@@ -275,9 +306,9 @@ fn header(rev: i64) -> Option<ResponseHeader> {
     })
 }
 
-fn to_pb_kv(kv: &BackendKv) -> KeyValue {
-    let mut key = kv.key.as_bytes().to_vec();
-    let mut value = kv.value.clone();
+fn to_pb_kv(kv: BackendKv) -> KeyValue {
+    let mut key = kv.key.into_bytes();
+    let mut value = kv.value;
     let mut version = kv.version;
     if key == COMPACT_REV_API {
         key = COMPACT_REV_KEY.to_vec();
@@ -295,18 +326,18 @@ fn to_pb_kv(kv: &BackendKv) -> KeyValue {
     }
 }
 
-fn to_pb_event(ev: &BackendEvent) -> Event {
+fn to_pb_event(ev: BackendEvent) -> Event {
     Event {
         r#type: if ev.delete {
             EVENT_TYPE_DELETE
         } else {
             EVENT_TYPE_PUT
         },
-        kv: Some(to_pb_kv(&ev.kv)),
+        kv: Some(to_pb_kv(ev.kv)),
         prev_kv: if ev.create {
             None
         } else {
-            ev.prev_kv.as_ref().map(to_pb_kv)
+            ev.prev_kv.map(to_pb_kv)
         },
     }
 }
@@ -381,7 +412,7 @@ impl KineAdapter {
                 .await
                 .map_err(|e| e.to_tonic_status())?;
             let (kvs, count) = match kv {
-                Some(k) => (vec![to_pb_kv(&k)], 1),
+                Some(k) => (vec![to_pb_kv(k)], 1),
                 None => (Vec::new(), 0),
             };
             return Ok(RangeResponse {
@@ -436,7 +467,7 @@ impl KineAdapter {
 
         Ok(RangeResponse {
             header: header(current_rev),
-            kvs: kvs.iter().map(to_pb_kv).collect(),
+            kvs: kvs.into_iter().map(to_pb_kv).collect(),
             more,
             count,
         })
@@ -511,7 +542,7 @@ impl KineAdapter {
                 })),
             }]
         } else {
-            let kvs: Vec<KeyValue> = kv.iter().map(to_pb_kv).collect();
+            let kvs: Vec<KeyValue> = kv.into_iter().map(to_pb_kv).collect();
             let count = kvs.len() as i64;
             vec![ResponseOp {
                 response: Some(ResponseOpKind::ResponseRange(RangeResponse {
@@ -542,7 +573,7 @@ impl KineAdapter {
             .await
             .map_err(|e| e.to_tonic_status())?;
         if !ok {
-            let kvs: Vec<KeyValue> = kv.iter().map(to_pb_kv).collect();
+            let kvs: Vec<KeyValue> = kv.into_iter().map(to_pb_kv).collect();
             let count = kvs.len() as i64;
             return Ok(TxnResponse {
                 header: header(rev),
@@ -567,7 +598,7 @@ impl KineAdapter {
                     .await
                     .unwrap_or((rev, Some(deleted_kv)));
                 rev = rev.max(r);
-                fetched.iter().map(to_pb_kv).collect()
+                fetched.into_iter().map(to_pb_kv).collect()
             } else {
                 Vec::new()
             }
@@ -742,7 +773,7 @@ impl KineAdapter {
                     .await
                     .map_err(|e| e.to_tonic_status())?;
                 if r.prev_kv {
-                    prev_kv = Some(to_pb_kv(&existing));
+                    prev_kv = Some(to_pb_kv(existing));
                 }
                 new_rev
             }
@@ -1097,7 +1128,7 @@ impl WatchSession {
         let start_rev = req.start_revision;
         let has_progress = req.progress_notify;
 
-        let mut wr = self.backend.watch(start_rev).await;
+        let mut wr = self.backend.watch_with_range(start_rev, &key, &end).await;
         let ok = self
             .sender
             .send(
@@ -1156,7 +1187,7 @@ impl WatchSession {
                         let rev = batch.current_rev;
                         let events: Vec<Event> = batch
                             .events
-                            .iter()
+                            .into_iter()
                             .filter(|e| e.in_range(&key, &end) && e.kv.mod_revision >= start_rev)
                             .map(to_pb_event)
                             .collect();

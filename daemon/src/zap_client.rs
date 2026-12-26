@@ -1,17 +1,17 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! One binary dispatcher per Cloud endpoint and credential. Worker attachments
+//! One injected binary dispatcher per daemon. Worker attachments
 //! own a promise for their lifetime. Ordinary RPCs use fresh promises so a push
 //! can never consume an unrelated ACK.
 use crate::zap_ws::{
-    decode_event_push_view, encode_subscribe_bin, ws_url_for, ZapTransport, ZapWsStream,
-    METHOD_ZAP_AUTH, METHOD_ZAP_EVENT_PUSH, METHOD_ZAP_SUBSCRIBE, METHOD_ZAP_UNSUBSCRIBE,
+    decode_event_push_view, encode_subscribe_bin, ZapTransport, METHOD_ZAP_AUTH,
+    METHOD_ZAP_EVENT_PUSH, METHOD_ZAP_SUBSCRIBE, METHOD_ZAP_UNSUBSCRIBE,
 };
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Notify};
 
@@ -56,7 +56,6 @@ pub struct ZapClient {
     scope: OnceLock<(String, TokenFn)>,
     identity: Mutex<Option<[u8; 32]>>,
     connect_notify: Arc<Notify>,
-    unsupported: AtomicBool,
     retired: AtomicU64,
     retire_notify: Notify,
     next_promise: AtomicU32,
@@ -114,7 +113,6 @@ impl ZapClient {
                 scope: OnceLock::new(),
                 identity: Mutex::new(None),
                 connect_notify: Arc::new(Notify::new()),
-                unsupported: AtomicBool::new(false),
                 retired: AtomicU64::new(0),
                 retire_notify: Notify::new(),
                 next_promise: AtomicU32::new(1),
@@ -166,7 +164,7 @@ impl ZapClient {
                     _ = async {
                         if let Some(tok) = token_fn() {
                             let connect = async {
-                                let mut zap = ZapTransport::connect_auto(&api, CANONICAL_ZAP_PATH).await?;
+                                let mut zap = ZapTransport::connect_auto(&api).await?;
                                 if public { return Ok(zap); }
                                 let p = c.next_promise();
                                 zap.send_binary(&zaphttp::router_request(METHOD_ZAP_AUTH, p, tok.as_bytes(), &[])).await?;
@@ -179,9 +177,6 @@ impl ZapClient {
                                 Ok(zap)
                             };
                             let result=tokio::time::timeout(TIMEOUT,connect).await;
-                            // Only an explicit unsupported route/method can
-                            // permit the previous binary WS endpoint.
-                            c.unsupported.store(matches!(&result, Ok(Err(e)) if e.kind()==io::ErrorKind::Unsupported), Ordering::Release);
                             if let Ok(Ok(zap)) = result {
                                 *c.identity.lock().unwrap()=Some(token_id(&tok));
                                 backoff=500;
@@ -215,7 +210,7 @@ impl ZapClient {
     pub async fn wait_connected(&self) -> Option<u64> {
         loop {
             let notified = self.connect_notify.notified();
-            if self.stopped.load(Ordering::Acquire) || self.unsupported.load(Ordering::Acquire) {
+            if self.stopped.load(Ordering::Acquire) {
                 return None;
             }
             if self.is_connected() {
@@ -515,77 +510,10 @@ impl ZapClient {
     }
 }
 
-// One connection per endpoint, Tokio runtime and exact IAM credential. Never
-// keep a bearer as a map key or reuse a stream across token rotation.
-#[derive(Hash, Eq, PartialEq)]
-struct Scope {
-    runtime: tokio::runtime::Id,
-    api: String,
-    credential: [u8; 32],
-    legacy: bool,
-}
-
-struct WorkerLink {
-    client: Arc<ZapClient>,
-    driver: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for WorkerLink {
-    fn drop(&mut self) {
-        if let Some(driver) = &self.driver {
-            driver.abort();
-        }
-    }
-}
-
-impl WorkerLink {
-    async fn start(wire: ZapTransport) -> io::Result<Arc<Self>> {
-        let (client, mut out_rx) = ZapClient::new();
-        let c = Arc::clone(&client);
-        let (tx, rx) = oneshot::channel();
-        let driver = tokio::spawn(async move {
-            let _ = c.run_session(wire, &mut out_rx, Some(tx)).await;
-        });
-        let link = Arc::new(Self {
-            client,
-            driver: Some(driver),
-        });
-        rx.await.map_err(|_| closed())?;
-        Ok(link)
-    }
-
-    async fn acquire(api: &str, token: &str, legacy: bool) -> io::Result<Arc<Self>> {
-        type Pool = HashMap<Scope, Weak<WorkerLink>>;
-        static POOL: OnceLock<tokio::sync::Mutex<Pool>> = OnceLock::new();
-        let key = Scope {
-            runtime: tokio::runtime::Handle::current().id(),
-            api: api.trim_end_matches('/').into(),
-            credential: token_id(token),
-            legacy,
-        };
-        let mut pool = POOL.get_or_init(Default::default).lock().await;
-        pool.retain(|_, link| link.strong_count() > 0);
-        if let Some(existing) = pool.get(&key).and_then(Weak::upgrade) {
-            if existing.client.is_connected() {
-                return Ok(existing);
-            }
-        }
-        let wire = if legacy {
-            let url = ws_url_for(api, CANONICAL_ZAP_PATH).map_err(io::Error::other)?;
-            ZapTransport::Ws(ZapWsStream::connect(&url).await?)
-        } else {
-            ZapTransport::connect_auto(api, CANONICAL_ZAP_PATH).await?
-        };
-        let link = Self::start(wire).await?;
-        pool.insert(key, Arc::downgrade(&link));
-        Ok(link)
-    }
-}
-
 /// One of the worker channels on an authenticated shared socket. Worker
 /// managers already own reconnection and must re-check policy on each attach.
 pub(crate) struct WorkerChannel {
-    link: Arc<WorkerLink>,
+    client: Arc<ZapClient>,
     promise: u32,
     incoming: mpsc::Receiver<Vec<u8>>,
     attached: bool,
@@ -600,83 +528,51 @@ impl WorkerChannel {
         method: u32,
         body: &[u8],
     ) -> io::Result<Self> {
-        // The injected daemon client authenticates once. An overridden
-        // worker credential or endpoint must never inherit that authority.
-        let shared = shared.filter(|c| {
-            c.scope.get().is_some_and(|(base, get)| {
+        // Only the daemon's injected, already authenticated client may carry
+        // worker requests. Reject a scope mismatch before sending an attach.
+        let client = shared.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "daemon ZAP client not attached",
+            )
+        })?;
+        if token.is_empty()
+            || !client.scope.get().is_some_and(|(base, get)| {
                 base == api.trim_end_matches('/') && get().as_deref() == Some(token)
             })
-        });
-        let once = |legacy: bool| {
-            let shared = shared.clone();
-            async move {
-                if let Some(client) = shared.filter(|_| !legacy) {
-                    if client.wait_connected().await.is_none() {
-                        return Err(if client.unsupported.load(Ordering::Acquire) {
-                            io::Error::from(io::ErrorKind::Unsupported)
-                        } else {
-                            closed()
-                        });
-                    }
-                    let link = Arc::new(WorkerLink {
-                        client,
-                        driver: None,
-                    });
-                    return Self::on_link(link, token, method, body).await;
-                }
-                let link = WorkerLink::acquire(api, token, legacy).await?;
-                Self::on_link(link, token, method, body).await
-            }
-        };
-        tokio::time::timeout(TIMEOUT, async {
-            match once(false).await {
-                // Only old Cloud deployments which explicitly lack the route
-                // or method may try their original WS /v1/zap worker handler.
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => once(true).await,
-                result => result,
-            }
-        })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ZAP attach timed out"))?
-    }
-
-    async fn on_link(
-        link: Arc<WorkerLink>,
-        token: &str,
-        method: u32,
-        body: &[u8],
-    ) -> io::Result<Self> {
-        let epoch = link.client.connect_epoch();
-        let cap: &[u8] = if link.driver.is_none() {
-            if *link.client.identity.lock().unwrap() != Some(token_id(token)) {
-                // Force a new AUTH after token rotation.
-                link.client.retire(epoch);
-                return Err(closed());
-            }
-            &[]
-        } else {
-            token.as_bytes()
-        };
-        let promise = link.client.next_promise();
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "worker endpoint or credential differs from the daemon ZAP session",
+            ));
+        }
+        let epoch = tokio::time::timeout(TIMEOUT, client.wait_connected())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ZAP connection timed out"))?
+            .ok_or_else(closed)?;
+        if *client.identity.lock().unwrap() != Some(token_id(token)) {
+            // The daemon token rotated after AUTH. Request a fresh session.
+            client.retire(epoch);
+            return Err(closed());
+        }
+        let promise = client.next_promise();
         let (tx, incoming) = mpsc::channel(64);
-        link.client.workers.lock().unwrap().insert(promise, tx);
+        client.workers.lock().unwrap().insert(promise, tx);
         let mut channel = Self {
-            link,
+            client,
             promise,
             incoming,
-            attached: false,
+            // A cancelled or timed-out attach may already be live in Cloud.
+            attached: true,
             epoch,
         };
         let (status, _) = channel
-            .link
             .client
-            .request_at(epoch, promise, method, cap, body, TIMEOUT)
+            .request_at(epoch, promise, method, &[], body, TIMEOUT)
             .await?;
+        channel.attached = status == 200;
         match status {
-            200 => {
-                channel.attached = true;
-                Ok(channel)
-            }
+            200 => Ok(channel),
             501 => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "unsupported worker method",
@@ -690,11 +586,11 @@ impl WorkerChannel {
     pub(crate) async fn receive(&mut self) -> Option<Vec<u8>> {
         let body = self.incoming.recv().await?;
         // Do not start queued work after a terminal authorization error.
-        (self.link.client.retired.load(Ordering::Acquire) < self.epoch).then_some(body)
+        (self.client.retired.load(Ordering::Acquire) < self.epoch).then_some(body)
     }
 
     pub(crate) async fn call(&self, method: u32, body: &[u8]) -> io::Result<Vec<u8>> {
-        let c = &self.link.client;
+        let c = &self.client;
         let (status, reply) = c
             .request_at(self.epoch, c.next_promise(), method, &[], body, TIMEOUT)
             .await?;
@@ -709,17 +605,12 @@ impl WorkerChannel {
 
 impl Drop for WorkerChannel {
     fn drop(&mut self) {
-        self.link
-            .client
-            .workers
-            .lock()
-            .unwrap()
-            .remove(&self.promise);
+        self.client.workers.lock().unwrap().remove(&self.promise);
         // V1 worker attachments last until disconnect. When one worker opts
         // out, terminate the transport so Cloud releases its registration.
         // Remaining workers re-check policy and reattach on a fresh session.
         if self.attached {
-            self.link.client.retire(self.epoch);
+            self.client.retire(self.epoch);
         }
     }
 }
@@ -735,7 +626,7 @@ async fn sleep_jitter(base_ms: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zap_ws::{BinWriter, ZAP_WIRE_V1};
+    use crate::zap_ws::{BinWriter, ZapWsStream, ZAP_WIRE_V1};
     use base64::Engine as _;
     use ring::digest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -872,20 +763,87 @@ mod tests {
         server.await.unwrap();
     }
 
+    const TEST_API: &str = "https://cloud.test";
+    const TEST_TOKEN: &str = "worker-test";
+
+    async fn authenticated_session(wire: tokio::io::DuplexStream) -> Arc<ZapClient> {
+        let (client, mut commands) = ZapClient::new();
+        client
+            .scope
+            .set((TEST_API.into(), Arc::new(|| Some(TEST_TOKEN.into()))))
+            .ok()
+            .unwrap();
+        *client.identity.lock().unwrap() = Some(token_id(TEST_TOKEN));
+        let c = client.clone();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = c
+                .run_session(
+                    ZapTransport::Ws(ZapWsStream::test_wire(wire)),
+                    &mut commands,
+                    Some(tx),
+                )
+                .await;
+        });
+        rx.await.unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn workers_require_matching_injected_client_and_never_downgrade() {
+        let (wire, mut server) = tokio::io::duplex(4096);
+        let shared = authenticated_session(wire).await;
+        for (client, api, token, kind) in [
+            (None, TEST_API, TEST_TOKEN, io::ErrorKind::NotConnected),
+            (
+                Some(shared.clone()),
+                "https://other.test",
+                TEST_TOKEN,
+                io::ErrorKind::PermissionDenied,
+            ),
+            (
+                Some(shared.clone()),
+                TEST_API,
+                "other",
+                io::ErrorKind::PermissionDenied,
+            ),
+        ] {
+            let result = WorkerChannel::attach(client, api, token, 0x200, b"network").await;
+            assert_eq!(result.err().unwrap().kind(), kind);
+        }
+        let (worker, ()) = tokio::join!(
+            WorkerChannel::attach(
+                Some(shared.clone()),
+                TEST_API,
+                TEST_TOKEN,
+                0x200,
+                b"network"
+            ),
+            async {
+                let request = read_ws_bin(&mut server).await;
+                let (method, promise, cap, _) = router_request_parts(&request).unwrap();
+                assert_eq!(method, 0x200);
+                assert!(cap.is_empty());
+                write_ws_bin(&mut server, &router_response(501, promise, &[])).await;
+            }
+        );
+        assert_eq!(worker.err().unwrap().kind(), io::ErrorKind::Unsupported);
+        assert!(shared.is_connected());
+        assert!(shared.workers.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn two_workers_share_writes_even_while_reading_a_partial_frame() {
         tokio::time::timeout(Duration::from_secs(3), async {
             let (wire, mut server) = tokio::io::duplex(4096);
-            let link = WorkerLink::start(ZapTransport::Ws(ZapWsStream::test_wire(wire)))
-                .await
-                .unwrap();
+            let shared = authenticated_session(wire).await;
             let peer = tokio::spawn(async move {
                 // Two real router envelopes, resources scoped to one test token.
                 let mut ids = HashMap::new();
                 for _ in 0..2 {
                     let raw = read_ws_bin(&mut server).await;
                     let (method, p, cap, _) = router_request_parts(&raw).unwrap();
-                    assert_eq!(cap, b"worker-test");
+                    assert!(cap.is_empty());
                     ids.insert(method, p);
                 }
                 assert_ne!(ids[&0x0200], ids[&0x0300]);
@@ -909,14 +867,20 @@ mod tests {
                 // Close immediately after the ACK. The client must still deliver it.
             });
             let (a, b) = tokio::join!(
-                WorkerChannel::on_link(link.clone(), "worker-test", 0x0200, b"net"),
-                WorkerChannel::on_link(link.clone(), "worker-test", 0x0300, b"workflow"),
+                WorkerChannel::attach(Some(shared.clone()), TEST_API, TEST_TOKEN, 0x0200, b"net"),
+                WorkerChannel::attach(
+                    Some(shared.clone()),
+                    TEST_API,
+                    TEST_TOKEN,
+                    0x0300,
+                    b"workflow"
+                ),
             );
             let (mut net, mut workflow) = (a.unwrap(), b.unwrap());
             assert_eq!(net.call(0x0203, b"receipt").await.unwrap(), b"ack");
             assert_eq!(workflow.receive().await.unwrap(), [2, 3, 0, 0, 1]);
             assert_eq!(net.receive().await.unwrap(), [4, 2, 0, 0, 1]);
-            drop((net, workflow, link));
+            drop((net, workflow, shared));
             peer.await.unwrap();
         })
         .await
@@ -928,11 +892,15 @@ mod tests {
         for status in [401, 503] {
             tokio::time::timeout(Duration::from_secs(3), async {
                 let (wire, mut server) = tokio::io::duplex(4096);
-                let link = WorkerLink::start(ZapTransport::Ws(ZapWsStream::test_wire(wire)))
-                    .await
-                    .unwrap();
+                let shared = authenticated_session(wire).await;
                 let (worker, promise) = tokio::join!(
-                    WorkerChannel::on_link(link.clone(), "test-token", 0x0300, b"workflow"),
+                    WorkerChannel::attach(
+                        Some(shared.clone()),
+                        TEST_API,
+                        TEST_TOKEN,
+                        0x0300,
+                        b"workflow"
+                    ),
                     async {
                         let request = read_ws_bin(&mut server).await;
                         let (_, promise, _, _) = router_request_parts(&request).unwrap();
@@ -957,8 +925,8 @@ mod tests {
                 });
                 assert!(ready.is_err());
                 assert!(worker.receive().await.is_none());
-                assert!(!link.client.is_connected());
-                assert!(link.client.workers.lock().unwrap().is_empty());
+                assert!(!shared.is_connected());
+                assert!(shared.workers.lock().unwrap().is_empty());
                 drop(server);
             })
             .await
@@ -1092,10 +1060,8 @@ mod tests {
                             .await;
                     }
                     METHOD_WF_ATTACH => {
-                        let wf_attach_p = promise;
                         write_ws_bin(&mut sock, &router_response(200, promise, &[ZAP_WIRE_V1]))
                             .await;
-                        // Push a workflow wake frame on the shared socket
                         let mut wake = BinWriter::with_capacity(32);
                         wake.u32(METHOD_WF_WAKE_PUSH);
                         wake.u8(ZAP_WIRE_V1);
@@ -1103,26 +1069,18 @@ mod tests {
                         wake.str("hanzo");
                         wake.str("gpu-jobs");
                         wake.str("wf-99");
-                        write_ws_bin(
-                            &mut sock,
-                            &router_response(200, wf_attach_p, &wake.finish()),
-                        )
-                        .await;
+                        write_ws_bin(&mut sock, &router_response(200, promise, &wake.finish()))
+                            .await;
                     }
                     METHOD_NET_ATTACH => {
-                        let net_attach_p = promise;
                         write_ws_bin(&mut sock, &router_response(200, promise, &[ZAP_WIRE_V1]))
                             .await;
-                        // Push a network task frame on the exact same shared socket
                         let mut push = BinWriter::with_capacity(32);
                         push.u32(METHOD_NET_TASK_PUSH);
                         push.u8(ZAP_WIRE_V1);
                         push.str("task-1");
-                        write_ws_bin(
-                            &mut sock,
-                            &router_response(200, net_attach_p, &push.finish()),
-                        )
-                        .await;
+                        write_ws_bin(&mut sock, &router_response(200, promise, &push.finish()))
+                            .await;
                     }
                     METHOD_NET_SUBMIT => {
                         write_ws_bin(&mut sock, &router_response(200, promise, &[ZAP_WIRE_V1, 1]))

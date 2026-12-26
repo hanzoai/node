@@ -857,8 +857,10 @@ impl TasksWorker {
                         }
                         me.state.lock().unwrap().sse_connected = false;
                     }
-                    Err(_) => {
-                        me.state.lock().unwrap().sse_connected = false;
+                    Err(err) => {
+                        let mut state = me.state.lock().unwrap();
+                        state.last_error = Some(err.to_string());
+                        state.sse_connected = false;
                     }
                 }
                 if !me.stopped.load(Ordering::Relaxed) {

@@ -35,14 +35,14 @@ use crate::ha::zap::{
     WRITE_OP_COMPACT, WRITE_OP_CREATE, WRITE_OP_DELETE, WRITE_OP_UPDATE,
 };
 use lux_consensus::vote::SignedVote;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -83,6 +83,9 @@ impl Drop for Queued<'_> {
 }
 
 const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+// Opt-in so older requesters still receive a single ordinary response.
+const SYNC_WANT_ACK: u16 = 0x4000;
+const SYNC_ACCEPTED: u16 = 0x8000;
 const MAX_POOL_IDLE: Duration = Duration::from_secs(20);
 const PEER_POOL_SIZE: usize = 32;
 
@@ -439,8 +442,22 @@ impl ZapTransport {
                 Ok(Ok(Some((f, _)))) => f,
                 _ => return,
             };
-            let mut resp = backend.handle_frame(req.clone()).await;
-            resp.req_id = req.req_id;
+            if req.flags == SYNC_WANT_ACK && matches!(req.msg_type, MSG_SYNC_REQ | MSG_BFT_SYNC_REQ) {
+                // Snapshot construction itself may take longer than an RPC.
+                // Signal receipt before reading the compacted floor from disk.
+                let ack = ZapFrame {
+                    msg_type: req.msg_type,
+                    flags: SYNC_ACCEPTED,
+                    req_id: req.req_id,
+                    payload: Vec::new(),
+                };
+                if !matches!(tokio::time::timeout(self.rpc_timeout, write_frame_async(br.get_mut(), &ack)).await, Ok(Ok(_))) {
+                    return;
+                }
+            }
+            let req_id = req.req_id;
+            let mut resp = backend.handle_frame(req).await;
+            resp.req_id = req_id;
             let write_timeout = if matches!(resp.msg_type, MSG_SYNC_RESP | MSG_BFT_SYNC_RESP) {
                 self.rpc_timeout.max(Duration::from_secs(60))
             } else {
@@ -558,9 +575,10 @@ impl ZapTransport {
             });
         }
         let req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let want_ack = matches!(msg_type, MSG_SYNC_REQ | MSG_BFT_SYNC_REQ) && timeout > self.rpc_timeout;
         let frame = ZapFrame {
             msg_type,
-            flags: 0,
+            flags: if want_ack { SYNC_WANT_ACK } else { 0 },
             req_id,
             payload,
         };
@@ -569,18 +587,26 @@ impl ZapTransport {
         // whatever happens next.
         let mut fate = Fate::NotSent;
         let mut last_err = None;
+        // A snapshot may take a minute to transfer. A silent socket must not
+        // monopolize pull_mu and block writer recovery for that whole minute.
+        let start_budget = match msg_type {
+            MSG_SYNC_REQ | MSG_BFT_SYNC_REQ => timeout.min(self.rpc_timeout),
+            _ => timeout,
+        };
         for attempt in 0..attempts {
             let pooled = if attempt == 0 { self.take_pooled(addr) } else { None };
             let mut pc = match pooled {
                 Some(c) => c,
-                None => match self.dial(addr, timeout).await {
+                None => match self.dial(addr, start_budget).await {
                     Ok(c) => c,
                     Err(err) => return Err(CallFail { fate, err }),
                 },
             };
 
-            let deadline = tokio::time::Instant::now() + timeout;
-            match tokio::time::timeout_at(deadline, write_frame_async(pc.stream.get_mut(), &frame))
+            let started = tokio::time::Instant::now();
+            let deadline = started + timeout;
+            let start_deadline = started + start_budget;
+            match tokio::time::timeout_at(start_deadline, write_frame_async(pc.stream.get_mut(), &frame))
                 .await
             {
                 Ok(Ok(_)) => fate = Fate::Unknown,
@@ -596,7 +622,36 @@ impl ZapTransport {
                     continue;
                 }
             }
-            match tokio::time::timeout_at(deadline, read_frame_async(&mut pc.stream)).await {
+            if start_deadline < deadline {
+                // fill_buf leaves the first frame bytes for the decoder.
+                match tokio::time::timeout_at(start_deadline, pc.stream.fill_buf()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("quasar rpc to {addr} timed out before response"),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            let reply = async {
+                let first = read_frame_async(&mut pc.stream).await?;
+                if want_ack && first.as_ref().is_some_and(|(f, _)| {
+                    f.req_id == req_id && f.flags == SYNC_ACCEPTED
+                        && f.msg_type == msg_type && f.payload.is_empty()
+                }) {
+                    read_frame_async(&mut pc.stream).await
+                } else {
+                    // Earlier servers return the complete response directly.
+                    Ok(first)
+                }
+            };
+            match tokio::time::timeout_at(deadline, reply).await {
                 Ok(Ok(Some((resp, _)))) => {
                     if resp.req_id != req_id {
                         last_err = Some(io::Error::new(
@@ -804,6 +859,8 @@ pub struct QuasarBackend {
     /// halted member does, and `recover` clears it once the disk takes writes.
     stalled: AtomicBool,
     stop_notify: Notify,
+    expiry_waiting: AtomicBool,
+    expiry_writer: Notify,
     bg_tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
 
@@ -922,6 +979,8 @@ impl QuasarBackend {
             halted: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
             stop_notify: Notify::new(),
+            expiry_waiting: AtomicBool::new(false),
+            expiry_writer: Notify::new(),
             bg_tasks: StdMutex::new(Vec::new()),
         });
 
@@ -1749,6 +1808,15 @@ impl QuasarBackend {
                 .catch_up_from(&bp.addr, bp.revision, force_snap)
                 .await;
         }
+        // A follower with overdue leases sleeps until the existing consensus
+        // round reports this replica as a writer with quorum.
+        if self.expiry_waiting.load(Ordering::Acquire) {
+            let (quorum, writer, ..) = self.cluster_role();
+            if quorum && writer == self.cfg.node_id {
+                self.expiry_waiting.store(false, Ordering::Release);
+                self.expiry_writer.notify_one();
+            }
+        }
     }
 
     async fn probe_one(&self, peer: &PeerInfo, payload: Vec<u8>, timeout: Duration) {
@@ -1835,9 +1903,17 @@ impl QuasarBackend {
                     LogCheck::CompactedPast { compact_rev } => {
                         Err(BackendError::Compacted { compact_rev })
                     }
-                    LogCheck::Conflict => Err(BackendError::Internal(
-                        "quasar: a peer's log forks from this node's".into(),
-                    )),
+                    LogCheck::Conflict {
+                        reason,
+                        rev,
+                        local_rev,
+                        compact_rev,
+                        log_len,
+                        local_term,
+                        peer_term,
+                    } => Err(BackendError::Internal(format!(
+                        "quasar: a peer's log forks from this node's ({reason}: rev={rev} local_rev={local_rev} compact_rev={compact_rev} log_len={log_len} local_term={local_term} peer_term={peer_term})"
+                    ))),
                 }
             };
             if let Err(commit_err) = committed {
@@ -3977,88 +4053,100 @@ impl QuasarBackend {
         }
     }
 
-    // ── Background Lease TTL Sweeper ─────────────────────────────────────────
-
-    fn spawn_ttl_sweeper(self: &Arc<Self>) {
+    // The committed log drives this index. Only the elected writer may submit
+    // an expiry, through the same revision-checked quorum path as a client.
+    fn spawn_lease_expiry(self: &Arc<Self>) {
         let this = Arc::clone(self);
         let h = tokio::spawn(async move {
-            let mut leases: HashMap<String, (i64, Instant)> = HashMap::new();
-            let mut last_rev = 0i64;
-            // Seed existing keys with lease > 0.
-            if let Ok((rev, kvs)) = this.store.list("", "", 0, 0, true) {
-                last_rev = rev;
-                let now = Instant::now();
-                for kv in kvs {
-                    if kv.lease > 0 {
-                        leases.insert(
-                            kv.key,
-                            (kv.mod_revision, now + Duration::from_secs(kv.lease as u64)),
-                        );
+            let mut changes = this.store.subscribe_rev();
+            let mut cursor = None;
+            let mut leases: HashMap<String, (i64, Instant, u32)> = HashMap::new();
+            let mut deadlines = BTreeSet::new();
+            let mut refresh = true;
+            while !this.closed.load(Ordering::Acquire) {
+                if refresh {
+                    let (next_cursor, reset, entries) = this.store.lease_changes(cursor);
+                    let replaced = cursor.is_some_and(|c| c.generation != next_cursor.generation);
+                    cursor = Some(next_cursor);
+                    let now = Instant::now();
+                    let mut previous = if reset {
+                        deadlines.clear();
+                        // A replacement can reuse both the key and its revision.
+                        // Preserve existing timers only across ordinary compaction.
+                        if replaced {
+                            leases.clear();
+                        }
+                        std::mem::take(&mut leases)
+                    } else {
+                        HashMap::new()
+                    };
+                    for e in entries {
+                        if let Some((_, at, _)) = leases.remove(&e.key) {
+                            deadlines.remove(&(at, e.key.clone()));
+                        }
+                        if e.deleted || e.lease <= 0 {
+                            continue;
+                        }
+                        // An unrepresentable deadline must never panic the
+                        // expiry task or cause an early delete.
+                        let Some(at) = now.checked_add(Duration::from_secs(e.lease as u64)) else {
+                            continue;
+                        };
+                        let lease = previous.remove(&e.key)
+                            .filter(|(revision, ..)| *revision == e.revision)
+                            .unwrap_or((e.revision, at, 0));
+                        deadlines.insert((lease.1, e.key.clone()));
+                        leases.insert(e.key.clone(), lease);
                     }
+                    refresh = false;
                 }
-            }
 
-            let mut rev_rx = this.store.subscribe_rev();
-            let mut tick = tokio::time::interval(Duration::from_millis(250));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut fail_streaks: HashMap<String, u32> = HashMap::new();
-            loop {
+                let next = deadlines.first().map(|(at, _)| *at);
+                let waiting = this.expiry_waiting.load(Ordering::Acquire);
                 tokio::select! {
                     _ = this.stop_notify.notified() => return,
-                    _ = rev_rx.changed() => {}
-                    _ = tick.tick() => {}
-                }
-                if this.closed.load(Ordering::Acquire) {
-                    return;
-                }
-                // Process any new events to track leases.
-                if let Ok((batch, _)) = this.store.after(last_rev) {
-                    let now = Instant::now();
-                    for ev in batch.events {
-                        if ev.delete || ev.kv.lease <= 0 {
-                            leases.remove(&ev.kv.key);
-                            fail_streaks.remove(&ev.kv.key);
-                        } else {
-                            let deadline = now + Duration::from_secs(ev.kv.lease as u64);
-                            leases
-                                .entry(ev.kv.key)
-                                .and_modify(|(mr, dl)| {
-                                    if *mr != ev.kv.mod_revision {
-                                        *mr = ev.kv.mod_revision;
-                                        *dl = deadline;
-                                    }
-                                })
-                                .or_insert((ev.kv.mod_revision, deadline));
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            return;
                         }
+                        refresh = true;
+                        continue;
                     }
-                    if batch.current_rev > last_rev {
-                        last_rev = batch.current_rev;
-                    }
-                }
-
-                // Expire any keys whose deadline has passed.
-                let now = Instant::now();
-                let expired: Vec<(String, i64)> = leases
-                    .iter()
-                    .filter(|(_, (_, dl))| *dl <= now)
-                    .map(|(k, (mr, _))| (k.clone(), *mr))
-                    .collect();
-                for (key, mod_rev) in expired {
-                    // Only the writer (or standalone node) needs to trigger TTL deletes.
-                    let (has_quorum, writer_id, _, _, _) = this.cluster_role();
-                    if has_quorum && writer_id == this.cfg.node_id {
-                        if this.delete_inner(&key, mod_rev, true).await.is_ok() {
-                            leases.remove(&key);
-                            fail_streaks.remove(&key);
-                        } else {
-                            let streak = fail_streaks.entry(key.clone()).or_insert(0);
-                            *streak = streak.saturating_add(1);
-                            let backoff_secs = (1u64 << (*streak - 1).min(4)).min(15);
-                            if let Some((_, dl)) = leases.get_mut(&key) {
-                                *dl = Instant::now() + Duration::from_secs(backoff_secs);
-                            }
+                    _ = this.expiry_writer.notified() => {}
+                    _ = async {
+                        if let Some(at) = next {
+                            tokio::time::sleep_until(at.into()).await;
                         }
-                    }
+                    }, if next.is_some() && !waiting => {}
+                }
+                let Some((at, key)) = deadlines.first() else { continue };
+                if *at > Instant::now() {
+                    continue;
+                }
+                let (quorum, writer, ..) = this.cluster_role();
+                if !quorum || writer != this.cfg.node_id {
+                    this.expiry_waiting.store(true, Ordering::Release);
+                    continue;
+                }
+                let key = key.clone();
+                deadlines.pop_first();
+                let (revision, _, failures) = leases.remove(&key).unwrap();
+                // Never forward stale expiry work after a leadership change.
+                let failed = if this.cfg.is_clustered() {
+                    let generation = cursor.expect("deadline requires a lease index").generation;
+                    this.grouped(GroupOp::Expire {
+                        key: key.clone(),
+                        revision,
+                        generation,
+                    }).await.is_err()
+                } else {
+                    this.delete_inner(&key, revision, false).await.is_err()
+                };
+                if failed {
+                    let delay = (1u64 << failures.min(4)).min(15);
+                    let at = Instant::now() + Duration::from_secs(delay);
+                    deadlines.insert((at, key.clone()));
+                    leases.insert(key, (revision, at, failures.saturating_add(1)));
                 }
             }
         });
@@ -4110,7 +4198,7 @@ impl StorageBackend for Arc<QuasarBackend> {
             }
         }
 
-        self.spawn_ttl_sweeper();
+        self.spawn_lease_expiry();
         Ok(())
     }
 
@@ -4217,6 +4305,10 @@ impl StorageBackend for Arc<QuasarBackend> {
     }
 
     async fn watch(&self, revision: i64) -> WatchResult {
+        self.watch_with_range(revision, "", "").await
+    }
+
+    async fn watch_with_range(&self, revision: i64, key: &str, end: &str) -> WatchResult {
         if self.cfg.is_clustered() && (revision == 0 || revision > self.store.current_revision()) {
             let _ = self.ensure_linearizable_read().await;
         }
@@ -4234,7 +4326,7 @@ impl StorageBackend for Arc<QuasarBackend> {
                 None,
             )
         } else {
-            match self.store.after(revision - 1) {
+            match self.store.after_range(revision - 1, key, end) {
                 Ok((batch, _)) => {
                     let cur = batch.current_rev;
                     (batch, cur, 0, None)
@@ -4252,6 +4344,7 @@ impl StorageBackend for Arc<QuasarBackend> {
             let store = Arc::clone(&self.store);
             let mut rev_rx = store.subscribe_rev();
             let mut polled_rev = current_rev;
+            let (key, end) = (key.to_owned(), end.to_owned());
             tokio::spawn(async move {
                 loop {
                     if store.current_revision() <= polled_rev {
@@ -4264,7 +4357,7 @@ impl StorageBackend for Arc<QuasarBackend> {
                             _ = tx.closed() => return,
                         }
                     }
-                    match store.after(polled_rev) {
+                    match store.after_range(polled_rev, &key, &end) {
                         Ok((batch, _)) => {
                             if batch.current_rev > polled_rev {
                                 polled_rev = batch.current_rev;

@@ -611,22 +611,18 @@ pub enum ZapTransport {
 }
 
 impl ZapTransport {
-    /// Connects over native QUIC WebTransport first (with a fast 2s connect budget)
-    /// when a `zap.<apex>` endpoint is derivable, then falls back to binary ZAP WS.
-    pub async fn connect_auto(api_base: &str, path: &str) -> io::Result<Self> {
-        if let Some(wt_url) = quic_url_for(api_base, path) {
+    /// Connects over native QUIC WebTransport primary (`/v1/zap`, 2s connect budget)
+    /// when a `zap.<apex>` endpoint is derivable, falling back strictly to the one
+    /// canonical binary ZAP WebSocket endpoint (`/v1/ws`).
+    pub async fn connect_auto(api_base: &str) -> io::Result<Self> {
+        if let Some(wt_url) = quic_url_for(api_base, "/v1/zap") {
             if let Ok(Ok(stream)) =
                 tokio::time::timeout(Duration::from_secs(2), Self::connect_quic(&wt_url)).await
             {
                 return Ok(stream);
             }
         }
-        let ws_path = if path == crate::zap_client::CANONICAL_ZAP_PATH {
-            crate::zap_client::CANONICAL_WS_PATH
-        } else {
-            path
-        };
-        let ws_url = ws_url_for(api_base, ws_path)
+        let ws_url = ws_url_for(api_base, "/v1/ws")
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         Ok(Self::Ws(ZapWsStream::connect(&ws_url).await?))
     }
@@ -1229,10 +1225,9 @@ mod tests {
             assert_eq!(ph[0] & 0x0F, OP_PONG);
         });
 
-        let mut client =
-            ZapTransport::connect_auto(&format!("http://{addr}"), "/v1/network/zap/dev_1")
-                .await
-                .unwrap();
+        let mut client = ZapTransport::connect_auto(&format!("http://{addr}"))
+            .await
+            .unwrap();
         let attach = encode_wf_attach_bin("dev_1", &["gpu:dev_1".into()], true);
         client
             .send_binary(&router_request(METHOD_NET_ATTACH, 1, b"tok", &attach))

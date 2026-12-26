@@ -545,3 +545,25 @@ fn extract_js_u16_prop(src: &str, key: &str) -> Option<u16> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assign_endpoints_uses_zt_overlay_without_svc_cluster_local() {
+        let app = DiscoveredApp {
+            slug: "demo".into(),
+            name: "Demo".into(),
+            project_dir: PathBuf::from("/tmp/demo"),
+            namespace: "hanzo-app-demo".into(),
+            manifest_kind: "package.json".into(),
+            preferred_port: Some(3000),
+            command: vec![],
+        };
+        let (port, endpoints) = app.assign_endpoints(&BTreeSet::new());
+        assert_eq!(port, 3000);
+        assert!(endpoints.iter().any(|e| e == "http://demo.zt:3000"), "{endpoints:?}");
+        assert!(endpoints.iter().all(|e| !e.contains(".svc.cluster.local")), "{endpoints:?}");
+    }
+}
