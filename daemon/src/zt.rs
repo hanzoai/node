@@ -4,9 +4,9 @@
 //! Outbound-only Zero-Trust (`zt`) fabric supervisor for `hanzod`.
 //!
 //! Instead of binding wildcard LAN/WAN ports (`0.0.0.0:3691`, `0.0.0.0:19640`)
-//! or opening ad-hoc direct relays, `hanzod` binds loopback (`127.0.0.1`) only
-//! and lets `zt tunnel host` maintain an outbound-only authenticated mTLS
-//! tunnel to the Hanzo ZT fabric (`https://zt-api.hanzo.ai`).
+//! or opening host firewall ports for consensus peers, `hanzod` binds loopback
+//! (`127.0.0.1`) and lets `zt tunnel` maintain an outbound-only authenticated
+//! mTLS tunnel to Hanzo's cloud-native ZT fabric (`https://api.hanzo.ai/v1/zerotrust`).
 //!
 //! Activation:
 //! - Opt-in via `HANZOD_ZT=1|true|on|yes` or `hanzod.json` `zt.enabled == true`
@@ -14,12 +14,16 @@
 //! - Resolves `zt` binary (`HANZO_ZT_BIN`, `PATH`, `~/.local/bin/zt`, `~/.hanzo/bin/zt`)
 //!   and token command (`HANZOD_ZT_TOKEN_COMMAND`, `HANZO_TOKEN_COMMAND`, or
 //!   executable `~/.hanzo/link/token`).
+//! - Optional `HANZOD_ZT_CONSENSUS_PEERS=evo,dgx,van,isis,ra` expands deterministic
+//!   loopback proxy bindings (`127.0.0.1`) for Quasar HA (`:22380+s`), Quasar ZAP
+//!   (`:29180+s`), 9-chain RPC (`:29630+s`), and 9-chain mesh (`:29640+s*10+k`).
 
 use crate::paths;
 use crate::pins::Pins;
 use crate::proc;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +31,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-pub const DEFAULT_CONTROLLER: &str = "https://zt-api.hanzo.ai";
+pub const DEFAULT_CONTROLLER: &str = "https://api.hanzo.ai/v1/zerotrust";
+pub const DEFAULT_ZT_ORG: &str = "hanzo";
+pub const QUASAR_PEER_PORT_BASE: u16 = 22380;
+pub const QUASAR_ZAP_PORT_BASE: u16 = 29180;
+pub const CHAIN_RPC_PORT_BASE: u16 = 29630;
+pub const CHAIN_MESH_PORT_BASE: u16 = 29640;
+pub const CHAIN_SLOT_COUNT: u16 = 9;
+pub const CHAIN_MESH_STRIDE: u16 = 10;
 const FIRST_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
@@ -38,6 +49,10 @@ struct ZtSection {
     bin: Option<PathBuf>,
     token_command: Option<String>,
     proxies: Option<Vec<String>>,
+    dial_only: Option<bool>,
+    org: Option<String>,
+    node: Option<String>,
+    consensus_peers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +61,8 @@ pub struct ZtConfig {
     pub bin: PathBuf,
     pub token_command: String,
     pub proxies: Vec<String>,
+    pub dial_only: bool,
+    pub consensus_peers: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +74,8 @@ struct ZtRuntimeStatus {
     pid: Option<u32>,
     restarts: u64,
     proxies: Vec<String>,
+    dial_only: bool,
+    consensus_peers: Vec<String>,
     last_error: Option<String>,
 }
 
@@ -72,6 +91,8 @@ fn status_cell() -> &'static Mutex<ZtRuntimeStatus> {
             pid: None,
             restarts: 0,
             proxies: Vec::new(),
+            dial_only: false,
+            consensus_peers: Vec::new(),
             last_error: None,
         })
     })
@@ -93,6 +114,8 @@ pub fn status_json() -> Value {
         "pid": g.pid,
         "restarts": g.restarts,
         "proxies": g.proxies,
+        "dial_only": g.dial_only,
+        "consensus_peers": g.consensus_peers,
         "last_error": g.last_error,
     })
 }
@@ -111,9 +134,9 @@ pub fn host_args(controller: &str, token_command: &str) -> Vec<String> {
 
 /// Build the argv passed to `zt`:
 /// - when `proxies` is empty: `zt tunnel host ...`
-/// - when `proxies` is non-empty: `zt tunnel proxy --bind 127.0.0.1 ... <service:port...>`
-///   which simultaneously hosts bindable services and exposes dialed peer services
-///   strictly on loopback (`127.0.0.1`) so macOS Local Network Privacy is never triggered.
+/// - when `proxies` is non-empty: `zt tunnel proxy --bind 127.0.0.1 [--dial-only] ... <service:port...>`
+///   which exposes dialed peer services strictly on loopback (`127.0.0.1`) so
+///   no host firewall ports are opened and macOS Local Network Privacy is never triggered.
 pub fn tunnel_args(cfg: &ZtConfig) -> Vec<String> {
     if cfg.proxies.is_empty() {
         return host_args(&cfg.controller, &cfg.token_command);
@@ -123,11 +146,16 @@ pub fn tunnel_args(cfg: &ZtConfig) -> Vec<String> {
         "proxy".into(),
         "--bind".into(),
         "127.0.0.1".into(),
+    ];
+    if cfg.dial_only {
+        args.push("--dial-only".into());
+    }
+    args.extend([
         "--controller".into(),
         cfg.controller.clone(),
         "--token-command".into(),
         cfg.token_command.clone(),
-    ];
+    ]);
     args.extend(cfg.proxies.iter().cloned());
     args
 }
@@ -220,6 +248,135 @@ fn resolve_token_command(
     None
 }
 
+/// Parse an ordered committee peer list (e.g. `evo,dgx,van,isis,ra`),
+/// preserving seat index order and deduplicating case-insensitively.
+pub fn parse_consensus_peers(env_peers: Option<&str>, cfg_peers: Option<&[String]>) -> Vec<String> {
+    let mut out = Vec::new();
+    let push = |out: &mut Vec<String>, raw: &str| {
+        let name = raw.trim().to_ascii_lowercase();
+        if !name.is_empty() && !out.iter().any(|x| x == &name) {
+            out.push(name);
+        }
+    };
+    if let Some(raw) = env_peers {
+        for item in raw.split([',', ' ', ';', '\n', '\t']) {
+            push(&mut out, item);
+        }
+    }
+    if out.is_empty() {
+        if let Some(list) = cfg_peers {
+            for item in list {
+                push(&mut out, item);
+            }
+        }
+    }
+    out
+}
+
+/// Expand deterministic ZT loopback proxy specifications (`<service>:<port>`)
+/// for every remote consensus seat in `peers`:
+/// - Quasar HA peer (`:2380`): `quasar-<name>.<org>:(22380 + seat)`
+/// - Quasar Pure-PQ ZAP (`:9182`): `quasar-zap-<name>.<org>:(29180 + seat)`
+/// - 9-chain RPC (`:19630`): `chain-rpc-<name>.<org>:(29630 + seat)`
+/// - 9-chain mesh (`slot 0..9`): `chain-<name>-<slot>.<org>:(29640 + seat*10 + slot)`
+pub fn consensus_proxies(peers: &[String], self_node: Option<&str>, org: &str) -> Vec<String> {
+    let org = org.trim().trim_start_matches('.');
+    let org = if org.is_empty() { DEFAULT_ZT_ORG } else { org };
+    let self_norm = self_node
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    for (idx, name) in peers.iter().enumerate() {
+        let Ok(seat) = u16::try_from(idx) else {
+            break;
+        };
+        if self_norm.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        if let Some(port) = QUASAR_PEER_PORT_BASE.checked_add(seat) {
+            out.push(format!("quasar-{name}.{org}:{port}"));
+        }
+        if let Some(port) = QUASAR_ZAP_PORT_BASE.checked_add(seat) {
+            out.push(format!("quasar-zap-{name}.{org}:{port}"));
+        }
+        if let Some(port) = CHAIN_RPC_PORT_BASE.checked_add(seat) {
+            out.push(format!("chain-rpc-{name}.{org}:{port}"));
+        }
+        if let Some(base) = seat
+            .checked_mul(CHAIN_MESH_STRIDE)
+            .and_then(|off| CHAIN_MESH_PORT_BASE.checked_add(off))
+        {
+            for slot in 0..CHAIN_SLOT_COUNT {
+                if let Some(port) = base.checked_add(slot) {
+                    out.push(format!("chain-{name}-{slot}.{org}:{port}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Deterministic Quasar HA peer dial overrides (`(node_id, 127.0.0.1:<port>)`)
+/// matching [`consensus_proxies`].
+pub fn consensus_quasar_overrides(
+    peers: &[String],
+    self_node: Option<&str>,
+) -> Vec<(String, String)> {
+    let self_norm = self_node
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    for (idx, name) in peers.iter().enumerate() {
+        let Ok(seat) = u16::try_from(idx) else {
+            break;
+        };
+        if self_norm.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        if let Some(port) = QUASAR_PEER_PORT_BASE.checked_add(seat) {
+            out.push((name.clone(), format!("127.0.0.1:{port}")));
+        }
+    }
+    out
+}
+
+/// Read `HANZOD_ZT_CONSENSUS_PEERS` from the current process environment and
+/// return deterministic loopback Quasar HA peer overrides for all remote seats.
+pub fn consensus_quasar_overrides_from_env(self_node: &str) -> Vec<(String, String)> {
+    let env_peers = std::env::var("HANZOD_ZT_CONSENSUS_PEERS").ok();
+    let peers = parse_consensus_peers(env_peers.as_deref(), None);
+    consensus_quasar_overrides(&peers, Some(self_node))
+}
+
+/// Deterministic 9-chain `MultiNode` peer base addresses aligned with
+/// `committee.txt` seat ordering: remote seats map to `127.0.0.1:(29640 + seat*10)`
+/// and `self_node` maps to `local_mesh`.
+pub fn consensus_chain_peer_bases(
+    peers: &[String],
+    self_node: Option<&str>,
+    local_mesh: SocketAddr,
+) -> Vec<SocketAddr> {
+    let self_norm = self_node
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut out = Vec::with_capacity(peers.len());
+    for (idx, name) in peers.iter().enumerate() {
+        let Ok(seat) = u16::try_from(idx) else {
+            break;
+        };
+        if self_norm.as_deref() == Some(name.as_str()) {
+            out.push(local_mesh);
+        } else if let Some(port) = seat
+            .checked_mul(CHAIN_MESH_STRIDE)
+            .and_then(|off| CHAIN_MESH_PORT_BASE.checked_add(off))
+        {
+            out.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
+        }
+    }
+    out
+}
+
 fn parse_proxies(env_proxies: Option<&str>, cfg_proxies: Option<&[String]>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(raw) = env_proxies {
@@ -249,6 +406,14 @@ pub fn resolve_config(root_cfg: &Value) -> Option<ZtConfig> {
     let env_zt_cmd = std::env::var("HANZOD_ZT_TOKEN_COMMAND").ok();
     let env_hanzo_cmd = std::env::var("HANZO_TOKEN_COMMAND").ok();
     let env_proxies = std::env::var("HANZOD_ZT_PROXIES").ok();
+    let env_dial_only = std::env::var("HANZOD_ZT_DIAL_ONLY").ok();
+    let env_consensus_peers = std::env::var("HANZOD_ZT_CONSENSUS_PEERS").ok();
+    let env_org = std::env::var("HANZOD_ZT_ORG").ok();
+    let env_node = std::env::var("HANZOD_ZT_NODE")
+        .ok()
+        .or_else(|| std::env::var("HANZO_HA_NODE_ID").ok())
+        .or_else(|| std::env::var("HANZOD_WORKER_ID").ok())
+        .or_else(|| std::env::var("HOSTNAME").ok());
     let home = dirs::home_dir();
     resolve_config_with(
         root_cfg,
@@ -258,10 +423,15 @@ pub fn resolve_config(root_cfg: &Value) -> Option<ZtConfig> {
         env_zt_cmd.as_deref(),
         env_hanzo_cmd.as_deref(),
         env_proxies.as_deref(),
+        env_dial_only.as_deref(),
+        env_consensus_peers.as_deref(),
+        env_node.as_deref(),
+        env_org.as_deref(),
         home.as_deref(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_config_with(
     root_cfg: &Value,
     env_flag: Option<&str>,
@@ -270,6 +440,10 @@ fn resolve_config_with(
     env_zt_cmd: Option<&str>,
     env_hanzo_cmd: Option<&str>,
     env_proxies: Option<&str>,
+    env_dial_only: Option<&str>,
+    env_consensus_peers: Option<&str>,
+    env_node: Option<&str>,
+    env_org: Option<&str>,
     home: Option<&Path>,
 ) -> Option<ZtConfig> {
     let section: ZtSection = root_cfg
@@ -296,13 +470,33 @@ fn resolve_config_with(
         .unwrap_or(DEFAULT_CONTROLLER)
         .trim_end_matches('/')
         .to_string();
-    let proxies = parse_proxies(env_proxies, section.proxies.as_deref());
+    let dial_only = env_enabled(env_dial_only).or(section.dial_only).unwrap_or(false);
+    let consensus_peers =
+        parse_consensus_peers(env_consensus_peers, section.consensus_peers.as_deref());
+    let self_node = env_node
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| section.node.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    let org = env_org
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| section.org.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(DEFAULT_ZT_ORG);
+
+    let mut proxies = parse_proxies(env_proxies, section.proxies.as_deref());
+    for p in consensus_proxies(&consensus_peers, self_node, org) {
+        if !proxies.iter().any(|x| x == &p) {
+            proxies.push(p);
+        }
+    }
 
     Some(ZtConfig {
         controller,
         bin,
         token_command,
         proxies,
+        dial_only,
+        consensus_peers,
     })
 }
 
@@ -355,7 +549,13 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
     let stopped_bg = Arc::clone(&stopped);
     let wake_bg = Arc::clone(&wake);
 
-    let mode = if cfg.proxies.is_empty() { "host" } else { "proxy+host" };
+    let mode = if cfg.proxies.is_empty() {
+        "host"
+    } else if cfg.dial_only {
+        "dial-only"
+    } else {
+        "proxy+host"
+    };
     set_status(|s| {
         s.status = "starting".into();
         s.mode = mode.into();
@@ -363,6 +563,8 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
         s.bin = cfg.bin.display().to_string();
         s.pid = None;
         s.proxies = cfg.proxies.clone();
+        s.dial_only = cfg.dial_only;
+        s.consensus_peers = cfg.consensus_peers.clone();
         s.last_error = None;
     });
 
@@ -457,12 +659,12 @@ mod tests {
     #[test]
     fn host_args_target_zt_controller_in_host_mode() {
         assert_eq!(
-            host_args("https://zt-api.hanzo.ai", "/Users/a/.hanzo/link/token"),
+            host_args(DEFAULT_CONTROLLER, "/Users/a/.hanzo/link/token"),
             vec![
                 "tunnel",
                 "host",
                 "--controller",
-                "https://zt-api.hanzo.ai",
+                "https://api.hanzo.ai/v1/zerotrust",
                 "--token-command",
                 "/Users/a/.hanzo/link/token",
             ]
@@ -488,7 +690,7 @@ mod tests {
             }
         });
         assert_eq!(
-            resolve_config_with(&disabled_cfg, None, None, None, None, None, None, Some(dir.path())),
+            resolve_config_with(&disabled_cfg, None, None, None, None, None, None, None, None, None, None, Some(dir.path())),
             None
         );
 
@@ -501,14 +703,27 @@ mod tests {
             }
         });
         assert_eq!(
-            resolve_config_with(&enabled_cfg, Some("0"), None, None, None, None, None, Some(dir.path())),
+            resolve_config_with(&enabled_cfg, Some("0"), None, None, None, None, None, None, None, None, None, Some(dir.path())),
             None
         );
-        let resolved =
-            resolve_config_with(&enabled_cfg, None, None, None, None, None, Some("chain-dgx-0.hanzo:29650"), Some(dir.path()))
-                .expect("resolves when bin and token command exist");
+        let resolved = resolve_config_with(
+            &enabled_cfg,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("chain-dgx-0.hanzo:29650"),
+            None,
+            None,
+            None,
+            None,
+            Some(dir.path()),
+        )
+        .expect("resolves when bin and token command exist");
         assert_eq!(resolved.controller, DEFAULT_CONTROLLER);
         assert_eq!(resolved.token_command, "/bin/echo tok");
+        assert!(!resolved.dial_only);
         assert_eq!(resolved.proxies, vec!["chain-dgx-0.hanzo:29650", "chain-evo-0.hanzo:29640"]);
         assert_eq!(
             tunnel_args(&resolved),
@@ -523,6 +738,83 @@ mod tests {
                 "/bin/echo tok",
                 "chain-dgx-0.hanzo:29650",
                 "chain-evo-0.hanzo:29640",
+            ]
+        );
+    }
+
+    #[test]
+    fn consensus_mesh_expands_five_node_loopback_proxies_and_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("zt");
+        std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cfg = json!({
+            "zt": {
+                "enabled": true,
+                "bin": fake_bin,
+                "token_command": "/bin/echo tok"
+            }
+        });
+        let resolved = resolve_config_with(
+            &cfg,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("1"),
+            Some("evo,dgx,van,isis,ra"),
+            Some("isis"),
+            None,
+            Some(dir.path()),
+        )
+        .expect("resolves 5-node consensus ZT mesh");
+
+        assert!(resolved.dial_only);
+        assert_eq!(resolved.consensus_peers, vec!["evo", "dgx", "van", "isis", "ra"]);
+        // 4 remote peers x (1 quasar + 1 quasar-zap + 1 chain-rpc + 9 chain slots) = 48 proxies.
+        assert_eq!(resolved.proxies.len(), 48);
+        assert!(resolved.proxies.contains(&"quasar-evo.hanzo:22380".to_string()));
+        assert!(resolved.proxies.contains(&"quasar-dgx.hanzo:22381".to_string()));
+        assert!(resolved.proxies.contains(&"quasar-van.hanzo:22382".to_string()));
+        assert!(resolved.proxies.contains(&"quasar-ra.hanzo:22384".to_string()));
+        assert!(resolved.proxies.contains(&"chain-evo-0.hanzo:29640".to_string()));
+        assert!(resolved.proxies.contains(&"chain-dgx-0.hanzo:29650".to_string()));
+        assert!(resolved.proxies.contains(&"chain-ra-8.hanzo:29688".to_string()));
+        // Self seat (isis) must never dial itself.
+        assert!(!resolved.proxies.iter().any(|p| p.contains("-isis")));
+
+        let args = tunnel_args(&resolved);
+        assert!(args.contains(&"--dial-only".to_string()));
+        assert!(args.contains(&"https://api.hanzo.ai/v1/zerotrust".to_string()));
+
+        let overrides = consensus_quasar_overrides(&resolved.consensus_peers, Some("isis"));
+        assert_eq!(
+            overrides,
+            vec![
+                ("evo".into(), "127.0.0.1:22380".into()),
+                ("dgx".into(), "127.0.0.1:22381".into()),
+                ("van".into(), "127.0.0.1:22382".into()),
+                ("ra".into(), "127.0.0.1:22384".into()),
+            ]
+        );
+
+        let local_mesh: SocketAddr = "127.0.0.1:19640".parse().unwrap();
+        let chain_bases = consensus_chain_peer_bases(&resolved.consensus_peers, Some("isis"), local_mesh);
+        assert_eq!(
+            chain_bases,
+            vec![
+                "127.0.0.1:29640".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:29650".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:29660".parse::<SocketAddr>().unwrap(),
+                local_mesh,
+                "127.0.0.1:29680".parse::<SocketAddr>().unwrap(),
             ]
         );
     }
