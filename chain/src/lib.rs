@@ -167,6 +167,80 @@ mod tests {
             format!("{poai:#x}"),
             "0x0300000000000000000000000000000000000000"
         );
+        let attestation =
+            lux_node::precompile::address_of("attestationConfig").expect("attestationConfig");
+        assert_eq!(
+            format!("{attestation:#x}"),
+            "0x0300000000000000000000000000000000000001"
+        );
+        let aivm_bridge =
+            lux_node::precompile::address_of("aivmBridgeConfig").expect("aivmBridgeConfig");
+        assert_eq!(
+            format!("{aivm_bridge:#x}"),
+            "0x0300000000000000000000000000000000000004"
+        );
+        let anchor = lux_node::precompile::address_of("anchorConfig").expect("anchorConfig");
+        assert_eq!(
+            format!("{anchor:#x}"),
+            "0x0700000000000000000000000000000000000010"
+        );
+    }
+
+    #[test]
+    fn hanzo_genesis_activates_ai_mining_and_anchoring_precompiles_at_genesis() {
+        let required_keys = [
+            ("aiMiningConfig", "0x0300000000000000000000000000000000000000"),
+            ("attestationConfig", "0x0300000000000000000000000000000000000001"),
+            ("aivmBridgeConfig", "0x0300000000000000000000000000000000000004"),
+            ("anchorConfig", "0x0700000000000000000000000000000000000010"),
+        ];
+
+        let mut a_chain_ids = BTreeSet::new();
+
+        for net in HANZO.networks() {
+            let mut g = lux_node::genesis::parse(net.genesis)
+                .unwrap_or_else(|e| panic!("hanzo/{} genesis parse failed: {e}", net.name));
+            g.verify()
+                .unwrap_or_else(|e| panic!("hanzo/{} genesis verify failed: {e}", net.name));
+            assert_eq!(g.chain_id, net.chain);
+
+            for (key, expected_addr) in required_keys {
+                let addr = lux_node::precompile::address_of(key)
+                    .unwrap_or_else(|| panic!("{key} must be registered"));
+                assert_eq!(format!("{addr:#x}"), expected_addr);
+                assert!(
+                    g.activations.iter().any(|a| a.address == addr && a.at == 0),
+                    "hanzo/{}: {key} ({expected_addr}) must be active at blockTimestamp 0",
+                    net.name
+                );
+            }
+
+            let poai = g
+                .poai
+                .as_ref()
+                .unwrap_or_else(|| panic!("hanzo/{}: aiMiningConfig poai config missing", net.name));
+            assert_eq!(poai.chain_id, net.chain);
+            assert_eq!(poai.network_id, net.id);
+            assert_eq!(poai.generation, 1);
+            assert_eq!(poai.genesis_start, 1_789_776_000);
+            assert!(!poai.attesters.is_empty());
+            assert!(
+                u64::from(poai.threshold) * 3 > (poai.attesters.len() as u64) * 2,
+                "hanzo/{}: PoAI threshold must exceed 2/3 of attesters",
+                net.name
+            );
+            assert!(
+                a_chain_ids.insert(poai.a_chain),
+                "hanzo/{}: aChainId must be distinct across mainnet/testnet/devnet",
+                net.name
+            );
+
+            // Built-in default strict-PQ upgrade must compose cleanly & idempotently.
+            lux_node::genesis::apply_default_pq_upgrade(&mut g)
+                .unwrap_or_else(|e| panic!("hanzo/{} default PQ upgrade failed: {e}", net.name));
+            g.verify()
+                .unwrap_or_else(|e| panic!("hanzo/{} post-upgrade verify failed: {e}", net.name));
+        }
     }
 
     #[test]
