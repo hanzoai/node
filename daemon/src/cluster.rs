@@ -100,9 +100,14 @@ impl ClusterCore {
         if !self.system_vm.is_enabled() || !self.system_vm.has_explicit_config() {
             return;
         }
-        if self.system_vm.start("hanzod").await.is_ok() {
-            *self.state_label.lock().unwrap() = "booting".into();
-            *self.driver_label.lock().unwrap() = "system-vm-k3s".into();
+        match self.system_vm.start("hanzod").await {
+            Ok(_) => {
+                *self.state_label.lock().unwrap() = "booting".into();
+                *self.driver_label.lock().unwrap() = "system-vm-k3s".into();
+            }
+            Err(e) => {
+                eprintln!("hanzod system_vm autostart failed: {e}");
+            }
         }
     }
 

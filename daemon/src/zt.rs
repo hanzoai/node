@@ -277,8 +277,8 @@ fn resolve_config_with(
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
 
-    let enabled = env_enabled(env_flag).or(section.enabled).unwrap_or(false);
-    if !enabled {
+    let explicit = env_enabled(env_flag).or(section.enabled);
+    if explicit == Some(false) {
         return None;
     }
 
@@ -289,6 +289,11 @@ fn resolve_config_with(
         env_hanzo_cmd,
         home,
     )?;
+    // Zero-env auto-discovery: if neither explicitly enabled nor disabled, activate
+    // automatically when both the ZT binary and a local link token exist.
+    if explicit.is_none() && home.is_none() {
+        return None;
+    }
     let controller = env_ctrl
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -552,5 +557,27 @@ mod tests {
         std::fs::write(&bin, b"tampered-binary").unwrap();
         assert!(verify_zt_pin_with(&bin, &pins, None).is_err());
         assert!(verify_zt_pin_with(&bin, &pins, Some("1")).is_ok());
+    }
+
+    #[test]
+    fn auto_discovers_zt_when_bin_and_token_exist_without_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join(".local/bin");
+        let link_dir = dir.path().join(".hanzo/link");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let fake_bin = bin_dir.join("hanzo-zt");
+        let fake_tok = link_dir.join("token");
+        std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+        std::fs::write(&fake_tok, "#!/bin/sh\necho tok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&fake_tok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = resolve_config_with(&json!({}), None, None, None, None, None, None, Some(dir.path()))
+            .expect("zt auto-discovers without HANZOD_ZT env");
+        assert_eq!(cfg.token_command, fake_tok.to_str().unwrap());
     }
 }

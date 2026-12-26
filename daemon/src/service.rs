@@ -278,11 +278,6 @@ pub fn render_macos_plist(exe: &Path, home: &Path, system: bool) -> String {
   </array>\n"
         )
     };
-    let zt_env = if system {
-        "    <key>HANZOD_ZT</key><string>1</string>\n"
-    } else {
-        ""
-    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -297,7 +292,6 @@ pub fn render_macos_plist(exe: &Path, home: &Path, system: bool) -> String {
   <key>EnvironmentVariables</key>\n\
   <dict>\n\
     <key>HANZO_BRAND</key><string>hanzo</string>\n\
-{zt_env}\
     <key>HOME</key><string>{home_str}</string>\n\
     <key>PATH</key><string>{path_env}</string>\n\
   </dict>\n\
@@ -905,8 +899,8 @@ mod tests {
         assert!(sys.contains("<key>WorkingDirectory</key><string>/Users/hanzo</string>"));
         assert!(sys.contains("<key>Umask</key><integer>23</integer>"));
         assert!(sys.contains("<key>HOME</key><string>/Users/hanzo</string>"));
-        assert!(sys.contains("<key>HANZOD_ZT</key><string>1</string>"));
         assert!(sys.contains("/Users/hanzo/Library/Logs/Hanzo/hanzod.out.log"));
+        assert!(!sys.contains("HANZOD_ZT"), "zero-env autoconfig should not hardcode HANZOD_ZT");
         assert!(!sys.contains("/var/root"));
         assert!(!sys.contains("/Users/a"));
     }

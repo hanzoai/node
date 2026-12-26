@@ -289,9 +289,13 @@ fn main() -> ExitCode {
     }
 
     proc::detach_standalone_console();
+    tune_host_allocator();
 
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
+        .worker_threads(optimal_worker_threads(avail))
         .enable_all()
         .build()
         .expect("runtime");
@@ -300,6 +304,28 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+/// Cap Tokio async workers for minimum idle CPU/RAM footprint across small and large hosts.
+/// Async I/O (RPC, ZAP, Quasar consensus) saturates the network well before 6 threads.
+fn optimal_worker_threads(host_cpus: usize) -> usize {
+    match host_cpus {
+        0..=4 => 2,
+        5..=8 => 3,
+        9..=16 => 4,
+        _ => 6,
+    }
+}
+
+/// Apply low-fragmentation allocator tuning automatically without requiring env vars.
+fn tune_host_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // M_TRIM_THRESHOLD (-1), M_MMAP_THRESHOLD (-3), M_ARENA_MAX (-8)
+        let _ = libc::mallopt(-8, 2);
+        let _ = libc::mallopt(-1, 128 * 1024);
+        let _ = libc::mallopt(-3, 128 * 1024);
+    }
 }
 
 async fn queue_worker() -> std::io::Result<()> {

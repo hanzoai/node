@@ -88,18 +88,36 @@ impl EmbeddedMultiConfig {
         let committee_dir_env = get("HANZO_CHAIN_COMMITTEE_DIR");
         let peers_env = get("HANZO_CHAIN_PEERS");
 
-        if !multi_flag
+        let auto_data = if !multi_flag
             && data_env.is_none()
             && committee_env.is_none()
             && committee_dir_env.is_none()
             && peers_env.is_none()
         {
+            home.as_ref().and_then(|h| {
+                [h.join(".luxd-fleet"), h.join(".hanzo/chain")]
+                    .into_iter()
+                    .find(|dir| dir.join("committee.txt").is_file())
+            })
+        } else {
+            None
+        };
+
+        if !multi_flag
+            && data_env.is_none()
+            && committee_env.is_none()
+            && committee_dir_env.is_none()
+            && peers_env.is_none()
+            && auto_data.is_none()
+        {
             return Ok(None);
         }
 
-        let data = match data_env {
-            Some(d) => PathBuf::from(d),
-            None => home
+        let auto_discovered = auto_data.is_some();
+        let data = match (data_env, auto_data) {
+            (Some(d), _) => PathBuf::from(d),
+            (None, Some(d)) => d,
+            (None, None) => home
                 .map(|h| h.join(".luxd-fleet"))
                 .ok_or_else(|| "HANZO_CHAIN_DATA not set and HOME could not be resolved".to_string())?,
         };
@@ -121,15 +139,48 @@ impl EmbeddedMultiConfig {
                         .map_err(|e| format!("invalid HANZO_CHAIN_PEERS entry {s:?}: {e}"))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-            None => Vec::new(),
+            None => {
+                let peers_file = data.join("peers.txt");
+                if let Ok(raw) = std::fs::read_to_string(&peers_file) {
+                    let mut parsed = Vec::new();
+                    for line in raw.lines() {
+                        let line = line.split('#').next().unwrap_or("").trim();
+                        for tok in line.split([',', ' ', '\t']) {
+                            let s = tok.trim();
+                            if !s.is_empty() {
+                                if let Ok(addr) = s.parse::<SocketAddr>() {
+                                    if !parsed.contains(&addr) {
+                                        parsed.push(addr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    parsed
+                } else {
+                    Vec::new()
+                }
+            }
         };
 
-        let rpc_str = get("HANZO_CHAIN_RPC").unwrap_or_else(|| DEFAULT_MULTI_RPC.to_string());
+        let rpc_str = get("HANZO_CHAIN_RPC").unwrap_or_else(|| {
+            if auto_discovered && !peers.is_empty() {
+                "0.0.0.0:19630".to_string()
+            } else {
+                DEFAULT_MULTI_RPC.to_string()
+            }
+        });
         let rpc = rpc_str
             .parse::<SocketAddr>()
             .map_err(|e| format!("invalid HANZO_CHAIN_RPC {rpc_str:?}: {e}"))?;
 
-        let mesh_str = get("HANZO_CHAIN_MESH").unwrap_or_else(|| DEFAULT_MULTI_MESH.to_string());
+        let mesh_str = get("HANZO_CHAIN_MESH").unwrap_or_else(|| {
+            if auto_discovered && !peers.is_empty() {
+                "0.0.0.0:19640".to_string()
+            } else {
+                DEFAULT_MULTI_MESH.to_string()
+            }
+        });
         let mesh = mesh_str
             .parse::<SocketAddr>()
             .map_err(|e| format!("invalid HANZO_CHAIN_MESH {mesh_str:?}: {e}"))?;
@@ -162,13 +213,32 @@ impl EmbeddedMultiConfig {
 
         let archive = get("HANZO_CHAIN_ARCHIVE");
         let upgrade = get("HANZO_CHAIN_UPGRADE").map(PathBuf::from);
-        let upgrade_dir = get("HANZO_CHAIN_UPGRADE_DIR").map(PathBuf::from);
+        let upgrade_dir = get("HANZO_CHAIN_UPGRADE_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let d = data.join("upgrades");
+                (auto_discovered && d.is_dir()).then_some(d)
+            });
 
         let mut pq_finality_height = None;
         let mut pq_finality_heights = BTreeMap::new();
-        if let Some(raw) = get("HANZO_CHAIN_PQ_FINALITY_HEIGHT") {
+        let pq_raw = get("HANZO_CHAIN_PQ_FINALITY_HEIGHT").or_else(|| {
+            if auto_discovered {
+                std::fs::read_to_string(data.join("pq-finality.txt"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        });
+        if let Some(raw) = pq_raw {
             if raw.contains('=') {
-                for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for entry in raw
+                    .split([',', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                {
                     let (k, h_str) = entry.split_once('=').ok_or_else(|| {
                         format!(
                             "invalid HANZO_CHAIN_PQ_FINALITY_HEIGHT entry {entry:?}: expected '<brand>/<network>=<height>'"
@@ -188,7 +258,7 @@ impl EmbeddedMultiConfig {
 
         let strict_sealed = get("HANZO_CHAIN_STRICT_SEALED")
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false);
+            .unwrap_or(auto_discovered);
 
         Ok(Some(Self {
             data,
@@ -593,5 +663,32 @@ mod tests {
         assert_eq!(cfg2.pq_finality_heights.get("lux/mainnet"), Some(&1083850));
         assert_eq!(cfg2.pq_finality_heights.get("zoo/mainnet"), Some(&1850));
         assert_eq!(cfg2.pq_finality_heights.get("hanzo/devnet"), Some(&1120));
+    }
+
+    #[test]
+    fn auto_discovers_validator_from_home_committee_without_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fleet = tmp.path().join(".luxd-fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
+        std::fs::write(fleet.join("committee.txt"), "node1\n").unwrap();
+        std::fs::write(
+            fleet.join("peers.txt"),
+            "# 5-node lab committee\n10.0.0.57:19640\n10.0.0.19:19640,10.0.0.235:19640\n",
+        )
+        .unwrap();
+        std::fs::write(fleet.join("pq-finality.txt"), "hanzo/mainnet=1,lux/mainnet=1083868\n")
+            .unwrap();
+
+        let env = HashMap::new();
+        let cfg = EmbeddedMultiConfig::from_map(&env, Some(tmp.path().to_path_buf()))
+            .unwrap()
+            .expect("auto-enabled without any HANZO_CHAIN_* env");
+        assert_eq!(cfg.data, fleet);
+        assert_eq!(cfg.peers.len(), 3);
+        assert_eq!(cfg.rpc, "0.0.0.0:19630".parse::<SocketAddr>().unwrap());
+        assert_eq!(cfg.mesh, "0.0.0.0:19640".parse::<SocketAddr>().unwrap());
+        assert!(cfg.strict_sealed);
+        assert_eq!(cfg.pq_finality_heights.get("hanzo/mainnet"), Some(&1));
+        assert_eq!(cfg.pq_finality_heights.get("lux/mainnet"), Some(&1083868));
     }
 }

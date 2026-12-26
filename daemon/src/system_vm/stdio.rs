@@ -12,25 +12,26 @@ use std::path::Path;
 pub const DEFAULT_TAP_IFACE: &str = "hanzo-k3s0";
 pub const DEFAULT_DISK_SIZE_MB: u64 = 32_768;
 
-/// Auto-size guest vCPUs for the host (25% of cores, clamped to 4..=8).
+/// Auto-size guest vCPUs for minimum host CPU footprint (25% of cores, clamped to 2..=6).
 pub(super) fn auto_cpus() -> u32 {
     let host = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(4);
-    (host / 4).clamp(4, 8)
+    (host / 4).clamp(2, 6)
 }
 
-/// Auto-size guest RAM: 25% (4..=16 GiB) on GPU hosts so accelerators keep headroom,
-/// 50% (4..=32 GiB) on CPU-only cluster nodes so K3s pods have full scheduling headroom.
+/// Auto-size guest RAM for minimum resident footprint:
+/// - GPU hosts: ~16% (2..=12 GiB) so accelerators and unified memory keep full headroom.
+/// - CPU-only cluster nodes: ~33% (2..=16 GiB).
 pub(super) fn auto_memory_mb() -> u64 {
     let host_mb = PhysicalMemory::read_host()
         .map(|p| (p.total_bytes / (1024 * 1024)) as u64)
         .unwrap_or(8192);
     let has_gpu = Path::new("/dev/nvidia0").exists() || Path::new("/dev/kfd").exists();
     if has_gpu {
-        (host_mb / 4).clamp(4096, 16_384)
+        (host_mb / 6).clamp(2048, 12_288)
     } else {
-        (host_mb / 2).clamp(4096, 32_768)
+        (host_mb / 3).clamp(2048, 16_384)
     }
 }
 

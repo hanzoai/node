@@ -109,15 +109,29 @@ echo "=== 7. Copy initial Hanzo files into /home/hanzo & lock /home/$HUMAN to 07
 if [[ -d "$HUMAN_HOME/.hanzo" ]]; then
   rsync -a --sparse --chown=hanzo:hanzo "$HUMAN_HOME/.hanzo/" /home/hanzo/.hanzo/
 fi
-# Update guest boot scripts copied into /home/hanzo to reference /home/hanzo and /var/lib/hanzo/storage
-for gscript in /home/hanzo/.hanzo/stage3/boot-k3s-node.sh /home/hanzo/.hanzo/vm-k3s/join-dgx-vm.sh; do
-  if [[ -f "$gscript" ]]; then
+# Rewrite any remaining human-home paths inside copied local-prod conninfo & boot scripts
+for cfgfile in \
+  /home/hanzo/local-prod/pg-probe.conninfo \
+  /home/hanzo/.hanzo/stage3/boot-k3s-node.sh \
+  /home/hanzo/.hanzo/vm-k3s/join-dgx-vm.sh; do
+  if [[ -f "$cfgfile" ]]; then
     sed -i \
       -e "s|$HUMAN_HOME/|/home/hanzo/|g" \
       -e 's|/var/lib/rancher/k3s/storage|/var/lib/hanzo/storage|g' \
-      "$gscript"
+      "$cfgfile"
   fi
 done
+# Seed declarative peer & PQ-finality files so hanzod auto-discovers 5/5 consensus with ZERO env vars
+if [[ -d /home/hanzo/.luxd-fleet ]]; then
+  if [[ ! -s /home/hanzo/.luxd-fleet/peers.txt ]]; then
+    printf "10.0.0.57:19640\n10.0.0.19:19640\n10.0.0.235:19640\n10.0.0.31:19640\n10.0.0.42:19640\n" \
+      >/home/hanzo/.luxd-fleet/peers.txt
+  fi
+  if [[ ! -s /home/hanzo/.luxd-fleet/pq-finality.txt ]]; then
+    printf "hanzo/devnet=1161,hanzo/mainnet=1,hanzo/testnet=1280,lux/devnet=1,lux/mainnet=1083868,lux/testnet=1306,zoo/devnet=1159,zoo/mainnet=1886,zoo/testnet=1171\n" \
+      >/home/hanzo/.luxd-fleet/pq-finality.txt
+  fi
+fi
 chmod 0750 /home/hanzo
 chmod 0700 "$HUMAN_HOME"
 
@@ -141,7 +155,6 @@ Group=hanzo
 SupplementaryGroups=kvm render video
 WorkingDirectory=/home/hanzo
 Environment="HOME=/home/hanzo"
-Environment="HANZOD_ZT=1"
 Environment="PATH=/home/hanzo/.hanzo/bin:/home/hanzo/.local/bin:/usr/local/bin:/usr/bin:/bin"
 UMask=0027
 CapabilityBoundingSet=

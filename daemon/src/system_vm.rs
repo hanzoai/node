@@ -333,9 +333,10 @@ impl Default for SystemVmConfig {
 }
 
 impl SystemVmConfig {
-    /// Load configuration with out-of-the-box host defaults; only `HANZO_K3S_VM=1`
-    /// (or any `HANZO_K3S_VM_*` override such as `HANZO_K3S_VM_MEMORY_MB`) is needed,
-    /// unless explicitly disabled with `HANZO_K3S_VM=0`.
+    /// Load configuration with zero-env auto-negotiation:
+    /// - On Linux with KVM + a local stage3/vm-k3s bundle, auto-enables and sizes
+    ///   for minimum host CPU/RAM footprint unless explicitly disabled (`HANZO_K3S_VM=0`).
+    /// - On macOS, stays disabled by default (lightweight consensus + Metal host).
     pub fn from_env() -> Self {
         let explicit_disable = std::env::var("HANZO_K3S_VM")
             .or_else(|_| std::env::var("HANZO_K3S_VM_ENABLED"))
@@ -344,8 +345,19 @@ impl SystemVmConfig {
         let has_sizing_override = ["HANZO_K3S_VM_MEMORY_MB", "HANZO_K3S_VM_CPUS", "HANZO_K3S_VM_NAME"]
             .iter()
             .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+        #[cfg(target_os = "linux")]
+        let auto_linux_vm = Path::new("/dev/kvm").exists()
+            && dirs::home_dir().is_some_and(|h| {
+                h.join(".hanzo/stage3/boot-k3s-node.sh").is_file()
+                    || h.join(".hanzo/vm-k3s/dgx-rootfs.ext4").is_file()
+            });
+        #[cfg(not(target_os = "linux"))]
+        let auto_linux_vm = false;
+
         let mut cfg = Self::from_lookup(|k| std::env::var(k).ok());
-        if !explicit_disable && (cfg.enabled || cfg.has_explicit_config() || has_sizing_override) {
+        if !explicit_disable
+            && (cfg.enabled || cfg.has_explicit_config() || has_sizing_override || auto_linux_vm)
+        {
             cfg.enabled = true;
             stdio::apply_host_defaults(&mut cfg);
         }
