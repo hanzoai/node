@@ -104,6 +104,10 @@ pub struct BackendStatus {
     pub current_revision: i64,
     pub compact_revision: i64,
     pub alive_peers: Vec<String>,
+    /// Configured quorum members (live membership when dynamically scaled).
+    pub members: Vec<String>,
+    /// Active strict-majority quorum threshold (`floor(n/2) + 1` by default).
+    pub quorum: usize,
     pub db_size: i64,
     /// Why this node last could not take the writer role (empty when it could).
     pub last_sync_error: String,
@@ -233,6 +237,20 @@ pub trait StorageBackend: Send + Sync {
     /// Returns `Ok(true)` when leadership was yielded, `Ok(false)` when not applicable.
     async fn step_down(&self) -> Result<bool, BackendError> {
         Ok(false)
+    }
+    /// Live configured quorum member ids (used by HA promotion and elastic scaling).
+    fn members(&self) -> Vec<String> {
+        self.status().members
+    }
+    /// Live membership reconfiguration (`3 <-> 4 <-> 5`, etc.) committed through
+    /// consensus. Recalculates strict >50% majority quorum (`n/2 + 1`) automatically.
+    async fn reconfigure_members(
+        &self,
+        _peers: Vec<(String, String)>,
+    ) -> Result<(Vec<String>, usize), BackendError> {
+        Err(BackendError::Unsupported(
+            "dynamic membership reconfiguration not supported by this backend".into(),
+        ))
     }
     fn status(&self) -> BackendStatus;
 }

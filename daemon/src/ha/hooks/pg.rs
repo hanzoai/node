@@ -158,6 +158,17 @@ pub fn parse_replication_slots(raw: Option<String>) -> Result<Vec<String>, Strin
     Ok(out)
 }
 
+/// Computes strict >50% majority `synchronous_standby_names` for `slots`:
+/// primary + `(majority_quorum(N) - 1)` standbys (`3 -> ANY 1 (...)`, `5 -> ANY 2 (...)`).
+/// Falls back to `ANY 1 (*)` when fewer than 2 slots are declared.
+pub fn majority_sync_names(slots: &[String]) -> String {
+    if slots.len() < 2 {
+        return "ANY 1 (*)".to_string();
+    }
+    let standbys_needed = crate::ha::promoter::majority_quorum(slots.len()).saturating_sub(1).max(1);
+    format!("ANY {standbys_needed} ({})", slots.join(", "))
+}
+
 impl<S: Sql> PgBackend<S> {
     pub fn new(sql: S, sync_names: impl Into<String>, follow_conninfo: Option<FollowTemplate>) -> Self {
         PgBackend {
@@ -1199,5 +1210,24 @@ pub(crate) mod tests {
                 "missing slot creation for {slot}: {log:?}"
             );
         }
+    }
+
+    #[test]
+    fn majority_sync_names_scales_from_3_to_5_nodes() {
+        assert_eq!(majority_sync_names(&[]), "ANY 1 (*)");
+        assert_eq!(
+            majority_sync_names(&["sql_0".into(), "sql_1".into(), "sql_2".into()]),
+            "ANY 1 (sql_0, sql_1, sql_2)"
+        );
+        assert_eq!(
+            majority_sync_names(&[
+                "sql_0".into(),
+                "sql_1".into(),
+                "sql_2".into(),
+                "sql_3".into(),
+                "sql_4".into(),
+            ]),
+            "ANY 2 (sql_0, sql_1, sql_2, sql_3, sql_4)"
+        );
     }
 }

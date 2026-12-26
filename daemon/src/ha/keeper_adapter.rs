@@ -916,12 +916,21 @@ impl KeeperAdapter {
         backend: Arc<dyn StorageBackend>,
         auth_config: KeeperAuthConfig,
     ) -> Result<Arc<Self>, KeeperError> {
-        let cur_rev = match backend.current_revision().await {
-            Ok(rev) => rev,
-            Err(e) => {
+        const BOOT_READ_TIMEOUT: Duration = Duration::from_secs(2);
+        let cur_rev = match tokio::time::timeout(BOOT_READ_TIMEOUT, backend.current_revision()).await
+        {
+            Ok(Ok(rev)) => rev,
+            Ok(Err(e)) => {
                 let local_rev = backend.status().current_revision;
                 eprintln!(
                     "hanzod ha keeper: initial linearizable revision read deferred on follower boot (using local rev={local_rev}): {e}"
+                );
+                local_rev
+            }
+            Err(_) => {
+                let local_rev = backend.status().current_revision;
+                eprintln!(
+                    "hanzod ha keeper: initial linearizable revision read timed out after 2s (using local rev={local_rev}); continuing boot so :9182 binds promptly"
                 );
                 local_rev
             }
@@ -943,18 +952,21 @@ impl KeeperAdapter {
         });
 
         let mut root_err = None;
-        for attempt in 0..5 {
-            match adapter.ensure_root_initialized().await {
-                Ok(()) => {
+        for attempt in 0..2 {
+            match tokio::time::timeout(BOOT_READ_TIMEOUT, adapter.ensure_root_initialized()).await {
+                Ok(Ok(())) => {
                     root_err = None;
                     break;
                 }
-                Err(e) => {
-                    root_err = Some(e);
-                    if attempt < 4 {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
+                Ok(Err(e)) => {
+                    root_err = Some(e.to_string());
                 }
+                Err(_) => {
+                    root_err = Some("timed out after 2s".to_string());
+                }
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
         if let Some(e) = root_err {
@@ -972,12 +984,7 @@ impl KeeperAdapter {
             });
         }
 
-        let start_from = adapter
-            .backend
-            .current_revision()
-            .await
-            .unwrap_or_else(|_| adapter.backend.status().current_revision)
-            .saturating_add(1);
+        let start_from = cur_rev.saturating_add(1);
         let mut wr = adapter.backend.watch(start_from).await;
         if let Some(err) = wr.error {
             return Err(KeeperError::Backend(err));

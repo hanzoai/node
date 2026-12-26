@@ -1432,6 +1432,8 @@ impl Ha {
             "current_revision": bstat.current_revision,
             "compact_revision": bstat.compact_revision,
             "alive_peers": bstat.alive_peers,
+            "members": bstat.members,
+            "quorum": bstat.quorum,
             "db_size": bstat.db_size,
             "listen": (self.cfg.adapter != "zap-only").then_some(&self.cfg.listen_addr),
             "bootstrap_zap_socket": self.cfg.bootstrap_zap_socket,
@@ -1627,7 +1629,7 @@ impl Ha {
             bstat.term,
             bstat.has_quorum,
             bstat.alive_peers.len(),
-            self.cfg.quorum,
+            if bstat.quorum > 0 { bstat.quorum as u32 } else { self.cfg.quorum },
         )
         .await?;
         let mut val = json!(pub_snap);
@@ -1993,6 +1995,73 @@ impl Ha {
                 401,
                 "authentication required for /v1/ha/config",
             )),
+        }
+    }
+
+    async fn members_get_response(&self) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        let bstat = backend.status();
+        let members = if bstat.members.is_empty() {
+            bstat.alive_peers.clone()
+        } else {
+            bstat.members.clone()
+        };
+        let quorum = if bstat.quorum > 0 {
+            bstat.quorum
+        } else {
+            crate::ha::promoter::majority_quorum(members.len().max(1))
+        };
+        Response::json(
+            200,
+            &json!({
+                "node_id": bstat.node_id,
+                "writer_id": bstat.writer_id,
+                "has_quorum": bstat.has_quorum,
+                "members": members,
+                "alive_peers": bstat.alive_peers,
+                "quorum": quorum,
+                "majority_threshold": crate::ha::promoter::majority_quorum(members.len().max(1)),
+            }),
+        )
+    }
+
+    async fn members_post_response(&self, body: &[u8]) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        #[derive(serde::Deserialize)]
+        struct MemberSpec {
+            id: String,
+            addr: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct ReconfigReq {
+            members: Vec<MemberSpec>,
+        }
+        let Ok(req) = serde_json::from_slice::<ReconfigReq>(body) else {
+            return Response::error(400, "invalid JSON body; expected {\"members\":[{\"id\":\"...\",\"addr\":\"...\"}]}");
+        };
+        let peers: Vec<(String, String)> = req
+            .members
+            .into_iter()
+            .map(|m| (m.id, m.addr))
+            .collect();
+        match backend.reconfigure_members(peers).await {
+            Ok((members, quorum)) => Response::json(
+                200,
+                &json!({
+                    "ok": true,
+                    "members": members,
+                    "quorum": quorum,
+                    "majority_threshold": crate::ha::promoter::majority_quorum(members.len().max(1)),
+                }),
+            ),
+            Err(BackendError::NoLeader) => Response::error(503, "quasar has no active quorum"),
+            Err(e) => Response::error(400, &e.to_string()),
         }
     }
 
@@ -2504,6 +2573,15 @@ impl Subsystem for Ha {
                 }
                 ("POST", "/v1/ha/leases/cas") => {
                     Ok(Reply::Whole(self.lease_cas_response(who, &req.body).await))
+                }
+                ("GET", "/v1/ha/members") => {
+                    Ok(Reply::Whole(self.members_get_response().await))
+                }
+                ("POST", "/v1/ha/members") => {
+                    if let Err(resp) = Self::require_ha_admin(who, standing) {
+                        return Ok(Reply::Whole(resp));
+                    }
+                    Ok(Reply::Whole(self.members_post_response(&req.body).await))
                 }
                 ("GET", "/v1/ha/config") => {
                     if let Err(resp) = Self::require_ha_admin(who, standing) {

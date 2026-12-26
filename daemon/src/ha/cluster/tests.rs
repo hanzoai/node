@@ -1905,3 +1905,74 @@ async fn a_single_member_write_whose_append_failed_reports_an_unknown_outcome() 
     let r = b.create("/k", b"v".to_vec(), 0).await;
     assert!(matches!(r, Err(BackendError::OutcomeUnknown(_))), "{r:?}");
 }
+
+#[test]
+fn dsn_enforces_strict_majority_quorum_and_supports_auto_keyword() {
+    let five = "quasar:///tmp/q?node-id=dgx&listen=0.0.0.0:2380&advertise=10.0.0.19:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380,ra@10.0.0.42:2380,isis@10.0.0.31:2380";
+    let parsed = parse_quasar_dsn(five).unwrap();
+    assert_eq!(parsed.peers.len(), 5);
+    assert_eq!(parsed.quorum, 3); // 3/5 = 60% > 51%
+
+    let auto = parse_quasar_dsn(&format!("{five}&quorum=majority")).unwrap();
+    assert_eq!(auto.quorum, 3);
+
+    // Unsafe minority quorum=2 on a 5-node cluster must be rejected.
+    let err = parse_quasar_dsn(&format!("{five}&quorum=2")).unwrap_err();
+    assert!(err.contains("below strict >50% majority"), "{err}");
+
+    let three = "quasar:///tmp/q?node-id=dgx&listen=0.0.0.0:2380&advertise=10.0.0.19:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&quorum=auto";
+    let parsed3 = parse_quasar_dsn(three).unwrap();
+    assert_eq!(parsed3.quorum, 2); // 2/3 = 67% > 51%
+}
+
+#[tokio::test]
+async fn dynamic_membership_scales_smoothly_3_to_5_and_back_to_3_with_majority_quorum() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "dgx");
+    c.peers = vec![peer("dgx", "127.0.0.1:1")];
+    c.quorum = 1;
+    c.listen_addr = String::new();
+    let b = QuasarBackend::open(c).await.unwrap();
+
+    // Scale 1 -> 3 (quorum = 2/3)
+    let (m3, q3) = b
+        .reconfigure_members(vec![
+            ("dgx".into(), "10.0.0.19:2380".into()),
+            ("evo".into(), "10.0.0.57:2380".into()),
+            ("van".into(), "10.0.0.235:2380".into()),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(m3, vec!["dgx", "evo", "van"]);
+    assert_eq!(q3, 2);
+    assert_eq!(b.status().quorum, 2);
+    assert_eq!(b.members(), vec!["dgx", "evo", "van"]);
+
+    // Verify apply_membership_local smoothly scales 3 -> 5 (quorum = 3/5) and 5 -> 3 (quorum = 2/3)
+    let (m5, q5) = b.apply_membership_local(
+        vec![
+            peer("dgx", "10.0.0.19:2380"),
+            peer("evo", "10.0.0.57:2380"),
+            peer("isis", "10.0.0.31:2380"),
+            peer("ra", "10.0.0.42:2380"),
+            peer("van", "10.0.0.235:2380"),
+        ],
+        10,
+    );
+    assert_eq!(m5.len(), 5);
+    assert_eq!(q5, 3);
+    assert_eq!(b.status().quorum, 3);
+
+    let (m3_down, q3_down) = b.apply_membership_local(
+        vec![
+            peer("dgx", "10.0.0.19:2380"),
+            peer("evo", "10.0.0.57:2380"),
+            peer("van", "10.0.0.235:2380"),
+        ],
+        11,
+    );
+    assert_eq!(m3_down.len(), 3);
+    assert_eq!(q3_down, 2);
+    assert_eq!(b.status().quorum, 2);
+    StorageBackend::stop(&b).await;
+}

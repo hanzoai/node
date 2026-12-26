@@ -65,11 +65,14 @@ impl HookConfig {
             }
             "pg" => {
                 let file = get("HANZO_HA_PG_CONNINFO_FILE").ok_or("HANZO_HA_PG_CONNINFO_FILE is required")?;
-                let sync = get("HANZO_HA_PG_SYNC_NAMES")
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| "ANY 1 (*)".into());
                 let slots = parse_replication_slots(get("HANZO_HA_PG_REPLICATION_SLOTS"))?;
+                let sync = match get("HANZO_HA_PG_SYNC_NAMES").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+                    Some(v) if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("majority") => {
+                        super::pg::majority_sync_names(&slots)
+                    }
+                    Some(v) => v,
+                    None => super::pg::majority_sync_names(&slots),
+                };
                 let follow = get("HANZO_HA_PG_FOLLOW_CONNINFO")
                     .map(|v| FollowTemplate::parse(&v).map_err(|e| format!("HANZO_HA_PG_FOLLOW_CONNINFO: {e}")))
                     .transpose()?;

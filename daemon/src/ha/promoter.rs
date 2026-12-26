@@ -243,23 +243,42 @@ fn unacknowledged(r: &PositionRecord, lease_epoch: u64) -> Option<String> {
     None
 }
 
-/// May `me` promote? Yes only when every member other than the lapsed holder
-/// has a fresh, ready position record, and `me` holds the furthest position
-/// among all fresh records (the lapsed holder's included), ordered by timeline
-/// then position, ties to the lowest id. A missing or stale member fails
-/// closed: it could hold a write the others never saw. So does a member that
-/// does not say whether it was re-seeded.
+/// Strict >50% majority quorum (`floor(n/2) + 1`):
+/// 1→1, 2→2, 3→2, 4→3, 5→3, 6→4, 7→4.
+/// Every commit quorum of size `Q` intersects every promotion quorum of size `Q`
+/// in at least `2Q - n >= 1` member, so the furthest acknowledged member in any
+/// majority set holds every committed write.
+pub fn majority_quorum(n: usize) -> usize {
+    n / 2 + 1
+}
+
+/// May `me` promote? Yes when:
+/// - `me` is a member with a fresh, ready, acknowledged position record,
+/// - at least a strict >50% majority (`majority_quorum(members.len())`) of
+///   configured members have fresh, ready position records (so 5-node clusters
+///   keep moving down to 3/5 and 3-node clusters down to 2/3, including when a
+///   self-fenced former holder reacquires with a surviving majority),
+/// - every fresh member in `members` explicitly reports `reseeded` (unknown
+///   state fails closed), and
+/// - `me` holds the furthest position among all fresh, acknowledged members,
+///   ordered by timeline then position, ties to the lowest id.
 ///
 /// An engine that was superseded and not re-seeded, or is a primary below the
 /// lease epoch, holds writes the writer never acknowledged: it never promotes,
 /// and it does not count as ahead of those that can.
 pub fn eligible(
     me: &str,
-    holder: &str,
+    _holder: &str,
     lease_epoch: u64,
     members: &[String],
     records: &[(PositionRecord, bool)],
 ) -> Result<(), String> {
+    if members.is_empty() {
+        return Err("no quorum members configured".into());
+    }
+    if !members.iter().any(|m| m == me) {
+        return Err(format!("node {me:?} is not a configured quorum member"));
+    }
     let fresh = |id: &str| records.iter().find(|(r, f)| r.node == id && *f).map(|(r, _)| r);
     let Some(mine) = fresh(me) else {
         return Err("no fresh position of this node".into());
@@ -273,15 +292,16 @@ pub fn eligible(
     if let Some(why) = unacknowledged(mine, lease_epoch) {
         return Err(format!("local engine {why}"));
     }
-    for m in members {
-        if m == holder || m == me {
-            continue;
-        }
-        match fresh(m) {
-            None => return Err(format!("no fresh position of member {m}")),
-            Some(r) if !r.ready => return Err(format!("member {m} is not ready")),
-            Some(_) => {}
-        }
+    let need = majority_quorum(members.len());
+    let fresh_ready = members
+        .iter()
+        .filter(|m| fresh(m).is_some_and(|r| r.ready))
+        .count();
+    if fresh_ready < need {
+        return Err(format!(
+            "only {fresh_ready} of {} members fresh and ready; need majority quorum {need}",
+            members.len()
+        ));
     }
     let rank = |r: &PositionRecord| (r.timeline, r.position);
     for (r, f) in records {
@@ -433,6 +453,53 @@ mod tests {
         // A member that reports no timeline ranks below one that does.
         recs[1].0.timeline = None;
         assert!(ok("b", &recs).is_ok());
+    }
+
+    #[test]
+    fn majority_quorum_is_strictly_over_half() {
+        assert_eq!(majority_quorum(1), 1);
+        assert_eq!(majority_quorum(2), 2);
+        assert_eq!(majority_quorum(3), 2);
+        assert_eq!(majority_quorum(4), 3);
+        assert_eq!(majority_quorum(5), 3);
+        assert_eq!(majority_quorum(6), 4);
+        assert_eq!(majority_quorum(7), 4);
+    }
+
+    #[test]
+    fn three_node_holder_self_promotes_at_2_of_3_and_refuses_at_1_of_3() {
+        let m: Vec<String> = ["dgx", "evo", "van"].iter().map(|s| s.to_string()).collect();
+        // dgx (lapsed holder, self-fenced primary at LEASE_EPOCH) + van (synced replica), evo offline -> 2/3 majority OK
+        let mut dgx = rec("dgx", 718_601_715_712, true);
+        dgx.0.role = "primary".into();
+        let van = rec("van", 718_601_715_712, true);
+        let mut evo = rec("evo", 717_858_552_600, true);
+        evo.1 = false; // stale/offline
+        assert!(eligible("dgx", "dgx", LEASE_EPOCH, &m, &[dgx.clone(), van.clone(), evo.clone()]).is_ok());
+        // van loses tie-break to dgx ("dgx" < "van") while dgx is fresh
+        assert!(eligible("van", "dgx", LEASE_EPOCH, &m, &[dgx.clone(), van.clone(), evo.clone()]).is_err());
+        // Only 1 of 3 fresh -> minority refused
+        assert!(eligible("dgx", "dgx", LEASE_EPOCH, &m, &[dgx, evo]).is_err());
+    }
+
+    #[test]
+    fn five_node_majority_promotes_at_3_of_5_and_refuses_at_2_of_5() {
+        let m: Vec<String> = ["dgx", "evo", "isis", "ra", "van"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let r_dgx = rec("dgx", 100, true);
+        let r_van = rec("van", 100, true);
+        let r_ra = rec("ra", 98, true);
+        let mut r_evo = rec("evo", 90, true);
+        r_evo.1 = false;
+        let mut r_isis = rec("isis", 90, true);
+        r_isis.1 = false;
+
+        // 3/5 fresh & ready (60% > 51%) -> highest-LSN tie-breaker dgx promotes
+        assert!(eligible("dgx", "evo", LEASE_EPOCH, &m, &[r_dgx.clone(), r_van.clone(), r_ra.clone(), r_evo.clone(), r_isis.clone()]).is_ok());
+        // 2/5 fresh & ready (40% < 51%) -> refused
+        assert!(eligible("dgx", "evo", LEASE_EPOCH, &m, &[r_dgx, r_van, r_evo, r_isis]).is_err());
     }
 
     #[tokio::test]

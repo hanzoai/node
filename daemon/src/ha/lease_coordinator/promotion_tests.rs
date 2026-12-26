@@ -332,7 +332,7 @@ async fn a_member_that_has_not_reported_blocks_promotion() {
     for _ in 0..3 {
         let d = t.b.elector.reconcile(&t.store, late).await;
         assert_eq!(d.outcome, Outcome::Expired, "{d:?}");
-        assert!(d.detail.contains("no fresh position of member c"), "{d:?}");
+        assert!(d.detail.contains("need majority quorum 2"), "{d:?}");
     }
     assert!(t.b.eng.lock().unwrap().promotes.is_empty());
     assert_eq!(lease_of(&t.store).await.epoch, 5, "fail closed: the lease is untouched");
