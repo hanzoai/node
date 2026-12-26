@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
 //! Hardware tier classification, strict Cloud wire types, defense-in-depth local task
-//! validator (`validate_leased_task`), and unified FIPS 204 ML-DSA-65 receipt signer
-//! (`hanzo-receipt-v2:` domain separation) matching Cloud `apps/o11y/poai_ingest.go`
+//! validator (`validate_leased_task`), and unified FIPS 204 ML-DSA-65 v1 receipt signer
+//! (`hanzo-receipt-v1:` domain separation) matching Cloud `apps/o11y/poai_ingest.go`
 //! (`hanzo.ai/o11y/pkg/poaireceipt`) and HIP-1482 §4.
 
 use super::poai_receipt::{
-    decode_b64_any, mldsa65_verify, PoAIComputeReceipt, POAI_DOMAIN_RECEIPT_V2_PREFIX,
-    POAI_SIG_ALG_MLDSA65,
+    decode_b64_any, mldsa65_verify, PoAIComputeReceipt, POAI_DOMAIN_RECEIPT_PREFIX,
+    POAI_RECEIPT_VERSION, POAI_SIG_ALG_MLDSA65,
 };
 use super::policy::{format_float6, hex_lower, normalize_rfc3339_nano_utc, NodeKeypair};
 use super::{
@@ -407,8 +407,14 @@ pub struct ReceiptPayload {
     pub issued_at: String,
 }
 
+fn default_receipt_version() -> u32 {
+    POAI_RECEIPT_VERSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitReceiptRequest {
+    #[serde(default = "default_receipt_version")]
+    pub version: u32,
     pub receipt_id: String,
     #[serde(default = "default_sig_alg_mldsa65")]
     pub sig_alg: String,
@@ -829,8 +835,8 @@ fn validate_vm_workload_lease(
 }
 
 // ---------------------------------------------------------------------------
-// Unified FIPS 204 ML-DSA-65 Receipt Signer & Verifier (HIP-1482 §4)
-// Uses `hanzo-receipt-v2:` domain separation matching `cloud/apps/o11y/poai_ingest.go`
+// Unified FIPS 204 ML-DSA-65 v1 Receipt Signer & Verifier (HIP-1482 §4)
+// Uses `hanzo-receipt-v1:` domain separation matching `cloud/apps/o11y/poai_ingest.go`
 // ---------------------------------------------------------------------------
 
 /// Serializes `ReceiptPayload` into the canonical deterministic byte string.
@@ -891,10 +897,10 @@ pub fn compute_receipt_id(canonical: &[u8]) -> String {
     format!("rcpt-{}", &hex_full[..16])
 }
 
-/// Computes the domain-separated ML-DSA-65 signing message (`"hanzo-receipt-v2:" || sha256(canonical)`).
+/// Computes the domain-separated ML-DSA-65 signing message (`"hanzo-receipt-v1:" || sha256(canonical)`).
 pub fn receipt_signing_message(canonical: &[u8]) -> Vec<u8> {
     let digest_hex = hex_lower(&Sha256::digest(canonical));
-    format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{digest_hex}").into_bytes()
+    format!("{POAI_DOMAIN_RECEIPT_PREFIX}{digest_hex}").into_bytes()
 }
 
 /// Signs `ReceiptPayload` with FIPS 204 ML-DSA-65, returning `(receipt_id, signature_b64)`.

@@ -9,9 +9,9 @@
 //! - Only NIST FIPS 204 `ml-dsa-65` keys (1952 bytes) and signatures (3309 bytes)
 //!   are accepted; unsigned receipts and classical Ed25519/ECDSA/RSA keys are
 //!   unconditionally rejected.
-//! - Canonical v2 preimage (`hanzo-receipt-v2\n...`) and domain-separated signing
-//!   message (`"hanzo-receipt-v2:" || payload_sha256`) match `poaireceipt.SignV2`
-//!   and `poaireceipt.VerifyV2` byte-for-byte with empty FIPS 204 context (`&[]`).
+//! - Canonical v1 preimage (`hanzo-receipt-v1\n...`) and domain-separated signing
+//!   message (`"hanzo-receipt-v1:" || payload_sha256`) match `poaireceipt.Sign`
+//!   and `poaireceipt.Verify` byte-for-byte with empty FIPS 204 context (`&[]`).
 
 use super::policy::{hex_decode, hex_lower, NodeKeypair};
 use super::protocol::{TaskExecutionOutput, TaskLease};
@@ -24,14 +24,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-/// Canonical PoAI receipt schema version matching `poaireceipt.ReceiptVersionV2`.
-pub const POAI_RECEIPT_VERSION_V2: u32 = 2;
+/// Canonical PoAI receipt schema version matching `poaireceipt.ReceiptVersion`.
+pub const POAI_RECEIPT_VERSION: u32 = 1;
 
 /// Canonical PoAI signature algorithm identifier matching `poaireceipt.SigAlgMLDSA65`.
 pub const POAI_SIG_ALG_MLDSA65: &str = "ml-dsa-65";
 
-/// Domain separation prefix signed by ML-DSA-65 matching `poaireceipt.domainReceiptV2Prefix`.
-pub const POAI_DOMAIN_RECEIPT_V2_PREFIX: &str = "hanzo-receipt-v2:";
+/// Domain separation prefix signed by ML-DSA-65 matching `poaireceipt.domainReceiptPrefix`.
+pub const POAI_DOMAIN_RECEIPT_PREFIX: &str = "hanzo-receipt-v1:";
 
 /// Unified O11y event plane database name matching `poaireceipt.DBName`.
 pub const POAI_EVENT_DB: &str = "event";
@@ -155,7 +155,7 @@ pub fn normalize_hash32(raw: &str) -> Result<String, String> {
     Ok(clean)
 }
 
-/// Canonical protocol-versioned v2 ML-DSA-65 compute receipt wire format shared
+/// Canonical protocol-versioned v1 ML-DSA-65 compute receipt wire format shared
 /// byte-for-byte with Cloud `apps/o11y/poai_ingest.go` (`hanzo.ai/o11y/pkg/poaireceipt`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PoAIComputeReceipt {
@@ -204,9 +204,9 @@ pub struct PoAIIngestFrame {
 }
 
 impl PoAIComputeReceipt {
-    /// Exact `hanzo-receipt-v2` canonical preimage matching Go
-    /// `poaireceipt.(*ComputeReceipt).preimageV2()` byte-for-byte (no trailing newline).
-    pub fn canonical_preimage_v2(&self) -> String {
+    /// Exact `hanzo-receipt-v1` canonical preimage matching Go
+    /// `poaireceipt.(*ComputeReceipt).preimage()` byte-for-byte (no trailing newline).
+    pub fn canonical_preimage(&self) -> String {
         let model_hash_norm = self
             .model_hash
             .trim()
@@ -215,7 +215,7 @@ impl PoAIComputeReceipt {
             .unwrap_or_else(|| self.model_hash.trim())
             .to_ascii_lowercase();
         [
-            "hanzo-receipt-v2".to_string(),
+            "hanzo-receipt-v1".to_string(),
             self.sig_alg.clone(),
             self.node_id.clone(),
             self.network.clone(),
@@ -233,9 +233,9 @@ impl PoAIComputeReceipt {
     }
 
     /// Exact domain-separated byte payload signed by ML-DSA-65:
-    /// `"hanzo-receipt-v2:" || payload_sha256`.
+    /// `"hanzo-receipt-v1:" || payload_sha256`.
     pub fn signing_message(&self) -> Vec<u8> {
-        format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{}", self.payload_sha256).into_bytes()
+        format!("{POAI_DOMAIN_RECEIPT_PREFIX}{}", self.payload_sha256).into_bytes()
     }
 
     /// Validates required schema fields matching `poaireceipt.validateSchema`.
@@ -261,18 +261,18 @@ impl PoAIComputeReceipt {
 
     /// Signs this receipt in place with FIPS 204 ML-DSA-65, populating `version`,
     /// `sig_alg`, `model_hash`, `public_key_b64`, `node_id`, `payload_sha256`,
-    /// `receipt_id`, and `signature_b64` identically to Go `poaireceipt.SignV2`.
-    pub fn sign_v2(&mut self, keypair: &NodeKeypair) -> Result<(), String> {
+    /// `receipt_id`, and `signature_b64` identically to Go `poaireceipt.Sign`.
+    pub fn sign(&mut self, keypair: &NodeKeypair) -> Result<(), String> {
         let hash_clean = normalize_hash32(&self.model_hash)
             .map_err(|e| format!("poaireceipt: invalid schema: model_hash: {e}"))?;
-        self.version = POAI_RECEIPT_VERSION_V2;
+        self.version = POAI_RECEIPT_VERSION;
         self.sig_alg = POAI_SIG_ALG_MLDSA65.to_string();
         self.model_hash = hash_clean;
         self.public_key_b64 = keypair.public_key_b64();
         self.node_id = keypair.node_id();
         self.validate_schema()?;
 
-        let preimage = self.canonical_preimage_v2();
+        let preimage = self.canonical_preimage();
         let digest = Sha256::digest(preimage.as_bytes());
         self.payload_sha256 = hex_lower(&digest);
         self.receipt_id = format!("rcpt-{}", &self.payload_sha256[..16]);
@@ -282,9 +282,9 @@ impl PoAIComputeReceipt {
         Ok(())
     }
 
-    /// Independently verifies this v2 ML-DSA-65 compute receipt matching Go
-    /// `poaireceipt.VerifyV2` byte-for-byte.
-    pub fn verify_v2(
+    /// Independently verifies this canonical v1 ML-DSA-65 compute receipt matching Go
+    /// `poaireceipt.Verify` byte-for-byte.
+    pub fn verify(
         &self,
         expected_network: Option<&str>,
         now_unix: i64,
@@ -292,9 +292,9 @@ impl PoAIComputeReceipt {
         allowed_nodes: Option<&BTreeMap<String, String>>,
         approved_models: Option<&BTreeMap<String, String>>,
     ) -> Result<(), String> {
-        if self.version != POAI_RECEIPT_VERSION_V2 || self.sig_alg != POAI_SIG_ALG_MLDSA65 {
+        if self.version != POAI_RECEIPT_VERSION || self.sig_alg != POAI_SIG_ALG_MLDSA65 {
             return Err(format!(
-                "poaireceipt: invalid schema: require version={POAI_RECEIPT_VERSION_V2} sig_alg=\"{POAI_SIG_ALG_MLDSA65}\""
+                "poaireceipt: invalid schema: require version={POAI_RECEIPT_VERSION} sig_alg=\"{POAI_SIG_ALG_MLDSA65}\""
             ));
         }
         if let Some(net) = expected_network.filter(|n| !n.is_empty()) {
@@ -335,7 +335,7 @@ impl PoAIComputeReceipt {
             }
         }
 
-        let preimage = self.canonical_preimage_v2();
+        let preimage = self.canonical_preimage();
         let expected_sha = hex_lower(&Sha256::digest(preimage.as_bytes()));
         if expected_sha != self.payload_sha256
             || format!("rcpt-{}", &self.payload_sha256[..16]) != self.receipt_id
@@ -396,7 +396,7 @@ impl PoAIComputeReceipt {
     }
 }
 
-/// Builds a canonical signed `PoAIComputeReceipt` (`version = 2`, `sig_alg = "ml-dsa-65"`)
+/// Builds a canonical signed `PoAIComputeReceipt` (`version = 1`, `sig_alg = "ml-dsa-65"`)
 /// matching `cloud/apps/o11y/poai_ingest.go` for a completed typed task.
 pub fn build_signed_poai_receipt_for_task(
     keypair: &NodeKeypair,
@@ -414,7 +414,7 @@ pub fn build_signed_poai_receipt_for_task(
         format!("model:{model}:{}", lease.payload_hash.trim()).as_bytes(),
     ));
     let mut rcpt = PoAIComputeReceipt {
-        version: POAI_RECEIPT_VERSION_V2,
+        version: POAI_RECEIPT_VERSION,
         sig_alg: POAI_SIG_ALG_MLDSA65.to_string(),
         receipt_id: String::new(),
         node_id: String::new(),
@@ -436,6 +436,6 @@ pub fn build_signed_poai_receipt_for_task(
         payload_sha256: String::new(),
         signature_b64: String::new(),
     };
-    rcpt.sign_v2(keypair)?;
+    rcpt.sign(keypair)?;
     Ok(rcpt)
 }

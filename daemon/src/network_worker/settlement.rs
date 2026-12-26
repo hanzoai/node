@@ -446,7 +446,7 @@ impl SettlementClient {
         calldata_bytes.clear();
 
         let relayer_msg = format!(
-            "hanzo-settlement-relay/2\nchain_id={}\nto={}\nidempotency_key={}\ncalldata={}\npayload_sha256={}\n",
+            "hanzo-settlement-relay/1\nchain_id={}\nto={}\nidempotency_key={}\ncalldata={}\npayload_sha256={}\n",
             self.cfg.chain_id,
             contract,
             idempotency_key,
@@ -849,6 +849,76 @@ impl SettlementClient {
             .cloned()
     }
 
+    /// Verifies on-chain receipt + finality over JSON-RPC (`eth_chainId` == configured
+    /// `chain_id`, `eth_getTransactionReceipt`, `eth_getBlockByNumber("finalized", false)`)
+    /// for all `Submitted` settlements and drives the reactive finality state machine.
+    pub fn verify_and_finalize_submitted_rpc(
+        &self,
+        min_confirmations: u64,
+    ) -> Result<Vec<FinalityTransition>, String> {
+        let (rpc_url, _, _, _) = self.check_ready()?;
+        let pending_txs: Vec<(String, u64)> = {
+            let store = self.store.lock().unwrap();
+            store
+                .entries
+                .values()
+                .filter_map(|st| match st {
+                    SettlementState::Submitted {
+                        tx_hash, chain_id, ..
+                    } => Some((tx_hash.clone(), *chain_id)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut transitions = Vec::with_capacity(pending_txs.len());
+        for (tx_hash, chain_id) in pending_txs {
+            match verify_tx_finality_rpc(&rpc_url, &tx_hash, chain_id, min_confirmations)? {
+                TxFinalityStatus::Finalized {
+                    block_number,
+                    finalized_block,
+                    ..
+                } => {
+                    transitions.push(self.on_chain_receipt(
+                        OnChainTxReceipt {
+                            tx_hash,
+                            chain_id,
+                            status: 1,
+                            block_number: Some(block_number),
+                        },
+                        finalized_block,
+                    )?);
+                }
+                TxFinalityStatus::Pending {
+                    block_number,
+                    finalized_block,
+                    ..
+                } => {
+                    transitions.push(self.on_chain_receipt(
+                        OnChainTxReceipt {
+                            tx_hash,
+                            chain_id,
+                            status: 1,
+                            block_number,
+                        },
+                        finalized_block,
+                    )?);
+                }
+                TxFinalityStatus::Reverted { block_number } => {
+                    transitions.push(self.on_chain_receipt(
+                        OnChainTxReceipt {
+                            tx_hash,
+                            chain_id,
+                            status: 0,
+                            block_number: Some(block_number),
+                        },
+                        block_number,
+                    )?);
+                }
+            }
+        }
+        Ok(transitions)
+    }
+
     /// Returns the full durable [`SettlementState`] keyed by `idempotency_key`.
     pub fn settlement_state_by_key(&self, idempotency_key: &str) -> Option<SettlementState> {
         self.store
@@ -857,6 +927,170 @@ impl SettlementClient {
             .by_idempotency_key(idempotency_key)
             .cloned()
     }
+}
+
+/// Verified on-chain finality status returned by [`verify_tx_finality_rpc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxFinalityStatus {
+    Pending {
+        block_number: Option<u64>,
+        finalized_block: u64,
+        confirmations: u64,
+    },
+    Finalized {
+        block_number: u64,
+        block_hash: String,
+        finalized_block: u64,
+        confirmations: u64,
+    },
+    Reverted {
+        block_number: u64,
+    },
+}
+
+fn jsonrpc_call(rpc_url: &str, method: &str, params: Value) -> Result<Value, String> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let resp = ureq::post(rpc_url)
+        .timeout(Duration::from_secs(15))
+        .set("Content-Type", "application/json")
+        .send_string(&body.to_string())
+        .map_err(|e| format!("chain RPC {method} on {rpc_url}: {e}"))?;
+    let val: Value = serde_json::from_reader(resp.into_reader())
+        .map_err(|e| format!("chain RPC {method} decode: {e}"))?;
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+        return Err(format!("chain RPC {method} error: {err}"));
+    }
+    Ok(val.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn parse_hex_u64(raw: &str) -> Result<u64, String> {
+    let s = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    u64::from_str_radix(s, 16).map_err(|e| format!("invalid hex u64 {raw:?}: {e}"))
+}
+
+/// Verifies on-chain transaction finality on Hanzo Network (`chainId 36963`) / EVM:
+/// 1. `eth_chainId` matches `expected_chain_id`.
+/// 2. `eth_getTransactionReceipt(tx_hash)` is present and has `status == 0x1`.
+/// 3. `eth_getBlockByNumber("finalized", false)` has `finalized_block >= tx_block`
+///    and `confirmations >= min_confirmations` (or fallback `eth_blockNumber` meets
+///    strict confirmation depth).
+pub fn verify_tx_finality_rpc(
+    rpc_url: &str,
+    tx_hash: &str,
+    expected_chain_id: u64,
+    min_confirmations: u64,
+) -> Result<TxFinalityStatus, String> {
+    let chain_hex = jsonrpc_call(rpc_url, "eth_chainId", json!([]))?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "eth_chainId returned non-string result".to_string())?;
+    let actual_chain_id = parse_hex_u64(&chain_hex)?;
+    if actual_chain_id != expected_chain_id {
+        return Err(format!(
+            "chain_id mismatch: RPC returned {actual_chain_id}, expected {expected_chain_id}"
+        ));
+    }
+
+    let receipt = jsonrpc_call(rpc_url, "eth_getTransactionReceipt", json!([tx_hash]))?;
+    if receipt.is_null() {
+        return Ok(TxFinalityStatus::Pending {
+            block_number: None,
+            finalized_block: 0,
+            confirmations: 0,
+        });
+    }
+
+    let block_hex = receipt
+        .get("blockNumber")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "transaction receipt missing blockNumber".to_string())?;
+    let tx_block = parse_hex_u64(block_hex)?;
+
+    let status_hex = receipt
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "transaction receipt missing status".to_string())?;
+    let status = parse_hex_u64(status_hex)?;
+    if status == 0 {
+        return Ok(TxFinalityStatus::Reverted {
+            block_number: tx_block,
+        });
+    }
+    if status != 1 {
+        return Err(format!("unexpected transaction receipt status {status_hex:?}"));
+    }
+
+    let block_hash = receipt
+        .get("blockHash")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    if let Ok(fin_block_val) =
+        jsonrpc_call(rpc_url, "eth_getBlockByNumber", json!(["finalized", false]))
+    {
+        if let Some(fin_hex) = fin_block_val.get("number").and_then(Value::as_str) {
+            let finalized_block = parse_hex_u64(fin_hex)?;
+            if finalized_block < tx_block {
+                return Ok(TxFinalityStatus::Pending {
+                    block_number: Some(tx_block),
+                    finalized_block,
+                    confirmations: 0,
+                });
+            }
+            let confirmations = finalized_block.saturating_sub(tx_block) + 1;
+            if confirmations < min_confirmations.max(1) {
+                return Ok(TxFinalityStatus::Pending {
+                    block_number: Some(tx_block),
+                    finalized_block,
+                    confirmations,
+                });
+            }
+            return Ok(TxFinalityStatus::Finalized {
+                block_number: tx_block,
+                block_hash,
+                finalized_block,
+                confirmations,
+            });
+        }
+    }
+
+    let head_hex = jsonrpc_call(rpc_url, "eth_blockNumber", json!([]))?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "eth_blockNumber returned non-string result".to_string())?;
+    let head_block = parse_hex_u64(&head_hex)?;
+    let required_depth = min_confirmations.max(2);
+    if head_block < tx_block {
+        return Ok(TxFinalityStatus::Pending {
+            block_number: Some(tx_block),
+            finalized_block: head_block,
+            confirmations: 0,
+        });
+    }
+    let confirmations = head_block.saturating_sub(tx_block) + 1;
+    if confirmations < required_depth {
+        return Ok(TxFinalityStatus::Pending {
+            block_number: Some(tx_block),
+            finalized_block: head_block,
+            confirmations,
+        });
+    }
+    Ok(TxFinalityStatus::Finalized {
+        block_number: tx_block,
+        block_hash,
+        finalized_block: head_block,
+        confirmations,
+    })
 }
 
 fn submit_settlement_rpc(rpc_url: &str, body: &Value) -> Result<String, String> {

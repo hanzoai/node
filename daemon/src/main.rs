@@ -119,6 +119,12 @@ fn config() -> serde_json::Value {
 }
 
 fn main() -> ExitCode {
+    // Install aws-lc-rs as the process-level rustls CryptoProvider before any
+    // Tokio task or HTTP/WebTransport client initializes TLS; daemon enables
+    // both `aws_lc_rs` (ML-KEM-1024 Pure-PQ) and `ring` features, so rustls
+    // 0.23 panics without an explicit default provider.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let active_brand = brand::current();
 
     // Self-exec chain mode invoked by Steward (preserves clean argv for `lux-node`).

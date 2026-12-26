@@ -13,7 +13,7 @@
 //!   typed workload classes and unconditionally rejects `shell`/`exec`/`command`/
 //!   `blind_holdout` workloads or models exceeding the node's safe memory tier.
 //! - Signs work receipts with the node's persistent FIPS 204 ML-DSA-65 key
-//!   (`~/.hanzo/contribute/node.ed25519`, mode `0600`) using unified `hanzo-receipt-v2:`
+//!   (`~/.hanzo/contribute/node.ed25519`, mode `0600`) using unified `hanzo-receipt-v1:`
 //!   domain separation matching Cloud `apps/o11y/poai_ingest.go` (`hanzo.ai/o11y/pkg/poaireceipt`).
 //! - Respects `when_idle_only` and `max_gpu_util <= 5%` headroom checks before leasing.
 //! - On-chain `SettlementClient` is strictly opt-in and fail-closed unless a chain RPC
@@ -37,8 +37,8 @@ mod transport;
 pub use poai_receipt::{
     build_signed_poai_receipt_for_task, derive_mldsa65_node_id, mldsa65_public_key_from_seed,
     mldsa65_sign_deterministic, mldsa65_verify, PoAIComputeReceipt, PoAIComputeReceiptRow,
-    PoAIIngestFrame, MLDSA65_PUBKEY_BYTES, MLDSA65_SIG_BYTES, POAI_DOMAIN_RECEIPT_V2_PREFIX,
-    POAI_EVENT_DB, POAI_RECEIPT_VERSION_V2, POAI_SIG_ALG_MLDSA65, POAI_TABLE_COMPUTE_RECEIPT,
+    PoAIIngestFrame, MLDSA65_PUBKEY_BYTES, MLDSA65_SIG_BYTES, POAI_DOMAIN_RECEIPT_PREFIX,
+    POAI_EVENT_DB, POAI_RECEIPT_VERSION, POAI_SIG_ALG_MLDSA65, POAI_TABLE_COMPUTE_RECEIPT,
 };
 #[allow(unused_imports)]
 pub use policy::{
@@ -57,8 +57,8 @@ pub use protocol::{
 };
 #[allow(unused_imports)]
 pub use settlement::{
-    SettlementClient, SettlementConfig, SettlementCycleReport, SettlementKind, SettlementRecord,
-    SettlementRpcPayload,
+    verify_tx_finality_rpc, SettlementClient, SettlementConfig, SettlementCycleReport,
+    SettlementKind, SettlementRecord, SettlementRpcPayload, TxFinalityStatus,
 };
 #[allow(unused_imports)]
 pub use settlement_state::{
@@ -749,7 +749,7 @@ impl NetworkWorker {
     /// 2. Ensures node registration + sends signed heartbeat with live idle status.
     /// 3. If idle (`when_idle_only` & `gpu_util <= 5%`), leases one task.
     /// 4. Runs defense-in-depth `validate_leased_task` before executing.
-    /// 5. Executes typed task, signs canonical Ed25519 receipt, and submits to Cloud.
+    /// 5. Executes typed task, signs canonical FIPS 204 ML-DSA-65 v1 receipt, and submits to Cloud.
     pub async fn run_once(&self) -> Result<TickOutcome, String> {
         self.metrics.ticks.fetch_add(1, Ordering::Relaxed);
         let policy = match self.load_active_policy() {
@@ -824,6 +824,7 @@ impl NetworkWorker {
             &output,
             now_secs() as i64,
         )?;
+        poai_receipt.verify(Some(&poai_receipt.network), 0, 0, None, None)?;
         let receipt_payload = ReceiptPayload {
             lease_id: lease.lease_id.clone(),
             task_id: lease.task_id.clone(),
@@ -847,6 +848,7 @@ impl NetworkWorker {
             &signature,
         )?;
         let submit_req = SubmitReceiptRequest {
+            version: POAI_RECEIPT_VERSION,
             receipt_id: receipt_id.clone(),
             sig_alg: POAI_SIG_ALG_MLDSA65.to_string(),
             payload: receipt_payload,
@@ -935,6 +937,7 @@ impl NetworkWorker {
             "cloud_api": cfg.cloud_api,
             "policy_path": cfg.policy_path.display().to_string(),
             "device_id": st.device_id,
+            "receipt_version": POAI_RECEIPT_VERSION,
             "sig_alg": POAI_SIG_ALG_MLDSA65,
             "mldsa65_public_key": st.public_key_hex,
             "public_key_b64": st.public_key_b64,
