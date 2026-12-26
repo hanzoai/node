@@ -672,7 +672,11 @@ impl ZapWsStream {
 
         let mut io_box: Box<dyn AsyncStream> = if tls {
             let roots = wtransport::tls::build_native_cert_store();
-            let cfg = rustls::ClientConfig::builder()
+            // Two crypto providers are linked in, so rustls cannot pick a default by itself.
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(io::Error::other)?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             let connector = TlsConnector::from(Arc::new(cfg));
@@ -1042,5 +1046,13 @@ mod tests {
         let (status, promise, body) = router_response_parts(&raw).unwrap();
         assert_eq!((status, promise, body), (200, 1, &[ZAP_WIRE_V1, 1][..]));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_secure_connect_that_is_cut_off_is_an_error_not_a_crash() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { drop(listener.accept().await) });
+        assert!(ZapWsStream::connect(&format!("wss://{addr}/v1/ws")).await.is_err());
     }
 }
