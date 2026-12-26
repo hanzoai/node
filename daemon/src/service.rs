@@ -73,7 +73,6 @@ BindPaths={LINUX_SERVICE_HOME}\n\
 InaccessiblePaths=/root /boot\n\
 ReadWritePaths={LINUX_SERVICE_HOME} -/data/models -/var/lib/hanzo -/var/lib/hanzo-chains -/mnt/nvme0/hanzo-s3\n\
 ProtectProc=invisible\n\
-ProcSubset=pid\n\
 ProtectKernelTunables=true\n\
 ProtectKernelModules=true\n\
 ProtectKernelLogs=true\n\
@@ -808,7 +807,7 @@ mod tests {
         assert!(u.contains("NoNewPrivileges=true"));
         assert!(u.contains("PrivateTmp=true"));
         assert!(u.contains("ProtectProc=invisible"));
-        assert!(u.contains("ProcSubset=pid"));
+        assert!(!u.contains("ProcSubset=pid"), "ProcSubset=pid hides /proc/meminfo needed by memory_admission");
         assert!(u.contains("ProtectKernelTunables=true"));
         assert!(u.contains("ProtectKernelModules=true"));
         assert!(u.contains("ProtectKernelLogs=true"));

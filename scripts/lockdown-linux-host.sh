@@ -191,7 +191,6 @@ BindPaths=/home/hanzo
 InaccessiblePaths=/root /boot
 ReadWritePaths=/home/hanzo -/data/models -/var/lib/hanzo -/var/lib/hanzo-chains -/mnt/nvme0/hanzo-s3 -/data/hanzo-s3 -/data/archive/s3-backups
 ProtectProc=invisible
-ProcSubset=pid
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true
