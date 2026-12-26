@@ -71,9 +71,9 @@ ProtectSystem=strict\n\
 ProtectHome=tmpfs\n\
 BindPaths={LINUX_SERVICE_HOME}\n\
 InaccessiblePaths=/root /boot\n\
-ReadWritePaths={LINUX_SERVICE_HOME} -/data/models -/var/lib/hanzo -/var/lib/hanzo-chains -/mnt/nvme0/hanzo-s3\n\
+ReadWritePaths={LINUX_SERVICE_HOME} -/data/models -/data/hanzo-s3 -/var/lib/hanzo -/var/lib/hanzo-chains -/var/lib/rancher/k3s/storage -/mnt/nvme0/hanzo-s3\n\
 ProtectProc=invisible\n\
-ProcSubset=pid\n\
+ProcSubset=all\n\
 ProtectKernelTunables=true\n\
 ProtectKernelModules=true\n\
 ProtectKernelLogs=true\n\
@@ -82,12 +82,13 @@ ProtectClock=true\n\
 ProtectHostname=true\n\
 LockPersonality=true\n\
 RestrictRealtime=true\n\
-RestrictSUIDSGID=true\n\
 RestrictNamespaces=true\n\
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_VSOCK\n\
 SystemCallArchitectures=native\n\
 SystemCallFilter=@system-service\n\
 SystemCallFilter=~@privileged @mount @module @raw-io @reboot @swap @clock @cpu-emulation @obsolete @debug\n\
+SystemCallFilter=@chown\n\
+SystemCallErrorNumber=EPERM\n\
 DevicePolicy=closed\n\
 DeviceAllow=/dev/kvm rw\n\
 DeviceAllow=/dev/net/tun rw\n\
@@ -452,7 +453,7 @@ pub fn run_uninstall(args: &[String]) -> i32 {
 
 #[cfg(target_os = "linux")]
 fn ensure_linux_service_user() -> Result<(), String> {
-    let exists = std::process::Command::new("id")
+    let exists = crate::proc::bg_std_cmd("id")
         .arg("-u")
         .arg(LINUX_SERVICE_USER)
         .stdout(std::process::Stdio::null())
@@ -461,7 +462,7 @@ fn ensure_linux_service_user() -> Result<(), String> {
         .map(|s| s.success())
         .unwrap_or(false);
     if !exists {
-        let st = std::process::Command::new("useradd")
+        let st = crate::proc::bg_std_cmd("useradd")
             .args([
                 "--system",
                 "--home-dir",
@@ -478,7 +479,7 @@ fn ensure_linux_service_user() -> Result<(), String> {
         }
     }
     for grp in ["kvm", "render", "video"] {
-        let has_grp = std::process::Command::new("getent")
+        let has_grp = crate::proc::bg_std_cmd("getent")
             .args(["group", grp])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -486,20 +487,20 @@ fn ensure_linux_service_user() -> Result<(), String> {
             .map(|s| s.success())
             .unwrap_or(false);
         if has_grp {
-            let _ = std::process::Command::new("usermod")
+            let _ = crate::proc::bg_std_cmd("usermod")
                 .args(["-aG", grp, LINUX_SERVICE_USER])
                 .status();
         }
     }
     let jail = Path::new(LINUX_SERVICE_HOME);
     std::fs::create_dir_all(jail).map_err(|e| format!("mkdir {}: {e}", jail.display()))?;
-    let _ = std::process::Command::new("chown")
+    let _ = crate::proc::bg_std_cmd("chown")
         .args([
             &format!("{LINUX_SERVICE_USER}:{LINUX_SERVICE_USER}"),
             LINUX_SERVICE_HOME,
         ])
         .status();
-    let _ = std::process::Command::new("chmod")
+    let _ = crate::proc::bg_std_cmd("chmod")
         .args(["0750", LINUX_SERVICE_HOME])
         .status();
     Ok(())
@@ -530,7 +531,7 @@ fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, Str
 
     let scope: &[&str] = if system { &[] } else { &["--user"] };
     let run_ctl = |sub: &[&str]| -> Result<(), String> {
-        let mut cmd = std::process::Command::new("systemctl");
+        let mut cmd = crate::proc::bg_std_cmd("systemctl");
         cmd.args(scope).args(sub);
         let st = cmd.status().map_err(|e| format!("systemctl {}: {e}", sub.join(" ")))?;
         if !st.success() {
@@ -543,7 +544,7 @@ fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, Str
 
     if !system {
         if let Ok(user) = std::env::var("USER") {
-            let _ = std::process::Command::new("loginctl")
+            let _ = crate::proc::bg_std_cmd("loginctl")
                 .args(["enable-linger", &user])
                 .status();
         }
@@ -562,7 +563,7 @@ fn uninstall_platform(home: &Path, system: bool) -> Result<String, String> {
         home.join(".config/systemd/user").join(LINUX_UNIT_NAME)
     };
     let scope: &[&str] = if system { &[] } else { &["--user"] };
-    let _ = std::process::Command::new("systemctl")
+    let _ = crate::proc::bg_std_cmd("systemctl")
         .args(scope)
         .args(["disable", "--now", LINUX_UNIT_NAME])
         .status();
@@ -570,7 +571,7 @@ fn uninstall_platform(home: &Path, system: bool) -> Result<String, String> {
         std::fs::remove_file(&unit_path)
             .map_err(|e| format!("remove {}: {e}", unit_path.display()))?;
     }
-    let _ = std::process::Command::new("systemctl")
+    let _ = crate::proc::bg_std_cmd("systemctl")
         .args(scope)
         .arg("daemon-reload")
         .status();
@@ -579,7 +580,7 @@ fn uninstall_platform(home: &Path, system: bool) -> Result<String, String> {
 
 #[cfg(target_os = "macos")]
 fn ensure_macos_service_user() -> Result<(), String> {
-    let exists = std::process::Command::new("id")
+    let exists = crate::proc::bg_std_cmd("id")
         .args(["-u", MACOS_SERVICE_USER])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -589,12 +590,12 @@ fn ensure_macos_service_user() -> Result<(), String> {
     if !exists {
         let mut chosen_id = 450u32;
         while chosen_id < 499 {
-            let uid_taken = std::process::Command::new("dscl")
+            let uid_taken = crate::proc::bg_std_cmd("dscl")
                 .args([".", "-search", "/Users", "UniqueID", &chosen_id.to_string()])
                 .output()
                 .map(|o| !o.stdout.is_empty())
                 .unwrap_or(true);
-            let gid_taken = std::process::Command::new("dscl")
+            let gid_taken = crate::proc::bg_std_cmd("dscl")
                 .args([".", "-search", "/Groups", "PrimaryGroupID", &chosen_id.to_string()])
                 .output()
                 .map(|o| !o.stdout.is_empty())
@@ -619,7 +620,7 @@ fn ensure_macos_service_user() -> Result<(), String> {
             vec![".", "-create", &usr_path, "NFSHomeDirectory", MACOS_SERVICE_HOME],
             vec![".", "-create", &usr_path, "IsHidden", "1"],
         ] {
-            let st = std::process::Command::new("dscl")
+            let st = crate::proc::bg_std_cmd("dscl")
                 .args(&args)
                 .status()
                 .map_err(|e| format!("dscl {}: {e}", args.join(" ")))?;
@@ -631,14 +632,14 @@ fn ensure_macos_service_user() -> Result<(), String> {
     let jail = Path::new(MACOS_SERVICE_HOME);
     std::fs::create_dir_all(jail.join("Library/Logs/Hanzo"))
         .map_err(|e| format!("mkdir {}: {e}", jail.display()))?;
-    let _ = std::process::Command::new("chown")
+    let _ = crate::proc::bg_std_cmd("chown")
         .args([
             "-R",
             &format!("{MACOS_SERVICE_USER}:{MACOS_SERVICE_USER}"),
             MACOS_SERVICE_HOME,
         ])
         .status();
-    let _ = std::process::Command::new("chmod")
+    let _ = crate::proc::bg_std_cmd("chmod")
         .args(["0750", MACOS_SERVICE_HOME])
         .status();
     Ok(())
@@ -673,10 +674,10 @@ fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, Str
     std::fs::write(&plist_path, content)
         .map_err(|e| format!("write {}: {e}", plist_path.display()))?;
     if system {
-        let _ = std::process::Command::new("chown")
+        let _ = crate::proc::bg_std_cmd("chown")
             .args(["root:wheel", &plist_path.display().to_string()])
             .status();
-        let _ = std::process::Command::new("chmod")
+        let _ = crate::proc::bg_std_cmd("chmod")
             .args(["0644", &plist_path.display().to_string()])
             .status();
     }
@@ -687,10 +688,10 @@ fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, Str
         let uid = unsafe { libc::getuid() };
         format!("gui/{uid}")
     };
-    let _ = std::process::Command::new("launchctl")
+    let _ = crate::proc::bg_std_cmd("launchctl")
         .args(["bootout", &domain, &plist_path.display().to_string()])
         .status();
-    let st = std::process::Command::new("launchctl")
+    let st = crate::proc::bg_std_cmd("launchctl")
         .args(["bootstrap", &domain, &plist_path.display().to_string()])
         .status()
         .map_err(|e| format!("launchctl bootstrap: {e}"))?;
@@ -716,7 +717,7 @@ fn uninstall_platform(home: &Path, system: bool) -> Result<String, String> {
         let uid = unsafe { libc::getuid() };
         format!("gui/{uid}")
     };
-    let _ = std::process::Command::new("launchctl")
+    let _ = crate::proc::bg_std_cmd("launchctl")
         .args(["bootout", &domain, &plist_path.display().to_string()])
         .status();
     if plist_path.exists() {
@@ -729,14 +730,14 @@ fn uninstall_platform(home: &Path, system: bool) -> Result<String, String> {
 #[cfg(target_os = "windows")]
 fn install_platform(exe: &Path, _home: &Path, system: bool) -> Result<String, String> {
     let args = windows_schtasks_create_args(exe, system);
-    let st = std::process::Command::new("schtasks.exe")
+    let st = crate::proc::bg_std_cmd("schtasks.exe")
         .args(&args)
         .status()
         .map_err(|e| format!("schtasks /Create: {e}"))?;
     if !st.success() {
         return Err(format!("schtasks /Create exited with {st}"));
     }
-    let _ = std::process::Command::new("schtasks.exe")
+    let _ = crate::proc::bg_std_cmd("schtasks.exe")
         .args(["/Run", "/TN", WINDOWS_TASK_NAME])
         .status();
     Ok(format!(
@@ -747,10 +748,10 @@ fn install_platform(exe: &Path, _home: &Path, system: bool) -> Result<String, St
 
 #[cfg(target_os = "windows")]
 fn uninstall_platform(_home: &Path, _system: bool) -> Result<String, String> {
-    let _ = std::process::Command::new("schtasks.exe")
+    let _ = crate::proc::bg_std_cmd("schtasks.exe")
         .args(["/End", "/TN", WINDOWS_TASK_NAME])
         .status();
-    let st = std::process::Command::new("schtasks.exe")
+    let st = crate::proc::bg_std_cmd("schtasks.exe")
         .args(["/Delete", "/F", "/TN", WINDOWS_TASK_NAME])
         .status()
         .map_err(|e| format!("schtasks /Delete: {e}"))?;
@@ -814,7 +815,8 @@ mod tests {
         assert!(u.contains("NoNewPrivileges=true"));
         assert!(u.contains("PrivateTmp=true"));
         assert!(u.contains("ProtectProc=invisible"));
-        assert!(u.contains("ProcSubset=pid"));
+        // hanzod sizes guests and engines from /proc/meminfo.
+        assert!(u.contains("ProcSubset=all"));
         assert!(u.contains("ProtectKernelTunables=true"));
         assert!(u.contains("ProtectKernelModules=true"));
         assert!(u.contains("ProtectKernelLogs=true"));
@@ -823,7 +825,13 @@ mod tests {
         assert!(u.contains("ProtectHostname=true"));
         assert!(u.contains("LockPersonality=true"));
         assert!(u.contains("RestrictRealtime=true"));
-        assert!(u.contains("RestrictSUIDSGID=true"));
+        // Guests set the setgid bit on shared folders through virtiofsd.
+        assert!(!u.contains("RestrictSUIDSGID"));
+        // virtiofsd tries calls it may not make and goes on without them: they
+        // must be refused, not end the process.
+        assert!(u.contains("SystemCallErrorNumber=EPERM"));
+        let deny = u.find("SystemCallFilter=~@privileged").unwrap();
+        assert!(u.find("SystemCallFilter=@chown").unwrap() > deny);
         assert!(u.contains("RestrictNamespaces=true"));
         assert!(u.contains("SystemCallFilter=@system-service"));
         assert!(u.contains("DevicePolicy=closed"));
