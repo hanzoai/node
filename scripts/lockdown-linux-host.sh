@@ -101,14 +101,34 @@ for u in \
     systemctl --user disable --now "$u" 2>/dev/null || true
 done
 
-echo "=== 6. Prepare empty Hanzo storage ==="
+echo "=== 6. Migrate legacy /var/lib/rancher & /etc/rancher paths to /var/lib/hanzo & /etc/hanzo ==="
 install -d -m 0750 -o hanzo -g hanzo /var/lib/hanzo
-install -d -m 0750 -o hanzo -g hanzo /var/lib/hanzo/storage
-
-echo "=== 7. Copy initial Hanzo files into /home/hanzo & lock /home/$HUMAN to 0700 ==="
-if [[ -d "$HUMAN_HOME/.hanzo" ]]; then
-  rsync -a --sparse --chown=hanzo:hanzo "$HUMAN_HOME/.hanzo/" /home/hanzo/.hanzo/
+if [[ -d /var/lib/rancher/k3s/storage && ! -d /var/lib/hanzo/storage ]]; then
+  mv /var/lib/rancher/k3s/storage /var/lib/hanzo/storage
 fi
+install -d -m 0750 -o hanzo -g hanzo /var/lib/hanzo/storage
+rm -rf /var/lib/rancher 2>/dev/null || true
+
+if [[ -d /etc/rancher/k3s && ! -d /etc/hanzo/k3s ]]; then
+  install -d -m 0750 -o root -g hanzo /etc/hanzo
+  mv /etc/rancher/k3s /etc/hanzo/k3s
+  chown -R root:hanzo /etc/hanzo/k3s
+fi
+rm -rf /etc/rancher 2>/dev/null || true
+
+echo "=== 6b. Reassign hanzo-k3s0 TAP owner from $HUMAN to hanzo ==="
+if [[ -f /usr/local/sbin/hanzo-k3s-tap-up.sh ]]; then
+  sed -i -E "s/user[[:space:]]+$HUMAN\b/user hanzo/g" /usr/local/sbin/hanzo-k3s-tap-up.sh
+  ip link del hanzo-k3s0 2>/dev/null || true
+  bash /usr/local/sbin/hanzo-k3s-tap-up.sh
+fi
+
+echo "=== 7. Migrate hanzod & VM state into /home/hanzo & lock /home/$HUMAN to 0700 ==="
+for rel in local-prod .hanzo .luxd-fleet hanzo-s3; do
+  if [[ -d "$HUMAN_HOME/$rel" ]]; then
+    rsync -a --sparse --chown=hanzo:hanzo "$HUMAN_HOME/$rel/" "/home/hanzo/$rel/"
+  fi
+done
 # Rewrite any remaining human-home paths inside copied local-prod conninfo & boot scripts
 for cfgfile in \
   /home/hanzo/local-prod/pg-probe.conninfo \
@@ -132,6 +152,7 @@ if [[ -d /home/hanzo/.luxd-fleet ]]; then
       >/home/hanzo/.luxd-fleet/pq-finality.txt
   fi
 fi
+chown -R hanzo:hanzo /home/hanzo
 chmod 0750 /home/hanzo
 chmod 0700 "$HUMAN_HOME"
 
@@ -139,6 +160,9 @@ if [[ -d /data/models ]]; then
   chown "$HUMAN":hanzo /data/models
   chmod 0775 /data/models
 fi
+for d in /var/lib/hanzo /var/lib/hanzo-chains /mnt/nvme0/hanzo-s3 /data/hanzo-s3 /data/archive/s3-backups; do
+  [[ -d "$d" ]] && chown -R hanzo:hanzo "$d" || true
+done
 
 echo "=== 8. Install zero-capability /etc/systemd/system/hanzo.service + rewritten drop-ins ==="
 cat >/etc/systemd/system/hanzo.service <<'EOF'
