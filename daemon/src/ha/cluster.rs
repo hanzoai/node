@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore};
 use tokio::task::JoinHandle;
 
 pub const HEALTH_KEY: &str = "/registry/health";
@@ -882,7 +882,7 @@ pub struct QuasarBackend {
     sync_failures: AtomicU64,
     /// Serializes every read-decide-persist-install sequence over the term and
     /// the vote, so a promise is on disk before it is visible or acknowledged.
-    promise_mu: AsyncMutex<()>,
+    promise_mu: Arc<AsyncMutex<()>>,
     /// Serializes changes to the store from peers: appends, pushed snapshots,
     /// certified commits and the apply step of a pull. Never held across a call
     /// to another node.
@@ -1021,7 +1021,7 @@ impl QuasarBackend {
             progress: StdMutex::new(HashMap::new()),
             sync_error: StdMutex::new(String::new()),
             sync_failures: AtomicU64::new(0),
-            promise_mu: AsyncMutex::new(()),
+            promise_mu: Arc::new(AsyncMutex::new(())),
             sync_mu: AsyncMutex::new(()),
             pull_mu: AsyncMutex::new(()),
             probe_mu: AsyncMutex::new(()),
@@ -1435,23 +1435,30 @@ impl QuasarBackend {
     }
 
     /// Writes `(term, voted_for)` to disk and only then makes it visible.
-    /// `promise_mu` must be held. On error nothing has changed.
-    async fn install_promise(&self, term: u64, voted_for: &str) -> Result<(), BackendError> {
+    /// `held` is the lock of `promise_mu`. The write takes it along, so that it stays locked until
+    /// the write is over even when the caller has gone away: two writes at once would trip over
+    /// each other's file, and a late one would put an older term back. On error nothing has changed.
+    async fn install_promise(
+        &self,
+        held: OwnedMutexGuard<()>,
+        term: u64,
+        voted_for: &str,
+    ) -> Result<(), BackendError> {
         let started = Instant::now();
         let dir = self.cfg.data_dir.clone();
         let hs = HardState {
             term,
             voted_for: voted_for.to_string(),
         };
-        tokio::task::spawn_blocking(move || hardstate::save(&dir, &hs))
+        let (saved, _held) = tokio::task::spawn_blocking(move || (hardstate::save(&dir, &hs), held))
             .await
-            .map_err(|e| BackendError::Internal(format!("quasar persist term join: {e}")))?
-            .map_err(|e| {
-                if e.kind() != io::ErrorKind::InvalidInput {
-                    self.storage_failed(&e, &format!("persist term {term}: {e}"));
-                }
-                BackendError::Internal(format!("quasar persist term {term}: {e}"))
-            })?;
+            .map_err(|e| BackendError::Internal(format!("quasar persist term join: {e}")))?;
+        saved.map_err(|e| {
+            if e.kind() != io::ErrorKind::InvalidInput {
+                self.storage_failed(&e, &format!("persist term {term}: {e}"));
+            }
+            BackendError::Internal(format!("quasar persist term {term}: {e}"))
+        })?;
         self.persist_bft_term_if_needed(term).await?;
         if started.elapsed() > self.cfg.heartbeat_interval {
             crate::proc::rate_limited_eprintln(
@@ -1472,6 +1479,18 @@ impl QuasarBackend {
         Ok(())
     }
 
+    /// The lock a promise is made under, for a member that may still make one.
+    async fn promise(&self) -> Result<OwnedMutexGuard<()>, BackendError> {
+        let held = Arc::clone(&self.promise_mu).lock_owned().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(BackendError::Internal("quasar: member stopped".into()));
+        }
+        if self.halted() {
+            return Err(BackendError::Internal("quasar: member halted".into()));
+        }
+        Ok(held)
+    }
+
     /// Joins `term` behind `writer`, durably, before the caller acknowledges
     /// anything from it. A lower term is refused. At the same term a different
     /// writer moves the vote: terms are partitioned by member (`next_term`), so
@@ -1480,10 +1499,7 @@ impl QuasarBackend {
     /// writers from both committing a revision is the replica's own log, which
     /// refuses a second entry for a revision it already holds.
     async fn follow(&self, term: u64, writer: Option<&str>) -> Result<Grant, BackendError> {
-        let _promise = self.promise_mu.lock().await;
-        if self.halted() {
-            return Err(BackendError::Internal("quasar: member halted".into()));
-        }
+        let promise = self.promise().await?;
         let (cur, voted) = {
             let st = self.state.read().unwrap();
             (st.term, st.voted_for.clone())
@@ -1498,7 +1514,7 @@ impl QuasarBackend {
         }
         let vote = writer.unwrap_or(if term == cur { voted.as_str() } else { "" });
         if term > cur || vote != voted {
-            self.install_promise(term, vote).await?;
+            self.install_promise(promise, term, vote).await?;
         }
         Ok(Grant::Granted(term))
     }
@@ -1507,10 +1523,7 @@ impl QuasarBackend {
     /// above every term this node has joined; if another term was joined in the
     /// meantime the claim fails and the caller starts over.
     async fn claim_term(&self, term: u64) -> Result<u64, BackendError> {
-        let _promise = self.promise_mu.lock().await;
-        if self.halted() {
-            return Err(BackendError::Internal("quasar: member halted".into()));
-        }
+        let promise = self.promise().await?;
         if term <= self.state.read().unwrap().term {
             return Err(BackendError::NoLeader);
         }
@@ -1519,7 +1532,7 @@ impl QuasarBackend {
                 "quasar: term {term} is past the ceiling"
             )));
         }
-        self.install_promise(term, &self.cfg.node_id).await?;
+        self.install_promise(promise, term, &self.cfg.node_id).await?;
         Ok(term)
     }
 
@@ -4385,6 +4398,8 @@ impl StorageBackend for Arc<QuasarBackend> {
             t.abort();
         }
         self.transport.close().await;
+        // A promise on its way to the disk ends before the folder is given up.
+        drop(self.promise_mu.lock().await);
         let _ = self.store.close_async().await;
         if let Some(ref bft) = self.bft {
             bft.close_async().await;

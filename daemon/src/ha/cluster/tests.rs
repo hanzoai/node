@@ -1691,6 +1691,23 @@ async fn stood_down_until_released(b: &Arc<QuasarBackend>) {
     panic!("the member never rejoined");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promise_whose_caller_went_away_does_not_trip_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    let mut term = 10;
+    for _ in 0..200 {
+        term += 1;
+        let _ = tokio::time::timeout(Duration::ZERO, b.follow(term, Some("n1"))).await;
+        term += 1;
+        assert!(matches!(b.follow(term, Some("n1")).await, Ok(Grant::Granted(t)) if t == term));
+        let kept = hardstate::load(dir.path()).unwrap().expect("state file");
+        assert_eq!(kept.term, term, "an older promise was written over a newer one");
+    }
+    assert!(!b.halted());
+    StorageBackend::stop(&b).await;
+}
+
 #[tokio::test]
 async fn a_member_that_ran_out_of_room_stands_down_and_rejoins_without_a_restart() {
     let dir = tempfile::tempdir().unwrap();
