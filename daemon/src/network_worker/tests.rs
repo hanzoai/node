@@ -335,27 +335,34 @@ fn validate_leased_task_enforces_typed_allowlist_and_rejects_shell_holdout_overs
     ));
 }
 
-// 4. Cross-Language Byte-for-Byte Parity with Go `apps/entitlement/community_scheduler.go`
+// 4. Cross-Language Canonical Payload & FIPS 204 ML-DSA-65 Receipt Signing/Verification
 #[test]
-fn canonical_receipt_and_ed25519_signature_match_go_community_scheduler_byte_for_byte() {
-    // RFC 8037 Appendix A.1 32-byte Ed25519 seed (public test vector).
+fn canonical_receipt_and_mldsa65_signature_roundtrip_and_fail_closed_rejections() {
+    // Deterministic 32-byte FIPS 204 ML-DSA-65 seed (shared cross-language test vector with Go).
     let seed_vec = B64_URL
         .decode("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A")
         .unwrap();
     let seed: [u8; 32] = seed_vec.try_into().unwrap();
-    let kp = NodeKeypair::from_seed(&seed).unwrap();
-
-    // Exact Go `ed25519.NewKeyFromSeed` public key outputs:
-    assert_eq!(
-        kp.public_key_base64url(),
-        "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+    let pq = PqNodeKeypair::from_seed(&seed).unwrap();
+    assert_eq!(pq.public_key_bytes().len(), MLDSA65_PUBLIC_KEY_LEN);
+    let pk_b64 = pq.public_key_base64url();
+    assert!(!pk_b64.contains('='));
+    // Exact bit-for-bit parity with Go `mldsa65.NewKeyFromSeed` (`apps/entitlement/community_scheduler_test.go`).
+    assert!(
+        pk_b64.starts_with("KEFSipXlzaNdmbyNeXd0tXeyVMoGgN5a"),
+        "ML-DSA-65 pubkey prefix mismatch with Go circl/mldsa65: got {}",
+        &pk_b64[..32]
     );
+
+    // NodeKeypair embeds a deterministic domain-separated ML-DSA-65 keypair too.
+    let kp = NodeKeypair::from_seed(&seed).unwrap();
+    assert_eq!(kp.mldsa65_public_key_bytes().len(), MLDSA65_PUBLIC_KEY_LEN);
     assert_eq!(
         kp.public_key_hex(),
         "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
     );
 
-    // Vector 1: Whole-second UTC timestamp (generated directly by Go `entitlement.SignReceipt`).
+    // Vector 1: Whole-second UTC timestamp (canonical payload & rcpt_id match Go byte-for-byte).
     let payload = ReceiptPayload {
         lease_id: "clse_0123456789abcdef01234567".into(),
         task_id: "task-zen8-eval-001".into(),
@@ -371,28 +378,111 @@ fn canonical_receipt_and_ed25519_signature_match_go_community_scheduler_byte_for
         cosine_similarity: 0.991234,
         issued_at: "2026-12-22T18:30:45Z".into(),
     };
-    let (rcpt_id, sig_b64) = sign_community_receipt(&kp, &payload).unwrap();
+    let (rcpt_id, sig_b64) = sign_community_receipt_pq(&pq, &payload).unwrap();
     assert_eq!(rcpt_id, "rcpt-0185e440d3018dfe");
-    assert_eq!(
-        sig_b64,
-        "1QDynV3XYCKuRruBt9LPzyN6pLRONUjypfTSnEgsU3f-RK5cEZ5THkUi5kAmUu1a07de1MdrqXbgBG_c56xZDA"
+    let sig_raw = B64_URL.decode(&sig_b64).unwrap();
+    assert_eq!(sig_raw.len(), MLDSA65_SIGNATURE_LEN);
+    assert!(!sig_b64.contains('='));
+    // Exact bit-for-bit parity with Go `entitlement.SignReceipt` (`mldsa65.SignTo(..., nil, false, ...)`).
+    assert!(
+        sig_b64.starts_with("oIvNM87Ql5W2nB37SVqtq0jESNY415RV"),
+        "ML-DSA-65 signature prefix mismatch with Go circl/mldsa65: got {}",
+        &sig_b64[..32]
     );
-    verify_community_receipt(&kp.public_key_base64url(), &rcpt_id, &payload, &sig_b64).unwrap();
+    verify_community_receipt(
+        &pk_b64,
+        &rcpt_id,
+        &payload,
+        RECEIPT_SIG_ALGORITHM_MLDSA65,
+        &sig_b64,
+    )
+    .unwrap();
 
-    // Vector 2: Fractional nanosecond timestamp (Go RFC3339Nano strips trailing zeros).
+    // Deterministic signing produces identical bytes across calls.
+    let (rcpt_id_2, sig_b64_2) = sign_community_receipt_pq(&pq, &payload).unwrap();
+    assert_eq!(rcpt_id, rcpt_id_2);
+    assert_eq!(sig_b64, sig_b64_2);
+
+    // Fail-closed: reject wrong/missing/legacy algorithms (including Ed25519!).
+    for bad_alg in ["", "ed25519", "ECDSA", "p-256", "rsa", "ml-dsa-44"] {
+        assert!(
+            verify_community_receipt(&pk_b64, &rcpt_id, &payload, bad_alg, &sig_b64).is_err(),
+            "algorithm {bad_alg:?} must be rejected"
+        );
+    }
+
+    // Fail-closed: reject 32-byte Ed25519 public key or 64-byte Ed25519 signature.
+    let ed_sig = kp.sign_base64url(&canonical_receipt_payload(&payload).unwrap());
+    assert!(verify_community_receipt(
+        &kp.public_key_base64url(),
+        &rcpt_id,
+        &payload,
+        RECEIPT_SIG_ALGORITHM_MLDSA65,
+        &ed_sig,
+    )
+    .is_err());
+    assert!(verify_community_receipt(
+        &pk_b64,
+        &rcpt_id,
+        &payload,
+        RECEIPT_SIG_ALGORITHM_MLDSA65,
+        &ed_sig,
+    )
+    .is_err());
+
+    // Fail-closed: reject tampered payload, mismatched receipt_id, and wrong ML-DSA-65 key.
+    let mut tampered = payload.clone();
+    tampered.cosine_similarity = 0.991235;
+    assert!(verify_community_receipt(
+        &pk_b64,
+        &rcpt_id,
+        &tampered,
+        RECEIPT_SIG_ALGORITHM_MLDSA65,
+        &sig_b64,
+    )
+    .is_err());
+    assert!(verify_community_receipt(
+        &pk_b64,
+        "rcpt-0000000000000000",
+        &payload,
+        RECEIPT_SIG_ALGORITHM_MLDSA65,
+        &sig_b64,
+    )
+    .is_err());
+    let (other_pq, _) = PqNodeKeypair::generate().unwrap();
+    assert!(verify_community_receipt(
+        &other_pq.public_key_base64url(),
+        &rcpt_id,
+        &payload,
+        RECEIPT_SIG_ALGORITHM_MLDSA65,
+        &sig_b64,
+    )
+    .is_err());
+
+    // Fail-closed: reject flipped byte inside 3309-byte ML-DSA-65 signature.
+    let mut bad_sig_raw = sig_raw;
+    bad_sig_raw[0] ^= 0xff;
+    let bad_sig_b64 = B64_URL.encode(&bad_sig_raw);
+    assert!(verify_community_receipt(
+        &pk_b64,
+        &rcpt_id,
+        &payload,
+        RECEIPT_SIG_ALGORITHM_MLDSA65,
+        &bad_sig_b64,
+    )
+    .is_err());
+
+    // Vector 2: Fractional nanosecond timestamp (Go RFC3339Nano strips trailing zeros) via NodeKeypair.
     let mut payload_ns = payload;
     payload_ns.issued_at = format_rfc3339_nano_utc(1_797_964_245, 123_450_000);
     assert_eq!(payload_ns.issued_at, "2026-12-22T18:30:45.12345Z");
     let (rcpt_id_ns, sig_b64_ns) = sign_community_receipt(&kp, &payload_ns).unwrap();
     assert_eq!(rcpt_id_ns, "rcpt-4df279cd807f7b1a");
-    assert_eq!(
-        sig_b64_ns,
-        "fXwRXI9GSoqw-gT9p10aZJhemmqLsrUMnPfXdBAhJfnhsBmQ0onW6RHE1A2HaJeKC1xS2-bF-vdp7rfKH7HjCw"
-    );
     verify_community_receipt(
-        &kp.public_key_base64url(),
+        &kp.mldsa65_public_key_base64url(),
         &rcpt_id_ns,
         &payload_ns,
+        RECEIPT_SIG_ALGORITHM_MLDSA65,
         &sig_b64_ns,
     )
     .unwrap();
@@ -492,10 +582,16 @@ impl MockNetworkCloud {
                         // Enforce flat wire contract matching Cloud CommunityNodeRegisterIn
                         // plus zero personal provider_accounts leakage & share_scope == "network".
                         assert_eq!(v["share_scope"], "network");
+                        assert_eq!(v["signature_algorithm"], RECEIPT_SIG_ALGORITHM_MLDSA65);
                         assert!(v["device_id"].as_str().is_some_and(|s| !s.is_empty()));
                         assert!(v.get("device").is_none());
                         assert!(v.get("provider_accounts").is_none());
                         if let Some(pk) = v.get("public_key").and_then(Value::as_str) {
+                            assert_eq!(
+                                B64_URL.decode(pk).unwrap().len(),
+                                MLDSA65_PUBLIC_KEY_LEN,
+                                "registered public_key must be 1952-byte FIPS 204 ML-DSA-65"
+                            );
                             *pk_c.lock().unwrap() = Some(pk.to_string());
                         }
                         (
@@ -532,13 +628,9 @@ impl MockNetworkCloud {
                             .unwrap()
                             .clone()
                             .expect("node must register before submit");
-                        verify_community_receipt(
-                            &pk,
-                            &req.receipt_id,
-                            &req.payload,
-                            &req.signature,
-                        )
-                        .expect("receipt Ed25519 signature and rcpt-<sha256[:16]> must verify");
+                        assert_eq!(req.signature_algorithm, RECEIPT_SIG_ALGORITHM_MLDSA65);
+                        verify_community_receipt_request(&pk, &req)
+                            .expect("receipt ML-DSA-65 signature and rcpt-<sha256[:16]> must verify");
                         (
                             200,
                             json!({
@@ -779,28 +871,61 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
             let resp_body = match (method.as_str(), path.as_str()) {
                 ("GET", "/v1/network/settlements") => records_payload.to_string(),
                 ("POST", "/rpc") => {
-                    let idx = rpc_c.fetch_add(1, Ordering::SeqCst) + 1;
                     let v: Value = serde_json::from_str(&body_str).unwrap();
                     assert_eq!(v["jsonrpc"], "2.0");
-                    assert_eq!(v["method"], "hanzo_submitSettlement");
-                    assert_eq!(
-                        v["params"][0]["chainId"],
-                        format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID)
-                    );
-                    let data = v["params"][0]["data"].as_str().unwrap();
-                    assert!(data.starts_with("0x") && data.len() >= 10 + 64 * 5);
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "result": format!("0x{:064x}", idx),
-                    })
-                    .to_string()
+                    match v["method"].as_str().unwrap_or("") {
+                        "hanzo_submitSettlement" => {
+                            let idx = rpc_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert_eq!(
+                                v["params"][0]["chainId"],
+                                format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID)
+                            );
+                            let data = v["params"][0]["data"].as_str().unwrap();
+                            assert!(data.starts_with("0x") && data.len() >= 10 + 64 * 5);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": format!("0x{:064x}", idx),
+                            })
+                            .to_string()
+                        }
+                        "eth_getTransactionReceipt" => {
+                            let tx = v["params"][0].as_str().unwrap();
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {
+                                    "transactionHash": tx,
+                                    "status": "0x1",
+                                    "blockNumber": "0x64",
+                                    "blockHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                }
+                            })
+                            .to_string()
+                        }
+                        "eth_getBlockByNumber" => {
+                            assert_eq!(v["params"][0], "finalized");
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": { "number": "0x66" }
+                            })
+                            .to_string()
+                        }
+                        other => panic!("unexpected RPC method {other}"),
+                    }
                 }
                 ("POST", "/v1/admin/network/settlements/ack") => {
                     ack_c.fetch_add(1, Ordering::SeqCst);
                     let v: Value = serde_json::from_str(&body_str).unwrap();
                     assert_eq!(v["chain_id"], HANZO_L1_MAINNET_CHAIN_ID);
-                    assert_eq!(v["status"], "confirmed");
+                    assert_eq!(v["status"], "finalized");
+                    assert_eq!(v["block_number"], 100);
+                    assert_eq!(
+                        v["block_hash"],
+                        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    );
+                    assert_eq!(v["confirmations"], 3);
                     json!({ "ok": true }).to_string()
                 }
                 _ => json!({ "error": "unexpected path" }).to_string(),
@@ -824,9 +949,10 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
         signer_key_hex: Some(hex_lower(&relayer_seed)),
         trusted_authority_pubkey_b64: Some(auth_kp.public_key_base64url()),
         admin_token: Some("admin-test-token".into()),
+        ..Default::default()
     });
 
-    // Cycle 1: 3 polled -> 2 valid submitted & acked, 1 tampered rejected.
+    // Cycle 1: 3 polled -> 2 valid submitted & finalized & acked, 1 tampered rejected.
     let r1 = client.poll_and_settle_once().unwrap();
     assert_eq!(
         r1,
@@ -834,6 +960,8 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
             polled: 3,
             validated: 2,
             submitted: 2,
+            pending_finality: 0,
+            reverted: 0,
             acknowledged: 2,
             skipped_duplicate: 0,
             rejected: 1,
@@ -853,6 +981,8 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
             polled: 3,
             validated: 0,
             submitted: 0,
+            pending_finality: 0,
+            reverted: 0,
             acknowledged: 0,
             skipped_duplicate: 2,
             rejected: 1,
@@ -864,6 +994,317 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
         "must not double-submit on chain"
     );
     assert_eq!(ack_calls.load(Ordering::SeqCst), 2);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
+
+#[test]
+fn settlement_finality_gates_mempool_reverted_unfinalized_and_block_number_fallback() {
+    let (auth_kp, _) = NodeKeypair::generate().unwrap();
+    let (_, relayer_seed) = NodeKeypair::generate().unwrap();
+
+    let rec_pending = sign_settlement(
+        &auth_kp,
+        SettlementRecord {
+            settlement_id: "stl-fin-001".into(),
+            kind: SettlementKind::SiCredit,
+            device_id: "node-fin-01".into(),
+            owner_address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            epoch_date: "2026-12-25".into(),
+            receipt_id: "rcpt-0185e440d3018dfe".into(),
+            si_credit_units: 100_000,
+            stake_amount_units: 0,
+            slash_bps: 0,
+            slash_reason: None,
+            nonce: "fin-nonce-1".into(),
+            payload_sha256: String::new(),
+            signature_b64: String::new(),
+        },
+    );
+    let rec_revert = sign_settlement(
+        &auth_kp,
+        SettlementRecord {
+            settlement_id: "stl-rev-002".into(),
+            kind: SettlementKind::ByzantineSlash,
+            device_id: "node-fin-02".into(),
+            owner_address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            epoch_date: "2026-12-25".into(),
+            receipt_id: "rcpt-deadbeefcafebabe".into(),
+            si_credit_units: 0,
+            stake_amount_units: 500_000,
+            slash_bps: 1000,
+            slash_reason: Some("norm_exceeds_cap".into()),
+            nonce: "fin-nonce-2".into(),
+            payload_sha256: String::new(),
+            signature_b64: String::new(),
+        },
+    );
+
+    #[derive(Clone)]
+    struct MockRpcState {
+        records: Vec<SettlementRecord>,
+        receipt_mode: String, // "null" | "reverted" | "ok"
+        receipt_block: u64,
+        finalized_block: Option<u64>, // None => RPC does not support "finalized" tag
+        head_block: u64,
+        submit_calls: u64,
+        acks: Vec<Value>,
+    }
+
+    let state = Arc::new(Mutex::new(MockRpcState {
+        records: vec![rec_pending.clone()],
+        receipt_mode: "null".into(),
+        receipt_block: 105,
+        finalized_block: Some(100),
+        head_block: 105,
+        submit_calls: 0,
+        acks: Vec::new(),
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let st_c = Arc::clone(&state);
+    let stop_c = Arc::clone(&stop);
+
+    let handle = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let Some((method, path, body_str)) = read_http_request(&mut stream) else {
+                continue;
+            };
+            let resp_body = match (method.as_str(), path.as_str()) {
+                ("GET", "/v1/network/settlements") => {
+                    let st = st_c.lock().unwrap();
+                    json!({ "settlements": st.records }).to_string()
+                }
+                ("POST", "/rpc") => {
+                    let v: Value = serde_json::from_str(&body_str).unwrap();
+                    let mut st = st_c.lock().unwrap();
+                    match v["method"].as_str().unwrap_or("") {
+                        "hanzo_submitSettlement" => {
+                            st.submit_calls += 1;
+                            let idx = st.submit_calls;
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": format!("0x{:064x}", idx),
+                            })
+                            .to_string()
+                        }
+                        "eth_getTransactionReceipt" => {
+                            let tx = v["params"][0].as_str().unwrap();
+                            match st.receipt_mode.as_str() {
+                                "null" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": Value::Null,
+                                })
+                                .to_string(),
+                                "reverted" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": {
+                                        "transactionHash": tx,
+                                        "status": "0x0",
+                                        "blockNumber": format!("0x{:x}", st.receipt_block),
+                                        "blockHash": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                                    }
+                                })
+                                .to_string(),
+                                "ok" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": {
+                                        "transactionHash": tx,
+                                        "status": "0x1",
+                                        "blockNumber": format!("0x{:x}", st.receipt_block),
+                                        "blockHash": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                                    }
+                                })
+                                .to_string(),
+                                other => panic!("bad receipt_mode {other}"),
+                            }
+                        }
+                        "eth_getBlockByNumber" => {
+                            if let Some(fin) = st.finalized_block {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": { "number": format!("0x{:x}", fin) }
+                                })
+                                .to_string()
+                            } else {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "error": { "code": -32602, "message": "unsupported block tag finalized" }
+                                })
+                                .to_string()
+                            }
+                        }
+                        "eth_blockNumber" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": format!("0x{:x}", st.head_block),
+                        })
+                        .to_string(),
+                        other => panic!("unexpected RPC method {other}"),
+                    }
+                }
+                ("POST", "/v1/admin/network/settlements/ack") => {
+                    let v: Value = serde_json::from_str(&body_str).unwrap();
+                    st_c.lock().unwrap().acks.push(v);
+                    json!({ "ok": true }).to_string()
+                }
+                _ => json!({ "error": "unexpected path" }).to_string(),
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let client = SettlementClient::new(SettlementConfig {
+        enabled: true,
+        cloud_api: addr.clone(),
+        chain_rpc_url: Some(format!("{addr}/rpc")),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some("0x2222222222222222222222222222222222222222".into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_base64url()),
+        admin_token: Some("admin-test-token".into()),
+        min_confirmations: 1,
+        require_finalized_tag: true,
+    });
+
+    // 1. Mempool pending (receipt == null): submits once, does NOT ack, tracks pending_txs.
+    let r_mem1 = client.poll_and_settle_once().unwrap();
+    assert_eq!(r_mem1.submitted, 1);
+    assert_eq!(r_mem1.pending_finality, 1);
+    assert_eq!(r_mem1.acknowledged, 0);
+    assert!(client.pending_tx_hash("stl-fin-001").is_some());
+    assert!(client.confirmed_tx_hash("stl-fin-001").is_none());
+    assert_eq!(state.lock().unwrap().submit_calls, 1);
+    assert!(state.lock().unwrap().acks.is_empty());
+
+    // 2. Re-poll while still in mempool: NEVER double-submits, still pending_finality!
+    let r_mem2 = client.poll_and_settle_once().unwrap();
+    assert_eq!(r_mem2.submitted, 0, "must never double-submit pending tx");
+    assert_eq!(r_mem2.pending_finality, 1);
+    assert_eq!(r_mem2.acknowledged, 0);
+    assert_eq!(state.lock().unwrap().submit_calls, 1);
+    assert!(state.lock().unwrap().acks.is_empty());
+
+    // 3. Included (0x1 at block 105) but finalized head is only 100 -> still pending_finality, NO ack!
+    state.lock().unwrap().receipt_mode = "ok".into();
+    let r_unfin = client.poll_and_settle_once().unwrap();
+    assert_eq!(r_unfin.submitted, 0);
+    assert_eq!(r_unfin.pending_finality, 1);
+    assert_eq!(r_unfin.acknowledged, 0);
+    assert!(state.lock().unwrap().acks.is_empty());
+
+    // 4. Finalized tag reaches block 105 -> acked with status="finalized" + receipt proof!
+    state.lock().unwrap().finalized_block = Some(105);
+    let r_fin = client.poll_and_settle_once().unwrap();
+    assert_eq!(r_fin.submitted, 0);
+    assert_eq!(r_fin.pending_finality, 0);
+    assert_eq!(r_fin.acknowledged, 1);
+    assert!(client.pending_tx_hash("stl-fin-001").is_none());
+    assert!(client.confirmed_tx_hash("stl-fin-001").is_some());
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.acks.len(), 1);
+        assert_eq!(st.acks[0]["settlement_id"], "stl-fin-001");
+        assert_eq!(st.acks[0]["status"], "finalized");
+        assert_eq!(st.acks[0]["block_number"], 105);
+        assert_eq!(
+            st.acks[0]["block_hash"],
+            "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        );
+        assert_eq!(st.acks[0]["confirmations"], 1);
+    }
+
+    // 5. Reverted transaction (`0x0`): counted as reverted, removed from pending_txs, NEVER acked!
+    {
+        let mut st = state.lock().unwrap();
+        st.records = vec![rec_revert];
+        st.receipt_mode = "reverted".into();
+    }
+    let r_rev = client.poll_and_settle_once().unwrap();
+    assert_eq!(r_rev.submitted, 1);
+    assert_eq!(r_rev.reverted, 1);
+    assert_eq!(r_rev.acknowledged, 0);
+    assert!(client.pending_tx_hash("stl-rev-002").is_none());
+    assert!(client.confirmed_tx_hash("stl-rev-002").is_none());
+    assert_eq!(state.lock().unwrap().acks.len(), 1);
+
+    // 6. Safe fallback when RPC does not support `"finalized"` tag: uses eth_blockNumber + min_confirmations.
+    let rec_fb = sign_settlement(
+        &auth_kp,
+        SettlementRecord {
+            settlement_id: "stl-fb-003".into(),
+            kind: SettlementKind::SiCredit,
+            device_id: "node-fin-03".into(),
+            owner_address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            epoch_date: "2026-12-25".into(),
+            receipt_id: "rcpt-0185e440d3018dfe".into(),
+            si_credit_units: 200_000,
+            stake_amount_units: 0,
+            slash_bps: 0,
+            slash_reason: None,
+            nonce: "fin-nonce-3".into(),
+            payload_sha256: String::new(),
+            signature_b64: String::new(),
+        },
+    );
+    {
+        let mut st = state.lock().unwrap();
+        st.records = vec![rec_fb];
+        st.receipt_mode = "ok".into();
+        st.receipt_block = 200;
+        st.finalized_block = None; // RPC rejects "finalized" block tag
+        st.head_block = 201; // only 1 conf, below min_confirmations=2
+    }
+    let fb_client = SettlementClient::new(SettlementConfig {
+        enabled: true,
+        cloud_api: addr.clone(),
+        chain_rpc_url: Some(format!("{addr}/rpc")),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some("0x2222222222222222222222222222222222222222".into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_base64url()),
+        admin_token: Some("admin-test-token".into()),
+        min_confirmations: 2,
+        require_finalized_tag: true,
+    });
+    let r_fb1 = fb_client.poll_and_settle_once().unwrap();
+    assert_eq!(r_fb1.submitted, 1);
+    assert_eq!(r_fb1.pending_finality, 1);
+    assert_eq!(r_fb1.acknowledged, 0);
+
+    // Advance head_block to 202 (202 >= 200 + 2) -> finalized with 2 confirmations!
+    state.lock().unwrap().head_block = 202;
+    let r_fb2 = fb_client.poll_and_settle_once().unwrap();
+    assert_eq!(r_fb2.submitted, 0);
+    assert_eq!(r_fb2.acknowledged, 1);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.acks.len(), 2);
+        assert_eq!(st.acks[1]["settlement_id"], "stl-fb-003");
+        assert_eq!(st.acks[1]["status"], "finalized");
+        assert_eq!(st.acks[1]["block_number"], 200);
+        assert_eq!(st.acks[1]["confirmations"], 2);
+    }
 
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();

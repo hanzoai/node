@@ -31,13 +31,15 @@ mod tests_vm;
 #[allow(unused_imports)]
 pub use policy::{
     format_rfc3339_nano_utc, hex_decode, hex_lower, load_contribution_policy,
-    normalize_rfc3339_nano_utc, ContributionPolicy, NodeKeypair,
+    normalize_rfc3339_nano_utc, verify_mldsa65_raw, ContributionPolicy, NodeKeypair, PqNodeKeypair,
+    MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SEED_LEN, MLDSA65_SIGNATURE_LEN, RECEIPT_SIG_ALGORITHM_MLDSA65,
 };
 #[allow(unused_imports)]
 pub use protocol::{
     canonical_receipt_payload, classify_device_tier, compute_receipt_id, detect_community_profile,
     detect_community_profile_with_vm, execution_classes_for, sign_community_receipt,
-    validate_leased_task, verify_community_receipt, AllowedTaskKind, CommunityHardwareProfile,
+    sign_community_receipt_pq, validate_leased_task, verify_community_receipt,
+    verify_community_receipt_request, AllowedTaskKind, CommunityHardwareProfile,
     CommunityNodeRegistration, ComputeBackend, DeviceTier, HeartbeatBatchRequest, LeaseRequest,
     ReceiptPayload, SubmitReceiptRequest, SubmitReceiptResponse, TaskExecutionOutput, TaskLease,
     TaskValidationError, Zen8ContributorDevice, Zen8Heartbeat,
@@ -501,7 +503,7 @@ impl NetworkWorker {
         let kp = self.ensure_keypair()?;
         let profile = self.hardware_profile(policy);
         let (device_id, owner_subject, org_id) = self.resolve_device_identity(policy, &kp);
-        let pub_b64url = kp.public_key_base64url();
+        let pub_b64url = kp.mldsa65_public_key_base64url();
         let pub_hex = kp.public_key_hex();
 
         let payload = CommunityNodeRegistration {
@@ -519,6 +521,7 @@ impl NetworkWorker {
             },
             share_scope: COMMUNITY_SHARE_SCOPE.to_string(),
             public_key: pub_b64url.clone(),
+            signature_algorithm: RECEIPT_SIG_ALGORITHM_MLDSA65.to_string(),
             backend: profile.backend,
             memory_gb: profile.memory_gb,
             tier: Some(profile.tier),
@@ -813,14 +816,16 @@ impl NetworkWorker {
 
         let (receipt_id, signature) = sign_community_receipt(&kp, &receipt_payload)?;
         verify_community_receipt(
-            &kp.public_key_base64url(),
+            &kp.mldsa65_public_key_base64url(),
             &receipt_id,
             &receipt_payload,
+            RECEIPT_SIG_ALGORITHM_MLDSA65,
             &signature,
         )?;
         let submit_req = SubmitReceiptRequest {
             receipt_id: receipt_id.clone(),
             payload: receipt_payload,
+            signature_algorithm: RECEIPT_SIG_ALGORITHM_MLDSA65.to_string(),
             signature,
             observed_frobenius_norm: None,
         };
@@ -871,7 +876,7 @@ impl NetworkWorker {
         let attach_payload = encode_net_attach_bin(
             &device_id,
             COMMUNITY_SHARE_SCOPE,
-            &kp.public_key_base64url(),
+            &kp.mldsa65_public_key_base64url(),
             profile.backend.as_str(),
             profile.memory_gb,
             HANZO_L1_MAINNET_CHAIN_ID,
@@ -905,7 +910,7 @@ impl NetworkWorker {
                 st.registered = true;
                 st.device_id = Some(device_id.clone());
                 st.public_key_hex = Some(kp.public_key_hex());
-                st.public_key_b64url = Some(kp.public_key_base64url());
+                st.public_key_b64url = Some(kp.mldsa65_public_key_base64url());
                 st.backend = Some(profile.backend);
                 st.tier = Some(profile.tier);
                 st.memory_gb = profile.memory_gb;
@@ -997,9 +1002,10 @@ impl NetworkWorker {
                         };
                         let (receipt_id, signature) = sign_community_receipt(&kp, &receipt_payload)?;
                         verify_community_receipt(
-                            &kp.public_key_base64url(),
+                            &kp.mldsa65_public_key_base64url(),
                             &receipt_id,
                             &receipt_payload,
+                            RECEIPT_SIG_ALGORITHM_MLDSA65,
                             &signature,
                         )?;
                         let submit_bytes = encode_net_submit_bin(
@@ -1139,7 +1145,9 @@ impl NetworkWorker {
             "policy_path": cfg.policy_path.display().to_string(),
             "device_id": st.device_id,
             "ed25519_public_key": st.public_key_hex,
+            "signature_algorithm": RECEIPT_SIG_ALGORITHM_MLDSA65,
             "public_key_b64url": st.public_key_b64url,
+            "mldsa65_public_key_b64url": st.public_key_b64url,
             "backend": st.backend.map(|b| b.as_str()),
             "tier": st.tier.map(|t| t.as_str()),
             "memory_gb": st.memory_gb,
