@@ -155,13 +155,48 @@ impl<'a> BinReader<'a> {
     }
 }
 
-// ---- Core /v1/zap Multiplexer & Event Bus Methods (0x0001..0x0013) ----
+// ---- Core /v1/zap Multiplexer & Event Bus Methods (0x0001..0x0021) ----
 pub const METHOD_ZAP_AUTH: u32 = 0x0001;
 pub const METHOD_ZAP_PING: u32 = 0x0002;
+pub const METHOD_ZAP_TICKET: u32 = 0x0003;
 pub const METHOD_ZAP_SUBSCRIBE: u32 = 0x0010;
 pub const METHOD_ZAP_UNSUBSCRIBE: u32 = 0x0011;
 pub const METHOD_ZAP_ACK: u32 = 0x0012;
 pub const METHOD_ZAP_EVENT_PUSH: u32 = 0x0013;
+pub const METHOD_ZAP_GRAPHQL: u32 = 0x0020;
+pub const METHOD_ZAP_MCP: u32 = 0x0021;
+
+/// Canonical media type for binary HTTP/2 `POST /v1/zap` envelopes.
+pub const ZAP_CONTENT_TYPE: &str = "application/x-zap";
+/// 4-byte ASCII magic prefix for stateless cross-pod AES-256-GCM ZAP session tickets.
+pub const ZAP_TICKET_MAGIC: &[u8; 4] = b"ZPT1";
+/// Minimum valid binary ticket size: 4B magic + 12B GCM nonce + 16B GCM tag.
+pub const ZAP_TICKET_MIN_BYTES: usize = 32;
+/// Default server-side ticket TTL (`zapmux.DefaultTicketTTL = 5 * time.Minute`).
+pub const ZAP_TICKET_DEFAULT_TTL: Duration = Duration::from_secs(300);
+/// Proactive refresh margin before ticket expiry (60s prior to 5m TTL).
+pub const ZAP_TICKET_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+
+/// Returns true if `raw` is a well-formed `"ZPT1"` stateless binary session ticket.
+pub fn is_session_ticket(raw: &[u8]) -> bool {
+    raw.len() >= ZAP_TICKET_MIN_BYTES && raw.starts_with(ZAP_TICKET_MAGIC)
+}
+
+/// Encodes a `METHOD_ZAP_TICKET (0x0003)` request payload (empty per HIP-1501 / `zapmux.go`).
+pub fn encode_ticket_req_bin() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Zero-copy validation of a `"ZPT1"` binary ticket returned by `METHOD_ZAP_TICKET (0x0003)`.
+pub fn decode_ticket_resp_view(raw: &[u8]) -> io::Result<&[u8]> {
+    if !is_session_ticket(raw) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid ZPT1 session ticket",
+        ));
+    }
+    Ok(raw)
+}
 
 pub fn encode_subscribe_bin(sub_id: u32, cursor_seq: u64, topic: &str) -> Vec<u8> {
     let mut w = BinWriter::with_capacity(16 + topic.len());
@@ -966,6 +1001,16 @@ mod tests {
         assert_eq!(dec.model_params_b, 35.0);
         assert!(dec.requires_full_precision);
         assert!(!dec.consolidation_shard);
+
+        // MethodTicket (0x0003) & "ZPT1" stateless ticket validation
+        assert_eq!(METHOD_ZAP_TICKET, 0x0003);
+        assert!(encode_ticket_req_bin().is_empty());
+        let mut fake_ticket = vec![0x42u8; 64];
+        fake_ticket[0..4].copy_from_slice(ZAP_TICKET_MAGIC);
+        assert!(is_session_ticket(&fake_ticket));
+        assert_eq!(decode_ticket_resp_view(&fake_ticket).unwrap(), fake_ticket.as_slice());
+        assert!(!is_session_ticket(b"ZPT1"));
+        assert!(decode_ticket_resp_view(&[0u8; 64]).is_err());
     }
 
     #[tokio::test]
