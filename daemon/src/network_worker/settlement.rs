@@ -3,27 +3,38 @@
 
 //! Strictly opt-in, fail-closed on-chain Stake-for-SI & Byzantine slashing settlement
 //! relay client targeting Hanzo L1 (`36963`) and Lux (`96369`) EVM JSON-RPC endpoints.
+//!
+//! Safety & HIP-1482 finality invariants:
+//! - Submitting a transaction to RPC NEVER marks a settlement `Confirmed` or `Finalized`.
+//!   It durably records `SettlementState::Submitted { tx_hash, idempotency_key, .. }`.
+//! - A settlement transitions to `SettlementState::Finalized` ONLY via reactive on-chain
+//!   receipt/block finality events proving `status == 1`, `block_number.is_some()`, matching
+//!   `chain_id`, and `block_number <= finalized_head` (zero polling or sleep loops).
+//! - Settlement records are deduplicated by deterministic `idempotency_key` (derived from
+//!   receipt commitment, kind, epoch, and owner) persisted durably across restarts.
+//! - Byzantine slashing REQUIRES verifiable cryptographic `FaultEvidence` (ML-DSA-65
+//!   equivocation or invalid signed receipt proof). Network partitions, timeouts, or
+//!   missing evidence unconditionally fail closed with zero slashing.
 
+use super::poai_receipt::{decode_b64_any, mldsa65_verify, MLDSA65_PUBKEY_BYTES};
 use super::policy::{hex_decode, hex_lower, NodeKeypair};
+use super::settlement_state::{
+    verify_fault_evidence, ChainFinalityEvent, DurableSettlementStore, FaultEvidence,
+    FinalityTransition, OnChainTxReceipt, SettlementState,
+};
 use super::{
     http_get_json, http_post_json, DEFAULT_CLOUD_API, HANZO_L1_MAINNET_CHAIN_ID,
     LUX_MAINNET_CHAIN_ID, SETTLEMENT_SIG_DOMAIN, ZEN8_SLASH_BPS_MAX, ZEN8_SLASH_BPS_MIN,
 };
 use crate::paths;
-use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
-use base64::Engine as _;
-use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sha3::Keccak256;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-// ---------------------------------------------------------------------------
-// On-Chain Stake-for-SI & Byzantine Slashing Settlement Relay Client
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SettlementKind {
@@ -59,6 +70,8 @@ pub struct SettlementRecord {
     pub slash_bps: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slash_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_evidence: Option<FaultEvidence>,
     pub nonce: String,
     pub payload_sha256: String,
     pub signature_b64: String,
@@ -66,22 +79,57 @@ pub struct SettlementRecord {
 
 impl SettlementRecord {
     /// Deterministic canonical preimage (`hanzo-network-settlement/1`) covered by
-    /// both `payload_sha256` and the Cloud authority Ed25519 signature.
+    /// both `payload_sha256` and the Cloud authority ML-DSA-65 signature.
     pub fn canonical_preimage(&self) -> String {
-        format!(
-            "{SETTLEMENT_SIG_DOMAIN}\nsettlement_id={}\nkind={}\ndevice_id={}\nowner_address={}\nepoch_date={}\nreceipt_id={}\nsi_credit_units={}\nstake_amount_units={}\nslash_bps={}\nslash_reason={}\nnonce={}\n",
-            self.settlement_id.trim(),
-            self.kind.as_str(),
-            self.device_id.trim(),
-            self.owner_address.trim().to_ascii_lowercase(),
-            self.epoch_date.trim(),
+        let ev_hash = self
+            .fault_evidence
+            .as_ref()
+            .map(FaultEvidence::commitment_sha256)
+            .unwrap_or_default();
+        if ev_hash.is_empty() {
+            format!(
+                "{SETTLEMENT_SIG_DOMAIN}\nsettlement_id={}\nkind={}\ndevice_id={}\nowner_address={}\nepoch_date={}\nreceipt_id={}\nsi_credit_units={}\nstake_amount_units={}\nslash_bps={}\nslash_reason={}\nnonce={}\n",
+                self.settlement_id.trim(),
+                self.kind.as_str(),
+                self.device_id.trim(),
+                self.owner_address.trim().to_ascii_lowercase(),
+                self.epoch_date.trim(),
+                self.receipt_id.trim(),
+                self.si_credit_units,
+                self.stake_amount_units,
+                self.slash_bps,
+                self.slash_reason.as_deref().unwrap_or("").trim(),
+                self.nonce.trim(),
+            )
+        } else {
+            format!(
+                "{SETTLEMENT_SIG_DOMAIN}\nsettlement_id={}\nkind={}\ndevice_id={}\nowner_address={}\nepoch_date={}\nreceipt_id={}\nsi_credit_units={}\nstake_amount_units={}\nslash_bps={}\nslash_reason={}\nfault_evidence_sha256={ev_hash}\nnonce={}\n",
+                self.settlement_id.trim(),
+                self.kind.as_str(),
+                self.device_id.trim(),
+                self.owner_address.trim().to_ascii_lowercase(),
+                self.epoch_date.trim(),
+                self.receipt_id.trim(),
+                self.si_credit_units,
+                self.stake_amount_units,
+                self.slash_bps,
+                self.slash_reason.as_deref().unwrap_or("").trim(),
+                self.nonce.trim(),
+            )
+        }
+    }
+
+    /// Deterministic idempotency key bound to receipt commitment, kind, epoch, and owner
+    /// so replaying a durable outbox entry or duplicate record NEVER double-settles.
+    pub fn idempotency_key(&self) -> String {
+        let material = format!(
+            "hanzo-settlement-idempotency/1\n{}\n{}\n{}\n{}\n",
             self.receipt_id.trim(),
-            self.si_credit_units,
-            self.stake_amount_units,
-            self.slash_bps,
-            self.slash_reason.as_deref().unwrap_or("").trim(),
-            self.nonce.trim(),
-        )
+            self.kind.as_str(),
+            self.epoch_date.trim(),
+            self.owner_address.trim().to_ascii_lowercase(),
+        );
+        hex_lower(&Sha256::digest(material.as_bytes()))
     }
 }
 
@@ -95,9 +143,13 @@ pub struct SettlementConfig {
     pub chain_id: u64,
     pub settlement_contract: Option<String>,
     pub signer_key_hex: Option<String>,
+    /// 1952-byte FIPS 204 ML-DSA-65 authority public key (Base64 or Base64URL).
     pub trusted_authority_pubkey_b64: Option<String>,
     #[serde(default)]
     pub admin_token: Option<String>,
+    /// Optional durable state file path for crash-safe Submitted/Finalized persistence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_path: Option<PathBuf>,
 }
 
 impl Default for SettlementConfig {
@@ -111,6 +163,7 @@ impl Default for SettlementConfig {
             signer_key_hex: None,
             trusted_authority_pubkey_b64: None,
             admin_token: None,
+            state_path: None,
         }
     }
 }
@@ -122,6 +175,7 @@ pub struct SettlementRpcPayload {
     pub function_signature: String,
     pub calldata: String,
     pub settlement_id: String,
+    pub idempotency_key: String,
     pub kind: SettlementKind,
     pub payload_sha256: String,
     pub relayer_pubkey_hex: String,
@@ -134,6 +188,7 @@ pub struct SettlementCycleReport {
     pub polled: usize,
     pub validated: usize,
     pub submitted: usize,
+    pub finalized: usize,
     pub acknowledged: usize,
     pub skipped_duplicate: usize,
     pub rejected: usize,
@@ -203,23 +258,37 @@ pub(super) fn load_settlement_config_from_hanzod_json() -> Option<SettlementConf
     serde_json::from_value::<SettlementConfig>(raw.clone()).ok()
 }
 
-/// On-chain Stake-for-SI & Byzantine slashing settlement relay client.
+type FinalityListener = Arc<dyn Fn(&FinalityTransition) + Send + Sync>;
+
+/// On-chain Stake-for-SI & Byzantine slashing settlement relay client with
+/// durable idempotent state tracking and event-driven finality verification.
 pub struct SettlementClient {
     cfg: SettlementConfig,
-    settled_txs: Mutex<HashMap<String, String>>,
+    store: Mutex<DurableSettlementStore>,
+    listener: Mutex<Option<FinalityListener>>,
+    finalized_heads: Mutex<HashMap<u64, u64>>,
 }
 
 impl SettlementClient {
     pub fn new(cfg: SettlementConfig) -> Self {
+        let store = DurableSettlementStore::load(cfg.state_path.as_ref());
         Self {
             cfg,
-            settled_txs: Mutex::new(HashMap::new()),
+            store: Mutex::new(store),
+            listener: Mutex::new(None),
+            finalized_heads: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Registers a reactive listener invoked on every finality state transition.
+    pub fn set_finality_listener(&self, listener: FinalityListener) {
+        *self.listener.lock().unwrap() = Some(listener);
+    }
+
     /// Strict fail-closed readiness check: refuses to operate unless explicitly enabled
-    /// and configured with chain RPC URL, contract address, signer key, and trusted authority key.
-    pub fn check_ready(&self) -> Result<(String, String, NodeKeypair, [u8; 32]), String> {
+    /// and configured with chain RPC URL, contract address, signer key, and trusted
+    /// 1952-byte FIPS 204 ML-DSA-65 authority public key.
+    pub fn check_ready(&self) -> Result<(String, String, NodeKeypair, Vec<u8>), String> {
         if !self.cfg.enabled {
             return Err("settlement relay is disabled (strict opt-in)".to_string());
         }
@@ -266,24 +335,23 @@ impl SettlementClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "settlement relay requires trusted_authority_pubkey_b64".to_string())?;
-        let auth_raw = B64_URL
-            .decode(auth_b64)
-            .or_else(|_| B64_STD.decode(auth_b64))
+        let auth_raw = decode_b64_any(auth_b64)
             .map_err(|e| format!("invalid trusted_authority_pubkey_b64: {e}"))?;
-        if auth_raw.len() != 32 {
-            return Err("trusted_authority_pubkey_b64 must decode to 32 bytes".to_string());
+        if auth_raw.len() != MLDSA65_PUBKEY_BYTES {
+            return Err(format!(
+                "trusted_authority_pubkey_b64 must decode to {MLDSA65_PUBKEY_BYTES} bytes (FIPS 204 ML-DSA-65)"
+            ));
         }
-        let mut auth_pub = [0u8; 32];
-        auth_pub.copy_from_slice(&auth_raw);
 
-        Ok((rpc, contract.to_ascii_lowercase(), relayer_kp, auth_pub))
+        Ok((rpc, contract.to_ascii_lowercase(), relayer_kp, auth_raw))
     }
 
-    /// Validates a settlement record's bounds, SHA-256 canonical digest, and Ed25519 signature.
+    /// Validates a settlement record's bounds, cryptographic fault evidence (for slashes),
+    /// SHA-256 canonical digest, and FIPS 204 ML-DSA-65 authority signature.
     pub fn validate_settlement_record(
         &self,
         rec: &SettlementRecord,
-        authority_pubkey: &[u8; 32],
+        authority_pubkey: &[u8],
     ) -> Result<(), String> {
         if rec.settlement_id.trim().is_empty()
             || rec.device_id.trim().is_empty()
@@ -315,6 +383,13 @@ impl SettlementClient {
                         "byzantine_slash settlement must have stake_amount_units > 0".to_string(),
                     );
                 }
+                let Some(ref evidence) = rec.fault_evidence else {
+                    return Err(
+                        "byzantine_slash requires verifiable cryptographic fault_evidence; never slash on partition/timeout alone"
+                            .to_string(),
+                    );
+                };
+                verify_fault_evidence(rec, evidence)?;
             }
         }
 
@@ -323,16 +398,10 @@ impl SettlementClient {
         if !expected_sha.eq_ignore_ascii_case(rec.payload_sha256.trim()) {
             return Err("settlement payload_sha256 mismatch".to_string());
         }
-        let sig_raw = B64_URL
-            .decode(rec.signature_b64.trim())
-            .or_else(|_| B64_STD.decode(rec.signature_b64.trim()))
+        let sig_raw = decode_b64_any(&rec.signature_b64)
             .map_err(|e| format!("invalid settlement signature encoding: {e}"))?;
-        if sig_raw.len() != 64 {
-            return Err("settlement signature must be 64 bytes".to_string());
-        }
-        UnparsedPublicKey::new(&ED25519, authority_pubkey)
-            .verify(canonical.as_bytes(), &sig_raw)
-            .map_err(|_| "invalid Ed25519 signature on settlement record".to_string())
+        mldsa65_verify(authority_pubkey, canonical.as_bytes(), &sig_raw)
+            .map_err(|e| format!("invalid ML-DSA-65 signature on settlement record: {e}"))
     }
 
     /// Builds canonical EVM ABI calldata (Keccak-256 4-byte selector + 32-byte words)
@@ -344,6 +413,7 @@ impl SettlementClient {
         relayer_kp: &NodeKeypair,
     ) -> Result<SettlementRpcPayload, String> {
         let owner_addr = validate_evm_address(&rec.owner_address)?;
+        let idempotency_key = rec.idempotency_key();
         let sid_hash: [u8; 32] = Keccak256::digest(rec.settlement_id.as_bytes()).into();
         let rcpt_hash: [u8; 32] = Keccak256::digest(rec.receipt_id.as_bytes()).into();
 
@@ -376,13 +446,14 @@ impl SettlementClient {
         calldata_bytes.clear();
 
         let relayer_msg = format!(
-            "hanzo-settlement-relay/1\nchain_id={}\nto={}\ncalldata={}\npayload_sha256={}\n",
+            "hanzo-settlement-relay/2\nchain_id={}\nto={}\nidempotency_key={}\ncalldata={}\npayload_sha256={}\n",
             self.cfg.chain_id,
             contract,
+            idempotency_key,
             calldata,
             rec.payload_sha256.trim().to_ascii_lowercase()
         );
-        let relayer_sig = relayer_kp.sign_base64url(relayer_msg.as_bytes());
+        let relayer_sig = relayer_kp.sign_b64(relayer_msg.as_bytes());
         let relayer_pub_hex = relayer_kp.public_key_hex();
 
         let jsonrpc_body = json!({
@@ -394,8 +465,10 @@ impl SettlementClient {
                 "to": contract,
                 "data": calldata,
                 "settlementId": rec.settlement_id,
+                "idempotencyKey": idempotency_key,
                 "kind": rec.kind.as_str(),
                 "payloadSha256": rec.payload_sha256,
+                "relayerSigAlg": "ml-dsa-65",
                 "relayerPublicKey": relayer_pub_hex,
                 "relayerSignature": relayer_sig,
             }]
@@ -407,6 +480,7 @@ impl SettlementClient {
             function_signature: fn_sig,
             calldata,
             settlement_id: rec.settlement_id.clone(),
+            idempotency_key,
             kind: rec.kind,
             payload_sha256: rec.payload_sha256.clone(),
             relayer_pubkey_hex: relayer_pub_hex,
@@ -415,9 +489,13 @@ impl SettlementClient {
         })
     }
 
-    /// Polls `GET /v1/network/settlements`, validates each record, submits valid new
-    /// records to the configured chain RPC, and acknowledges confirmed tx hashes via
-    /// `POST /v1/admin/network/settlements/ack` (idempotent across re-polls).
+    /// Fetches pending settlements, validates each record (including cryptographic
+    /// fault evidence for any slashing record), and submits new idempotent entries
+    /// to the L1 RPC.
+    ///
+    /// Returning a `tx_hash` records `SettlementState::Submitted` durably and NEVER
+    /// marks the settlement `Confirmed`/`Finalized`. Finalization occurs exclusively
+    /// upon verified on-chain receipt + finalized head events.
     pub fn poll_and_settle_once(&self) -> Result<SettlementCycleReport, String> {
         let (rpc_url, contract, relayer_kp, authority_pub) = self.check_ready()?;
         let api = self.cfg.cloud_api.trim_end_matches('/');
@@ -440,9 +518,19 @@ impl SettlementClient {
         };
 
         for rec in records {
-            if self.confirmed_tx_hash(&rec.settlement_id).is_some() {
-                report.skipped_duplicate += 1;
-                continue;
+            let idem_key = rec.idempotency_key();
+            {
+                let store = self.store.lock().unwrap();
+                if matches!(
+                    store.by_idempotency_key(&idem_key),
+                    Some(SettlementState::Submitted { .. } | SettlementState::Finalized { .. })
+                ) || matches!(
+                    store.by_settlement_id(&rec.settlement_id),
+                    Some(SettlementState::Submitted { .. } | SettlementState::Finalized { .. })
+                ) {
+                    report.skipped_duplicate += 1;
+                    continue;
+                }
             }
             if self
                 .validate_settlement_record(&rec, &authority_pub)
@@ -455,36 +543,319 @@ impl SettlementClient {
 
             let rpc_payload = self.build_settlement_rpc_payload(&rec, &contract, &relayer_kp)?;
             let tx_hash = submit_settlement_rpc(&rpc_url, &rpc_payload.jsonrpc_body)?;
-            report.submitted += 1;
 
-            let ack_body = json!({
-                "settlement_id": rec.settlement_id,
-                "tx_hash": tx_hash,
-                "chain_id": self.cfg.chain_id,
-                "network": settlement_chain_label(self.cfg.chain_id),
-                "kind": rec.kind.as_str(),
-                "payload_sha256": rec.payload_sha256,
-                "status": "confirmed",
-            });
-            http_post_json(
-                api,
-                token,
-                "/v1/admin/network/settlements/ack",
-                &ack_body,
-                &[],
-            )?;
-            self.settled_txs
-                .lock()
-                .unwrap()
-                .insert(rec.settlement_id, tx_hash);
-            report.acknowledged += 1;
+            let submitted_state = SettlementState::Submitted {
+                settlement_id: rec.settlement_id.clone(),
+                idempotency_key: idem_key,
+                receipt_id: rec.receipt_id.clone(),
+                tx_hash,
+                chain_id: self.cfg.chain_id,
+                kind: rec.kind,
+                payload_sha256: rec.payload_sha256.clone(),
+                included_block: None,
+            };
+            {
+                let mut store = self.store.lock().unwrap();
+                store.upsert(submitted_state);
+                store.persist(self.cfg.state_path.as_ref())?;
+            }
+            report.submitted += 1;
         }
 
         Ok(report)
     }
 
+    /// Event-driven finality callback invoked when an on-chain receipt arrives for
+    /// a submitted transaction alongside the chain's current `finalized_head`.
+    pub fn on_chain_receipt(
+        &self,
+        receipt: OnChainTxReceipt,
+        finalized_head: u64,
+    ) -> Result<FinalityTransition, String> {
+        if receipt.chain_id != self.cfg.chain_id {
+            return Err(format!(
+                "receipt chain_id={} does not match configured settlement chain_id={}",
+                receipt.chain_id, self.cfg.chain_id
+            ));
+        }
+        let effective_head = {
+            let mut heads = self.finalized_heads.lock().unwrap();
+            let entry = heads.entry(receipt.chain_id).or_insert(0);
+            if finalized_head > *entry {
+                *entry = finalized_head;
+            }
+            *entry
+        };
+
+        let tx_norm = receipt.tx_hash.trim().to_ascii_lowercase();
+        let (transition, ack_needed) = {
+            let mut store = self.store.lock().unwrap();
+            let Some(key) = store.key_by_tx_hash(&tx_norm) else {
+                return Ok(FinalityTransition::UnknownTx(tx_norm));
+            };
+            let current = store.entries.get(&key).cloned().unwrap();
+            match current {
+                SettlementState::Finalized {
+                    settlement_id,
+                    tx_hash,
+                    block_number,
+                    ..
+                } => (
+                    FinalityTransition::AlreadyFinalized {
+                        settlement_id,
+                        tx_hash,
+                        block_number,
+                    },
+                    None,
+                ),
+                SettlementState::Reverted {
+                    settlement_id,
+                    tx_hash,
+                    block_number,
+                    ..
+                } => (
+                    FinalityTransition::Reverted {
+                        settlement_id,
+                        tx_hash,
+                        block_number,
+                    },
+                    None,
+                ),
+                SettlementState::Submitted {
+                    settlement_id,
+                    idempotency_key,
+                    receipt_id,
+                    tx_hash,
+                    chain_id,
+                    kind,
+                    payload_sha256,
+                    ..
+                } => {
+                    let Some(bn) = receipt.block_number else {
+                        return Ok(FinalityTransition::Pending {
+                            settlement_id,
+                            tx_hash,
+                            included_block: None,
+                            finalized_head: effective_head,
+                        });
+                    };
+                    if receipt.status == 0 {
+                        store.upsert(SettlementState::Reverted {
+                            settlement_id: settlement_id.clone(),
+                            idempotency_key,
+                            receipt_id,
+                            tx_hash: tx_hash.clone(),
+                            chain_id,
+                            block_number: bn,
+                            reason: "evm_execution_reverted".to_string(),
+                        });
+                        store.persist(self.cfg.state_path.as_ref())?;
+                        (
+                            FinalityTransition::Reverted {
+                                settlement_id,
+                                tx_hash,
+                                block_number: bn,
+                            },
+                            None,
+                        )
+                    } else if receipt.status != 1 {
+                        return Err(format!(
+                            "unexpected EVM receipt status={} for tx {tx_hash}",
+                            receipt.status
+                        ));
+                    } else if bn > effective_head {
+                        store.upsert(SettlementState::Submitted {
+                            settlement_id: settlement_id.clone(),
+                            idempotency_key,
+                            receipt_id,
+                            tx_hash: tx_hash.clone(),
+                            chain_id,
+                            kind,
+                            payload_sha256,
+                            included_block: Some(bn),
+                        });
+                        store.persist(self.cfg.state_path.as_ref())?;
+                        (
+                            FinalityTransition::Pending {
+                                settlement_id,
+                                tx_hash,
+                                included_block: Some(bn),
+                                finalized_head: effective_head,
+                            },
+                            None,
+                        )
+                    } else {
+                        let ack_body = json!({
+                            "settlement_id": settlement_id,
+                            "idempotency_key": idempotency_key,
+                            "tx_hash": tx_hash,
+                            "chain_id": chain_id,
+                            "network": settlement_chain_label(chain_id),
+                            "block_number": bn,
+                            "finalized_head": effective_head,
+                            "kind": kind.as_str(),
+                            "payload_sha256": payload_sha256,
+                            "status": "finalized",
+                        });
+                        store.upsert(SettlementState::Finalized {
+                            settlement_id: settlement_id.clone(),
+                            idempotency_key: idempotency_key.clone(),
+                            receipt_id,
+                            tx_hash: tx_hash.clone(),
+                            chain_id,
+                            block_number: bn,
+                            finalized_head: effective_head,
+                            kind,
+                            payload_sha256,
+                            acknowledged: false,
+                        });
+                        store.persist(self.cfg.state_path.as_ref())?;
+                        (
+                            FinalityTransition::Finalized {
+                                settlement_id,
+                                tx_hash,
+                                block_number: bn,
+                                finalized_head: effective_head,
+                            },
+                            Some((idempotency_key, ack_body)),
+                        )
+                    }
+                }
+            }
+        };
+
+        if let Some((idem_key, ack_body)) = ack_needed {
+            self.send_finalized_ack(&idem_key, &ack_body)?;
+        }
+        if let Some(ref cb) = *self.listener.lock().unwrap() {
+            cb(&transition);
+        }
+        Ok(transition)
+    }
+
+    /// Reactive callback invoked when the L1 chain advances its finalized head.
+    pub fn on_finalized_head(
+        &self,
+        chain_id: u64,
+        finalized_head: u64,
+    ) -> Result<Vec<FinalityTransition>, String> {
+        if chain_id != self.cfg.chain_id {
+            return Err(format!(
+                "finalized head chain_id={chain_id} does not match configured chain_id={}",
+                self.cfg.chain_id
+            ));
+        }
+        let ready_receipts: Vec<OnChainTxReceipt> = {
+            let mut heads = self.finalized_heads.lock().unwrap();
+            let entry = heads.entry(chain_id).or_insert(0);
+            if finalized_head > *entry {
+                *entry = finalized_head;
+            }
+            let head = *entry;
+            let store = self.store.lock().unwrap();
+            store
+                .entries
+                .values()
+                .filter_map(|st| match st {
+                    SettlementState::Submitted {
+                        tx_hash,
+                        chain_id: cid,
+                        included_block: Some(bn),
+                        ..
+                    } if *cid == chain_id && *bn <= head => Some(OnChainTxReceipt {
+                        tx_hash: tx_hash.clone(),
+                        chain_id: *cid,
+                        status: 1,
+                        block_number: Some(*bn),
+                    }),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let mut transitions = Vec::with_capacity(ready_receipts.len());
+        for rcpt in ready_receipts {
+            transitions.push(self.on_chain_receipt(rcpt, finalized_head)?);
+        }
+        Ok(transitions)
+    }
+
+    /// Processes a combined reactive chain finality event (receipts + finalized head).
+    pub fn on_chain_event(
+        &self,
+        event: ChainFinalityEvent,
+    ) -> Result<Vec<FinalityTransition>, String> {
+        let mut out = Vec::with_capacity(event.receipts.len());
+        for rcpt in event.receipts {
+            out.push(self.on_chain_receipt(rcpt, event.finalized_head)?);
+        }
+        let advanced = self.on_finalized_head(event.chain_id, event.finalized_head)?;
+        out.extend(advanced);
+        Ok(out)
+    }
+
+    fn send_finalized_ack(&self, idempotency_key: &str, ack_body: &Value) -> Result<(), String> {
+        let api = self.cfg.cloud_api.trim_end_matches('/');
+        if api.starts_with("http://") || api.starts_with("https://") {
+            let token = self.cfg.admin_token.as_deref();
+            http_post_json(
+                api,
+                token,
+                "/v1/admin/network/settlements/ack",
+                ack_body,
+                &[],
+            )?;
+        }
+        let mut store = self.store.lock().unwrap();
+        if let Some(SettlementState::Finalized { acknowledged, .. }) =
+            store.entries.get_mut(idempotency_key)
+        {
+            *acknowledged = true;
+            store.persist(self.cfg.state_path.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Returns the finalized tx hash ONLY after verified on-chain finality (`Finalized`).
     pub fn confirmed_tx_hash(&self, settlement_id: &str) -> Option<String> {
-        self.settled_txs.lock().unwrap().get(settlement_id).cloned()
+        self.finalized_tx_hash(settlement_id)
+    }
+
+    /// Returns the finalized tx hash ONLY when in `SettlementState::Finalized`.
+    pub fn finalized_tx_hash(&self, settlement_id: &str) -> Option<String> {
+        let store = self.store.lock().unwrap();
+        match store.by_settlement_id(settlement_id)? {
+            SettlementState::Finalized { tx_hash, .. } => Some(tx_hash.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns the submitted tx hash for a `Submitted` or `Finalized` settlement.
+    pub fn submitted_tx_hash(&self, settlement_id: &str) -> Option<String> {
+        let store = self.store.lock().unwrap();
+        match store.by_settlement_id(settlement_id)? {
+            SettlementState::Submitted { tx_hash, .. }
+            | SettlementState::Finalized { tx_hash, .. } => Some(tx_hash.clone()),
+            SettlementState::Reverted { .. } => None,
+        }
+    }
+
+    /// Returns the full durable [`SettlementState`] for `settlement_id`.
+    pub fn settlement_state(&self, settlement_id: &str) -> Option<SettlementState> {
+        self.store
+            .lock()
+            .unwrap()
+            .by_settlement_id(settlement_id)
+            .cloned()
+    }
+
+    /// Returns the full durable [`SettlementState`] keyed by `idempotency_key`.
+    pub fn settlement_state_by_key(&self, idempotency_key: &str) -> Option<SettlementState> {
+        self.store
+            .lock()
+            .unwrap()
+            .by_idempotency_key(idempotency_key)
+            .cloned()
     }
 }
 

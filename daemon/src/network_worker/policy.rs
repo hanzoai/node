@@ -2,14 +2,18 @@
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
 //! Opt-in Zen 8 Open Network contribution policy (`~/.hanzo/contribute/policy.json`),
-//! persistent Ed25519 node signing keypair (`~/.hanzo/contribute/node.ed25519`, `chmod 600`),
+//! persistent FIPS 204 ML-DSA-65 node signing keypair (`~/.hanzo/contribute/node.mldsa65`, `chmod 600`),
 //! and canonical hex / RFC3339Nano utilities.
 
+use super::poai_receipt::{
+    derive_mldsa65_node_id, mldsa65_public_key_from_seed, mldsa65_sign_deterministic,
+    mldsa65_verify, MLDSA65_PUBKEY_BYTES, MLDSA65_SIG_BYTES,
+};
 use super::COMMUNITY_SHARE_SCOPE;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -276,7 +280,11 @@ impl ContributionPolicy {
         )
     }
 
-    /// Verifies the `hanzo-contribution-v1` Ed25519 signature & SHA-256 digest.
+    /// Verifies the `hanzo-contribution-v1` signature & SHA-256 digest.
+    ///
+    /// Supports FIPS 204 ML-DSA-65 (1952-byte pubkey, 3309-byte sig) as the primary
+    /// post-quantum format and retains compatibility for legacy local CLI policy files
+    /// signed with 32-byte Ed25519 keys. (Compute receipts strictly require ML-DSA-65.)
     pub fn verify_signature(&self) -> Result<(), String> {
         if self.version != 1 {
             return Err(format!(
@@ -302,9 +310,20 @@ impl ContributionPolicy {
         let sig_bytes = B64_STD
             .decode(self.signature_b64.trim())
             .map_err(|e| format!("invalid base64 signature_b64: {e}"))?;
-        UnparsedPublicKey::new(&ED25519, &pub_bytes)
-            .verify(self.payload_sha256.as_bytes(), &sig_bytes)
-            .map_err(|_| "invalid Ed25519 signature on contribution policy".to_string())
+        if pub_bytes.len() == MLDSA65_PUBKEY_BYTES {
+            mldsa65_verify(&pub_bytes, self.payload_sha256.as_bytes(), &sig_bytes)
+                .map_err(|e| format!("invalid ML-DSA-65 signature on contribution policy: {e}"))
+        } else if pub_bytes.len() == 32 && sig_bytes.len() == 64 {
+            UnparsedPublicKey::new(&ED25519, &pub_bytes)
+                .verify(self.payload_sha256.as_bytes(), &sig_bytes)
+                .map_err(|_| "invalid Ed25519 signature on contribution policy".to_string())
+        } else {
+            Err(format!(
+                "unsupported contribution policy key/signature lengths ({}/{})",
+                pub_bytes.len(),
+                sig_bytes.len()
+            ))
+        }
     }
 
     /// Strictly fail-closed opt-in check: returns `Ok(())` ONLY when:
@@ -370,49 +389,50 @@ pub fn load_contribution_policy(path: &Path) -> Result<Option<ContributionPolicy
 }
 
 // ---------------------------------------------------------------------------
-// Persistent Ed25519 Node Signing Keypair (`~/.hanzo/contribute/node.ed25519`)
+// Persistent FIPS 204 ML-DSA-65 Node Signing Keypair
 // ---------------------------------------------------------------------------
 
 pub struct NodeKeypair {
-    keypair: Ed25519KeyPair,
-    pub_bytes: [u8; 32],
+    seed: [u8; 32],
+    pub_bytes: [u8; MLDSA65_PUBKEY_BYTES],
 }
 
 impl fmt::Debug for NodeKeypair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NodeKeypair")
+            .field("sig_alg", &"ml-dsa-65")
             .field("node_id", &self.node_id())
-            .field("ed25519_public_key_hex", &self.public_key_hex())
+            .field("mldsa65_public_key_len", &self.pub_bytes.len())
             .finish()
     }
 }
 
 impl NodeKeypair {
-    /// Builds a deterministic Ed25519 keypair from a 32-byte RFC 8032 seed.
+    /// Builds a deterministic FIPS 204 ML-DSA-65 keypair from a 32-byte seed (`ξ`).
     pub fn from_seed(seed: &[u8; 32]) -> Result<Self, String> {
-        let keypair = Ed25519KeyPair::from_seed_unchecked(seed)
-            .map_err(|e| format!("ed25519 key from seed: {e}"))?;
-        let mut pub_bytes = [0u8; 32];
-        pub_bytes.copy_from_slice(keypair.public_key().as_ref());
-        Ok(Self { keypair, pub_bytes })
+        let pub_bytes = mldsa65_public_key_from_seed(seed);
+        Ok(Self {
+            seed: *seed,
+            pub_bytes,
+        })
     }
 
-    /// Generates a fresh random Ed25519 keypair using OS entropy.
+    /// Generates a fresh random FIPS 204 ML-DSA-65 keypair using OS entropy.
     pub fn generate() -> Result<(Self, [u8; 32]), String> {
         let rng = SystemRandom::new();
         let mut seed = [0u8; 32];
         rng.fill(&mut seed)
-            .map_err(|_| "system entropy unavailable for Ed25519 keygen".to_string())?;
+            .map_err(|_| "system entropy unavailable for ML-DSA-65 keygen".to_string())?;
         let kp = Self::from_seed(&seed)?;
         Ok((kp, seed))
     }
 
-    /// Loads `~/.hanzo/contribute/node.ed25519`, or generates and persists it with mode `0600`.
+    /// Loads a persistent 32-byte seed file, or generates and persists it with mode `0600`.
     pub fn load_or_create(path: &Path) -> Result<Self, String> {
         if path.is_file() {
             let raw = std::fs::read(path)
                 .map_err(|e| format!("reading node key {}: {e}", path.display()))?;
-            let seed = parse_ed25519_seed(&raw)?;
+            let seed = parse_seed_32(&raw)?;
             ensure_key_permissions(path);
             return Self::from_seed(&seed);
         }
@@ -430,52 +450,63 @@ impl NodeKeypair {
         Ok(kp)
     }
 
-    pub fn public_key_bytes(&self) -> &[u8; 32] {
+    pub fn public_key_bytes(&self) -> &[u8; MLDSA65_PUBKEY_BYTES] {
         &self.pub_bytes
     }
 
-    /// 32-byte Ed25519 public key in unpadded base64url (wire format for `CommunityNode.public_key`).
+    /// 1952-byte FIPS 204 ML-DSA-65 public key in standard Base64
+    /// (exact wire format for Cloud `poaireceipt.ComputeReceipt.PublicKeyB64`).
+    pub fn public_key_b64(&self) -> String {
+        B64_STD.encode(self.pub_bytes)
+    }
+
+    /// 1952-byte FIPS 204 ML-DSA-65 public key in unpadded Base64URL.
     pub fn public_key_base64url(&self) -> String {
         B64_URL.encode(self.pub_bytes)
     }
 
-    /// 32-byte Ed25519 public key in 64 lowercase hex characters (`ed25519_public_key`).
+    /// 1952-byte FIPS 204 ML-DSA-65 public key in lowercase hex.
     pub fn public_key_hex(&self) -> String {
         hex_lower(&self.pub_bytes)
     }
 
-    /// Deterministic node ID matching `hanzoai/cli::host::node_id_for_public_key`.
+    /// Deterministic node ID matching `poaireceipt.deriveNodeID(pub)` byte-for-byte.
     pub fn node_id(&self) -> String {
-        node_id_for_public_key(self.public_key_bytes())
+        derive_mldsa65_node_id(&self.pub_bytes)
     }
 
-    /// Signs `msg` with Ed25519 (deterministic RFC 8032), returning raw 64-byte signature.
-    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
-        let sig = self.keypair.sign(msg);
-        let mut out = [0u8; 64];
-        out.copy_from_slice(sig.as_ref());
-        out
+    /// Signs `msg` deterministically with NIST FIPS 204 ML-DSA-65 (empty context `&[]`),
+    /// returning the raw 3309-byte signature.
+    pub fn sign(&self, msg: &[u8]) -> [u8; MLDSA65_SIG_BYTES] {
+        mldsa65_sign_deterministic(&self.seed, msg)
+            .expect("deterministic FIPS 204 ML-DSA-65 signing with valid seed")
     }
 
-    /// Signs `msg` and encodes the 64-byte signature as unpadded base64url.
+    /// Signs `msg` with FIPS 204 ML-DSA-65 and encodes as standard Base64
+    /// (exact wire format for Cloud `poaireceipt.ComputeReceipt.SignatureB64`).
+    pub fn sign_b64(&self, msg: &[u8]) -> String {
+        B64_STD.encode(self.sign(msg))
+    }
+
+    /// Signs `msg` with FIPS 204 ML-DSA-65 and encodes as unpadded Base64URL.
     pub fn sign_base64url(&self, msg: &[u8]) -> String {
         B64_URL.encode(self.sign(msg))
     }
 }
 
-fn parse_ed25519_seed(raw: &[u8]) -> Result<[u8; 32], String> {
+fn parse_seed_32(raw: &[u8]) -> Result<[u8; 32], String> {
     if raw.len() == 32 {
         let mut seed = [0u8; 32];
         seed.copy_from_slice(raw);
         return Ok(seed);
     }
     let text = std::str::from_utf8(raw)
-        .map_err(|_| "node.ed25519 must be 32 raw bytes or 64-char hex seed".to_string())?
+        .map_err(|_| "node key file must be 32 raw bytes or 64-char hex seed".to_string())?
         .trim();
     let decoded = hex_decode(text)?;
     if decoded.len() != 32 {
         return Err(format!(
-            "node.ed25519 decoded to {} bytes, expected 32-byte seed",
+            "node key file decoded to {} bytes, expected 32-byte seed",
             decoded.len()
         ));
     }

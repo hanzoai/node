@@ -2,9 +2,14 @@
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
 //! Hardware tier classification, strict Cloud wire types, defense-in-depth local task
-//! validator (`validate_leased_task`), and canonical Ed25519 receipt signer
-//! (`hanzo-community-receipt/1`) with byte-for-byte parity to Go `community_scheduler.go`.
+//! validator (`validate_leased_task`), and unified FIPS 204 ML-DSA-65 receipt signer
+//! (`hanzo-receipt-v2:` domain separation) matching Cloud `apps/o11y/poai_ingest.go`
+//! (`hanzo.ai/o11y/pkg/poaireceipt`) and HIP-1482 §4.
 
+use super::poai_receipt::{
+    decode_b64_any, mldsa65_verify, PoAIComputeReceipt, POAI_DOMAIN_RECEIPT_V2_PREFIX,
+    POAI_SIG_ALG_MLDSA65,
+};
 use super::policy::{format_float6, hex_lower, normalize_rfc3339_nano_utc, NodeKeypair};
 use super::{
     DEFAULT_TIER0_MAX_LORA_PARAMS_B, DEFAULT_TIER0_MAX_MODEL_PARAMS_B,
@@ -12,9 +17,6 @@ use super::{
 };
 use crate::tasks_worker::HardwareInventory;
 use crate::vm_manager::{detect_vm_gpu_profile, resolve_vm_gpu_mode, VmGpuProfile};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
-use base64::Engine as _;
-use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -303,11 +305,17 @@ pub struct Zen8Heartbeat {
     pub signed: bool,
 }
 
+fn default_sig_alg_mldsa65() -> String {
+    POAI_SIG_ALG_MLDSA65.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommunityNodeRegistration {
     #[serde(flatten)]
     pub device: Zen8ContributorDevice,
     pub share_scope: String,
+    #[serde(default = "default_sig_alg_mldsa65")]
+    pub sig_alg: String,
     pub public_key: String,
     pub backend: ComputeBackend,
     pub memory_gb: u32,
@@ -402,8 +410,12 @@ pub struct ReceiptPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitReceiptRequest {
     pub receipt_id: String,
+    #[serde(default = "default_sig_alg_mldsa65")]
+    pub sig_alg: String,
     pub payload: ReceiptPayload,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poai_receipt: Option<PoAIComputeReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_frobenius_norm: Option<f64>,
 }
@@ -817,12 +829,11 @@ fn validate_vm_workload_lease(
 }
 
 // ---------------------------------------------------------------------------
-// Canonical Ed25519 Receipt Signer (`hanzo-community-receipt/1`)
-// Byte-for-byte parity with Go `apps/entitlement/community_scheduler.go`
+// Unified FIPS 204 ML-DSA-65 Receipt Signer & Verifier (HIP-1482 §4)
+// Uses `hanzo-receipt-v2:` domain separation matching `cloud/apps/o11y/poai_ingest.go`
 // ---------------------------------------------------------------------------
 
-/// Serializes `ReceiptPayload` into the exact canonical byte string verified by
-/// Cloud `apps/entitlement/community_scheduler.go::CanonicalReceiptPayload`.
+/// Serializes `ReceiptPayload` into the canonical deterministic byte string.
 pub fn canonical_receipt_payload(p: &ReceiptPayload) -> Result<Vec<u8>, String> {
     if !p.verifier_pass_rate.is_finite()
         || !p.frobenius_norm.is_finite()
@@ -873,43 +884,47 @@ pub fn canonical_receipt_payload(p: &ReceiptPayload) -> Result<Vec<u8>, String> 
     Ok(s.into_bytes())
 }
 
-/// Computes `rcpt-<sha256[:16]>` matching Go `ComputeReceiptID(canonical)`.
+/// Computes `rcpt-<sha256[:16]>` matching Go `poaireceipt` & `ComputeReceiptID`.
 pub fn compute_receipt_id(canonical: &[u8]) -> String {
     let digest = Sha256::digest(canonical);
     let hex_full = hex_lower(&digest);
     format!("rcpt-{}", &hex_full[..16])
 }
 
-/// Signs `ReceiptPayload` with `keypair`, returning `(receipt_id, signature_b64url)`.
+/// Computes the domain-separated ML-DSA-65 signing message (`"hanzo-receipt-v2:" || sha256(canonical)`).
+pub fn receipt_signing_message(canonical: &[u8]) -> Vec<u8> {
+    let digest_hex = hex_lower(&Sha256::digest(canonical));
+    format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{digest_hex}").into_bytes()
+}
+
+/// Signs `ReceiptPayload` with FIPS 204 ML-DSA-65, returning `(receipt_id, signature_b64)`.
 pub fn sign_community_receipt(
     keypair: &NodeKeypair,
     payload: &ReceiptPayload,
 ) -> Result<(String, String), String> {
     let canonical = canonical_receipt_payload(payload)?;
     let receipt_id = compute_receipt_id(&canonical);
-    let sig_b64 = keypair.sign_base64url(&canonical);
+    let sig_msg = receipt_signing_message(&canonical);
+    let sig_b64 = keypair.sign_b64(&sig_msg);
     Ok((receipt_id, sig_b64))
 }
 
-/// Verifies a signed receipt against a 32-byte Ed25519 public key (unpadded base64url).
+/// Verifies a signed receipt against a 1952-byte FIPS 204 ML-DSA-65 public key
+/// (standard Base64 or Base64URL). Unconditionally rejects unsigned receipts,
+/// legacy 32-byte Ed25519 keys, 64-byte Ed25519 signatures, wrong keys, and tampered payloads.
 pub fn verify_community_receipt(
-    public_key_b64url: &str,
+    public_key_b64: &str,
     receipt_id: &str,
     payload: &ReceiptPayload,
-    signature_b64url: &str,
+    signature_b64: &str,
 ) -> Result<(), String> {
-    let pub_bytes = B64_URL
-        .decode(public_key_b64url.trim())
-        .map_err(|e| format!("invalid base64url public key: {e}"))?;
-    if pub_bytes.len() != 32 {
-        return Err("ed25519 public key must be 32 bytes".to_string());
+    if signature_b64.trim().is_empty() {
+        return Err("unsigned receipt rejected: FIPS 204 ML-DSA-65 signature required".to_string());
     }
-    let sig_bytes = B64_URL
-        .decode(signature_b64url.trim())
-        .map_err(|e| format!("invalid base64url signature: {e}"))?;
-    if sig_bytes.len() != 64 {
-        return Err("ed25519 signature must be 64 bytes".to_string());
-    }
+    let pub_bytes =
+        decode_b64_any(public_key_b64).map_err(|e| format!("invalid base64 public key: {e}"))?;
+    let sig_bytes =
+        decode_b64_any(signature_b64).map_err(|e| format!("invalid base64 signature: {e}"))?;
     let canonical = canonical_receipt_payload(payload)?;
     let expected_id = compute_receipt_id(&canonical);
     if receipt_id != expected_id {
@@ -917,9 +932,8 @@ pub fn verify_community_receipt(
             "receipt_id mismatch: got {receipt_id}, expected {expected_id}"
         ));
     }
-    UnparsedPublicKey::new(&ED25519, &pub_bytes)
-        .verify(&canonical, &sig_bytes)
-        .map_err(|_| "invalid Ed25519 receipt signature".to_string())
+    let sig_msg = receipt_signing_message(&canonical);
+    mldsa65_verify(&pub_bytes, &sig_msg, &sig_bytes)
 }
 
 // ---------------------------------------------------------------------------
