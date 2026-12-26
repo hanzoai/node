@@ -90,6 +90,22 @@ impl TasksWorker {
             .flatten()
     }
 
+    pub(super) async fn refresh_lease_credential(self: &Arc<Self>, claimed: &str) -> Option<String> {
+        let worker = Arc::clone(self);
+        let original = claimed.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let now = super::now_secs() as i64;
+            let next = worker.refresh_active_token()?;
+            if crate::me::expiry(&next).is_none_or(|exp| exp <= now + 30) {
+                return None;
+            }
+            (crate::me::lease_binding(&original) == crate::me::lease_binding(&next)).then_some(next)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     pub async fn poll_and_dispatch(
         self: &Arc<Self>,
         token: &str,
@@ -810,24 +826,54 @@ impl TasksWorker {
                         canceled.notify_one();
                         break;
                     };
-                    let api_c = api.clone();
-                    let ns_c = ns.clone();
-                    let auth = format!("Bearer {current}");
-                    let wid_c = wid.clone();
-                    let wf_c = wf.clone();
-                    let run_c = run.clone();
-                    let lease_c = lease.clone();
-                    let beat = tokio::task::spawn_blocking(move || {
-                        http_json_post(
-                            &api_c,
-                            &auth,
-                            &format!(
-                                "{ENGINE_API}/namespaces/{ns_c}/activities/{wf_c}/{run_c}/heartbeat"
-                            ),
-                            &heartbeat_body(&wid_c, &lease_c),
-                        )
-                    })
-                    .await;
+                    let mut active_cred = current;
+                    let mut beat = {
+                        let api_c = api.clone();
+                        let ns_c = ns.clone();
+                        let auth = format!("Bearer {active_cred}");
+                        let wid_c = wid.clone();
+                        let wf_c = wf.clone();
+                        let run_c = run.clone();
+                        let lease_c = lease.clone();
+                        tokio::task::spawn_blocking(move || {
+                            http_json_post(
+                                &api_c,
+                                &auth,
+                                &format!(
+                                    "{ENGINE_API}/namespaces/{ns_c}/activities/{wf_c}/{run_c}/heartbeat"
+                                ),
+                                &heartbeat_body(&wid_c, &lease_c),
+                            )
+                        })
+                        .await
+                    };
+                    if let Ok(Err(e)) = &beat {
+                        if crate::me::is_http_401(e) {
+                            if let Some(fresh) = me.refresh_lease_credential(&tok).await {
+                                if fresh != active_cred {
+                                    active_cred = fresh;
+                                    let api_c = api.clone();
+                                    let ns_c = ns.clone();
+                                    let auth = format!("Bearer {active_cred}");
+                                    let wid_c = wid.clone();
+                                    let wf_c = wf.clone();
+                                    let run_c = run.clone();
+                                    let lease_c = lease.clone();
+                                    beat = tokio::task::spawn_blocking(move || {
+                                        http_json_post(
+                                            &api_c,
+                                            &auth,
+                                            &format!(
+                                                "{ENGINE_API}/namespaces/{ns_c}/activities/{wf_c}/{run_c}/heartbeat"
+                                            ),
+                                            &heartbeat_body(&wid_c, &lease_c),
+                                        )
+                                    })
+                                    .await;
+                                }
+                            }
+                        }
+                    }
                     if let Ok(Err(e)) = &beat {
                         if e.contains("activity conflict: paused") || e.contains("activity paused")
                         {
@@ -836,7 +882,7 @@ impl TasksWorker {
                             canceled.notify_one();
                         }
                     }
-                    let _ = me.heartbeat_only(&current).await;
+                    let _ = me.heartbeat_only(&active_cred).await;
                 }
             })
         };
@@ -897,11 +943,14 @@ impl TasksWorker {
 
         let api = job.cfg.cloud_api.clone();
         let wid = job.cfg.worker_id.clone();
-        let lease = self
-            .lease_credential(&token)
-            .await
-            .ok_or_else(|| "no matching worker credential for result delivery".to_string())?;
-        let auth = format!("Bearer {lease}");
+        let mut lease = match self.lease_credential(&token).await {
+            Some(cred) => cred,
+            None => self
+                .refresh_lease_credential(&token)
+                .await
+                .ok_or_else(|| "no matching worker credential for result delivery".to_string())?,
+        };
+        let mut auth = format!("Bearer {lease}");
         let (path, payload, bridge_reason, succeeded) = terminal_report(
             &job.namespace,
             &job.wf_id,
@@ -910,20 +959,52 @@ impl TasksWorker {
             &job.act.lease_token,
             outcome,
         );
+        let mut delivered = {
+            let api_d = api.clone();
+            let auth_d = auth.clone();
+            let path_d = path.clone();
+            let payload_d = payload.clone();
+            tokio::task::spawn_blocking(move || {
+                post_terminal_with_retry(
+                    &api_d,
+                    &auth_d,
+                    &path_d,
+                    &payload_d,
+                    TERMINAL_DELIVERY_ATTEMPTS,
+                    TERMINAL_DELIVERY_BASE_BACKOFF,
+                )
+            })
+            .await
+            .map_err(|e| format!("terminal delivery task failed: {e}"))?
+        };
+        if let Err(ref e) = delivered {
+            if crate::me::is_http_401(e) {
+                if let Some(fresh) = self.refresh_lease_credential(&token).await {
+                    if fresh != lease {
+                        lease = fresh;
+                        auth = format!("Bearer {lease}");
+                        let api_d = api.clone();
+                        let auth_d = auth.clone();
+                        let path_d = path.clone();
+                        let payload_d = payload.clone();
+                        delivered = tokio::task::spawn_blocking(move || {
+                            post_terminal_with_retry(
+                                &api_d,
+                                &auth_d,
+                                &path_d,
+                                &payload_d,
+                                TERMINAL_DELIVERY_ATTEMPTS,
+                                TERMINAL_DELIVERY_BASE_BACKOFF,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("terminal delivery task failed: {e}"))?;
+                    }
+                }
+            }
+        }
         let api_term = api.clone();
         let auth_term = auth.clone();
-        let delivered = tokio::task::spawn_blocking(move || {
-            post_terminal_with_retry(
-                &api,
-                &auth,
-                &path,
-                &payload,
-                TERMINAL_DELIVERY_ATTEMPTS,
-                TERMINAL_DELIVERY_BASE_BACKOFF,
-            )
-        })
-        .await
-        .map_err(|e| format!("terminal delivery task failed: {e}"))?;
         if let Err(e) = delivered {
             eprintln!(
                 "hanzod tasks_worker: terminal result delivery failed (leaving lease recoverable): {e}"

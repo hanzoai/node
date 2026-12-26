@@ -439,6 +439,21 @@ impl TasksWorker {
         Some(refreshed)
     }
 
+    /// Reactively force-mint a fresh worker token on demand (e.g. after HTTP 401
+    /// or expired credential), clearing any in-memory token cache first. Zero
+    /// timers, loops, or watchers.
+    pub fn refresh_active_token(&self) -> Option<String> {
+        if self.token_override.lock().unwrap().is_some() {
+            return None;
+        }
+        *self.cached_cli_token.lock().unwrap() = None;
+        let now = now_secs() as i64;
+        let refreshed = me::force_refresh_token()?;
+        let exp = me::expiry(&refreshed).unwrap_or(now + 900);
+        *self.cached_cli_token.lock().unwrap() = Some((refreshed.clone(), exp));
+        Some(refreshed)
+    }
+
     pub fn capabilities(&self) -> Vec<String> {
         let mut caps = vec![
             "hanzod.run".to_string(),
@@ -923,17 +938,41 @@ impl TasksWorker {
                     continue;
                 };
 
-                if !registered && me.register_and_heartbeat(&tok).await.is_ok() {
-                    registered = true;
+                if !registered {
+                    match me.register_and_heartbeat(&tok).await {
+                        Ok(()) => registered = true,
+                        Err(e) if me::is_http_401(&e) => {
+                            if let Some(fresh) = me.refresh_active_token() {
+                                if fresh != tok {
+                                    tok = fresh;
+                                    if me.register_and_heartbeat(&tok).await.is_ok() {
+                                        registered = true;
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
                 }
 
                 // Pure push-triggered non-blocking drain (wait_secs = 0; zero long-polling).
+                let mut refreshed_on_401 = false;
                 while !me.stopped.load(Ordering::Relaxed) {
                     match me.poll_and_dispatch(&tok, 0).await {
-                        Ok(true) => match me.active_token() {
-                            Some(next) => tok = next,
-                            None => break,
-                        },
+                        Ok(true) => {
+                            refreshed_on_401 = false;
+                            match me.active_token() {
+                                Some(next) => tok = next,
+                                None => break,
+                            }
+                        }
+                        Err(e) if !refreshed_on_401 && me::is_http_401(&e) => {
+                            refreshed_on_401 = true;
+                            match me.refresh_active_token() {
+                                Some(fresh) if fresh != tok => tok = fresh,
+                                _ => break,
+                            }
+                        }
                         _ => break,
                     }
                 }

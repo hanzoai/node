@@ -149,7 +149,13 @@ impl TasksWorker {
                 Ok(())
             }
             Err(e) => {
-                let fresh = self.active_token().unwrap_or_else(|| token.to_string());
+                let fresh = if crate::me::is_http_401(&e) {
+                    self.refresh_active_token()
+                        .or_else(|| self.active_token())
+                        .unwrap_or_else(|| token.to_string())
+                } else {
+                    self.active_token().unwrap_or_else(|| token.to_string())
+                };
                 self.register_and_heartbeat(&fresh).await.or(Err(e))
             }
         }
