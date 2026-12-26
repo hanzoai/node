@@ -4,13 +4,16 @@
 //! In-memory MVCC B-tree index backed by ZAPDB v3 (`zapdb/`).
 //! Semantics match `pkg/drivers/quasar/store.go` with atomic LSM compaction.
 
-use crate::ha::backend::{key_in_range, BackendError, BatchOp, Event, EventBatch, KeyValue};
+use crate::ha::backend::{
+    below, key_in_range, BackendError, BatchOp, Event, EventBatch, KeyValue,
+};
 use crate::ha::hardstate::{self, Fault, MAX_TERM};
 use crate::ha::wal::ReplayStats;
 use crate::ha::zap::{SnapshotData, SyncResp, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
@@ -200,6 +203,9 @@ pub struct MvccStore {
     /// acknowledged entry in it; any other refusal, and a panic under the
     /// commit lock, set `BROKEN`, which only a restart clears.
     fault: AtomicU8,
+    /// The keys [`Self::children`] has looked at.
+    #[cfg(test)]
+    pub(crate) steps: AtomicU64,
     dir: PathBuf,
     wal: ZapdbWal,
     notify_tx: watch::Sender<i64>,
@@ -258,6 +264,8 @@ impl MvccStore {
             last_entry_term: AtomicU64::new(loaded.last_entry_term),
             closed: AtomicBool::new(false),
             fault: AtomicU8::new(SOUND),
+            #[cfg(test)]
+            steps: AtomicU64::new(0),
             dir: dir.to_path_buf(),
             wal,
             notify_tx,
@@ -1766,6 +1774,52 @@ impl MvccStore {
         }
     }
 
+    /// The keys one level below `prefix`, which ends in '/'. The first key found further down
+    /// names the child it belongs to, and the walk goes on after all that is below that child:
+    /// the cost is that of the children, however much each of them holds.
+    pub fn children(
+        &self,
+        prefix: &str,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Vec<KeyValue>), BackendError> {
+        let mut found = Vec::new();
+        let inner = self.inner.read().unwrap();
+        let rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        if revision > 0 {
+            if revision > rev {
+                return Err(BackendError::FutureRev);
+            }
+            if revision < compact_rev {
+                return Err(BackendError::Compacted { compact_rev });
+            }
+        }
+        let mut range = inner.keys.range::<str, _>((Bound::Excluded(prefix), Bound::Unbounded));
+        while let Some((k, hist)) = range.next() {
+            #[cfg(test)]
+            self.steps.fetch_add(1, Ordering::Relaxed);
+            let Some(rest) = k.strip_prefix(prefix) else {
+                break;
+            };
+            match rest.find('/') {
+                None => found.extend(live_at(hist, revision)),
+                Some(i) => {
+                    let next = below(&k[..prefix.len() + i + 1]);
+                    range = inner
+                        .keys
+                        .range::<str, _>((Bound::Included(next.as_str()), Bound::Unbounded));
+                }
+            }
+        }
+        drop(inner);
+        let kvs = found
+            .iter()
+            .map(|e| e.to_key_value_with(&self.wal, keys_only))
+            .collect();
+        Ok((rev, kvs))
+    }
+
     pub fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
         self.scan_visible(key, end, 0, revision, |_| {})
     }
@@ -1851,6 +1905,16 @@ impl MvccStore {
         }
         Ok((batch, compact_rev))
     }
+}
+
+/// What a key holds at `revision`, or now for 0 and below, unless it is deleted there.
+fn live_at(hist: &[Arc<Entry>], revision: i64) -> Option<Arc<Entry>> {
+    let e = if revision > 0 {
+        at_revision_hist(hist, revision)
+    } else {
+        hist.last()
+    };
+    e.filter(|e| !e.deleted).cloned()
 }
 
 fn latest_in<'a>(inner: &'a StoreInner, key: &str) -> Option<&'a Arc<Entry>> {
@@ -2109,6 +2173,9 @@ pub enum GroupOut {
 }
 
 pub type GroupResult = Result<GroupOut, BackendError>;
+
+#[cfg(test)]
+mod children_tests;
 
 #[cfg(test)]
 mod group_tests {
