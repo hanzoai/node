@@ -913,11 +913,11 @@ mod tests {
             "wss://api.hanzo.ai/v1/network/zap/dev_1"
         );
         assert_eq!(
-            quic_url_for("https://api.hanzo.ai", "/v1/workflow/zap/w1").as_deref(),
-            Some("https://zap.hanzo.ai/v1/workflow/zap/w1")
+            quic_url_for("https://api.hanzo.ai", "/v1/flow/zap/w1").as_deref(),
+            Some("https://zap.hanzo.ai/v1/flow/zap/w1")
         );
         assert_eq!(
-            quic_url_for("http://127.0.0.1:8080", "/v1/workflow/zap/w1"),
+            quic_url_for("http://127.0.0.1:8080", "/v1/flow/zap/w1"),
             None
         );
     }

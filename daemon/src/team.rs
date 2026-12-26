@@ -786,7 +786,7 @@ fn dispatch_board_task(
         },
         "requestId": format!("{}-{}", task.id, task.updated_at),
     });
-    ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/activities"))
+    ureq::post(&format!("{cloud_api}/v1/flow/namespaces/gpu/activities"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")

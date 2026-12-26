@@ -198,7 +198,7 @@ pub fn effective_identity() -> Option<Identity> {
 }
 
 /// Check whether a JWT is a fleet worker `client_credentials` token (`*/hanzo-grid`),
-/// which is scoped to `/v1/workflow` + `/v1/mcp` and rejected by `/v1/responses` (`401 audience`).
+/// which is scoped to `/v1/flow` + `/v1/mcp` and rejected by `/v1/responses` (`401 audience`).
 pub fn is_worker_only_jwt(token: &str) -> bool {
     let Some(v) = payload(token) else {
         return false;
@@ -698,7 +698,7 @@ mod owner_tests {
         assert_eq!(command_token(&cmd).as_deref(), Some("tok-1"));
         invalidate_command_token(Some(&cmd));
         assert_eq!(command_token(&cmd).as_deref(), Some("tok-2"));
-        assert!(is_http_401("HTTP 401 on /v1/workflow/namespaces/gpu/activities/claim: expired"));
-        assert!(!is_http_401("HTTP 403 on /v1/workflow: forbidden"));
+        assert!(is_http_401("HTTP 401 on /v1/flow/namespaces/gpu/activities/claim: expired"));
+        assert!(!is_http_401("HTTP 403 on /v1/flow: forbidden"));
     }
 }

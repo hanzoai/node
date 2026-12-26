@@ -203,7 +203,7 @@ impl MockTasksServer {
                 } else if method == "POST" && path.ends_with("/activities/claim") {
                     cl_c.fetch_add(1, Ordering::SeqCst);
                     let ns = path
-                        .strip_prefix("/v1/workflow/namespaces/")
+                        .strip_prefix("/v1/flow/namespaces/")
                         .and_then(|rest| rest.split('/').next())
                         .unwrap_or("")
                         .to_owned();

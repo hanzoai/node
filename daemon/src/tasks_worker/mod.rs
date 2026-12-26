@@ -3,10 +3,10 @@
 
 //! Outbound `hanzoai/tasks` linked-machine worker embedded inside `hanzod`.
 //!
-//! Registers machine presence in `/v1/workflow/namespaces/fleet/activities` and
-//! claims queued work from `/v1/workflow/namespaces/gpu/activities/claim`
+//! Registers machine presence in `/v1/flow/namespaces/fleet/activities` and
+//! claims queued work from `/v1/flow/namespaces/gpu/activities/claim`
 //! (with rolling transition fallback to `gpu-jobs` when `compat_legacy_gpu_jobs`
-//! is enabled) reactively via outbound SSE (`/v1/workflow/events`) and
+//! is enabled) reactively via outbound SSE (`/v1/flow/events`) and
 //! in-process `Notify` busy-to-idle transitions — with zero fragile polling timers.
 
 mod admin;
@@ -72,7 +72,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 pub(super) const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
-pub(super) const ENGINE_API: &str = "/v1/workflow";
+pub(super) const ENGINE_API: &str = "/v1/flow";
 pub(super) const FLEET_NS: &str = "fleet";
 pub(super) const JOBS_NS: &str = "gpu";
 pub(super) const LEGACY_JOBS_NS: &str = "gpu-jobs";
@@ -802,7 +802,7 @@ impl TasksWorker {
 
     /// Maintains ONE persistent zero-JSON native bidirectional ZAP stream
     /// (`ZapTransport`: QUIC WebTransport ML-KEM-1024 primary -> binary ZAP WS fallback)
-    /// to `/v1/workflow/zap/<worker_id>` (zero HTTP SSE threads, zero polling, zero JSON).
+    /// to `/v1/flow/zap/<worker_id>` (zero HTTP SSE threads, zero polling, zero JSON).
     fn spawn_zap_listener(self: &Arc<Self>) {
         use crate::zap_ws::{
             decode_wf_wake_push_view, encode_wf_attach_bin, encode_wf_ready_bin, ZapTransport,

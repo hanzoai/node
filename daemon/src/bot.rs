@@ -798,7 +798,7 @@ fn sync_bot_schedule(cloud_api: &str, token: &str, bot: &BotRecord) -> Result<()
         },
         "state": { "paused": !bot.enabled }
     });
-    let _ = ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/schedules"))
+    let _ = ureq::post(&format!("{cloud_api}/v1/flow/namespaces/gpu/schedules"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
@@ -831,7 +831,7 @@ fn enqueue_bot_activity(
         },
         "requestId": act_id,
     });
-    ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/activities"))
+    ureq::post(&format!("{cloud_api}/v1/flow/namespaces/gpu/activities"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
@@ -988,14 +988,14 @@ mod tests {
         let reqs = seen.lock().unwrap();
         assert_eq!(reqs.len(), 2);
         assert!(
-            reqs[0].0.contains("/v1/workflow/namespaces/gpu/schedules"),
+            reqs[0].0.contains("/v1/flow/namespaces/gpu/schedules"),
             "{:?}",
             reqs[0].0
         );
         assert_eq!(reqs[0].1["namespace"], "gpu");
         assert_eq!(reqs[0].1["action"]["taskQueue"], "gpu");
         assert!(
-            reqs[1].0.contains("/v1/workflow/namespaces/gpu/activities"),
+            reqs[1].0.contains("/v1/flow/namespaces/gpu/activities"),
             "{:?}",
             reqs[1].0
         );

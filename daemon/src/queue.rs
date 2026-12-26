@@ -20,7 +20,7 @@ pub const DEFAULT_NAMESPACE: &str = "gpu";
 
 pub(crate) fn api_for_host(host: &str) -> String {
     format!(
-        "{}/v1/workflow/namespaces/{DEFAULT_NAMESPACE}",
+        "{}/v1/flow/namespaces/{DEFAULT_NAMESPACE}",
         host.trim_end_matches('/')
     )
 }
@@ -669,7 +669,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base_url = format!(
-            "http://{}/v1/workflow/namespaces/gpu",
+            "http://{}/v1/flow/namespaces/gpu",
             listener.local_addr().unwrap()
         );
         let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -698,7 +698,7 @@ mod tests {
                 reqs_c.lock().unwrap().push(format!("{method} {path}"));
 
                 let (status, body) = match (method, path) {
-                    ("GET", "/v1/workflow/namespaces/gpu/activities") => (
+                    ("GET", "/v1/flow/namespaces/gpu/activities") => (
                         "200 OK",
                         json!({
                             "activities": [
@@ -718,7 +718,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("GET", "/v1/workflow/namespaces/gpu/activities/job-1/9f8e7d6c5b4a") => (
+                    ("GET", "/v1/flow/namespaces/gpu/activities/job-1/9f8e7d6c5b4a") => (
                         "200 OK",
                         json!({
                             "execution": { "workflowId": "job-1", "runId": "9f8e7d6c5b4a" },
@@ -728,7 +728,7 @@ mod tests {
                     ),
                     (
                         "POST",
-                        "/v1/workflow/namespaces/gpu/activities/job-1/9f8e7d6c5b4a/cancel",
+                        "/v1/flow/namespaces/gpu/activities/job-1/9f8e7d6c5b4a/cancel",
                     ) => (
                         "200 OK",
                         json!({
@@ -784,7 +784,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base_url = format!(
-            "http://{}/v1/workflow/namespaces/gpu",
+            "http://{}/v1/flow/namespaces/gpu",
             listener.local_addr().unwrap()
         );
         let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -813,7 +813,7 @@ mod tests {
                 reqs_c.lock().unwrap().push(format!("{method} {path}"));
 
                 let (status, body) = match (method, path) {
-                    ("GET", "/v1/workflow/namespaces/gpu/activities") => (
+                    ("GET", "/v1/flow/namespaces/gpu/activities") => (
                         "200 OK",
                         json!({
                             "activities": [
@@ -834,7 +834,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("GET", "/v1/workflow/namespaces/gpu/activities?cursor=job-p1-b%7Crun-p1-b") => (
+                    ("GET", "/v1/flow/namespaces/gpu/activities?cursor=job-p1-b%7Crun-p1-b") => (
                         "200 OK",
                         json!({
                             "activities": [
@@ -849,7 +849,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("GET", "/v1/workflow/namespaces/gpu/activities?cursor=job-p2-a%7Crun-p2-a") => (
+                    ("GET", "/v1/flow/namespaces/gpu/activities?cursor=job-p2-a%7Crun-p2-a") => (
                         "200 OK",
                         json!({
                             "activities": [
@@ -864,7 +864,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("GET", "/v1/workflow/namespaces/gpu/activities?cursor=job-p3-target%7Crun-p3-999") => (
+                    ("GET", "/v1/flow/namespaces/gpu/activities?cursor=job-p3-target%7Crun-p3-999") => (
                         "200 OK",
                         json!({
                             "activities": [
@@ -879,7 +879,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("GET", "/v1/workflow/namespaces/gpu/activities/job-p3-target/run-p3-999") => (
+                    ("GET", "/v1/flow/namespaces/gpu/activities/job-p3-target/run-p3-999") => (
                         "200 OK",
                         json!({
                             "execution": { "workflowId": "job-p3-target", "runId": "run-p3-999" },
@@ -887,7 +887,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
-                    ("POST", "/v1/workflow/namespaces/gpu/activities/job-p3-target/run-p3-999/cancel") => (
+                    ("POST", "/v1/flow/namespaces/gpu/activities/job-p3-target/run-p3-999/cancel") => (
                         "200 OK",
                         json!({
                             "execution": { "workflowId": "job-p3-target", "runId": "run-p3-999" },
@@ -958,7 +958,7 @@ mod tests {
         assert_eq!(DEFAULT_NAMESPACE, "gpu");
         assert_eq!(
             api_for_host("https://api.hanzo.ai/"),
-            "https://api.hanzo.ai/v1/workflow/namespaces/gpu"
+            "https://api.hanzo.ai/v1/flow/namespaces/gpu"
         );
 
         let gpu_target = format!("{DGX}-gpu1");

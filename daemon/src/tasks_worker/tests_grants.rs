@@ -620,7 +620,7 @@ async fn canonical_gpu_namespace_is_default_with_rolling_gpu_jobs_fallback() {
         let reports = srv.reports.lock().unwrap();
         assert!(
             reports[0].0.contains(
-                "/v1/workflow/namespaces/gpu/activities/canonical-job-1/r-can-1/complete"
+                "/v1/flow/namespaces/gpu/activities/canonical-job-1/r-can-1/complete"
             ),
             "canonical job must complete on canonical gpu namespace: {:?}",
             reports[0].0
@@ -628,7 +628,7 @@ async fn canonical_gpu_namespace_is_default_with_rolling_gpu_jobs_fallback() {
     }
 
     // 2. Next poll: canonical `gpu` is empty, so compat_legacy_gpu_jobs=true falls back to `gpu-jobs`
-    //    and reports completion back to `/v1/workflow/namespaces/gpu-jobs/...`.
+    //    and reports completion back to `/v1/flow/namespaces/gpu-jobs/...`.
     assert!(worker
         .poll_and_execute_once("test-jwt-token", 0)
         .await
@@ -638,7 +638,7 @@ async fn canonical_gpu_namespace_is_default_with_rolling_gpu_jobs_fallback() {
         let reports = srv.reports.lock().unwrap();
         assert!(
             reports[1].0.contains(
-                "/v1/workflow/namespaces/gpu-jobs/activities/legacy-job-1/r-leg-1/complete"
+                "/v1/flow/namespaces/gpu-jobs/activities/legacy-job-1/r-leg-1/complete"
             ),
             "legacy job must complete on legacy gpu-jobs namespace: {:?}",
             reports[1].0
