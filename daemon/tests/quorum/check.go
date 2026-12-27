@@ -213,6 +213,9 @@ func (c *Cluster) Inspect(l *Load) {
 			c.t.Errorf("CHANGED LATER on %s: the entries from revision %d on are not those read before", n.ID, start)
 		}
 	}
+	for _, w := range l.watches {
+		w.check(c)
+	}
 	writes, reads := l.Writes(), l.Reads()
 	fates := map[Fate]int{}
 	for _, w := range writes {

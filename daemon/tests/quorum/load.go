@@ -144,8 +144,9 @@ func (h *History) put(ctx context.Context, cli *clientv3.Client, node, key, valu
 // Load is a steady stream of writes and reads through every node.
 type Load struct {
 	*History
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	watches []*Watch
 }
 
 // pause between two calls of one client: about 25 writes a second in all.

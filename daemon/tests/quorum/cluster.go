@@ -49,12 +49,13 @@ func program(t *testing.T) string {
 }
 
 // place gives node i of cluster number net its addresses. On Linux every node
-// has a loopback address of its own and the ports of production; elsewhere the
-// nodes share 127.0.0.1 and differ in the port.
+// has two loopback addresses of its own, one that the other nodes know and one
+// for its clients, and the ports of production; elsewhere the nodes share
+// 127.0.0.1 and differ in the port.
 func place(net, i int) (etcd, peer, metrics string) {
 	if runtime.GOOS == "linux" {
-		host := fmt.Sprintf("127.%d.0.%d", 20+net, i+1)
-		return host + ":2379", host + ":2380", host + ":2381"
+		known, own := fmt.Sprintf("127.%d.0.%d", 20+net, i+1), fmt.Sprintf("127.%d.1.%d", 20+net, i+1)
+		return own + ":2379", known + ":2380", own + ":2381"
 	}
 	base := 21000 + net*100 + i*10
 	at := func(p int) string { return fmt.Sprintf("127.0.0.1:%d", base+p) }
@@ -138,6 +139,24 @@ func (n *Node) Wake(t *testing.T) {
 	t.Helper()
 	if err := n.cmd.Process.Signal(syscall.SIGCONT); err != nil {
 		t.Fatalf("wake %s: %v", n.ID, err)
+	}
+}
+
+// Halt ends the process with the signal and waits until it is gone.
+func (n *Node) Halt(t *testing.T, sig syscall.Signal) {
+	t.Helper()
+	if err := n.cmd.Process.Signal(sig); err != nil {
+		t.Fatalf("end %s: %v", n.ID, err)
+	}
+	gone := make(chan struct{})
+	go func() {
+		_ = n.cmd.Wait()
+		close(gone)
+	}()
+	select {
+	case <-gone:
+	case <-time.After(time.Minute):
+		t.Fatalf("%s is still there a minute after %s", n.ID, sig)
 	}
 }
 
