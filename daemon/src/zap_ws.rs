@@ -1147,4 +1147,12 @@ mod tests {
         assert_eq!((status, promise, body), (200, 1, &[ZAP_WIRE_V1, 1][..]));
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn a_secure_connect_that_is_cut_off_is_an_error_not_a_crash() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { drop(listener.accept().await) });
+        assert!(ZapWsStream::connect(&format!("wss://{addr}/v1/ws")).await.is_err());
+    }
 }

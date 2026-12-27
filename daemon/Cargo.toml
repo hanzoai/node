@@ -71,7 +71,7 @@ crc32fast = "1"
 lux-consensus = "1.23.1"
 blst = "0.3"
 hex = "0.4"
-zapdb = { git = "https://github.com/lux-rs/zapdb.git", tag = "v3.1.13" }
+zapdb = { git = "https://github.com/lux-rs/zapdb.git", tag = "v3.1.14" }
 prost = "0.13"
 tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost"] }
 tokio-stream = { version = "0.1", features = ["sync", "net"] }
