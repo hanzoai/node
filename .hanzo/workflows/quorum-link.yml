@@ -1,0 +1,47 @@
+name: Quorum link
+# Tests for the link between the members of the HA quorum, on this branch only.
+# They run real hanzod processes and the etcd client K3s uses. Nothing here
+# releases, publishes, signs or deploys, and nothing needs a secret.
+#
+#   sleeper: hanzod exactly as it is at BASE, with the writer stopped while
+#            clients wait for it. It comes first, on its own.
+on:
+  push:
+    branches: [feat/sealed-quorum-link]
+  workflow_dispatch:
+
+# One run at a time; a later push waits.
+concurrency:
+  group: quorum-link
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BASE: be7b139d4ad455d8315c7be528abf937488c888a
+
+jobs:
+  sleeper:
+    name: writer asleep, unchanged hanzod
+    runs-on: [linux-arm64]
+    if: github.ref == 'refs/heads/feat/sealed-quorum-link'
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 200 }
+      - name: Room for the build
+        run: bash .hanzo/scripts/quorum.sh room
+      - name: The unchanged revision
+        run: |
+          git worktree prune
+          git worktree add --detach "${RUNNER_TEMP:-/tmp}/base" "$BASE"
+      - name: Fetch once, below 25 MB/s
+        run: bash .hanzo/scripts/quorum.sh fetch "${RUNNER_TEMP:-/tmp}/base"
+      - name: The check checks
+        run: bash .hanzo/scripts/quorum.sh test none '^TestVerify$' 5m
+      - name: Build hanzod, offline, four jobs
+        run: bash .hanzo/scripts/quorum.sh build "${RUNNER_TEMP:-/tmp}/base" base
+      - name: The writer sleeps and wakes up
+        timeout-minutes: 20
+        run: bash .hanzo/scripts/quorum.sh test base '^TestWriterSleeps' 18m
