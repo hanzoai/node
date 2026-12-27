@@ -520,26 +520,31 @@ async fn writer_that_is_unheard_does_not_stall_the_group() {
 }
 
 async fn rejoin_behind(cut: impl FnOnce(&mut Cluster)) {
-    let c = Cluster::new(3).await;
+    let mut c = Cluster::new(3).await;
     seed(&c).await;
-    let c = Arc::new(Mutex::new(c));
-    with(&c, cut);
+    cut(&mut c);
     // Past the lease timeout so the peers drop n0 and elect n1.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let mut advanced = 0;
+    let mut acked = Vec::new();
+    let mut attempts = 0u64;
+    let mut last = String::new();
     let t0 = Instant::now();
-    while advanced < 40 && t0.elapsed() < Duration::from_secs(90) {
-        let b = with(&c, |k| k.backend(1 + advanced % 2));
-        let key = format!("/chaos/behind/{advanced}");
-        if tokio::time::timeout(Duration::from_secs(3), b.create(&key, b"x".to_vec(), 0))
-            .await
-            .is_ok_and(|r| r.is_ok())
-        {
-            advanced += 1;
+    while acked.len() < 40 && t0.elapsed() < Duration::from_secs(90) {
+        let b = c.backend(1 + acked.len() % 2);
+        // A timed-out create may have committed. Reusing its key would turn
+        // every later attempt into KeyExists even after the peers recover.
+        let key = format!("/chaos/behind/{attempts}");
+        attempts += 1;
+        match tokio::time::timeout(Duration::from_secs(3), b.create(&key, b"x".to_vec(), 0)).await {
+            Ok(Ok(rev)) => acked.push((key, rev)),
+            other => {
+                last = format!("{other:?}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
     }
-    assert!(advanced >= 40, "peers could not advance while n0 was cut off: {advanced}");
-    with(&c, |k| k.heal());
+    assert_eq!(acked.len(), 40, "n0 isolated, {attempts} attempts, last error: {last}");
+    c.heal();
     // Every member must commit within a bound, and n0 must catch up.
     let healed = Instant::now();
     for i in 0..3usize {
@@ -547,7 +552,7 @@ async fn rejoin_behind(cut: impl FnOnce(&mut Cluster)) {
         let mut last = String::new();
         let key = format!("/chaos/after/{i}");
         while healed.elapsed() < Duration::from_secs(8) {
-            let b = with(&c, |k| k.backend(i));
+            let b = c.backend(i);
             let r = tokio::time::timeout(Duration::from_secs(3), b.create(&key, b"y".to_vec(), 0)).await;
             // KeyExists: an earlier attempt committed and only its reply was lost.
             if r.as_ref().is_ok_and(|r| r.is_ok() || matches!(r, Err(crate::ha::backend::BackendError::KeyExists))) {
@@ -560,7 +565,7 @@ async fn rejoin_behind(cut: impl FnOnce(&mut Cluster)) {
         if !ok {
             let st: Vec<_> = (0..3)
                 .map(|j| {
-                    let s = with(&c, |k| k.backend(j)).status();
+                    let s = c.backend(j).status();
                     (s.node_id, s.writer_id, s.term, s.current_revision, s.has_quorum, s.last_sync_error)
                 })
                 .collect();
@@ -569,15 +574,15 @@ async fn rejoin_behind(cut: impl FnOnce(&mut Cluster)) {
     }
     let mut revs = Vec::new();
     for _ in 0..50 {
-        revs = (0..3)
-            .map(|i| with(&c, |k| k.backend(i)).status().current_revision)
-            .collect::<Vec<_>>();
+        revs = (0..3).map(|i| c.backend(i).status().current_revision).collect();
         if revs.iter().all(|r| *r == revs[0]) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(revs.iter().all(|r| *r == revs[0]), "members did not converge: {revs:?}");
+    assert_acknowledged_writes(&c, &acked).await;
+    c.stop().await;
 }
 
 /// Many writers at once share commits. Every write is answered once, at a
@@ -601,6 +606,11 @@ async fn concurrent_writes_share_a_commit_and_each_is_answered_once() {
         let (key, rev) = t.await.unwrap();
         acked.push((key, rev.expect("a write was refused")));
     }
+    assert_acknowledged_writes(&cluster, &acked).await;
+    cluster.stop().await;
+}
+
+async fn assert_acknowledged_writes(cluster: &Cluster, acked: &[(String, i64)]) {
     let mut revs: Vec<i64> = acked.iter().map(|(_, r)| *r).collect();
     revs.sort_unstable();
     revs.dedup();
@@ -615,13 +625,13 @@ async fn concurrent_writes_share_a_commit_and_each_is_answered_once() {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        for (key, rev) in &acked {
+        for (key, rev) in acked {
             let (_, kv) = b.get(key, 0, false).await.unwrap();
             let kv = kv.unwrap_or_else(|| panic!("node {i} lost {key}"));
             assert_eq!(kv.mod_revision, *rev, "node {i} holds {key} at another revision");
+            assert_eq!(kv.version, 1, "node {i} applied {key} more than once");
         }
     }
-    cluster.stop().await;
 }
 
 /// Process death and rejoin under load: the writer and a follower in turn.

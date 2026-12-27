@@ -553,6 +553,8 @@ worker never grades, sees no gold and writes no job-level identity. A shard's it
 Quorum CI adds just the lost-answer tests to the baseline. The candidate uses a separate
 Cargo target directory because workspace crates can change without a version bump.
 Only the historical baseline needs the bundled ZapDB v3.1.14. The release uses v3.1.13.
+The rejoin test uses a fresh key per attempt. It requires 40 acknowledged writes during
+isolation and verifies each key and revision on all three members after recovery.
 
 The Keeper writer skips idle session reads until a write, expiry or scheduled sweep.
 Cleanup checks the current lease on every retry so a renewed session keeps its nodes.
