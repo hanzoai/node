@@ -57,16 +57,15 @@ jobs:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: bash .hanzo/scripts/publish.sh --ensure-draft
 
-  build:
+  # Hanzo Factory assigns pools before the runner expands a matrix.
+  build-amd64:
     needs: gate
-    name: build linux-${{ matrix.arch }}
-    runs-on: ["linux-${{ matrix.arch }}"]
+    name: build linux-amd64
+    runs-on: [linux-amd64]
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
-    steps:
+    env:
+      ARCH: amd64
+    steps: &linux-steps
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
       - name: Tag matches the daemon crate
@@ -78,12 +77,21 @@ jobs:
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: bash .hanzo/scripts/build.sh ${{ matrix.arch }}
+        run: bash .hanzo/scripts/build.sh "$ARCH"
       - name: Publish to the draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
-        run: bash .hanzo/scripts/publish.sh dist/${{ matrix.arch }}
+        run: bash .hanzo/scripts/publish.sh "dist/$ARCH"
+
+  build-arm64:
+    needs: gate
+    name: build linux-arm64
+    runs-on: [linux-arm64]
+    timeout-minutes: 90
+    env:
+      ARCH: arm64
+    steps: *linux-steps
 
   # macOS (Apple silicon arm64 + Intel amd64, required for universal macOS Hanzo
   # Desktop .dmg). A Linux runner cannot run a Mach-O, so Zig is the C toolchain
@@ -187,7 +195,7 @@ jobs:
         run: bash .hanzo/scripts/publish.sh dist/windows-amd64
 
   release:
-    needs: [build, build-darwin, build-windows]
+    needs: [build-amd64, build-arm64, build-darwin, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: [linux-amd64]
     steps:
