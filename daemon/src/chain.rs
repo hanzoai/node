@@ -258,6 +258,31 @@ pub struct EmbeddedMultiChain {
 }
 
 static ACTIVE_EMBEDDED: OnceLock<RwLock<Option<Arc<EmbeddedMultiChain>>>> = OnceLock::new();
+// Keep startup intent even when configuration parsing or spawning fails before
+// an active handle exists. A deliberately disabled validator has no dependency.
+static EMBEDDED_REQUIRED: AtomicBool = AtomicBool::new(false);
+
+fn validator_ready(required: bool, worker_live: bool, running_slots: usize) -> bool {
+    !required || (worker_live && running_slots > 0)
+}
+
+/// Local startup readiness only. Quorum and ledger agreement need fleet probes.
+pub(crate) fn embedded_ready() -> bool {
+    let required = EMBEDDED_REQUIRED.load(Ordering::Acquire);
+    let Some(embedded) = active_embedded() else {
+        return validator_ready(required, false, 0);
+    };
+    let worker_live = embedded.running.load(Ordering::Acquire)
+        && embedded.thread.try_lock().is_ok_and(|guard| {
+            guard.as_ref().is_some_and(|thread| !thread.is_finished())
+        });
+    let slots = match embedded.state.read().as_deref() {
+        Ok(EmbeddedState::Running(metrics)) => metrics.slots.len(),
+        _ => 0,
+    };
+    validator_ready(true, worker_live, slots)
+}
+
 
 fn active_cell() -> &'static RwLock<Option<Arc<EmbeddedMultiChain>>> {
     ACTIVE_EMBEDDED.get_or_init(|| RwLock::new(None))
@@ -273,9 +298,13 @@ impl EmbeddedMultiChain {
     /// spawns the unified 9-chain `MultiNode` directly in-process on a
     /// background thread sharing `running`.
     pub fn spawn_from_env(brand: Brand, running: Arc<AtomicBool>) -> Option<Arc<Self>> {
+        EMBEDDED_REQUIRED.store(true, Ordering::Release);
         let cfg = match EmbeddedMultiConfig::from_env() {
             Ok(Some(c)) => c,
-            Ok(None) => return None,
+            Ok(None) => {
+                EMBEDDED_REQUIRED.store(false, Ordering::Release);
+                return None;
+            }
             Err(e) => {
                 eprintln!("{}: embedded multi-chain config error: {e}", brand.daemon_name());
                 return None;
@@ -563,6 +592,16 @@ impl Subsystem for Chain {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn validator_ready_requires_a_live_worker_with_running_slots() {
+        assert!(validator_ready(false, false, 0));
+        assert!(!validator_ready(true, false, 0)); // parse or spawn failure
+        assert!(!validator_ready(true, true, 0)); // starting, error, or stopped
+        assert!(!validator_ready(true, false, 9)); // stale metrics after panic
+        assert!(validator_ready(true, true, 1));
+        assert!(validator_ready(true, true, 9));
+    }
     use super::*;
 
     #[test]

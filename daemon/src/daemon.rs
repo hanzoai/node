@@ -161,6 +161,13 @@ fn render_metrics(table: &Table) -> Response {
     }
 }
 
+fn readiness_response(ready: bool) -> Response {
+    Response::json(
+        if ready { 200 } else { 503 },
+        &serde_json::json!({ "ok": ready, "ready": ready }),
+    )
+}
+
 impl Daemon {
     /// Direct pure binary ZAP dispatch for SI @ Home opcodes (`0x50..=0x5A`, even opcodes).
     /// Bypasses `zaphttp`, `http.rs`, and `serde_json` completely.
@@ -221,13 +228,7 @@ impl Daemon {
             return (Reply::Whole(Response::json(200, &body)), None);
         }
         if raw_path == "/readyz" {
-            return (
-                Reply::Whole(Response::json(
-                    200,
-                    &serde_json::json!({ "ok": true, "ready": true }),
-                )),
-                None,
-            );
+            return (Reply::Whole(readiness_response(crate::chain::embedded_ready())), None);
         }
         if raw_path == "/metrics" {
             return (Reply::Whole(render_metrics(&self.table)), None);
@@ -607,6 +608,18 @@ pub(crate) mod test_oidc {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn validator_ready_response_fails_closed_without_internal_details() {
+        for (ready, code) in [(false, 503), (true, 200)] {
+            let r = super::readiness_response(ready);
+            assert_eq!(r.status, code);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap(),
+                serde_json::json!({ "ok": ready, "ready": ready })
+            );
+        }
+    }
+
     use super::*;
     use crate::table::{Fut, Subsystem};
 
