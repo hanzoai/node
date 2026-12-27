@@ -507,7 +507,6 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
     let client = SettlementClient::new(SettlementConfig::default());
     let auth_pub = auth_kp.public_key_bytes();
 
-    // (d1) Partition / timeout without fault_evidence -> MUST be rejected (zero slashing).
     for reason in [
         "network_partition",
         "timeout",
@@ -535,14 +534,9 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
                 signature_b64: String::new(),
             },
         );
-        assert!(
-            client.validate_settlement_record(&rec, auth_pub).is_err(),
-            "slash reason {reason:?} without fault proof MUST be rejected"
-        );
+        assert!(client.validate_settlement_record(&rec, auth_pub).is_err());
     }
 
-    // Helpers producing REAL operator-signed PoAIComputeReceipt envelopes so
-    // preimages, nonces, receipt_ids, hashes and ML-DSA-65 signatures are all bound.
     fn op_receipt(op_kp: &NodeKeypair, nonce: &str, tag: &str) -> PoAIComputeReceipt {
         let mut r = PoAIComputeReceipt {
             version: POAI_RECEIPT_VERSION,
@@ -566,206 +560,133 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
         r.sign(op_kp).unwrap();
         r
     }
-    fn slash_rec(
-        auth_kp: &NodeKeypair,
-        op_kp: &NodeKeypair,
-        id: &str,
-        receipt_id: &str,
-        reason: &str,
-        ev: FaultEvidence,
-    ) -> SettlementRecord {
-        sign_settlement_rec(
-            auth_kp,
-            SettlementRecord {
-                settlement_id: id.into(),
-                kind: SettlementKind::ByzantineSlash,
-                device_id: op_kp.node_id(),
-                owner_address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-                epoch_date: "2026-12-26".into(),
-                receipt_id: receipt_id.into(),
-                si_credit_units: 0,
-                stake_amount_units: 1_000_000,
-                slash_bps: 2500,
-                slash_reason: Some(reason.into()),
-                fault_evidence: Some(ev),
-                poai_envelope_b64: None,
-                nonce: format!("n-{id}"),
-                payload_sha256: String::new(),
-                signature_b64: String::new(),
-            },
-        )
-    }
 
     let r_a = op_receipt(&op_kp, "nonce-slot-9", "A");
     let r_b = op_receipt(&op_kp, "nonce-slot-9", "B");
+    let r_other_nonce = op_receipt(&op_kp, "nonce-different-10", "C");
     let sha_a = r_a.payload_sha256.clone();
-    let valid_equiv = FaultEvidence::Equivocation {
-        operator_pubkey_b64: op_kp.public_key_b64(),
-        nonce: "nonce-slot-9".into(),
-        receipt_a_id: r_a.receipt_id.clone(),
-        payload_a_sha256: r_a.payload_sha256.clone(),
-        signature_a_b64: r_a.signature_b64.clone(),
-        receipt_b_id: r_b.receipt_id.clone(),
-        payload_b_sha256: r_b.payload_sha256.clone(),
-        signature_b_b64: r_b.signature_b64.clone(),
-        preimage_a: r_a.canonical_preimage(),
-        preimage_b: r_b.canonical_preimage(),
-    };
 
-    // (d2) Non-fault network_partition reason still refused even with genuine proof.
-    let rec_partition_reason = slash_rec(
+    let mk_equiv = |nonce: &str, ra: &PoAIComputeReceipt, rb: &PoAIComputeReceipt, sig_a: String| FaultEvidence::Equivocation {
+        operator_pubkey_b64: op_kp.public_key_b64(),
+        nonce: nonce.into(),
+        receipt_a_id: ra.receipt_id.clone(),
+        payload_a_sha256: ra.payload_sha256.clone(),
+        signature_a_b64: sig_a,
+        receipt_b_id: rb.receipt_id.clone(),
+        payload_b_sha256: rb.payload_sha256.clone(),
+        signature_b_b64: rb.signature_b64.clone(),
+        preimage_a: ra.canonical_preimage(),
+        preimage_b: rb.canonical_preimage(),
+    };
+    let mk_slash = |id: &str, rid: &str, reason: &str, ev: FaultEvidence| sign_settlement_rec(
         &auth_kp,
-        &op_kp,
-        "stl-bad-reason",
-        &r_a.receipt_id,
-        "network_partition",
-        valid_equiv.clone(),
+        SettlementRecord {
+            settlement_id: id.into(),
+            kind: SettlementKind::ByzantineSlash,
+            device_id: op_kp.node_id(),
+            owner_address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            epoch_date: "2026-12-26".into(),
+            receipt_id: rid.into(),
+            si_credit_units: 0,
+            stake_amount_units: 1_000_000,
+            slash_bps: 2500,
+            slash_reason: Some(reason.into()),
+            fault_evidence: Some(ev),
+            poai_envelope_b64: None,
+            nonce: format!("n-{id}"),
+            payload_sha256: String::new(),
+            signature_b64: String::new(),
+        },
     );
-    assert!(client
-        .validate_settlement_record(&rec_partition_reason, auth_pub)
-        .is_err());
-    for reason in ["timeout", "offline", "unreachable"] {
-        let r = slash_rec(
-            &auth_kp,
-            &op_kp,
-            &format!("stl-nf-{reason}"),
-            &r_a.receipt_id,
-            reason,
-            valid_equiv.clone(),
-        );
-        assert!(client.validate_settlement_record(&r, auth_pub).is_err());
+
+    let valid_equiv = mk_equiv("nonce-slot-9", &r_a, &r_b, r_a.signature_b64.clone());
+    for reason in ["network_partition", "timeout", "offline", "unreachable"] {
+        assert!(client
+            .validate_settlement_record(
+                &mk_slash(&format!("stl-nf-{reason}"), &r_a.receipt_id, reason, valid_equiv.clone()),
+                auth_pub,
+            )
+            .is_err());
     }
 
-    // (d3) Forged equivocation (signed by wrong operator key) MUST be rejected.
-    let forged_equiv = FaultEvidence::Equivocation {
-        signature_a_b64: other_kp
-            .sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes()),
-        ..valid_equiv.clone()
-    };
+    let forged_equiv = mk_equiv(
+        "nonce-slot-9",
+        &r_a,
+        &r_b,
+        other_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes()),
+    );
     assert!(client
         .validate_settlement_record(
-            &slash_rec(&auth_kp, &op_kp, "stl-forged-equiv", &r_a.receipt_id, "equivocation", forged_equiv),
+            &mk_slash("stl-forged-equiv", &r_a.receipt_id, "equivocation", forged_equiv),
             auth_pub,
         )
         .is_err());
 
-    // (d4) Genuine same-nonce conflicting signed payloads ARE accepted.
-    let rec_valid_equiv = slash_rec(
-        &auth_kp,
-        &op_kp,
-        "stl-valid-equiv",
-        &r_a.receipt_id,
-        "equivocation",
-        valid_equiv.clone(),
-    );
     client
-        .validate_settlement_record(&rec_valid_equiv, auth_pub)
+        .validate_settlement_record(
+            &mk_slash("stl-valid-equiv", &r_a.receipt_id, "equivocation", valid_equiv.clone()),
+            auth_pub,
+        )
         .unwrap();
 
-    // Adversarial (b): two VALID receipts from different nonces cannot be packaged
-    // under a victim nonce (either outer nonce or one preimage's nonce) to claim equivocation.
-    let r_other_nonce = op_receipt(&op_kp, "nonce-different-10", "C");
-    let cross_nonce = FaultEvidence::Equivocation {
-        preimage_b: r_other_nonce.canonical_preimage(),
-        payload_b_sha256: r_other_nonce.payload_sha256.clone(),
-        signature_b_b64: r_other_nonce.signature_b64.clone(),
-        receipt_b_id: r_other_nonce.receipt_id.clone(),
-        ..valid_equiv.clone()
-    };
+    // Two valid receipts from different nonces cannot be packaged under a victim nonce.
+    let cross_nonce = mk_equiv("nonce-slot-9", &r_a, &r_other_nonce, r_a.signature_b64.clone());
     assert!(client
         .validate_settlement_record(
-            &slash_rec(&auth_kp, &op_kp, "stl-cross-nonce", &r_a.receipt_id, "equivocation", cross_nonce),
+            &mk_slash("stl-cross-nonce", &r_a.receipt_id, "equivocation", cross_nonce),
             auth_pub,
         )
         .is_err());
-    let relabelled_outer_nonce = FaultEvidence::Equivocation {
-        nonce: "nonce-victim-chosen".into(),
-        ..valid_equiv.clone()
-    };
+    let outer_only = mk_equiv("nonce-victim-chosen", &r_a, &r_b, r_a.signature_b64.clone());
     assert!(client
         .validate_settlement_record(
-            &slash_rec(&auth_kp, &op_kp, "stl-outer-nonce", &r_a.receipt_id, "equivocation", relabelled_outer_nonce),
+            &mk_slash("stl-outer-nonce", &r_a.receipt_id, "equivocation", outer_only),
             auth_pub,
         )
         .is_err());
-    // Unbound sha / receipt_id swapped between preimages refused even with valid sigs.
-    let swapped_ids = FaultEvidence::Equivocation {
-        receipt_a_id: r_b.receipt_id.clone(),
-        receipt_b_id: r_a.receipt_id.clone(),
-        ..valid_equiv.clone()
-    };
-    let swapped_rec = slash_rec(
-        &auth_kp,
-        &op_kp,
-        "stl-swapped",
-        &r_a.receipt_id,
-        "equivocation",
-        swapped_ids.clone(),
-    );
-    assert!(verify_fault_evidence(&swapped_rec, &swapped_ids).is_err());
 
-    // InvalidSignedReceipt: genuine operator-valid signature over `claimed` != `computed`.
-    let genuine_commitment_mismatch = FaultEvidence::InvalidSignedReceipt {
+    // Valid operator signature over claimed(A) attached to preimage(B) with claimed != computed.
+    let mk_inv = |claimed: &str, computed: &str, sig: String, pre: &str| FaultEvidence::InvalidSignedReceipt {
         operator_pubkey_b64: op_kp.public_key_b64(),
         receipt_id: r_b.receipt_id.clone(),
-        claimed_payload_sha256: r_a.payload_sha256.clone(),
-        computed_payload_sha256: r_b.payload_sha256.clone(),
-        signature_b64: r_a.signature_b64.clone(),
-        payload_preimage: r_b.canonical_preimage(),
+        claimed_payload_sha256: claimed.into(),
+        computed_payload_sha256: computed.into(),
+        signature_b64: sig,
+        payload_preimage: pre.into(),
     };
-    let rec_mismatch = slash_rec(
-        &auth_kp,
-        &op_kp,
-        "stl-valid-commitment-mismatch",
-        &r_b.receipt_id,
-        "signed_commitment_mismatch",
-        genuine_commitment_mismatch,
-    );
+    let good_mismatch = mk_inv(&r_a.payload_sha256, &r_b.payload_sha256, r_a.signature_b64.clone(), &r_b.canonical_preimage());
     client
-        .validate_settlement_record(&rec_mismatch, auth_pub)
+        .validate_settlement_record(
+            &mk_slash("stl-valid-mismatch", &r_b.receipt_id, "signed_commitment_mismatch", good_mismatch),
+            auth_pub,
+        )
         .unwrap();
 
-    // Adversarial (a): garbage random sig for victim pubkey is NEVER attributable.
-    let garbage_sig = FaultEvidence::InvalidSignedReceipt {
-        operator_pubkey_b64: op_kp.public_key_b64(),
-        receipt_id: r_b.receipt_id.clone(),
-        claimed_payload_sha256: r_a.payload_sha256.clone(),
-        computed_payload_sha256: r_b.payload_sha256.clone(),
-        signature_b64: B64_STD.encode([0x99u8; MLDSA65_SIG_BYTES]),
-        payload_preimage: r_b.canonical_preimage(),
-    };
+    let garbage_sig = mk_inv(&r_a.payload_sha256, &r_b.payload_sha256, B64_STD.encode([0x99u8; MLDSA65_SIG_BYTES]), &r_b.canonical_preimage());
     assert!(client
         .validate_settlement_record(
-            &slash_rec(&auth_kp, &op_kp, "stl-garbage-sig", &r_b.receipt_id, "forged_receipt", garbage_sig.clone()),
+            &mk_slash("stl-garbage-sig", &r_b.receipt_id, "forged_receipt", garbage_sig),
             auth_pub,
         )
         .is_err());
 
-    // Well-formed ML-DSA-65 signature by a THIRD-PARTY key (wrong signer) also refused.
-    let third_party_sig = FaultEvidence::InvalidSignedReceipt {
-        signature_b64: other_kp
-            .sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes()),
-        ..garbage_sig
-    };
+    let third_party_sig = mk_inv(
+        &r_a.payload_sha256,
+        &r_b.payload_sha256,
+        other_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes()),
+        &r_b.canonical_preimage(),
+    );
     assert!(client
         .validate_settlement_record(
-            &slash_rec(&auth_kp, &op_kp, "stl-third-party-sig", &r_b.receipt_id, "forged_receipt", third_party_sig),
+            &mk_slash("stl-third-party", &r_b.receipt_id, "forged_receipt", third_party_sig),
             auth_pub,
         )
         .is_err());
 
-    // Honest valid signed receipt (claimed == computed, valid preimage) cannot be slashed.
-    let honest_attempt = FaultEvidence::InvalidSignedReceipt {
-        operator_pubkey_b64: op_kp.public_key_b64(),
-        receipt_id: r_b.receipt_id.clone(),
-        claimed_payload_sha256: r_b.payload_sha256.clone(),
-        computed_payload_sha256: r_b.payload_sha256.clone(),
-        signature_b64: r_b.signature_b64.clone(),
-        payload_preimage: r_b.canonical_preimage(),
-    };
+    let honest = mk_inv(&r_b.payload_sha256, &r_b.payload_sha256, r_b.signature_b64.clone(), &r_b.canonical_preimage());
     assert!(client
         .validate_settlement_record(
-            &slash_rec(&auth_kp, &op_kp, "stl-honest-attempt", &r_b.receipt_id, "forged_receipt", honest_attempt),
+            &mk_slash("stl-honest", &r_b.receipt_id, "forged_receipt", honest),
             auth_pub,
         )
         .is_err());

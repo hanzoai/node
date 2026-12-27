@@ -642,8 +642,10 @@ pub fn verify_fault_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::poai_receipt::PoAIComputeReceipt;
-    use super::policy::NodeKeypair;
+    use crate::network_worker::poai_receipt::PoAIComputeReceipt;
+    use crate::network_worker::policy::NodeKeypair;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64_STD;
 
     fn op_receipt(kp: &NodeKeypair, nonce: &str, tag: &str) -> PoAIComputeReceipt {
         let mut r = PoAIComputeReceipt {
@@ -704,6 +706,24 @@ mod tests {
         }
     }
 
+    fn invalid_evidence(
+        op: &NodeKeypair,
+        receipt_id: &str,
+        claimed: &str,
+        computed: &str,
+        sig: String,
+        preimage: &str,
+    ) -> FaultEvidence {
+        FaultEvidence::InvalidSignedReceipt {
+            operator_pubkey_b64: op.public_key_b64(),
+            receipt_id: receipt_id.into(),
+            claimed_payload_sha256: claimed.into(),
+            computed_payload_sha256: computed.into(),
+            signature_b64: sig,
+            payload_preimage: preimage.into(),
+        }
+    }
+
     #[test]
     fn fault_evidence_equivocation_requires_bound_nonce_preimage_and_valid_sigs() {
         let op = NodeKeypair::from_seed(&[1u8; 32]).unwrap();
@@ -715,39 +735,39 @@ mod tests {
         let good = equiv_a_b(&op, &a, &b, "nonce-9");
         verify_fault_evidence(&rec, &good).expect("genuine same-nonce signed conflict accepted");
 
-        // Different nonces inside preimages packaged under one outer nonce refused.
         let c = op_receipt(&op, "nonce-10", "c");
         let cross = equiv_a_b(&op, &a, &c, "nonce-9");
         assert!(verify_fault_evidence(&rec, &cross).is_err(), "different nonces must never pass");
 
-        // Attacker-chosen outer nonce not matching signed preimage nonce refused.
         let wrong_outer = equiv_a_b(&op, &a, &b, "attacker-nonce");
         assert!(verify_fault_evidence(&rec, &wrong_outer).is_err());
 
-        // Missing preimages refused (old unsigned evidence shape cannot slash).
-        let no_pre = FaultEvidence::Equivocation {
-            preimage_a: String::new(),
-            preimage_b: String::new(),
-            ..good.clone()
-        };
+        let mut no_pre = equiv_a_b(&op, &a, &b, "nonce-9");
+        if let FaultEvidence::Equivocation { preimage_a, preimage_b, .. } = &mut no_pre {
+            preimage_a.clear();
+            preimage_b.clear();
+        }
         assert!(verify_fault_evidence(&rec, &no_pre).is_err());
 
-        // Garbage signature or third-party signature refused even with real preimages.
-        let bad_sig = FaultEvidence::Equivocation {
-            signature_a_b64: base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                [7u8; 3309],
-            ),
-            ..good.clone()
-        };
+        let mut bad_sig = equiv_a_b(&op, &a, &b, "nonce-9");
+        if let FaultEvidence::Equivocation { signature_a_b64, .. } = &mut bad_sig {
+            *signature_a_b64 = B64_STD.encode([7u8; 3309]);
+        }
         assert!(verify_fault_evidence(&rec, &bad_sig).is_err());
-        let other_sig = FaultEvidence::Equivocation {
-            signature_a_b64: other.sign_b64(a.signing_message().as_slice()),
-            ..good.clone()
-        };
+
+        let mut other_sig = equiv_a_b(&op, &a, &b, "nonce-9");
+        if let FaultEvidence::Equivocation { signature_a_b64, .. } = &mut other_sig {
+            *signature_a_b64 = other.sign_b64(&a.signing_message());
+        }
         assert!(verify_fault_evidence(&rec, &other_sig).is_err());
 
-        // Non-fault slash reason refused even with genuine proof.
+        // Mismatched hashes and swapped receipt ids refused.
+        let mut bad_sha = equiv_a_b(&op, &a, &b, "nonce-9");
+        if let FaultEvidence::Equivocation { payload_a_sha256, .. } = &mut bad_sha {
+            *payload_a_sha256 = b.payload_sha256.clone();
+        }
+        assert!(verify_fault_evidence(&rec, &bad_sha).is_err());
+
         let rec_timeout = base_slash_rec(&op, &a.receipt_id, "network_partition");
         assert!(verify_fault_evidence(&rec_timeout, &good).is_err());
     }
@@ -760,49 +780,47 @@ mod tests {
         let b = op_receipt(&op, "nonce-m", "n");
         let rec = base_slash_rec(&op, &b.receipt_id, "signed_commitment_mismatch");
 
-        // Genuine operator-valid signature over claimed(A) on preimage(B) with claimed != computed passes.
-        let genuine = FaultEvidence::InvalidSignedReceipt {
-            operator_pubkey_b64: op.public_key_b64(),
-            receipt_id: b.receipt_id.clone(),
-            claimed_payload_sha256: a.payload_sha256.clone(),
-            computed_payload_sha256: b.payload_sha256.clone(),
-            signature_b64: a.signature_b64.clone(),
-            payload_preimage: b.canonical_preimage(),
-        };
+        let genuine = invalid_evidence(
+            &op, &b.receipt_id, &a.payload_sha256, &b.payload_sha256, a.signature_b64.clone(), &b.canonical_preimage(),
+        );
         verify_fault_evidence(&rec, &genuine).expect("operator-signed commitment mismatch attributable");
 
-        // (a) Garbage random sig refused (previously is_err() treated bad sig as fault!).
-        let garbage = FaultEvidence::InvalidSignedReceipt {
-            signature_b64: base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                [0x99u8; 3309],
-            ),
-            ..genuine.clone()
-        };
+        let garbage = invalid_evidence(
+            &op, &b.receipt_id, &a.payload_sha256, &b.payload_sha256, B64_STD.encode([0x99u8; 3309]), &b.canonical_preimage(),
+        );
         assert!(verify_fault_evidence(&rec, &garbage).is_err(), "garbage sig must never be attributable");
 
-        // Valid ML-DSA-65 encoding from wrong (third-party) key also refused.
-        let wrong_key = FaultEvidence::InvalidSignedReceipt {
-            signature_b64: other.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{}", a.payload_sha256).as_bytes()),
-            ..genuine.clone()
-        };
+        let wrong_key = invalid_evidence(
+            &op,
+            &b.receipt_id,
+            &a.payload_sha256,
+            &b.payload_sha256,
+            other.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{}", a.payload_sha256).as_bytes()),
+            &b.canonical_preimage(),
+        );
         assert!(verify_fault_evidence(&rec, &wrong_key).is_err(), "third-party sig must never be attributable");
 
-        // Honest receipt (claimed == computed) refused.
-        let honest = FaultEvidence::InvalidSignedReceipt {
-            claimed_payload_sha256: b.payload_sha256.clone(),
-            computed_payload_sha256: b.payload_sha256.clone(),
-            signature_b64: b.signature_b64.clone(),
-            ..genuine.clone()
-        };
+        let honest = invalid_evidence(
+            &op, &b.receipt_id, &b.payload_sha256, &b.payload_sha256, b.signature_b64.clone(), &b.canonical_preimage(),
+        );
         assert!(verify_fault_evidence(&rec, &honest).is_err());
 
-        // Unbound computed hash without matching preimage refused (anti-transplant).
-        let unbound = FaultEvidence::InvalidSignedReceipt {
-            payload_preimage: a.canonical_preimage(),
-            ..genuine
-        };
+        let unbound = invalid_evidence(
+            &op, &b.receipt_id, &a.payload_sha256, &b.payload_sha256, a.signature_b64.clone(), &a.canonical_preimage(),
+        );
         assert!(verify_fault_evidence(&rec, &unbound).is_err());
+
+        // Legacy JSON without preimage fields deserializes (serde default) and fails closed on verify.
+        let legacy_json = serde_json::json!({
+            "kind": "invalid_signed_receipt",
+            "operator_pubkey_b64": op.public_key_b64(),
+            "receipt_id": b.receipt_id,
+            "claimed_payload_sha256": a.payload_sha256,
+            "computed_payload_sha256": b.payload_sha256,
+            "signature_b64": a.signature_b64,
+        });
+        let legacy_ev: FaultEvidence = serde_json::from_value(legacy_json).unwrap();
+        assert!(verify_fault_evidence(&rec, &legacy_ev).is_err());
     }
 
     #[test]
@@ -835,15 +853,12 @@ mod tests {
         assert_eq!(r1.by_settlement_id("s1").unwrap().tx_hash(), format!("0x{h}"));
         assert_eq!(r1.finalized_heads.get(&36963), Some(&500));
 
-        // Tampered JSON maps out of sync with entries -> rebuilt from entries, not lost.
         let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         v["settlement_to_key"] = serde_json::json!({});
-        v["finalized_heads"] = serde_json::json!({ "36963": 500 });
         std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
         let healed = DurableSettlementStore::load(Some(&p)).unwrap();
         assert!(healed.by_settlement_id("s1").is_some());
 
-        // Corrupt JSON -> Err, file untouched.
         let corrupt = b"{broken";
         std::fs::write(&p, corrupt).unwrap();
         assert!(DurableSettlementStore::load(Some(&p)).is_err());

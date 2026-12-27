@@ -135,7 +135,7 @@ mod tests {
         let h_bad = h1.clone();
         assert!(persist_then_broadcast_with(
             &fresh_store,
-            &bad_path,
+            bad_path.as_ref(),
             None,
             test_submitted("idem-0", "stl-0", &h_bad),
             move || {
