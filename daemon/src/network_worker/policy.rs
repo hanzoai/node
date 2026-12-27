@@ -454,6 +454,20 @@ impl NodeKeypair {
         &self.pub_bytes
     }
 
+    pub(super) fn seed_bytes(&self) -> &[u8; 32] {
+        &self.seed
+    }
+
+    /// Deterministic 20-byte HIP-0085 EVM sender address (`keccak256(mldsa65_pk)[12..32]`),
+    /// matching `lux_evm::pq_tx::derive_pq_address(PqSigScheme::MlDsa65, pk)`.
+    pub fn pq_evm_address(&self) -> String {
+        let addr = lux_evm::pq_tx::derive_pq_address(
+            lux_evm::pq_tx::PqSigScheme::MlDsa65,
+            &self.pub_bytes,
+        );
+        format!("0x{}", hex_lower(addr.as_slice()))
+    }
+
     /// 1952-byte FIPS 204 ML-DSA-65 public key in standard Base64
     /// (exact wire format for Cloud `poaireceipt.ComputeReceipt.PublicKeyB64`).
     pub fn public_key_b64(&self) -> String {

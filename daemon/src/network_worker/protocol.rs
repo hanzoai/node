@@ -303,6 +303,12 @@ pub struct Zen8Heartbeat {
     pub opted_in: bool,
     pub idle: bool,
     pub signed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tee_tier: String,
+    #[serde(default)]
+    pub attestation_ready: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workload_classes: Vec<String>,
 }
 
 fn default_sig_alg_mldsa65() -> String {
@@ -327,6 +333,12 @@ pub struct CommunityNodeRegistration {
     pub gpu_bridge: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub execution_classes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tee_tier: String,
+    #[serde(default)]
+    pub attestation_ready: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workload_classes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
