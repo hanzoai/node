@@ -5,9 +5,9 @@
 //! Byte-for-byte compatible with `pkg/drivers/quasar/wal.go`.
 
 use crate::ha::zap::{
-    decode_snapshot_payload, decode_wal_record, encode_frame_into, encode_snapshot_payload,
-    encode_wal_record, read_frame, write_frame, SnapshotData, WalRecord, ZapFrame, MSG_COMPACT,
-    MSG_LOG_ENTRY, MSG_SNAPSHOT,
+    decode_snapshot_payload, decode_wal_record, encode_snapshot_payload,
+    encode_wal_record_frame_into, read_frame, write_frame, SnapshotData, WalRecord, ZapFrame,
+    MSG_COMPACT, MSG_LOG_ENTRY, MSG_SNAPSHOT,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Seek, SeekFrom, Write};
@@ -168,8 +168,7 @@ impl ZapWal {
 
         scratch.clear();
         for rec in records {
-            let frame = encode_wal_record(rec);
-            encode_frame_into(&frame, scratch)?;
+            encode_wal_record_frame_into(rec, scratch)?;
         }
         let total = scratch.len() as i64;
         file.write_all(scratch)?;
@@ -225,8 +224,7 @@ impl ZapWal {
         if !tail.is_empty() {
             let mut batch_buf = Vec::with_capacity(tail.len() * 128);
             for rec in tail {
-                let frame = encode_wal_record(rec);
-                if let Err(e) = encode_frame_into(&frame, &mut batch_buf) {
+                if let Err(e) = encode_wal_record_frame_into(rec, &mut batch_buf) {
                     drop(tmp_file);
                     let _ = fs::remove_file(&tmp_path);
                     return Err(e);

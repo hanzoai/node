@@ -567,9 +567,14 @@ impl ZapTransport {
         }
         pc.last_used = Instant::now();
         let mut pools = self.pools.lock().unwrap();
-        let list = pools.entry(addr.to_string()).or_default();
-        if list.len() < PEER_POOL_SIZE {
+        if let Some(list) = pools.get_mut(addr) {
+            if list.len() < PEER_POOL_SIZE {
+                list.push(pc);
+            }
+        } else {
+            let mut list = Vec::with_capacity(PEER_POOL_SIZE);
             list.push(pc);
+            pools.insert(addr.to_string(), list);
         }
     }
 
@@ -2963,40 +2968,59 @@ impl QuasarBackend {
         }
         let timeout = self.cfg.rpc_timeout.min(Duration::from_secs(2));
         for _ in 0..4 {
-            let (tx, mut rx) = mpsc::channel::<Option<(String, i64, u64)>>(remotes.len());
-            for peer in remotes.iter().cloned() {
-                let this = Arc::clone(self);
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    let r = this
-                        .transport
-                        .call(&peer.addr, MSG_READ_INDEX_REQ, Vec::new(), timeout)
-                        .await;
-                    let ans = match r {
-                        Ok(f) if f.msg_type == MSG_READ_INDEX_RESP => {
-                            decode_read_index_resp(&f.payload)
-                                .ok()
-                                .filter(|resp| resp.ok)
-                                .map(|resp| (peer.addr.clone(), resp.revision, resp.term))
-                        }
-                        _ => None,
-                    };
-                    let _ = tx.send(ans).await;
-                });
-            }
-            drop(tx);
             let mut acks = 0usize;
             let mut best: Option<(String, i64)> = None;
             let mut max_term = 0u64;
-            while let Some(ans) = rx.recv().await {
-                if let Some((addr, rev, term)) = ans {
-                    acks += 1;
-                    max_term = max_term.max(term);
-                    if best.as_ref().is_none_or(|(_, r)| rev > *r) {
-                        best = Some((addr, rev));
+            if remotes.len() == 1 {
+                let peer = &remotes[0];
+                if let Ok(f) = self
+                    .transport
+                    .call(&peer.addr, MSG_READ_INDEX_REQ, Vec::new(), timeout)
+                    .await
+                {
+                    if f.msg_type == MSG_READ_INDEX_RESP {
+                        if let Ok(resp) = decode_read_index_resp(&f.payload) {
+                            if resp.ok {
+                                acks = 1;
+                                max_term = resp.term;
+                                best = Some((peer.addr.clone(), resp.revision));
+                            }
+                        }
                     }
-                    if acks >= needed {
-                        break;
+                }
+            } else {
+                let (tx, mut rx) = mpsc::channel::<Option<(String, i64, u64)>>(remotes.len());
+                for peer in remotes.iter().cloned() {
+                    let this = Arc::clone(self);
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let r = this
+                            .transport
+                            .call(&peer.addr, MSG_READ_INDEX_REQ, Vec::new(), timeout)
+                            .await;
+                        let ans = match r {
+                            Ok(f) if f.msg_type == MSG_READ_INDEX_RESP => {
+                                decode_read_index_resp(&f.payload)
+                                    .ok()
+                                    .filter(|resp| resp.ok)
+                                    .map(|resp| (peer.addr.clone(), resp.revision, resp.term))
+                            }
+                            _ => None,
+                        };
+                        let _ = tx.send(ans).await;
+                    });
+                }
+                drop(tx);
+                while let Some(ans) = rx.recv().await {
+                    if let Some((addr, rev, term)) = ans {
+                        acks += 1;
+                        max_term = max_term.max(term);
+                        if best.as_ref().is_none_or(|(_, r)| rev > *r) {
+                            best = Some((addr, rev));
+                        }
+                        if acks >= needed {
+                            break;
+                        }
                     }
                 }
             }
@@ -4562,11 +4586,17 @@ impl StorageBackend for Arc<QuasarBackend> {
         } else {
             self.ensure_revision(revision).await?;
         }
-        let store = Arc::clone(&self.store);
-        let key = key.to_string();
-        tokio::task::spawn_blocking(move || store.get(&key, revision, keys_only))
-            .await
-            .map_err(|e| BackendError::Internal(format!("quasar get join: {e}")))?
+        match self.store.get_in_memory(key, revision, keys_only)? {
+            (rev, None) => Ok((rev, None)),
+            (rev, Some(Ok(kv))) => Ok((rev, Some(kv))),
+            (rev, Some(Err(entry))) => {
+                let store = Arc::clone(&self.store);
+                let kv = tokio::task::spawn_blocking(move || store.hydrate_entry(&entry))
+                    .await
+                    .map_err(|e| BackendError::Internal(format!("quasar get join: {e}")))?;
+                Ok((rev, Some(kv)))
+            }
+        }
     }
 
     async fn list(
@@ -4582,12 +4612,16 @@ impl StorageBackend for Arc<QuasarBackend> {
         } else {
             self.ensure_revision(revision).await?;
         }
-        let store = Arc::clone(&self.store);
-        let key = key.to_string();
-        let end = end.to_string();
-        tokio::task::spawn_blocking(move || store.list(&key, &end, limit, revision, keys_only))
-            .await
-            .map_err(|e| BackendError::Internal(format!("quasar list join: {e}")))?
+        match self.store.list_in_memory(key, end, limit, revision, keys_only)? {
+            (rev, Ok(kvs)) => Ok((rev, kvs)),
+            (rev, Err(entries)) => {
+                let store = Arc::clone(&self.store);
+                let kvs = tokio::task::spawn_blocking(move || store.hydrate_list(&entries))
+                    .await
+                    .map_err(|e| BackendError::Internal(format!("quasar list join: {e}")))?;
+                Ok((rev, kvs))
+            }
+        }
     }
 
     async fn children(
@@ -4614,12 +4648,7 @@ impl StorageBackend for Arc<QuasarBackend> {
         } else {
             self.ensure_revision(revision).await?;
         }
-        let store = Arc::clone(&self.store);
-        let key = key.to_string();
-        let end = end.to_string();
-        tokio::task::spawn_blocking(move || store.count(&key, &end, revision))
-            .await
-            .map_err(|e| BackendError::Internal(format!("quasar count join: {e}")))?
+        self.store.count(key, end, revision)
     }
 
     async fn create(&self, key: &str, value: Vec<u8>, lease: i64) -> Result<i64, BackendError> {

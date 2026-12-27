@@ -629,6 +629,104 @@ pub fn encode_wal_record(rec: &WalRecord) -> ZapFrame {
     }
 }
 
+/// Appends a complete CRC-protected ZAP1 WAL frame for `rec` directly into `dst`
+/// with zero intermediate `Vec` / `ZapFrame` allocations.
+pub fn encode_wal_record_frame_into(rec: &WalRecord, dst: &mut Vec<u8>) -> io::Result<usize> {
+    let hdr_start = dst.len();
+    let msg_type = if rec.rec_type == MSG_COMPACT {
+        MSG_COMPACT
+    } else {
+        MSG_LOG_ENTRY
+    };
+    let est_payload = if msg_type == MSG_COMPACT {
+        24
+    } else {
+        49 + rec.key.len() + rec.value.as_ref().map_or(0, Vec::len)
+    };
+    dst.reserve(ZAP_HEADER_SIZE + est_payload);
+    dst.extend_from_slice(&[0u8; ZAP_HEADER_SIZE]);
+    let payload_start = dst.len();
+
+    if msg_type == MSG_COMPACT {
+        dst.extend_from_slice(&rec.term.to_le_bytes());
+        dst.extend_from_slice(&(rec.compact_revision as u64).to_le_bytes());
+        dst.extend_from_slice(&(rec.revision as u64).to_le_bytes());
+    } else {
+        dst.extend_from_slice(&rec.term.to_le_bytes());
+        dst.extend_from_slice(&(rec.revision as u64).to_le_bytes());
+        dst.extend_from_slice(&(rec.create_revision as u64).to_le_bytes());
+        dst.extend_from_slice(&(rec.version as u64).to_le_bytes());
+        dst.extend_from_slice(&(rec.lease as u64).to_le_bytes());
+        let mut flags = 0u8;
+        if rec.created {
+            flags |= ENTRY_FLAG_CREATED;
+        }
+        if rec.deleted {
+            flags |= ENTRY_FLAG_DELETED;
+        }
+        dst.push(flags);
+        dst.extend_from_slice(&(rec.key.len() as u32).to_le_bytes());
+        dst.extend_from_slice(rec.key.as_bytes());
+        match rec.value.as_deref() {
+            None => dst.extend_from_slice(&0xffff_ffffu32.to_le_bytes()),
+            Some(slice) => {
+                dst.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+                dst.extend_from_slice(slice);
+            }
+        }
+    }
+
+    let plen = dst.len() - payload_start;
+    if plen > MAX_FRAME_SIZE {
+        dst.truncate(hdr_start);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("zap: frame payload exceeds limit ({plen} > {MAX_FRAME_SIZE} bytes)"),
+        ));
+    }
+
+    let mut hdr = [0u8; ZAP_HEADER_SIZE];
+    hdr[0..4].copy_from_slice(&ZAP_MAGIC);
+    hdr[4] = ZAP_VERSION;
+    hdr[5] = msg_type;
+    hdr[6..8].copy_from_slice(&0u16.to_le_bytes());
+    hdr[8..12].copy_from_slice(&(plen as u32).to_le_bytes());
+    hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+    let crc = compute_frame_crc(&hdr, &dst[payload_start..]);
+    hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+    dst[hdr_start..payload_start].copy_from_slice(&hdr);
+    Ok(ZAP_HEADER_SIZE + plen)
+}
+
+/// Appends the raw binary payload of a `MSG_LOG_ENTRY` record directly into `dst`
+/// (reusable scratch buffer; zero intermediate allocation when capacity suffices).
+pub fn write_entry_payload_into(dst: &mut Vec<u8>, rec: &WalRecord) {
+    let val_len = rec.value.as_ref().map_or(0, Vec::len);
+    dst.reserve(49 + rec.key.len() + val_len);
+    dst.extend_from_slice(&rec.term.to_le_bytes());
+    dst.extend_from_slice(&(rec.revision as u64).to_le_bytes());
+    dst.extend_from_slice(&(rec.create_revision as u64).to_le_bytes());
+    dst.extend_from_slice(&(rec.version as u64).to_le_bytes());
+    dst.extend_from_slice(&(rec.lease as u64).to_le_bytes());
+    let mut flags = 0u8;
+    if rec.created {
+        flags |= ENTRY_FLAG_CREATED;
+    }
+    if rec.deleted {
+        flags |= ENTRY_FLAG_DELETED;
+    }
+    dst.push(flags);
+    dst.extend_from_slice(&(rec.key.len() as u32).to_le_bytes());
+    dst.extend_from_slice(rec.key.as_bytes());
+    match rec.value.as_deref() {
+        None => dst.extend_from_slice(&0xffff_ffffu32.to_le_bytes()),
+        Some(slice) => {
+            dst.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+            dst.extend_from_slice(slice);
+        }
+    }
+}
+
 pub fn decode_wal_record(f: &ZapFrame) -> io::Result<WalRecord> {
     let mut r = BinReader::new(&f.payload);
     match f.msg_type {
@@ -1670,6 +1768,48 @@ mod bench_tests {
                 scratch.capacity() <= 64 * 1024,
                 "scratch buffer must stay bounded for idle RSS"
             );
+        }
+
+        // Verify zero-alloc `encode_wal_record_frame_into` matches `encode_frame(&encode_wal_record(..))`
+        let log_rec = WalRecord {
+            rec_type: MSG_LOG_ENTRY,
+            term: 7,
+            revision: 42,
+            create_revision: 10,
+            version: 3,
+            lease: 99,
+            created: false,
+            deleted: false,
+            key: "/registry/pods/default/p0".into(),
+            value: Some(vec![0xCDu8; 311]),
+            compact_revision: 0,
+        };
+        let compact_rec = WalRecord {
+            rec_type: MSG_COMPACT,
+            term: 7,
+            revision: 42,
+            compact_revision: 40,
+            ..Default::default()
+        };
+        let del_rec = WalRecord {
+            rec_type: MSG_LOG_ENTRY,
+            term: 7,
+            revision: 43,
+            create_revision: 10,
+            version: 3,
+            lease: 0,
+            created: false,
+            deleted: true,
+            key: "/registry/pods/default/p0".into(),
+            value: None,
+            compact_revision: 0,
+        };
+        for rec in [&log_rec, &compact_rec, &del_rec] {
+            let expected = encode_frame(&encode_wal_record(rec)).unwrap();
+            let mut fast = Vec::new();
+            let n = encode_wal_record_frame_into(rec, &mut fast).unwrap();
+            assert_eq!(n, expected.len());
+            assert_eq!(fast, expected);
         }
     }
 }
