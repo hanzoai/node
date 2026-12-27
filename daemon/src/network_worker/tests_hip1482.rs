@@ -1614,7 +1614,7 @@ fn settlement_finality_requires_status1_emitting_contract_exact_calldata_and_fin
     assert_eq!(r_fail_ack.skipped_duplicate, 1);
     assert_eq!(
         client.confirmed_tx_hash("stl-strict-001").as_deref(),
-        Some(tx_hash_canonical)
+        Some(tx_hash_canonical.as_str())
     );
     assert!(matches!(
         client.settlement_state("stl-strict-001"),
@@ -1919,7 +1919,7 @@ async fn settlement_client_prefers_pure_pq_zap_transport_for_cloud_and_chain_rpc
     assert_eq!(r2.skipped_duplicate, 1);
     assert_eq!(
         client.confirmed_tx_hash("stl-zap-001").as_deref(),
-        Some(tx_hash)
+        Some(tx_hash.as_str())
     );
 
     let opcodes = seen_opcodes.lock().unwrap().clone();
