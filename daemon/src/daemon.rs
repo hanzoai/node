@@ -283,6 +283,7 @@ impl Daemon {
                     | "/v1/platform/capabilities"
                     | "/v1/node"
                     | "/v1/node/health"
+                    | "/v1/node/capabilities"
                     | "/v1/node/inventory"
                     | "/v1/node/capacity"
                     | "/v1/node/worker"
@@ -791,6 +792,7 @@ pub(crate) mod tests {
             "/v1/platform/capabilities",
             "/v1/node",
             "/v1/node/health",
+            "/v1/node/capabilities",
             "/v1/node/inventory",
             "/v1/node/capacity",
             "/v1/node/worker",

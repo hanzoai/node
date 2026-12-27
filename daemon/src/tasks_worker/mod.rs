@@ -45,11 +45,9 @@ mod tests_queue;
 mod tests_queue_extra;
 
 pub use config::{GrantOpError, TrustedGrant, WorkerConfig, WorkerConfigPatch, WorkerMetrics};
-#[cfg(test)]
-pub use hardware::GpuInventory;
 pub use hardware::{
     canonical_arch, canonical_os, ci_labels_for, detect_hardware, gpu_backend, parse_memory_gb,
-    sanitize_hostname, uname_arch, HardwareInventory,
+    sanitize_hostname, uname_arch, GpuInventory, HardwareInventory,
 };
 
 use crate::bot::Bot;
@@ -404,6 +402,18 @@ impl TasksWorker {
 
     pub fn wake(&self) {
         self.wake_notify.notify_one();
+    }
+
+    pub fn hardware(&self) -> &HardwareInventory {
+        &self.hw
+    }
+
+    pub fn linked_device_id(&self) -> Option<String> {
+        (self.device)()
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.cfg.lock().unwrap().enabled
     }
 
     /// This machine as detected: GPUs, CPUs, memory.

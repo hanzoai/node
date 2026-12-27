@@ -63,6 +63,8 @@ mod mesh;
 mod mesh_cloud;
 mod mine;
 mod network_worker;
+#[allow(dead_code)]
+mod node_capabilities;
 mod o11y;
 mod paths;
 mod pins;

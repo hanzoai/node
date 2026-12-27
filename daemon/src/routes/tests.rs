@@ -551,3 +551,30 @@ async fn iam_subsystem_handles_methods_and_routes() {
     let tok = call_sub(&iam, "GET", "/v1/iam/token", vec![]).await;
     assert!(matches!(tok.status, 200 | 401 | 404));
 }
+
+#[tokio::test]
+async fn node_capabilities_endpoint_returns_universal_qualification_and_rejects_post() {
+    let dir = tempfile::tempdir().unwrap();
+    let _data = crate::paths::TestData::at(dir.path());
+    let (node, _table) = build_routes(dir.path());
+
+    let caps_resp = call_sub(node.as_ref(), "GET", "/v1/node/capabilities", vec![]).await;
+    assert_eq!(caps_resp.status, 200);
+    let doc: serde_json::Value = serde_json::from_slice(&caps_resp.body).unwrap();
+    assert_eq!(doc["api_version"], "1");
+    assert!(doc["device_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(doc["supported_roles"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(doc["active_roles"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(doc["platform"].as_str().is_some_and(|s| s.contains('/')));
+    assert!(doc["cpu_cores"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(doc["runtime"], "hanzo-vm");
+    assert_eq!(doc["active_chains"], 15);
+    assert_eq!(doc["supported_chains"], 15);
+    assert!(doc["hardware_fingerprint"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("sha256:") && s.len() == 71));
+
+    // Must reject non-GET with 405.
+    let post_resp = call_sub(node.as_ref(), "POST", "/v1/node/capabilities", vec![]).await;
+    assert_eq!(post_resp.status, 405);
+}
