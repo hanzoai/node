@@ -67,15 +67,33 @@ pub(crate) fn lease_binding(token: &str) -> String {
     use sha2::{Digest, Sha256};
     if let Some(v) = payload(token).filter(|p| {
         p.get("exp").and_then(|e| e.as_i64()).is_some()
-            && p.get("sub").and_then(|s| s.as_str()).is_some_and(|s| !s.trim().is_empty())
+            && p.get("sub")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
     }) {
         let labels = [
-            "iss", "sub", "aud", "azp", "client_id", "owner", "name", "org", "orgs", "tenant", "type",
+            "iss",
+            "sub",
+            "aud",
+            "azp",
+            "client_id",
+            "owner",
+            "name",
+            "org",
+            "orgs",
+            "tenant",
+            "type",
         ];
         // Keep absent distinct from explicit null and retain the original
         // equality of JSON values including array order.
-        let parts: Vec<_> = labels.iter().map(|name| (v.get(*name).is_some(), v.get(*name))).collect();
-        return format!("iam:{:x}", Sha256::digest(serde_json::to_vec(&parts).expect("JSON labels")));
+        let parts: Vec<_> = labels
+            .iter()
+            .map(|name| (v.get(*name).is_some(), v.get(*name)))
+            .collect();
+        return format!(
+            "iam:{:x}",
+            Sha256::digest(serde_json::to_vec(&parts).expect("JSON labels"))
+        );
     }
     format!("key:{:x}", Sha256::digest(token.as_bytes()))
 }
@@ -129,46 +147,107 @@ fn owner_of(access_token: &str) -> Option<Owner> {
 fn home_org(access_token: &str) -> Option<String> {
     use base64::Engine;
     let p = access_token.split('.').nth(1)?;
-    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok()?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(p.trim_end_matches('='))
+        .ok()?;
     let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
-    let org = v.get("orgs")?.as_array()?.first()?.get("org")?.as_str()?.trim();
+    let org = v
+        .get("orgs")?
+        .as_array()?
+        .first()?
+        .get("org")?
+        .as_str()?
+        .trim();
     (!org.is_empty()).then(|| org.to_string())
+}
+
+/// Derives the served org for an IAM system-hosted fleet grid application token
+/// (e.g. `type: "application"`, `owner: "admin"`, `name: "hanzo-grid"` or
+/// `sub: "app:admin/hanzo-grid"` -> `"hanzo"`). Never matches human user tokens.
+fn fleet_app_served_org(v: &serde_json::Value) -> Option<String> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("application") {
+        return None;
+    }
+    let app_name = v
+        .get("name")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.get("sub")
+                .and_then(|s| s.as_str())
+                .and_then(|sub| sub.rsplit_once('/').map(|(_, n)| n.trim()))
+                .filter(|s| !s.is_empty())
+        })?;
+    let brand = app_name
+        .strip_suffix("-grid")
+        .or_else(|| app_name.strip_suffix("_grid"))
+        .map(str::trim)?;
+    if brand.is_empty()
+        || !brand
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(brand.to_ascii_lowercase())
 }
 
 /// The org carried by a local credential JWT: `orgs[0].org` first, then an explicit
 /// `org` claim, and for an application `client_credentials` token (`type: "application"`,
-/// such as a headless fleet node's `hanzo-grid` token), its `owner` org. A person's
-/// token naming no `orgs` or `org` returns `None` rather than falling back to the
-/// app's `owner`.
+/// such as a headless fleet node's `app:admin/hanzo-grid` token), its served org
+/// (`hanzo` when hosted under IAM's `admin` org as `<org>-grid`) or `owner` org.
+/// A person's token naming no `orgs` or `org` returns `None` rather than falling
+/// back to the app's `owner`.
 pub fn token_org(access_token: &str) -> Option<String> {
+    let v = payload(access_token)?;
+    let is_app = is_application_jwt(access_token);
     if let Some(org) = home_org(access_token) {
+        if is_app && org.eq_ignore_ascii_case("admin") {
+            if let Some(served) = fleet_app_served_org(&v) {
+                return Some(served);
+            }
+        }
         return Some(org);
     }
-    let v = payload(access_token)?;
     if let Some(org) = v
         .get("org")
         .and_then(|s| s.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if is_app && org.eq_ignore_ascii_case("admin") {
+            if let Some(served) = fleet_app_served_org(&v) {
+                return Some(served);
+            }
+        }
         return Some(org.to_string());
     }
-    if is_application_jwt(access_token) {
+    if is_app {
         if let Some(owner) = v
             .get("owner")
             .and_then(|s| s.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if owner.eq_ignore_ascii_case("admin") {
+                if let Some(served) = fleet_app_served_org(&v) {
+                    return Some(served);
+                }
+            }
             return Some(owner.to_string());
+        }
+        if let Some(served) = fleet_app_served_org(&v) {
+            return Some(served);
         }
     }
     None
 }
 
 /// The org this machine is signed in or linked under: the interactive vault
-/// owner's home org first, falling back to `HANZO_TOKEN_COMMAND` or
-/// `HANZOD_TASKS_TOKEN` on headless fleet nodes. Returns `None` when unlinked.
+/// owner's home org first, falling back to `HANZO_TOKEN_COMMAND`,
+/// `HANZOD_TASKS_TOKEN`, or `~/.hanzo/link/token` on headless fleet nodes.
+/// Returns `None` when unlinked.
 pub fn active_org() -> Option<String> {
     if let Some(o) = owner() {
         return Some(o.org);
@@ -181,6 +260,9 @@ pub fn active_org() -> Option<String> {
         if !trimmed.is_empty() {
             return token_org(trimmed);
         }
+    }
+    if let Some(tok) = default_link_token_command().and_then(|cmd| command_token(&cmd)) {
+        return token_org(&tok);
     }
     None
 }
@@ -215,6 +297,11 @@ pub fn is_application_jwt(token: &str) -> bool {
     payload(token)
         .and_then(|v| v.get("type")?.as_str().map(|t| t == "application"))
         .unwrap_or(false)
+}
+
+/// Whether a JWT represents a fleet/org service account (e.g. `app:admin/hanzo-grid`).
+pub fn is_fleet_application_jwt(token: &str) -> bool {
+    is_application_jwt(token) || is_worker_only_jwt(token)
 }
 
 /// The configured `HANZO_TOKEN_COMMAND`, when it is set and not blank.
@@ -361,7 +448,10 @@ pub fn fresh_inference_token() -> Option<String> {
             .find(|p| p.is_file())
         })
         .unwrap_or_else(|| std::path::PathBuf::from(bin_name));
-    if let Ok(out) = crate::proc::bg_std_cmd(&cli_bin).args(["auth", "token"]).output() {
+    if let Ok(out) = crate::proc::bg_std_cmd(&cli_bin)
+        .args(["auth", "token"])
+        .output()
+    {
         if out.status.success() {
             let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !tok.is_empty() && !is_worker_only_jwt(&tok) {
@@ -609,7 +699,10 @@ mod owner_tests {
         assert_eq!(lease_token(&old, 70, || Some(fresh.clone())), Some(fresh));
         assert!(lease_token(&old, 120, || None).is_none());
         assert!(lease_token(&old, 120, || Some(old.clone())).is_none());
-        assert_eq!(lease_token("pinned", 100, || panic!()).as_deref(), Some("pinned"));
+        assert_eq!(
+            lease_token("pinned", 100, || panic!()).as_deref(),
+            Some("pinned")
+        );
         assert!(lease_token("", 100, || panic!()).is_none());
         for invalid in [
             r#"{"sub":"other","iss":"iam","aud":"tasks","org":"team","exp":700}"#,
@@ -625,25 +718,43 @@ mod owner_tests {
     #[test]
     fn the_owner_is_the_vault_persons_subject_home_org_and_client() {
         // Signed in through a shared `lux` app: `owner` is the app's org, `orgs[0]` the person's.
-        let t = jwt(r#"{"owner":"lux","name":"z","sub":"u-1","aud":["lux-cli"],"azp":"lux-cli","orgs":[{"org":"acme","role":"member"},{"org":"zoo"}]}"#);
+        let t = jwt(
+            r#"{"owner":"lux","name":"z","sub":"u-1","aud":["lux-cli"],"azp":"lux-cli","orgs":[{"org":"acme","role":"member"},{"org":"zoo"}]}"#,
+        );
         let o = owner_of(&t).unwrap();
-        assert_eq!((o.sub.as_str(), o.org.as_str(), o.client.as_str()), ("u-1", "acme", "lux-cli"));
+        assert_eq!(
+            (o.sub.as_str(), o.org.as_str(), o.client.as_str()),
+            ("u-1", "acme", "lux-cli")
+        );
     }
 
     #[test]
     fn a_token_without_a_subject_or_client_owns_nothing() {
         let orgs = r#""orgs":[{"org":"hanzo"}]"#;
-        assert!(owner_of(&jwt(&format!(r#"{{"owner":"hanzo","aud":["hanzo-cli"],{orgs}}}"#))).is_none());
+        assert!(owner_of(&jwt(&format!(
+            r#"{{"owner":"hanzo","aud":["hanzo-cli"],{orgs}}}"#
+        )))
+        .is_none());
         assert!(owner_of(&jwt(&format!(r#"{{"owner":"hanzo","sub":"u-1",{orgs}}}"#))).is_none());
         assert!(owner_of("not-a-jwt").is_none());
     }
 
     #[test]
     fn a_token_naming_no_home_org_owns_nothing() {
-        for orgs in ["", r#","orgs":[]"#, r#","orgs":[{"role":"admin"}]"#, r#","orgs":[{"org":" "}]"#] {
-            let t = jwt(&format!(r#"{{"owner":"hanzo","sub":"u-1","aud":["hanzo-cli"]{orgs}}}"#));
+        for orgs in [
+            "",
+            r#","orgs":[]"#,
+            r#","orgs":[{"role":"admin"}]"#,
+            r#","orgs":[{"org":" "}]"#,
+        ] {
+            let t = jwt(&format!(
+                r#"{{"owner":"hanzo","sub":"u-1","aud":["hanzo-cli"]{orgs}}}"#
+            ));
             assert!(owner_of(&t).is_none(), "{orgs}");
-            assert!(token_org(&t).is_none(), "user token without orgs/org must not fall back to app owner: {orgs}");
+            assert!(
+                token_org(&t).is_none(),
+                "user token without orgs/org must not fall back to app owner: {orgs}"
+            );
         }
     }
 
@@ -653,8 +764,27 @@ mod owner_tests {
         assert_eq!(token_org(&user).as_deref(), Some("hanzo"));
         let explicit = jwt(r#"{"owner":"lux","sub":"u-1","org":"hanzo"}"#);
         assert_eq!(token_org(&explicit).as_deref(), Some("hanzo"));
-        let fleet_app = jwt(r#"{"owner":"hanzo","name":"hanzo-grid","type":"application","sub":"app:hanzo/hanzo-grid"}"#);
+        let fleet_app = jwt(
+            r#"{"owner":"hanzo","name":"hanzo-grid","type":"application","sub":"app:hanzo/hanzo-grid"}"#,
+        );
         assert_eq!(token_org(&fleet_app).as_deref(), Some("hanzo"));
+        // Fleet service account hosted in IAM's `admin` org (`app:admin/hanzo-grid`)
+        // resolves to its served org (`hanzo`), NOT `"admin"`.
+        let admin_hosted = jwt(
+            r#"{"owner":"admin","name":"hanzo-grid","type":"application","sub":"app:admin/hanzo-grid"}"#,
+        );
+        assert_eq!(token_org(&admin_hosted).as_deref(), Some("hanzo"));
+        let admin_with_org = jwt(
+            r#"{"owner":"admin","org":"admin","name":"hanzo-grid","type":"application","sub":"app:admin/hanzo-grid"}"#,
+        );
+        assert_eq!(token_org(&admin_with_org).as_deref(), Some("hanzo"));
+        let admin_sub_only =
+            jwt(r#"{"owner":"admin","type":"application","sub":"app:admin/lux-grid"}"#);
+        assert_eq!(token_org(&admin_sub_only).as_deref(), Some("lux"));
+        // Non-application human user token naming no orgs/org NEVER falls back to app/name.
+        let human_spoof =
+            jwt(r#"{"owner":"admin","name":"hanzo-grid","type":"normal-user","sub":"u-9"}"#);
+        assert!(token_org(&human_spoof).is_none());
         assert!(token_org("not-a-jwt").is_none());
     }
 
@@ -698,7 +828,9 @@ mod owner_tests {
         assert_eq!(command_token(&cmd).as_deref(), Some("tok-1"));
         invalidate_command_token(Some(&cmd));
         assert_eq!(command_token(&cmd).as_deref(), Some("tok-2"));
-        assert!(is_http_401("HTTP 401 on /v1/flow/namespaces/gpu/activities/claim: expired"));
+        assert!(is_http_401(
+            "HTTP 401 on /v1/flow/namespaces/gpu/activities/claim: expired"
+        ));
         assert!(!is_http_401("HTTP 403 on /v1/flow: forbidden"));
     }
 }

@@ -480,6 +480,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         max_shared_readers_per_model: 8,
         accept_org_members: true,
         accept_others: true,
+        worker_org: None,
         trusted_submitters: vec![],
         trusted_grants: vec![],
         compat_legacy_gpu_jobs: true,
