@@ -43,7 +43,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -1115,6 +1115,12 @@ impl QuasarBackend {
                 b_hb.heartbeat_loop().await;
             });
             backend.bg_tasks.lock().unwrap().push(h);
+        } else {
+            let h = tokio::spawn(Self::room_loop(
+                Arc::downgrade(&backend),
+                backend.cfg.heartbeat_interval,
+            ));
+            backend.bg_tasks.lock().unwrap().push(h);
         }
 
         Ok(backend)
@@ -1225,20 +1231,23 @@ impl QuasarBackend {
     /// must hold every entry this member acknowledged, and a mebibyte must fit
     /// on the disk. A write that was in flight may have reached some peers, so
     /// the next write catches up before it claims a term. A member whose disk
-    /// is broken stays down.
+    /// is broken stays down. This is the only way back: the store refuses every
+    /// write until then. As with a promise, the lock goes along to the disk.
     async fn recover(self: &Arc<Self>) {
         if self.halted.load(Ordering::Acquire) {
             return;
         }
-        let _promise = self.promise_mu.lock().await;
+        let held = Arc::clone(&self.promise_mu).lock_owned().await;
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let store = Arc::clone(&self.store);
         let dir = self.cfg.data_dir.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            store.recover()?;
-            hardstate::room(&dir)
+            (store.recover().and_then(|()| hardstate::room(&dir)), held)
         })
         .await;
-        match outcome {
+        match outcome.map(|(done, _held)| done) {
             Ok(Ok(())) => {
                 self.stalled.store(false, Ordering::Release);
                 self.state.write().unwrap().writer_synced_term = 0;
@@ -1854,6 +1863,21 @@ impl QuasarBackend {
         };
         if let Some(t) = raised_term {
             let _ = self.persist_bft_term_if_needed(t).await;
+        }
+    }
+
+    /// A member alone sends no heartbeats. This is what it needs of that loop,
+    /// for as long as somebody holds the member.
+    async fn room_loop(member: Weak<Self>, every: Duration) {
+        loop {
+            tokio::time::sleep(every.max(Duration::from_millis(50))).await;
+            let Some(me) = member.upgrade() else { return };
+            if me.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if me.out_of_room() {
+                me.recover().await;
+            }
         }
     }
 

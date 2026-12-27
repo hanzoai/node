@@ -980,14 +980,15 @@ impl MvccStore {
 
     // ── Durable Commit & Snapshot Install ────────────────────────────────────
 
-    /// Lets a write through to the log. A store that ran out of room tries to
-    /// recover first; a broken one refuses.
+    /// Lets a write through to the log, under the commit lock: a write that
+    /// waited there while another failed is refused as well. Only `recover`
+    /// brings back a store that ran out of room, and only its owner calls it.
     fn admit(&self) -> Result<(), BackendError> {
         match self.fault() {
             None => Ok(()),
-            Some(Fault::Full) => self
-                .recover()
-                .map_err(|e| BackendError::Internal(format!("quasar store: out of room: {e}"))),
+            Some(Fault::Full) => Err(BackendError::Internal(
+                "quasar store: out of room; refused until the member has recovered".into(),
+            )),
             Some(Fault::Broken) => Err(BackendError::Internal(
                 "quasar store: the log failed; restart the member".into(),
             )),
@@ -1009,10 +1010,10 @@ impl MvccStore {
                 "a key outside 1..={MAX_KEY_LEN} bytes"
             )));
         }
-        self.admit()?;
         let _cguard = self
             .commit_lock()
             .map_err(|e| BackendError::Internal(e.to_string()))?;
+        self.admit()?;
         // An entry already held is passed over below, which is right only for the same entry. The
         // caller compared them before this lock, and a log that came back from a full disk can
         // hold one more: the write the disk refused. Passing over a different entry would confirm
@@ -1181,10 +1182,10 @@ impl MvccStore {
                 "a snapshot key outside 1..={MAX_KEY_LEN} bytes"
             )));
         }
-        self.admit()?;
         let _cguard = self
             .commit_lock()
             .map_err(|e| BackendError::Internal(e.to_string()))?;
+        self.admit()?;
         if snap.current_revision < self.current_revision.load(Ordering::Acquire) {
             return Ok(false);
         }
@@ -2519,11 +2520,26 @@ mod fault_tests {
     }
 
     #[test]
-    fn a_write_to_a_store_that_ran_out_of_room_recovers_it_first() {
+    fn a_store_out_of_room_refuses_every_write_until_it_is_brought_back() {
         let (dir, store) = open_with(2);
+        let snap = SnapshotData {
+            term: 1,
+            compact_revision: 0,
+            current_revision: 3,
+            last_entry_term: 1,
+            floor_entries: Vec::new(),
+            log_entries: (1..=3).map(|r| entry(1, r, &format!("/k{r}"), "v")).collect(),
+        };
         store.log_failed(&enospc());
+        // A new entry, one it holds already and a snapshot: none brings it back.
+        assert!(store.commit_records(&[entry(1, 3, "/k3", "v3")]).is_err());
+        assert!(store.commit_records(&[entry(1, 2, "/k2", "v2")]).is_err());
+        assert!(store.install_snapshot(&snap).is_err());
+        assert_eq!(store.fault(), Some(Fault::Full));
+        assert_eq!(store.current_revision(), 2);
+
+        store.recover().unwrap();
         store.commit_records(&[entry(1, 3, "/k3", "v3")]).unwrap();
-        assert!(!store.failed());
         drop(store);
         let again = MvccStore::open(dir.path(), true).unwrap();
         assert_eq!(
@@ -2531,6 +2547,21 @@ mod fault_tests {
             3,
             "the write after recovery was not durable"
         );
+    }
+
+    #[test]
+    fn a_write_that_waited_while_the_disk_filled_up_is_refused() {
+        let (_dir, store) = open_with(2);
+        let held = store.commit_mu.lock().unwrap();
+        let waiting = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || store.commit_records(&[entry(1, 3, "/k3", "v3")]))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        store.log_failed(&enospc());
+        drop(held);
+        assert!(waiting.join().unwrap().is_err(), "a write went on after the disk was full");
+        assert_eq!(store.current_revision(), 2);
     }
 
     #[test]
@@ -2551,6 +2582,7 @@ mod fault_tests {
         let rival = [entry(2, 3, "/k3", "second"), entry(2, 4, "/k4", "second")];
         // What a member checks before it commits finds nothing: entry 3 is not in the index yet.
         assert!(!store.conflicts_with_log(&rival));
+        store.recover().unwrap();
         assert!(
             store.commit_records(&rival).is_err(),
             "an entry was confirmed that this store does not hold"
@@ -2560,6 +2592,7 @@ mod fault_tests {
 
         // The same entry, sent again, is confirmed.
         let (_dir, store) = refused();
+        store.recover().unwrap();
         store.commit_records(&[entry(1, 3, "/k3", "first")]).unwrap();
         assert_eq!(store.current_revision(), 3);
     }
