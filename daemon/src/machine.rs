@@ -23,6 +23,9 @@
 //! a `local_ai` provider with the models it lists. A 410 is final: the key was
 //! revoked and cannot link again.
 
+mod signed_beat;
+pub(crate) mod task_claims;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ring::rand::SystemRandom;
@@ -366,15 +369,8 @@ pub fn link(
         })
 }
 
-/// The bytes the cloud verifies a heartbeat against (`beatMessage`): the id and
-/// the lowercase hex SHA-256 of the exact beat document sent.
-pub fn signing_message(id: &str, doc: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!(
-        "hanzo-source-heartbeat/2\n{id}\n{}\n",
-        hex::encode(Sha256::digest(doc.as_bytes()))
-    )
-}
+#[cfg(test)]
+use signed_beat::signing_message;
 
 /// Now, as the cloud wants it: RFC 3339 UTC to the second.
 pub fn rfc3339_now() -> String {
@@ -450,15 +446,15 @@ pub fn beat(
         "providers": providers,
         "gpus": wire_gpus,
         "busy": busy,
-    })
-    .to_string();
-    let sig = URL_SAFE_NO_PAD.encode(kp.sign(signing_message(id, &doc).as_bytes()).as_ref());
-    let body = json!({ "beat": doc, "sig": sig });
-    post(
-        &format!("{}/v1/devices/{id}/heartbeat", api.trim_end_matches('/')),
-        &body,
-        bearer,
-    )
+    });
+    let url = format!("{}/v1/devices/{id}/heartbeat", api.trim_end_matches('/'));
+    let claims = task_claims::current(api, id);
+    let send = |refs: &[String]| post(&url, &signed_beat::body(kp, id, &doc, refs), bearer);
+    let reply = send(&claims)?;
+    if !claims.is_empty() && signed_beat::unsupported(&reply) {
+        return send(&[]);
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]

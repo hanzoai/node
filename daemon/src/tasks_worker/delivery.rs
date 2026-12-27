@@ -51,6 +51,9 @@ pub(super) struct ClaimedActivity {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Vouched {
+    /// Optional assignment reference issued by Cloud on this accepted lease.
+    #[serde(default)]
+    pub(super) task_claim: String,
     #[serde(default)]
     pub(super) submitter: String,
     #[serde(default)]

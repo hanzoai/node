@@ -107,6 +107,22 @@ impl TasksWorker {
             })
         };
 
+        // A job's input never supplies a machine binding. Acknowledgement
+        // exists only while executing under this Cloud-issued claim.
+        let observation = job.act.vouched.as_ref().and_then(|v| {
+            if v.task_claim.is_empty()
+                || job.act.lease_token.is_empty()
+                || job.act.sender().is_none()
+                || job.act.sender_org().is_none()
+            {
+                return None;
+            }
+            let id = (self.device)()?;
+            if !super::is_device_id(&id) {
+                return None;
+            }
+            crate::machine::task_claims::enter(&job.cfg.cloud_api, &id, &v.task_claim)
+        });
         let mut paused_by_operator = false;
         let outcome = tokio::select! {
             r = self.execute_claimed(
@@ -133,6 +149,7 @@ impl TasksWorker {
                 Err("research window ended".to_string())
             }
         };
+        drop(observation);
         hb_stop.store(true, Ordering::Relaxed);
         hb_handle.abort();
 
