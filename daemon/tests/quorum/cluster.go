@@ -130,6 +130,9 @@ func (n *Node) start(t *testing.T) {
 	defer out.Close()
 	n.cmd = exec.Command(n.bin, "ha-serve")
 	n.cmd.Env, n.cmd.Dir = n.env, n.dir
+	// A process group of its own. gVisor, where the runners live, hangs up a whole
+	// group when one member stands still and any other ends.
+	n.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	n.cmd.Stdout, n.cmd.Stderr = out, out
 	if err := n.cmd.Start(); err != nil {
 		t.Fatalf("start %s: %v", n.ID, err)
