@@ -1206,6 +1206,13 @@ async fn supervise_loop(
             }
         };
 
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = child.id() {
+            if let Err(err) = reservation.bind_system_vm(pid) {
+                eprintln!("system VM {} retains full reservation: {err}", cfg.name);
+            }
+        }
+
         let (mut stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
             (Some(i), Some(o)) => (i, o),
             _ => {

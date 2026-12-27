@@ -61,6 +61,38 @@ fn deducts_resident_engine_ram_only_once_and_keeps_job_reservations() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn system_vm_credits_only_a_verified_resident_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory-admission.json");
+    let held = reserve_job_at(path.clone(), "system-vm:tiny", 1, 0, None).unwrap();
+    let pending = |lease: &MemoryLeaseRecord| {
+        outstanding_bytes(std::slice::from_ref(lease), |_| panic!("worker RSS"))
+    };
+    let read = || active_leases_at(&path).unwrap().pop().unwrap();
+    assert_eq!(pending(&read()), 1);
+    assert!(held.bind_system_vm(0).is_err());
+    assert_eq!(pending(&read()), 1);
+
+    held.bind_system_vm(std::process::id()).unwrap();
+    let mut vm = read();
+    assert_eq!(vm.total_bytes, 1);
+    assert_eq!(pending(&vm), 0);
+    vm.model_id = "job:ordinary".into();
+    assert_eq!(pending(&vm), 1);
+    vm.model_id = "job:system-vm:tiny".into();
+    vm.process_start_ticks = Some(u64::MAX);
+    assert_eq!(pending(&vm), 1);
+    vm.pid = u32::MAX;
+    assert_eq!(pending(&vm), 1);
+
+    // The full VM reservation still counts against the capacity ceiling.
+    assert!(reserve_job_at(path.clone(), "other", 1, 0, Some(1)).is_err());
+    drop(held);
+    assert!(active_leases_at(&path).unwrap().is_empty());
+}
+
+#[test]
 fn hanzod_denies_duplicate_model_spawn_when_physical_headroom_insufficient() {
     let phys = PhysicalMemory {
         total_bytes: 121 * GIB,

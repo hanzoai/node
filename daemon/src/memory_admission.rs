@@ -328,18 +328,8 @@ fn is_pid_alive(pid: u32, expected_start_ticks: Option<u64>) -> bool {
     }
     #[cfg(target_os = "linux")]
     if let Some(expected) = expected_start_ticks {
-        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
-            if let Some(rparen) = stat.rfind(')') {
-                if let Some(actual) = stat
-                    .get(rparen + 2..)
-                    .and_then(|rest| rest.split_whitespace().nth(19))
-                    .and_then(|v| v.parse::<u64>().ok())
-                {
-                    if actual != expected {
-                        return false;
-                    }
-                }
-            }
+        if let Some(actual) = crate::proc::start_ticks(pid) {
+            return actual == expected;
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -415,6 +405,26 @@ fn live_pid_rss_bytes(pid: u32) -> usize {
     }
 }
 
+/// MemAvailable already excludes the guest's resident anonymous pages. Keep
+/// swapped, file-backed and untouched pages reserved, including on a read error.
+#[cfg(target_os = "linux")]
+fn guest_resident_bytes(lease: &MemoryLeaseRecord) -> Option<usize> {
+    let ticks = lease.process_start_ticks?;
+    if !lease.model_id.starts_with("job:system-vm:") {
+        return None;
+    }
+    let status = fs::read_to_string(format!("/proc/{}/status", lease.pid)).ok()?;
+    let kb = status.lines().find_map(|line| line.strip_prefix("RssAnon:"))?;
+    if crate::proc::start_ticks(lease.pid)? != ticks {
+        return None;
+    }
+    kb.split_whitespace()
+        .next()?
+        .parse::<usize>()
+        .ok()?
+        .checked_mul(1024)
+}
+
 /// Charge the outstanding bytes once per process. A worker's own RSS
 /// cannot satisfy reservations for the jobs it will spawn.
 fn outstanding_bytes(leases: &[MemoryLeaseRecord], mut rss: impl FnMut(u32) -> usize) -> usize {
@@ -422,6 +432,11 @@ fn outstanding_bytes(leases: &[MemoryLeaseRecord], mut rss: impl FnMut(u32) -> u
     let mut outstanding = 0usize;
     for lease in leases {
         if lease.weights_bytes == 0 || lease.pid == 0 {
+            #[cfg(target_os = "linux")]
+            if let Some(resident) = guest_resident_bytes(lease) {
+                outstanding = outstanding.saturating_add(lease.total_bytes.saturating_sub(resident));
+                continue;
+            }
             outstanding = outstanding.saturating_add(lease.total_bytes);
         } else {
             let bytes = engines.entry(lease.pid).or_default();
@@ -504,6 +519,30 @@ pub fn effective_available(phys: PhysicalMemory, leases: &[MemoryLeaseRecord]) -
 pub struct JobReservation {
     ledger_path: PathBuf,
     lease_id: String,
+}
+
+#[cfg(target_os = "linux")]
+impl JobReservation {
+    /// Transfer the existing reservation to the supervised child without
+    /// releasing capacity between spawn and readiness.
+    pub(crate) fn bind_system_vm(&self, pid: u32) -> io::Result<()> {
+        let _guard = FlockGuard::lock(&self.ledger_path)?;
+        let ticks = crate::proc::start_ticks(pid)
+            .ok_or_else(|| io::Error::other("cannot identify system VM process"))?;
+        let mut ledger = read_ledger(&self.ledger_path);
+        let lease = ledger
+            .leases
+            .iter_mut()
+            .find(|l| {
+                l.lease_id == self.lease_id
+                    && l.pid == std::process::id()
+                    && l.model_id.starts_with("job:system-vm:")
+            })
+            .ok_or_else(|| io::Error::other("missing system VM reservation"))?;
+        lease.pid = pid;
+        lease.process_start_ticks = Some(ticks);
+        write_ledger(&self.ledger_path, &ledger)
+    }
 }
 
 impl Drop for JobReservation {

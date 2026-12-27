@@ -226,14 +226,6 @@ fn is_writable_dir(dir: &Path) -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
-fn linux_process_start_ticks(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rparen = stat.rfind(')')?;
-    let fields: Vec<&str> = stat.get(rparen + 2..)?.split_whitespace().collect();
-    fields.get(19)?.parse::<u64>().ok()
-}
-
 fn is_lease_pid_alive(record: &StorageLeaseRecord) -> bool {
     if record.pid == 0 {
         return false;
@@ -247,7 +239,7 @@ fn is_lease_pid_alive(record: &StorageLeaseRecord) -> bool {
     }
     #[cfg(target_os = "linux")]
     if let Some(recorded) = record.process_start_ticks {
-        match linux_process_start_ticks(record.pid) {
+        match crate::proc::start_ticks(record.pid) {
             Some(actual) if actual == recorded => {}
             _ => return false,
         }
@@ -744,7 +736,7 @@ pub fn acquire_lease_at(
     ledger.cooldown_reason = None;
     let pid = std::process::id();
     #[cfg(target_os = "linux")]
-    let start_ticks = linux_process_start_ticks(pid);
+    let start_ticks = crate::proc::start_ticks(pid);
     #[cfg(not(target_os = "linux"))]
     let start_ticks = None;
     let rec = StorageLeaseRecord {

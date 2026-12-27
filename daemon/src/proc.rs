@@ -7,6 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::process::Child;
 
+/// Linux /proc/<pid>/stat field 22. The process name may contain spaces and ')'.
+#[cfg(target_os = "linux")]
+pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(')')?;
+    fields.split_whitespace().nth(19)?.parse().ok()
+}
+
 /// Process-wide single-flight lock preventing overlapping `nvidia-smi` spawns
 /// across all `hanzod` subsystems (`tasks_worker`, `engine_spec`, `tee`, `hardware`).
 /// If a child blocks in Linux kernel `D` state (e.g. NVIDIA RM write lock),

@@ -138,6 +138,14 @@ printf 'eof\n' >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
     let st = svm.status();
     assert_eq!(st.state, "ready");
     assert!(st.pid.is_some());
+    #[cfg(target_os = "linux")]
+    {
+        let leases = memory_admission::active_leases_at(&mem_ledger).unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(Some(leases[0].pid), st.pid);
+        assert!(leases[0].process_start_ticks.is_some());
+        assert_eq!(leases[0].total_bytes, 1024 * 1024);
+    }
     assert_eq!(st.restarts, 0);
     assert!(st.zap_endpoint.as_deref().is_some_and(|e| e.starts_with("zap+unix://")));
 
@@ -151,6 +159,7 @@ printf 'eof\n' >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
     let stopped = svm.stop("test").await;
     assert_eq!(stopped.state, "stopped");
     assert!(stopped.pid.is_none());
+    assert!(memory_admission::active_leases_at(&mem_ledger).unwrap().is_empty());
     let events = std::fs::read_to_string(dir.path().join("system/k3s-node/events")).unwrap();
     assert!(
         events.contains("eof") || events.contains("sigterm"),
