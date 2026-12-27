@@ -1780,6 +1780,77 @@ async fn a_member_that_ran_out_of_room_stands_down_and_rejoins_without_a_restart
 }
 
 #[tokio::test]
+async fn an_entry_sent_again_does_not_bring_a_member_out_of_room_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    let r = append(&b, "n1", 5, vec![tail(5, 1, "/a", "1")]).await;
+    assert!(r.ok, "{r:?}");
+    let held = b.promise_mu.lock().await;
+    b.store.log_failed(&enospc());
+    // Past the member's own check already when the disk filled up.
+    assert!(b.store.commit_records(&[tail(5, 1, "/a", "1")]).is_err());
+    assert!(b.halted(), "the member is back without its recovery");
+    drop(held);
+    stood_down_until_released(&b).await;
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_member_alone_comes_back_when_there_is_room_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.listen_addr = String::new();
+    c.peers.truncate(1);
+    c.quorum = 1;
+    let b = QuasarBackend::open(c).await.unwrap();
+    assert!(!b.is_clustered());
+    b.create("/a", b"1".to_vec(), 0).await.unwrap();
+    let held = b.promise_mu.lock().await;
+    b.store.log_failed(&enospc());
+    assert!(b.create("/b", b"2".to_vec(), 0).await.is_err());
+    drop(held);
+    stood_down_until_released(&b).await;
+    b.create("/b", b"2".to_vec(), 0).await.unwrap();
+    assert_eq!(value_of(&b, "/a").as_deref(), Some(&b"1"[..]));
+    StorageBackend::stop(&b).await;
+}
+
+/// Ends the member's own loops, so that only the test calls `recover`.
+fn end_loops(b: &QuasarBackend) {
+    for task in std::mem::take(&mut *b.bg_tasks.lock().unwrap()) {
+        task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_whose_caller_went_away_keeps_the_promise_lock_to_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
+    b.store.log_failed(&enospc());
+    {
+        let _disk_is_slow = b.store.hold_commits();
+        let left = tokio::time::timeout(Duration::from_millis(200), b.recover()).await;
+        assert!(left.is_err(), "the recovery was to wait for the disk");
+        assert!(b.promise_mu.try_lock().is_err(), "a promise could run beside the recovery");
+    }
+    drop(b.promise_mu.lock().await);
+    assert!(!b.store.failed(), "the recovery did not end before it gave up the lock");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_stopped_member_does_not_open_its_store_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
+    b.store.log_failed(&enospc());
+    StorageBackend::stop(&b).await;
+    b.recover().await;
+    assert!(b.store.failed(), "a recovery ran after the member had stopped");
+}
+
+#[tokio::test]
 async fn a_promise_the_disk_had_no_room_for_stands_the_member_down_and_clears() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n2").await;
@@ -1845,12 +1916,7 @@ async fn a_majority_out_of_room_rejoins_and_takes_writes_again_without_a_restart
     };
     assert!(write(&nodes, "/before".into()).await, "the cluster never took a first write");
 
-    // No way back while these are held: a member rejoins under the first lock, and an entry still
-    // on its way, which would have the store look for room by itself, is applied under the second.
-    let held = (
-        futures_join(nodes.iter().map(|n| n.promise_mu.lock())).await,
-        futures_join(nodes.iter().map(|n| n.sync_mu.lock())).await,
-    );
+    let held: Vec<_> = futures_join(nodes.iter().map(|n| n.promise_mu.lock())).await;
     for n in &nodes {
         n.store.log_failed(&enospc());
     }
