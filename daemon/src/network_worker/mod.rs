@@ -514,7 +514,10 @@ impl NetworkWorker {
         }
     }
 
-    /// Registers this opted-in community node via `POST /v1/network/nodes/register`.
+    /// Registers this opted-in community node.
+    /// Uses native binary ZAP (`METHOD_NET_ATTACH = 0x0200`) over the daemon's
+    /// shared `Arc<ZapClient>` when attached (zero JSON on the wire); falls back
+    /// to pooled HTTP JSON only when no `ZapClient` is attached (e.g. unit tests).
     pub async fn register_node(&self, policy: &ContributionPolicy) -> Result<Value, String> {
         policy.check_network_opt_in()?;
         let kp = self.ensure_keypair()?;
@@ -522,6 +525,48 @@ impl NetworkWorker {
         let (device_id, owner_subject, org_id) = self.resolve_device_identity(policy, &kp);
         let pub_b64 = kp.public_key_b64();
         let pub_hex = kp.public_key_hex();
+
+        let shared = self.shared_zap.lock().unwrap().clone();
+        if let Some(zap_client) = shared {
+            use crate::zap_ws::{encode_net_attach_bin, now_unix_nanos, METHOD_NET_ATTACH};
+            let attach_payload = encode_net_attach_bin(
+                &device_id,
+                COMMUNITY_SHARE_SCOPE,
+                &pub_b64,
+                profile.backend.as_str(),
+                profile.memory_gb,
+                HANZO_L1_MAINNET_CHAIN_ID,
+                true,
+                true,
+                true,
+                now_unix_nanos(),
+            );
+            let (status, body) = zap_client
+                .call_unary(METHOD_NET_ATTACH, &attach_payload, Duration::from_secs(10))
+                .await
+                .map_err(|e| format!("network_worker zap register: {e}"))?;
+            if status != 200 {
+                return Err(format!(
+                    "network_worker zap register refused ({status}): {}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+            self.metrics.registrations.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut st = self.state.lock().unwrap();
+                st.dormant = false;
+                st.dormant_reason = None;
+                st.registered = true;
+                st.device_id = Some(device_id.clone());
+                st.public_key_hex = Some(pub_hex);
+                st.public_key_b64 = Some(pub_b64);
+                st.backend = Some(profile.backend);
+                st.tier = Some(profile.tier);
+                st.memory_gb = profile.memory_gb;
+                st.last_error = None;
+            }
+            return Ok(json!({ "ok": true, "transport": "zap", "device_id": device_id }));
+        }
 
         let payload = CommunityNodeRegistration {
             device: Zen8ContributorDevice {
@@ -591,7 +636,10 @@ impl NetworkWorker {
         Ok(resp)
     }
 
-    /// Sends a signed availability heartbeat via `POST /v1/network/nodes/heartbeat`.
+    /// Sends an availability heartbeat.
+    /// Uses compact ~28-byte binary ZAP (`METHOD_NET_STATE = 0x0201`) over the
+    /// shared `Arc<ZapClient>` when attached; falls back to pooled HTTP JSON only
+    /// when no `ZapClient` is attached.
     pub async fn send_heartbeat(
         &self,
         policy: &ContributionPolicy,
@@ -603,6 +651,31 @@ impl NetworkWorker {
         let profile = self.hardware_profile(policy);
         let (device_id, _, _) = self.resolve_device_identity(policy, &kp);
         let ts = rfc3339_now_utc();
+
+        let shared = self.shared_zap.lock().unwrap().clone();
+        if let Some(zap_client) = shared {
+            use crate::zap_ws::{encode_net_state_bin, now_unix_nanos, METHOD_NET_STATE};
+            let state_payload =
+                encode_net_state_bin(&device_id, true, idle, true, now_unix_nanos());
+            let (status, body) = zap_client
+                .call_unary(METHOD_NET_STATE, &state_payload, Duration::from_secs(10))
+                .await
+                .map_err(|e| format!("network_worker zap heartbeat: {e}"))?;
+            if status != 200 {
+                return Err(format!(
+                    "network_worker zap heartbeat refused ({status}): {}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+            self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut st = self.state.lock().unwrap();
+                st.last_heartbeat = Some(ts.clone());
+                st.last_error = None;
+            }
+            return Ok(json!({ "ok": true, "transport": "zap", "device_id": device_id, "ts": ts }));
+        }
+
         let hb_sig_msg = format!("hanzo-community-heartbeat/1\n{device_id}\n{ts}\ntrue\n{idle}\n");
         let hb_sig = kp.sign_base64url(hb_sig_msg.as_bytes());
         let uptime_secs = self.started_at.elapsed().as_secs().to_string();
@@ -673,7 +746,8 @@ impl NetworkWorker {
 
         let result = tokio::task::spawn_blocking(move || -> Result<Option<TaskLease>, String> {
             let url = format!("{api}/v1/network/tasks/lease");
-            let mut r = ureq::post(&url)
+            let mut r = crate::zap_client::shared_http_agent()
+                .post(&url)
                 .timeout(Duration::from_secs(12))
                 .set("Content-Type", "application/json");
             if let Some(tok) = token.as_deref() {
@@ -705,11 +779,74 @@ impl NetworkWorker {
         Ok(result)
     }
 
-    /// Posts a signed canonical `hanzo-community-receipt/1` receipt to `POST /v1/network/tasks/submit`.
+    /// Submits a signed canonical `hanzo-community-receipt/1` receipt.
+    /// Uses native binary ZAP (`METHOD_NET_SUBMIT = 0x0203`) over the daemon's
+    /// shared `Arc<ZapClient>` when attached (zero JSON on the wire); falls back
+    /// to pooled HTTP JSON only when no `ZapClient` is attached.
     pub async fn submit_receipt(
         &self,
         req: &SubmitReceiptRequest,
     ) -> Result<SubmitReceiptResponse, String> {
+        let shared = self.shared_zap.lock().unwrap().clone();
+        if let Some(zap_client) = shared {
+            use crate::zap_ws::{
+                decode_net_submit_ack_view, encode_net_submit_bin, now_unix_nanos,
+                METHOD_NET_SUBMIT,
+            };
+            let submit_bytes = encode_net_submit_bin(
+                &req.receipt_id,
+                &req.payload.lease_id,
+                &req.payload.task_id,
+                &req.payload.task_kind,
+                &req.payload.device_id,
+                &req.payload.epoch_date,
+                &req.payload.nonce,
+                &req.payload.output_digest,
+                req.payload.verifier_passed,
+                req.payload.verifier_pass_rate,
+                req.payload.frobenius_norm,
+                req.payload.cosine_similarity,
+                now_unix_nanos(),
+                &req.signature,
+                HANZO_L1_MAINNET_CHAIN_ID,
+            );
+            let (status, body) = zap_client
+                .call_unary(METHOD_NET_SUBMIT, &submit_bytes, Duration::from_secs(15))
+                .await
+                .map_err(|e| format!("network_worker zap submit: {e}"))?;
+            if status != 200 {
+                return Err(format!(
+                    "network_worker zap submit refused ({status}): {}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+            let (accepted, slashed, zen8_beta_unlocked, receipt_id, _receipt_sha, _state) =
+                decode_net_submit_ack_view(&body)
+                    .map_err(|e| format!("decode zap submit ack: {e}"))?;
+            let out = SubmitReceiptResponse {
+                accepted,
+                slashed,
+                receipt_id: receipt_id.to_string(),
+                zen8_beta_unlocked,
+                si_weight: 0.0,
+                credit_earned: 0.0,
+            };
+            self.metrics
+                .receipts_submitted
+                .fetch_add(1, Ordering::Relaxed);
+            if out.accepted {
+                self.metrics
+                    .receipts_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            {
+                let mut st = self.state.lock().unwrap();
+                st.last_receipt_id = Some(req.receipt_id.clone());
+                st.last_error = None;
+            }
+            return Ok(out);
+        }
+
         let api = self.cfg.lock().unwrap().cloud_api.clone();
         let token = self.active_token();
         let body_json = serde_json::to_value(req).map_err(|e| e.to_string())?;

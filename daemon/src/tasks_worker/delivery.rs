@@ -221,7 +221,8 @@ pub(super) fn http_json_post(
 ) -> Result<Value, String> {
     validate_transport_endpoint(api, false)?;
     let url = format!("{api}{path}");
-    match ureq::post(&url)
+    match crate::zap_client::shared_http_agent()
+        .post(&url)
         .timeout(Duration::from_secs(12))
         .set("Authorization", auth)
         .set("Content-Type", "application/json")
@@ -265,7 +266,8 @@ pub(super) fn claim_one(
         "leaseSeconds": lease_secs,
         "waitSeconds": wait_secs,
     });
-    match ureq::post(&url)
+    match crate::zap_client::shared_http_agent()
+        .post(&url)
         .timeout(Duration::from_secs(wait_secs + 10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")

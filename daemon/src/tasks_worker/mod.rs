@@ -849,8 +849,13 @@ impl TasksWorker {
                         Arc::clone(c)
                     } else {
                         let me_tok = Arc::clone(&me);
+                        let endpoint = cfg
+                            .zap_pq_endpoint
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| cfg.cloud_api.clone());
                         let c = crate::zap_client::ZapClient::spawn(
-                            cfg.cloud_api.clone(),
+                            endpoint,
                             Arc::new(move || me_tok.active_token()),
                         );
                         *guard = Some(Arc::clone(&c));

@@ -35,7 +35,8 @@ impl TasksWorker {
         let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let auth = format!("Bearer {tok}");
             for ns in [FLEET_NS, JOBS_NS] {
-                let _ = ureq::post(&format!("{api}{ENGINE_API}/namespaces"))
+                let _ = crate::zap_client::shared_http_agent()
+                    .post(&format!("{api}{ENGINE_API}/namespaces"))
                     .timeout(Duration::from_secs(8))
                     .set("Authorization", &auth)
                     .set("Content-Type", "application/json")
@@ -142,6 +143,22 @@ impl TasksWorker {
 
         match res {
             Ok(ts) => {
+                // Keep Cloud's binary ZAP wake hub synced with live idle status
+                // over the shared multiplexed ZapClient (zero extra connection).
+                let shared = self.shared_zap.lock().unwrap().clone();
+                if let Some(zap_client) = shared {
+                    if zap_client.is_connected() {
+                        let ready_body =
+                            crate::zap_ws::encode_wf_ready_bin(&self.claim_queues(), !is_busy);
+                        let _ = zap_client
+                            .call_ack(
+                                crate::zap_ws::METHOD_WF_READY,
+                                &ready_body,
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    }
+                }
                 self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
                 let mut st = self.state.lock().unwrap();
                 st.linked = true;
@@ -194,7 +211,8 @@ impl TasksWorker {
                 let list_url = format!(
                     "{api}{ENGINE_API}/namespaces/{ns}/workflows?query=ExecutionStatus%3D%27Running%27"
                 );
-                let Ok(resp) = ureq::get(&list_url)
+                let Ok(resp) = crate::zap_client::shared_http_agent()
+                    .get(&list_url)
                     .timeout(Duration::from_secs(8))
                     .set("Authorization", &auth)
                     .call()
@@ -241,7 +259,8 @@ impl TasksWorker {
                         "{api}{ENGINE_API}/namespaces/{ns}/workflows/{wf_id}/history?runId={run_id}&pageSize=5"
                     );
                     let mut wf_input = wf.get("input").cloned().unwrap_or_else(|| json!({}));
-                    if let Ok(hresp) = ureq::get(&hist_url)
+                    if let Ok(hresp) = crate::zap_client::shared_http_agent()
+                        .get(&hist_url)
                         .timeout(Duration::from_secs(6))
                         .set("Authorization", &auth)
                         .call()
