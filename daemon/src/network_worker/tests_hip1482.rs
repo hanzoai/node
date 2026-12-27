@@ -1396,6 +1396,7 @@ fn settlement_finality_requires_status1_emitting_contract_exact_calldata_and_fin
     let stop_c = Arc::clone(&stop);
     let sender_c = relayer_sender.clone();
     let calldata_c = expected_calldata.clone();
+    let tx_hash_canonical_check = tx_hash_canonical.clone();
     let srv = std::thread::spawn(move || {
         while !stop_c.load(Ordering::Relaxed) {
             let Ok((mut stream, _)) = listener.accept() else {
@@ -1614,7 +1615,7 @@ fn settlement_finality_requires_status1_emitting_contract_exact_calldata_and_fin
     assert_eq!(r_fail_ack.skipped_duplicate, 1);
     assert_eq!(
         client.confirmed_tx_hash("stl-strict-001").as_deref(),
-        Some(tx_hash_canonical.as_str())
+        Some(tx_hash_canonical_check.as_str())
     );
     assert!(matches!(
         client.settlement_state("stl-strict-001"),
@@ -1757,6 +1758,7 @@ async fn settlement_client_prefers_pure_pq_zap_transport_for_cloud_and_chain_rpc
     let seen_c = Arc::clone(&seen_opcodes);
     let sender_c = relayer_sender.clone();
     let calldata_c = expected_calldata.clone();
+    let tx_hash_check = tx_hash.clone();
 
     let server = tokio::spawn(async move {
         let (mut sock, _) = ln.accept().await.unwrap();
@@ -1919,7 +1921,7 @@ async fn settlement_client_prefers_pure_pq_zap_transport_for_cloud_and_chain_rpc
     assert_eq!(r2.skipped_duplicate, 1);
     assert_eq!(
         client.confirmed_tx_hash("stl-zap-001").as_deref(),
-        Some(tx_hash.as_str())
+        Some(tx_hash_check.as_str())
     );
 
     let opcodes = seen_opcodes.lock().unwrap().clone();
