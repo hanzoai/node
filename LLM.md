@@ -691,7 +691,11 @@ HIP-1479; receipt wire: version 3 as `attestor/receipt`.
   epoch.
 - Sender: `<data>/hanzo/<network>/poai/sender.key`, a separate ML-DSA-65 key with no balance.
 - Chain RPC `POST /v1/chain/<alias>/rpc` (`hanzo`, `hanzo-testnet`):
-  `poai_sign_anchor{candidate}`, `poai_compute{workload}`,
-  `poai_evidence{compute, node_key,compute_sig,usage,usage_sig}`,
+  `poai_sign_anchor{candidate}`, `poai_compute{workload}`, `poai_unpaired{limit}`,
+  `poai_info{}`, `poai_evidence{compute, node_key,compute_sig,usage,usage_sig}`,
   `poai_pair{leaf}`, `poai_status{epoch}`, `poai_sign{candidate}`.
-- Nothing emits `Usage` yet: the cloud issuer is not built.
+- Cloud Usage Issuer (`chain/poai/src/issuer.rs`, `poai-ctl`): runs automatically
+  inside `hanzod` where `<data>/hanzo/<network>/poai-issuer.{key,json}` exist,
+  polling `poai_unpaired` across `HANZO_POAI_RPC_PEERS` (or LAN peers), matching
+  real billed usage from Hanzo Cloud Datastore (`hanzo.cloud_usage`), signing v3
+  `Usage` statements with ML-DSA-65, and broadcasting `poai_evidence`.

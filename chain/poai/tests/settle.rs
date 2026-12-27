@@ -478,5 +478,53 @@ fn the_node_rpc_serves_the_methods() {
     let leaf = kept["result"]["leaf"].as_str().expect("kept").to_string();
     let status = call("poai_status", json!({ "epoch": EPOCH }));
     assert_eq!(status["result"]["leaves"], json!([leaf]));
+    let info = call("poai_info", json!({}));
+    assert_eq!(info["result"]["chain_id"], json!(CHAIN));
+    assert_eq!(info["result"]["held_pairs"], json!(1));
+    assert_eq!(info["result"]["anchor_pinned"], json!(true));
     assert!(call("poai_nothing", json!({}))["error"].is_object());
+}
+
+#[test]
+fn cloud_issuer_pairs_unpaired_compute_and_advances_hanzo_mainnet_blocks() {
+    // fixture() seals Block 1 (applyAnchor, 4-of-5 ML-DSA-65 attested, zero-fee PQ 0x50 tx).
+    let (f, header1) = fixture();
+    assert_eq!(header1.header.number, 1);
+
+    let issuer_key = issuer();
+    let p = policy();
+    let iss = poai::issuer::Issuer::from_policy(issuer_key, 0, CHAIN as u32, &p).unwrap();
+
+    // Node 0 records a real measured engine run during EPOCH.
+    f.at(START + u64::from(EPOCH) * DAY + 120);
+    let workload = [0x99; 32];
+    f.nodes[0]
+        .observe(workload, [0x42; 32], 512, 128, 340)
+        .unwrap();
+
+    // Issuer discovers the unpaired Compute statement via poai_unpaired.
+    let unpaired = f.nodes[0].unpaired(16).unwrap();
+    assert_eq!(unpaired.len(), 1);
+    let user = poai::issuer::deterministic_user_address("hanzo", "usr_prod_01");
+    let paired = iss
+        .pair_compute(&unpaired[0], user, 2_000_000, f.net.now.load(Ordering::SeqCst))
+        .unwrap();
+
+    // Issuer delivers the verified (Compute + Usage) pair to validator 0.
+    f.nodes[0].put(paired).unwrap();
+    assert_eq!(f.nodes[0].unpaired(16).unwrap().len(), 0);
+
+    // Once EPOCH closes + SETTLE grace passes, 4-of-5 validators seal Block 2 (mint)!
+    f.at(READY);
+    let (sent, held) = f.nodes[0].settle(&f.peers(&[1, 2, 3])).unwrap();
+    assert_eq!((sent, held.as_slice()), (1, &[][..]));
+    let header2 = f.seal(&header1);
+    assert_eq!(header2.header.number, 2);
+
+    let world = f.net.world.lock().unwrap();
+    assert_eq!(
+        world.balance(&Address::from(user)) + world.balance(&Address::from(PROVIDER)),
+        U256::from(AI),
+        "block 2 minted 1 $AI split between user and provider"
+    );
 }

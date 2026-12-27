@@ -77,10 +77,45 @@ impl Peer for Remote {
 }
 
 /// The native supply `<brand>/<network>` starts with.
-fn genesis_supply(brand: &str, network: &str) -> Result<U256, String> {
+pub fn genesis_supply(brand: &str, network: &str) -> Result<U256, String> {
     let entry = lux_node::NetworkRegistry::resolve(brand, network)?;
     let genesis = lux_node::genesis::parse(entry.network.genesis)?;
     Ok(genesis.alloc.iter().map(|(_, a)| a.balance).sum())
+}
+
+/// Resolve peer chain RPC URLs for `poai_*` calls. Honors optional
+/// `HANZO_POAI_RPC_PEERS` (comma-separated `host:port` or full `http://` URLs,
+/// e.g. ZT loopback `chain-rpc-<node>` proxies), falling back to the LAN mesh
+/// peers' IPs on `rpc_port`.
+pub fn peer_rpc_urls(peers: &[SocketAddr], rpc_port: u16, route: &str) -> Vec<String> {
+    if let Ok(raw) = std::env::var("HANZO_POAI_RPC_PEERS") {
+        let custom: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|entry| {
+                if entry.starts_with("http://") || entry.starts_with("https://") {
+                    if entry.contains("/v1/chain/") {
+                        entry.to_string()
+                    } else {
+                        format!("{}{route}", entry.trim_end_matches('/'))
+                    }
+                } else {
+                    format!("http://{entry}{route}")
+                }
+            })
+            .collect();
+        if !custom.is_empty() {
+            return custom;
+        }
+    }
+    peers
+        .iter()
+        .map(|p| {
+            let at = SocketAddr::new(p.ip(), rpc_port);
+            format!("http://{at}{route}")
+        })
+        .collect()
 }
 
 /// Open this node's validator on `<brand>/<network>`, serve its `poai_*`
@@ -133,13 +168,18 @@ pub fn start(
         Arc::new(move |method, params| served.handle(method, params)),
     );
 
-    let remotes: Vec<Remote> = peers
-        .iter()
-        .map(|p| {
-            let at = SocketAddr::new(p.ip(), rpc_port);
-            Remote(format!("http://{at}{route}"))
-        })
-        .collect();
+    let urls = peer_rpc_urls(peers, rpc_port, &route);
+    let remotes: Vec<Remote> = urls.iter().cloned().map(Remote).collect();
+    if let Err(e) = crate::issuer::start(
+        data,
+        brand,
+        network,
+        chain_id,
+        urls,
+        running.clone(),
+    ) {
+        eprintln!("poai-issuer {alias}: not started: {e}");
+    }
     let settling = validator.clone();
     std::thread::Builder::new()
         .name("poai".into())
