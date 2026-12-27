@@ -1839,7 +1839,12 @@ async fn a_majority_out_of_room_rejoins_and_takes_writes_again_without_a_restart
     };
     assert!(write(&nodes, "/before".into()).await, "the cluster never took a first write");
 
-    let held: Vec<_> = futures_join(nodes.iter().map(|n| n.promise_mu.lock())).await;
+    // No way back while these are held: a member rejoins under the first lock, and an entry still
+    // on its way, which would have the store look for room by itself, is applied under the second.
+    let held = (
+        futures_join(nodes.iter().map(|n| n.promise_mu.lock())).await,
+        futures_join(nodes.iter().map(|n| n.sync_mu.lock())).await,
+    );
     for n in &nodes {
         n.store.log_failed(&enospc());
     }
