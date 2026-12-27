@@ -441,6 +441,7 @@ pub(super) fn build_test_worker(
         // The fixture takes any job, so a test is about what it says; the tests of
         // whose jobs a machine runs turn this off.
         accept_others: true,
+        worker_org: None,
         trusted_submitters: vec![],
         trusted_grants: vec![],
         compat_legacy_gpu_jobs: true,
@@ -665,11 +666,15 @@ async fn claim_queues_never_polls_forbidden_gpu_any_or_per_gpu_suffix_queues() {
     for ns in [JOBS_NS, LEGACY_JOBS_NS] {
         let queues = worker.claim_queues_for_namespace(Some(DEVICE), ns);
         assert!(
-            !queues.iter().any(|q| q == "gpu:any" || q.starts_with("gpu:any.")),
+            !queues
+                .iter()
+                .any(|q| q == "gpu:any" || q.starts_with("gpu:any.")),
             "forbidden gpu:any* must never be polled in {ns}: {queues:?}"
         );
         assert!(
-            !queues.iter().any(|q| q.contains("-gpu0") || q.contains("-gpu1")),
+            !queues
+                .iter()
+                .any(|q| q.contains("-gpu0") || q.contains("-gpu1")),
             "forbidden gpu:dev_*-gpuN* must never be polled in {ns}: {queues:?}"
         );
     }
@@ -725,7 +730,11 @@ async fn pure_pq_zap_transport_guard_fails_closed_on_plain_zap_and_non_loopback_
     assert!(validate_transport_endpoint("http://[::1]:3690", true).is_ok());
 
     // Fail-closed on plain zap:// (always, even on loopback).
-    for bad in ["zap://tasks.hanzo.ai:3691", "zap://127.0.0.1:3691", "ZAP://host:3691"] {
+    for bad in [
+        "zap://tasks.hanzo.ai:3691",
+        "zap://127.0.0.1:3691",
+        "ZAP://host:3691",
+    ] {
         assert!(validate_transport_endpoint(bad, false).is_err(), "{bad}");
         assert!(validate_transport_endpoint(bad, true).is_err(), "{bad}");
         assert!(validate_pq_zap_endpoint(bad).is_err(), "{bad}");

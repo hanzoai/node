@@ -76,6 +76,13 @@ impl TasksWorker {
             "last_error": st.last_error,
             "metrics": metrics,
         });
+        out["worker_org"] = json!(cfg
+            .worker_org
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| (self.org)()));
         out["zap_pq_endpoint"] = json!(cfg.zap_pq_endpoint);
         out["pq_zap_enforced"] = json!(cfg.zap_pq_configured());
         out["nic_link_gbps"] = json!(crate::disagg_router::detect_host_nic_link_gbps());
@@ -140,6 +147,9 @@ impl TasksWorker {
             }
             if let Some(others) = patch.accept_others {
                 cfg.accept_others = others;
+            }
+            if let Some(worg) = patch.worker_org {
+                cfg.worker_org = worg.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             }
             if let Some(trusted) = patch.trusted_submitters {
                 cfg.trusted_submitters = normalize_trusted_submitters(trusted);

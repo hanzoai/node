@@ -243,7 +243,7 @@ pub(super) fn evaluate_trusted_grants(
 /// Why a claimed job is not this machine to run, or None when it is. `sender` and
 /// `sender_org` are what cloud cryptographically vouches for on the claim (`vouched.submitter`
 /// and `vouched.org`, never read from job input); no voucher means nobody.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(super) fn foreign_refusal(
     act_type: &str,
     task_queue: &str,
@@ -253,6 +253,51 @@ pub(super) fn foreign_refusal(
     sender_org: Option<&str>,
     owner: Option<&str>,
     worker_org: Option<&str>,
+    trusted_submitters: &[String],
+    trusted_grants: &[TrustedGrant],
+    accept_org_members: bool,
+    accept_others: bool,
+    now_secs: u64,
+) -> Option<&'static str> {
+    foreign_refusal_with_role(
+        act_type,
+        task_queue,
+        input,
+        queued,
+        sender,
+        sender_org,
+        false,
+        owner,
+        worker_org,
+        false,
+        trusted_submitters,
+        trusted_grants,
+        accept_org_members,
+        accept_others,
+        now_secs,
+    )
+}
+
+/// Full submitter authorization gate including verified same-org admin/owner
+/// dispatch on org-shared fleet service workers (`is_fleet_worker == true`,
+/// e.g. `app:admin/hanzo-grid` serving org `hanzo`).
+///
+/// Strict fail-closed invariants:
+/// - Unvouched / empty `sender` is NEVER authorized (unless `accept_others` + VM).
+/// - Cross-org submitters (including admins of another org) are STRICTLY rejected.
+/// - Revoked / expired / out-of-scope explicit grants remain strictly enforced.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn foreign_refusal_with_role(
+    act_type: &str,
+    task_queue: &str,
+    input: &Value,
+    queued: bool,
+    sender: Option<&str>,
+    sender_org: Option<&str>,
+    sender_is_org_admin: bool,
+    owner: Option<&str>,
+    worker_org: Option<&str>,
+    is_fleet_worker: bool,
     trusted_submitters: &[String],
     trusted_grants: &[TrustedGrant],
     accept_org_members: bool,
@@ -269,7 +314,15 @@ pub(super) fn foreign_refusal(
         GrantDecision::ScopeMismatch => return Some("grant_scope_mismatch"),
         GrantDecision::NoMatch => {}
     }
-    if org_member_submitted(sender, sender_org, worker_org, accept_org_members) {
+    if org_member_submitted(sender, sender_org, worker_org, accept_org_members)
+        || org_admin_submitted(
+            sender,
+            sender_org,
+            sender_is_org_admin,
+            worker_org,
+            is_fleet_worker,
+        )
+    {
         return None;
     }
     if !accept_others {
@@ -372,6 +425,23 @@ pub(super) fn org_member_submitted(
         return false;
     };
     sorg.eq_ignore_ascii_case(worg)
+}
+
+/// Whether cloud cryptographically vouches that `sender` is an admin or owner of
+/// this fleet worker's linked org (`worker_org`). Only applies on org-owned fleet
+/// service workers (`is_fleet_worker == true`); personal user workstations require
+/// explicit owner match, grant, or `accept_org_members`.
+pub(super) fn org_admin_submitted(
+    sender: Option<&str>,
+    sender_org: Option<&str>,
+    sender_is_org_admin: bool,
+    worker_org: Option<&str>,
+    is_fleet_worker: bool,
+) -> bool {
+    if !is_fleet_worker || !sender_is_org_admin {
+        return false;
+    }
+    org_member_submitted(sender, sender_org, worker_org, true)
 }
 
 #[cfg(test)]

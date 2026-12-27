@@ -55,6 +55,12 @@ pub(super) struct Vouched {
     pub(super) submitter: String,
     #[serde(default)]
     pub(super) org: String,
+    /// Optional cloud-vouched org role (`"owner"`, `"admin"`, `"member"`, etc.).
+    #[serde(default)]
+    pub(super) role: String,
+    /// Optional cloud-vouched org-admin flag.
+    #[serde(default, alias = "isAdmin")]
+    pub(super) is_admin: bool,
 }
 
 impl ClaimedActivity {
@@ -74,6 +80,24 @@ impl ClaimedActivity {
             .as_ref()
             .map(|v| v.org.trim())
             .filter(|s| !s.is_empty())
+    }
+
+    /// Whether cloud cryptographically vouches that the submitter is an admin or owner
+    /// of `vouched.org`. Never read from job input.
+    pub(super) fn sender_is_org_admin(&self) -> bool {
+        let Some(v) = self.vouched.as_ref() else {
+            return false;
+        };
+        if v.submitter.trim().is_empty() || v.org.trim().is_empty() {
+            return false;
+        }
+        if v.is_admin {
+            return true;
+        }
+        matches!(
+            v.role.trim().to_ascii_lowercase().as_str(),
+            "admin" | "owner" | "org_admin" | "org-admin" | "superadmin" | "super_admin"
+        )
     }
 }
 
@@ -158,7 +182,10 @@ pub(crate) fn is_loopback_http(url: &str) -> bool {
 /// - When `pq_zap_configured` is `true`, only `zap+pq://` (or local loopback `http://` for
 ///   in-process test harnesses) is permitted; plain `zap://`, non-loopback `http://`, and
 ///   non-PQ `https://` downgrades are rejected.
-pub(crate) fn validate_transport_endpoint(url: &str, pq_zap_configured: bool) -> Result<(), String> {
+pub(crate) fn validate_transport_endpoint(
+    url: &str,
+    pq_zap_configured: bool,
+) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("fail-closed: transport endpoint must not be empty".to_string());

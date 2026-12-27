@@ -14,8 +14,9 @@
 
 use crate::zap_ws::{
     decode_event_push_view, decode_ticket_resp_view, encode_subscribe_bin, encode_ticket_req_bin,
-    is_session_ticket, ZapTransport, METHOD_ZAP_AUTH, METHOD_ZAP_EVENT_PUSH, METHOD_ZAP_SUBSCRIBE,
-    METHOD_ZAP_TICKET, ZAP_CONTENT_TYPE, ZAP_TICKET_DEFAULT_TTL, ZAP_TICKET_REFRESH_MARGIN,
+    is_session_ticket, ZapRecv, ZapTransport, METHOD_ZAP_AUTH, METHOD_ZAP_EVENT_PUSH,
+    METHOD_ZAP_SUBSCRIBE, METHOD_ZAP_TICKET, ZAP_CONTENT_TYPE, ZAP_TICKET_DEFAULT_TTL,
+    ZAP_TICKET_REFRESH_MARGIN,
 };
 use std::collections::HashMap;
 use std::io;
@@ -118,15 +119,24 @@ struct CachedZapTicket {
     bearer: String,
 }
 
+/// Default WebSocket idle interval before sending a client RFC 6455 `PING` frame
+/// to detect silently half-open edge/NAT/dmz sockets.
+pub const DEFAULT_WS_KEEPALIVE_IDLE: Duration = Duration::from_secs(25);
+/// Default deadline to receive `PONG` (or any inbound frame) after sending `PING`.
+pub const DEFAULT_WS_PONG_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Shared multiplexed `/v1/zap` client handle.
 pub struct ZapClient {
     api_base: Mutex<String>,
     token_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    refresh_token_fn: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     next_promise: AtomicU32,
     next_sub: AtomicU32,
     connected: AtomicBool,
     connect_epoch: AtomicU64,
     connect_notify: Arc<Notify>,
+    reconnect_epoch: AtomicU64,
+    reconnect_notify: Arc<Notify>,
     stopped: AtomicBool,
     out_tx: mpsc::Sender<OutboundFrame>,
     opcode_subs: Arc<Mutex<HashMap<u32, Vec<mpsc::Sender<Vec<u8>>>>>>,
@@ -135,10 +145,17 @@ pub struct ZapClient {
     ticket_unsupported: AtomicBool,
     ticket_ttl: Duration,
     ticket_refresh_margin: Duration,
+    keepalive_idle: Duration,
+    pong_timeout: Duration,
 }
 
-/// Resolves the daemon's active IAM bearer token (env override or signed-in session).
+/// Resolves the daemon's active IAM bearer token across fleet token commands
+/// (`HANZO_TOKEN_COMMAND`, `~/.hanzo/link/token`), env override (`HANZOD_TASKS_TOKEN`),
+/// interactive vault sessions (`hanzo auth login`), and reactive on-demand refresh.
 pub fn active_default_token() -> Option<String> {
+    if let Some(cmd) = crate::me::token_command() {
+        return crate::me::command_token(&cmd);
+    }
     if let Ok(env_tok) = std::env::var("HANZOD_TASKS_TOKEN") {
         if !env_tok.trim().is_empty() {
             return Some(env_tok.trim().to_string());
@@ -154,19 +171,54 @@ pub fn active_default_token() -> Option<String> {
             return Some(tok.to_string());
         }
     }
-    None
+    crate::me::refresh_token()
+}
+
+fn resolve_default_api_base() -> String {
+    for var in ["HANZO_CLOUD_API", "HANZO_API_URL"] {
+        if let Ok(v) = std::env::var(var) {
+            let trimmed = v.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    let file_cfg: serde_json::Value = std::fs::read(crate::paths::data().join("hanzod.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let tw = file_cfg.get("tasks_worker");
+    for candidate in [
+        tw.and_then(|v| v.get("zap_pq_endpoint"))
+            .and_then(|v| v.as_str()),
+        file_cfg.get("zap_pq_endpoint").and_then(|v| v.as_str()),
+        tw.and_then(|v| v.get("cloud_api")).and_then(|v| v.as_str()),
+        file_cfg.get("cloud_api").and_then(|v| v.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = candidate.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "https://api.hanzo.ai".to_string()
 }
 
 impl ZapClient {
     /// Spawns the single daemon-wide `/v1/zap` client shared across `tasks_worker`,
     /// `network_worker`, and other cloud-connected subsystems.
     pub fn spawn_default() -> Arc<Self> {
-        let api_base = std::env::var("HANZO_CLOUD_API")
-            .ok()
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "https://api.hanzo.ai".to_string());
-        Self::spawn(api_base, Arc::new(active_default_token))
+        Self::spawn_inner(
+            resolve_default_api_base(),
+            Arc::new(active_default_token),
+            Some(Arc::new(crate::me::force_refresh_token)),
+            ZAP_TICKET_DEFAULT_TTL,
+            ZAP_TICKET_REFRESH_MARGIN,
+            DEFAULT_WS_KEEPALIVE_IDLE,
+            DEFAULT_WS_PONG_TIMEOUT,
+        )
     }
 
     /// Creates and spawns the shared `/v1/zap` client session manager.
@@ -190,15 +242,58 @@ impl ZapClient {
         ticket_ttl: Duration,
         ticket_refresh_margin: Duration,
     ) -> Arc<Self> {
+        Self::spawn_inner(
+            api_base.into(),
+            token_fn,
+            None,
+            ticket_ttl,
+            ticket_refresh_margin,
+            DEFAULT_WS_KEEPALIVE_IDLE,
+            DEFAULT_WS_PONG_TIMEOUT,
+        )
+    }
+
+    /// Creates and spawns a `/v1/zap` client with explicit WebSocket keepalive timers and
+    /// optional reactive 401 token refresh callback (used by resilience tests and workers).
+    pub fn spawn_with_keepalive(
+        api_base: impl Into<String>,
+        token_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        refresh_token_fn: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+        keepalive_idle: Duration,
+        pong_timeout: Duration,
+    ) -> Arc<Self> {
+        Self::spawn_inner(
+            api_base.into(),
+            token_fn,
+            refresh_token_fn,
+            ZAP_TICKET_DEFAULT_TTL,
+            ZAP_TICKET_REFRESH_MARGIN,
+            keepalive_idle,
+            pong_timeout,
+        )
+    }
+
+    fn spawn_inner(
+        api_base: String,
+        token_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        refresh_token_fn: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+        ticket_ttl: Duration,
+        ticket_refresh_margin: Duration,
+        keepalive_idle: Duration,
+        pong_timeout: Duration,
+    ) -> Arc<Self> {
         let (out_tx, out_rx) = mpsc::channel::<OutboundFrame>(256);
         let client = Arc::new(Self {
-            api_base: Mutex::new(api_base.into()),
+            api_base: Mutex::new(api_base),
             token_fn,
+            refresh_token_fn,
             next_promise: AtomicU32::new(1),
             next_sub: AtomicU32::new(1),
             connected: AtomicBool::new(false),
             connect_epoch: AtomicU64::new(0),
             connect_notify: Arc::new(Notify::new()),
+            reconnect_epoch: AtomicU64::new(0),
+            reconnect_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
             out_tx,
             opcode_subs: Arc::new(Mutex::new(HashMap::new())),
@@ -207,6 +302,8 @@ impl ZapClient {
             ticket_unsupported: AtomicBool::new(false),
             ticket_ttl,
             ticket_refresh_margin,
+            keepalive_idle,
+            pong_timeout,
         });
         let c = Arc::clone(&client);
         tokio::spawn(async move { c.run_loop(out_rx).await });
@@ -389,13 +486,12 @@ impl ZapClient {
     /// Waits until the shared `/v1/zap` session is connected and returns its epoch.
     pub async fn wait_connected(&self) -> Option<u64> {
         loop {
+            let notified = self.connect_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.stopped.load(Ordering::Relaxed) {
                 return None;
             }
-            if self.is_connected() {
-                return Some(self.connect_epoch());
-            }
-            let notified = self.connect_notify.notified();
             if self.is_connected() {
                 return Some(self.connect_epoch());
             }
@@ -403,8 +499,22 @@ impl ZapClient {
         }
     }
 
+    /// Requests that the active connection at `stale_epoch` be torn down and
+    /// re-established immediately (e.g., after an attach/ready ACK timed out on
+    /// a half-open socket). No-op if the client has already moved past `stale_epoch`.
+    pub fn force_reconnect(&self, stale_epoch: u64) {
+        if stale_epoch == 0 {
+            return;
+        }
+        self.reconnect_epoch
+            .fetch_max(stale_epoch, Ordering::SeqCst);
+        self.reconnect_notify.notify_waiters();
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        self.connect_notify.notify_waiters();
+        self.reconnect_notify.notify_waiters();
     }
 
     /// Allocates a unique monotonic correlation/promise ID across all callers
@@ -440,25 +550,31 @@ impl ZapClient {
         tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "zap rpc ack timed out"))?
-            .map_err(|_| io::Error::new(io::ErrorKind::ConnectionReset, "zap connection dropped before ack"))?
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "zap connection dropped before ack",
+                )
+            })?
     }
 
     /// Subscribes to server-pushed binary frames carrying a specific 4-byte LE opcode
     /// (e.g. `METHOD_WF_WAKE_PUSH`, `METHOD_NET_TASK_PUSH`, `METHOD_NET_SETTLE_PUSH`).
     pub fn subscribe_opcode(&self, opcode: u32) -> mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = mpsc::channel(64);
-        self.opcode_subs
-            .lock()
-            .unwrap()
-            .entry(opcode)
-            .or_default()
-            .push(tx);
+        let mut subs = self.opcode_subs.lock().unwrap();
+        let entry = subs.entry(opcode).or_default();
+        entry.retain(|s| !s.is_closed());
+        entry.push(tx);
         rx
     }
 
     /// Subscribes to a durable event-bus topic on `/v1/zap` with automatic
     /// monotonic sequence cursor tracking and replay on reconnect.
-    pub async fn subscribe_topic(&self, topic: impl Into<String>) -> io::Result<mpsc::Receiver<ZapBusEvent>> {
+    pub async fn subscribe_topic(
+        &self,
+        topic: impl Into<String>,
+    ) -> io::Result<mpsc::Receiver<ZapBusEvent>> {
         let topic = topic.into();
         let sub_id = self.next_sub.fetch_add(1, Ordering::SeqCst);
         let cursor = Arc::new(AtomicU64::new(0));
@@ -484,8 +600,9 @@ impl ZapClient {
     async fn run_loop(self: Arc<Self>, mut out_rx: mpsc::Receiver<OutboundFrame>) {
         let mut backoff_ms: u64 = 500;
         while !self.stopped.load(Ordering::Relaxed) {
-            let Some(tok) = (self.token_fn)() else {
+            let Some(mut tok) = (self.token_fn)() else {
                 self.connected.store(false, Ordering::Relaxed);
+                self.connect_notify.notify_waiters();
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             };
@@ -516,6 +633,31 @@ impl ZapClient {
                         }
                     }
 
+                    // If bearer auth was rejected with 401 (expired JWT), reactively force-mint
+                    // a fresh credential once and retry immediately on a new transport.
+                    if auth_status == Some(401) {
+                        if let Some(ref refresh_fn) = self.refresh_token_fn {
+                            if let Some(fresh_tok) = refresh_fn() {
+                                if fresh_tok != tok {
+                                    tok = fresh_tok;
+                                    *self.ticket.lock().unwrap() = None;
+                                    if let Ok(mut fresh_zap) =
+                                        ZapTransport::connect_auto(&api).await
+                                    {
+                                        let retry_p = self.next_promise();
+                                        auth_status = send_auth_frame(
+                                            &mut fresh_zap,
+                                            retry_p,
+                                            tok.as_bytes(),
+                                        )
+                                        .await;
+                                        zap = fresh_zap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if auth_status != Some(200) {
                         self.connected.store(false, Ordering::Relaxed);
                         self.connect_notify.notify_waiters();
@@ -538,7 +680,8 @@ impl ZapClient {
                         );
                         if zap.send_binary(&ticket_env).await.is_ok() {
                             if let Ok(Ok(Some(raw))) =
-                                tokio::time::timeout(Duration::from_secs(2), zap.recv_binary()).await
+                                tokio::time::timeout(Duration::from_secs(2), zap.recv_binary())
+                                    .await
                             {
                                 if let Ok((st, p, body)) = zaphttp::router_response_parts(&raw) {
                                     if p == ticket_p {
@@ -554,8 +697,8 @@ impl ZapClient {
                     }
 
                     backoff_ms = 500;
+                    let session_epoch = self.connect_epoch.fetch_add(1, Ordering::SeqCst) + 1;
                     self.connected.store(true, Ordering::Relaxed);
-                    self.connect_epoch.fetch_add(1, Ordering::SeqCst);
                     self.connect_notify.notify_waiters();
 
                     // Re-establish every durable topic subscription from its last seen cursor_seq.
@@ -570,15 +713,30 @@ impl ZapClient {
                         let p = self.next_promise();
                         let sub_body = encode_subscribe_bin(sub_id, cur, &topic);
                         let _ = zap
-                            .send_binary(&zaphttp::router_request(METHOD_ZAP_SUBSCRIBE, p, &[], &sub_body))
+                            .send_binary(&zaphttp::router_request(
+                                METHOD_ZAP_SUBSCRIBE,
+                                p,
+                                &[],
+                                &sub_body,
+                            ))
                             .await;
                     }
 
                     let mut inflight: HashMap<u32, oneshot::Sender<io::Result<(u32, Vec<u8>)>>> =
                         HashMap::new();
                     let mut ticket_refresh_promise: Option<u32> = None;
+                    let mut last_rx = Instant::now();
+                    let mut ping_sent_at: Option<Instant> = None;
+                    let monitor_ws_liveness = zap.is_ws() && !self.keepalive_idle.is_zero();
 
                     while !self.stopped.load(Ordering::Relaxed) {
+                        let reconnect_sig = self.reconnect_notify.notified();
+                        tokio::pin!(reconnect_sig);
+                        reconnect_sig.as_mut().enable();
+                        if self.reconnect_epoch.load(Ordering::SeqCst) >= session_epoch {
+                            break;
+                        }
+
                         let refresh_deadline = if !self.ticket_unsupported.load(Ordering::Relaxed)
                             && ticket_refresh_promise.is_none()
                         {
@@ -586,7 +744,21 @@ impl ZapClient {
                         } else {
                             None
                         };
+                        let liveness_deadline = if monitor_ws_liveness {
+                            Some(match ping_sent_at {
+                                Some(sent) => sent + self.pong_timeout,
+                                None => last_rx + self.keepalive_idle,
+                            })
+                        } else {
+                            None
+                        };
+
                         tokio::select! {
+                            _ = &mut reconnect_sig => {
+                                if self.reconnect_epoch.load(Ordering::SeqCst) >= session_epoch {
+                                    break;
+                                }
+                            }
                             maybe_out = out_rx.recv() => {
                                 let Some(item) = maybe_out else { return };
                                 if let Some(rep) = item.reply {
@@ -617,9 +789,30 @@ impl ZapClient {
                                 }
                                 ticket_refresh_promise = Some(p);
                             }
-                            incoming = zap.recv_binary() => {
+                            _ = async {
+                                match liveness_deadline {
+                                    Some(when) => tokio::time::sleep_until(tokio::time::Instant::from_std(when)).await,
+                                    None => std::future::pending::<()>().await,
+                                }
+                            } => {
+                                if ping_sent_at.is_some() {
+                                    // Pong/read-idle deadline expired: silently half-open socket.
+                                    break;
+                                }
+                                if zap.send_ping(b"hz").await.is_err() {
+                                    break;
+                                }
+                                ping_sent_at = Some(Instant::now());
+                            }
+                            incoming = zap.recv_event() => {
                                 match incoming {
-                                    Ok(Some(raw)) => {
+                                    Ok(ZapRecv::Pong) => {
+                                        last_rx = Instant::now();
+                                        ping_sent_at = None;
+                                    }
+                                    Ok(ZapRecv::Binary(raw)) => {
+                                        last_rx = Instant::now();
+                                        ping_sent_at = None;
                                         let Ok((status, promise, body)) = zaphttp::router_response_parts(&raw) else {
                                             continue;
                                         };
@@ -653,20 +846,22 @@ impl ZapClient {
                                                     }
                                                 }
                                             } else {
-                                                let txs: Vec<mpsc::Sender<Vec<u8>>> = self
-                                                    .opcode_subs
-                                                    .lock()
-                                                    .unwrap()
-                                                    .get(&op)
-                                                    .cloned()
-                                                    .unwrap_or_default();
+                                                let txs: Vec<mpsc::Sender<Vec<u8>>> = {
+                                                    let mut subs = self.opcode_subs.lock().unwrap();
+                                                    if let Some(list) = subs.get_mut(&op) {
+                                                        list.retain(|s| !s.is_closed());
+                                                        list.clone()
+                                                    } else {
+                                                        Vec::new()
+                                                    }
+                                                };
                                                 for tx in txs {
                                                     let _ = tx.try_send(payload.to_vec());
                                                 }
                                             }
                                         }
                                     }
-                                    Ok(None) | Err(_) => break,
+                                    Ok(ZapRecv::Closed) | Err(_) => break,
                                 }
                             }
                         }
@@ -748,629 +943,5 @@ async fn sleep_jitter(base_ms: u64) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::zap_ws::{BinWriter, ZAP_WIRE_V1};
-    use base64::Engine as _;
-    use ring::digest;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use zaphttp::{router_request_parts, router_response};
-
-    const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-
-    async fn read_ws_bin(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
-        let mut h = [0u8; 2];
-        sock.read_exact(&mut h).await.unwrap();
-        let mut len = (h[1] & 0x7F) as usize;
-        if len == 126 {
-            let mut ext = [0u8; 2];
-            sock.read_exact(&mut ext).await.unwrap();
-            len = u16::from_be_bytes(ext) as usize;
-        }
-        let mut mask = [0u8; 4];
-        sock.read_exact(&mut mask).await.unwrap();
-        let mut payload = vec![0u8; len];
-        sock.read_exact(&mut payload).await.unwrap();
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i & 3];
-        }
-        payload
-    }
-
-    async fn write_ws_bin(sock: &mut tokio::net::TcpStream, payload: &[u8]) {
-        let mut out = vec![0x82u8];
-        if payload.len() < 126 {
-            out.push(payload.len() as u8);
-        } else {
-            out.push(126);
-            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        }
-        out.extend_from_slice(payload);
-        sock.write_all(&out).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn shared_zap_client_correlates_ack_and_routes_bus_push() {
-        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = ln.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = ln.accept().await.unwrap();
-            let mut req = Vec::new();
-            let mut b = [0u8; 1];
-            while !req.ends_with(b"\r\n\r\n") {
-                sock.read_exact(&mut b).await.unwrap();
-                req.push(b[0]);
-            }
-            let key = String::from_utf8_lossy(&req)
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.trim()
-                        .eq_ignore_ascii_case("sec-websocket-key")
-                        .then(|| v.trim().to_string())
-                })
-                .unwrap();
-            let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
-            ctx.update(key.as_bytes());
-            ctx.update(WS_GUID.as_bytes());
-            let accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
-            let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-
-            // 1. Auth frame
-            let auth_raw = read_ws_bin(&mut sock).await;
-            let (method, auth_p, cap, _) = router_request_parts(&auth_raw).unwrap();
-            assert_eq!(method, METHOD_ZAP_AUTH);
-            assert_eq!(cap, b"shared-tok");
-            write_ws_bin(&mut sock, &router_response(200, auth_p, &[ZAP_WIRE_V1])).await;
-
-            // 1b. Automatic MethodTicket (0x0003) mint after auth
-            let ticket_raw = read_ws_bin(&mut sock).await;
-            let (tm, ticket_p, _, _) = router_request_parts(&ticket_raw).unwrap();
-            assert_eq!(tm, METHOD_ZAP_TICKET);
-            let mut fake_ticket = vec![0x11u8; 64];
-            fake_ticket[0..4].copy_from_slice(b"ZPT1");
-            write_ws_bin(&mut sock, &router_response(200, ticket_p, &fake_ticket)).await;
-
-            // 2. Subscribe frame
-            let sub_raw = read_ws_bin(&mut sock).await;
-            let (m2, sub_p, _, _) = router_request_parts(&sub_raw).unwrap();
-            assert_eq!(m2, METHOD_ZAP_SUBSCRIBE);
-            write_ws_bin(&mut sock, &router_response(200, sub_p, &[ZAP_WIRE_V1])).await;
-
-            // 3. Push a binary bus event (seq=7, sub_id=1)
-            let mut ev = BinWriter::with_capacity(48);
-            ev.u32(METHOD_ZAP_EVENT_PUSH);
-            ev.u8(ZAP_WIRE_V1);
-            ev.u64(7);
-            ev.u32(1);
-            ev.str("workflow.gpu");
-            ev.u32(5);
-            let mut ev_bytes = ev.finish();
-            ev_bytes.extend_from_slice(b"job-7");
-            write_ws_bin(&mut sock, &router_response(200, sub_p, &ev_bytes)).await;
-
-            // 4. Multiplexed ACK-confirmed RPC on the exact same connection
-            let rpc_raw = read_ws_bin(&mut sock).await;
-            let (m3, rpc_p, _, body) = router_request_parts(&rpc_raw).unwrap();
-            assert_eq!(m3, 0x0203);
-            assert_eq!(body, b"rcpt-bin");
-            write_ws_bin(&mut sock, &router_response(200, rpc_p, b"ack-ok")).await;
-        });
-
-        let client = ZapClient::spawn(
-            format!("http://{addr}"),
-            Arc::new(|| Some("shared-tok".to_string())),
-        );
-        for _ in 0..50 {
-            if client.is_connected() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(client.is_connected());
-
-        let mut ev_rx = client.subscribe_topic("workflow.gpu").await.unwrap();
-        let ev = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!((ev.seq, ev.topic.as_str(), ev.payload.as_slice()), (7, "workflow.gpu", &b"job-7"[..]));
-
-        let (status, ack) = client
-            .call_ack(0x0203, b"rcpt-bin", Duration::from_secs(3))
-            .await
-            .unwrap();
-        assert_eq!((status, ack.as_slice()), (200, &b"ack-ok"[..]));
-
-        client.stop();
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn shared_zap_client_multiplexes_tasks_and_network_on_single_connection() {
-        use crate::zap_ws::{
-            encode_net_attach_bin, encode_wf_attach_bin, METHOD_NET_ATTACH, METHOD_NET_SUBMIT,
-            METHOD_NET_TASK_PUSH, METHOD_WF_ATTACH, METHOD_WF_WAKE_PUSH,
-        };
-        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = ln.local_addr().unwrap();
-        let accepts = Arc::new(AtomicU32::new(0));
-        let accepts_srv = Arc::clone(&accepts);
-
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = ln.accept().await.unwrap();
-            accepts_srv.fetch_add(1, Ordering::SeqCst);
-            let mut req = Vec::new();
-            let mut b = [0u8; 1];
-            while !req.ends_with(b"\r\n\r\n") {
-                sock.read_exact(&mut b).await.unwrap();
-                req.push(b[0]);
-            }
-            let key = String::from_utf8_lossy(&req)
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.trim()
-                        .eq_ignore_ascii_case("sec-websocket-key")
-                        .then(|| v.trim().to_string())
-                })
-                .unwrap();
-            let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
-            ctx.update(key.as_bytes());
-            ctx.update(WS_GUID.as_bytes());
-            let accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
-            let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-
-            let mut seen_promises = Vec::new();
-            for _ in 0..5 {
-                let raw = read_ws_bin(&mut sock).await;
-                let (method, promise, _, _) = router_request_parts(&raw).unwrap();
-                seen_promises.push(promise);
-                match method {
-                    METHOD_ZAP_AUTH => {
-                        write_ws_bin(&mut sock, &router_response(200, promise, &[ZAP_WIRE_V1])).await;
-                    }
-                    METHOD_ZAP_TICKET => {
-                        let mut fake_ticket = vec![0x22u8; 64];
-                        fake_ticket[0..4].copy_from_slice(b"ZPT1");
-                        write_ws_bin(&mut sock, &router_response(200, promise, &fake_ticket)).await;
-                    }
-                    METHOD_WF_ATTACH => {
-                        write_ws_bin(&mut sock, &router_response(200, promise, &[ZAP_WIRE_V1])).await;
-                        let mut wake = BinWriter::with_capacity(32);
-                        wake.u32(METHOD_WF_WAKE_PUSH);
-                        wake.u8(ZAP_WIRE_V1);
-                        wake.u8(1);
-                        wake.str("hanzo");
-                        wake.str("gpu-jobs");
-                        wake.str("wf-99");
-                        write_ws_bin(&mut sock, &router_response(200, promise, &wake.finish())).await;
-                    }
-                    METHOD_NET_ATTACH => {
-                        write_ws_bin(&mut sock, &router_response(200, promise, &[ZAP_WIRE_V1])).await;
-                        let mut push = BinWriter::with_capacity(32);
-                        push.u32(METHOD_NET_TASK_PUSH);
-                        push.u8(ZAP_WIRE_V1);
-                        push.str("task-1");
-                        write_ws_bin(&mut sock, &router_response(200, promise, &push.finish())).await;
-                    }
-                    METHOD_NET_SUBMIT => {
-                        write_ws_bin(&mut sock, &router_response(200, promise, &[ZAP_WIRE_V1, 1])).await;
-                    }
-                    other => panic!("unexpected method {other:#x}"),
-                }
-            }
-            // All 5 promises on the single connection must be strictly unique & monotonic.
-            assert_eq!(seen_promises.len(), 5);
-            for w in seen_promises.windows(2) {
-                assert!(w[1] > w[0], "promises not monotonic: {seen_promises:?}");
-            }
-        });
-
-        let client = ZapClient::spawn(
-            format!("http://{addr}"),
-            Arc::new(|| Some("shared-tok".to_string())),
-        );
-        assert!(client.wait_connected().await.is_some());
-
-        let mut wake_rx = client.subscribe_opcode(METHOD_WF_WAKE_PUSH);
-        let mut task_rx = client.subscribe_opcode(METHOD_NET_TASK_PUSH);
-
-        let wf_body = encode_wf_attach_bin("dgx-1", &["gpu-jobs".to_string()], true);
-        let (wf_st, _) = client
-            .call_ack(METHOD_WF_ATTACH, &wf_body, Duration::from_secs(3))
-            .await
-            .unwrap();
-        assert_eq!(wf_st, 200);
-
-        let net_body = encode_net_attach_bin(
-            "dev_11111111111111111111111111111111",
-            "community",
-            "pk",
-            "cuda",
-            128,
-            36963,
-            true,
-            true,
-            true,
-            1,
-        );
-        let (net_st, _) = client
-            .call_ack(METHOD_NET_ATTACH, &net_body, Duration::from_secs(3))
-            .await
-            .unwrap();
-        assert_eq!(net_st, 200);
-
-        let wake = tokio::time::timeout(Duration::from_secs(3), wake_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!wake.is_empty());
-        let task = tokio::time::timeout(Duration::from_secs(3), task_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!task.is_empty());
-
-        let (sub_st, sub_ack) = client
-            .call_ack(METHOD_NET_SUBMIT, b"rcpt", Duration::from_secs(3))
-            .await
-            .unwrap();
-        assert_eq!((sub_st, sub_ack.as_slice()), (200, &[ZAP_WIRE_V1, 1][..]));
-
-        // Proves BOTH workers multiplexed over ONE single connection!
-        assert_eq!(accepts.load(Ordering::SeqCst), 1);
-
-        client.stop();
-        server.await.unwrap();
-    }
-
-    async fn accept_ws(ln: &TcpListener) -> tokio::net::TcpStream {
-        let (mut sock, _) = ln.accept().await.unwrap();
-        let mut req = Vec::new();
-        let mut b = [0u8; 1];
-        while !req.ends_with(b"\r\n\r\n") {
-            sock.read_exact(&mut b).await.unwrap();
-            req.push(b[0]);
-        }
-        let key = String::from_utf8_lossy(&req)
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.trim()
-                    .eq_ignore_ascii_case("sec-websocket-key")
-                    .then(|| v.trim().to_string())
-            })
-            .unwrap();
-        let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
-        ctx.update(key.as_bytes());
-        ctx.update(WS_GUID.as_bytes());
-        let accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
-        let resp = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        sock.write_all(resp.as_bytes()).await.unwrap();
-        sock
-    }
-
-    fn make_zpt1_ticket(tag: u8) -> Vec<u8> {
-        let mut out = vec![tag; 64];
-        out[0..4].copy_from_slice(b"ZPT1");
-        out
-    }
-
-    #[tokio::test]
-    async fn shared_zap_client_mints_refreshes_and_presents_zpt1_ticket_on_reconnect() {
-        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = ln.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            // Connection 1: bearer auth -> mint ticket #1 -> proactive refresh mints ticket #2 -> drop socket.
-            let mut sock1 = accept_ws(&ln).await;
-            let raw1 = read_ws_bin(&mut sock1).await;
-            let (m1, p1, cap1, _) = router_request_parts(&raw1).unwrap();
-            assert_eq!(m1, METHOD_ZAP_AUTH);
-            assert_eq!(cap1, b"iam-jwt-1");
-            write_ws_bin(&mut sock1, &router_response(200, p1, &[ZAP_WIRE_V1])).await;
-
-            let raw_t1 = read_ws_bin(&mut sock1).await;
-            let (mt1, pt1, _, _) = router_request_parts(&raw_t1).unwrap();
-            assert_eq!(mt1, METHOD_ZAP_TICKET);
-            write_ws_bin(&mut sock1, &router_response(200, pt1, &make_zpt1_ticket(1))).await;
-
-            // Proactive refresh fires before expiry on the live connection!
-            let raw_t2 = read_ws_bin(&mut sock1).await;
-            let (mt2, pt2, _, _) = router_request_parts(&raw_t2).unwrap();
-            assert_eq!(mt2, METHOD_ZAP_TICKET);
-            write_ws_bin(&mut sock1, &router_response(200, pt2, &make_zpt1_ticket(2))).await;
-            // Drop socket 1 to force reconnect.
-            drop(sock1);
-
-            // Connection 2: reconnect MUST present refreshed ZPT1 ticket #2 (NOT bearer)!
-            let mut sock2 = accept_ws(&ln).await;
-            let raw2 = read_ws_bin(&mut sock2).await;
-            let (m2, p2, cap2, _) = router_request_parts(&raw2).unwrap();
-            assert_eq!(m2, METHOD_ZAP_AUTH);
-            assert!(is_session_ticket(cap2), "expected ZPT1 ticket on reconnect, got {cap2:?}");
-            assert_eq!(cap2[4], 2);
-            write_ws_bin(&mut sock2, &router_response(200, p2, &[ZAP_WIRE_V1])).await;
-        });
-
-        let client = ZapClient::spawn_with_ticket_config(
-            format!("http://{addr}"),
-            Arc::new(|| Some("iam-jwt-1".to_string())),
-            Duration::from_millis(1200),
-            Duration::from_millis(900),
-        );
-        let ep1 = client.wait_connected().await.unwrap();
-        assert_eq!(client.cached_ticket().unwrap()[4], 1);
-
-        // Wait for reconnect after proactive refresh + server socket drop.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while client.connect_epoch() <= ep1 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(client.connect_epoch() > ep1);
-        assert_eq!(client.cached_ticket().unwrap()[4], 2);
-
-        client.stop();
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn shared_zap_client_falls_back_to_bearer_when_zpt1_ticket_rejected_401() {
-        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = ln.local_addr().unwrap();
-        let (drop_tx, drop_rx) = oneshot::channel::<()>();
-
-        let server = tokio::spawn(async move {
-            // Connection 1: bearer auth -> mint ticket #1 -> wait until client observes epoch 1 -> drop socket.
-            let mut sock1 = accept_ws(&ln).await;
-            let raw1 = read_ws_bin(&mut sock1).await;
-            let (m1, p1, cap1, _) = router_request_parts(&raw1).unwrap();
-            assert_eq!(m1, METHOD_ZAP_AUTH);
-            assert_eq!(cap1, b"iam-jwt-fallback");
-            write_ws_bin(&mut sock1, &router_response(200, p1, &[ZAP_WIRE_V1])).await;
-
-            let raw_t1 = read_ws_bin(&mut sock1).await;
-            let (mt1, pt1, _, _) = router_request_parts(&raw_t1).unwrap();
-            assert_eq!(mt1, METHOD_ZAP_TICKET);
-            write_ws_bin(&mut sock1, &router_response(200, pt1, &make_zpt1_ticket(1))).await;
-            let _ = drop_rx.await;
-            drop(sock1);
-
-            // Connection 2: client presents ticket #1 -> server rejects 401 and closes socket.
-            let mut sock2 = accept_ws(&ln).await;
-            let raw2 = read_ws_bin(&mut sock2).await;
-            let (m2, p2, cap2, _) = router_request_parts(&raw2).unwrap();
-            assert_eq!(m2, METHOD_ZAP_AUTH);
-            assert!(is_session_ticket(cap2));
-            assert_eq!(cap2[4], 1);
-            write_ws_bin(&mut sock2, &router_response(401, p2, b"expired ticket")).await;
-            drop(sock2);
-
-            // Connection 3: client immediately falls back to IAM bearer and mints fresh ticket #2!
-            let mut sock3 = accept_ws(&ln).await;
-            let raw3 = read_ws_bin(&mut sock3).await;
-            let (m3, p3, cap3, _) = router_request_parts(&raw3).unwrap();
-            assert_eq!(m3, METHOD_ZAP_AUTH);
-            assert_eq!(cap3, b"iam-jwt-fallback");
-            write_ws_bin(&mut sock3, &router_response(200, p3, &[ZAP_WIRE_V1])).await;
-
-            let raw_t2 = read_ws_bin(&mut sock3).await;
-            let (mt2, pt2, _, _) = router_request_parts(&raw_t2).unwrap();
-            assert_eq!(mt2, METHOD_ZAP_TICKET);
-            write_ws_bin(&mut sock3, &router_response(200, pt2, &make_zpt1_ticket(2))).await;
-        });
-
-        let client = ZapClient::spawn(
-            format!("http://{addr}"),
-            Arc::new(|| Some("iam-jwt-fallback".to_string())),
-        );
-        let ep1 = client.wait_connected().await.unwrap();
-        assert_eq!(client.cached_ticket().unwrap()[4], 1);
-        let _ = drop_tx.send(());
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while client.connect_epoch() <= ep1 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(client.connect_epoch() > ep1);
-        assert_eq!(client.cached_ticket().unwrap()[4], 2);
-
-        client.stop();
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn shared_zap_client_call_http_uses_cached_ticket_and_retries_401_with_bearer() {
-        use crate::zap_ws::METHOD_ZAP_PING;
-
-        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = ln.local_addr().unwrap();
-        let active_tag = Arc::new(AtomicU32::new(7));
-        let active_tag_srv = Arc::clone(&active_tag);
-
-        let server = tokio::spawn(async move {
-            // Serve 4 HTTP POST /v1/zap requests:
-            // 1. Auto-mint METHOD_ZAP_TICKET (cap=bearer) -> returns ZPT1 tag=7
-            // 2. METHOD_ZAP_PING (cap=ZPT1 tag=7) -> 200
-            // 3. METHOD_ZAP_PING after key rotation (cap=ZPT1 tag=7 != 99) -> 401
-            // 4. Transparent retry METHOD_ZAP_PING (cap=bearer) -> 200
-            let mut seen_caps: Vec<(u32, bool)> = Vec::new();
-            for _ in 0..4 {
-                let (mut sock, _) = ln.accept().await.unwrap();
-                let mut hdr = Vec::new();
-                let mut b = [0u8; 1];
-                while !hdr.ends_with(b"\r\n\r\n") {
-                    sock.read_exact(&mut b).await.unwrap();
-                    hdr.push(b[0]);
-                }
-                let hdr_str = String::from_utf8_lossy(&hdr);
-                assert!(hdr_str.starts_with("POST /v1/zap "));
-                let content_len: usize = hdr_str
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
-                    })
-                    .unwrap();
-                let mut body = vec![0u8; content_len];
-                sock.read_exact(&mut body).await.unwrap();
-                let (method, promise, cap, _) = router_request_parts(&body).unwrap();
-                seen_caps.push((method, is_session_ticket(cap)));
-
-                let resp_env = if method == METHOD_ZAP_TICKET {
-                    assert_eq!(cap, b"http-bearer");
-                    router_response(200, promise, &make_zpt1_ticket(active_tag_srv.load(Ordering::SeqCst) as u8))
-                } else if is_session_ticket(cap) {
-                    if cap[4] as u32 != active_tag_srv.load(Ordering::SeqCst) {
-                        router_response(401, promise, b"stale ticket")
-                    } else {
-                        router_response(200, promise, &[ZAP_WIRE_V1, 0, 0, 0, 0, 0, 0, 0, 1])
-                    }
-                } else {
-                    assert_eq!(cap, b"http-bearer");
-                    router_response(200, promise, &[ZAP_WIRE_V1, 0, 0, 0, 0, 0, 0, 0, 2])
-                };
-
-                let http_resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {ZAP_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    resp_env.len()
-                );
-                sock.write_all(http_resp.as_bytes()).await.unwrap();
-                sock.write_all(&resp_env).await.unwrap();
-            }
-            assert_eq!(
-                seen_caps,
-                vec![
-                    (METHOD_ZAP_TICKET, false),
-                    (METHOD_ZAP_PING, true),
-                    (METHOD_ZAP_PING, true),
-                    (METHOD_ZAP_PING, false),
-                ]
-            );
-        });
-
-        // Use a stopped ZapClient (or directly constructed) so the WS loop doesn't race the HTTP mock.
-        let (out_tx, _out_rx) = mpsc::channel::<OutboundFrame>(4);
-        let client = ZapClient {
-            api_base: Mutex::new(format!("http://{addr}")),
-            token_fn: Arc::new(|| Some("http-bearer".to_string())),
-            next_promise: AtomicU32::new(1),
-            next_sub: AtomicU32::new(1),
-            connected: AtomicBool::new(false),
-            connect_epoch: AtomicU64::new(0),
-            connect_notify: Arc::new(Notify::new()),
-            stopped: AtomicBool::new(true),
-            out_tx,
-            opcode_subs: Arc::new(Mutex::new(HashMap::new())),
-            topic_subs: Arc::new(Mutex::new(HashMap::new())),
-            ticket: Mutex::new(None),
-            ticket_unsupported: AtomicBool::new(false),
-            ticket_ttl: ZAP_TICKET_DEFAULT_TTL,
-            ticket_refresh_margin: ZAP_TICKET_REFRESH_MARGIN,
-        };
-
-        let (st1, _) = client.call_http(METHOD_ZAP_PING, &[]).await.unwrap();
-        assert_eq!(st1, 200);
-        assert_eq!(client.cached_ticket().unwrap()[4], 7);
-
-        // Rotate server ticket key -> stale cached ticket returns 401 -> transparent retry with bearer -> 200!
-        active_tag.store(99, Ordering::SeqCst);
-        let (st2, _) = client.call_http(METHOD_ZAP_PING, &[]).await.unwrap();
-        assert_eq!(st2, 200);
-        assert!(client.cached_ticket().is_none());
-
-        server.await.unwrap();
-    }
-
-    #[test]
-    fn http_base_for_accepts_zap_pq_and_rejects_plain_zap() {
-        assert_eq!(
-            http_base_for("zap+pq://api.hanzo.ai/").unwrap(),
-            "https://api.hanzo.ai"
-        );
-        assert_eq!(
-            http_base_for("https://api.hanzo.ai/").unwrap(),
-            "https://api.hanzo.ai"
-        );
-        assert!(http_base_for("zap://api.hanzo.ai").is_err());
-        assert!(http_base_for("zap+pq://").is_err());
-    }
-
-    #[tokio::test]
-    async fn call_unary_prefers_live_duplex_zap_stream_over_http() {
-        use crate::zap_ws::METHOD_ZAP_PING;
-        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = ln.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = ln.accept().await.unwrap();
-            let mut req = Vec::new();
-            let mut b = [0u8; 1];
-            while !req.ends_with(b"\r\n\r\n") {
-                sock.read_exact(&mut b).await.unwrap();
-                req.push(b[0]);
-            }
-            let key = String::from_utf8_lossy(&req)
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.trim()
-                        .eq_ignore_ascii_case("sec-websocket-key")
-                        .then(|| v.trim().to_string())
-                })
-                .unwrap();
-            let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
-            ctx.update(key.as_bytes());
-            ctx.update(WS_GUID.as_bytes());
-            let accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
-            let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-
-            // Auth
-            let auth_raw = read_ws_bin(&mut sock).await;
-            let (m, p, _, _) = router_request_parts(&auth_raw).unwrap();
-            assert_eq!(m, METHOD_ZAP_AUTH);
-            write_ws_bin(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1])).await;
-
-            // Automatic ticket mint
-            let tk_raw = read_ws_bin(&mut sock).await;
-            let (tm, tp, _, _) = router_request_parts(&tk_raw).unwrap();
-            assert_eq!(tm, METHOD_ZAP_TICKET);
-            write_ws_bin(&mut sock, &router_response(501, tp, b"unsupported")).await;
-
-            // Expect unary call delivered right over the live duplex stream (zero HTTP!)
-            let call_raw = read_ws_bin(&mut sock).await;
-            let (cm, cp, _, cbody) = router_request_parts(&call_raw).unwrap();
-            assert_eq!(cm, METHOD_ZAP_PING);
-            assert_eq!(cbody, b"hi");
-            write_ws_bin(&mut sock, &router_response(200, cp, b"pong-duplex")).await;
-        });
-
-        let client = ZapClient::spawn(
-            format!("http://{addr}"),
-            Arc::new(|| Some("duplex-tok".to_string())),
-        );
-        assert!(client.wait_connected().await.is_some());
-        let (st, body) = client
-            .call_unary(METHOD_ZAP_PING, b"hi", Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert_eq!(st, 200);
-        assert_eq!(body, b"pong-duplex");
-        client.stop();
-        server.await.unwrap();
-    }
-}
+#[path = "zap_client_tests.rs"]
+mod tests;

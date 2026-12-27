@@ -147,6 +147,7 @@ fn build_named_test_worker(
         max_shared_readers_per_model: gpu_lease::DEFAULT_MAX_SHARED_READERS_PER_MODEL,
         accept_org_members: true,
         accept_others: false,
+        worker_org: None,
         trusted_submitters: vec![],
         trusted_grants: vec![],
         compat_legacy_gpu_jobs: true,

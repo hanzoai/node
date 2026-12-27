@@ -558,6 +558,7 @@ fn build_multi_gpu_test_worker(
         max_shared_readers_per_model: gpu_lease::DEFAULT_MAX_SHARED_READERS_PER_MODEL,
         accept_org_members: true,
         accept_others: true,
+        worker_org: None,
         trusted_submitters: vec![],
         trusted_grants: vec![],
         compat_legacy_gpu_jobs: true,
