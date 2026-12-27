@@ -31,8 +31,12 @@ use std::time::{Duration, Instant};
 /// ```json
 /// { "version": "0.2.5", "lux_node": "v0.2.2",
 ///   "targets":  { "darwin-arm64": { "tarball": "<sha256>", "binary": "<sha256>" } },
-///   "networks": { "devnet": { "lux_node": "v0.2.2", "pchain": "host:port" } } }
+///   "networks": { "devnet": { "lux_node": "v0.2.2", "committee": "/path/to/committee.txt" } } }
 /// ```
+///
+/// Validators launch as L1s with `--committee <file>`. `lux-node` refuses
+/// `--pchain` (`L2`), so a legacy `pchain` pin alone is never forwarded to the
+/// child: an explicit committee file must be configured instead.
 pub struct Pins(Value);
 
 impl Pins {
@@ -64,6 +68,8 @@ pub struct Steward {
     /// When set, `hanzod` itself embeds `hanzo-chain` and launches `<exe> chain ...`
     /// directly from the single unified binary instead of fetching a second binary.
     pub embedded_exe: Option<PathBuf>,
+    /// Operator-configured L1 committee file passed to the validator as `--committee <path>`.
+    pub committee: Option<PathBuf>,
     child: Mutex<Option<Child>>,
 }
 
@@ -107,6 +113,7 @@ impl Steward {
             rpc: ([127, 0, 0, 1], 9630).into(),
             mesh: ([127, 0, 0, 1], 9631).into(),
             embedded_exe: None,
+            committee: None,
             child: Mutex::new(None),
         }
     }
@@ -115,6 +122,12 @@ impl Steward {
     /// separate `hanzo-chain` binary.
     pub fn with_embedded_exe(mut self, exe: PathBuf) -> Self {
         self.embedded_exe = Some(exe);
+        self
+    }
+
+    /// Set the L1 committee file passed to the validator as `--committee <path>`.
+    pub fn with_committee(mut self, committee: PathBuf) -> Self {
+        self.committee = Some(committee);
         self
     }
 
@@ -132,11 +145,18 @@ impl Steward {
         match method {
             "GET" => Reply { status: 200, body: self.status() },
             "PUT" => {
-                let network = serde_json::from_slice::<Value>(body)
-                    .ok()
+                let parsed = serde_json::from_slice::<Value>(body).ok();
+                let network = parsed
+                    .as_ref()
                     .and_then(|v| v.get("network")?.as_str().map(str::to_owned));
+                let committee = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("committee")?.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 match network {
-                    Some(n) => self.enable(&n),
+                    Some(n) => self.enable_with_committee(&n, committee.as_deref()),
                     None => refuse(400, "body must be {\"network\": \"mainnet|testnet|devnet\"}"),
                 }
             }
@@ -191,7 +211,105 @@ impl Steward {
         u64::from_str_radix(r["result"].as_str()?.trim_start_matches("0x"), 16).ok()
     }
 
+    /// Resolve the L1 committee file source. Never returns a `--pchain` address.
+    fn resolve_committee(
+        &self,
+        network: &str,
+        net: Option<&Value>,
+        body_committee: Option<&str>,
+    ) -> Result<PathBuf, (u16, String)> {
+        let pin_path = net
+            .and_then(|n| n.get("committee"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let env_path = std::env::var("HANZO_CHAIN_COMMITTEE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let default_path = self.data.join("committee.txt");
+        let default_file = default_path.is_file().then_some(default_path);
+
+        let candidate = body_committee
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.committee.clone())
+            .or(pin_path)
+            .or(env_path)
+            .or(default_file);
+
+        let Some(path) = candidate else {
+            return Err((
+                422,
+                format!(
+                    "committee file required for {network}: lux-node does not support --pchain (L2 committee); \
+                     pass an L1 committee file via PUT body \"committee\": \"<path>\", steward committee config, \
+                     pins networks.{network}.committee, HANZO_CHAIN_COMMITTEE, or {}",
+                    self.data.join("committee.txt").display()
+                ),
+            ));
+        };
+        let meta = std::fs::metadata(&path).map_err(|e| {
+            (
+                422,
+                format!(
+                    "committee file {} is not readable ({e}); provide a valid L1 committee file for --committee <path>",
+                    path.display()
+                ),
+            )
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err((
+                422,
+                format!(
+                    "committee file {} must be a non-empty regular file for --committee <path>",
+                    path.display()
+                ),
+            ));
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) if !text.trim().is_empty() => Ok(path),
+            Ok(_) => Err((
+                422,
+                format!(
+                    "committee file {} is empty; refusing to launch validator without --committee members",
+                    path.display()
+                ),
+            )),
+            Err(e) => Err((
+                422,
+                format!(
+                    "committee file {} is not valid UTF-8 text ({e}); expected published committee lines",
+                    path.display()
+                ),
+            )),
+        }
+    }
+
+    /// Exact validator argv tail (`--committee <path>`, never `--pchain`).
+    fn build_child_args(&self, network: &str, committee: &Path) -> Vec<String> {
+        vec![
+            "--network".to_string(),
+            network.to_string(),
+            "--committee".to_string(),
+            committee.to_string_lossy().into_owned(),
+            "--data".to_string(),
+            self.data.to_string_lossy().into_owned(),
+            "--rpc".to_string(),
+            self.rpc.to_string(),
+            "--mesh".to_string(),
+            self.mesh.to_string(),
+        ]
+    }
+
     pub fn enable(&self, network: &str) -> Reply {
+        self.enable_with_committee(network, None)
+    }
+
+    pub fn enable_with_committee(&self, network: &str, body_committee: Option<&str>) -> Reply {
         if self.alive() {
             return refuse(409, "the chain is already running; disable it first");
         }
@@ -207,24 +325,26 @@ impl Steward {
         } else {
             None
         };
-        let net = match self.pins.network(network) {
-            Some(n) => n,
-            None => return refuse(422, format!("no pinned network {network}")),
-        };
-        // Two nodes on different lux-node tags are two networks.
-        let built = self.pins.0.get("lux_node").and_then(Value::as_str);
-        if built.is_none() || net.get("lux_node").and_then(Value::as_str) != built {
-            return refuse(
-                422,
-                format!(
-                    "lux-node mismatch: the pinned chain is built on {}, {network} runs {}",
-                    built.unwrap_or("nothing"),
-                    net.get("lux_node").and_then(Value::as_str).unwrap_or("nothing")
-                ),
-            );
+        let net = self.pins.network(network);
+        // Two nodes on different lux-node tags are two networks. A pinned network
+        // entry enforces its lux_node tag when present; an operator-supplied
+        // committee source also works while pins.json `networks` is still `{}`.
+        if let Some(net) = net {
+            let built = self.pins.0.get("lux_node").and_then(Value::as_str);
+            if built.is_none() || net.get("lux_node").and_then(Value::as_str) != built {
+                return refuse(
+                    422,
+                    format!(
+                        "lux-node mismatch: the pinned chain is built on {}, {network} runs {}",
+                        built.unwrap_or("nothing"),
+                        net.get("lux_node").and_then(Value::as_str).unwrap_or("nothing")
+                    ),
+                );
+            }
         }
-        let Some(pchain) = net.get("pchain").and_then(Value::as_str) else {
-            return refuse(422, format!("no committee source pinned for {network}"));
+        let committee = match self.resolve_committee(network, net, body_committee) {
+            Ok(p) => p,
+            Err((status, why)) => return refuse(status, why),
         };
         if let Some((version, tarball, binary)) = external_pin {
             if let Err(e) = self.fetch(version, tarball, binary) {
@@ -247,10 +367,7 @@ impl Steward {
             }
             Command::new(self.binary())
         };
-        cmd.args(["--network", network, "--pchain", pchain])
-            .arg("--data")
-            .arg(&self.data)
-            .args(["--rpc", &self.rpc.to_string(), "--mesh", &self.mesh.to_string()])
+        cmd.args(self.build_child_args(network, &committee))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -388,5 +505,113 @@ impl Drop for Steward {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn committee_file(dir: &Path, body: &str) -> PathBuf {
+        let p = dir.join("committee.txt");
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    fn steward_with_pins(dir: &Path, pins_json: &str) -> Steward {
+        let mut s = Steward::new(
+            dir.join("hanzod"),
+            dir.join("bin"),
+            "http://127.0.0.1:1".into(),
+            Pins::parse(pins_json).unwrap(),
+        );
+        s.embedded_exe = Some(dir.join("fake-hanzod"));
+        s
+    }
+
+    #[test]
+    fn args_use_committee_and_never_pchain() {
+        let d = tempfile::tempdir().unwrap();
+        let cpath = committee_file(d.path(), "line-a\nline-b\n");
+        let s = steward_with_pins(
+            d.path(),
+            r#"{"version":"0.2.5","lux_node":"v0.2.2","targets":{},
+                "networks":{"devnet":{"lux_node":"v0.2.2","pchain":"127.0.0.1:9651"}}}"#,
+        )
+        .with_committee(cpath.clone());
+
+        let resolved = s.resolve_committee("devnet", s.pins.network("devnet"), None).unwrap();
+        assert_eq!(resolved, cpath);
+        let args = s.build_child_args("devnet", &resolved);
+        let win: Vec<_> = args.windows(2).map(|w| (w[0].as_str(), w[1].as_str())).collect();
+        assert!(win.contains(&("--committee", cpath.to_str().unwrap())), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--pchain"), "never pass --pchain: {args:?}");
+
+        // Legacy pchain pin alone must never be converted into --pchain or --committee.
+        let legacy = steward_with_pins(
+            d.path(),
+            r#"{"version":"0.2.5","lux_node":"v0.2.2","targets":{},
+                "networks":{"devnet":{"lux_node":"v0.2.2","pchain":"127.0.0.1:9651"}}}"#,
+        );
+        let err = legacy.resolve_committee("devnet", legacy.pins.network("devnet"), None).unwrap_err();
+        assert_eq!(err.0, 422);
+        assert!(err.1.contains("committee file required"), "{err:?}");
+        assert!(err.1.contains("--pchain"), "{err:?}");
+        let r = legacy.handle("PUT", br#"{"network":"devnet"}"#);
+        assert_eq!(r.status, 422);
+        assert!(r.body["error"].as_str().unwrap().contains("committee file required"));
+    }
+
+    #[test]
+    fn pin_committee_path_and_unpinned_networks_with_operator_committee_work() {
+        let d = tempfile::tempdir().unwrap();
+        let cpath = committee_file(d.path(), "member-line\n");
+        let pins_str = format!(
+            r#"{{"version":"0.2.5","lux_node":"v0.2.2","targets":{{}},
+                "networks":{{"devnet":{{"lux_node":"v0.2.2","committee":"{}"}}}}}}"#,
+            cpath.display()
+        );
+        let s = steward_with_pins(d.path(), &pins_str);
+        let resolved = s.resolve_committee("devnet", s.pins.network("devnet"), None).unwrap();
+        assert_eq!(resolved, cpath);
+
+        // pins.json networks: {} (current daemon/pins.json) with operator committee source resolves.
+        let empty_nets = steward_with_pins(
+            d.path(),
+            r#"{"version":"0.2.5","lux_node":"v0.2.2","targets":{},"networks":{}}"#,
+        )
+        .with_committee(cpath.clone());
+        assert!(empty_nets.resolve_committee("devnet", None, None).is_ok());
+
+        // Unconfigured networks: {} refuses cleanly at committee step (or pinned digest when external).
+        let bare = steward_with_pins(
+            d.path(),
+            r#"{"version":"0.2.5","lux_node":"v0.2.2","targets":{},"networks":{}}"#,
+        );
+        let err = bare.resolve_committee("devnet", None, None).unwrap_err();
+        assert_eq!(err.0, 422);
+        assert!(err.1.contains("committee file required"));
+    }
+
+    #[test]
+    fn configured_missing_or_empty_committee_file_fails_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("missing-committee.txt");
+        let s = steward_with_pins(
+            d.path(),
+            r#"{"version":"0.2.5","lux_node":"v0.2.2","targets":{},"networks":{}}"#,
+        )
+        .with_committee(missing);
+        assert!(s.resolve_committee("devnet", None, None).is_err());
+
+        let empty = committee_file(d.path(), "   \n");
+        let s2 = steward_with_pins(
+            d.path(),
+            r#"{"version":"0.2.5","lux_node":"v0.2.2","targets":{},"networks":{}}"#,
+        )
+        .with_committee(empty);
+        let err = s2.resolve_committee("devnet", None, None).unwrap_err();
+        assert_eq!(err.0, 422);
+        assert!(err.1.contains("committee file"));
     }
 }

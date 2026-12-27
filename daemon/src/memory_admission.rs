@@ -415,23 +415,131 @@ fn live_pid_rss_bytes(pid: u32) -> usize {
     }
 }
 
-/// Charge the outstanding bytes once per process. A worker's own RSS
-/// cannot satisfy reservations for the jobs it will spawn.
-fn outstanding_bytes(leases: &[MemoryLeaseRecord], mut rss: impl FnMut(u32) -> usize) -> usize {
+/// Whether a zero-weight lease is a system VM reservation (`job:system-vm:*` or `system-vm:*`).
+fn is_system_vm_lease(lease: &MemoryLeaseRecord) -> bool {
+    let m = lease.model_id.trim();
+    m.starts_with("job:system-vm:") || m.starts_with("system-vm:") || m == "system-vm"
+}
+
+/// Live descendant PIDs of `supervisor_pid` whose process image is a VM binary
+/// (`hanzo-vm`). On Linux this walks `/proc` once (`ppid` + `comm` from `stat`),
+/// so a system VM supervised by `hanzod` is credited for the VM's RSS and not
+/// for unrelated sibling processes (`hanzo-engine`, other jobs).
+fn live_vm_descendant_pids(supervisor_pid: u32) -> Vec<u32> {
+    if supervisor_pid == 0 {
+        return Vec::new();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::{BTreeMap, VecDeque};
+        let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut comms: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        let Ok(rd) = fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        for entry in rd.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                continue;
+            };
+            let comm = stat
+                .find('(')
+                .map(|lp| stat[lp + 1..rparen].to_string())
+                .unwrap_or_default();
+            let mut fields = stat[rparen + 1..].split_whitespace();
+            let _state = fields.next();
+            let Some(ppid) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+                continue;
+            };
+            children.entry(ppid).or_default().push(pid);
+            comms.insert(pid, comm);
+        }
+        let mut out = Vec::new();
+        let mut queue = VecDeque::from([supervisor_pid]);
+        let mut seen = std::collections::BTreeSet::from([supervisor_pid]);
+        while let Some(cur) = queue.pop_front() {
+            if let Some(kids) = children.get(&cur) {
+                for &kid in kids {
+                    if !seen.insert(kid) {
+                        continue;
+                    }
+                    let is_vm = comms
+                        .get(&kid)
+                        .map_or(false, |c| c.contains("hanzo-vm"))
+                        || fs::read_to_string(format!("/proc/{kid}/cmdline"))
+                            .map(|c| c.contains("hanzo-vm"))
+                            .unwrap_or(false);
+                    if is_vm {
+                        out.push(kid);
+                    }
+                    queue.push_back(kid);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = supervisor_pid;
+        Vec::new()
+    }
+}
+
+fn outstanding_bytes_with(
+    leases: &[MemoryLeaseRecord],
+    mut rss: impl FnMut(u32) -> usize,
+    vm_descendants: impl Fn(u32) -> Vec<u32>,
+) -> usize {
     let mut engines = std::collections::BTreeMap::<u32, usize>::new();
     let mut outstanding = 0usize;
     for lease in leases {
-        if lease.weights_bytes == 0 || lease.pid == 0 {
+        if lease.weights_bytes > 0 {
+            if lease.pid != 0 {
+                let bytes = engines.entry(lease.pid).or_default();
+                *bytes = bytes.saturating_add(lease.total_bytes);
+            } else {
+                outstanding = outstanding.saturating_add(lease.total_bytes);
+            }
+        } else if lease.pid == 0 {
+            // No pid yet: nothing is materialized in RAM, so reserve the full amount.
             outstanding = outstanding.saturating_add(lease.total_bytes);
+        } else if is_system_vm_lease(lease) {
+            // `MemAvailable` already excludes RSS that is resident. Credit RSS of
+            // the lease process plus its VM child processes (when `lease.pid` is
+            // the `hanzod` supervisor) and only reserve the unmaterialized
+            // remainder, capped at `total_bytes` and never negative.
+            let mut materialized = rss(lease.pid);
+            for child in vm_descendants(lease.pid) {
+                materialized = materialized.saturating_add(rss(child));
+            }
+            let materialized = materialized.min(lease.total_bytes);
+            outstanding = outstanding.saturating_add(lease.total_bytes - materialized);
         } else {
-            let bytes = engines.entry(lease.pid).or_default();
-            *bytes = bytes.saturating_add(lease.total_bytes);
+            // General non-weight job reservations keep their full reservation:
+            // their materialized RSS belongs to job children, not the supervisor.
+            outstanding = outstanding.saturating_add(lease.total_bytes);
         }
     }
     for (pid, bytes) in engines {
         outstanding = outstanding.saturating_add(bytes.saturating_sub(rss(pid)));
     }
     outstanding
+}
+
+/// Charge the outstanding bytes once per process. A worker's own RSS
+/// cannot satisfy reservations for the jobs it will spawn.
+fn outstanding_bytes(leases: &[MemoryLeaseRecord], rss: impl FnMut(u32) -> usize) -> usize {
+    outstanding_bytes_with(leases, rss, live_vm_descendant_pids)
 }
 
 struct FlockGuard {
@@ -494,7 +602,16 @@ pub fn gtt_used_bytes() -> usize {
 /// figure, less what admitted leases have yet to touch, and never more than what
 /// the GPU's pinned GTT pages leave of the total. Swap is not capacity.
 pub fn effective_available(phys: PhysicalMemory, leases: &[MemoryLeaseRecord]) -> usize {
-    let unmaterialized = outstanding_bytes(leases, live_pid_rss_bytes);
+    effective_available_with(phys, leases, live_pid_rss_bytes, live_vm_descendant_pids)
+}
+
+fn effective_available_with(
+    phys: PhysicalMemory,
+    leases: &[MemoryLeaseRecord],
+    rss: impl FnMut(u32) -> usize,
+    vm_descendants: impl Fn(u32) -> Vec<u32>,
+) -> usize {
+    let unmaterialized = outstanding_bytes_with(leases, rss, vm_descendants);
     phys.available_bytes
         .saturating_sub(unmaterialized)
         .min(phys.total_bytes.saturating_sub(gtt_used_bytes()))

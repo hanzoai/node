@@ -14,7 +14,7 @@
 //!   and `poaireceipt.Verify` byte-for-byte with empty FIPS 204 context (`&[]`).
 
 use super::policy::{hex_decode, hex_lower, NodeKeypair};
-use super::protocol::{TaskExecutionOutput, TaskLease};
+use super::protocol::{is_valid_sha256_digest, TaskExecutionOutput, TaskLease};
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::Engine as _;
 use ml_dsa::{
@@ -396,23 +396,77 @@ impl PoAIComputeReceipt {
     }
 }
 
-/// Builds a canonical signed `PoAIComputeReceipt` (`version = 1`, `sig_alg = "ml-dsa-65"`)
-/// matching `cloud/apps/o11y/poai_ingest.go` for a completed typed task.
+/// Refuses to sign a payable PoAI compute receipt from the typed metadata stub
+/// (`TaskExecutionOutput`).
+///
+/// `TaskExecutionOutput` carries no measured model weights hash, no token
+/// counts, and no compute duration; the previous implementation fabricated
+/// `sha256("model:{model}:{payload_hash}")`, `input_tokens: 1`, `compute_ms: 1`,
+/// and signed it with ML-DSA-65. That stub is simulated work and is NEVER
+/// signed or submitted as real compute. `network_worker/mod.rs` propagates this
+/// `Err` via `?` before `sign_community_receipt` or `submit_receipt` runs.
 pub fn build_signed_poai_receipt_for_task(
+    _keypair: &NodeKeypair,
+    _network: &str,
+    _lease: &TaskLease,
+    _output: &TaskExecutionOutput,
+    _issued_at_unix: i64,
+) -> Result<PoAIComputeReceipt, String> {
+    Err(
+        "refusing to sign payable PoAI receipt from simulated task stub: no measured compute telemetry (model weights digest, input/output tokens, compute_ms); real engine-measured telemetry is required"
+            .to_string(),
+    )
+}
+
+/// Engine-measured telemetry required for a real payable PoAI compute receipt.
+/// Every field comes from measured execution, never from a label hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeasuredComputeTelemetry {
+    /// SHA-256 (64 hex chars) of the loaded model weights.
+    pub model_weights_sha256: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub compute_ms: u64,
+    pub epoch: u32,
+    /// Measured output digest formatted as `sha256:<64 hex>`.
+    pub output_digest: String,
+}
+
+/// Builds and signs a `PoAIComputeReceipt` from real, measured compute telemetry.
+/// Refuses fabricated/label-only telemetry, zero-duration or zero-token runs, and
+/// unmeasured output digests. Self-verifies the ML-DSA-65 receipt before return.
+#[allow(clippy::too_many_arguments)]
+pub fn build_signed_poai_receipt_from_telemetry(
     keypair: &NodeKeypair,
     network: &str,
     lease: &TaskLease,
-    output: &TaskExecutionOutput,
+    telemetry: &MeasuredComputeTelemetry,
     issued_at_unix: i64,
 ) -> Result<PoAIComputeReceipt, String> {
+    let model_hash = normalize_hash32(&telemetry.model_weights_sha256)
+        .map_err(|e| format!("model_weights_sha256 must be a 32-byte measured digest: {e}"))?;
+    if telemetry.compute_ms == 0
+        || (telemetry.input_tokens == 0 && telemetry.output_tokens == 0)
+    {
+        return Err(
+            "fabricated telemetry refused: compute_ms and tokens must be positive measured values"
+                .to_string(),
+        );
+    }
+    if !is_valid_sha256_digest(telemetry.output_digest.trim()) {
+        return Err(format!(
+            "unmeasured output_digest {:?} refused: expected sha256:<64 hex>",
+            telemetry.output_digest
+        ));
+    }
+    if issued_at_unix <= 0 {
+        return Err("issued_at_unix must be a positive measured timestamp".to_string());
+    }
     let model = if lease.model_id.trim().is_empty() {
-        "hanzo-community-typed".to_string()
+        return Err("lease.model_id is required for a measured model receipt".to_string());
     } else {
         lease.model_id.trim().to_string()
     };
-    let model_hash = hex_lower(&Sha256::digest(
-        format!("model:{model}:{}", lease.payload_hash.trim()).as_bytes(),
-    ));
     let mut rcpt = PoAIComputeReceipt {
         version: POAI_RECEIPT_VERSION,
         sig_alg: POAI_SIG_ALG_MLDSA65.to_string(),
@@ -427,15 +481,89 @@ pub fn build_signed_poai_receipt_for_task(
         workload_id: lease.task_id.clone(),
         model,
         model_hash,
-        input_tokens: 1,
-        output_tokens: u64::from(output.verifier_passed),
-        compute_ms: 1,
-        epoch: 0,
+        input_tokens: telemetry.input_tokens,
+        output_tokens: telemetry.output_tokens,
+        compute_ms: telemetry.compute_ms,
+        epoch: telemetry.epoch,
         issued_at_unix,
         nonce: lease.nonce.clone(),
         payload_sha256: String::new(),
         signature_b64: String::new(),
     };
     rcpt.sign(keypair)?;
+    rcpt.verify(Some(&rcpt.network), 0, 0, None, None)?;
     Ok(rcpt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network_worker::protocol::UNEXECUTED_OUTPUT_PREFIX;
+
+    fn lease(kp: &NodeKeypair) -> TaskLease {
+        serde_json::from_value(serde_json::json!({
+            "lease_id": "clse_poai_1",
+            "task_id": "task_poai_1",
+            "task_kind": "inference_shard",
+            "device_id": kp.node_id(),
+            "epoch_date": "2026-12-27",
+            "model_id": "zen-4b",
+            "payload_hash": "cafebabe",
+            "nonce": "nonce-poai-1"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn stub_task_output_never_yields_signed_receipt() {
+        let kp = NodeKeypair::from_seed(&[11u8; 32]).unwrap();
+        let l = lease(&kp);
+        let stub_out = TaskExecutionOutput {
+            output_digest: format!("{UNEXECUTED_OUTPUT_PREFIX}{}", "12".repeat(32)),
+            verifier_passed: false,
+            verifier_pass_rate: 0.0,
+            frobenius_norm: 0.0,
+            cosine_similarity: 0.0,
+        };
+        assert!(build_signed_poai_receipt_for_task(&kp, "mainnet", &l, &stub_out, 1_797_500_000).is_err());
+    }
+
+    #[test]
+    fn measured_telemetry_signs_valid_receipt_and_fabricated_rejected() {
+        let kp = NodeKeypair::from_seed(&[12u8; 32]).unwrap();
+        let l = lease(&kp);
+        let good = MeasuredComputeTelemetry {
+            model_weights_sha256: "ab".repeat(32),
+            input_tokens: 128,
+            output_tokens: 256,
+            compute_ms: 420,
+            epoch: 7,
+            output_digest: format!("sha256:{}", "cd".repeat(32)),
+        };
+        let r = build_signed_poai_receipt_from_telemetry(&kp, "mainnet", &l, &good, 1_797_500_000)
+            .expect("measured telemetry signs");
+        assert_eq!(r.input_tokens, 128);
+        assert_eq!(r.output_tokens, 256);
+        assert_eq!(r.compute_ms, 420);
+        assert_eq!(r.epoch, 7);
+        assert_eq!(r.model_hash, "ab".repeat(32));
+        r.verify(Some("mainnet"), 0, 0, None, None).unwrap();
+
+        // Label hash (sha256("model:...")) is 64 hex too — measured builder
+        // requires explicit weights digest input, and rejects non-hex labels,
+        // zero compute_ms, zero tokens, and unexecuted output digests.
+        let mut bad = good.clone();
+        bad.model_weights_sha256 = "not-a-digest".into();
+        assert!(build_signed_poai_receipt_from_telemetry(&kp, "mainnet", &l, &bad, 1_797_500_000).is_err());
+        bad = good.clone();
+        bad.compute_ms = 0;
+        assert!(build_signed_poai_receipt_from_telemetry(&kp, "mainnet", &l, &bad, 1_797_500_000).is_err());
+        bad = good.clone();
+        bad.input_tokens = 0;
+        bad.output_tokens = 0;
+        assert!(build_signed_poai_receipt_from_telemetry(&kp, "mainnet", &l, &bad, 1_797_500_000).is_err());
+        bad = good.clone();
+        bad.output_digest = "unexecuted:deadbeef".into();
+        assert!(build_signed_poai_receipt_from_telemetry(&kp, "mainnet", &l, &bad, 1_797_500_000).is_err());
+    }
 }

@@ -107,13 +107,34 @@ impl ChainConfig {
 /// Resolve `--brands` and `--networks` into a deterministic sorted list of
 /// [`ChainConfig`] slots.
 pub fn resolve_slots(brands: &[String], networks: &[String]) -> Result<Vec<ChainConfig>, String> {
+    resolve_slots_for_spec(&spec::HANZO, brands, networks)
+}
+
+/// Resolve `--brands` and `--networks` for a node started with `default_spec`.
+///
+/// A brand matching `default_spec.name()` uses the caller's passed [`Spec`]
+/// (its `Network` genesis bytes) rather than re-looking up global `spec::brand`,
+/// so a caller-supplied spec never splits block-0 genesis from slot genesis.
+pub fn resolve_slots_for_spec(
+    default_spec: &Spec,
+    brands: &[String],
+    networks: &[String],
+) -> Result<Vec<ChainConfig>, String> {
     let brand_names: Vec<&str> = if brands.is_empty() {
-        DEFAULT_BRANDS.to_vec()
+        if DEFAULT_BRANDS.contains(&default_spec.name()) {
+            DEFAULT_BRANDS.to_vec()
+        } else {
+            vec![default_spec.name()]
+        }
     } else {
         brands.iter().map(String::as_str).collect()
     };
     let net_names: Vec<&str> = if networks.is_empty() {
-        DEFAULT_NETWORKS.to_vec()
+        if !DEFAULT_BRANDS.contains(&default_spec.name()) {
+            default_spec.networks().iter().map(|n| n.name).collect()
+        } else {
+            DEFAULT_NETWORKS.to_vec()
+        }
     } else {
         networks.iter().map(String::as_str).collect()
     };
@@ -124,10 +145,14 @@ pub fn resolve_slots(brands: &[String], networks: &[String]) -> Result<Vec<Chain
         if !seen_brands.insert(name) {
             return Err(format!("--brands lists {name:?} twice"));
         }
-        let s = spec::brand(name).ok_or_else(|| {
-            let known = spec::BRANDS.iter().map(|b| b.name()).collect::<Vec<_>>().join(" | ");
-            format!("{name} is not a known brand; try {known}")
-        })?;
+        let s: &Spec = if name == default_spec.name() {
+            default_spec
+        } else {
+            spec::brand(name).ok_or_else(|| {
+                let known = spec::BRANDS.iter().map(|b| b.name()).collect::<Vec<_>>().join(" | ");
+                format!("{name} is not a known brand; try {known}")
+            })?
+        };
         s.check()?;
         specs.push(s);
     }
@@ -318,7 +343,7 @@ pub fn prepare_slot_genesis(
 /// chain using the single shared validator keypair in `--data`.
 pub fn publish(spec: &Spec, flags: &Flags) -> Result<String, String> {
     reject_single_chain_flags(flags)?;
-    let slots = resolve_slots(&flags.brands, &flags.networks)?;
+    let slots = resolve_slots_for_spec(spec, &flags.brands, &flags.networks)?;
     let upgrades = load_upgrades(flags, &slots)?;
     let data = data_dir(spec, flags)?;
     publish_slots_with_upgrades(&data, &slots, &upgrades)
@@ -327,7 +352,7 @@ pub fn publish(spec: &Spec, flags: &Flags) -> Result<String, String> {
 /// Print one 5-column BLS+ML-DSA-65 upgrade committee entry per enabled chain.
 pub fn publish_upgrade(spec: &Spec, flags: &Flags) -> Result<String, String> {
     reject_single_chain_flags(flags)?;
-    let slots = resolve_slots(&flags.brands, &flags.networks)?;
+    let slots = resolve_slots_for_spec(spec, &flags.brands, &flags.networks)?;
     let upgrades = load_upgrades(flags, &slots)?;
     let data = data_dir(spec, flags)?;
     publish_upgrade_slots_with_upgrades(&data, &slots, &upgrades)
@@ -691,7 +716,7 @@ impl MultiNode {
     pub fn start(spec: &Spec, flags: Flags) -> Result<MultiNode, String> {
         spec.check()?;
         reject_single_chain_flags(&flags)?;
-        let slots = resolve_slots(&flags.brands, &flags.networks)?;
+        let slots = resolve_slots_for_spec(spec, &flags.brands, &flags.networks)?;
         let upgrades = load_upgrades(&flags, &slots)?;
         let data = data_dir(spec, &flags)?;
         let rpc_at = flags.rpc.unwrap_or_else(|| RPC.parse().expect("literal address"));
@@ -1569,6 +1594,42 @@ mod tests {
                     Some(0),
                     "hanzo/mainnet must enforce pqOnlyTimestamp from genesis"
                 );
+                continue;
+            }
+            if slot.brand == "hanzo" {
+                // hanzo/testnet and hanzo/devnet carry the same block-0 PoAI +
+                // anchoring genesis as single-chain hanzo_chain::HANZO; strict-PQ
+                // upgrades stay at PQ_UPGRADE_TIMESTAMP and do not alter block 0.
+                assert_eq!(prepared.hash(), raw_hash);
+                assert!(prepared.poai.is_some(), "{}: PoAI config present", slot.key());
+                assert!(
+                    prepared
+                        .activations
+                        .iter()
+                        .any(|a| a.address == lux_evm::poai::ADDRESS && a.at == 0),
+                    "{}: aiMiningConfig active at genesis",
+                    slot.key()
+                );
+                for (_, hex) in crate::precompile::STRICT_PQ {
+                    let addr: alloy_primitives::Address = hex.parse().unwrap();
+                    assert!(
+                        prepared
+                            .activations
+                            .iter()
+                            .any(|a| a.address == addr && a.at == crate::genesis::PQ_UPGRADE_TIMESTAMP),
+                        "{}: strict-PQ precompile {hex} scheduled at {}",
+                        slot.key(),
+                        crate::genesis::PQ_UPGRADE_TIMESTAMP
+                    );
+                }
+                if slot.network == "devnet" {
+                    assert_eq!(
+                        prepared.chain.pq_only_timestamp,
+                        Some(crate::genesis::PQ_UPGRADE_TIMESTAMP)
+                    );
+                } else {
+                    assert_eq!(prepared.chain.pq_only_timestamp, None);
+                }
                 continue;
             }
             assert_eq!(
