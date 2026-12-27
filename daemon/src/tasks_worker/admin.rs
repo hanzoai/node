@@ -77,6 +77,8 @@ impl TasksWorker {
             "metrics": metrics,
         });
         out["zap_pq_endpoint"] = json!(cfg.zap_pq_endpoint);
+        out["p1_reserve_gb"] = json!(cfg.p1_reserve_gb);
+        out["stream_error"] = json!(st.stream_error);
         out["pq_zap_enforced"] = json!(cfg.zap_pq_configured());
         out["nic_link_gbps"] = json!(crate::disagg_router::detect_host_nic_link_gbps());
         out["disagg_routing"] = crate::disagg_router::disagg_routing_summary();

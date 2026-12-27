@@ -290,6 +290,9 @@ pub(super) struct WorkerLiveState {
     pub last_heartbeat: Option<String>,
     pub idle_queue: Option<(String, Instant)>,
     pub last_error: Option<String>,
+    /// Why Cloud's wake-up stream could not be opened the last time; gone once it opens.
+    /// Work is still found by asking, only later.
+    pub stream_error: Option<String>,
 }
 
 pub(super) fn load_worker_config(hw: &HardwareInventory) -> WorkerConfig {
@@ -511,26 +514,30 @@ pub(super) fn persist_worker_config_at(
     path: &std::path::Path,
     cfg: &WorkerConfig,
 ) -> std::io::Result<()> {
-    crate::engine::persist_at(
-        path,
-        "tasks_worker",
-        &[
-            ("enabled", json!(cfg.enabled)),
-            ("cloud_api", json!(cfg.cloud_api)),
-            ("zap_pq_endpoint", json!(cfg.zap_pq_endpoint)),
-            ("worker_id", json!(cfg.worker_id)),
-            ("when_idle_only", json!(cfg.when_idle_only)),
-            ("targeted_only", json!(cfg.targeted_only)),
-            ("accept_org_members", json!(cfg.accept_org_members)),
-            ("accept_others", json!(cfg.accept_others)),
-            ("trusted_submitters", json!(cfg.trusted_submitters)),
-            ("trusted_grants", json!(cfg.trusted_grants)),
-            ("max_gpu_util_pct", json!(cfg.max_gpu_util_pct)),
-            (
-                "max_shared_readers_per_model",
-                json!(cfg.max_shared_readers_per_model),
-            ),
-            ("compat_legacy_gpu_jobs", json!(cfg.compat_legacy_gpu_jobs)),
-        ],
-    )
+    let mut fields = vec![
+        ("enabled", json!(cfg.enabled)),
+        ("cloud_api", json!(cfg.cloud_api)),
+        ("zap_pq_endpoint", json!(cfg.zap_pq_endpoint)),
+        ("worker_id", json!(cfg.worker_id)),
+        ("when_idle_only", json!(cfg.when_idle_only)),
+        ("targeted_only", json!(cfg.targeted_only)),
+        ("accept_org_members", json!(cfg.accept_org_members)),
+        ("accept_others", json!(cfg.accept_others)),
+        ("trusted_submitters", json!(cfg.trusted_submitters)),
+        ("trusted_grants", json!(cfg.trusted_grants)),
+        ("max_gpu_util_pct", json!(cfg.max_gpu_util_pct)),
+        ("max_job_memory_gb", json!(cfg.max_job_memory_gb)),
+        ("min_free_disk_gb", json!(cfg.min_free_disk_gb)),
+        ("p1_reserve_gb", json!(cfg.p1_reserve_gb)),
+        (
+            "max_shared_readers_per_model",
+            json!(cfg.max_shared_readers_per_model),
+        ),
+        ("compat_legacy_gpu_jobs", json!(cfg.compat_legacy_gpu_jobs)),
+    ];
+    // A queue-only worker fills in a floor of its own, which nobody set.
+    if !cfg.queue_only {
+        fields.push(("min_free_memory_gb", json!(cfg.min_free_memory_gb)));
+    }
+    crate::engine::persist_at(path, "tasks_worker", &fields)
 }
