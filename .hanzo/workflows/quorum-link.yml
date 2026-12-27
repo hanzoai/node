@@ -1,15 +1,10 @@
-name: Quorum link
-# Tests for the link between the members of the HA quorum, on this branch only.
-# They run real hanzod processes and the etcd client K3s uses. Nothing here
-# releases, publishes, signs or deploys, and nothing needs a secret.
-#
-#   answer: a write whose answers were lost. These tests have to fail with
-#           hanzod as it is at BASE and to pass with this branch.
-#   store:  hanzod as it is at BASE, with clients that use only the store of
-#           their own node, and with a hanzod that hangs.
+name: Next hanzod
+# The candidate for the next hanzod against the revision before it: every Rust test
+# of the daemon, and the quorum with real processes and the etcd client K3s uses.
+# Nothing here releases, publishes, signs or deploys, and nothing needs a secret.
 on:
   push:
-    branches: [feat/sealed-quorum-link]
+    branches: [test/hanzod-20261227b]
   workflow_dispatch:
 
 # One run at a time; a later push waits.
@@ -25,51 +20,37 @@ env:
 
 jobs:
   quorum:
-    name: quorum, unchanged and fixed
+    name: candidate and the revision before it
     runs-on: [linux-arm64]
-    if: github.ref == 'refs/heads/feat/sealed-quorum-link'
+    if: github.ref == 'refs/heads/test/hanzod-20261227b'
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 200 }
       - name: Room for the build
         run: bash .hanzo/scripts/quorum.sh room
-      - name: The unchanged revision, and the same with only the new tests
+      - name: The revision to compare with
         run: |
-          at="${RUNNER_TEMP:-/tmp}"
           git worktree prune
-          git worktree add --detach "$at/base" "$BASE"
-          git worktree add --detach "$at/red" "$BASE"
-          git -C "$at/red" checkout "$(git rev-parse HEAD)" -- daemon/src/ha/cluster
-          git -C "$at/red" status --short
+          git worktree add --detach "${RUNNER_TEMP:-/tmp}/base" "$BASE"
       - name: Fetch once, below 25 MB/s
         run: bash .hanzo/scripts/quorum.sh fetch "${RUNNER_TEMP:-/tmp}/base" .
       - name: The check checks
         run: bash .hanzo/scripts/quorum.sh test none '^TestVerify$' 5m
-      - name: Build the unchanged hanzod, offline, four jobs
-        run: bash .hanzo/scripts/quorum.sh build "${RUNNER_TEMP:-/tmp}/base" base
-      - name: answer, unchanged hanzod has to fail
-        timeout-minutes: 10
-        run: bash .hanzo/scripts/quorum.sh fails 'REFUSED WRITE APPLIED' test base '^TestLostAnswer$' 9m
-      - name: answer, the unit tests have to fail without the fix
-        run: |
-          red="${RUNNER_TEMP:-/tmp}/red"
-          quorum=.hanzo/scripts/quorum.sh
-          bash $quorum fails 'first answer lost: true' units "$red" no_later_answer_undoes
-          bash $quorum fails 'and its client was told' units "$red" a_write_that_was_applied_is_not_reported_as_refused
-          bash $quorum fails 'applied a second time, over a newer value' units "$red" a_write_without_a_condition_is_not_sent_again
-      - name: answer, the unit tests pass with the fix
-        run: bash .hanzo/scripts/quorum.sh units . ha::cluster::tests::lost_answer
-      - name: Build this branch
+      - name: Build the candidate, offline, four jobs
         run: bash .hanzo/scripts/quorum.sh build . head
-      - name: answer, this branch passes, and so does the sleeping writer
+      - name: The candidate keeps its answers, with a sleeping writer as well
         timeout-minutes: 25
         run: bash .hanzo/scripts/quorum.sh test head '^(TestLostAnswer|TestWriterSleeps.*)$' 24m
-      - name: store, unchanged hanzod
+      - name: All tests of the candidate
         if: ${{ !cancelled() }}
-        timeout-minutes: 20
-        run: bash .hanzo/scripts/quorum.sh test base '^(TestOwnStoreOnly|TestHangingStore)$' 18m
-      - name: All other tests of the quorum, with the fix
+        timeout-minutes: 60
+        run: bash .hanzo/scripts/quorum.sh suite . head
+      - name: All tests of the revision before it
         if: ${{ !cancelled() }}
-        timeout-minutes: 45
-        run: bash .hanzo/scripts/quorum.sh units . 'ha::'
+        timeout-minutes: 60
+        run: bash .hanzo/scripts/quorum.sh suite "${RUNNER_TEMP:-/tmp}/base" base
+      - name: Nothing fails that did not fail before
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: bash .hanzo/scripts/quorum.sh compare . head base

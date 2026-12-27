@@ -8,6 +8,8 @@
 #   quorum.sh build <checkout> <name>
 #   quorum.sh test <name> <pattern> <limit>
 #   quorum.sh units <checkout> <pattern>      Rust tests of the daemon
+#   quorum.sh suite <checkout> <name>         all Rust tests of the daemon
+#   quorum.sh compare <checkout> <name> <old> what fails in one and not in the other
 #   quorum.sh fails <text> <step>...          a step that has to fail, saying this
 set -euo pipefail
 
@@ -114,6 +116,38 @@ units() {
   nice -n 19 cargo test --release --locked --offline --manifest-path "$checkout/Cargo.toml" -p hanzod --lib "$pattern"
 }
 
+# Every Rust test of the daemon, one line per failure in <name>.failed. A failure ends
+# nothing here: compare says which of them are new.
+suite() {
+  local checkout=$1 name=$2 log=$work/$2.suite
+  profile
+  turn "$checkout"
+  nice -n 19 cargo test --release --locked --offline --no-fail-fast --manifest-path "$checkout/Cargo.toml" -p hanzod 2>&1 | tee "$log" | grep -E '^(error|test result|     Running)' || true
+  grep -q '^test result' "$log" || { tail -40 "$log"; echo "::error::$name: no test ran"; exit 1; }
+  sed -nE 's/^test (.*) \.\.\. FAILED$/\1/p' "$log" | sort -u > "$work/$name.failed"
+  echo "$name: $(wc -l < "$work/$name.failed") tests failed"
+}
+
+# What fails in <new> and not in <old> runs ten more times on its own in <new>.
+compare() {
+  local checkout=$1 new=$2 old=$3 name bad=0 i passed
+  echo "== fail in both"; comm -12 "$work/$new.failed" "$work/$old.failed"
+  echo "== only in $old"; comm -13 "$work/$new.failed" "$work/$old.failed"
+  echo "== only in $new"; comm -23 "$work/$new.failed" "$work/$old.failed" | tee "$work/news"
+  profile
+  turn "$checkout"
+  while read -r name; do
+    grep -A25 -F -- "---- $name stdout" "$work/$new.suite" | head -30
+    passed=0
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      nice -n 19 cargo test --release --locked --offline --manifest-path "$checkout/Cargo.toml" -p hanzod --lib --bins -- --exact "$name" < /dev/null > "$work/again" 2>&1 && passed=$((passed + 1))
+    done
+    echo "RESULT $name: passed $passed of 10 on its own"
+    [ "$passed" = 10 ] || bad=1
+  done < "$work/news"
+  exit "$bad"
+}
+
 # A test that has never failed proves nothing. The step has to fail, and with
 # this text: a build that breaks is not the failure that is asked for.
 fails() {
@@ -138,7 +172,7 @@ run() {
   exit "$failed"
 }
 
-command=${1:?room, fetch, build, test, units or fails}
+command=${1:?room, fetch, build, test, units, suite, compare or fails}
 shift
 case "$command" in
   room) room ;;
@@ -146,6 +180,8 @@ case "$command" in
   build) build "$@" ;;
   test) run "$@" ;;
   units) units "$@" ;;
+  suite) suite "$@" ;;
+  compare) compare "$@" ;;
   fails) fails "$@" ;;
   *) echo "unknown step $command"; exit 2 ;;
 esac
