@@ -7,6 +7,8 @@
 #   quorum.sh fetch <checkout>...   Go, Rust and every locked dependency, once
 #   quorum.sh build <checkout> <name>
 #   quorum.sh test <name> <pattern> <limit>
+#   quorum.sh units <checkout> <pattern>      Rust tests of the daemon
+#   quorum.sh fails <text> <step>...          a step that has to fail, saying this
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -66,17 +68,41 @@ fetch() {
 # The release profile without link-time optimisation and at the first
 # optimisation level: the same code and checks, built with four jobs in the memory
 # this job may use.
-build() {
-  local checkout=$1 name=$2
-  echo "hanzod of $(git -C "$checkout" log -1 --format='%H %s')"
-  [ -z "$(git -C "$checkout" status --porcelain)" ] || { echo "::error::$checkout is not as committed"; exit 1; }
+profile() {
   # shellcheck source=cargo-env.sh
   . "$root/.hanzo/scripts/cargo-env.sh"
   export CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$work/target
   export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_DEBUG=0
+}
+
+build() {
+  local checkout=$1 name=$2
+  echo "hanzod of $(git -C "$checkout" log -1 --format='%H %s')"
+  [ -z "$(git -C "$checkout" status --porcelain)" ] || { echo "::error::$checkout is not as committed"; exit 1; }
+  profile
   nice -n 19 cargo build --release --locked --offline --manifest-path "$checkout/Cargo.toml" -p hanzod --bin hanzod
   install -m 755 "$CARGO_TARGET_DIR/release/hanzod" "$work/$name"
   "$work/$name" --version
+}
+
+units() {
+  local checkout=$1 pattern=$2
+  profile
+  nice -n 19 cargo test --release --locked --offline --manifest-path "$checkout/Cargo.toml" -p hanzod --lib "$pattern"
+}
+
+# A test that has never failed proves nothing. The step has to fail, and with
+# this text: a build that breaks is not the failure that is asked for.
+fails() {
+  local text=$1 log
+  shift
+  log=$(mktemp "$work/fails.XXXXXX")
+  if bash "$0" "$@" 2>&1 | tee "$log"; then
+    echo "::error::passed, but it has to fail with: $text"
+    exit 1
+  fi
+  grep -qF -- "$text" "$log" || { echo "::error::failed, but not with: $text"; exit 1; }
+  echo "Failed as it has to: $text"
 }
 
 run() {
@@ -89,12 +115,14 @@ run() {
   exit "$failed"
 }
 
-command=${1:?room, fetch, build or test}
+command=${1:?room, fetch, build, test, units or fails}
 shift
 case "$command" in
   room) room ;;
   fetch) fetch "$@" ;;
   build) build "$@" ;;
   test) run "$@" ;;
+  units) units "$@" ;;
+  fails) fails "$@" ;;
   *) echo "unknown step $command"; exit 2 ;;
 esac

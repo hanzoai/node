@@ -3,8 +3,10 @@ name: Quorum link
 # They run real hanzod processes and the etcd client K3s uses. Nothing here
 # releases, publishes, signs or deploys, and nothing needs a secret.
 #
-#   sleeper: hanzod exactly as it is at BASE, with the writer stopped while
-#            clients wait for it. It comes first, on its own.
+#   answer: a write whose answers were lost. These tests have to fail with
+#           hanzod as it is at BASE and to pass with this branch.
+#   store:  hanzod as it is at BASE, with clients that use only the store of
+#           their own node, and with a hanzod that hangs.
 on:
   push:
     branches: [feat/sealed-quorum-link]
@@ -22,26 +24,52 @@ env:
   BASE: be7b139d4ad455d8315c7be528abf937488c888a
 
 jobs:
-  sleeper:
-    name: writer asleep, unchanged hanzod
+  quorum:
+    name: quorum, unchanged and fixed
     runs-on: [linux-arm64]
     if: github.ref == 'refs/heads/feat/sealed-quorum-link'
-    timeout-minutes: 150
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 200 }
       - name: Room for the build
         run: bash .hanzo/scripts/quorum.sh room
-      - name: The unchanged revision
+      - name: The unchanged revision, and the same with only the new tests
         run: |
+          at="${RUNNER_TEMP:-/tmp}"
           git worktree prune
-          git worktree add --detach "${RUNNER_TEMP:-/tmp}/base" "$BASE"
+          git worktree add --detach "$at/base" "$BASE"
+          git worktree add --detach "$at/red" "$BASE"
+          git -C "$at/red" checkout "$(git rev-parse HEAD)" -- daemon/src/ha/cluster
+          git -C "$at/red" status --short
       - name: Fetch once, below 25 MB/s
-        run: bash .hanzo/scripts/quorum.sh fetch "${RUNNER_TEMP:-/tmp}/base"
+        run: bash .hanzo/scripts/quorum.sh fetch "${RUNNER_TEMP:-/tmp}/base" .
       - name: The check checks
         run: bash .hanzo/scripts/quorum.sh test none '^TestVerify$' 5m
-      - name: Build hanzod, offline, four jobs
+      - name: Build the unchanged hanzod, offline, four jobs
         run: bash .hanzo/scripts/quorum.sh build "${RUNNER_TEMP:-/tmp}/base" base
-      - name: The writer sleeps and wakes up
+      - name: answer, unchanged hanzod has to fail
+        timeout-minutes: 10
+        run: bash .hanzo/scripts/quorum.sh fails 'REFUSED WRITE APPLIED' test base '^TestLostAnswer$' 9m
+      - name: answer, the unit tests have to fail without the fix
+        run: |
+          red="${RUNNER_TEMP:-/tmp}/red"
+          quorum=.hanzo/scripts/quorum.sh
+          bash $quorum fails 'first answer lost: true' units "$red" no_later_answer_undoes
+          bash $quorum fails 'and its client was told' units "$red" a_write_that_was_applied_is_not_reported_as_refused
+          bash $quorum fails 'applied a second time, over a newer value' units "$red" a_write_without_a_condition_is_not_sent_again
+      - name: answer, the unit tests pass with the fix
+        run: bash .hanzo/scripts/quorum.sh units . ha::cluster::tests::lost_answer
+      - name: Build this branch
+        run: bash .hanzo/scripts/quorum.sh build . head
+      - name: answer, this branch passes, and so does the sleeping writer
+        timeout-minutes: 25
+        run: bash .hanzo/scripts/quorum.sh test head '^(TestLostAnswer|TestWriterSleeps.*)$' 24m
+      - name: store, unchanged hanzod
+        if: ${{ !cancelled() }}
         timeout-minutes: 20
-        run: bash .hanzo/scripts/quorum.sh test base '^TestWriterSleeps' 18m
+        run: bash .hanzo/scripts/quorum.sh test base '^(TestOwnStoreOnly|TestHangingStore)$' 18m
+      - name: All other tests of the quorum, with the fix
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
+        run: bash .hanzo/scripts/quorum.sh units . 'ha::'
