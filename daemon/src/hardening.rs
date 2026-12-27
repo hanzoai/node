@@ -235,6 +235,7 @@ pub fn render_host_firewall_rules(ctx: &HostContext) -> String {
                  iifname \"{TAP_IFACE}\" tcp dport {ZAP_PORT} accept comment \"Pure-PQ Quasar ZAP from k3s VM/pods\"\n\
                  iifname \"{TAP_IFACE}\" udp dport {{ 53, 67 }} accept comment \"DNS and DHCP for k3s VM\"\n\
                  iifname \"{TAP_IFACE}\" tcp dport 53 accept comment \"DNS TCP for k3s VM\"\n\
+                 iifname \"{TAP_IFACE}\" tcp dport 19630 accept comment \"chain RPC from k3s VM/pods\"\n\
                  iifname \"{TAP_IFACE}\" ip saddr {POD_CIDR} counter drop comment \"block k3s pod CIDR from non-ZAP host ports\"\n\
                  {kine_tap_rule}\
                  iifname \"{TAP_IFACE}\" counter drop comment \"drop all other traffic from k3s TAP\"\n\
@@ -645,10 +646,14 @@ mod tests {
         let tap_allow = rules
             .find("iifname \"hanzo-k3s0\" tcp dport 9182 accept")
             .expect("TAP :9182 allow");
+        let tap_rpc_allow = rules
+            .find("iifname \"hanzo-k3s0\" tcp dport 19630 accept")
+            .expect("TAP :19630 allow");
         let tap_pod_drop = rules
             .find("iifname \"hanzo-k3s0\" ip saddr 10.42.0.0/16 counter drop")
             .expect("TAP pod drop");
         assert!(tap_allow < tap_pod_drop, "TAP :9182 must precede pod CIDR drop");
+        assert!(tap_rpc_allow < tap_pod_drop, "TAP :19630 must precede pod CIDR drop");
         assert!(rules.contains("tcp dport 2379 accept"));
         assert!(rules.contains("111, 2049, 36803, 54321"));
         assert!(rules.contains("111, 2049, 42281"));
