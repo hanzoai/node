@@ -20,9 +20,69 @@ use crate::zap_ws::{
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Notify};
+
+/// Single daemon-wide pooled HTTP agent shared by unary `POST /v1/zap` envelopes
+/// and remaining external REST/JSON-RPC adapters (eliminating per-request unpooled
+/// `ureq::post` / `ureq::get` TCP+TLS churn and memory bloat).
+pub fn shared_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(8)
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+    })
+}
+
+/// Shared pooled HTTP agent with redirects disabled (for auth/eval probes).
+pub fn shared_http_agent_no_redirects() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .max_idle_connections(16)
+            .max_idle_connections_per_host(4)
+            .timeout_connect(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+    })
+}
+
+/// Normalizes an API base URL (`https://...`, `http://...`, or `zap+pq://...`) into
+/// an HTTP(S) base for unary `POST /v1/zap` delivery, rejecting plain `zap://` fail-closed.
+pub(crate) fn http_base_for(api_base: &str) -> io::Result<String> {
+    let trimmed = api_base.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("zap://") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("fail-closed: plain zap:// is forbidden ({trimmed}); use zap+pq://"),
+        ));
+    }
+    if lower.starts_with("zap+pq://") {
+        let rest = trimmed["zap+pq://".len()..].trim_end_matches('/');
+        if rest.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "zap+pq:// endpoint is missing host",
+            ));
+        }
+        return Ok(format!("https://{rest}"));
+    }
+    let clean = trimmed.trim_end_matches('/');
+    if clean.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty API base URL",
+        ));
+    }
+    Ok(clean.to_string())
+}
 
 pub const CANONICAL_ZAP_PATH: &str = "/v1/zap";
 pub const CANONICAL_WS_PATH: &str = "/v1/ws";
@@ -246,8 +306,8 @@ impl ZapClient {
         let bearer = (self.token_fn)().ok_or_else(|| {
             io::Error::new(io::ErrorKind::PermissionDenied, "zap: no IAM bearer token")
         })?;
-        let api = self.api_base.lock().unwrap().clone();
-        let url = format!("{}{}", api.trim_end_matches('/'), CANONICAL_ZAP_PATH);
+        let api = http_base_for(&self.api_base.lock().unwrap().clone())?;
+        let url = format!("{api}{CANONICAL_ZAP_PATH}");
 
         if method == METHOD_ZAP_TICKET {
             let p = self.next_promise();
@@ -290,6 +350,28 @@ impl ZapClient {
             return post_zap_envelope(&url, retry_env).await;
         }
         Ok((st, body))
+    }
+
+    /// Returns the configured canonical API base for this shared `ZapClient`.
+    pub fn api_base(&self) -> String {
+        self.api_base.lock().unwrap().clone()
+    }
+
+    /// Sends one unary binary ZAP RPC preferring the live multiplexed duplex `/v1/zap`
+    /// stream (`call_ack`, zero HTTP overhead) and falling back seamlessly to pooled
+    /// binary `POST /v1/zap` (`call_http` with `"ZPT1"` ticket) only when disconnected.
+    pub async fn call_unary(
+        &self,
+        method: u32,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> io::Result<(u32, Vec<u8>)> {
+        if self.is_connected() {
+            if let Ok(res) = self.call_ack(method, payload, timeout).await {
+                return Ok(res);
+            }
+        }
+        self.call_http(method, payload).await
     }
 
     pub fn is_connected(&self) -> bool {
@@ -629,7 +711,8 @@ async fn send_auth_frame(zap: &mut ZapTransport, promise: u32, cap: &[u8]) -> Op
 async fn post_zap_envelope(url: &str, env: Vec<u8>) -> io::Result<(u32, Vec<u8>)> {
     let url = url.to_string();
     tokio::task::spawn_blocking(move || {
-        let resp = match ureq::post(&url)
+        let resp = match shared_http_agent()
+            .post(&url)
             .timeout(Duration::from_secs(15))
             .set("Content-Type", ZAP_CONTENT_TYPE)
             .send_bytes(&env)
@@ -1207,6 +1290,87 @@ mod tests {
         assert_eq!(st2, 200);
         assert!(client.cached_ticket().is_none());
 
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn http_base_for_accepts_zap_pq_and_rejects_plain_zap() {
+        assert_eq!(
+            http_base_for("zap+pq://api.hanzo.ai/").unwrap(),
+            "https://api.hanzo.ai"
+        );
+        assert_eq!(
+            http_base_for("https://api.hanzo.ai/").unwrap(),
+            "https://api.hanzo.ai"
+        );
+        assert!(http_base_for("zap://api.hanzo.ai").is_err());
+        assert!(http_base_for("zap+pq://").is_err());
+    }
+
+    #[tokio::test]
+    async fn call_unary_prefers_live_duplex_zap_stream_over_http() {
+        use crate::zap_ws::METHOD_ZAP_PING;
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = ln.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut b).await.unwrap();
+                req.push(b[0]);
+            }
+            let key = String::from_utf8_lossy(&req)
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+            ctx.update(key.as_bytes());
+            ctx.update(WS_GUID.as_bytes());
+            let accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Auth
+            let auth_raw = read_ws_bin(&mut sock).await;
+            let (m, p, _, _) = router_request_parts(&auth_raw).unwrap();
+            assert_eq!(m, METHOD_ZAP_AUTH);
+            write_ws_bin(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1])).await;
+
+            // Automatic ticket mint
+            let tk_raw = read_ws_bin(&mut sock).await;
+            let (tm, tp, _, _) = router_request_parts(&tk_raw).unwrap();
+            assert_eq!(tm, METHOD_ZAP_TICKET);
+            write_ws_bin(&mut sock, &router_response(501, tp, b"unsupported")).await;
+
+            // Expect unary call delivered right over the live duplex stream (zero HTTP!)
+            let call_raw = read_ws_bin(&mut sock).await;
+            let (cm, cp, _, cbody) = router_request_parts(&call_raw).unwrap();
+            assert_eq!(cm, METHOD_ZAP_PING);
+            assert_eq!(cbody, b"hi");
+            write_ws_bin(&mut sock, &router_response(200, cp, b"pong-duplex")).await;
+        });
+
+        let client = ZapClient::spawn(
+            format!("http://{addr}"),
+            Arc::new(|| Some("duplex-tok".to_string())),
+        );
+        assert!(client.wait_connected().await.is_some());
+        let (st, body) = client
+            .call_unary(METHOD_ZAP_PING, b"hi", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(body, b"pong-duplex");
+        client.stop();
         server.await.unwrap();
     }
 }

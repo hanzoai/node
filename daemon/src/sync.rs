@@ -1126,7 +1126,9 @@ fn normalize_version(v: &str) -> &str {
 }
 
 fn fetch_manifest(url: &str, bearer: Option<&str>) -> Result<ReleaseManifest, String> {
-    let mut req = ureq::get(url).timeout(Duration::from_secs(10));
+    let mut req = crate::zap_client::shared_http_agent()
+        .get(url)
+        .timeout(Duration::from_secs(10));
     if let Some(tok) = bearer {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
@@ -1183,7 +1185,9 @@ pub fn download_and_verify_to_staging(
     }
 
     let staged = staging_path_for(dest);
-    let mut req = ureq::get(&artifact.url).timeout(Duration::from_secs(120));
+    let mut req = crate::zap_client::shared_http_agent()
+        .get(&artifact.url)
+        .timeout(Duration::from_secs(120));
     if let Some(tok) = bearer {
         // Only send bearer token to Hanzo-owned hosts, never to external CDNs.
         if is_hanzo_host(&artifact.url) {
@@ -1489,7 +1493,8 @@ fn post_heartbeat(
     bearer: Option<&str>,
 ) -> Result<(u16, Value), String> {
     let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-    let mut req = ureq::post(endpoint)
+    let mut req = crate::zap_client::shared_http_agent()
+        .post(endpoint)
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(8));
     if let Some(tok) = bearer {

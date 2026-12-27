@@ -545,10 +545,24 @@ pub fn encode_net_submit_bin(
 
 // ---- Transport Layer: QUIC WebTransport (ML-KEM-1024) Primary -> Binary ZAP WS Fallback ----
 
-/// Converts an HTTP(S) base URL + path into a WS(S) URL.
+/// Converts an HTTP(S), WS(S), or Pure-PQ `zap+pq://` base URL + path into a WS(S) URL.
+/// Rejects plaintext `zap://` fail-closed.
 pub fn ws_url_for(api_base: &str, path: &str) -> Result<String, String> {
-    let base = api_base.trim().trim_end_matches('/');
-    let rest = if let Some(h) = base.strip_prefix("https://") {
+    let raw = api_base.trim();
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("zap://") {
+        return Err(format!(
+            "fail-closed: plain zap:// is forbidden ({raw}); use zap+pq://"
+        ));
+    }
+    let base = raw.trim_end_matches('/');
+    let rest = if lower.starts_with("zap+pq://") {
+        let h = raw["zap+pq://".len()..].trim_end_matches('/');
+        if h.is_empty() {
+            return Err("empty zap+pq:// host".to_string());
+        }
+        format!("wss://{h}")
+    } else if let Some(h) = base.strip_prefix("https://") {
         format!("wss://{h}")
     } else if let Some(h) = base.strip_prefix("http://") {
         format!("ws://{h}")
@@ -564,13 +578,27 @@ pub fn ws_url_for(api_base: &str, path: &str) -> Result<String, String> {
     }
 }
 
-/// Derives the `https://zap.<apex><path>` WebTransport QUIC URL for an `https://api.<apex>` base.
+/// Derives the `https://zap.<apex><path>` WebTransport QUIC URL for an `https://api.<apex>`
+/// or `zap+pq://<host>` base. Rejects plaintext `zap://` fail-closed.
 pub fn quic_url_for(api_base: &str, path: &str) -> Option<String> {
     let base = api_base.trim().trim_end_matches('/');
-    let host = base.strip_prefix("https://")?;
+    let lower = base.to_ascii_lowercase();
+    if lower.starts_with("zap://") {
+        return None;
+    }
+    let (explicit_pq, host) = if let Some(h) = base.strip_prefix("zap+pq://") {
+        if h.is_empty() {
+            return None;
+        }
+        (true, h)
+    } else if let Some(h) = base.strip_prefix("https://") {
+        (false, h)
+    } else {
+        return None;
+    };
     let zap_host = if let Some(apex) = host.strip_prefix("api.") {
         format!("zap.{apex}")
-    } else if host.starts_with("zap.") {
+    } else if host.starts_with("zap.") || explicit_pq {
         host.to_string()
     } else {
         return None;
@@ -580,6 +608,23 @@ pub fn quic_url_for(api_base: &str, path: &str) -> Option<String> {
     } else {
         Some(format!("https://{zap_host}/{path}"))
     }
+}
+
+/// Builds a TLS 1.3 client config pinned to ML-KEM-1024 (`mlkem1024_provider`)
+/// for outbound WebTransport / ZAP-over-TLS connections to Hanzo Cloud.
+fn pq_tls_client_config(alpn: Option<&[u8]>) -> io::Result<rustls::ClientConfig> {
+    let roots = wtransport::tls::build_native_cert_store();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        crate::ha::quasar_zap::mlkem1024_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(io::Error::other)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    if let Some(proto) = alpn {
+        cfg.alpn_protocols = vec![proto.to_vec()];
+    }
+    Ok(cfg)
 }
 
 /// Unified bidirectional binary ZAP transport: prefers native QUIC WebTransport
@@ -614,9 +659,10 @@ impl ZapTransport {
 
     pub async fn connect_quic(url: &str) -> io::Result<Self> {
         let other = |e: &dyn std::fmt::Display| io::Error::other(e.to_string());
+        let tls_cfg = pq_tls_client_config(Some(wtransport::tls::WEBTRANSPORT_ALPN))?;
         let config = wtransport::ClientConfig::builder()
             .with_bind_default()
-            .with_native_certs()
+            .with_custom_tls(tls_cfg)
             .keep_alive_interval(Some(Duration::from_secs(15)))
             .build();
         let endpoint = wtransport::Endpoint::client(config).map_err(|e| other(&e))?;
@@ -706,10 +752,7 @@ impl ZapWsStream {
         let _ = tcp.set_nodelay(true);
 
         let mut io_box: Box<dyn AsyncStream> = if tls {
-            let roots = wtransport::tls::build_native_cert_store();
-            let cfg = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let cfg = pq_tls_client_config(None)?;
             let connector = TlsConnector::from(Arc::new(cfg));
             let server_name = rustls_pki_types::ServerName::try_from(host.clone())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -955,6 +998,22 @@ mod tests {
             quic_url_for("http://127.0.0.1:8080", "/v1/workflow/zap/w1"),
             None
         );
+        // Pure-PQ zap+pq:// derives both QUIC WebTransport and WSS endpoints.
+        assert_eq!(
+            quic_url_for("zap+pq://api.hanzo.ai", "/v1/zap").as_deref(),
+            Some("https://zap.hanzo.ai/v1/zap")
+        );
+        assert_eq!(
+            quic_url_for("zap+pq://zap.hanzo.ai:443", "/v1/zap").as_deref(),
+            Some("https://zap.hanzo.ai:443/v1/zap")
+        );
+        assert_eq!(
+            ws_url_for("zap+pq://zap.hanzo.ai", "/v1/ws").unwrap(),
+            "wss://zap.hanzo.ai/v1/ws"
+        );
+        // Plaintext zap:// is rejected fail-closed.
+        assert!(ws_url_for("zap://api.hanzo.ai", "/v1/ws").is_err());
+        assert_eq!(quic_url_for("zap://api.hanzo.ai", "/v1/zap"), None);
     }
 
     #[test]

@@ -948,6 +948,10 @@ pub enum TxFinalityStatus {
     },
 }
 
+/// External Hanzo Network L1 (chain 36963) EVM JSON-RPC call over the daemon's
+/// shared pooled HTTP agent. Hanzo L1 exposes Ethereum JSON-RPC (`eth_chainId`,
+/// `eth_getTransactionReceipt`, `eth_getBlockByNumber`, `eth_blockNumber`) rather
+/// than ZAP, so this external boundary stays JSON-RPC while reusing pooled connections.
 fn jsonrpc_call(rpc_url: &str, method: &str, params: Value) -> Result<Value, String> {
     let body = json!({
         "jsonrpc": "2.0",
@@ -955,7 +959,8 @@ fn jsonrpc_call(rpc_url: &str, method: &str, params: Value) -> Result<Value, Str
         "method": method,
         "params": params,
     });
-    let resp = ureq::post(rpc_url)
+    let resp = crate::zap_client::shared_http_agent()
+        .post(rpc_url)
         .timeout(Duration::from_secs(15))
         .set("Content-Type", "application/json")
         .send_string(&body.to_string())
@@ -1094,7 +1099,8 @@ pub fn verify_tx_finality_rpc(
 }
 
 fn submit_settlement_rpc(rpc_url: &str, body: &Value) -> Result<String, String> {
-    let resp = ureq::post(rpc_url)
+    let resp = crate::zap_client::shared_http_agent()
+        .post(rpc_url)
         .timeout(Duration::from_secs(15))
         .set("Content-Type", "application/json")
         .send_string(&body.to_string())

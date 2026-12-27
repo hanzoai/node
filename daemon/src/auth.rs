@@ -173,11 +173,11 @@ pub struct Verifier {
 }
 
 fn get_json(url: &str) -> Result<serde_json::Value, String> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
+    let r = crate::zap_client::shared_http_agent_no_redirects()
+        .get(url)
         .timeout(Duration::from_secs(5))
-        .build();
-    let r = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
+        .call()
+        .map_err(|e| format!("{url}: {e}"))?;
     r.into_json().map_err(|e| format!("{url}: {e}"))
 }
 
