@@ -40,7 +40,7 @@ use lux_consensus::vote::SignedVote;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -95,6 +95,9 @@ const SYNC_WANT_ACK: u16 = 0x4000;
 const SYNC_ACCEPTED: u16 = 0x8000;
 const MAX_POOL_IDLE: Duration = Duration::from_secs(20);
 const PEER_POOL_SIZE: usize = 32;
+/// Refresh interval for the `:2380` peer source-IP allowlist (loopback is always
+/// allowed without cache lookup).
+const PEER_SOURCE_CACHE_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerInfo {
@@ -422,6 +425,69 @@ struct ZapTransport {
     closed: AtomicBool,
     bound_addr: StdMutex<Option<SocketAddr>>,
     accept_task: StdMutex<Option<JoinHandle<()>>>,
+    allowed_sources: StdMutex<Option<(Instant, HashSet<IpAddr>)>>,
+}
+
+/// Extracts the host from `host:port`, `[v6]:port`, `scheme://host:port`, or a
+/// bare host/IP. Wildcard (`0.0.0.0`, `::`) and empty hosts return `None`.
+fn peer_addr_host(addr: &str) -> Option<String> {
+    let mut s = addr.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((_, rest)) = s.split_once("://") {
+        s = rest;
+    }
+    let host_port = s.split('/').next().unwrap_or(s);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if host_port.matches(':').count() == 1 {
+        host_port.split(':').next().unwrap_or(host_port)
+    } else {
+        host_port
+    };
+    let host = host.trim();
+    if host.is_empty() || host == "0.0.0.0" || host == "::" || host == "[::]" {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// `:2380` carries no transport authentication: only loopback and configured
+/// Quasar member/local addresses may open peer RPC connections. All peer frames
+/// (`MSG_APPEND`, `MSG_SNAPSHOT`, `MSG_FORWARD_WRITE`, `MSG_SYNC`, votes) share
+/// this one listener, so gating at connection admission protects every frame
+/// without changing the wire protocol during rolling upgrades.
+fn is_allowed_peer_source(ip: &IpAddr, allowed: &HashSet<IpAddr>) -> bool {
+    ip.is_loopback() || allowed.contains(ip)
+}
+
+async fn resolve_peer_source_ips(
+    listen_addr: &str,
+    advertise_addr: &str,
+    peers: &[PeerInfo],
+) -> HashSet<IpAddr> {
+    let mut hosts = BTreeSet::new();
+    for addr in [listen_addr, advertise_addr] {
+        if let Some(h) = peer_addr_host(addr) {
+            hosts.insert(h);
+        }
+    }
+    for p in peers {
+        if let Some(h) = peer_addr_host(&p.addr) {
+            hosts.insert(h);
+        }
+    }
+    let mut out = HashSet::new();
+    for host in hosts {
+        if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), 0)).await {
+            for sa in addrs {
+                out.insert(sa.ip());
+            }
+        }
+    }
+    out
 }
 
 impl ZapTransport {
@@ -433,7 +499,33 @@ impl ZapTransport {
             closed: AtomicBool::new(false),
             bound_addr: StdMutex::new(None),
             accept_task: StdMutex::new(None),
+            allowed_sources: StdMutex::new(None),
         })
+    }
+
+    async fn allowed_peer_sources(&self, backend: &QuasarBackend) -> HashSet<IpAddr> {
+        {
+            let cache = self.allowed_sources.lock().unwrap();
+            if let Some((at, ips)) = cache.as_ref() {
+                if at.elapsed() < PEER_SOURCE_CACHE_TTL {
+                    return ips.clone();
+                }
+            }
+        }
+        let peers = backend.peers();
+        let resolved = resolve_peer_source_ips(
+            &backend.cfg.listen_addr,
+            &backend.cfg.advertise_addr,
+            &peers,
+        )
+        .await;
+        if resolved.is_empty() {
+            // Never replace a non-empty allowlist with an empty set on transient DNS failure.
+            let cache = self.allowed_sources.lock().unwrap();
+            return cache.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
+        }
+        *self.allowed_sources.lock().unwrap() = Some((Instant::now(), resolved.clone()));
+        resolved
     }
 
     async fn start_listener(
@@ -473,6 +565,18 @@ impl ZapTransport {
     }
 
     async fn serve_conn(&self, stream: TcpStream, backend: Arc<QuasarBackend>) {
+        let peer_ip = match stream.peer_addr() {
+            Ok(addr) => addr.ip(),
+            Err(_) => return,
+        };
+        let allowed = self.allowed_peer_sources(&backend).await;
+        if !is_allowed_peer_source(&peer_ip, &allowed) {
+            eprintln!(
+                "quasar[{}]: refused peer ZAP connection from non-member source {}",
+                backend.cfg.node_id, peer_ip
+            );
+            return;
+        }
         let mut br = BufReader::with_capacity(16 * 1024, stream);
         let mut write_buf = Vec::new();
         loop {
