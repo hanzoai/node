@@ -26,7 +26,7 @@ env:
 jobs:
   quorum:
     name: quorum, unchanged and fixed
-    runs-on: heavy-linux-any
+    runs-on: linux-arm64
     if: github.ref == 'refs/heads/feat/sealed-quorum-link'
     timeout-minutes: 240
     steps:
@@ -44,10 +44,12 @@ jobs:
           printf '\nmod lost_answer;\n' >> "$at/red/daemon/src/ha/cluster/tests.rs"
           git -C "$at/red" status --short
       - name: Fetch once, below 25 MB/s
+        id: dependencies
         run: bash .hanzo/scripts/quorum.sh fetch "${RUNNER_TEMP:-/tmp}/base" .
       - name: The check checks
         run: bash .hanzo/scripts/quorum.sh test none '^TestVerify$' 5m
       - name: Build the unchanged hanzod, offline, four jobs
+        id: baseline
         run: bash .hanzo/scripts/quorum.sh build "${RUNNER_TEMP:-/tmp}/base" base
       - name: answer, unchanged hanzod has to fail
         timeout-minutes: 10
@@ -67,13 +69,13 @@ jobs:
         timeout-minutes: 25
         run: bash .hanzo/scripts/quorum.sh test head '^(TestLostAnswer|TestWriterSleeps.*)$' 24m
       - name: store, unchanged hanzod
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
         timeout-minutes: 20
         run: bash .hanzo/scripts/quorum.sh test base '^(TestOwnStoreOnly|TestHangingStore)$' 18m
       - name: All other tests of the quorum, with the fix
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         timeout-minutes: 45
         run: bash .hanzo/scripts/quorum.sh units . 'ha::'
       - name: Interrupted secure connection
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bash .hanzo/scripts/quorum.sh units . a_secure_connect_that_is_cut_off_is_an_error_not_a_crash
