@@ -202,11 +202,16 @@ pub struct WorkerConfig {
     /// `tasks_worker.accept_others` in `hanzod.json`.
     #[serde(default)]
     pub accept_others: bool,
+    /// Optional explicit org served by this fleet worker (e.g. `"hanzo"` for a node
+    /// linked under `app:admin/hanzo-grid`). When unset, resolved automatically from
+    /// the active credential (`me::active_org()` / `me::token_org()`).
+    #[serde(skip_serializing_if = "Option::is_none", default, alias = "org")]
+    pub worker_org: Option<String>,
     /// Additional IAM `sub`s whose cloud-vouched jobs are trusted on this host
     /// alongside the signed-in owner (e.g. named org admins/co-founders on fleet
     /// GPU machines). Empty by default: only the signed-in owner is trusted.
-    /// `tasks_worker.trusted_submitters` in `hanzod.json`.
-    #[serde(default)]
+    /// `tasks_worker.trusted_submitters` (alias `allowed_submitters`) in `hanzod.json`.
+    #[serde(default, alias = "allowed_submitters")]
     pub trusted_submitters: Vec<String>,
     /// Scoped, time-bounded, immediately revocable GPU/compute-job grants keyed
     /// by exact cloud-vouched IAM `sub`. Empty by default.
@@ -256,6 +261,9 @@ pub struct WorkerConfigPatch {
     pub targeted_only: Option<bool>,
     pub accept_org_members: Option<bool>,
     pub accept_others: Option<bool>,
+    #[serde(alias = "org")]
+    pub worker_org: Option<Option<String>>,
+    #[serde(alias = "allowed_submitters")]
     pub trusted_submitters: Option<Vec<String>>,
     pub trusted_grants: Option<Vec<TrustedGrant>>,
     pub max_gpu_util_pct: Option<f64>,
@@ -423,6 +431,18 @@ pub(super) fn load_worker_config_at(
         max_shared_readers_per_model,
         accept_org_members: accepts_org_members(&tw),
         accept_others: accepts_others(&tw),
+        worker_org: std::env::var("HANZOD_ORG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                tw.get("worker_org")
+                    .or_else(|| tw.get("org"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            }),
         trusted_submitters: parse_trusted_submitters(&tw),
         trusted_grants: parse_trusted_grants(&tw),
         compat_legacy_gpu_jobs: tw
@@ -444,14 +464,16 @@ pub(crate) fn normalize_trusted_submitters(raw: impl IntoIterator<Item = String>
     out
 }
 
-/// Reads `tasks_worker.trusted_submitters` from config JSON; defaults to empty.
+/// Reads `tasks_worker.trusted_submitters` (and alias `allowed_submitters`) from
+/// config JSON; merges, trims, and deduplicates while preserving order.
 pub(crate) fn parse_trusted_submitters(tw: &Value) -> Vec<String> {
-    tw.get("trusted_submitters")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            normalize_trusted_submitters(arr.iter().filter_map(Value::as_str).map(str::to_owned))
-        })
-        .unwrap_or_default()
+    let mut raw = Vec::new();
+    for key in ["trusted_submitters", "allowed_submitters"] {
+        if let Some(arr) = tw.get(key).and_then(Value::as_array) {
+            raw.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+    }
+    normalize_trusted_submitters(raw)
 }
 
 /// Normalizes a list of scoped grants, dropping entries with blank `sub`.
@@ -523,6 +545,7 @@ pub(super) fn persist_worker_config_at(
             ("targeted_only", json!(cfg.targeted_only)),
             ("accept_org_members", json!(cfg.accept_org_members)),
             ("accept_others", json!(cfg.accept_others)),
+            ("worker_org", json!(cfg.worker_org)),
             ("trusted_submitters", json!(cfg.trusted_submitters)),
             ("trusted_grants", json!(cfg.trusted_grants)),
             ("max_gpu_util_pct", json!(cfg.max_gpu_util_pct)),

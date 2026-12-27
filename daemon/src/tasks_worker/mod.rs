@@ -22,6 +22,8 @@ mod gpu_lease_tests;
 mod hardware;
 mod heartbeat;
 mod placement;
+mod run;
+mod stream;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -30,6 +32,8 @@ mod tests_authz;
 mod tests_authz_extra;
 #[cfg(test)]
 mod tests_core;
+#[cfg(test)]
+mod tests_fleet_sse;
 #[cfg(test)]
 mod tests_grants;
 #[cfg(test)]
@@ -184,12 +188,15 @@ pub struct TasksWorker {
     pub(super) idle_notify: Arc<Notify>,
     pub(super) wake_notify: Arc<Notify>,
     pub(super) stopped: AtomicBool,
+    /// Set whenever the live wake stream attaches/reconnects so `spawn()` triggers
+    /// a fresh fleet heartbeat alongside the immediate claim check.
+    pub(super) reconnect_heartbeat: AtomicBool,
     token_override: Mutex<Option<String>>,
     /// Who this machine is signed in as, asked at each job: the person whose jobs it runs.
-    owner: fn() -> Option<String>,
+    pub(super) owner: fn() -> Option<String>,
     /// The org this machine is signed in or linked under (e.g. `"hanzo"`), asked at each
     /// job to authorize cloud-vouched same-org members when `accept_org_members` is on.
-    org: fn() -> Option<String>,
+    pub(super) org: fn() -> Option<String>,
     /// The id the cloud registry issued this host when it linked, asked each time
     /// the queues are listed: the one address its work arrives at.
     device: fn() -> Option<String>,
@@ -206,7 +213,7 @@ pub struct TasksWorker {
     /// someone else's work on the host and stop it claiming the next one.
     pub(super) own_research: AtomicUsize,
     /// Optional daemon-wide shared multiplexed `/v1/zap` client (`ZapClient`).
-    shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
+    pub(super) shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
 }
 
 /// One bad device reading makes the host load unknown.
@@ -300,6 +307,7 @@ impl TasksWorker {
             idle_notify,
             wake_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
+            reconnect_heartbeat: AtomicBool::new(false),
             token_override: Mutex::new(None),
             owner: signed_in,
             org: signed_in_org,
@@ -360,6 +368,7 @@ impl TasksWorker {
             idle_notify,
             wake_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
+            reconnect_heartbeat: AtomicBool::new(false),
             token_override: Mutex::new(Some(token.to_string())),
             owner: || Some("sub-test-owner".to_string()),
             org: || Some("hanzo".to_string()),
@@ -800,120 +809,6 @@ impl TasksWorker {
             .unwrap_or(0)
     }
 
-    /// Maintains ONE persistent zero-JSON native bidirectional ZAP stream
-    /// (`ZapTransport`: QUIC WebTransport ML-KEM-1024 primary -> binary ZAP WS fallback)
-    /// to `/v1/workflow/zap/<worker_id>` (zero HTTP SSE threads, zero polling, zero JSON).
-    fn spawn_zap_listener(self: &Arc<Self>) {
-        use crate::zap_ws::{
-            decode_wf_wake_push_view, encode_wf_attach_bin, encode_wf_ready_bin, ZapTransport,
-            METHOD_WF_ATTACH, METHOD_WF_READY, METHOD_WF_WAKE_PUSH,
-        };
-        const ATTACH_PROMISE: u32 = 1;
-
-        let me = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut backoff = Duration::from_secs(1);
-            while !me.stopped.load(Ordering::Relaxed) {
-                let cfg = me.cfg.lock().unwrap().clone();
-                if !cfg.enabled {
-                    me.state.lock().unwrap().sse_connected = false;
-                    tokio::select! {
-                        _ = me.wake_notify.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    }
-                    continue;
-                }
-                let Some(_tok) = me.active_token() else {
-                    me.state.lock().unwrap().sse_connected = false;
-                    tokio::select! {
-                        _ = me.wake_notify.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    }
-                    continue;
-                };
-                if let Err(err) = delivery::validate_transport_endpoint(
-                    &cfg.cloud_api,
-                    cfg.zap_pq_configured(),
-                ) {
-                    me.state.lock().unwrap().last_error = Some(err);
-                    me.state.lock().unwrap().sse_connected = false;
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    continue;
-                }
-
-                // ONE transport path: strictly the shared multiplexed `ZapClient`
-                // (`/v1/zap` QUIC WebTransport primary -> `/v1/ws` binary WS fallback).
-                let zap_client = {
-                    let mut guard = me.shared_zap.lock().unwrap();
-                    if let Some(ref c) = *guard {
-                        Arc::clone(c)
-                    } else {
-                        let me_tok = Arc::clone(&me);
-                        let endpoint = cfg
-                            .zap_pq_endpoint
-                            .clone()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| cfg.cloud_api.clone());
-                        let c = crate::zap_client::ZapClient::spawn(
-                            endpoint,
-                            Arc::new(move || me_tok.active_token()),
-                        );
-                        *guard = Some(Arc::clone(&c));
-                        c
-                    }
-                };
-
-                let Some(epoch) = zap_client.wait_connected().await else {
-                    break;
-                };
-                let queues = me.claim_queues();
-                let (busy, _) = me.busy_status().await;
-                let attach_body =
-                    encode_wf_attach_bin(&cfg.worker_id, &queues, busy.is_none());
-                let attached = matches!(
-                    zap_client
-                        .call_ack(METHOD_WF_ATTACH, &attach_body, Duration::from_secs(10))
-                        .await,
-                    Ok((200, _))
-                );
-                if !attached {
-                    me.state.lock().unwrap().sse_connected = false;
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
-                    continue;
-                }
-                backoff = Duration::from_secs(1);
-                me.state.lock().unwrap().sse_connected = true;
-                me.wake();
-
-                let mut wake_rx = zap_client.subscribe_opcode(METHOD_WF_WAKE_PUSH);
-                let state_notify = zap_client.state_notify();
-                while !me.stopped.load(Ordering::Relaxed)
-                    && zap_client.is_connected()
-                    && zap_client.connect_epoch() == epoch
-                {
-                    tokio::select! {
-                        Some(payload) = wake_rx.recv() => {
-                            if decode_wf_wake_push_view(&payload).is_ok() {
-                                me.metrics.sse_events.fetch_add(1, Ordering::Relaxed);
-                                me.wake();
-                            }
-                        }
-                        _ = me.idle_notify.notified() => {
-                            let ready_body = encode_wf_ready_bin(&me.claim_queues(), true);
-                            if zap_client.call_ack(METHOD_WF_READY, &ready_body, Duration::from_secs(10)).await.is_err() {
-                                break;
-                            }
-                            me.wake();
-                        }
-                        _ = state_notify.notified() => {}
-                    }
-                }
-                me.state.lock().unwrap().sse_connected = false;
-            }
-        });
-    }
-
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         self.spawn_zap_listener();
         let me = Arc::clone(self);
@@ -945,19 +840,25 @@ impl TasksWorker {
 
                 if !registered {
                     match me.register_and_heartbeat(&tok).await {
-                        Ok(()) => registered = true,
+                        Ok(()) => {
+                            registered = true;
+                            me.reconnect_heartbeat.store(false, Ordering::Release);
+                        }
                         Err(e) if me::is_http_401(&e) => {
                             if let Some(fresh) = me.refresh_active_token() {
                                 if fresh != tok {
                                     tok = fresh;
                                     if me.register_and_heartbeat(&tok).await.is_ok() {
                                         registered = true;
+                                        me.reconnect_heartbeat.store(false, Ordering::Release);
                                     }
                                 }
                             }
                         }
                         Err(_) => {}
                     }
+                } else if me.reconnect_heartbeat.swap(false, Ordering::AcqRel) {
+                    let _ = me.heartbeat_only(&tok).await;
                 }
 
                 // Pure push-triggered non-blocking drain (wait_secs = 0; zero long-polling).
