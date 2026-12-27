@@ -24,7 +24,7 @@ use subtle::ConstantTimeEq;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
@@ -903,6 +903,12 @@ pub struct KeeperAdapter {
     /// behind existing higher-numbered children (e.g. ClickHouse `/log` or
     /// `/block_numbers/<partition>`).
     verified_seq_parents: Mutex<HashSet<String>>,
+    /// Revision at which a full clean session + orphan sweep completed (`-1` = dirty).
+    last_reap_rev: AtomicI64,
+    /// Revision at which the znode orphan sweep last completed (`-1` = dirty).
+    last_orphan_sweep_rev: AtomicI64,
+    /// Earliest `expires_at_ms` across active sessions at `last_reap_rev` (`u64::MAX` when none).
+    earliest_session_expiry_ms: AtomicU64,
 }
 
 impl KeeperAdapter {
@@ -949,6 +955,9 @@ impl KeeperAdapter {
             barrier_notify: Arc::clone(&barrier_notify),
             watch_task: Mutex::new(None),
             verified_seq_parents: Mutex::new(HashSet::new()),
+            last_reap_rev: AtomicI64::new(-1),
+            last_orphan_sweep_rev: AtomicI64::new(-1),
+            earliest_session_expiry_ms: AtomicU64::new(0),
         });
 
         let mut root_err = None;
@@ -1669,18 +1678,45 @@ impl KeeperAdapter {
     pub async fn reap_expired_sessions_with_paths(
         &self,
     ) -> Result<Vec<(i64, Vec<String>)>, KeeperError> {
+        #[derive(Deserialize)]
+        struct EphemeralStatProbe {
+            #[serde(default)]
+            ephemeral_owner: i64,
+        }
+        #[derive(Deserialize)]
+        struct EphemeralNodeProbe {
+            stat: EphemeralStatProbe,
+        }
+
         let now = now_millis();
-        let (_, sess_kvs) = self
+        let st = self.backend.status();
+        let local_authoritative = st.members.len() <= 1 || st.writer_id == st.node_id;
+        if local_authoritative
+            && st.current_revision == self.last_reap_rev.load(Ordering::Acquire)
+            && now < self.earliest_session_expiry_ms.load(Ordering::Acquire)
+        {
+            return Ok(Vec::new());
+        }
+
+        let (sess_rev, sess_kvs) = self
             .backend
-            .list(&format!("{SESSION_PREFIX}/"), &format!("{SESSION_PREFIX}0"), 0, 0, false)
+            .list(
+                &format!("{SESSION_PREFIX}/"),
+                &format!("{SESSION_PREFIX}0"),
+                0,
+                0,
+                false,
+            )
             .await?;
         let mut active_sessions = HashMap::new();
         let mut expired_ids = Vec::new();
+        let mut min_expiry = u64::MAX;
         for kv in sess_kvs {
             if let Ok(sess) = StoredSession::decode(&kv.value) {
                 if sess.expires_at_ms <= now {
                     expired_ids.push(sess.session_id);
                 } else {
+                    min_expiry = min_expiry.min(sess.expires_at_ms);
                     active_sessions.insert(sess.session_id, ());
                 }
             }
@@ -1694,30 +1730,59 @@ impl KeeperAdapter {
             out.push((*sid, paths));
         }
 
-        // Also sweep any orphaned ephemeral znodes whose session key already expired via TTL.
-        let (_, znode_kvs) = self
-            .backend
-            .list(&format!("{ZNODE_PREFIX}/"), &format!("{ZNODE_PREFIX}0"), 0, 0, false)
-            .await?;
-        let mut orphaned_sids = Vec::new();
-        for kv in znode_kvs {
-            if let Ok(zn) = StoredZNode::decode(&kv.value) {
-                let owner = zn.stat.ephemeral_owner;
-                if owner != 0 && !active_sessions.contains_key(&owner) && !orphaned_sids.contains(&owner) {
-                    if self.load_session(owner).await?.is_none() {
-                        orphaned_sids.push(owner);
+        // Only sweep `/lp0400/znodes/` for orphaned ephemerals when the committed revision
+        // has advanced since our last full orphan sweep (if no writes occurred since the
+        // previous sweep, no newly orphaned ephemeral znode can exist).
+        let need_orphan_sweep = sess_rev != self.last_orphan_sweep_rev.load(Ordering::Acquire);
+        if need_orphan_sweep {
+            let (_, znode_kvs) = self
+                .backend
+                .list(
+                    &format!("{ZNODE_PREFIX}/"),
+                    &format!("{ZNODE_PREFIX}0"),
+                    0,
+                    sess_rev,
+                    false,
+                )
+                .await?;
+            let mut orphaned_sids = Vec::new();
+            for kv in znode_kvs {
+                if let Ok(probe) = serde_json::from_slice::<EphemeralNodeProbe>(&kv.value) {
+                    let owner = probe.stat.ephemeral_owner;
+                    if owner != 0
+                        && !active_sessions.contains_key(&owner)
+                        && !orphaned_sids.contains(&owner)
+                    {
+                        if self.load_session(owner).await?.is_none() {
+                            orphaned_sids.push(owner);
+                        }
                     }
                 }
             }
-        }
-        for sid in &orphaned_sids {
-            let paths = match self.destroy_session_and_ephemerals_with_paths(*sid).await {
-                Ok((_, paths)) => paths,
-                Err(_) => Vec::new(),
-            };
-            if !expired_ids.contains(sid) {
-                out.push((*sid, paths));
+            for sid in &orphaned_sids {
+                let paths = match self.destroy_session_and_ephemerals_with_paths(*sid).await {
+                    Ok((_, paths)) => paths,
+                    Err(_) => Vec::new(),
+                };
+                if !expired_ids.contains(sid) {
+                    out.push((*sid, paths));
+                }
             }
+        }
+
+        if out.is_empty() {
+            self.last_orphan_sweep_rev
+                .store(sess_rev, Ordering::Release);
+            self.earliest_session_expiry_ms
+                .store(min_expiry, Ordering::Release);
+            if self.backend.status().current_revision == sess_rev {
+                self.last_reap_rev.store(sess_rev, Ordering::Release);
+            } else {
+                self.last_reap_rev.store(-1, Ordering::Release);
+            }
+        } else {
+            self.last_reap_rev.store(-1, Ordering::Release);
+            self.last_orphan_sweep_rev.store(-1, Ordering::Release);
         }
         Ok(out)
     }

@@ -217,12 +217,51 @@ pub fn decode_frame(raw: &[u8]) -> Option<(u16, &[u8])> {
     Some((op, &raw[start..end]))
 }
 
-/// Write a length-prefixed (`[u32 BE frame_len][frame]`) pure binary ZAP frame to an async stream.
+/// Write a length-prefixed (`[u32 BE frame_len][frame]`) pure binary ZAP frame in one coalesced syscall.
 pub async fn write_stream_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> io::Result<()> {
     let len = u32::try_from(frame.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
-    w.write_all(&len.to_be_bytes()).await?;
-    w.write_all(frame).await?;
+    let prefix = len.to_be_bytes();
+    if frame.is_empty() {
+        w.write_all(&prefix).await?;
+    } else if w.is_write_vectored() {
+        let mut head: &[u8] = &prefix;
+        let mut tail: &[u8] = frame;
+        while !head.is_empty() || !tail.is_empty() {
+            let bufs = [io::IoSlice::new(head), io::IoSlice::new(tail)];
+            let slices: &[io::IoSlice<'_>] = if head.is_empty() {
+                &bufs[1..2]
+            } else if tail.is_empty() {
+                &bufs[0..1]
+            } else {
+                &bufs[..]
+            };
+            let n = w.write_vectored(slices).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "si_at_home_zap: short write",
+                ));
+            }
+            if n < head.len() {
+                head = &head[n..];
+            } else {
+                let rem = n - head.len();
+                head = &[];
+                tail = &tail[rem..];
+            }
+        }
+    } else if 4 + frame.len() <= 4096 {
+        let mut stack = [0u8; 4096];
+        stack[..4].copy_from_slice(&prefix);
+        stack[4..4 + frame.len()].copy_from_slice(frame);
+        w.write_all(&stack[..4 + frame.len()]).await?;
+    } else {
+        let mut buf = Vec::with_capacity(4 + frame.len());
+        buf.extend_from_slice(&prefix);
+        buf.extend_from_slice(frame);
+        w.write_all(&buf).await?;
+    }
     w.flush().await
 }
 

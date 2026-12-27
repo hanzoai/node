@@ -5,8 +5,59 @@
 //! Matches `pkg/drivers/quasar/zap.go`.
 
 use crate::ha::backend::{BackendError, BatchOp, KeyValue};
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Configures a TCP socket for lowest-latency ZAP / Quasar fabric traffic:
+/// disables Nagle (`TCP_NODELAY`) and enables fast OS TCP keepalives so dead
+/// peers over ZT or LAN are evicted promptly instead of hanging idle pools.
+pub fn configure_low_latency_tcp(stream: &tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let on: libc::c_int = 1;
+        // SAFETY: `fd` is a valid open socket owned by `stream` and `on` points
+        // to a properly aligned `c_int` of length `size_of::<c_int>()`.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                &on as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let idle: libc::c_int = 15;
+                let intvl: libc::c_int = 5;
+                let cnt: libc::c_int = 3;
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPIDLE,
+                    &idle as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    &intvl as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPCNT,
+                    &cnt as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+}
 
 pub const ZAP_HEADER_SIZE: usize = 20;
 pub const ZAP_VERSION: u8 = 1;
@@ -71,7 +122,9 @@ pub fn compute_frame_crc(hdr: &[u8], payload: &[u8]) -> u32 {
     h.finalize()
 }
 
-pub fn encode_frame(f: &ZapFrame) -> io::Result<Vec<u8>> {
+/// Builds the 20-byte CRC-protected ZAP1 header on the stack (zero heap allocations).
+#[inline]
+pub fn encode_frame_header(f: &ZapFrame) -> io::Result<[u8; ZAP_HEADER_SIZE]> {
     if f.payload.len() > MAX_FRAME_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -81,32 +134,175 @@ pub fn encode_frame(f: &ZapFrame) -> io::Result<Vec<u8>> {
             ),
         ));
     }
-    let mut buf = vec![0u8; ZAP_HEADER_SIZE + f.payload.len()];
-    buf[0..4].copy_from_slice(&ZAP_MAGIC);
-    buf[4] = ZAP_VERSION;
-    buf[5] = f.msg_type;
-    buf[6..8].copy_from_slice(&f.flags.to_le_bytes());
-    buf[8..12].copy_from_slice(&(f.payload.len() as u32).to_le_bytes());
-    buf[12..16].copy_from_slice(&f.req_id.to_le_bytes());
-    buf[ZAP_HEADER_SIZE..].copy_from_slice(&f.payload);
-    let crc = compute_frame_crc(&buf[..ZAP_HEADER_SIZE], &f.payload);
-    buf[16..20].copy_from_slice(&crc.to_le_bytes());
+    let mut hdr = [0u8; ZAP_HEADER_SIZE];
+    hdr[0..4].copy_from_slice(&ZAP_MAGIC);
+    hdr[4] = ZAP_VERSION;
+    hdr[5] = f.msg_type;
+    hdr[6..8].copy_from_slice(&f.flags.to_le_bytes());
+    hdr[8..12].copy_from_slice(&(f.payload.len() as u32).to_le_bytes());
+    hdr[12..16].copy_from_slice(&f.req_id.to_le_bytes());
+    let crc = compute_frame_crc(&hdr, &f.payload);
+    hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+    Ok(hdr)
+}
+
+/// Appends a complete ZAP1 frame into `dst` without allocating when capacity suffices.
+#[allow(dead_code)]
+pub fn encode_frame_into(f: &ZapFrame, dst: &mut Vec<u8>) -> io::Result<usize> {
+    let hdr = encode_frame_header(f)?;
+    let total = ZAP_HEADER_SIZE + f.payload.len();
+    dst.reserve(total);
+    dst.extend_from_slice(&hdr);
+    dst.extend_from_slice(&f.payload);
+    Ok(total)
+}
+
+#[allow(dead_code)]
+pub fn encode_frame(f: &ZapFrame) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(ZAP_HEADER_SIZE + f.payload.len());
+    encode_frame_into(f, &mut buf)?;
     Ok(buf)
 }
 
-pub fn write_frame<W: Write>(w: &mut W, f: &ZapFrame) -> io::Result<usize> {
-    let buf = encode_frame(f)?;
-    w.write_all(&buf)?;
-    Ok(buf.len())
+/// Writes `(head, tail)` in a single `writev` syscall when the writer supports
+/// vectored I/O, looping cleanly on partial writes or `Interrupted`.
+#[allow(dead_code)]
+fn write_all_vectored_sync<W: Write>(w: &mut W, mut head: &[u8], mut tail: &[u8]) -> io::Result<()> {
+    while !head.is_empty() || !tail.is_empty() {
+        let mut bufs = [IoSlice::new(head), IoSlice::new(tail)];
+        let slices: &[IoSlice<'_>] = if head.is_empty() {
+            &bufs[1..2]
+        } else if tail.is_empty() {
+            &bufs[0..1]
+        } else {
+            &bufs[..]
+        };
+        match w.write_vectored(slices) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "zap: failed to write whole frame",
+                ));
+            }
+            Ok(n) => {
+                if n < head.len() {
+                    head = &head[n..];
+                } else {
+                    let rem = n - head.len();
+                    head = &[];
+                    tail = &tail[rem..];
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+        let _ = &mut bufs;
+    }
+    Ok(())
 }
 
+/// Writes `(head, tail)` in a single `writev` syscall on vectored async streams
+/// (zero heap allocations and zero payload memcpy).
+async fn write_all_vectored_async<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    mut head: &[u8],
+    mut tail: &[u8],
+) -> io::Result<()> {
+    while !head.is_empty() || !tail.is_empty() {
+        let bufs = [IoSlice::new(head), IoSlice::new(tail)];
+        let slices: &[IoSlice<'_>] = if head.is_empty() {
+            &bufs[1..2]
+        } else if tail.is_empty() {
+            &bufs[0..1]
+        } else {
+            &bufs[..]
+        };
+        let n = w.write_vectored(slices).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zap: failed to write whole frame",
+            ));
+        }
+        if n < head.len() {
+            head = &head[n..];
+        } else {
+            let rem = n - head.len();
+            head = &[];
+            tail = &tail[rem..];
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn write_frame<W: Write>(w: &mut W, f: &ZapFrame) -> io::Result<usize> {
+    let hdr = encode_frame_header(f)?;
+    let total = ZAP_HEADER_SIZE + f.payload.len();
+    if f.payload.is_empty() {
+        w.write_all(&hdr)?;
+    } else if total <= 4096 {
+        let mut stack = [0u8; 4096];
+        stack[..ZAP_HEADER_SIZE].copy_from_slice(&hdr);
+        stack[ZAP_HEADER_SIZE..total].copy_from_slice(&f.payload);
+        w.write_all(&stack[..total])?;
+    } else {
+        write_all_vectored_sync(w, &hdr, &f.payload)?;
+    }
+    Ok(total)
+}
+
+#[allow(dead_code)]
 pub async fn write_frame_async<W: AsyncWrite + Unpin>(
     w: &mut W,
     f: &ZapFrame,
 ) -> io::Result<usize> {
-    let buf = encode_frame(f)?;
-    w.write_all(&buf).await?;
-    Ok(buf.len())
+    let hdr = encode_frame_header(f)?;
+    let total = ZAP_HEADER_SIZE + f.payload.len();
+    if f.payload.is_empty() {
+        w.write_all(&hdr).await?;
+    } else if w.is_write_vectored() {
+        write_all_vectored_async(w, &hdr, &f.payload).await?;
+    } else if total <= 4096 {
+        let mut stack = [0u8; 4096];
+        stack[..ZAP_HEADER_SIZE].copy_from_slice(&hdr);
+        stack[ZAP_HEADER_SIZE..total].copy_from_slice(&f.payload);
+        w.write_all(&stack[..total]).await?;
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(&f.payload);
+        w.write_all(&buf).await?;
+    }
+    Ok(total)
+}
+
+/// Writes one ZAP1 frame using a caller-owned reusable scratch buffer when the
+/// underlying writer is not vectored (e.g. TLS), or direct zero-copy `writev`
+/// on vectored sockets. Caps scratch capacity at 64 KiB to keep idle RSS low.
+pub async fn write_frame_async_with_buf<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    f: &ZapFrame,
+    scratch: &mut Vec<u8>,
+) -> io::Result<usize> {
+    let hdr = encode_frame_header(f)?;
+    let total = ZAP_HEADER_SIZE + f.payload.len();
+    if f.payload.is_empty() {
+        w.write_all(&hdr).await?;
+    } else if w.is_write_vectored() {
+        write_all_vectored_async(w, &hdr, &f.payload).await?;
+    } else {
+        scratch.clear();
+        scratch.reserve(total);
+        scratch.extend_from_slice(&hdr);
+        scratch.extend_from_slice(&f.payload);
+        w.write_all(scratch).await?;
+        if scratch.capacity() > 64 * 1024 {
+            scratch.clear();
+            scratch.shrink_to(16 * 1024);
+        }
+    }
+    Ok(total)
 }
 
 /// Reads a single CRC-verified ZAP1 frame. Returns `Ok(None)` on clean EOF at frame boundary.
@@ -1268,4 +1464,212 @@ pub fn decode_bft_sync_resp(b: &[u8]) -> io::Result<BftSyncResp> {
         bundles.push((cert_bytes, rec_bytes));
     }
     Ok(BftSyncResp { term, bundles })
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+    use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend};
+    use crate::ha::wal::ZapWal;
+    use std::time::Instant;
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn summarize_us(samples_ns: &mut [u64]) -> (f64, f64, f64) {
+        samples_ns.sort_unstable();
+        let pct = |p: f64| -> f64 {
+            let idx = (((samples_ns.len() as f64) * p) as usize)
+                .min(samples_ns.len().saturating_sub(1));
+            samples_ns[idx] as f64 / 1000.0
+        };
+        (pct(0.50), pct(0.95), pct(0.99))
+    }
+
+    #[tokio::test]
+    async fn bench_zap1_frame_and_wal_latency() {
+        for payload_len in [256usize, 4096usize] {
+            let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = ln.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = ln.accept().await.unwrap();
+                let _ = sock.set_nodelay(true);
+                while let Ok(Some((mut f, _))) = read_frame_async(&mut sock).await {
+                    f.msg_type = MSG_HEARTBEAT_RESP;
+                    if write_frame_async(&mut sock, &f).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut cli = TcpStream::connect(addr).await.unwrap();
+            let _ = cli.set_nodelay(true);
+            let frame = ZapFrame {
+                msg_type: MSG_HEARTBEAT_REQ,
+                flags: 0,
+                req_id: 1,
+                payload: vec![0xABu8; payload_len],
+            };
+
+            // Warmup
+            for i in 0..50u32 {
+                let mut f = frame.clone();
+                f.req_id = i;
+                write_frame_async(&mut cli, &f).await.unwrap();
+                let (resp, _) = read_frame_async(&mut cli).await.unwrap().unwrap();
+                assert_eq!(resp.req_id, i);
+            }
+
+            let iters = 1000usize;
+            let mut lat_ns = Vec::with_capacity(iters);
+            let t_all = Instant::now();
+            for i in 0..iters as u32 {
+                let mut f = frame.clone();
+                f.req_id = i;
+                let t0 = Instant::now();
+                write_frame_async(&mut cli, &f).await.unwrap();
+                let (resp, _) = read_frame_async(&mut cli).await.unwrap().unwrap();
+                lat_ns.push(t0.elapsed().as_nanos() as u64);
+                assert_eq!(resp.req_id, i);
+            }
+            let total_s = t_all.elapsed().as_secs_f64();
+            let (p50, p95, p99) = summarize_us(&mut lat_ns);
+            eprintln!(
+                "BENCH_ZAP1_RTT payload={}B iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+                payload_len,
+                iters,
+                p50,
+                p95,
+                p99,
+                iters as f64 / total_s
+            );
+            drop(cli);
+            server.await.unwrap();
+        }
+
+        // Quasar WAL batch append benchmark (100 batches x 32 records)
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = ZapWal::open(dir.path(), false, |_| Ok(())).unwrap();
+        let batch: Vec<WalRecord> = (0..32)
+            .map(|i| WalRecord {
+                rec_type: MSG_LOG_ENTRY,
+                term: 1,
+                revision: i + 1,
+                create_revision: i + 1,
+                version: 1,
+                lease: 0,
+                created: true,
+                deleted: false,
+                key: format!("/registry/pods/default/pod-{i:04}"),
+                value: Some(vec![0x5Au8; 256]),
+                compact_revision: 0,
+            })
+            .collect();
+        let batches = 100usize;
+        let mut wal_ns = Vec::with_capacity(batches);
+        let t_all = Instant::now();
+        for _ in 0..batches {
+            let t0 = Instant::now();
+            wal.append(&batch).unwrap();
+            wal_ns.push(t0.elapsed().as_nanos() as u64);
+        }
+        let total_s = t_all.elapsed().as_secs_f64();
+        let (p50, p95, p99) = summarize_us(&mut wal_ns);
+        eprintln!(
+            "BENCH_ZAP_WAL_BATCH batch=32x256B batches={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rec/s",
+            batches,
+            p50,
+            p95,
+            p99,
+            (batches * 32) as f64 / total_s
+        );
+        wal.close().unwrap();
+
+        // Quasar :2380 peer RPC roundtrip (2-node live peer mesh heartbeat)
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let p1 = crate::proc::free_port().unwrap();
+        let p2 = crate::proc::free_port().unwrap();
+        let peers = format!("n1@127.0.0.1:{p1},n2@127.0.0.1:{p2}");
+        let dsn1 = format!(
+            "quasar://{}?node-id=n1&listen=127.0.0.1:{p1}&advertise=127.0.0.1:{p1}&peers={peers}&quorum=2&sync=false",
+            dir1.path().display()
+        );
+        let dsn2 = format!(
+            "quasar://{}?node-id=n2&listen=127.0.0.1:{p2}&advertise=127.0.0.1:{p2}&peers={peers}&quorum=2&sync=false",
+            dir2.path().display()
+        );
+        let b1 = QuasarBackend::open(parse_quasar_dsn(&dsn1).unwrap()).await.unwrap();
+        let b2 = QuasarBackend::open(parse_quasar_dsn(&dsn2).unwrap()).await.unwrap();
+        use crate::ha::backend::StorageBackend;
+        b1.start().await.unwrap();
+        b2.start().await.unwrap();
+        // Wait for quorum
+        for _ in 0..100 {
+            if b1.status().has_quorum && b2.status().has_quorum {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(b1.status().has_quorum);
+        // Benchmark linearizable read_index / get across the peer mesh
+        let _ = b1.create("/bench/k", b"v".to_vec(), 0).await.unwrap();
+        for _ in 0..20 {
+            let _ = b2.get("/bench/k", 0, false).await.unwrap();
+        }
+        let rpc_iters = 200usize;
+        let mut rpc_ns = Vec::with_capacity(rpc_iters);
+        let t_rpc = Instant::now();
+        for _ in 0..rpc_iters {
+            let t0 = Instant::now();
+            let (_, kv) = b2.get("/bench/k", 0, false).await.unwrap();
+            rpc_ns.push(t0.elapsed().as_nanos() as u64);
+            assert!(kv.is_some());
+        }
+        let rpc_s = t_rpc.elapsed().as_secs_f64();
+        let (p50, p95, p99) = summarize_us(&mut rpc_ns);
+        eprintln!(
+            "BENCH_QUASAR_2380_LINEARIZABLE_GET iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            rpc_iters,
+            p50,
+            p95,
+            p99,
+            rpc_iters as f64 / rpc_s
+        );
+        b1.stop().await;
+        b2.stop().await;
+    }
+
+    #[tokio::test]
+    async fn vectored_and_scratch_zap1_writers_match_encode_frame_byte_for_byte() {
+        for payload_len in [0usize, 1, 256, 4096, 4097, 80_000] {
+            let f = ZapFrame {
+                msg_type: MSG_APPEND_REQ,
+                flags: 0x0042,
+                req_id: 0x1234_5678,
+                payload: (0..payload_len).map(|i| (i % 251) as u8).collect(),
+            };
+            let expected = encode_frame(&f).unwrap();
+
+            let mut sync_out = Vec::new();
+            let n = write_frame(&mut sync_out, &f).unwrap();
+            assert_eq!(n, expected.len());
+            assert_eq!(sync_out, expected);
+
+            let mut async_out = Vec::new();
+            let n2 = write_frame_async(&mut async_out, &f).await.unwrap();
+            assert_eq!(n2, expected.len());
+            assert_eq!(async_out, expected);
+
+            let mut scratch = Vec::new();
+            let mut scratch_out = Vec::new();
+            let n3 = write_frame_async_with_buf(&mut scratch_out, &f, &mut scratch)
+                .await
+                .unwrap();
+            assert_eq!(n3, expected.len());
+            assert_eq!(scratch_out, expected);
+            assert!(
+                scratch.capacity() <= 64 * 1024,
+                "scratch buffer must stay bounded for idle RSS"
+            );
+        }
+    }
 }

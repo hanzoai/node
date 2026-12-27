@@ -1054,10 +1054,12 @@ impl MeshFabric {
         let mut stream = tokio::time::timeout(Duration::from_millis(900), TcpStream::connect(target))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
+        let _ = stream.set_nodelay(true);
         let payload = serde_json::to_vec(&self.gossip_envelope()).map_err(io::Error::other)?;
-        let len = (payload.len() as u32).to_be_bytes();
-        stream.write_all(&len).await?;
-        stream.write_all(&payload).await?;
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        stream.write_all(&frame).await?;
         stream.flush().await?;
 
         let mut rlen = [0u8; 4];
@@ -1096,6 +1098,7 @@ impl MeshFabric {
         tokio::spawn(async move {
             while !me_tcp.stopped.load(Ordering::Relaxed) {
                 let Ok((mut conn, _)) = tcp.accept().await else { break };
+                let _ = conn.set_nodelay(true);
                 let fabric = Arc::clone(&me_tcp);
                 tokio::spawn(async move {
                     let mut len_buf = [0u8; 4];
