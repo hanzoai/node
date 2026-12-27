@@ -102,6 +102,12 @@ pub enum SettlementState {
         payload_sha256: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         included_block: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_calldata: Option<String>,
     },
     /// Verified on-chain finality: receipt `status == 1`, `block_number <= finalized_head`.
     Finalized {
@@ -213,6 +219,8 @@ pub(super) struct DurableSettlementStore {
     pub(super) entries: BTreeMap<String, SettlementState>,
     pub(super) settlement_to_key: BTreeMap<String, String>,
     pub(super) tx_to_key: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) finalized_heads: BTreeMap<u64, u64>,
 }
 
 impl DurableSettlementStore {
@@ -220,10 +228,36 @@ impl DurableSettlementStore {
         let Some(p) = path else {
             return Self::default();
         };
-        std::fs::read(p)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        if !p.exists() {
+            return Self::default();
+        }
+        match std::fs::read(p) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(store) => store,
+                Err(e) => {
+                    eprintln!(
+                        "[network_worker::settlement] failed to parse durable settlement store {}: {e}",
+                        p.display()
+                    );
+                    Self::default()
+                }
+            },
+            Err(e) => {
+                eprintln!(
+                    "[network_worker::settlement] failed to read durable settlement store {}: {e}",
+                    p.display()
+                );
+                Self::default()
+            }
+        }
+    }
+
+    pub(super) fn advance_finalized_head(&mut self, chain_id: u64, finalized_head: u64) -> u64 {
+        let entry = self.finalized_heads.entry(chain_id).or_insert(0);
+        if finalized_head > *entry {
+            *entry = finalized_head;
+        }
+        *entry
     }
 
     pub(super) fn persist(&self, path: Option<&PathBuf>) -> Result<(), String> {

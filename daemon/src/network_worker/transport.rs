@@ -218,7 +218,21 @@ impl NetworkWorker {
                     Some(_) = settle_rx.recv() => {
                         if let Some(ref sc) = self.settlement {
                             let sc_clone = Arc::clone(sc);
-                            let _ = tokio::task::spawn_blocking(move || sc_clone.poll_and_settle_once()).await;
+                            match tokio::task::spawn_blocking(move || sc_clone.poll_and_settle_once()).await {
+                                Ok(Ok(_report)) => {}
+                                Ok(Err(e)) => {
+                                    eprintln!("[network_worker] settlement cycle failed on ZAP push: {e}");
+                                    self.state.lock().unwrap().last_error =
+                                        Some(format!("settlement: {e}"));
+                                }
+                                Err(join_err) => {
+                                    eprintln!(
+                                        "[network_worker] settlement task join error on ZAP push: {join_err}"
+                                    );
+                                    self.state.lock().unwrap().last_error =
+                                        Some(format!("settlement task error: {join_err}"));
+                                }
+                            }
                         }
                     }
                     _ = self.idle_notify.notified() => {
@@ -260,6 +274,44 @@ impl NetworkWorker {
             return Ok(());
         }
         Err("network_worker: shared ZapClient not attached".to_string())
+    }
+}
+
+pub(super) fn run_zap_unary_sync(
+    zap: &Arc<crate::zap_client::ZapClient>,
+    method: u32,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<(u32, Vec<u8>), String> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => match handle.runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(|| {
+                handle.block_on(zap.call_unary(method, payload, timeout))
+            })
+            .map_err(|e| e.to_string()),
+            _ => {
+                let zap_c = Arc::clone(zap);
+                let body = payload.to_vec();
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("zap bridge runtime: {e}"))?;
+                    rt.block_on(zap_c.call_unary(method, &body, timeout))
+                        .map_err(|e| e.to_string())
+                })
+                .join()
+                .map_err(|_| "zap bridge thread panicked".to_string())?
+            }
+        },
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("zap bridge runtime: {e}"))?;
+            rt.block_on(zap.call_unary(method, payload, timeout))
+                .map_err(|e| e.to_string())
+        }
     }
 }
 

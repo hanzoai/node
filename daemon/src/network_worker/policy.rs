@@ -13,7 +13,6 @@ use super::COMMUNITY_SHARE_SCOPE;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -288,11 +287,10 @@ impl ContributionPolicy {
         }
     }
 
-    /// Verifies the `hanzo-contribution-v1` signature & SHA-256 digest.
+    /// Verifies the `hanzo-contribution-v1` FIPS 204 ML-DSA-65 signature & SHA-256 digest.
     ///
-    /// Supports FIPS 204 ML-DSA-65 (1952-byte pubkey, 3309-byte sig) as the primary
-    /// post-quantum format and retains compatibility for legacy local CLI policy files
-    /// signed with 32-byte Ed25519 keys. (Compute receipts strictly require ML-DSA-65.)
+    /// Strictly requires FIPS 204 ML-DSA-65 (1952-byte pubkey, 3309-byte signature) and
+    /// unconditionally rejects unsigned payloads and legacy 32-byte Ed25519 keys/64-byte sigs.
     pub fn verify_signature(&self) -> Result<(), String> {
         if self.version != 1 {
             return Err(format!(
@@ -318,20 +316,8 @@ impl ContributionPolicy {
         let sig_bytes = B64_STD
             .decode(self.signature_b64.trim())
             .map_err(|e| format!("invalid base64 signature_b64: {e}"))?;
-        if pub_bytes.len() == MLDSA65_PUBKEY_BYTES {
-            mldsa65_verify(&pub_bytes, self.payload_sha256.as_bytes(), &sig_bytes)
-                .map_err(|e| format!("invalid ML-DSA-65 signature on contribution policy: {e}"))
-        } else if pub_bytes.len() == 32 && sig_bytes.len() == 64 {
-            UnparsedPublicKey::new(&ED25519, &pub_bytes)
-                .verify(self.payload_sha256.as_bytes(), &sig_bytes)
-                .map_err(|_| "invalid Ed25519 signature on contribution policy".to_string())
-        } else {
-            Err(format!(
-                "unsupported contribution policy key/signature lengths ({}/{})",
-                pub_bytes.len(),
-                sig_bytes.len()
-            ))
-        }
+        mldsa65_verify(&pub_bytes, self.payload_sha256.as_bytes(), &sig_bytes)
+            .map_err(|e| format!("invalid ML-DSA-65 signature on contribution policy: {e}"))
     }
 
     /// Strictly fail-closed opt-in check: returns `Ok(())` ONLY when:
@@ -452,7 +438,14 @@ impl NodeKeypair {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                if let Err(e) =
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                {
+                    eprintln!(
+                        "[network_worker] failed to chmod 0700 {}: {e}",
+                        parent.display()
+                    );
+                }
             }
         }
         let (kp, seed) = Self::generate()?;
@@ -541,7 +534,7 @@ fn parse_seed_32(raw: &[u8]) -> Result<[u8; 32], String> {
 
 fn write_key_file_0600(path: &Path, seed: &[u8; 32]) -> Result<(), String> {
     let content = format!("{}\n", hex_lower(seed));
-    let tmp = path.with_extension("ed25519.tmp");
+    let tmp = path.with_extension("mldsa65.tmp");
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -573,7 +566,12 @@ fn ensure_key_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            eprintln!(
+                "[network_worker] failed to chmod 0600 {}: {e}",
+                path.display()
+            );
+        }
     }
     #[cfg(not(unix))]
     {

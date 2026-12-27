@@ -6,14 +6,14 @@
 //!
 //! Security & isolation invariants (strictly fail-closed):
 //! - Remains **completely dormant** unless `~/.hanzo/contribute/policy.json` exists,
-//!   parses cleanly (and passes Ed25519 `hanzo-contribution-v1` verification when signed),
+//!   parses cleanly (and passes FIPS 204 ML-DSA-65 `hanzo-contribution-v1` verification when signed),
 //!   and sets `enabled == true && zen8_beta_opt_in == true && share_scope == "network"`.
 //! - Never reads, exposes, or forwards personal `provider_accounts` or `source_providers`.
 //! - Local defense-in-depth validator (`validate_leased_task`) accepts ONLY allowlisted
 //!   typed workload classes and unconditionally rejects `shell`/`exec`/`command`/
 //!   `blind_holdout` workloads or models exceeding the node's safe memory tier.
 //! - Signs work receipts with the node's persistent FIPS 204 ML-DSA-65 key
-//!   (`~/.hanzo/contribute/node.ed25519`, mode `0600`) using unified `hanzo-receipt-v1:`
+//!   (32-byte seed at `cfg.key_path`, mode `0600`) using unified `hanzo-receipt-v1:`
 //!   domain separation matching Cloud `apps/o11y/poai_ingest.go` (`hanzo.ai/o11y/pkg/poaireceipt`).
 //! - Respects `when_idle_only` and `max_gpu_util <= 5%` headroom checks before leasing.
 //! - On-chain `SettlementClient` is strictly opt-in and fail-closed unless a chain RPC
@@ -78,9 +78,10 @@ pub use protocol::{
 #[allow(unused_imports)]
 pub use settlement::{
     encode_poai_calldata, encode_signed_pq_poai_tx, submit_pq_poai_tx_rpc,
-    verify_pq_safe_payout_recipient_rpc, verify_tx_finality_rpc, EncodedPqPoaiTx,
-    PoaiPrecompileCall, SettlementClient, SettlementConfig, SettlementCycleReport, SettlementKind,
-    SettlementRecord, SettlementRpcPayload, TxFinalityStatus, BARE_CLASSICAL_EOA_FROZEN_ERR,
+    verify_pq_safe_payout_recipient_rpc, verify_settlement_tx_finality_rpc,
+    verify_tx_finality_rpc, EncodedPqPoaiTx, ExpectedSettlementTx, PoaiPrecompileCall,
+    SettlementClient, SettlementConfig, SettlementCycleReport, SettlementKind, SettlementRecord,
+    SettlementRpcPayload, TxFinalityStatus, BARE_CLASSICAL_EOA_FROZEN_ERR,
     DEFAULT_PQ_MAX_FEE_PER_GAS, DEFAULT_PQ_MAX_PRIORITY_FEE_PER_GAS, DEFAULT_PQ_POAI_GAS_LIMIT,
     POAI_PRECOMPILE_ADDRESS, POAI_SELECTOR_APPLY_ANCHOR, POAI_SELECTOR_MINT, PQ_TX_CONTEXT,
     PQ_TX_TYPE,
@@ -296,9 +297,12 @@ impl NetworkWorker {
     }
 
     /// Attaches the daemon-wide shared multiplexed `/v1/zap` client so community
-    /// network compute tasks and receipt ACKs share one authenticated connection
-    /// with `tasks_worker` and other subsystems.
+    /// network compute tasks, receipt ACKs, and settlement calls share one
+    /// authenticated Pure-PQ ZAP connection with `tasks_worker` and other subsystems.
     pub fn set_shared_zap(&self, client: Arc<crate::zap_client::ZapClient>) {
+        if let Some(ref sc) = self.settlement {
+            sc.set_shared_zap(Arc::clone(&client));
+        }
         *self.shared_zap.lock().unwrap() = Some(client);
     }
 
@@ -426,7 +430,7 @@ impl NetworkWorker {
         Ok(policy)
     }
 
-    /// Loads or creates the persistent Ed25519 node signing keypair at `cfg.key_path` (`chmod 600`).
+    /// Loads or creates the persistent FIPS 204 ML-DSA-65 node signing keypair at `cfg.key_path` (`chmod 600`).
     pub fn ensure_keypair(&self) -> Result<Arc<NodeKeypair>, String> {
         let mut guard = self.keypair.lock().unwrap();
         if let Some(ref kp) = *guard {
@@ -1198,7 +1202,18 @@ impl NetworkWorker {
         let outcome = self.submit_receipt(&submit_req).await?;
         if let Some(ref sc) = self.settlement {
             let sc_clone = Arc::clone(sc);
-            let _ = tokio::task::spawn_blocking(move || sc_clone.poll_and_settle_once()).await;
+            match tokio::task::spawn_blocking(move || sc_clone.poll_and_settle_once()).await {
+                Ok(Ok(_report)) => {}
+                Ok(Err(e)) => {
+                    eprintln!("[network_worker] settlement cycle failed: {e}");
+                    self.state.lock().unwrap().last_error = Some(format!("settlement: {e}"));
+                }
+                Err(join_err) => {
+                    eprintln!("[network_worker] settlement task join error: {join_err}");
+                    self.state.lock().unwrap().last_error =
+                        Some(format!("settlement task error: {join_err}"));
+                }
+            }
         }
         Ok(TickOutcome::TaskCompleted {
             task_id: lease.task_id,

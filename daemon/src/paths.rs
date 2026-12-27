@@ -85,11 +85,21 @@ pub fn contribute_policy() -> PathBuf {
     )
 }
 
-/// `~/.hanzo/contribute/node.ed25519`: persistent Ed25519 community node signing key (mode 0600).
+/// `~/.hanzo/contribute/node.ed25519`: persistent 32-byte seed for the FIPS 204 ML-DSA-65 community node signing key (mode 0600).
 pub fn contribute_key() -> PathBuf {
     resolve_contribute_file(
         std::env::var("HANZO_CONTRIBUTE_KEY_PATH").ok().as_deref(),
         "node.ed25519",
+    )
+}
+
+/// `~/.hanzo/contribute/settlement_outbox.json`: durable idempotent on-chain settlement outbox (mode 0600).
+pub fn contribute_settlement_state() -> PathBuf {
+    resolve_contribute_file(
+        std::env::var("HANZO_CONTRIBUTE_SETTLEMENT_STATE_PATH")
+            .ok()
+            .as_deref(),
+        "settlement_outbox.json",
     )
 }
 

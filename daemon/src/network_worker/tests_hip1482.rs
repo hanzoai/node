@@ -1276,3 +1276,665 @@ async fn tee_report_propagates_in_json_registration_heartbeat_and_zap_tlv() {
     stop.store(true, Ordering::SeqCst);
     let _ = srv.join();
 }
+
+#[test]
+fn contribution_policy_rejects_legacy_ed25519_requires_mldsa65() {
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let ed_kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let ed_pub = ed_kp.public_key().as_ref();
+    let ed_node_id = format!("node-{}", hex_lower(&Sha256::digest(ed_pub)[..8]));
+
+    let mut ed_policy = ContributionPolicy {
+        version: 1,
+        node_id: ed_node_id,
+        public_key_b64: B64_STD.encode(ed_pub),
+        network: "mainnet".into(),
+        enabled: true,
+        consent_granted: Some(true),
+        share_scope: "network".into(),
+        execution_classes: vec!["zen8-evo".into()],
+        max_cpu_cores: Some(4),
+        max_memory_gb: Some(16),
+        max_gpu_percent: Some(5),
+        hours_per_day: Some(24.0),
+        schedule: None,
+        zen8_beta_opt_in: true,
+        light_verifier: false,
+        min_availability_pct: Some(99.0),
+        qualification_hours: Some(24),
+        committed_epoch_hours: Some(24),
+        when_idle_only: Some(true),
+        stake_amount: Some(0.0),
+        owner_subject: None,
+        org_id: None,
+        issued_at_unix: 1_766_500_000,
+        nonce: "nonce-ed25519-reject".into(),
+        payload_sha256: String::new(),
+        signature_b64: String::new(),
+    };
+    let pre = ed_policy.canonical_preimage();
+    ed_policy.payload_sha256 = hex_lower(&Sha256::digest(pre.as_bytes()));
+    ed_policy.signature_b64 = B64_STD.encode(ed_kp.sign(ed_policy.payload_sha256.as_bytes()));
+
+    let err = ed_policy.verify_signature().unwrap_err();
+    assert!(
+        err.contains("Ed25519") || err.contains("ML-DSA-65"),
+        "expected Ed25519 rejection, got: {err}"
+    );
+    assert!(ed_policy.check_network_opt_in().is_err());
+
+    // Canonical ML-DSA-65 signed policy succeeds cleanly.
+    let (pq_kp, _) = NodeKeypair::generate().unwrap();
+    let mut pq_policy = ContributionPolicy {
+        node_id: pq_kp.node_id(),
+        public_key_b64: pq_kp.public_key_b64(),
+        ..ed_policy
+    };
+    let pq_pre = pq_policy.canonical_preimage();
+    pq_policy.payload_sha256 = hex_lower(&Sha256::digest(pq_pre.as_bytes()));
+    pq_policy.signature_b64 = pq_kp.sign_b64(pq_policy.payload_sha256.as_bytes());
+    pq_policy.check_network_opt_in().unwrap();
+}
+
+#[test]
+fn settlement_finality_requires_status1_emitting_contract_exact_calldata_and_finalized_head() {
+    let (auth_kp, _) = NodeKeypair::generate().unwrap();
+    let (relayer_kp, relayer_seed) = NodeKeypair::generate().unwrap();
+    let relayer_sender = relayer_kp.pq_evm_address();
+    let pq_safe = "0xf20a4a551234567890abcdef1234567890abcdef";
+    let mint_env = b"LWZP\x01strict-finality-mint-envelope";
+    let expected_calldata = format!(
+        "0x{}",
+        hex_lower(&encode_poai_calldata(POAI_SELECTOR_MINT, mint_env).unwrap())
+    );
+    let tx_hash_canonical = "0x4444444444444444444444444444444444444444444444444444444444444444";
+    let block_hash_100 = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+    let rec = sign_settlement_rec(
+        &auth_kp,
+        SettlementRecord {
+            settlement_id: "stl-strict-001".into(),
+            kind: SettlementKind::SiCredit,
+            device_id: "node-strict-001".into(),
+            owner_address: pq_safe.into(),
+            epoch_date: "2026-12-27".into(),
+            receipt_id: "rcpt-strict0000000001".into(),
+            si_credit_units: 42_000,
+            stake_amount_units: 0,
+            slash_bps: 0,
+            slash_reason: None,
+            fault_evidence: None,
+            poai_envelope_b64: Some(B64_STD.encode(mint_env)),
+            nonce: "n-strict-1".into(),
+            payload_sha256: String::new(),
+            signature_b64: String::new(),
+        },
+    );
+
+    // Volatile state_path=None MUST fail closed in poll_and_settle_once.
+    let volatile_client = SettlementClient::new(SettlementConfig {
+        enabled: true,
+        cloud_api: "http://127.0.0.1:9".into(),
+        chain_rpc_url: Some("http://127.0.0.1:9/rpc".into()),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some(POAI_PRECOMPILE_ADDRESS.into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
+        state_path: None,
+        ..Default::default()
+    });
+    assert!(volatile_client
+        .poll_and_settle_once()
+        .unwrap_err()
+        .contains("durable on-disk state_path"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+
+    let mode = Arc::new(AtomicU64::new(0));
+    let submit_calls = Arc::new(AtomicU64::new(0));
+    let ack_calls = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let list_payload = json!({ "settlements": [rec.clone()] });
+
+    let mode_c = Arc::clone(&mode);
+    let submit_c = Arc::clone(&submit_calls);
+    let ack_c = Arc::clone(&ack_calls);
+    let stop_c = Arc::clone(&stop);
+    let sender_c = relayer_sender.clone();
+    let calldata_c = expected_calldata.clone();
+    let srv = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let Some((method, path, body)) = read_http_req(&mut stream) else {
+                continue;
+            };
+            let m = mode_c.load(Ordering::SeqCst);
+            let (status_line, resp) = match (method.as_str(), path.as_str()) {
+                ("GET", "/v1/network/settlements") => ("200 OK", list_payload.to_string()),
+                ("POST", "/v1/admin/network/settlements/ack") => {
+                    ack_c.fetch_add(1, Ordering::SeqCst);
+                    if m == 7 {
+                        (
+                            "503 Service Unavailable",
+                            json!({ "error": "transient" }).to_string(),
+                        )
+                    } else {
+                        let v: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(v["status"], "finalized");
+                        assert_eq!(v["tx_hash"], tx_hash_canonical);
+                        ("200 OK", json!({ "ok": true }).to_string())
+                    }
+                }
+                ("POST", "/rpc") => {
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    let body = match v["method"].as_str().unwrap_or("") {
+                        "eth_chainId" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID),
+                        })
+                        .to_string(),
+                        "eth_getCode" => {
+                            json!({ "jsonrpc": "2.0", "id": 1, "result": "0x6080604052" })
+                                .to_string()
+                        }
+                        "eth_getTransactionCount" => {
+                            json!({ "jsonrpc": "2.0", "id": 1, "result": "0x0" }).to_string()
+                        }
+                        "eth_sendRawTransaction" => {
+                            submit_c.fetch_add(1, Ordering::SeqCst);
+                            json!({ "jsonrpc": "2.0", "id": 1, "result": tx_hash_canonical })
+                                .to_string()
+                        }
+                        "eth_getTransactionReceipt" => {
+                            if m == 0 {
+                                json!({ "jsonrpc": "2.0", "id": 1, "result": Value::Null })
+                                    .to_string()
+                            } else {
+                                let logs = match m {
+                                    1 => json!([]),
+                                    2 => json!([{
+                                        "address": "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                                        "removed": false,
+                                        "transactionHash": tx_hash_canonical,
+                                        "transactionIndex": "0x0",
+                                        "blockNumber": "0x64",
+                                        "blockHash": block_hash_100
+                                    }]),
+                                    3 => json!([{
+                                        "address": POAI_PRECOMPILE_ADDRESS,
+                                        "removed": true,
+                                        "transactionHash": tx_hash_canonical,
+                                        "transactionIndex": "0x0",
+                                        "blockNumber": "0x64",
+                                        "blockHash": block_hash_100
+                                    }]),
+                                    _ => json!([{
+                                        "address": POAI_PRECOMPILE_ADDRESS,
+                                        "removed": false,
+                                        "transactionHash": tx_hash_canonical,
+                                        "transactionIndex": "0x0",
+                                        "blockNumber": "0x64",
+                                        "blockHash": block_hash_100
+                                    }]),
+                                };
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": {
+                                        "transactionHash": tx_hash_canonical,
+                                        "from": sender_c,
+                                        "to": POAI_PRECOMPILE_ADDRESS,
+                                        "status": "0x1",
+                                        "blockNumber": "0x64",
+                                        "blockHash": block_hash_100,
+                                        "transactionIndex": "0x0",
+                                        "logs": logs
+                                    }
+                                })
+                                .to_string()
+                            }
+                        }
+                        "eth_getTransactionByHash" => {
+                            let input_hex = if m == 4 {
+                                "0x07000000deadbeef".to_string()
+                            } else {
+                                calldata_c.clone()
+                            };
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {
+                                    "hash": tx_hash_canonical,
+                                    "from": sender_c,
+                                    "to": POAI_PRECOMPILE_ADDRESS,
+                                    "input": input_hex,
+                                    "value": "0x0",
+                                    "chainId": format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID),
+                                    "blockNumber": "0x64",
+                                    "blockHash": block_hash_100,
+                                    "transactionIndex": "0x0"
+                                }
+                            })
+                            .to_string()
+                        }
+                        "eth_getBlockByNumber" => {
+                            let tag = v["params"][0].as_str().unwrap_or("");
+                            if tag == "finalized" {
+                                let num = if m == 5 { "0x63" } else { "0x65" };
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": {
+                                        "number": num,
+                                        "hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+                                        "transactions": []
+                                    }
+                                })
+                                .to_string()
+                            } else {
+                                let txs = if m == 6 {
+                                    json!(["0x9999999999999999999999999999999999999999999999999999999999999999"])
+                                } else {
+                                    json!([tx_hash_canonical])
+                                };
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": {
+                                        "number": "0x64",
+                                        "hash": block_hash_100,
+                                        "transactions": txs
+                                    }
+                                })
+                                .to_string()
+                            }
+                        }
+                        other => panic!("unexpected rpc method {other}"),
+                    };
+                    ("200 OK", body)
+                }
+                _ => ("404 Not Found", json!({ "error": "unexpected" }).to_string()),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("settlement_outbox.json");
+    let cfg = SettlementConfig {
+        enabled: true,
+        cloud_api: addr.clone(),
+        chain_rpc_url: Some(format!("{addr}/rpc")),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some(POAI_PRECOMPILE_ADDRESS.into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
+        admin_token: Some("tok".into()),
+        state_path: Some(state_path.clone()),
+        ..Default::default()
+    };
+    let client = SettlementClient::new(cfg.clone());
+
+    // Cycle 1: submits tx and persists Submitted with expected_calldata on disk.
+    let r1 = client.poll_and_settle_once().unwrap();
+    assert_eq!(r1.submitted, 1);
+    assert_eq!(r1.finalized, 0);
+    assert!(client.confirmed_tx_hash("stl-strict-001").is_none());
+
+    // Negative strict checks via verify_and_finalize_submitted_rpc:
+    for (bad_mode, needle) in [
+        (1, "lacks an execution log"),
+        (2, "lacks an execution log"),
+        (3, "removed log"),
+        (4, "calldata/input mismatch"),
+        (6, "does not uniquely contain transaction"),
+    ] {
+        mode.store(bad_mode, Ordering::SeqCst);
+        let err = client.verify_and_finalize_submitted_rpc(1).unwrap_err();
+        assert!(
+            err.contains(needle),
+            "mode {bad_mode}: expected error containing {needle:?}, got: {err}"
+        );
+        assert!(client.confirmed_tx_hash("stl-strict-001").is_none());
+    }
+
+    // Mode 5: unfinalized block stays Pending (never Finalized).
+    mode.store(5, Ordering::SeqCst);
+    let tr_pend = client.verify_and_finalize_submitted_rpc(1).unwrap();
+    assert!(matches!(tr_pend[0], FinalityTransition::Pending { .. }));
+    assert!(client.confirmed_tx_hash("stl-strict-001").is_none());
+
+    // Mode 7: valid finality persists Finalized on disk even if Cloud ACK returns 503.
+    mode.store(7, Ordering::SeqCst);
+    let r_fail_ack = client.poll_and_settle_once().unwrap();
+    assert_eq!(r_fail_ack.submitted, 0);
+    assert_eq!(r_fail_ack.skipped_duplicate, 1);
+    assert_eq!(
+        client.confirmed_tx_hash("stl-strict-001").as_deref(),
+        Some(tx_hash_canonical)
+    );
+    assert!(matches!(
+        client.settlement_state("stl-strict-001"),
+        Some(SettlementState::Finalized {
+            acknowledged: false,
+            ..
+        })
+    ));
+
+    // Reload from disk across restart + Mode 8 (Cloud ACK healthy): retries ACK cleanly with 0 re-submits!
+    mode.store(8, Ordering::SeqCst);
+    let reloaded = SettlementClient::new(cfg);
+    let r_ack_retry = reloaded.poll_and_settle_once().unwrap();
+    assert_eq!(r_ack_retry.submitted, 0);
+    assert_eq!(r_ack_retry.acknowledged, 1);
+    assert_eq!(r_ack_retry.skipped_duplicate, 1);
+    assert_eq!(submit_calls.load(Ordering::SeqCst), 1);
+    assert!(ack_calls.load(Ordering::SeqCst) >= 2);
+    assert!(matches!(
+        reloaded.settlement_state("stl-strict-001"),
+        Some(SettlementState::Finalized {
+            acknowledged: true,
+            ..
+        })
+    ));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settlement_client_prefers_pure_pq_zap_transport_for_cloud_and_chain_rpc() {
+    use crate::zap_ws::{
+        METHOD_NET_CHAIN_RPC, METHOD_NET_SETTLE_ACK, METHOD_NET_SETTLE_LIST, METHOD_ZAP_AUTH,
+        METHOD_ZAP_TICKET, ZAP_WIRE_V1,
+    };
+    use ring::digest;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener as AsyncTcpListener;
+    use zaphttp::{router_request_parts, router_response};
+
+    const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    async fn read_ws(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut h = [0u8; 2];
+        sock.read_exact(&mut h).await.unwrap();
+        let len_byte = (h[1] & 0x7F) as usize;
+        let len = if len_byte == 126 {
+            let mut ext = [0u8; 2];
+            sock.read_exact(&mut ext).await.unwrap();
+            u16::from_be_bytes(ext) as usize
+        } else if len_byte == 127 {
+            let mut ext = [0u8; 8];
+            sock.read_exact(&mut ext).await.unwrap();
+            u64::from_be_bytes(ext) as usize
+        } else {
+            len_byte
+        };
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).await.unwrap();
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).await.unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        payload
+    }
+
+    async fn write_ws(sock: &mut tokio::net::TcpStream, payload: &[u8]) {
+        let mut out = vec![0x82u8];
+        if payload.len() < 126 {
+            out.push(payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            out.push(126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            out.push(127);
+            out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        sock.write_all(&out).await.unwrap();
+    }
+
+    let (auth_kp, _) = NodeKeypair::generate().unwrap();
+    let (relayer_kp, relayer_seed) = NodeKeypair::generate().unwrap();
+    let relayer_sender = relayer_kp.pq_evm_address();
+    let pq_safe = "0xf20a4a551234567890abcdef1234567890abcdef";
+    let env_bytes = b"LWZP\x01zap-pq-settlement-envelope";
+    let expected_calldata = format!(
+        "0x{}",
+        hex_lower(&encode_poai_calldata(POAI_SELECTOR_MINT, env_bytes).unwrap())
+    );
+    let tx_hash = "0x7777777777777777777777777777777777777777777777777777777777777777";
+    let block_hash = "0x8888888888888888888888888888888888888888888888888888888888888888";
+
+    // Plaintext zap:// MUST fail closed.
+    let bad_zap = SettlementClient::new(SettlementConfig {
+        enabled: true,
+        cloud_api: "zap://api.hanzo.ai".into(),
+        chain_rpc_url: Some("zap://rpc.hanzo.network".into()),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some(POAI_PRECOMPILE_ADDRESS.into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
+        ..Default::default()
+    });
+    assert!(bad_zap
+        .check_ready()
+        .unwrap_err()
+        .contains("plain zap://"));
+
+    let rec = sign_settlement_rec(
+        &auth_kp,
+        SettlementRecord {
+            settlement_id: "stl-zap-001".into(),
+            kind: SettlementKind::SiCredit,
+            device_id: "node-zap-001".into(),
+            owner_address: pq_safe.into(),
+            epoch_date: "2026-12-27".into(),
+            receipt_id: "rcpt-zap0000000000001".into(),
+            si_credit_units: 77_000,
+            stake_amount_units: 0,
+            slash_bps: 0,
+            slash_reason: None,
+            fault_evidence: None,
+            poai_envelope_b64: Some(B64_STD.encode(env_bytes)),
+            nonce: "n-zap-1".into(),
+            payload_sha256: String::new(),
+            signature_b64: String::new(),
+        },
+    );
+    let list_bytes = serde_json::to_vec(&json!({ "settlements": [rec] })).unwrap();
+
+    let ln = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let seen_opcodes = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let seen_c = Arc::clone(&seen_opcodes);
+    let sender_c = relayer_sender.clone();
+    let calldata_c = expected_calldata.clone();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = ln.accept().await.unwrap();
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while !req.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).await.unwrap();
+            req.push(b[0]);
+        }
+        let key = String::from_utf8_lossy(&req)
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap();
+        let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+        ctx.update(key.as_bytes());
+        ctx.update(WS_GUID.as_bytes());
+        let accept = B64_STD.encode(ctx.finish().as_ref());
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+
+        loop {
+            let raw = match tokio::time::timeout(Duration::from_secs(5), read_ws(&mut sock)).await {
+                Ok(r) => r,
+                Err(_) => break,
+            };
+            let (m, p, _, body) = router_request_parts(&raw).unwrap();
+            seen_c.lock().unwrap().push(m);
+            match m {
+                METHOD_ZAP_AUTH => {
+                    write_ws(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1])).await;
+                }
+                METHOD_ZAP_TICKET => {
+                    write_ws(&mut sock, &router_response(501, p, b"no-ticket")).await;
+                }
+                METHOD_NET_SETTLE_LIST => {
+                    write_ws(&mut sock, &router_response(200, p, &list_bytes)).await;
+                }
+                METHOD_NET_SETTLE_ACK => {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(v["status"], "finalized");
+                    assert_eq!(v["tx_hash"], tx_hash);
+                    write_ws(&mut sock, &router_response(200, p, b"{\"ok\":true}")).await;
+                }
+                METHOD_NET_CHAIN_RPC => {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let rpc_resp = match v["method"].as_str().unwrap_or("") {
+                        "eth_chainId" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID),
+                        }),
+                        "eth_getCode" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": "0x6080604052",
+                        }),
+                        "eth_getTransactionCount" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": "0x0",
+                        }),
+                        "eth_sendRawTransaction" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": tx_hash,
+                        }),
+                        "eth_getTransactionReceipt" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "transactionHash": tx_hash,
+                                "from": sender_c,
+                                "to": POAI_PRECOMPILE_ADDRESS,
+                                "status": "0x1",
+                                "blockNumber": "0x10",
+                                "blockHash": block_hash,
+                                "transactionIndex": "0x0",
+                                "logs": [{
+                                    "address": POAI_PRECOMPILE_ADDRESS,
+                                    "removed": false,
+                                    "transactionHash": tx_hash,
+                                    "transactionIndex": "0x0",
+                                    "blockNumber": "0x10",
+                                    "blockHash": block_hash
+                                }]
+                            }
+                        }),
+                        "eth_getTransactionByHash" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "hash": tx_hash,
+                                "from": sender_c,
+                                "to": POAI_PRECOMPILE_ADDRESS,
+                                "input": calldata_c,
+                                "value": "0x0",
+                                "chainId": format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID),
+                                "blockNumber": "0x10",
+                                "blockHash": block_hash,
+                                "transactionIndex": "0x0"
+                            }
+                        }),
+                        "eth_getBlockByNumber" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "number": "0x10",
+                                "hash": block_hash,
+                                "transactions": [tx_hash]
+                            }
+                        }),
+                        other => panic!("unexpected ZAP chain rpc {other}"),
+                    };
+                    let bytes = serde_json::to_vec(&rpc_resp).unwrap();
+                    write_ws(&mut sock, &router_response(200, p, &bytes)).await;
+                }
+                other => panic!("unexpected ZAP opcode 0x{other:04x}"),
+            }
+        }
+    });
+
+    let zap_client = crate::zap_client::ZapClient::spawn(
+        format!("http://{addr}"),
+        Arc::new(|| Some("zap-bearer-token".to_string())),
+    );
+    tokio::time::timeout(Duration::from_secs(5), zap_client.wait_connected())
+        .await
+        .expect("zap client connected");
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = SettlementClient::new(SettlementConfig {
+        enabled: true,
+        cloud_api: "zap+pq://api.hanzo.ai".into(),
+        chain_rpc_url: Some("zap+pq://rpc.hanzo.network".into()),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some(POAI_PRECOMPILE_ADDRESS.into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
+        state_path: Some(dir.path().join("zap_settlements.json")),
+        ..Default::default()
+    });
+    client.set_shared_zap(Arc::clone(&zap_client));
+
+    // Cycle 1: submits over Pure-PQ ZAP (0x0205 + 0x0207).
+    let r1 = client.poll_and_settle_once().unwrap();
+    assert_eq!(r1.submitted, 1);
+    assert_eq!(r1.finalized, 0);
+
+    // Cycle 2: verifies canonical finality over Pure-PQ ZAP (0x0207) and ACKs over Pure-PQ ZAP (0x0206)!
+    let r2 = client.poll_and_settle_once().unwrap();
+    assert_eq!(r2.finalized, 1);
+    assert_eq!(r2.acknowledged, 1);
+    assert_eq!(r2.skipped_duplicate, 1);
+    assert_eq!(
+        client.confirmed_tx_hash("stl-zap-001").as_deref(),
+        Some(tx_hash)
+    );
+
+    let opcodes = seen_opcodes.lock().unwrap().clone();
+    assert!(opcodes.contains(&METHOD_NET_SETTLE_LIST));
+    assert!(opcodes.contains(&METHOD_NET_CHAIN_RPC));
+    assert!(opcodes.contains(&METHOD_NET_SETTLE_ACK));
+
+    zap_client.stop();
+    server.abort();
+}

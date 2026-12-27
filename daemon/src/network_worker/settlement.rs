@@ -13,31 +13,38 @@ use super::poai_receipt::{decode_b64_any, mldsa65_verify, MLDSA65_PUBKEY_BYTES};
 use super::policy::{hex_decode, hex_lower, NodeKeypair};
 pub use super::settlement_pq::{
     encode_poai_calldata, encode_signed_pq_poai_tx, submit_pq_poai_tx_rpc,
-    verify_pq_safe_payout_recipient_rpc, verify_tx_finality_rpc, EncodedPqPoaiTx,
-    PoaiPrecompileCall, TxFinalityStatus, BARE_CLASSICAL_EOA_FROZEN_ERR,
-    DEFAULT_PQ_MAX_FEE_PER_GAS, DEFAULT_PQ_MAX_PRIORITY_FEE_PER_GAS, DEFAULT_PQ_POAI_GAS_LIMIT,
-    POAI_PRECOMPILE_ADDRESS, POAI_SELECTOR_APPLY_ANCHOR, POAI_SELECTOR_MINT, PQ_TX_CONTEXT,
-    PQ_TX_TYPE,
+    verify_pq_safe_payout_recipient_rpc, verify_settlement_tx_finality_rpc,
+    verify_tx_finality_rpc, EncodedPqPoaiTx, ExpectedSettlementTx, PoaiPrecompileCall,
+    TxFinalityStatus, BARE_CLASSICAL_EOA_FROZEN_ERR, DEFAULT_PQ_MAX_FEE_PER_GAS,
+    DEFAULT_PQ_MAX_PRIORITY_FEE_PER_GAS, DEFAULT_PQ_POAI_GAS_LIMIT, POAI_PRECOMPILE_ADDRESS,
+    POAI_SELECTOR_APPLY_ANCHOR, POAI_SELECTOR_MINT, PQ_TX_CONTEXT, PQ_TX_TYPE,
 };
-use super::settlement_pq::{fetch_pending_nonce_rpc, validate_evm_address};
+use super::settlement_pq::{
+    fetch_pending_nonce_with_zap, submit_pq_poai_tx_with_zap, validate_evm_address,
+    verify_pq_safe_payout_recipient_with_zap, verify_settlement_tx_finality_with_zap,
+};
 use super::settlement_state::{
     verify_fault_evidence, ChainFinalityEvent, DurableSettlementStore, FaultEvidence,
     FinalityTransition, OnChainTxReceipt, SettlementState,
 };
+use super::transport::run_zap_unary_sync;
 use super::{
     http_get_json, http_post_json, DEFAULT_CLOUD_API, HANZO_L1_MAINNET_CHAIN_ID,
     LUX_MAINNET_CHAIN_ID, SETTLEMENT_SIG_DOMAIN, ZEN8_SLASH_BPS_MAX, ZEN8_SLASH_BPS_MIN,
 };
 use crate::paths;
+use crate::zap_client::ZapClient;
+use crate::zap_ws::{METHOD_NET_SETTLE_ACK, METHOD_NET_SETTLE_LIST};
 use lux_evm::poai::{
     envelope::Envelope as PoaiEnvelope, value::Record as PoaiRecord, ADDRESS as POAI_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SettlementKind {
@@ -250,18 +257,23 @@ pub(super) fn load_settlement_config_from_hanzod_json() -> Option<SettlementConf
     let raw = file_cfg
         .get("network_worker")
         .and_then(|nw| nw.get("settlement"))?;
-    serde_json::from_value::<SettlementConfig>(raw.clone()).ok()
+    let mut cfg = serde_json::from_value::<SettlementConfig>(raw.clone()).ok()?;
+    if cfg.state_path.is_none() {
+        cfg.state_path = Some(paths::contribute_settlement_state());
+    }
+    Some(cfg)
 }
 
 type FinalityListener = Arc<dyn Fn(&FinalityTransition) + Send + Sync>;
 
 /// On-chain `0x50` PQ PoAI settlement relay client with PQ Safe payout guard,
-/// durable idempotent state tracking, and verified finalized-block confirmation.
+/// durable idempotent state tracking on disk, Pure-PQ ZAP transport preference,
+/// and verified canonical finalized-block confirmation.
 pub struct SettlementClient {
     cfg: SettlementConfig,
     store: Mutex<DurableSettlementStore>,
     listener: Mutex<Option<FinalityListener>>,
-    finalized_heads: Mutex<HashMap<u64, u64>>,
+    shared_zap: Mutex<Option<Arc<ZapClient>>>,
 }
 
 #[allow(dead_code)]
@@ -272,8 +284,18 @@ impl SettlementClient {
             cfg,
             store: Mutex::new(store),
             listener: Mutex::new(None),
-            finalized_heads: Mutex::new(HashMap::new()),
+            shared_zap: Mutex::new(None),
         }
+    }
+
+    /// Attaches the daemon-wide shared Pure-PQ ZAP client so Cloud settlement
+    /// list/ack and `zap+pq://` chain RPC calls prefer native ZAP transport.
+    pub fn set_shared_zap(&self, client: Arc<ZapClient>) {
+        *self.shared_zap.lock().unwrap() = Some(client);
+    }
+
+    fn attached_zap(&self) -> Option<Arc<ZapClient>> {
+        self.shared_zap.lock().unwrap().clone()
     }
 
     pub fn set_finality_listener(&self, listener: FinalityListener) {
@@ -312,14 +334,51 @@ impl SettlementClient {
                 ));
             }
         }
+        let cloud_lower = self.cfg.cloud_api.trim().to_ascii_lowercase();
+        if cloud_lower.starts_with("zap://") {
+            return Err(format!(
+                "fail-closed: plain zap:// cloud_api is forbidden ({}); use zap+pq://",
+                self.cfg.cloud_api.trim()
+            ));
+        }
+        if cloud_lower.starts_with("zap+pq://") && self.attached_zap().is_none() {
+            return Err(
+                "settlement relay cloud_api uses zap+pq:// but no shared ZapClient is attached"
+                    .to_string(),
+            );
+        }
         let rpc = self
             .cfg
             .chain_rpc_url
             .as_deref()
             .map(str::trim)
-            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-            .ok_or_else(|| "settlement relay requires a valid http(s) chain_rpc_url".to_string())?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "settlement relay requires a valid zap+pq:// or http(s):// chain_rpc_url"
+                    .to_string()
+            })?
             .to_string();
+        let rpc_lower = rpc.to_ascii_lowercase();
+        if rpc_lower.starts_with("zap://") {
+            return Err(format!(
+                "fail-closed: plain zap:// chain_rpc_url is forbidden ({rpc}); use zap+pq://"
+            ));
+        }
+        if !rpc_lower.starts_with("zap+pq://")
+            && !rpc_lower.starts_with("https://")
+            && !rpc_lower.starts_with("http://")
+        {
+            return Err(
+                "settlement relay requires a valid zap+pq:// or http(s):// chain_rpc_url"
+                    .to_string(),
+            );
+        }
+        if rpc_lower.starts_with("zap+pq://") && self.attached_zap().is_none() {
+            return Err(
+                "settlement relay chain_rpc_url uses zap+pq:// but no shared ZapClient is attached"
+                    .to_string(),
+            );
+        }
         if self.cfg.chain_id == 0 {
             return Err(
                 "settlement relay requires non-zero chain_id (e.g. 36963 or 96369)".to_string(),
@@ -447,7 +506,8 @@ impl SettlementClient {
 
     pub fn verify_pq_safe_payout_recipient(&self, recipient: &str) -> Result<Vec<u8>, String> {
         let (rpc_url, _, _, _) = self.check_ready()?;
-        verify_pq_safe_payout_recipient_rpc(&rpc_url, recipient)
+        let zap = self.attached_zap();
+        verify_pq_safe_payout_recipient_with_zap(&rpc_url, zap.as_ref(), recipient)
     }
 
     pub fn build_settlement_rpc_payload(
@@ -529,7 +589,8 @@ impl SettlementClient {
             ));
         }
         let sender = relayer_kp.pq_evm_address();
-        let nonce = fetch_pending_nonce_rpc(&rpc_url, &sender)?;
+        let zap = self.attached_zap();
+        let nonce = fetch_pending_nonce_with_zap(&rpc_url, zap.as_ref(), &sender)?;
         let encoded = encode_signed_pq_poai_tx(
             self.cfg.chain_id,
             nonce,
@@ -544,8 +605,9 @@ impl SettlementClient {
             call.envelope(),
             relayer_kp.seed_bytes(),
         )?;
-        let submitted_hash = submit_pq_poai_tx_rpc(
+        let submitted_hash = submit_pq_poai_tx_with_zap(
             &rpc_url,
+            zap.as_ref(),
             self.cfg.chain_id,
             &encoded.raw_tx_hex,
             payout_recipients,
@@ -555,12 +617,169 @@ impl SettlementClient {
         Ok(out)
     }
 
+    fn fetch_pending_settlements(&self) -> Result<Value, String> {
+        let api = self.cfg.cloud_api.trim_end_matches('/');
+        let api_lower = api.to_ascii_lowercase();
+        let zap_only = api_lower.starts_with("zap+pq://");
+        if let Some(zap_client) = self.attached_zap() {
+            let req_bytes = serde_json::to_vec(&json!({
+                "chain_id": self.cfg.chain_id,
+                "network": settlement_chain_label(self.cfg.chain_id),
+            }))
+            .map_err(|e| format!("encode settlement list ZAP request: {e}"))?;
+            match run_zap_unary_sync(
+                &zap_client,
+                METHOD_NET_SETTLE_LIST,
+                &req_bytes,
+                Duration::from_secs(12),
+            ) {
+                Ok((200, body)) => {
+                    if body.is_empty() {
+                        return Ok(json!({ "settlements": [] }));
+                    }
+                    return serde_json::from_slice(&body)
+                        .map_err(|e| format!("decode ZAP settlements list: {e}"));
+                }
+                Ok((404 | 405 | 501, _)) if !zap_only => {
+                    // Older Cloud endpoint without binary settlement list opcode: fall back cleanly.
+                }
+                Ok((status, body)) => {
+                    let msg = format!(
+                        "ZAP settlement list rejected ({status}): {}",
+                        String::from_utf8_lossy(&body)
+                    );
+                    if zap_only {
+                        return Err(msg);
+                    }
+                    eprintln!("[network_worker::settlement] {msg}; falling back to pooled HTTPS");
+                }
+                Err(e) => {
+                    if zap_only {
+                        return Err(format!("Pure-PQ ZAP settlement list failed: {e}"));
+                    }
+                    eprintln!(
+                        "[network_worker::settlement] ZAP settlement list failed ({e}); falling back to pooled HTTPS"
+                    );
+                }
+            }
+        } else if zap_only {
+            return Err(
+                "Pure-PQ ZAP cloud_api configured without attached ZapClient".to_string(),
+            );
+        }
+        let token = self.cfg.admin_token.as_deref();
+        http_get_json(api, token, "/v1/network/settlements")
+    }
+
+    fn build_finalized_ack_body(
+        settlement_id: &str,
+        idempotency_key: &str,
+        tx_hash: &str,
+        chain_id: u64,
+        block_number: u64,
+        finalized_head: u64,
+        kind: SettlementKind,
+        payload_sha256: &str,
+    ) -> Value {
+        json!({
+            "settlement_id": settlement_id,
+            "idempotency_key": idempotency_key,
+            "tx_hash": tx_hash,
+            "chain_id": chain_id,
+            "network": settlement_chain_label(chain_id),
+            "block_number": block_number,
+            "finalized_head": finalized_head,
+            "kind": kind.as_str(),
+            "payload_sha256": payload_sha256,
+            "status": "finalized",
+        })
+    }
+
     pub fn poll_and_settle_once(&self) -> Result<SettlementCycleReport, String> {
         let (rpc_url, contract, relayer_kp, authority_pub) = self.check_ready()?;
-        let api = self.cfg.cloud_api.trim_end_matches('/');
-        let token = self.cfg.admin_token.as_deref();
+        if self.cfg.state_path.is_none() {
+            return Err(
+                "settlement relay requires a durable on-disk state_path (volatile in-memory outbox is forbidden)"
+                    .to_string(),
+            );
+        }
+        let zap = self.attached_zap();
+        let mut report = SettlementCycleReport::default();
 
-        let list_val = http_get_json(api, token, "/v1/network/settlements")?;
+        // 1. Retry Cloud ACKs for any durably persisted Finalized settlements not yet acknowledged.
+        let unacked_finalized: Vec<(String, Value)> = {
+            let store = self.store.lock().unwrap();
+            store
+                .entries
+                .values()
+                .filter_map(|st| match st {
+                    SettlementState::Finalized {
+                        settlement_id,
+                        idempotency_key,
+                        tx_hash,
+                        chain_id,
+                        block_number,
+                        finalized_head,
+                        kind,
+                        payload_sha256,
+                        acknowledged: false,
+                        ..
+                    } => Some((
+                        idempotency_key.clone(),
+                        Self::build_finalized_ack_body(
+                            settlement_id,
+                            idempotency_key,
+                            tx_hash,
+                            *chain_id,
+                            *block_number,
+                            *finalized_head,
+                            *kind,
+                            payload_sha256,
+                        ),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (idem_key, ack_body) in unacked_finalized {
+            match self.send_finalized_ack(&idem_key, &ack_body) {
+                Ok(()) => report.acknowledged += 1,
+                Err(e) => eprintln!(
+                    "[network_worker::settlement] deferred ACK retry failed for {idem_key}: {e}"
+                ),
+            }
+        }
+
+        // 2. Reconcile any pre-existing Submitted settlements from prior cycles via strict
+        //    canonical on-chain finality verification (receipt status=1, emitting contract log,
+        //    exact calldata/input match, canonical block + finalized head) BEFORE recording confirmed.
+        let pre_submitted = self.collect_submitted_entries();
+        if !pre_submitted.is_empty() {
+            for entry in pre_submitted {
+                match self.reconcile_submitted_entry(&rpc_url, zap.as_ref(), &entry, 1) {
+                    Ok(FinalityTransition::Finalized { settlement_id, .. }) => {
+                        report.finalized += 1;
+                        if matches!(
+                            self.settlement_state(&settlement_id),
+                            Some(SettlementState::Finalized {
+                                acknowledged: true,
+                                ..
+                            })
+                        ) {
+                            report.acknowledged += 1;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!(
+                        "[network_worker::settlement] finality check failed for {} (tx {}): {e}",
+                        entry.settlement_id, entry.tx_hash
+                    ),
+                }
+            }
+        }
+
+        // 3. Poll Cloud for new signed settlements (Pure-PQ ZAP preferred, pooled HTTPS fallback).
+        let list_val = self.fetch_pending_settlements()?;
         let records: Vec<SettlementRecord> = if let Some(arr) = list_val.get("settlements") {
             serde_json::from_value(arr.clone())
                 .map_err(|e| format!("decode settlements list: {e}"))?
@@ -571,10 +790,7 @@ impl SettlementClient {
             Vec::new()
         };
 
-        let mut report = SettlementCycleReport {
-            polled: records.len(),
-            ..Default::default()
-        };
+        report.polled = records.len();
         let mut next_nonce: Option<u64> = None;
         let relayer_sender = relayer_kp.pq_evm_address();
 
@@ -593,14 +809,19 @@ impl SettlementClient {
                     continue;
                 }
             }
-            if self
-                .validate_settlement_record(&rec, &authority_pub)
-                .is_err()
-            {
+            if let Err(err) = self.validate_settlement_record(&rec, &authority_pub) {
+                eprintln!(
+                    "[network_worker::settlement] rejected {}: {err}",
+                    rec.settlement_id
+                );
                 report.rejected += 1;
                 continue;
             }
             if rec.kind == SettlementKind::ByzantineSlash {
+                eprintln!(
+                    "[network_worker::settlement] rejected {}: legacy ByzantineSlash retired on 0x50 PoAI lane",
+                    rec.settlement_id
+                );
                 report.rejected += 1;
                 continue;
             }
@@ -610,17 +831,32 @@ impl SettlementClient {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
+                eprintln!(
+                    "[network_worker::settlement] rejected {}: missing poai_envelope_b64",
+                    rec.settlement_id
+                );
                 report.rejected += 1;
                 continue;
             };
-            let Ok(envelope_bytes) = decode_b64_any(env_b64) else {
-                report.rejected += 1;
-                continue;
+            let envelope_bytes = match decode_b64_any(env_b64) {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => {
+                    eprintln!(
+                        "[network_worker::settlement] rejected {}: empty poai_envelope_b64",
+                        rec.settlement_id
+                    );
+                    report.rejected += 1;
+                    continue;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[network_worker::settlement] rejected {}: invalid poai_envelope_b64: {err}",
+                        rec.settlement_id
+                    );
+                    report.rejected += 1;
+                    continue;
+                }
             };
-            if envelope_bytes.is_empty() {
-                report.rejected += 1;
-                continue;
-            }
             report.validated += 1;
 
             let recipients_owned = if rec.kind == SettlementKind::SiCredit {
@@ -631,17 +867,18 @@ impl SettlementClient {
             let recipient_refs: Vec<&str> = recipients_owned.iter().map(String::as_str).collect();
 
             for recipient in &recipient_refs {
-                verify_pq_safe_payout_recipient_rpc(&rpc_url, recipient)?;
+                verify_pq_safe_payout_recipient_with_zap(&rpc_url, zap.as_ref(), recipient)?;
             }
 
             let nonce = match next_nonce {
                 Some(n) => n,
-                None => fetch_pending_nonce_rpc(&rpc_url, &relayer_sender)?,
+                None => fetch_pending_nonce_with_zap(&rpc_url, zap.as_ref(), &relayer_sender)?,
             };
             let rpc_payload =
                 self.build_settlement_rpc_payload(&rec, &contract, &relayer_kp, nonce)?;
-            let tx_hash = submit_pq_poai_tx_rpc(
+            let tx_hash = submit_pq_poai_tx_with_zap(
                 &rpc_url,
+                zap.as_ref(),
                 self.cfg.chain_id,
                 &rpc_payload.raw_tx_hex,
                 &recipient_refs,
@@ -657,6 +894,9 @@ impl SettlementClient {
                 kind: rec.kind,
                 payload_sha256: rec.payload_sha256.clone(),
                 included_block: None,
+                to: Some(rpc_payload.to.clone()),
+                sender: Some(rpc_payload.sender.clone()),
+                expected_calldata: Some(rpc_payload.calldata.clone()),
             };
             {
                 let mut store = self.store.lock().unwrap();
@@ -680,19 +920,13 @@ impl SettlementClient {
                 receipt.chain_id, self.cfg.chain_id
             ));
         }
-        let effective_head = {
-            let mut heads = self.finalized_heads.lock().unwrap();
-            let entry = heads.entry(receipt.chain_id).or_insert(0);
-            if finalized_head > *entry {
-                *entry = finalized_head;
-            }
-            *entry
-        };
 
         let tx_norm = receipt.tx_hash.trim().to_ascii_lowercase();
         let (transition, ack_needed) = {
             let mut store = self.store.lock().unwrap();
+            let effective_head = store.advance_finalized_head(receipt.chain_id, finalized_head);
             let Some(key) = store.key_by_tx_hash(&tx_norm) else {
+                store.persist(self.cfg.state_path.as_ref())?;
                 return Ok(FinalityTransition::UnknownTx(tx_norm));
             };
             let current = store.entries.get(&key).cloned().unwrap();
@@ -731,6 +965,9 @@ impl SettlementClient {
                     chain_id,
                     kind,
                     payload_sha256,
+                    to,
+                    sender,
+                    expected_calldata,
                     ..
                 } => {
                     let Some(bn) = receipt.block_number else {
@@ -775,6 +1012,9 @@ impl SettlementClient {
                             kind,
                             payload_sha256,
                             included_block: Some(bn),
+                            to,
+                            sender,
+                            expected_calldata,
                         });
                         store.persist(self.cfg.state_path.as_ref())?;
                         (
@@ -787,18 +1027,16 @@ impl SettlementClient {
                             None,
                         )
                     } else {
-                        let ack_body = json!({
-                            "settlement_id": settlement_id,
-                            "idempotency_key": idempotency_key,
-                            "tx_hash": tx_hash,
-                            "chain_id": chain_id,
-                            "network": settlement_chain_label(chain_id),
-                            "block_number": bn,
-                            "finalized_head": effective_head,
-                            "kind": kind.as_str(),
-                            "payload_sha256": payload_sha256,
-                            "status": "finalized",
-                        });
+                        let ack_body = Self::build_finalized_ack_body(
+                            &settlement_id,
+                            &idempotency_key,
+                            &tx_hash,
+                            chain_id,
+                            bn,
+                            effective_head,
+                            kind,
+                            &payload_sha256,
+                        );
                         store.upsert(SettlementState::Finalized {
                             settlement_id: settlement_id.clone(),
                             idempotency_key: idempotency_key.clone(),
@@ -847,13 +1085,9 @@ impl SettlementClient {
             ));
         }
         let ready_receipts: Vec<OnChainTxReceipt> = {
-            let mut heads = self.finalized_heads.lock().unwrap();
-            let entry = heads.entry(chain_id).or_insert(0);
-            if finalized_head > *entry {
-                *entry = finalized_head;
-            }
-            let head = *entry;
-            let store = self.store.lock().unwrap();
+            let mut store = self.store.lock().unwrap();
+            let head = store.advance_finalized_head(chain_id, finalized_head);
+            store.persist(self.cfg.state_path.as_ref())?;
             store
                 .entries
                 .values()
@@ -896,7 +1130,50 @@ impl SettlementClient {
 
     fn send_finalized_ack(&self, idempotency_key: &str, ack_body: &Value) -> Result<(), String> {
         let api = self.cfg.cloud_api.trim_end_matches('/');
-        if api.starts_with("http://") || api.starts_with("https://") {
+        let api_lower = api.to_ascii_lowercase();
+        let zap_only = api_lower.starts_with("zap+pq://");
+        let mut acked_over_zap = false;
+
+        if let Some(zap_client) = self.attached_zap() {
+            let payload = serde_json::to_vec(ack_body)
+                .map_err(|e| format!("encode settlement ack ZAP payload: {e}"))?;
+            match run_zap_unary_sync(
+                &zap_client,
+                METHOD_NET_SETTLE_ACK,
+                &payload,
+                Duration::from_secs(12),
+            ) {
+                Ok((200, _)) => {
+                    acked_over_zap = true;
+                }
+                Ok((404 | 405 | 501, _)) if !zap_only => {}
+                Ok((status, body)) => {
+                    let msg = format!(
+                        "ZAP settlement ack rejected ({status}): {}",
+                        String::from_utf8_lossy(&body)
+                    );
+                    if zap_only {
+                        return Err(msg);
+                    }
+                    eprintln!("[network_worker::settlement] {msg}; falling back to pooled HTTPS");
+                }
+                Err(e) => {
+                    if zap_only {
+                        return Err(format!("Pure-PQ ZAP settlement ack failed: {e}"));
+                    }
+                    eprintln!(
+                        "[network_worker::settlement] ZAP settlement ack failed ({e}); falling back to pooled HTTPS"
+                    );
+                }
+            }
+        } else if zap_only {
+            return Err(
+                "Pure-PQ ZAP cloud_api configured without attached ZapClient".to_string(),
+            );
+        }
+
+        if !acked_over_zap && (api_lower.starts_with("http://") || api_lower.starts_with("https://"))
+        {
             let token = self.cfg.admin_token.as_deref();
             http_post_json(
                 api,
@@ -945,69 +1222,104 @@ impl SettlementClient {
             .cloned()
     }
 
+    fn collect_submitted_entries(&self) -> Vec<SubmittedTxRecord> {
+        let store = self.store.lock().unwrap();
+        store
+            .entries
+            .values()
+            .filter_map(|st| match st {
+                SettlementState::Submitted {
+                    settlement_id,
+                    tx_hash,
+                    chain_id,
+                    to,
+                    sender,
+                    expected_calldata,
+                    ..
+                } => Some(SubmittedTxRecord {
+                    settlement_id: settlement_id.clone(),
+                    tx_hash: tx_hash.clone(),
+                    chain_id: *chain_id,
+                    contract: to
+                        .clone()
+                        .unwrap_or_else(|| POAI_PRECOMPILE_ADDRESS.to_string()),
+                    sender: sender.clone(),
+                    expected_calldata: expected_calldata.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn reconcile_submitted_entry(
+        &self,
+        rpc_url: &str,
+        zap: Option<&Arc<ZapClient>>,
+        entry: &SubmittedTxRecord,
+        min_confirmations: u64,
+    ) -> Result<FinalityTransition, String> {
+        let expected = ExpectedSettlementTx {
+            tx_hash: &entry.tx_hash,
+            chain_id: entry.chain_id,
+            contract: &entry.contract,
+            sender: entry.sender.as_deref(),
+            expected_calldata: entry.expected_calldata.as_deref(),
+            require_contract_log: true,
+        };
+        match verify_settlement_tx_finality_with_zap(rpc_url, zap, &expected, min_confirmations)? {
+            TxFinalityStatus::Finalized {
+                block_number,
+                finalized_block,
+                ..
+            } => self.on_chain_receipt(
+                OnChainTxReceipt {
+                    tx_hash: entry.tx_hash.clone(),
+                    chain_id: entry.chain_id,
+                    status: 1,
+                    block_number: Some(block_number),
+                },
+                finalized_block,
+            ),
+            TxFinalityStatus::Pending {
+                block_number,
+                finalized_block,
+                ..
+            } => self.on_chain_receipt(
+                OnChainTxReceipt {
+                    tx_hash: entry.tx_hash.clone(),
+                    chain_id: entry.chain_id,
+                    status: 1,
+                    block_number,
+                },
+                finalized_block,
+            ),
+            TxFinalityStatus::Reverted { block_number } => self.on_chain_receipt(
+                OnChainTxReceipt {
+                    tx_hash: entry.tx_hash.clone(),
+                    chain_id: entry.chain_id,
+                    status: 0,
+                    block_number: Some(block_number),
+                },
+                block_number,
+            ),
+        }
+    }
+
     pub fn verify_and_finalize_submitted_rpc(
         &self,
         min_confirmations: u64,
     ) -> Result<Vec<FinalityTransition>, String> {
         let (rpc_url, _, _, _) = self.check_ready()?;
-        let pending_txs: Vec<(String, u64)> = {
-            let store = self.store.lock().unwrap();
-            store
-                .entries
-                .values()
-                .filter_map(|st| match st {
-                    SettlementState::Submitted {
-                        tx_hash, chain_id, ..
-                    } => Some((tx_hash.clone(), *chain_id)),
-                    _ => None,
-                })
-                .collect()
-        };
+        let zap = self.attached_zap();
+        let pending_txs = self.collect_submitted_entries();
         let mut transitions = Vec::with_capacity(pending_txs.len());
-        for (tx_hash, chain_id) in pending_txs {
-            match verify_tx_finality_rpc(&rpc_url, &tx_hash, chain_id, min_confirmations)? {
-                TxFinalityStatus::Finalized {
-                    block_number,
-                    finalized_block,
-                    ..
-                } => {
-                    transitions.push(self.on_chain_receipt(
-                        OnChainTxReceipt {
-                            tx_hash,
-                            chain_id,
-                            status: 1,
-                            block_number: Some(block_number),
-                        },
-                        finalized_block,
-                    )?);
-                }
-                TxFinalityStatus::Pending {
-                    block_number,
-                    finalized_block,
-                    ..
-                } => {
-                    transitions.push(self.on_chain_receipt(
-                        OnChainTxReceipt {
-                            tx_hash,
-                            chain_id,
-                            status: 1,
-                            block_number,
-                        },
-                        finalized_block,
-                    )?);
-                }
-                TxFinalityStatus::Reverted { block_number } => {
-                    transitions.push(self.on_chain_receipt(
-                        OnChainTxReceipt {
-                            tx_hash,
-                            chain_id,
-                            status: 0,
-                            block_number: Some(block_number),
-                        },
-                        block_number,
-                    )?);
-                }
-            }
+        for entry in pending_txs {
+            transitions.push(self.reconcile_submitted_entry(
+                &rpc_url,
+                zap.as_ref(),
+                &entry,
+                min_confirmations,
+            )?);
         }
         Ok(transitions)
     }
@@ -1019,4 +1331,13 @@ impl SettlementClient {
             .by_idempotency_key(idempotency_key)
             .cloned()
     }
+}
+
+struct SubmittedTxRecord {
+    settlement_id: String,
+    tx_hash: String,
+    chain_id: u64,
+    contract: String,
+    sender: Option<String>,
+    expected_calldata: Option<String>,
 }
