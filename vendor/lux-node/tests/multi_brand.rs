@@ -321,12 +321,43 @@ fn five_nodes_three_brands_real_mainnet_mesh_and_rpc() {
             assert_eq!(
                 dir["chains"],
                 json!({
+                    "a": "/v1/chain/a",
+                    "b": "/v1/chain/b",
                     "c": "/v1/chain/c",
+                    "f": "/v1/chain/f",
                     "hanzo": "/v1/chain/hanzo",
+                    "m": "/v1/chain/m",
                     "q": "/v1/chain/q",
+                    "t": "/v1/chain/t",
+                    "z": "/v1/chain/z",
                     "zoo": "/v1/chain/zoo",
                 })
             );
+
+            // Auto-discovery endpoint GET /v1/chains lists all 3 EVM + 6 native chains.
+            let (code, disc) = http(at, "GET", "/v1/chains", "");
+            assert_eq!(code, 200, "node {i} /v1/chains");
+            assert_eq!(disc["evmCount"], 3);
+            assert_eq!(disc["nativeCount"], 6);
+            assert_eq!(disc["count"], 9);
+            let disc_ids: Vec<&str> = disc["chains"]
+                .as_array()
+                .expect("chains array")
+                .iter()
+                .filter_map(|c| c["id"].as_str())
+                .collect();
+            for want_id in ["C", "HANZO", "ZOO", "Q", "B", "M", "F", "Z", "A"] {
+                assert!(disc_ids.contains(&want_id), "GET /v1/chains missing {want_id}: {disc_ids:?}");
+            }
+
+            // M-Chain / T-Chain reflects all 5 live validator committee seats.
+            let (code, m_comm) = rpc_call(at, "/v1/chain/M/rpc", "mvm.getCommittee", json!([]));
+            assert_eq!(code, 200, "node {i} mvm.getCommittee");
+            assert_eq!(m_comm["result"]["committeeSize"], 5);
+            assert_eq!(m_comm["result"]["threshold"], 4);
+            let (code, t_comm) = rpc_call(at, "/v1/chain/T/rpc", "tvm.getCommittee", json!([]));
+            assert_eq!(code, 200, "node {i} tvm.getCommittee");
+            assert_eq!(t_comm["result"]["committeeSize"], 5);
 
             // Public committee & peer info RPCs must return all 5 seats with zero private IPs.
             let (code, comm) = http(at, "GET", "/v1/committee", "");
@@ -438,7 +469,16 @@ fn five_nodes_all_nine_real_chains_mesh_routes_and_rss() {
             let (code, dir) = http(at, "GET", "/", "");
             assert_eq!(code, 200);
             let chains_obj = dir["chains"].as_object().expect("chains map");
-            assert_eq!(chains_obj.len(), 13, "3 canonical + 9 explicit routes + embedded Q-Chain");
+            assert_eq!(
+                chains_obj.len(),
+                19,
+                "3 canonical + 9 explicit EVM routes + 6 embedded native chains (Q, B, M/T, F, Z, A)"
+            );
+            let (code, disc) = http(at, "GET", "/v1/chains", "");
+            assert_eq!(code, 200, "node {i} /v1/chains");
+            assert_eq!(disc["evmCount"], 9);
+            assert_eq!(disc["nativeCount"], 6);
+            assert_eq!(disc["count"], 15);
 
             for (alias, want_chain_hex, raw_genesis) in routes {
                 assert!(chains_obj.contains_key(alias), "GET / missing {alias}");

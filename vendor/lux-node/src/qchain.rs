@@ -569,6 +569,8 @@ impl QBlock {
             "chainId": self.chain_id,
             "height": self.height,
             "roundOrView": self.round_or_view,
+            "hash": format!("0x{}", hex_encode(&qhash)),
+            "parentHash": format!("0x{}", hex_encode(&self.parent_qblock_hash)),
             "parentQBlockHash": format!("0x{}", hex_encode(&self.parent_qblock_hash)),
             "qblockHash": format!("0x{}", hex_encode(&qhash)),
             "transcriptHash": format!("0x{}", hex_encode(&th)),
@@ -926,6 +928,36 @@ impl QChainVm {
         let st = self.state.lock().unwrap();
         st.latest_epoch.and_then(|e| st.epochs.get(&e).cloned())
     }
+
+    /// Lock-minimized Quasar finality snapshot `(height, tip_hash, epoch, zchain_state_root)`
+    /// consumed by embedded sibling native chains (`B`, `M`/`T`, `F`, `Z`, `A`).
+    pub fn tip_snapshot(&self) -> (u64, Id, u64, Option<[u8; 48]>) {
+        let st = self.state.lock().unwrap();
+        let epoch = st.latest_epoch.unwrap_or(0);
+        let zstate = st
+            .latest_epoch
+            .and_then(|e| st.epochs.get(&e))
+            .map(|ec| ec.zchain_state_root);
+        (st.tip_height, st.tip_hash, epoch, zstate)
+    }
+
+    fn genesis_block_json(st: &QChainState) -> Value {
+        json!({
+            "version": 1,
+            "chain": "Q",
+            "profileId": PROFILE_STRICT_PQ,
+            "height": 0,
+            "hash": format!("0x{}", hex_encode(&st.genesis_tip)),
+            "qblockHash": format!("0x{}", hex_encode(&st.genesis_tip)),
+            "parentHash": format!("0x{}", hex_encode(&[0u8; 32])),
+            "parentQBlockHash": format!("0x{}", hex_encode(&[0u8; 32])),
+            "epoch": st.latest_epoch.unwrap_or(0),
+            "hashSuiteId": HASH_SUITE_SHA3_NIST,
+            "identitySchemeId": IDENTITY_SCHEME_MLDSA65,
+            "finalitySchemeId": FINALITY_SCHEME_PULSAR65,
+            "proofPolicyId": PROOF_POLICY_STARK_FRI_SHA3_PQ,
+        })
+    }
 }
 
 impl Vm for QChainVm {
@@ -1016,11 +1048,121 @@ impl Vm for QChainVm {
                     "epoch": st.latest_epoch.unwrap_or(0),
                 }))
             }
-            "qvm.getBlockByHeight" => {
-                let height = parse_u64_param(params, "height")?;
+            "qvm.getBlock" => {
                 let st = self.state.lock().unwrap();
+                let item = match params {
+                    Value::Array(arr) if arr.is_empty() => {
+                        return if st.tip_height == 0 {
+                            Ok(Self::genesis_block_json(&st))
+                        } else {
+                            st.blocks_by_height
+                                .get(&st.tip_height)
+                                .map(QBlock::to_json)
+                                .ok_or(Error::NotFound)
+                        };
+                    }
+                    Value::Array(arr) => &arr[0],
+                    Value::Object(_) => params,
+                    _ => return Err(Error::BadRequest("invalid getBlock params".into())),
+                };
+                if let Some(h) = item.as_u64() {
+                    return if h == 0 {
+                        Ok(Self::genesis_block_json(&st))
+                    } else {
+                        st.blocks_by_height.get(&h).map(QBlock::to_json).ok_or(Error::NotFound)
+                    };
+                }
+                if let Some(s) = item.as_str() {
+                    return lookup_qblock_str(&st, s);
+                }
+                if let Some(obj) = item.as_object() {
+                    for k in ["hash", "qblockHash", "blockHash", "blockId", "id"] {
+                        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                            return lookup_qblock_str(&st, s);
+                        }
+                    }
+                    if let Some(v) = obj.get("height") {
+                        if v.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("latest")) {
+                            return if st.tip_height == 0 {
+                                Ok(Self::genesis_block_json(&st))
+                            } else {
+                                st.blocks_by_height
+                                    .get(&st.tip_height)
+                                    .map(QBlock::to_json)
+                                    .ok_or(Error::NotFound)
+                            };
+                        }
+                        let h = parse_u64_param(params, "height")?;
+                        return if h == 0 {
+                            Ok(Self::genesis_block_json(&st))
+                        } else {
+                            st.blocks_by_height
+                                .get(&h)
+                                .map(QBlock::to_json)
+                                .ok_or(Error::NotFound)
+                        };
+                    }
+                    return if st.tip_height == 0 {
+                        Ok(Self::genesis_block_json(&st))
+                    } else {
+                        st.blocks_by_height
+                            .get(&st.tip_height)
+                            .map(QBlock::to_json)
+                            .ok_or(Error::NotFound)
+                    };
+                }
+                Err(Error::BadRequest("invalid getBlock selector".into()))
+            }
+            "qvm.getBlockByHeight" => {
+                let st = self.state.lock().unwrap();
+                let is_latest = match params {
+                    Value::Array(arr) if arr.is_empty() => true,
+                    Value::Array(arr) => arr[0]
+                        .as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("latest"))
+                        || arr[0]
+                            .as_object()
+                            .and_then(|o| o.get("height"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("latest")),
+                    Value::Object(o) => o
+                        .get("height")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("latest")),
+                    _ => false,
+                };
+                let height = if is_latest {
+                    st.tip_height
+                } else {
+                    parse_u64_param(params, "height")?
+                };
+                if height == 0 {
+                    return Ok(Self::genesis_block_json(&st));
+                }
                 let blk = st.blocks_by_height.get(&height).ok_or(Error::NotFound)?;
                 Ok(blk.to_json())
+            }
+            "qvm.getStatus" => {
+                let st = self.state.lock().unwrap();
+                let epoch = st.latest_epoch.unwrap_or(0);
+                let ec = st.latest_epoch.and_then(|e| st.epochs.get(&e));
+                Ok(json!({
+                    "chain": "Q",
+                    "vm": self.version(),
+                    "healthy": true,
+                    "height": st.tip_height,
+                    "tipHash": format!("0x{}", hex_encode(&st.tip_hash)),
+                    "genesisHash": format!("0x{}", hex_encode(&st.genesis_tip)),
+                    "epoch": epoch,
+                    "epochCommitmentRoot": ec.map(|e| format!("0x{}", hex_encode(&e.commitment_root()))),
+                    "zchainStateRoot": ec.map(|e| format!("0x{}", hex_encode(&e.zchain_state_root))),
+                    "blockCount": st.blocks_by_height.len(),
+                    "profile": "strict-pq",
+                    "hashSuite": "sha3-nist",
+                    "identityScheme": "ml-dsa-65",
+                    "finalityScheme": "pulsar-65",
+                    "proofPolicy": "stark-fri-sha3-pq",
+                }))
             }
             "qvm.getLatestAnchors" => {
                 let st = self.state.lock().unwrap();
@@ -1196,6 +1338,41 @@ impl<'a> Cursor<'a> {
     fn u8(&mut self) -> Result<u8, QChainError> {
         Ok(self.take(1)?[0])
     }
+}
+
+fn lookup_qblock_str(st: &QChainState, s: &str) -> Result<Value, Error> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("latest") {
+        return if st.tip_height == 0 {
+            Ok(QChainVm::genesis_block_json(st))
+        } else {
+            st.blocks_by_height
+                .get(&st.tip_height)
+                .map(QBlock::to_json)
+                .ok_or(Error::NotFound)
+        };
+    }
+    let hex_body = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"));
+    if hex_body.is_some_and(|h| h.len() == 64) || s.len() == 64 {
+        let raw = hex_decode(s).map_err(|e| Error::BadRequest(format!("bad block hash: {e}")))?;
+        let id: Id = raw
+            .try_into()
+            .map_err(|_| Error::BadRequest("block hash must be 32 bytes".into()))?;
+        if id == st.genesis_tip {
+            return Ok(QChainVm::genesis_block_json(st));
+        }
+        return st.blocks_by_id.get(&id).map(QBlock::to_json).ok_or(Error::NotFound);
+    }
+    let parsed = if let Some(hex) = hex_body {
+        u64::from_str_radix(hex, 16)
+    } else {
+        s.parse::<u64>()
+    }
+    .map_err(|_| Error::BadRequest("invalid block height or hash".into()))?;
+    if parsed == 0 {
+        return Ok(QChainVm::genesis_block_json(st));
+    }
+    st.blocks_by_height.get(&parsed).map(QBlock::to_json).ok_or(Error::NotFound)
 }
 
 fn parse_u64_param(params: &Value, key: &str) -> Result<u64, Error> {

@@ -52,6 +52,7 @@ pub mod ledger;
 pub mod luxd;
 pub mod mesh;
 pub mod multi;
+pub mod native_chains;
 pub mod plugin;
 pub mod pq;
 pub mod precompile;
@@ -80,10 +81,14 @@ pub use keys::Keys;
 pub use ledger::Ledger;
 pub use mesh::{Mesh, Proposal, LINK_MAX};
 pub use multi::{ChainConfig, MultiMetrics, MultiNode, SlotInfo, SlotMetrics};
+pub use native_chains::{
+    AChainVm, BChainVm, FChainVm, MChainVm, MpcCommitteeMember, MpcCommitteeProvider,
+    MpcCommitteeSnapshot, NativeBlock, NativeChainSuite, ZChainVm,
+};
 pub use pq::Identity;
 pub use qchain::{EpochCommitment, QBlock, QChainVm};
 pub use relay::Relay;
-pub use rpc::Rpc;
+pub use rpc::{ChainMeta, Rpc};
 pub use run::{run, Node};
 pub use spec::{Brand, Environment, Network, NetworkEntry, NetworkRegistry, SigningDomain, Spec};
 pub use vm::{Block, Vm};
