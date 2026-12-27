@@ -26,7 +26,7 @@ env:
 jobs:
   quorum:
     name: quorum, unchanged and fixed
-    runs-on: [linux-arm64]
+    runs-on: linux-any
     if: github.ref == 'refs/heads/feat/sealed-quorum-link'
     timeout-minutes: 240
     steps:

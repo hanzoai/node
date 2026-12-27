@@ -553,6 +553,8 @@ worker never grades, sees no gold and writes no job-level identity. A shard's it
 Quorum CI adds just the lost-answer tests to the baseline. The candidate uses a separate
 Cargo target directory because workspace crates can change without a version bump.
 Only the historical baseline needs the bundled ZapDB v3.1.14. The release uses v3.1.13.
+Hanzo Factory runs this comparison on either native Linux architecture. Both builds
+share one VM, with four build jobs, at least 6 GiB of free memory and 16 GiB of disk.
 The rejoin test uses a fresh key per attempt. It requires 40 acknowledged writes during
 isolation and verifies each key and revision on all three members after recovery.
 Quorum test clusters pass their bound loopback sockets to the backend during startup.
