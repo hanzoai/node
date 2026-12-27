@@ -152,7 +152,7 @@ impl TasksWorker {
                         {
                             let mut st = me.state.lock().unwrap();
                             st.sse_connected = false;
-                            st.last_error = Some(format!("zap attach rejected (HTTP {status})"));
+                            st.stream_error = Some(format!("zap attach rejected (HTTP {status})"));
                         }
                         if status == 401 || status >= 500 {
                             zap_client.force_reconnect(epoch);
@@ -165,7 +165,7 @@ impl TasksWorker {
                         {
                             let mut st = me.state.lock().unwrap();
                             st.sse_connected = false;
-                            st.last_error = Some(format!("zap attach failed: {err}"));
+                            st.stream_error = Some(format!("zap attach failed: {err}"));
                         }
                         if is_transport_failure(&err) {
                             // Recycle stalled/half-open socket immediately instead of looping
@@ -182,13 +182,7 @@ impl TasksWorker {
                 {
                     let mut st = me.state.lock().unwrap();
                     st.sse_connected = true;
-                    if st
-                        .last_error
-                        .as_deref()
-                        .is_some_and(|e| e.starts_with("zap attach"))
-                    {
-                        st.last_error = None;
-                    }
+                    st.stream_error = None;
                 }
                 // On every reconnect, trigger BOTH a fresh heartbeat and a claim check.
                 me.reconnect_heartbeat.store(true, Ordering::Release);
