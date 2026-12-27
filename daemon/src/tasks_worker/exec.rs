@@ -318,7 +318,8 @@ impl TasksWorker {
                 "leaseToken": lease,
                 "delaySeconds": delay_secs,
             });
-            let _ = ureq::post(&url)
+            let _ = crate::zap_client::shared_http_agent()
+                .post(&url)
                 .timeout(Duration::from_secs(6))
                 .set("Authorization", &auth)
                 .set("Content-Type", "application/json")

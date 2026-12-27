@@ -119,9 +119,9 @@ impl Hook {
         tokio::task::spawn_blocking(move || {
             let token = std::fs::read_to_string(&token_file)
                 .map_err(|e| HookError::Failed(format!("hook token: {e}")))?;
-            let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-            let req = agent
+            let req = crate::zap_client::shared_http_agent()
                 .request(method, &url)
+                .timeout(timeout)
                 .set("Authorization", &format!("Bearer {}", token.trim()))
                 .set("Content-Type", "application/json");
             let res = match body {

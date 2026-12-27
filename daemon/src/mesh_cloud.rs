@@ -42,7 +42,8 @@ fn post_announce(url: &str, token: &str, card: &NodeCard) -> AnnounceOutcome {
     let Ok(body) = serde_json::to_string(card) else {
         return AnnounceOutcome::Error;
     };
-    match ureq::post(url)
+    match crate::zap_client::shared_http_agent()
+        .post(url)
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(5))

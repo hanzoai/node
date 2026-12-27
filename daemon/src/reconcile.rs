@@ -453,7 +453,8 @@ pub fn commit_chain_op(
         "stateKey": state_key,
         "stateValue": state_value,
     });
-    let resp = ureq::post(trimmed)
+    let resp = crate::zap_client::shared_http_agent()
+        .post(trimmed)
         .timeout(std::time::Duration::from_secs(2))
         .set("Content-Type", "application/json")
         .send_json(body)

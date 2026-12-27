@@ -700,7 +700,8 @@ impl Team {
         let method = req.method.clone();
         let body = req.body.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let r = ureq::request(&method, &url)
+            let r = crate::zap_client::shared_http_agent()
+                .request(&method, &url)
                 .timeout(Duration::from_secs(15))
                 .set("Authorization", &format!("Bearer {tok}"))
                 .set("Content-Type", "application/json");
@@ -786,7 +787,8 @@ fn dispatch_board_task(
         },
         "requestId": format!("{}-{}", task.id, task.updated_at),
     });
-    ureq::post(&format!("{cloud_api}/v1/flow/namespaces/gpu/activities"))
+    crate::zap_client::shared_http_agent()
+        .post(&format!("{cloud_api}/v1/flow/namespaces/gpu/activities"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")

@@ -945,3 +945,174 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[tokio::test]
+async fn network_worker_routes_register_heartbeat_and_submit_over_shared_zap_client() {
+    use crate::zap_ws::{
+        BinWriter, METHOD_NET_ATTACH, METHOD_NET_STATE, METHOD_NET_SUBMIT, METHOD_ZAP_AUTH,
+        METHOD_ZAP_TICKET, ZAP_WIRE_V1,
+    };
+    use base64::Engine as _;
+    use ring::digest;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use zaphttp::{router_request_parts, router_response};
+
+    const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    async fn read_ws(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut h = [0u8; 2];
+        sock.read_exact(&mut h).await.unwrap();
+        let mut len = (h[1] & 0x7F) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            sock.read_exact(&mut ext).await.unwrap();
+            len = u16::from_be_bytes(ext) as usize;
+        }
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).await.unwrap();
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).await.unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        payload
+    }
+
+    async fn write_ws(sock: &mut tokio::net::TcpStream, payload: &[u8]) {
+        let mut out = vec![0x82u8];
+        if payload.len() < 126 {
+            out.push(payload.len() as u8);
+        } else {
+            out.push(126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        sock.write_all(&out).await.unwrap();
+    }
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = ln.accept().await.unwrap();
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while !req.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).await.unwrap();
+            req.push(b[0]);
+        }
+        let key = String::from_utf8_lossy(&req)
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap();
+        let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+        ctx.update(key.as_bytes());
+        ctx.update(WS_GUID.as_bytes());
+        let accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let raw = read_ws(&mut sock).await;
+            let (m, p, _, body) = router_request_parts(&raw).unwrap();
+            seen.push(m);
+            match m {
+                METHOD_ZAP_AUTH => {
+                    write_ws(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1])).await;
+                }
+                METHOD_ZAP_TICKET => {
+                    write_ws(&mut sock, &router_response(501, p, b"no-ticket")).await;
+                }
+                METHOD_NET_ATTACH | METHOD_NET_STATE => {
+                    assert_eq!(body[0], ZAP_WIRE_V1);
+                    assert!(!body.contains(&b'{'), "must be pure binary ZAP, not JSON");
+                    write_ws(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1, 1])).await;
+                }
+                METHOD_NET_SUBMIT => {
+                    assert_eq!(body[0], ZAP_WIRE_V1);
+                    let mut ack = BinWriter::with_capacity(64);
+                    ack.u8(ZAP_WIRE_V1);
+                    ack.u8(1); // accepted=true
+                    ack.f64(1.0);
+                    ack.f64(0.25);
+                    ack.f64(1.0);
+                    ack.str("rcpt-zap-01");
+                    ack.str("sha256:abc");
+                    ack.str("verified");
+                    write_ws(&mut sock, &router_response(200, p, &ack.finish())).await;
+                }
+                other => panic!("unexpected method 0x{other:04x}"),
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                METHOD_ZAP_AUTH,
+                METHOD_ZAP_TICKET,
+                METHOD_NET_ATTACH,
+                METHOD_NET_STATE,
+                METHOD_NET_SUBMIT,
+            ]
+        );
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    // Point HTTP cloud_api to dead port 1 to prove zero HTTP fallback is ever used!
+    let (worker, _research) = build_worker(dir.path(), "http://127.0.0.1:1", test_hw_tier2_gpu());
+    let shared_zap = crate::zap_client::ZapClient::spawn(
+        format!("http://{addr}"),
+        Arc::new(|| Some("zap-tok".to_string())),
+    );
+    assert!(shared_zap.wait_connected().await.is_some());
+    worker.set_shared_zap(shared_zap.clone());
+
+    let kp = worker.ensure_keypair().unwrap();
+    let policy = make_signed_policy(&kp, true, true, "network", true);
+
+    let reg = worker.register_node(&policy).await.unwrap();
+    assert_eq!(reg["transport"], "zap");
+    let hb = worker.send_heartbeat(&policy, true, Some(2.0)).await.unwrap();
+    assert_eq!(hb["transport"], "zap");
+
+    let payload = ReceiptPayload {
+        lease_id: "clse_zap_1".into(),
+        task_id: "task-zap-1".into(),
+        task_kind: "zen8_synthetic_verify".into(),
+        device_id: kp.node_id(),
+        epoch_date: "2026-12-26".into(),
+        nonce: "nonce_zap_1".into(),
+        output_digest: "deadbeef".into(),
+        verifier_passed: true,
+        verifier_pass_rate: 1.0,
+        frobenius_norm: 0.01,
+        cosine_similarity: 0.999,
+        issued_at: rfc3339_now_utc(),
+    };
+    let (receipt_id, sig) = sign_community_receipt(&kp, &payload).unwrap();
+    let submit = worker
+        .submit_receipt(&SubmitReceiptRequest {
+            version: POAI_RECEIPT_VERSION,
+            receipt_id,
+            sig_alg: POAI_SIG_ALG_MLDSA65.to_string(),
+            payload,
+            signature: sig,
+            poai_receipt: None,
+            observed_frobenius_norm: None,
+        })
+        .await
+        .unwrap();
+    assert!(submit.accepted);
+    assert_eq!(submit.receipt_id, "rcpt-zap-01");
+
+    shared_zap.stop();
+    server.await.unwrap();
+}

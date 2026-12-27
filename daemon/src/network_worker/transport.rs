@@ -249,7 +249,9 @@ impl NetworkWorker {
 
 pub(super) fn http_get_json(api: &str, token: Option<&str>, path: &str) -> Result<Value, String> {
     let url = format!("{api}{path}");
-    let mut req = ureq::get(&url).timeout(Duration::from_secs(12));
+    let mut req = crate::zap_client::shared_http_agent()
+        .get(&url)
+        .timeout(Duration::from_secs(12));
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
@@ -276,7 +278,8 @@ pub(super) fn http_post_json(
     extra_headers: &[(&str, &str)],
 ) -> Result<Value, String> {
     let url = format!("{api}{path}");
-    let mut req = ureq::post(&url)
+    let mut req = crate::zap_client::shared_http_agent()
+        .post(&url)
         .timeout(Duration::from_secs(12))
         .set("Content-Type", "application/json");
     if let Some(tok) = token {
