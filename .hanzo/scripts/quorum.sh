@@ -86,11 +86,22 @@ profile() {
   export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_DEBUG=0
 }
 
+# All checkouts share one target directory, and cargo tells the same package of two of
+# them apart by the age of its files alone: what was checked out before the last build
+# passes for built. So a checkout whose turn it is counts as changed.
+turn() {
+  local checkout last=$work/target.of
+  checkout=$(cd "$1" && pwd)
+  [ "$(cat "$last" 2>/dev/null)" = "$checkout" ] || find "$checkout/daemon" -name '*.rs' -exec touch {} +
+  echo "$checkout" > "$last"
+}
+
 build() {
   local checkout=$1 name=$2
   echo "hanzod of $(git -C "$checkout" log -1 --format='%H %s')"
   [ -z "$(git -C "$checkout" status --porcelain)" ] || { echo "::error::$checkout is not as committed"; exit 1; }
   profile
+  turn "$checkout"
   nice -n 19 cargo build --release --locked --offline --manifest-path "$checkout/Cargo.toml" -p hanzod --bin hanzod
   install -m 755 "$CARGO_TARGET_DIR/release/hanzod" "$work/$name"
   "$work/$name" --version
@@ -99,6 +110,7 @@ build() {
 units() {
   local checkout=$1 pattern=$2
   profile
+  turn "$checkout"
   nice -n 19 cargo test --release --locked --offline --manifest-path "$checkout/Cargo.toml" -p hanzod --lib "$pattern"
 }
 
