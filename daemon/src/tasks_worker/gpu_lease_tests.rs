@@ -186,6 +186,7 @@ async fn unmanaged_large_model_in_ledger_defers_exclusive_gpu_job_cleanly() {
             overhead_bytes: 2 * GIB,
             total_bytes: 32 * GIB,
             updated_at_unix: 1,
+            shared_inodes: Vec::new(),
         }],
     );
 

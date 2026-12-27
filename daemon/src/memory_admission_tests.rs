@@ -33,6 +33,7 @@ fn deducts_resident_engine_ram_only_once_and_keeps_job_reservations() {
         overhead_bytes: 2 * GIB,
         total_bytes: 57 * GIB,
         updated_at_unix: 0,
+        shared_inodes: Vec::new(),
     }];
     assert_eq!(outstanding_bytes(&leases, |_| 0), 57 * GIB);
     assert_eq!(outstanding_bytes(&leases, |_| 17 * GIB), 40 * GIB);
@@ -51,13 +52,64 @@ fn deducts_resident_engine_ram_only_once_and_keeps_job_reservations() {
         ..leases[0].clone()
     });
     let mut calls = 0;
-    let pending = outstanding_bytes(&leases, |pid| {
-        assert_eq!(pid, 101);
+    let pending = outstanding_bytes(&leases, |lease| {
+        assert_eq!(lease.pid, 101);
         calls += 1;
         17 * GIB
     });
     assert_eq!(calls, 1);
     assert_eq!(pending, 48 * GIB);
+}
+
+#[test]
+fn charges_only_unmaterialized_guest_pages_once() {
+    let mut vm = lease("job:system-vm:k3s", 101, 0, 48);
+    assert_eq!(
+        outstanding_bytes(std::slice::from_ref(&vm), |_| panic!("unbound")),
+        48 * GIB
+    );
+    vm.process_start_ticks = Some(42);
+    for (resident, expected) in [(0, 48), (15, 33), (48, 0), (49, 0)] {
+        assert_eq!(
+            outstanding_bytes(std::slice::from_ref(&vm), |_| resident * GIB),
+            expected * GIB
+        );
+    }
+    assert_eq!(outstanding_bytes(&[vm.clone(), vm], |_| 15 * GIB), 81 * GIB);
+}
+
+#[test]
+fn vm_reservation_preserves_engine_weight_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory-admission.json");
+    let mut engine = lease("engine", std::process::id(), 0, 0);
+    engine.total_bytes = 4096;
+    engine.weights_bytes = 4096;
+    engine.shared_inodes.push(serde_json::json!({
+        "dev": 1, "ino": 42, "bytes": 4096
+    }));
+    let ledger = AdmissionLedgerFile {
+        leases: vec![engine.clone()],
+        ..Default::default()
+    };
+    write_ledger(&path, &ledger).unwrap();
+    let held = reserve_job_at(path.clone(), "system-vm:tiny", 1, 0, None).unwrap();
+    #[cfg(target_os = "linux")]
+    held.bind_system_vm(std::process::id()).unwrap();
+    drop(held);
+    assert_eq!(active_leases_at(&path).unwrap(), vec![engine]);
+}
+
+#[test]
+fn unreadable_ledger_never_grants_capacity_or_loses_existing_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory-admission.json");
+    let held = reserve_job_at(path.clone(), "original", 1, 0, None).unwrap();
+    fs::write(&path, b"{").unwrap();
+    assert!(measured_available_at(&path).is_err());
+    assert!(reserve_job_at(path.clone(), "other", 1, 0, None).is_err());
+    drop(held);
+    assert_eq!(fs::read(&path).unwrap(), b"{");
 }
 
 #[test]
@@ -67,7 +119,7 @@ fn system_vm_credits_only_a_verified_resident_child() {
     let path = dir.path().join("memory-admission.json");
     let held = reserve_job_at(path.clone(), "system-vm:tiny", 1, 0, None).unwrap();
     let pending = |lease: &MemoryLeaseRecord| {
-        outstanding_bytes(std::slice::from_ref(lease), |_| panic!("worker RSS"))
+        outstanding_bytes(std::slice::from_ref(lease), resident_bytes)
     };
     let read = || active_leases_at(&path).unwrap().pop().unwrap();
     assert_eq!(pending(&read()), 1);
@@ -114,6 +166,7 @@ fn hanzod_denies_duplicate_model_spawn_when_physical_headroom_insufficient() {
         overhead_bytes: 2 * GIB,
         total_bytes: 38 * GIB,
         updated_at_unix: 1,
+        shared_inodes: Vec::new(),
     }];
     let err = check_admission_math(
         "Qwen4-35B-A3B-bench",
@@ -122,7 +175,7 @@ fn hanzod_denies_duplicate_model_spawn_when_physical_headroom_insufficient() {
         phys,
         policy,
         &active,
-        |_| 38 * GIB,
+        outstanding_bytes(&active, |_| 38 * GIB),
     )
     .expect_err("duplicate 34 GiB spawn must be denied")
     .to_string();
@@ -136,7 +189,7 @@ fn hanzod_denies_duplicate_model_spawn_when_physical_headroom_insufficient() {
         phys,
         policy,
         &active,
-        |_| 38 * GIB,
+        outstanding_bytes(&active, |_| 38 * GIB),
     )
     .expect("small 2 GiB sidecar must coexist cleanly alongside 1 large model");
 }
@@ -160,7 +213,7 @@ fn hanzod_allows_spawn_within_physical_budget_and_reserve() {
         phys,
         policy,
         &[],
-        |_| 0,
+        0,
     )
     .expect("single 34 GiB model fits cleanly in 80 GiB available");
 }
@@ -224,6 +277,7 @@ fn lease(id: &str, pid: u32, weights_gib: usize, total_gib: usize) -> MemoryLeas
         overhead_bytes: total_gib.saturating_sub(weights_gib) * GIB,
         total_bytes: total_gib * GIB,
         updated_at_unix: 1,
+        shared_inodes: Vec::new(),
     }
 }
 
@@ -245,7 +299,7 @@ fn os_safety_floor_does_not_double_count_host_infra() {
         host_budget_bytes: 102 * GIB,
         max_concurrent_large_models: 1,
     };
-    check_admission_math("zen7-88g", 86 * GIB, 88 * GIB, phys, policy, &[], |_| 0)
+    check_admission_math("zen7-88g", 86 * GIB, 88 * GIB, phys, policy, &[], 0)
         .expect("88 GiB fits in 96 GiB MemAvailable with 8 GiB OS safety floor");
 }
 

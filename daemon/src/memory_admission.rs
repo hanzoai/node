@@ -258,6 +258,9 @@ pub struct MemoryLeaseRecord {
     pub overhead_bytes: usize,
     pub total_bytes: usize,
     pub updated_at_unix: u64,
+    // The engine uses these to count shared weights once across model processes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_inodes: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -410,9 +413,6 @@ fn live_pid_rss_bytes(pid: u32) -> usize {
 #[cfg(target_os = "linux")]
 fn guest_resident_bytes(lease: &MemoryLeaseRecord) -> Option<usize> {
     let ticks = lease.process_start_ticks?;
-    if !lease.model_id.starts_with("job:system-vm:") {
-        return None;
-    }
     let status = fs::read_to_string(format!("/proc/{}/status", lease.pid)).ok()?;
     let kb = status.lines().find_map(|line| line.strip_prefix("RssAnon:"))?;
     if crate::proc::start_ticks(lease.pid)? != ticks {
@@ -425,26 +425,40 @@ fn guest_resident_bytes(lease: &MemoryLeaseRecord) -> Option<usize> {
         .checked_mul(1024)
 }
 
-/// Charge the outstanding bytes once per process. A worker's own RSS
-/// cannot satisfy reservations for the jobs it will spawn.
-fn outstanding_bytes(leases: &[MemoryLeaseRecord], mut rss: impl FnMut(u32) -> usize) -> usize {
-    let mut engines = std::collections::BTreeMap::<u32, usize>::new();
+fn resident_bytes(lease: &MemoryLeaseRecord) -> usize {
+    if lease.weights_bytes > 0 {
+        return live_pid_rss_bytes(lease.pid);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        guest_resident_bytes(lease).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Group by process so multiple leases cannot spend one RSS twice. A worker's
+/// own RSS cannot satisfy reservations for jobs it will spawn.
+fn outstanding_bytes(
+    leases: &[MemoryLeaseRecord],
+    mut resident: impl FnMut(&MemoryLeaseRecord) -> usize,
+) -> usize {
+    let mut processes = std::collections::BTreeMap::new();
     let mut outstanding = 0usize;
     for lease in leases {
-        if lease.weights_bytes == 0 || lease.pid == 0 {
-            #[cfg(target_os = "linux")]
-            if let Some(resident) = guest_resident_bytes(lease) {
-                outstanding = outstanding.saturating_add(lease.total_bytes.saturating_sub(resident));
-                continue;
-            }
+        let bound_vm = lease.process_start_ticks.is_some()
+            && lease.model_id.starts_with("job:system-vm:");
+        if lease.pid == 0 || (lease.weights_bytes == 0 && !bound_vm) {
             outstanding = outstanding.saturating_add(lease.total_bytes);
         } else {
-            let bytes = engines.entry(lease.pid).or_default();
+            let (_, bytes) = processes.entry(lease.pid).or_insert((lease, 0usize));
             *bytes = bytes.saturating_add(lease.total_bytes);
         }
     }
-    for (pid, bytes) in engines {
-        outstanding = outstanding.saturating_add(bytes.saturating_sub(rss(pid)));
+    for (lease, bytes) in processes.into_values() {
+        outstanding = outstanding.saturating_add(bytes.saturating_sub(resident(lease)));
     }
     outstanding
 }
@@ -508,11 +522,13 @@ pub fn gtt_used_bytes() -> usize {
 /// Memory a new workload can count on, measured now: the kernel's available
 /// figure, less what admitted leases have yet to touch, and never more than what
 /// the GPU's pinned GTT pages leave of the total. Swap is not capacity.
-pub fn effective_available(phys: PhysicalMemory, leases: &[MemoryLeaseRecord]) -> usize {
-    let unmaterialized = outstanding_bytes(leases, live_pid_rss_bytes);
-    phys.available_bytes
+fn available_locked(leases: &[MemoryLeaseRecord]) -> io::Result<usize> {
+    // Sample free RAM last so VM growth while waiting for the lock is reflected.
+    let unmaterialized = outstanding_bytes(leases, resident_bytes);
+    let phys = PhysicalMemory::read_host()?;
+    Ok(phys.available_bytes
         .saturating_sub(unmaterialized)
-        .min(phys.total_bytes.saturating_sub(gtt_used_bytes()))
+        .min(phys.total_bytes.saturating_sub(gtt_used_bytes())))
 }
 
 /// A held share of memory for one queued job. Dropping it releases the share.
@@ -529,7 +545,7 @@ impl JobReservation {
         let _guard = FlockGuard::lock(&self.ledger_path)?;
         let ticks = crate::proc::start_ticks(pid)
             .ok_or_else(|| io::Error::other("cannot identify system VM process"))?;
-        let mut ledger = read_ledger(&self.ledger_path);
+        let mut ledger = read_ledger(&self.ledger_path)?;
         let lease = ledger
             .leases
             .iter_mut()
@@ -548,18 +564,22 @@ impl JobReservation {
 impl Drop for JobReservation {
     fn drop(&mut self) {
         if let Ok(_g) = FlockGuard::lock(&self.ledger_path) {
-            let mut l = read_ledger(&self.ledger_path);
+            let Ok(mut l) = read_ledger(&self.ledger_path) else {
+                return;
+            };
             l.leases.retain(|x| x.lease_id != self.lease_id);
             let _ = write_ledger(&self.ledger_path, &l);
         }
     }
 }
 
-fn read_ledger(path: &Path) -> AdmissionLedgerFile {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn read_ledger(path: &Path) -> io::Result<AdmissionLedgerFile> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(AdmissionLedgerFile::default()),
+        Err(err) => Err(err),
+    }
 }
 
 fn write_ledger(path: &Path, l: &AdmissionLedgerFile) -> io::Result<()> {
@@ -594,9 +614,8 @@ pub fn reserve_job_at(
     headroom_bytes: usize,
     ceiling: Option<usize>,
 ) -> io::Result<JobReservation> {
-    let phys = PhysicalMemory::read_host()?;
     let _g = FlockGuard::lock(&ledger_path)?;
-    let mut ledger = read_ledger(&ledger_path);
+    let mut ledger = read_ledger(&ledger_path)?;
     ledger
         .leases
         .retain(|l| is_pid_alive(l.pid, l.process_start_ticks));
@@ -618,7 +637,7 @@ pub fn reserve_job_at(
             ));
         }
     }
-    let avail = effective_available(phys, &ledger.leases);
+    let avail = available_locked(&ledger.leases)?;
     if avail < bytes.saturating_add(headroom_bytes) {
         return Err(io::Error::new(
             io::ErrorKind::OutOfMemory,
@@ -642,6 +661,7 @@ pub fn reserve_job_at(
         overhead_bytes: bytes,
         total_bytes: bytes,
         updated_at_unix: 0,
+        shared_inodes: Vec::new(),
     });
     write_ledger(&ledger_path, &ledger)?;
     Ok(JobReservation {
@@ -662,7 +682,7 @@ pub fn max_concurrent_large_models() -> usize {
 /// Returns all live leases currently recorded in `ledger_path`, auto-reaping dead PIDs.
 pub fn active_leases_at(ledger_path: &Path) -> io::Result<Vec<MemoryLeaseRecord>> {
     let _g = FlockGuard::lock(ledger_path)?;
-    Ok(read_live_leases_locked(ledger_path))
+    read_live_leases_locked(ledger_path)
 }
 
 /// Filters `leases` to active large-model instances (`weights_bytes >= 8 GiB`), excluding
@@ -714,34 +734,30 @@ pub fn measured_available() -> io::Result<usize> {
 }
 
 pub fn measured_available_at(ledger_path: &Path) -> io::Result<usize> {
-    let phys = PhysicalMemory::read_host()?;
     let _g = FlockGuard::lock(ledger_path)?;
-    let leases = read_live_leases_locked(ledger_path);
-    Ok(effective_available(phys, &leases))
+    let leases = read_live_leases_locked(ledger_path)?;
+    available_locked(&leases)
 }
 
 fn to_gib(bytes: usize) -> f64 {
     bytes as f64 / GIB as f64
 }
 
-fn read_live_leases_locked(ledger_path: &Path) -> Vec<MemoryLeaseRecord> {
-    let mut ledger: AdmissionLedgerFile = fs::read_to_string(ledger_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+fn read_live_leases_locked(ledger_path: &Path) -> io::Result<Vec<MemoryLeaseRecord>> {
+    let mut ledger = read_ledger(ledger_path)?;
     ledger
         .leases
         .retain(|l| is_pid_alive(l.pid, l.process_start_ticks));
-    ledger.leases
+    Ok(ledger.leases)
 }
 
 /// Returns a live snapshot of host physical RAM, policy, and active engine reservations.
 pub fn snapshot() -> io::Result<AdmissionSnapshot> {
     let ledger_path = default_ledger_path();
+    let _guard = FlockGuard::lock(&ledger_path)?;
+    let active_leases = read_live_leases_locked(&ledger_path)?;
     let phys = PhysicalMemory::read_host()?;
     let policy = AdmissionPolicy::for_host(phys).within(crate::capacity::memory_ceiling());
-    let _guard = FlockGuard::lock(&ledger_path)?;
-    let active_leases = read_live_leases_locked(&ledger_path);
     let reserved_total_bytes = active_leases
         .iter()
         .map(|l| l.total_bytes)
@@ -767,13 +783,14 @@ pub fn check_spawn_admission(model_id: &str, estimated_weights_bytes: usize) -> 
         return Ok(());
     }
     let ledger_path = default_ledger_path();
+    let _guard = FlockGuard::lock(&ledger_path)?;
+    let active_leases = read_live_leases_locked(&ledger_path)?;
+    let unmaterialized = outstanding_bytes(&active_leases, resident_bytes);
     let phys = PhysicalMemory::read_host()?;
     if phys.total_bytes == 0 {
         return Ok(());
     }
     let policy = AdmissionPolicy::for_host(phys).within(crate::capacity::memory_ceiling());
-    let _guard = FlockGuard::lock(&ledger_path)?;
-    let active_leases = read_live_leases_locked(&ledger_path);
     check_admission_math(
         model_id,
         estimated_weights_bytes,
@@ -781,22 +798,19 @@ pub fn check_spawn_admission(model_id: &str, estimated_weights_bytes: usize) -> 
         phys,
         policy,
         &active_leases,
-        live_pid_rss_bytes,
+        unmaterialized,
     )
 }
 
-fn check_admission_math<FRss>(
+fn check_admission_math(
     model_id: &str,
     weights_bytes: usize,
     requested_total: usize,
     phys: PhysicalMemory,
     policy: AdmissionPolicy,
     active_leases: &[MemoryLeaseRecord],
-    rss_fn: FRss,
-) -> io::Result<()>
-where
-    FRss: FnMut(u32) -> usize,
-{
+    unmaterialized: usize,
+) -> io::Result<()> {
     if weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES {
         let active_large: Vec<&MemoryLeaseRecord> = active_leases
             .iter()
@@ -837,7 +851,6 @@ where
         ));
     }
 
-    let unmaterialized = outstanding_bytes(active_leases, rss_fn);
     let effective_avail = phys.available_bytes.saturating_sub(unmaterialized);
     let required_avail = requested_total.saturating_add(policy.infra_reserve_bytes);
     if effective_avail < required_avail {
