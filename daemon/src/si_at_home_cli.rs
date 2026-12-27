@@ -103,6 +103,7 @@ Options:
                                  (default: 0xb5A54Dd0488906Ea8214822d2110d29bB3a348Ac)
   --zap-socket <path>            Pure binary ZAP Unix socket path
                                  (default: <data-dir>/hanzod.zap.sock)
+                                 Its folder must be this user's own; it becomes 0700
   --status                       Print auto-tuned profile, settlement metadata, and exit 0
   --evo-status                   Print 3-tier uniform subspace & EvoEpochRegistry status and exit 0
   --chain-status                 Print verified Mainnet 36963 contract pins & ABI selectors and exit 0
