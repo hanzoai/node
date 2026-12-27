@@ -47,6 +47,7 @@ impl NetworkWorker {
         let (busy_reason, gpu_util) = self.busy_status(&policy).await;
         let is_idle = busy_reason.is_none();
         let tee = self.active_tee_report();
+        let advertised_wcs = self.advertised_workload_classes(Some(&policy));
         let attach_payload = encode_net_attach_with_tee_bin(
             &device_id,
             COMMUNITY_SHARE_SCOPE,
@@ -60,7 +61,7 @@ impl NetworkWorker {
             now_unix_nanos(),
             tee.tier,
             tee.attestation_ready,
-            &tee.workload_classes,
+            &advertised_wcs,
         );
 
         let shared = self.shared_zap.lock().unwrap().clone();
@@ -231,6 +232,7 @@ impl NetworkWorker {
                             st.last_heartbeat = Some(rfc3339_now_utc());
                         }
                         let tee_now = self.active_tee_report();
+                        let advertised_wcs_now = self.advertised_workload_classes(Some(&policy));
                         let state_bytes = encode_net_state_with_tee_bin(
                             &device_id,
                             true,
@@ -239,7 +241,7 @@ impl NetworkWorker {
                             now_unix_nanos(),
                             tee_now.tier,
                             tee_now.attestation_ready,
-                            &tee_now.workload_classes,
+                            &advertised_wcs_now,
                         );
                         zap_client
                             .call_ack(METHOD_NET_STATE, &state_bytes, Duration::from_secs(10))

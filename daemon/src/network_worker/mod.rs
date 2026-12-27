@@ -20,6 +20,8 @@
 //!   endpoint (e.g. Hanzo L1 `36963` / Lux `96369`), settlement contract, signer key,
 //!   and trusted Cloud authority FIPS 204 ML-DSA-65 public key are explicitly configured.
 
+#[allow(dead_code)]
+pub mod light_verifier;
 mod poai_receipt;
 mod policy;
 mod protocol;
@@ -33,6 +35,23 @@ mod tests_hip1482;
 #[cfg(test)]
 mod tests_vm;
 mod transport;
+
+#[allow(unused_imports)]
+pub use light_verifier::{
+    build_merkle_proof, compute_validator_set_root, evaluate_light_gate, hash_merkle_leaf,
+    hash_merkle_node, is_arm_sbc, is_mobile_host, is_tier0_auto_eligible,
+    light_verifier_env_override, merge_workload_classes, parse_light_verifier_env,
+    poai_receipt_leaf_hash, quasar_checkpoint_signing_message, resolve_light_verifier_activation,
+    sign_quasar_checkpoint, verify_merkle_inclusion_proof, verify_poai_receipt_sample,
+    verify_quasar_checkpoint, verify_quasar_quorum_cert, CheckpointSignature, CheckpointValidator,
+    LightGateDecision, LightGatePauseReason, LightVerificationAttestation, LightVerifierError,
+    LightVerifierStatus, MerkleHashAlg, MerkleInclusionProof, MerkleProofStep, MerkleSide,
+    MobileGateConfig, PoAIReceiptSample, QuasarCheckpoint, RuntimeGateSnapshot, ThermalState,
+    VerifiedQuasarCheckpoint, DEFAULT_MIN_BATTERY_PCT, LIGHT_VERIFIER_ATTESTATION_DOMAIN,
+    LIGHT_VERIFIER_CHECKPOINT_DOMAIN, LIGHT_VERIFIER_ENV, LIGHT_VERIFIER_MAX_RAM_BYTES,
+    LIGHT_VERIFIER_REWARD_POOL, LIGHT_VERIFIER_TIER0_MAX_HOST_RAM_BYTES,
+    LIGHT_VERIFIER_WORKLOAD_CLASSES, MAX_MERKLE_PROOF_DEPTH,
+};
 
 #[allow(unused_imports)]
 pub use poai_receipt::{
@@ -227,6 +246,8 @@ pub struct NetworkWorker {
     keypair: Mutex<Option<Arc<NodeKeypair>>>,
     tee_cache: Mutex<Option<(Instant, crate::tee::TeeMode, crate::tee::TeeReport)>>,
     tee_override: Mutex<Option<crate::tee::TeeReport>>,
+    light_gate_snapshot: Mutex<Option<RuntimeGateSnapshot>>,
+    light_verifier_env_override: Mutex<Option<bool>>,
     pub(super) settlement: Option<Arc<SettlementClient>>,
     pub(super) shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
 }
@@ -267,6 +288,8 @@ impl NetworkWorker {
             keypair: Mutex::new(None),
             tee_cache: Mutex::new(None),
             tee_override: Mutex::new(None),
+            light_gate_snapshot: Mutex::new(None),
+            light_verifier_env_override: Mutex::new(None),
             settlement,
             shared_zap: Mutex::new(None),
         })
@@ -311,9 +334,23 @@ impl NetworkWorker {
             keypair: Mutex::new(None),
             tee_cache: Mutex::new(None),
             tee_override: Mutex::new(None),
+            light_gate_snapshot: Mutex::new(None),
+            light_verifier_env_override: Mutex::new(None),
             settlement: None,
             shared_zap: Mutex::new(None),
         })
+    }
+
+    /// Updates the live mobile/resource gating snapshot (foreground, battery, thermal, RSS)
+    /// used by Tier 0 Light-Verifier Mode (`HIP-1473 §3` / `HIP-1502 §5`).
+    pub fn set_light_gate_snapshot(&self, snapshot: RuntimeGateSnapshot) {
+        *self.light_gate_snapshot.lock().unwrap() = Some(snapshot);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn set_light_verifier_env_override(&self, enabled: Option<bool>) {
+        *self.light_verifier_env_override.lock().unwrap() = enabled;
     }
 
     #[cfg(test)]
@@ -506,6 +543,12 @@ impl NetworkWorker {
         if let Some(forced) = cfg.force_busy_reason.filter(|s| !s.trim().is_empty()) {
             return (Some(forced), None);
         }
+        let lv = self.light_verifier_status(Some(policy));
+        if lv.active && lv.gate_paused {
+            if let Some(reason) = lv.gate_pause_reason {
+                return (Some(format!("light_verifier_paused:{reason}")), None);
+            }
+        }
         if !policy.effective_when_idle_only() {
             let util = self.sample_gpu_util(cfg.probe_gpu_util).await;
             return (None, util);
@@ -532,6 +575,78 @@ impl NetworkWorker {
         let cap = self.cfg.lock().unwrap().safe_memory_cap_gb;
         let vm_gpu = self.vm_gpu.lock().unwrap().clone();
         detect_community_profile_with_vm(&self.hw, policy.max_memory_gb, cap, &vm_gpu)
+    }
+
+    fn effective_hardware_profile(
+        &self,
+        policy: Option<&ContributionPolicy>,
+    ) -> CommunityHardwareProfile {
+        let cap = self.cfg.lock().unwrap().safe_memory_cap_gb;
+        let vm_gpu = self.vm_gpu.lock().unwrap().clone();
+        detect_community_profile_with_vm(
+            &self.hw,
+            policy.and_then(|p| p.max_memory_gb),
+            cap,
+            &vm_gpu,
+        )
+    }
+
+    /// Evaluates HIP-1502 §5 Light-Verifier Mode activation, `<= 256 MiB` RAM ceiling,
+    /// and mobile foreground / battery / thermal circuit breakers.
+    pub fn light_verifier_status(
+        &self,
+        policy: Option<&ContributionPolicy>,
+    ) -> LightVerifierStatus {
+        let profile = self.effective_hardware_profile(policy);
+        let policy_flag = policy.is_some_and(|p| p.light_verifier);
+        let env_override = (*self.light_verifier_env_override.lock().unwrap())
+            .or_else(light_verifier_env_override);
+        let (active, reason) =
+            resolve_light_verifier_activation(&self.hw, &profile, policy_flag, env_override);
+        let is_mobile = is_mobile_host(&self.hw, profile.backend);
+        let arm_sbc = is_arm_sbc(&self.hw);
+        let (gate_paused, gate_pause_reason) = if active {
+            if let Some(snap) = self.light_gate_snapshot.lock().unwrap().clone() {
+                let gate_cfg = MobileGateConfig::for_host(is_mobile);
+                match evaluate_light_gate(&gate_cfg, &snap) {
+                    LightGateDecision::Allowed => (false, None),
+                    LightGateDecision::Paused(r) => (true, Some(r.as_str().to_string())),
+                }
+            } else {
+                (false, None)
+            }
+        } else {
+            (false, None)
+        };
+        LightVerifierStatus {
+            active,
+            reason: reason.to_string(),
+            zero_capital_eligible: active,
+            max_ram_bytes: LIGHT_VERIFIER_MAX_RAM_BYTES,
+            is_mobile,
+            is_arm_sbc: arm_sbc,
+            workload_classes: if active {
+                LIGHT_VERIFIER_WORKLOAD_CLASSES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            gate_paused,
+            gate_pause_reason,
+        }
+    }
+
+    /// Computes combined TEE + Light-Verifier workload classes advertised on
+    /// registration (`0x0200`) and heartbeat (`0x0201`).
+    pub fn advertised_workload_classes(
+        &self,
+        policy: Option<&ContributionPolicy>,
+    ) -> Vec<&'static str> {
+        let tee = self.active_tee_report();
+        let lv = self.light_verifier_status(policy);
+        merge_workload_classes(&tee.workload_classes, lv.active)
     }
 
     fn advertised_execution_classes(&self, policy: Option<&ContributionPolicy>) -> Vec<String> {
@@ -565,11 +680,8 @@ impl NetworkWorker {
 
         let shared = self.shared_zap.lock().unwrap().clone();
         let tee = self.active_tee_report();
-        let tee_workloads: Vec<String> = tee
-            .workload_classes
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        let advertised_wcs = self.advertised_workload_classes(Some(policy));
+        let tee_workloads: Vec<String> = advertised_wcs.iter().map(|s| (*s).to_string()).collect();
         if let Some(zap_client) = shared {
             use crate::zap_ws::{
                 encode_net_attach_with_tee_bin, now_unix_nanos, METHOD_NET_ATTACH,
@@ -587,7 +699,7 @@ impl NetworkWorker {
                 now_unix_nanos(),
                 tee.tier,
                 tee.attestation_ready,
-                &tee.workload_classes,
+                &advertised_wcs,
             );
             let (status, body) = zap_client
                 .call_unary(METHOD_NET_ATTACH, &attach_payload, Duration::from_secs(10))
@@ -716,11 +828,8 @@ impl NetworkWorker {
 
         let shared = self.shared_zap.lock().unwrap().clone();
         let tee = self.active_tee_report();
-        let tee_workloads: Vec<String> = tee
-            .workload_classes
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        let advertised_wcs = self.advertised_workload_classes(Some(policy));
+        let tee_workloads: Vec<String> = advertised_wcs.iter().map(|s| (*s).to_string()).collect();
         if let Some(zap_client) = shared {
             use crate::zap_ws::{
                 encode_net_state_with_tee_bin, now_unix_nanos, METHOD_NET_STATE,
@@ -733,7 +842,7 @@ impl NetworkWorker {
                 now_unix_nanos(),
                 tee.tier,
                 tee.attestation_ready,
-                &tee.workload_classes,
+                &advertised_wcs,
             );
             let (status, body) = zap_client
                 .call_unary(METHOD_NET_STATE, &state_payload, Duration::from_secs(10))
@@ -1133,6 +1242,8 @@ impl NetworkWorker {
         let tee = self.active_tee_report();
         let policy = self.load_active_policy().ok();
         let execution_classes = self.advertised_execution_classes(policy.as_ref());
+        let light_verifier = self.light_verifier_status(policy.as_ref());
+        let workload_classes = self.advertised_workload_classes(policy.as_ref());
         json!({
             "dormant": st.dormant,
             "dormant_reason": st.dormant_reason,
@@ -1148,7 +1259,8 @@ impl NetworkWorker {
             "execution_classes": execution_classes,
             "tee_tier": tee.tier,
             "attestation_ready": tee.attestation_ready,
-            "workload_classes": tee.workload_classes,
+            "workload_classes": workload_classes,
+            "light_verifier": light_verifier,
             "busy": st.busy,
             "busy_reason": st.busy_reason,
         })
@@ -1162,7 +1274,20 @@ impl NetworkWorker {
         let policy = self.load_active_policy().ok();
         let policy_active = policy.as_ref().is_some_and(|p| p.is_network_opted_in());
         let execution_classes = self.advertised_execution_classes(policy.as_ref());
-        json!({
+        let light_verifier = self.light_verifier_status(policy.as_ref());
+        let workload_classes = self.advertised_workload_classes(policy.as_ref());
+        let metrics = json!({
+            "ticks": self.metrics.ticks.load(Ordering::Relaxed),
+            "dormant_skips": self.metrics.dormant_skips.load(Ordering::Relaxed),
+            "busy_skips": self.metrics.busy_skips.load(Ordering::Relaxed),
+            "registrations": self.metrics.registrations.load(Ordering::Relaxed),
+            "heartbeats": self.metrics.heartbeats.load(Ordering::Relaxed),
+            "tasks_leased": self.metrics.tasks_leased.load(Ordering::Relaxed),
+            "tasks_rejected_local": self.metrics.tasks_rejected_local.load(Ordering::Relaxed),
+            "receipts_submitted": self.metrics.receipts_submitted.load(Ordering::Relaxed),
+            "receipts_accepted": self.metrics.receipts_accepted.load(Ordering::Relaxed),
+        });
+        let mut out = json!({
             "ok": true,
             "policy_opted_in": policy_active,
             "dormant": st.dormant,
@@ -1186,7 +1311,7 @@ impl NetworkWorker {
             "execution_classes": execution_classes,
             "tee_tier": tee.tier,
             "attestation_ready": tee.attestation_ready,
-            "workload_classes": tee.workload_classes,
+            "workload_classes": workload_classes,
             "max_gpu_util_pct": cfg.max_gpu_util_pct,
             "busy": st.busy,
             "busy_reason": st.busy_reason,
@@ -1194,17 +1319,9 @@ impl NetworkWorker {
             "last_heartbeat": st.last_heartbeat,
             "last_receipt_id": st.last_receipt_id,
             "last_error": st.last_error,
-            "metrics": {
-                "ticks": self.metrics.ticks.load(Ordering::Relaxed),
-                "dormant_skips": self.metrics.dormant_skips.load(Ordering::Relaxed),
-                "busy_skips": self.metrics.busy_skips.load(Ordering::Relaxed),
-                "registrations": self.metrics.registrations.load(Ordering::Relaxed),
-                "heartbeats": self.metrics.heartbeats.load(Ordering::Relaxed),
-                "tasks_leased": self.metrics.tasks_leased.load(Ordering::Relaxed),
-                "tasks_rejected_local": self.metrics.tasks_rejected_local.load(Ordering::Relaxed),
-                "receipts_submitted": self.metrics.receipts_submitted.load(Ordering::Relaxed),
-                "receipts_accepted": self.metrics.receipts_accepted.load(Ordering::Relaxed),
-            }
-        })
+            "metrics": metrics,
+        });
+        out["light_verifier"] = serde_json::to_value(light_verifier).unwrap_or(Value::Null);
+        out
     }
 }

@@ -1235,6 +1235,7 @@ async fn tee_report_propagates_in_json_registration_heartbeat_and_zap_tlv() {
         hours_per_day: Some(24.0),
         schedule: None,
         zen8_beta_opt_in: true,
+        light_verifier: false,
         min_availability_pct: Some(99.0),
         qualification_hours: Some(24),
         committed_epoch_hours: Some(24),

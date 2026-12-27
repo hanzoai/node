@@ -191,6 +191,8 @@ pub struct ContributionPolicy {
     #[serde(default)]
     pub zen8_beta_opt_in: bool,
     #[serde(default)]
+    pub light_verifier: bool,
+    #[serde(default)]
     pub min_availability_pct: Option<f64>,
     #[serde(default)]
     pub qualification_hours: Option<u32>,
@@ -223,6 +225,7 @@ impl ContributionPolicy {
 
     fn is_legacy_zen8_default(&self) -> bool {
         !self.zen8_beta_opt_in
+            && !self.light_verifier
             && self.min_availability_pct.is_none()
             && self.qualification_hours.is_none()
             && self.committed_epoch_hours.is_none()
@@ -261,7 +264,7 @@ impl ContributionPolicy {
         if self.is_legacy_zen8_default() {
             return base;
         }
-        format!(
+        let extended = format!(
             "{base}\nzen8={};min_avail={};qual_h={};epoch_h={};idle_only={};stake={}",
             self.zen8_beta_opt_in,
             self.min_availability_pct
@@ -277,7 +280,12 @@ impl ContributionPolicy {
             self.stake_amount
                 .map(|v| format!("{v:.6}"))
                 .unwrap_or_default(),
-        )
+        );
+        if self.light_verifier {
+            format!("{extended};light_verifier=true")
+        } else {
+            extended
+        }
     }
 
     /// Verifies the `hanzo-contribution-v1` signature & SHA-256 digest.
@@ -328,15 +336,17 @@ impl ContributionPolicy {
 
     /// Strictly fail-closed opt-in check: returns `Ok(())` ONLY when:
     /// - `enabled == true`
-    /// - `zen8_beta_opt_in == true`
+    /// - `zen8_beta_opt_in == true || light_verifier == true`
     /// - `share_scope == "network"` (case-insensitive trimmed)
     /// - `consent_granted != Some(false)`
     /// - If any signature field is present, `verify_signature()` succeeds and `consent_granted == Some(true)`.
+    ///
+    /// Zero-capital Tier 0 light verification (`stake_amount: None | Some(0.0)`) is explicitly permitted.
     pub fn check_network_opt_in(&self) -> Result<(), String> {
         if !self.enabled {
             return Err("policy.enabled is false".to_string());
         }
-        if !self.zen8_beta_opt_in {
+        if !self.zen8_beta_opt_in && !self.light_verifier {
             return Err("policy.zen8_beta_opt_in is false".to_string());
         }
         if !self
