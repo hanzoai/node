@@ -527,18 +527,20 @@ async fn rejoin_behind(cut: impl FnOnce(&mut Cluster)) {
     // Past the lease timeout so the peers drop n0 and elect n1.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let mut advanced = 0;
+    let mut trouble = Vec::new();
     let t0 = Instant::now();
     while advanced < 40 && t0.elapsed() < Duration::from_secs(90) {
         let b = with(&c, |k| k.backend(1 + advanced % 2));
         let key = format!("/chaos/behind/{advanced}");
-        if tokio::time::timeout(Duration::from_secs(3), b.create(&key, b"x".to_vec(), 0))
-            .await
-            .is_ok_and(|r| r.is_ok())
-        {
+        let r = tokio::time::timeout(Duration::from_secs(3), b.create(&key, b"x".to_vec(), 0)).await;
+        // KeyExists: an earlier attempt committed and only its reply was lost.
+        if r.as_ref().is_ok_and(|r| matches!(r, Ok(_) | Err(crate::ha::backend::BackendError::KeyExists))) {
             advanced += 1;
+        } else {
+            trouble.push(format!("{advanced} after {:?}: {r:?}", t0.elapsed()));
         }
     }
-    assert!(advanced >= 40, "peers could not advance while n0 was cut off: {advanced}");
+    assert!(advanced >= 40, "peers could not advance while n0 was cut off: {advanced}, {trouble:?}");
     with(&c, |k| k.heal());
     // Every member must commit within a bound, and n0 must catch up.
     let healed = Instant::now();
