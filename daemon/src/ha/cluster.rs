@@ -4422,7 +4422,7 @@ impl QuasarBackend {
     }
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl StorageBackend for Arc<QuasarBackend> {
     async fn start(&self) -> Result<(), BackendError> {
         if self.is_clustered() {

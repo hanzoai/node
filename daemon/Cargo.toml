@@ -17,7 +17,10 @@ name = "hanzod"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["k3s-etcd-compat"]
+# External K3s `:2379` etcd v3 gRPC compatibility adapter (`ha::etcd_proto` + `ha::kine`).
+# Core HA Quasar consensus (`StorageBackend`, `QuasarBackend`, Pure-PQ ZAP) has zero tonic/prost deps.
+k3s-etcd-compat = ["dep:tonic", "dep:prost", "dep:tokio-stream"]
 # Compile `hanzo-engine` (`hanzo-cli` / `hanzo-server-core`) directly into the single `hanzod` binary
 # so inference runs in-process without needing an external `hanzo-engine` binary.
 embedded-engine = ["dep:hanzo-cli"]
@@ -69,15 +72,17 @@ dirs = "5"
 ring = "0.17"
 toml = "0.8"
 ureq = "2"
-# Pure native Rust HA Quasar+ZAP consensus + etcd v3 gRPC adapter (zero Go FFI, zero protoc).
+# Pure native Rust HA Quasar+ZAP consensus (zero Go FFI, zero protoc).
+async-trait = "0.1"
 crc32fast = "1"
 lux-consensus = "1.23.1"
 blst = "0.3"
 hex = "0.4"
 zapdb = { git = "https://github.com/lux-rs/zapdb.git", tag = "v3.1.13" }
-prost = "0.13"
-tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost"] }
-tokio-stream = { version = "0.1", features = ["sync", "net"] }
+# Optional K3s `:2379` etcd v3 gRPC adapter dependencies (strictly gated by `k3s-etcd-compat`).
+prost = { version = "0.13", optional = true }
+tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost"], optional = true }
+tokio-stream = { version = "0.1", features = ["sync", "net"], optional = true }
 # HA writer leases verify `pg_is_in_recovery()` with an authenticated query.
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 bytes = "1"
