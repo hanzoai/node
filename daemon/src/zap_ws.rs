@@ -8,13 +8,14 @@
 //!
 //! ZERO `serde_json`, ZERO UTF-8 text scanning, ZERO base64 bloat, ZERO polling.
 
+use crate::ha::zap::configure_low_latency_tcp;
 use base64::Engine as _;
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -610,21 +611,45 @@ pub fn quic_url_for(api_base: &str, path: &str) -> Option<String> {
     }
 }
 
-/// Builds a TLS 1.3 client config pinned to ML-KEM-1024 (`mlkem1024_provider`)
-/// for outbound WebTransport / ZAP-over-TLS connections to Hanzo Cloud.
-fn pq_tls_client_config(alpn: Option<&[u8]>) -> io::Result<rustls::ClientConfig> {
-    let roots = wtransport::tls::build_native_cert_store();
-    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        crate::ha::quasar_zap::mlkem1024_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(io::Error::other)?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    if let Some(proto) = alpn {
-        cfg.alpn_protocols = vec![proto.to_vec()];
+/// Builds a cached TLS 1.3 client config pinned to ML-KEM-1024 (`mlkem1024_provider`)
+/// for outbound WebTransport / ZAP-over-TLS connections to Hanzo Cloud. Caching preserves
+/// the native root CA store (avoiding repeated `/etc/ssl/certs` disk parses) AND keeps
+/// rustls's TLS 1.3 session ticket resumption cache warm across reconnects.
+fn pq_tls_client_config(alpn: Option<&[u8]>) -> io::Result<Arc<rustls::ClientConfig>> {
+    fn build(alpn: Option<&[u8]>) -> io::Result<Arc<rustls::ClientConfig>> {
+        let roots = wtransport::tls::build_native_cert_store();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            crate::ha::quasar_zap::mlkem1024_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        if let Some(proto) = alpn {
+            cfg.alpn_protocols = vec![proto.to_vec()];
+        }
+        Ok(Arc::new(cfg))
     }
-    Ok(cfg)
+
+    if alpn.is_none() {
+        static WSS_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+        if let Some(cfg) = WSS_CFG.get() {
+            return Ok(Arc::clone(cfg));
+        }
+        let cfg = build(None)?;
+        let _ = WSS_CFG.set(Arc::clone(&cfg));
+        return Ok(cfg);
+    }
+    if alpn == Some(wtransport::tls::WEBTRANSPORT_ALPN) {
+        static WT_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+        if let Some(cfg) = WT_CFG.get() {
+            return Ok(Arc::clone(cfg));
+        }
+        let cfg = build(alpn)?;
+        let _ = WT_CFG.set(Arc::clone(&cfg));
+        return Ok(cfg);
+    }
+    build(alpn)
 }
 
 /// Unified bidirectional binary ZAP transport: prefers native QUIC WebTransport
@@ -636,6 +661,7 @@ pub enum ZapTransport {
         _conn: wtransport::Connection,
         send: wtransport::SendStream,
         recv: wtransport::RecvStream,
+        write_buf: Vec<u8>,
     },
     Ws(ZapWsStream),
 }
@@ -659,7 +685,7 @@ impl ZapTransport {
 
     pub async fn connect_quic(url: &str) -> io::Result<Self> {
         let other = |e: &dyn std::fmt::Display| io::Error::other(e.to_string());
-        let tls_cfg = pq_tls_client_config(Some(wtransport::tls::WEBTRANSPORT_ALPN))?;
+        let tls_cfg = (*pq_tls_client_config(Some(wtransport::tls::WEBTRANSPORT_ALPN))?).clone();
         let config = wtransport::ClientConfig::builder()
             .with_bind_default()
             .with_custom_tls(tls_cfg)
@@ -678,18 +704,28 @@ impl ZapTransport {
             _conn: conn,
             send,
             recv,
+            write_buf: Vec::with_capacity(4096),
         })
     }
 
     pub async fn send_binary(&mut self, env: &[u8]) -> io::Result<()> {
         match self {
-            Self::Quic { send, .. } => {
-                let mut buf = Vec::with_capacity(4 + env.len());
-                buf.extend_from_slice(&(env.len() as u32).to_le_bytes());
-                buf.extend_from_slice(env);
-                send.write_all(&buf)
+            Self::Quic {
+                send, write_buf, ..
+            } => {
+                write_buf.clear();
+                write_buf.reserve(4 + env.len());
+                write_buf.extend_from_slice(&(env.len() as u32).to_le_bytes());
+                write_buf.extend_from_slice(env);
+                let res = send
+                    .write_all(write_buf)
                     .await
-                    .map_err(|e| io::Error::other(e.to_string()))
+                    .map_err(|e| io::Error::other(e.to_string()));
+                if write_buf.capacity() > 64 * 1024 {
+                    write_buf.clear();
+                    write_buf.shrink_to(16 * 1024);
+                }
+                res
             }
             Self::Ws(ws) => ws.send_binary(env).await,
         }
@@ -724,10 +760,25 @@ impl ZapTransport {
 trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 
-/// Bidirectional binary ZAP stream over WebSocket.
+/// Bidirectional binary ZAP stream over WebSocket with buffered reads and
+/// zero-allocation coalesced single-syscall frame writes.
 pub struct ZapWsStream {
-    io: Box<dyn AsyncStream>,
+    io: BufReader<Box<dyn AsyncStream>>,
+    write_buf: Vec<u8>,
     rng: SystemRandom,
+}
+
+#[inline]
+fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
+    let mask_u32 = u32::from_ne_bytes(mask);
+    let mut chunks = data.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        let v = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ mask_u32;
+        chunk.copy_from_slice(&v.to_ne_bytes());
+    }
+    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+        *b ^= mask[i];
+    }
 }
 
 impl ZapWsStream {
@@ -749,11 +800,11 @@ impl ZapWsStream {
         };
         let (host, port) = parse_host_port(authority, if tls { 443 } else { 80 })?;
         let tcp = TcpStream::connect((host.as_str(), port)).await?;
-        let _ = tcp.set_nodelay(true);
+        configure_low_latency_tcp(&tcp);
 
-        let mut io_box: Box<dyn AsyncStream> = if tls {
+        let raw_io: Box<dyn AsyncStream> = if tls {
             let cfg = pq_tls_client_config(None)?;
-            let connector = TlsConnector::from(Arc::new(cfg));
+            let connector = TlsConnector::from(cfg);
             let server_name = rustls_pki_types::ServerName::try_from(host.clone())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
             let tls_stream = connector.connect(server_name, tcp).await?;
@@ -761,6 +812,7 @@ impl ZapWsStream {
         } else {
             Box::new(tcp)
         };
+        let mut io_box = BufReader::with_capacity(16 * 1024, raw_io);
 
         let rng = SystemRandom::new();
         let mut nonce = [0u8; 16];
@@ -825,7 +877,11 @@ impl ZapWsStream {
             ));
         }
 
-        Ok(Self { io: io_box, rng })
+        Ok(Self {
+            io: io_box,
+            write_buf: Vec::with_capacity(4096),
+            rng,
+        })
     }
 
     pub async fn send_binary(&mut self, payload: &[u8]) -> io::Result<()> {
@@ -889,28 +945,31 @@ impl ZapWsStream {
             .fill(&mut mask)
             .map_err(|_| io::Error::other("zap_ws: mask RNG failure"))?;
 
-        let mut header = Vec::with_capacity(14);
-        header.push(0x80 | (opcode & 0x0F));
         let len = payload.len();
+        self.write_buf.clear();
+        self.write_buf.reserve(14 + len);
+        self.write_buf.push(0x80 | (opcode & 0x0F));
         if len < 126 {
-            header.push(0x80 | (len as u8));
+            self.write_buf.push(0x80 | (len as u8));
         } else if len <= 65535 {
-            header.push(0x80 | 126);
-            header.extend_from_slice(&(len as u16).to_be_bytes());
+            self.write_buf.push(0x80 | 126);
+            self.write_buf.extend_from_slice(&(len as u16).to_be_bytes());
         } else {
-            header.push(0x80 | 127);
-            header.extend_from_slice(&(len as u64).to_be_bytes());
+            self.write_buf.push(0x80 | 127);
+            self.write_buf.extend_from_slice(&(len as u64).to_be_bytes());
         }
-        header.extend_from_slice(&mask);
+        self.write_buf.extend_from_slice(&mask);
+        let payload_start = self.write_buf.len();
+        self.write_buf.extend_from_slice(payload);
+        xor_mask_in_place(&mut self.write_buf[payload_start..], mask);
 
-        let mut masked = payload.to_vec();
-        for (i, byte) in masked.iter_mut().enumerate() {
-            *byte ^= mask[i & 3];
+        let res = self.io.get_mut().write_all(&self.write_buf).await;
+        if self.write_buf.capacity() > 64 * 1024 {
+            self.write_buf.clear();
+            self.write_buf.shrink_to(16 * 1024);
         }
-
-        self.io.write_all(&header).await?;
-        self.io.write_all(&masked).await?;
-        self.io.flush().await
+        res?;
+        self.io.get_mut().flush().await
     }
 
     async fn read_frame(&mut self) -> io::Result<Option<(bool, u8, Vec<u8>)>> {
@@ -948,9 +1007,7 @@ impl ZapWsStream {
             self.io.read_exact(&mut payload).await?;
         }
         if masked {
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte ^= mask[i & 3];
-            }
+            xor_mask_in_place(&mut payload, mask);
         }
         Ok(Some((fin, opcode, payload)))
     }
@@ -1145,6 +1202,112 @@ mod tests {
         let raw = client.recv_binary().await.unwrap().unwrap();
         let (status, promise, body) = router_response_parts(&raw).unwrap();
         assert_eq!((status, promise, body), (200, 1, &[ZAP_WIRE_V1, 1][..]));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bench_zap_ws_binary_roundtrip() {
+        use std::time::Instant;
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = ln.accept().await.unwrap();
+            let _ = sock.set_nodelay(true);
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut b).await.unwrap();
+                req.push(b[0]);
+            }
+            let req_str = String::from_utf8_lossy(&req);
+            let key = req_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+            ctx.update(key.as_bytes());
+            ctx.update(WS_GUID.as_bytes());
+            let accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            let mut out = Vec::with_capacity(512);
+            loop {
+                let mut h = [0u8; 2];
+                if sock.read_exact(&mut h).await.is_err() {
+                    break;
+                }
+                let mut len = (h[1] & 0x7F) as usize;
+                if len == 126 {
+                    let mut ext = [0u8; 2];
+                    sock.read_exact(&mut ext).await.unwrap();
+                    len = u16::from_be_bytes(ext) as usize;
+                }
+                let mut mask = [0u8; 4];
+                sock.read_exact(&mut mask).await.unwrap();
+                let mut payload = vec![0u8; len];
+                sock.read_exact(&mut payload).await.unwrap();
+                for (i, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask[i & 3];
+                }
+                let (_, promise, _, _) = router_request_parts(&payload).unwrap();
+                let ack = router_response(200, promise, &[ZAP_WIRE_V1, 1]);
+                out.clear();
+                out.push(0x80 | OP_BIN);
+                out.push(ack.len() as u8);
+                out.extend_from_slice(&ack);
+                if sock.write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut client = ZapTransport::connect_auto(&format!("http://{addr}"))
+            .await
+            .unwrap();
+        let payload = vec![0x42u8; 256];
+        for p in 1..=20u32 {
+            let env = router_request(METHOD_NET_STATE, p, &[], &payload);
+            client.send_binary(&env).await.unwrap();
+            let raw = client.recv_binary().await.unwrap().unwrap();
+            let (_, rp, _) = router_response_parts(&raw).unwrap();
+            assert_eq!(rp, p);
+        }
+
+        let iters = 500usize;
+        let mut lat_ns = Vec::with_capacity(iters);
+        let t_all = Instant::now();
+        for p in 100..(100 + iters as u32) {
+            let env = router_request(METHOD_NET_STATE, p, &[], &payload);
+            let t0 = Instant::now();
+            client.send_binary(&env).await.unwrap();
+            let raw = client.recv_binary().await.unwrap().unwrap();
+            lat_ns.push(t0.elapsed().as_nanos() as u64);
+            let (_, rp, _) = router_response_parts(&raw).unwrap();
+            assert_eq!(rp, p);
+        }
+        lat_ns.sort_unstable();
+        let pct = |q: f64| lat_ns[(((iters as f64) * q) as usize).min(iters - 1)] as f64 / 1000.0;
+        eprintln!(
+            "BENCH_ZAP_WS_RTT payload=256B iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            iters,
+            pct(0.50),
+            pct(0.95),
+            pct(0.99),
+            iters as f64 / t_all.elapsed().as_secs_f64()
+        );
+        drop(client);
         server.await.unwrap();
     }
 }

@@ -285,19 +285,36 @@ pub fn decode_batch_frame(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
     Some((msg_type, raw[start..end].to_vec()))
 }
 
-/// Writes a length-prefixed ZAP frame (`[4B LE len][frame]`) in one coalesced TLS write.
-pub async fn write_le_frame<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -> io::Result<()> {
+/// Writes a length-prefixed ZAP frame (`[4B LE len][frame]`) in one coalesced TLS write
+/// using a caller-owned scratch buffer (capped at 64 KiB to prevent RSS bloat).
+pub async fn write_le_frame_with_buf<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+    scratch: &mut Vec<u8>,
+) -> io::Result<()> {
     if data.len() > ZAP_MAX_FRAME_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("zap frame too large: {} bytes", data.len()),
         ));
     }
-    let mut buf = Vec::with_capacity(4 + data.len());
-    buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    buf.extend_from_slice(data);
-    writer.write_all(&buf).await?;
+    scratch.clear();
+    scratch.reserve(4 + data.len());
+    scratch.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    scratch.extend_from_slice(data);
+    let res = writer.write_all(scratch).await;
+    if scratch.capacity() > 64 * 1024 {
+        scratch.clear();
+        scratch.shrink_to(16 * 1024);
+    }
+    res?;
     writer.flush().await
+}
+
+/// Writes a length-prefixed ZAP frame (`[4B LE len][frame]`) in one coalesced TLS write.
+pub async fn write_le_frame<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(4 + data.len());
+    write_le_frame_with_buf(writer, data, &mut buf).await
 }
 
 /// Reads a length-prefixed ZAP frame (`[4B LE len][frame]`). Returns `Ok(None)` on clean EOF.

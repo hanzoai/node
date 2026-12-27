@@ -8,8 +8,8 @@
 
 use super::backend::{BackendError, KeyValue, StorageBackend};
 use super::quasar_zap::{
-    decode_zap_raw, encode_zap_node_id_handshake, encode_zap_raw, unwrap_zap_correlated,
-    wrap_zap_correlated, ZAP_REQ_FLAG_REQ, ZAP_REQ_FLAG_RESP,
+    decode_zap_raw_view, encode_correlated_zap_raw, encode_zap_node_id_handshake,
+    unwrap_zap_correlated, ZAP_REQ_FLAG_REQ, ZAP_REQ_FLAG_RESP,
 };
 use std::{
     fs, io,
@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     task::{JoinHandle, JoinSet},
     time::timeout,
@@ -183,35 +183,47 @@ async fn read(socket: &mut (impl AsyncRead + Unpin), max: usize) -> io::Result<V
 }
 
 async fn write(socket: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> io::Result<()> {
-    socket.write_u32_le(data.len() as u32).await?;
-    socket.write_all(data).await
+    let prefix = (data.len() as u32).to_le_bytes();
+    if 4 + data.len() <= 4096 {
+        let mut stack = [0u8; 4096];
+        stack[..4].copy_from_slice(&prefix);
+        stack[4..4 + data.len()].copy_from_slice(data);
+        socket.write_all(&stack[..4 + data.len()]).await?;
+    } else {
+        let mut buf = Vec::with_capacity(4 + data.len());
+        buf.extend_from_slice(&prefix);
+        buf.extend_from_slice(data);
+        socket.write_all(&buf).await?;
+    }
+    socket.flush().await
 }
 
 async fn serve(
-    mut socket: impl AsyncRead + AsyncWrite + Unpin,
+    socket: impl AsyncRead + AsyncWrite + Unpin,
     db: Arc<dyn StorageBackend>,
     hello: Vec<u8>,
 ) -> io::Result<()> {
+    let mut socket = BufReader::with_capacity(16 * 1024, socket);
     if timeout(IO_TIMEOUT, read(&mut socket, 256)).await??
         != encode_zap_node_id_handshake("k3s-bootstrap")
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    timeout(IO_TIMEOUT, write(&mut socket, &hello)).await??;
+    timeout(IO_TIMEOUT, write(socket.get_mut(), &hello)).await??;
     loop {
         let frame = timeout(IO_TIMEOUT, read(&mut socket, MAX_FRAME)).await??;
         let Some((id, ZAP_REQ_FLAG_REQ, raw)) = unwrap_zap_correlated(&frame) else {
             return Err(io::ErrorKind::InvalidData.into());
         };
-        let Some((REQUEST, body)) = decode_zap_raw(raw) else {
+        let Some((REQUEST, body)) = decode_zap_raw_view(raw) else {
             return Err(io::ErrorKind::InvalidData.into());
         };
-        let result = match execute(db.as_ref(), &body).await {
+        let result = match execute(db.as_ref(), body).await {
             Ok((rev, rows)) => response(OK, rev, &rows),
             Err(status) => response(status, 0, &[]),
         };
-        let out = wrap_zap_correlated(id, ZAP_REQ_FLAG_RESP, &encode_zap_raw(RESPONSE, &result));
-        timeout(IO_TIMEOUT, write(&mut socket, &out)).await??;
+        let out = encode_correlated_zap_raw(id, ZAP_REQ_FLAG_RESP, RESPONSE, &result);
+        timeout(IO_TIMEOUT, write(socket.get_mut(), &out)).await??;
     }
 }
 

@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::ha::backend::StorageBackend;
-use crate::ha::zap::SnapshotData;
+use crate::ha::zap::{write_frame_async, SnapshotData};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
 
