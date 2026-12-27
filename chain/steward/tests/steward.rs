@@ -64,6 +64,9 @@ fn steward(d: &tempfile::TempDir, base: String, p: Pins) -> Steward {
     let mut s = Steward::new(d.path().join("hanzod"), d.path().join("bin"), base, p);
     s.rpc = ([127, 0, 0, 1], free_port()).into();
     s.mesh = ([127, 0, 0, 1], free_port()).into();
+    let cpath = d.path().join("steward-test-committee.txt");
+    std::fs::write(&cpath, "test-published-committee-line\n").unwrap();
+    s.committee = Some(cpath);
     s
 }
 
@@ -159,6 +162,31 @@ fn a_key_others_can_read_is_refused() {
     let r = put(&s, "devnet");
     assert_eq!(r.status, 500);
     assert!(r.body["error"].as_str().unwrap().contains("readable by others"));
+}
+
+#[cfg(unix)]
+#[test]
+fn launched_validator_receives_committee_flag_and_never_pchain() {
+    let d = tempfile::tempdir().unwrap();
+    let argv_file = d.path().join("recorded-argv.txt");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+while [ $# -gt 0 ]; do [ "$1" = "--rpc" ] && rpc="$2"; shift; done
+exec python3 -c "import socket,sys,time;h,p=sys.argv[1].rsplit(':',1);s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind((h,int(p)));s.listen(5);time.sleep(600)" "$rpc"
+"#,
+        argv_file.display()
+    );
+    let t = tarball(script.as_bytes());
+    let s = steward(&d, serve(t.clone()), pins(&sha(&t), &sha(script.as_bytes()), "v0.2.2"));
+    // Legacy pin still mentions pchain; child must receive --committee only.
+    let r = put(&s, "devnet");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let recorded = std::fs::read_to_string(&argv_file).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert!(lines.windows(2).any(|w| w[0] == "--committee" && w[1].ends_with("steward-test-committee.txt")), "{lines:?}");
+    assert!(!lines.iter().any(|l| *l == "--pchain"), "child got --pchain: {lines:?}");
+    assert_eq!(s.handle("DELETE", b"").status, 200);
 }
 
 /// The table hanzod compiles in pins `hanzo-chain` for every target the release

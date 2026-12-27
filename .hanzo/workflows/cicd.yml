@@ -50,6 +50,10 @@ jobs:
           cargo test --release --locked -p hanzod --lib ha::
           cargo test --release --locked -p hanzod --lib vm_node::
           cargo test --release --locked -p hanzod --lib cluster::
+          # Settlement outbox, PoAI receipts, protocol, fault-evidence and chain genesis gates.
+          cargo test --release --locked -p hanzod --lib network_worker::
+          cargo test --release --locked -p hanzo-chain
+          cargo test --release --locked -p steward
       - name: Prepare draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:

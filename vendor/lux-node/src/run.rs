@@ -582,6 +582,18 @@ impl On {
     }
 }
 
+/// Resolve the single-chain genesis, blockchain id, and EVM chain id that
+/// [`Node::start`] and [`crate::multi::MultiNode`] start from, after the same
+/// upgrade-document / default PQ schedule `On::read` applies.
+pub fn resolve_genesis(
+    spec: &Spec,
+    flags: &Flags,
+) -> Result<(lux_evm::genesis::Genesis, Id, u64), String> {
+    let on = On::read(spec, flags)?;
+    let evm_chain_id = on.genesis.chain_id;
+    Ok((on.genesis, on.chain, evm_chain_id))
+}
+
 /// Where this validator's keys and journal live.
 fn data(spec: &Spec, flags: &Flags) -> Result<PathBuf, String> {
     match &flags.data {

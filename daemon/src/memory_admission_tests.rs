@@ -218,6 +218,104 @@ fn os_safety_floor_does_not_double_count_host_infra() {
 }
 
 #[test]
+fn system_vm_lease_credits_materialized_vm_rss_without_double_subtracting_from_memavailable() {
+    // Live `dgx` shape: 120 GiB host, 18 GiB MemAvailable (already excludes the
+    // ~46.6 GiB resident VM and ~1.3 GiB supervisor RSS), VM lease pid = hanzod
+    // supervisor PID (RSS 1.3 GiB) and `hanzo-vm` child PID (RSS 46.6 GiB).
+    let vm_total = 48 * GIB + (GIB / 4);
+    let leases = vec![MemoryLeaseRecord {
+        lease_id: "job-system-vm:dgx-k3s-1".into(),
+        pid: 4000,
+        process_start_ticks: None,
+        model_id: "job:system-vm:dgx-k3s".into(),
+        weights_bytes: 0,
+        kv_bytes: 0,
+        overhead_bytes: vm_total,
+        total_bytes: vm_total,
+        updated_at_unix: 1,
+    }];
+
+    // Zero RSS reported for both supervisor and VM child -> still-pending VM
+    // reserves the FULL amount (admission never oversells a starting VM).
+    assert_eq!(
+        outstanding_bytes_with(&leases, |_| 0, |_| vec![4001]),
+        vm_total
+    );
+
+    // Unmaterialized remainder is small (~0.35 GiB), not the entire 48.25 GiB.
+    let rss_map = |pid: u32| match pid {
+        4000 => (13 * GIB) / 10,
+        4001 => (466 * GIB) / 10,
+        _ => 0,
+    };
+    let out = outstanding_bytes_with(&leases, rss_map, |_| vec![4001]);
+    assert!(out <= (GIB / 2), "unmaterialized remainder should be small, got {out}");
+    assert_eq!(out, vm_total.saturating_sub((13 * GIB) / 10 + (466 * GIB) / 10));
+
+    let phys = PhysicalMemory {
+        total_bytes: 120 * GIB,
+        available_bytes: 18 * GIB,
+        swap_used_bytes: 0,
+    };
+    let eff = effective_available_with(phys, &leases, rss_map, |_| vec![4001]);
+    assert!(eff > 17 * GIB, "effective_available must not collapse to 0: {eff}");
+
+    // Even if measured RSS exceeds reservation, outstanding never goes negative
+    // or exceeds total_bytes.
+    assert_eq!(
+        outstanding_bytes_with(&leases, |_| 200 * GIB, |_| vec![4001]),
+        0
+    );
+}
+
+#[test]
+fn system_vm_lease_with_direct_vm_pid_credits_its_own_rss() {
+    let leases = vec![MemoryLeaseRecord {
+        lease_id: "job-system-vm:direct".into(),
+        pid: 4001,
+        process_start_ticks: None,
+        model_id: "job:system-vm:direct".into(),
+        weights_bytes: 0,
+        kv_bytes: 0,
+        overhead_bytes: 48 * GIB,
+        total_bytes: 48 * GIB,
+        updated_at_unix: 1,
+    }];
+    let mut called = Vec::new();
+    let out = outstanding_bytes_with(
+        &leases,
+        |pid| {
+            called.push(pid);
+            46 * GIB
+        },
+        |_| Vec::new(),
+    );
+    assert_eq!(out, 2 * GIB);
+    assert_eq!(called, vec![4001]);
+}
+
+#[test]
+fn unrelated_descendant_rss_is_not_credited_to_system_vm_lease() {
+    // `vm_descendants` closure only supplies VM children; a non-VM lease keeps
+    // its full reservation and never touches supervisor RSS.
+    let leases = vec![MemoryLeaseRecord {
+        lease_id: "job-batch".into(),
+        pid: 5000,
+        process_start_ticks: None,
+        model_id: "job:batch".into(),
+        weights_bytes: 0,
+        kv_bytes: 0,
+        overhead_bytes: 8 * GIB,
+        total_bytes: 8 * GIB,
+        updated_at_unix: 1,
+    }];
+    assert_eq!(
+        outstanding_bytes_with(&leases, |_| 100 * GIB, |_| vec![5001]),
+        8 * GIB
+    );
+}
+
+#[test]
 fn unmanaged_large_model_filter_excludes_managed_pid_and_small_sidecars() {
     let leases = vec![
         lease("managed", 4242, 28, 32),

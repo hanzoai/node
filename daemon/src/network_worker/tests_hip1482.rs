@@ -507,7 +507,6 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
     let client = SettlementClient::new(SettlementConfig::default());
     let auth_pub = auth_kp.public_key_bytes();
 
-    // (d1) Partition / timeout without fault_evidence -> MUST be rejected (zero slashing).
     for reason in [
         "network_partition",
         "timeout",
@@ -535,176 +534,161 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
                 signature_b64: String::new(),
             },
         );
-        assert!(
-            client.validate_settlement_record(&rec, auth_pub).is_err(),
-            "slash reason {reason:?} without fault proof MUST be rejected"
-        );
+        assert!(client.validate_settlement_record(&rec, auth_pub).is_err());
     }
 
-    // (d2) Partition/timeout reason is rejected EVEN IF evidence struct is attached.
-    let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let sig_a = op_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes());
-    let sig_b = op_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_b}").as_bytes());
-    let valid_equiv = FaultEvidence::Equivocation {
+    fn op_receipt(op_kp: &NodeKeypair, nonce: &str, tag: &str) -> PoAIComputeReceipt {
+        let mut r = PoAIComputeReceipt {
+            version: POAI_RECEIPT_VERSION,
+            sig_alg: POAI_SIG_ALG_MLDSA65.to_string(),
+            receipt_id: String::new(),
+            node_id: String::new(),
+            public_key_b64: String::new(),
+            network: "mainnet".into(),
+            workload_id: format!("wk-{tag}"),
+            model: "zen-4b".into(),
+            model_hash: "ab".repeat(32),
+            input_tokens: 10,
+            output_tokens: 20,
+            compute_ms: 30,
+            epoch: 1,
+            issued_at_unix: 1_797_500_000,
+            nonce: nonce.into(),
+            payload_sha256: String::new(),
+            signature_b64: String::new(),
+        };
+        r.sign(op_kp).unwrap();
+        r
+    }
+
+    let r_a = op_receipt(&op_kp, "nonce-slot-9", "A");
+    let r_b = op_receipt(&op_kp, "nonce-slot-9", "B");
+    let r_other_nonce = op_receipt(&op_kp, "nonce-different-10", "C");
+    let sha_a = r_a.payload_sha256.clone();
+
+    let mk_equiv = |nonce: &str, ra: &PoAIComputeReceipt, rb: &PoAIComputeReceipt, sig_a: String| FaultEvidence::Equivocation {
         operator_pubkey_b64: op_kp.public_key_b64(),
-        nonce: "nonce-slot-9".into(),
-        receipt_a_id: "rcpt-aaaaaaaaaaaaaaaa".into(),
-        payload_a_sha256: sha_a.into(),
+        nonce: nonce.into(),
+        receipt_a_id: ra.receipt_id.clone(),
+        payload_a_sha256: ra.payload_sha256.clone(),
         signature_a_b64: sig_a,
-        receipt_b_id: "rcpt-bbbbbbbbbbbbbbbb".into(),
-        payload_b_sha256: sha_b.into(),
-        signature_b_b64: sig_b,
+        receipt_b_id: rb.receipt_id.clone(),
+        payload_b_sha256: rb.payload_sha256.clone(),
+        signature_b_b64: rb.signature_b64.clone(),
+        preimage_a: ra.canonical_preimage(),
+        preimage_b: rb.canonical_preimage(),
     };
-    let rec_partition_reason = sign_settlement_rec(
+    let mk_slash = |id: &str, rid: &str, reason: &str, ev: FaultEvidence| sign_settlement_rec(
         &auth_kp,
         SettlementRecord {
-            settlement_id: "stl-bad-reason".into(),
+            settlement_id: id.into(),
             kind: SettlementKind::ByzantineSlash,
             device_id: op_kp.node_id(),
             owner_address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
             epoch_date: "2026-12-26".into(),
-            receipt_id: "rcpt-aaaaaaaaaaaaaaaa".into(),
-            si_credit_units: 0,
-            stake_amount_units: 1_000_000,
-            slash_bps: 1500,
-            slash_reason: Some("network_partition".into()),
-            fault_evidence: Some(valid_equiv.clone()),
-            poai_envelope_b64: None,
-            nonce: "n-bad-reason".into(),
-            payload_sha256: String::new(),
-            signature_b64: String::new(),
-        },
-    );
-    assert!(client
-        .validate_settlement_record(&rec_partition_reason, auth_pub)
-        .is_err());
-
-    // (d3) Forged equivocation (signed by wrong operator key) MUST be rejected.
-    let wrong_sig_a =
-        other_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes());
-    let forged_equiv = FaultEvidence::Equivocation {
-        operator_pubkey_b64: op_kp.public_key_b64(),
-        nonce: "nonce-slot-9".into(),
-        receipt_a_id: "rcpt-aaaaaaaaaaaaaaaa".into(),
-        payload_a_sha256: sha_a.into(),
-        signature_a_b64: wrong_sig_a,
-        receipt_b_id: "rcpt-bbbbbbbbbbbbbbbb".into(),
-        payload_b_sha256: sha_b.into(),
-        signature_b_b64: op_kp
-            .sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_b}").as_bytes()),
-    };
-    let rec_forged = sign_settlement_rec(
-        &auth_kp,
-        SettlementRecord {
-            settlement_id: "stl-forged-equiv".into(),
-            kind: SettlementKind::ByzantineSlash,
-            device_id: op_kp.node_id(),
-            owner_address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-            epoch_date: "2026-12-26".into(),
-            receipt_id: "rcpt-aaaaaaaaaaaaaaaa".into(),
+            receipt_id: rid.into(),
             si_credit_units: 0,
             stake_amount_units: 1_000_000,
             slash_bps: 2500,
-            slash_reason: Some("equivocation".into()),
-            fault_evidence: Some(forged_equiv),
+            slash_reason: Some(reason.into()),
+            fault_evidence: Some(ev),
             poai_envelope_b64: None,
-            nonce: "n-forged".into(),
+            nonce: format!("n-{id}"),
             payload_sha256: String::new(),
             signature_b64: String::new(),
         },
     );
+
+    let valid_equiv = mk_equiv("nonce-slot-9", &r_a, &r_b, r_a.signature_b64.clone());
+    for reason in ["network_partition", "timeout", "offline", "unreachable"] {
+        assert!(client
+            .validate_settlement_record(
+                &mk_slash(&format!("stl-nf-{reason}"), &r_a.receipt_id, reason, valid_equiv.clone()),
+                auth_pub,
+            )
+            .is_err());
+    }
+
+    let forged_equiv = mk_equiv(
+        "nonce-slot-9",
+        &r_a,
+        &r_b,
+        other_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes()),
+    );
     assert!(client
-        .validate_settlement_record(&rec_forged, auth_pub)
+        .validate_settlement_record(
+            &mk_slash("stl-forged-equiv", &r_a.receipt_id, "equivocation", forged_equiv),
+            auth_pub,
+        )
         .is_err());
 
-    // (d4) Valid ML-DSA-65 equivocation proof passes cleanly.
-    let rec_valid_equiv = sign_settlement_rec(
-        &auth_kp,
-        SettlementRecord {
-            settlement_id: "stl-valid-equiv".into(),
-            kind: SettlementKind::ByzantineSlash,
-            device_id: op_kp.node_id(),
-            owner_address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-            epoch_date: "2026-12-26".into(),
-            receipt_id: "rcpt-aaaaaaaaaaaaaaaa".into(),
-            si_credit_units: 0,
-            stake_amount_units: 1_000_000,
-            slash_bps: 2500,
-            slash_reason: Some("equivocation".into()),
-            fault_evidence: Some(valid_equiv),
-            poai_envelope_b64: None,
-            nonce: "n-valid-equiv".into(),
-            payload_sha256: String::new(),
-            signature_b64: String::new(),
-        },
-    );
     client
-        .validate_settlement_record(&rec_valid_equiv, auth_pub)
+        .validate_settlement_record(
+            &mk_slash("stl-valid-equiv", &r_a.receipt_id, "equivocation", valid_equiv.clone()),
+            auth_pub,
+        )
         .unwrap();
 
-    // (d5) Valid InvalidSignedReceipt proof passes; honest valid receipt rejected as non-fault.
-    let bad_sig_proof = FaultEvidence::InvalidSignedReceipt {
+    // Two valid receipts from different nonces cannot be packaged under a victim nonce.
+    let cross_nonce = mk_equiv("nonce-slot-9", &r_a, &r_other_nonce, r_a.signature_b64.clone());
+    assert!(client
+        .validate_settlement_record(
+            &mk_slash("stl-cross-nonce", &r_a.receipt_id, "equivocation", cross_nonce),
+            auth_pub,
+        )
+        .is_err());
+    let outer_only = mk_equiv("nonce-victim-chosen", &r_a, &r_b, r_a.signature_b64.clone());
+    assert!(client
+        .validate_settlement_record(
+            &mk_slash("stl-outer-nonce", &r_a.receipt_id, "equivocation", outer_only),
+            auth_pub,
+        )
+        .is_err());
+
+    // Valid operator signature over claimed(A) attached to preimage(B) with claimed != computed.
+    let mk_inv = |claimed: &str, computed: &str, sig: String, pre: &str| FaultEvidence::InvalidSignedReceipt {
         operator_pubkey_b64: op_kp.public_key_b64(),
-        receipt_id: "rcpt-aaaaaaaaaaaaaaaa".into(),
-        claimed_payload_sha256: sha_a.into(),
-        computed_payload_sha256: sha_a.into(),
-        signature_b64: B64_STD.encode([0x99u8; MLDSA65_SIG_BYTES]),
+        receipt_id: r_b.receipt_id.clone(),
+        claimed_payload_sha256: claimed.into(),
+        computed_payload_sha256: computed.into(),
+        signature_b64: sig,
+        payload_preimage: pre.into(),
     };
-    let rec_valid_bad_sig = sign_settlement_rec(
-        &auth_kp,
-        SettlementRecord {
-            settlement_id: "stl-bad-sig".into(),
-            kind: SettlementKind::ByzantineSlash,
-            device_id: op_kp.node_id(),
-            owner_address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-            epoch_date: "2026-12-26".into(),
-            receipt_id: "rcpt-aaaaaaaaaaaaaaaa".into(),
-            si_credit_units: 0,
-            stake_amount_units: 1_000_000,
-            slash_bps: 1000,
-            slash_reason: Some("forged_receipt_signature".into()),
-            fault_evidence: Some(bad_sig_proof),
-            poai_envelope_b64: None,
-            nonce: "n-bad-sig".into(),
-            payload_sha256: String::new(),
-            signature_b64: String::new(),
-        },
-    );
+    let good_mismatch = mk_inv(&r_a.payload_sha256, &r_b.payload_sha256, r_a.signature_b64.clone(), &r_b.canonical_preimage());
     client
-        .validate_settlement_record(&rec_valid_bad_sig, auth_pub)
+        .validate_settlement_record(
+            &mk_slash("stl-valid-mismatch", &r_b.receipt_id, "signed_commitment_mismatch", good_mismatch),
+            auth_pub,
+        )
         .unwrap();
 
-    // Attempting to slash an honest valid receipt MUST fail!
-    let honest_sig = op_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes());
-    let rec_honest_attempt = sign_settlement_rec(
-        &auth_kp,
-        SettlementRecord {
-            settlement_id: "stl-honest-attempt".into(),
-            kind: SettlementKind::ByzantineSlash,
-            device_id: op_kp.node_id(),
-            owner_address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-            epoch_date: "2026-12-26".into(),
-            receipt_id: "rcpt-aaaaaaaaaaaaaaaa".into(),
-            si_credit_units: 0,
-            stake_amount_units: 1_000_000,
-            slash_bps: 1000,
-            slash_reason: Some("forged_receipt_signature".into()),
-            fault_evidence: Some(FaultEvidence::InvalidSignedReceipt {
-                operator_pubkey_b64: op_kp.public_key_b64(),
-                receipt_id: "rcpt-aaaaaaaaaaaaaaaa".into(),
-                claimed_payload_sha256: sha_a.into(),
-                computed_payload_sha256: sha_a.into(),
-                signature_b64: honest_sig,
-            }),
-            poai_envelope_b64: None,
-            nonce: "n-honest".into(),
-            payload_sha256: String::new(),
-            signature_b64: String::new(),
-        },
+    let garbage_sig = mk_inv(&r_a.payload_sha256, &r_b.payload_sha256, B64_STD.encode([0x99u8; MLDSA65_SIG_BYTES]), &r_b.canonical_preimage());
+    assert!(client
+        .validate_settlement_record(
+            &mk_slash("stl-garbage-sig", &r_b.receipt_id, "forged_receipt", garbage_sig),
+            auth_pub,
+        )
+        .is_err());
+
+    let third_party_sig = mk_inv(
+        &r_a.payload_sha256,
+        &r_b.payload_sha256,
+        other_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes()),
+        &r_b.canonical_preimage(),
     );
     assert!(client
-        .validate_settlement_record(&rec_honest_attempt, auth_pub)
+        .validate_settlement_record(
+            &mk_slash("stl-third-party", &r_b.receipt_id, "forged_receipt", third_party_sig),
+            auth_pub,
+        )
+        .is_err());
+
+    let honest = mk_inv(&r_b.payload_sha256, &r_b.payload_sha256, r_b.signature_b64.clone(), &r_b.canonical_preimage());
+    assert!(client
+        .validate_settlement_record(
+            &mk_slash("stl-honest", &r_b.receipt_id, "forged_receipt", honest),
+            auth_pub,
+        )
         .is_err());
 }
 
@@ -1350,7 +1334,6 @@ fn settlement_finality_requires_status1_emitting_contract_exact_calldata_and_fin
         "0x{}",
         hex_lower(&encode_poai_calldata(POAI_SELECTOR_MINT, mint_env).unwrap())
     );
-    let tx_hash_canonical = "0x4444444444444444444444444444444444444444444444444444444444444444";
     let block_hash_100 = "0x1111111111111111111111111111111111111111111111111111111111111111";
 
     let rec = sign_settlement_rec(
@@ -1373,6 +1356,12 @@ fn settlement_finality_requires_status1_emitting_contract_exact_calldata_and_fin
             signature_b64: String::new(),
         },
     );
+
+    // Local deterministic keccak256 of the signed raw tx at relayer nonce 0 (matches mock eth_getTransactionCount = 0x0).
+    let tx_hash_canonical = SettlementClient::new(SettlementConfig::default())
+        .build_settlement_rpc_payload(&rec, POAI_PRECOMPILE_ADDRESS, &relayer_kp, 0)
+        .unwrap()
+        .tx_hash;
 
     // Volatile state_path=None MUST fail closed in poll_and_settle_once.
     let volatile_client = SettlementClient::new(SettlementConfig {
@@ -1407,6 +1396,7 @@ fn settlement_finality_requires_status1_emitting_contract_exact_calldata_and_fin
     let stop_c = Arc::clone(&stop);
     let sender_c = relayer_sender.clone();
     let calldata_c = expected_calldata.clone();
+    let tx_hash_canonical_check = tx_hash_canonical.clone();
     let srv = std::thread::spawn(move || {
         while !stop_c.load(Ordering::Relaxed) {
             let Ok((mut stream, _)) = listener.accept() else {
@@ -1625,7 +1615,7 @@ fn settlement_finality_requires_status1_emitting_contract_exact_calldata_and_fin
     assert_eq!(r_fail_ack.skipped_duplicate, 1);
     assert_eq!(
         client.confirmed_tx_hash("stl-strict-001").as_deref(),
-        Some(tx_hash_canonical)
+        Some(tx_hash_canonical_check.as_str())
     );
     assert!(matches!(
         client.settlement_state("stl-strict-001"),
@@ -1718,7 +1708,6 @@ async fn settlement_client_prefers_pure_pq_zap_transport_for_cloud_and_chain_rpc
         "0x{}",
         hex_lower(&encode_poai_calldata(POAI_SELECTOR_MINT, env_bytes).unwrap())
     );
-    let tx_hash = "0x7777777777777777777777777777777777777777777777777777777777777777";
     let block_hash = "0x8888888888888888888888888888888888888888888888888888888888888888";
 
     // Plaintext zap:// MUST fail closed.
@@ -1757,6 +1746,10 @@ async fn settlement_client_prefers_pure_pq_zap_transport_for_cloud_and_chain_rpc
             signature_b64: String::new(),
         },
     );
+    let tx_hash = SettlementClient::new(SettlementConfig::default())
+        .build_settlement_rpc_payload(&rec, POAI_PRECOMPILE_ADDRESS, &relayer_kp, 0)
+        .unwrap()
+        .tx_hash;
     let list_bytes = serde_json::to_vec(&json!({ "settlements": [rec] })).unwrap();
 
     let ln = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1765,6 +1758,7 @@ async fn settlement_client_prefers_pure_pq_zap_transport_for_cloud_and_chain_rpc
     let seen_c = Arc::clone(&seen_opcodes);
     let sender_c = relayer_sender.clone();
     let calldata_c = expected_calldata.clone();
+    let tx_hash_check = tx_hash.clone();
 
     let server = tokio::spawn(async move {
         let (mut sock, _) = ln.accept().await.unwrap();
@@ -1927,7 +1921,7 @@ async fn settlement_client_prefers_pure_pq_zap_transport_for_cloud_and_chain_rpc
     assert_eq!(r2.skipped_duplicate, 1);
     assert_eq!(
         client.confirmed_tx_hash("stl-zap-001").as_deref(),
-        Some(tx_hash)
+        Some(tx_hash_check.as_str())
     );
 
     let opcodes = seen_opcodes.lock().unwrap().clone();
@@ -1937,4 +1931,352 @@ async fn settlement_client_prefers_pure_pq_zap_transport_for_cloud_and_chain_rpc
 
     zap_client.stop();
     server.abort();
+}
+
+
+fn test_submitted_outbox_entry(idem: &str, sid: &str, tx_hash: &str) -> SettlementState {
+    SettlementState::Submitted {
+        settlement_id: sid.to_string(),
+        idempotency_key: idem.to_string(),
+        receipt_id: "rcpt-outbox00000001".into(),
+        tx_hash: tx_hash.to_string(),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        kind: SettlementKind::SiCredit,
+        payload_sha256: "ab".repeat(32),
+        included_block: None,
+        to: Some(POAI_PRECOMPILE_ADDRESS.into()),
+        sender: Some("0x1111111111111111111111111111111111111111".into()),
+        expected_calldata: Some("0x07000000".into()),
+        relayer_nonce: Some(7),
+        claim_id: Some(sid.to_string()),
+    }
+}
+
+#[test]
+fn durable_settlement_store_corruption_fails_closed_and_never_broadcasts() {
+    use super::settlement_state::DurableSettlementStore;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    assert!(DurableSettlementStore::load(None).unwrap().entries.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("outbox.json");
+    assert!(DurableSettlementStore::load(Some(&p)).unwrap().entries.is_empty());
+
+    // Valid persist -> load round trip and 0600 file mode.
+    let mut st = DurableSettlementStore::load(Some(&p)).unwrap();
+    st.upsert(test_submitted_outbox_entry("idem-1", "stl-1", "0x11"));
+    st.persist(Some(&p)).unwrap();
+    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+    let loaded = DurableSettlementStore::load(Some(&p)).unwrap();
+    assert!(loaded.by_idempotency_key("idem-1").is_some());
+    // Corrupt index must be healed from entries (entry never orphaned).
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    raw["settlement_to_key"] = json!({});
+    raw["tx_to_key"] = json!({});
+    std::fs::write(&p, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let healed = DurableSettlementStore::load(Some(&p)).unwrap();
+    assert!(healed.by_settlement_id("stl-1").is_some());
+
+    // Corrupt JSON must fail closed in load(), try_new(), and poll_and_settle_once()
+    // with ZERO network hits and original corrupt bytes untouched on disk.
+    let corrupt = b"{not valid settlement json";
+    std::fs::write(&p, corrupt).unwrap();
+    assert!(DurableSettlementStore::load(Some(&p)).is_err());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicU64::new(0));
+    let hits_c = Arc::clone(&hits);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((_s, _)) => {
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    });
+
+    let (auth_kp, _) = NodeKeypair::generate().unwrap();
+    let (_, relayer_seed) = NodeKeypair::generate().unwrap();
+    let cfg = SettlementConfig {
+        enabled: true,
+        cloud_api: addr.clone(),
+        chain_rpc_url: Some(format!("{addr}/rpc")),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some(POAI_PRECOMPILE_ADDRESS.into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
+        state_path: Some(p.clone()),
+        ..Default::default()
+    };
+    assert!(SettlementClient::try_new(cfg.clone()).is_err());
+    let client = SettlementClient::new(cfg);
+    let err = client.poll_and_settle_once().unwrap_err();
+    assert!(err.contains("failing closed") || err.contains("corrupt"), "{err}");
+    assert!(client
+        .on_chain_receipt(
+            OnChainTxReceipt {
+                tx_hash: "0x11".into(),
+                chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+                status: 1,
+                block_number: Some(10),
+            },
+            10,
+        )
+        .is_err());
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "no network call allowed on corrupt store");
+    assert_eq!(std::fs::read(&p).unwrap(), corrupt, "corrupt state file must not be overwritten with empty default");
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}
+
+#[test]
+fn outbox_persisted_before_broadcast_and_survives_rpc_error_and_simulated_crash() {
+    use super::settlement_state::DurableSettlementStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("outbox.json");
+    let client = SettlementClient::new(SettlementConfig {
+        state_path: Some(state_path.clone()),
+        ..Default::default()
+    });
+    let hash1 = format!("0x{}", "11".repeat(32));
+
+    // 1. Normal order: broadcast closure observes durable entry already on disk.
+    let seen_on_disk = Arc::new(AtomicBool::new(false));
+    let seen_c = Arc::clone(&seen_on_disk);
+    let p_c = state_path.clone();
+    let h_c = hash1.clone();
+    client
+        .persist_then_broadcast_with(
+            test_submitted_outbox_entry("idem-a", "stl-a", &hash1),
+            move || {
+                let raw = std::fs::read(&p_c).expect("outbox file must exist BEFORE broadcast");
+                let v: Value = serde_json::from_slice(&raw).unwrap();
+                let mut found = false;
+                for (_k, entry) in v["entries"].as_object().unwrap() {
+                    if entry["tx_hash"] == h_c && entry["state"] == "submitted" && entry["relayer_nonce"] == 7 {
+                        found = true;
+                    }
+                }
+                assert!(found, "persisted Submitted entry missing before broadcast");
+                seen_c.store(true, Ordering::SeqCst);
+                Ok(h_c)
+            },
+        )
+        .unwrap();
+    assert!(seen_on_disk.load(Ordering::SeqCst));
+
+    // 2. Broadcast RPC error leaves durable pending entry (not silently dropped).
+    let hash2 = format!("0x{}", "22".repeat(32));
+    let err = client
+        .persist_then_broadcast_with(
+            test_submitted_outbox_entry("idem-b", "stl-b", &hash2),
+            || Err("RPC 503 after accepting socket".into()),
+        )
+        .unwrap_err();
+    assert!(err.contains("RPC 503"));
+    let on_disk = DurableSettlementStore::load(Some(&state_path)).unwrap();
+    assert!(on_disk.by_idempotency_key("idem-b").is_some(), "RPC error entry dropped");
+
+    // 3. Simulated crash/panic between broadcast and post-broadcast persist -> reload survives.
+    let hash3 = format!("0x{}", "33".repeat(32));
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = client.persist_then_broadcast_with(
+            test_submitted_outbox_entry("idem-c", "stl-c", &hash3),
+            || -> Result<String, String> {
+                panic!("simulated crash after broadcast, before post-broadcast step");
+            },
+        );
+    }));
+    assert!(crash.is_err());
+    // Reload a fresh client (simulated restart) and confirm all three entries durable.
+    let reloaded = SettlementClient::new(SettlementConfig {
+        state_path: Some(state_path.clone()),
+        ..Default::default()
+    });
+    for (sid, h) in [("stl-a", &hash1), ("stl-b", &hash2), ("stl-c", &hash3)] {
+        assert!(
+            matches!(reloaded.settlement_state(sid), Some(SettlementState::Submitted { tx_hash, .. }) if &tx_hash == h),
+            "durable Submitted entry missing for {sid} after restart"
+        );
+    }
+
+    // 4. If persist itself fails, broadcast closure is NEVER invoked.
+    let blocker_file = dir.path().join("not-a-directory");
+    std::fs::write(&blocker_file, b"file").unwrap();
+    let blocked_client = SettlementClient::new(SettlementConfig {
+        state_path: Some(blocker_file.join("outbox.json")),
+        ..Default::default()
+    });
+    let called = Arc::new(AtomicBool::new(false));
+    let called_c = Arc::clone(&called);
+    assert!(blocked_client
+        .persist_then_broadcast_with(
+            test_submitted_outbox_entry("idem-d", "stl-d", &hash2),
+            move || {
+                called_c.store(true, Ordering::SeqCst);
+                Ok(hash2.clone())
+            },
+        )
+        .is_err());
+    assert!(!called.load(Ordering::SeqCst), "broadcast ran without durable persist!");
+}
+
+#[test]
+fn poll_and_settle_persists_before_eth_send_raw_transaction_and_never_double_sends_on_restart() {
+    use sha3::Keccak256;
+    let (auth_kp, _) = NodeKeypair::generate().unwrap();
+    let (relayer_kp, relayer_seed) = NodeKeypair::generate().unwrap();
+    let pq_safe = "0xf20a4a551234567890abcdef1234567890abcdef";
+    let mint_env = b"LWZP\x01outbox-order-envelope";
+
+    let rec = sign_settlement_rec(
+        &auth_kp,
+        SettlementRecord {
+            settlement_id: "stl-outbox-order".into(),
+            kind: SettlementKind::SiCredit,
+            device_id: "node-outbox".into(),
+            owner_address: pq_safe.into(),
+            epoch_date: "2026-12-27".into(),
+            receipt_id: "rcpt-outboxorder0001".into(),
+            si_credit_units: 10_000,
+            stake_amount_units: 0,
+            slash_bps: 0,
+            slash_reason: None,
+            fault_evidence: None,
+            poai_envelope_b64: Some(B64_STD.encode(mint_env)),
+            nonce: "n-outbox-order".into(),
+            payload_sha256: String::new(),
+            signature_b64: String::new(),
+        },
+    );
+    // Relayer nonce from mock eth_getTransactionCount is 7 -> deterministic expected hash.
+    let expected_tx_hash = SettlementClient::new(SettlementConfig::default())
+        .build_settlement_rpc_payload(&rec, POAI_PRECOMPILE_ADDRESS, &relayer_kp, 7)
+        .unwrap()
+        .tx_hash;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("settlement_outbox.json");
+    let cfg = SettlementConfig {
+        enabled: true,
+        cloud_api: String::new(),
+        chain_rpc_url: None,
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some(POAI_PRECOMPILE_ADDRESS.into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
+        state_path: Some(state_path.clone()),
+        ..Default::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let mut cfg = cfg;
+    cfg.cloud_api = addr.clone();
+    cfg.chain_rpc_url = Some(format!("{addr}/rpc"));
+
+    let send_calls = Arc::new(AtomicU64::new(0));
+    let persisted_before = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let list_payload = json!({ "settlements": [rec.clone()] }).to_string();
+
+    let send_c = Arc::clone(&send_calls);
+    let pb_c = Arc::clone(&persisted_before);
+    let stop_c = Arc::clone(&stop);
+    let sp_c = state_path.clone();
+    let exp_hash_c = expected_tx_hash.clone();
+    let list_c = list_payload;
+    let srv = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let Some((method, path, body)) = read_http_req(&mut stream) else {
+                continue;
+            };
+            let (status_line, resp) = match (method.as_str(), path.as_str()) {
+                ("GET", "/v1/network/settlements") => ("200 OK", list_c.clone()),
+                ("POST", "/rpc") => {
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    match v["method"].as_str().unwrap_or("") {
+                        "eth_chainId" => (
+                            "200 OK",
+                            json!({ "jsonrpc": "2.0", "id": 1, "result": format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID) }).to_string(),
+                        ),
+                        "eth_getCode" => (
+                            "200 OK",
+                            json!({ "jsonrpc": "2.0", "id": 1, "result": "0x60806040" }).to_string(),
+                        ),
+                        "eth_getTransactionCount" => (
+                            "200 OK",
+                            json!({ "jsonrpc": "2.0", "id": 1, "result": "0x7" }).to_string(),
+                        ),
+                        "eth_getTransactionReceipt" => (
+                            "200 OK",
+                            json!({ "jsonrpc": "2.0", "id": 1, "result": Value::Null }).to_string(),
+                        ),
+                        "eth_sendRawTransaction" => {
+                            send_c.fetch_add(1, Ordering::SeqCst);
+                            // Verify on-disk outbox ALREADY holds Submitted entry with expected local hash & nonce 7.
+                            let disk: Value = serde_json::from_slice(&std::fs::read(&sp_c).unwrap()).unwrap();
+                            let found = disk["entries"].as_object().unwrap().values().any(|e| {
+                                e["state"] == "submitted"
+                                    && e["tx_hash"] == exp_hash_c
+                                    && e["relayer_nonce"] == 7
+                                    && e["claim_id"] == "stl-outbox-order"
+                            });
+                            if found {
+                                pb_c.store(true, Ordering::SeqCst);
+                            }
+                            // Verify local tx hash matches keccak256 of raw bytes on wire.
+                            let raw_hex = v["params"][0].as_str().unwrap();
+                            let raw = hex_decode(raw_hex).unwrap();
+                            let k = format!("0x{}", hex_lower(&Keccak256::digest(&raw)));
+                            assert_eq!(k, exp_hash_c, "wire raw tx hash != expected local hash");
+                            // Simulate RPC error AFTER tx was already persisted outbox.
+                            ("503 Service Unavailable", json!({ "error": "rpc unavailable after write" }).to_string())
+                        }
+                        other => ("200 OK", json!({ "jsonrpc": "2.0", "id": 1, "error": { "message": other } }).to_string()),
+                    }
+                }
+                _ => ("404 Not Found", "{}".into()),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let client = SettlementClient::new(cfg.clone());
+    // Cycle 1: RPC returns 503 -> poll_and_settle_once returns Err, outbox already durable.
+    let e1 = client.poll_and_settle_once().unwrap_err();
+    assert!(e1.contains("settlement") || e1.contains("rpc") || e1.contains("503") || e1.contains("status"), "{e1}");
+    assert!(persisted_before.load(Ordering::SeqCst), "broadcast ran before durable persist!");
+    assert_eq!(send_calls.load(Ordering::SeqCst), 1);
+
+    // Restart: fresh client reloads from disk and reconciles without re-broadcasting.
+    let reloaded = SettlementClient::new(cfg);
+    assert!(matches!(
+        reloaded.settlement_state("stl-outbox-order"),
+        Some(SettlementState::Submitted { ref tx_hash, relayer_nonce: Some(7), .. }) if tx_hash == &expected_tx_hash
+    ));
+    let r2 = reloaded.poll_and_settle_once().unwrap();
+    assert_eq!(r2.submitted, 0, "must not double-submit after restart");
+    assert_eq!(r2.skipped_duplicate, 1, "recovered Submitted settlement skipped by idempotency key");
+    assert_eq!(send_calls.load(Ordering::SeqCst), 1, "eth_sendRawTransaction must not be called a second time");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
 }

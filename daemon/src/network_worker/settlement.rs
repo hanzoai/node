@@ -272,20 +272,50 @@ type FinalityListener = Arc<dyn Fn(&FinalityTransition) + Send + Sync>;
 pub struct SettlementClient {
     cfg: SettlementConfig,
     store: Mutex<DurableSettlementStore>,
+    /// Set when an existing on-disk store failed to load. Any settlement
+    /// operation fails closed rather than broadcasting on reset-empty state.
+    store_load_error: Option<String>,
     listener: Mutex<Option<FinalityListener>>,
     shared_zap: Mutex<Option<Arc<ZapClient>>>,
 }
 
+
+#[path = "outbox.rs"]
+pub(super) mod outbox;
+
 #[allow(dead_code)]
 impl SettlementClient {
     pub fn new(cfg: SettlementConfig) -> Self {
-        let store = DurableSettlementStore::load(cfg.state_path.as_ref());
-        Self {
+        match Self::try_new(cfg.clone()) {
+            Ok(c) => c,
+            Err(e) => Self {
+                cfg,
+                store: Mutex::new(DurableSettlementStore::default()),
+                store_load_error: Some(e),
+                listener: Mutex::new(None),
+                shared_zap: Mutex::new(None),
+            },
+        }
+    }
+
+    pub fn try_new(cfg: SettlementConfig) -> Result<Self, String> {
+        let store = DurableSettlementStore::load(cfg.state_path.as_ref())?;
+        Ok(Self {
             cfg,
             store: Mutex::new(store),
+            store_load_error: None,
             listener: Mutex::new(None),
             shared_zap: Mutex::new(None),
+        })
+    }
+
+    fn ensure_store_loaded(&self) -> Result<(), String> {
+        if let Some(ref e) = self.store_load_error {
+            return Err(format!(
+                "settlement store load failed closed (no settlement broadcast or mutation): {e}"
+            ));
         }
+        Ok(())
     }
 
     /// Attaches the daemon-wide shared Pure-PQ ZAP client so Cloud settlement
@@ -305,6 +335,7 @@ impl SettlementClient {
     /// Strict fail-closed readiness check: rejects disabled configs and any retired
     /// legacy `hanzo_submitSettlement` / Ed25519 / non-`0x0300...0000` contract settings.
     pub fn check_ready(&self) -> Result<(String, String, NodeKeypair, Vec<u8>), String> {
+        self.ensure_store_loaded()?;
         if !self.cfg.enabled {
             return Err("settlement relay is disabled (strict opt-in)".to_string());
         }
@@ -695,6 +726,27 @@ impl SettlementClient {
         })
     }
 
+    /// Persists the signed `Submitted` outbox entry (fsync + atomic rename +
+    /// directory fsync via `store.persist`) BEFORE invoking `broadcast`, and
+    /// leaves the durable pending entry in place on broadcast error or panic so
+    /// a restart reconciles by expected `tx_hash` instead of double-sending.
+    pub(super) fn persist_then_broadcast_with<F>(
+        &self,
+        submitted_state: SettlementState,
+        broadcast: F,
+    ) -> Result<String, String>
+    where
+        F: FnOnce() -> Result<String, String>,
+    {
+        outbox::persist_then_broadcast_with(
+            &self.store,
+            self.cfg.state_path.as_ref(),
+            self.store_load_error.as_deref(),
+            submitted_state,
+            broadcast,
+        )
+    }
+
     pub fn poll_and_settle_once(&self) -> Result<SettlementCycleReport, String> {
         let (rpc_url, contract, relayer_kp, authority_pub) = self.check_ready()?;
         if self.cfg.state_path.is_none() {
@@ -876,20 +928,20 @@ impl SettlementClient {
             };
             let rpc_payload =
                 self.build_settlement_rpc_payload(&rec, &contract, &relayer_kp, nonce)?;
-            let tx_hash = submit_pq_poai_tx_with_zap(
-                &rpc_url,
-                zap.as_ref(),
-                self.cfg.chain_id,
-                &rpc_payload.raw_tx_hex,
-                &recipient_refs,
-            )?;
-            next_nonce = Some(nonce.saturating_add(1));
+            // Deterministic local tx hash = keccak256(raw 0x50 tx bytes).
+            let local_hash = outbox::local_keccak_tx_hash(&rpc_payload.raw_tx_hex)?;
+            if !local_hash.eq_ignore_ascii_case(&rpc_payload.tx_hash) {
+                return Err(format!(
+                    "signed PQ tx hash mismatch: local keccak {local_hash} != encoder {}",
+                    rpc_payload.tx_hash
+                ));
+            }
 
             let submitted_state = SettlementState::Submitted {
                 settlement_id: rec.settlement_id.clone(),
                 idempotency_key: idem_key,
                 receipt_id: rec.receipt_id.clone(),
-                tx_hash,
+                tx_hash: local_hash.clone(),
                 chain_id: self.cfg.chain_id,
                 kind: rec.kind,
                 payload_sha256: rec.payload_sha256.clone(),
@@ -897,12 +949,32 @@ impl SettlementClient {
                 to: Some(rpc_payload.to.clone()),
                 sender: Some(rpc_payload.sender.clone()),
                 expected_calldata: Some(rpc_payload.calldata.clone()),
+                relayer_nonce: Some(nonce),
+                claim_id: Some(rec.settlement_id.clone()),
             };
-            {
-                let mut store = self.store.lock().unwrap();
-                store.upsert(submitted_state);
-                store.persist(self.cfg.state_path.as_ref())?;
-            }
+            let raw_tx_hex = rpc_payload.raw_tx_hex.clone();
+            let rpc_for_send = rpc_url.clone();
+            let zap_for_send = zap.clone();
+            let chain_id = self.cfg.chain_id;
+            let recipients_for_send: Vec<String> =
+                recipient_refs.iter().map(|s| s.to_string()).collect();
+            self.persist_then_broadcast_with(submitted_state, move || {
+                let refs: Vec<&str> = recipients_for_send.iter().map(String::as_str).collect();
+                let rpc_tx_hash = submit_pq_poai_tx_with_zap(
+                    &rpc_for_send,
+                    zap_for_send.as_ref(),
+                    chain_id,
+                    &raw_tx_hex,
+                    &refs,
+                )?;
+                if !rpc_tx_hash.eq_ignore_ascii_case(&local_hash) {
+                    eprintln!(
+                        "[network_worker::settlement] RPC returned tx hash {rpc_tx_hash} differing from locally computed {local_hash}; reconciling by local hash"
+                    );
+                }
+                Ok(rpc_tx_hash)
+            })?;
+            next_nonce = Some(nonce.saturating_add(1));
             report.submitted += 1;
         }
 
@@ -914,6 +986,7 @@ impl SettlementClient {
         receipt: OnChainTxReceipt,
         finalized_head: u64,
     ) -> Result<FinalityTransition, String> {
+        self.ensure_store_loaded()?;
         if receipt.chain_id != self.cfg.chain_id {
             return Err(format!(
                 "receipt chain_id={} does not match configured settlement chain_id={}",
@@ -968,6 +1041,8 @@ impl SettlementClient {
                     to,
                     sender,
                     expected_calldata,
+                    relayer_nonce,
+                    claim_id,
                     ..
                 } => {
                     let Some(bn) = receipt.block_number else {
@@ -1015,6 +1090,8 @@ impl SettlementClient {
                             to,
                             sender,
                             expected_calldata,
+                            relayer_nonce,
+                            claim_id,
                         });
                         store.persist(self.cfg.state_path.as_ref())?;
                         (
@@ -1078,6 +1155,7 @@ impl SettlementClient {
         chain_id: u64,
         finalized_head: u64,
     ) -> Result<Vec<FinalityTransition>, String> {
+        self.ensure_store_loaded()?;
         if chain_id != self.cfg.chain_id {
             return Err(format!(
                 "finalized head chain_id={chain_id} does not match configured chain_id={}",

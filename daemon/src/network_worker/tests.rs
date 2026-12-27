@@ -632,23 +632,20 @@ async fn full_mock_http_round_trip_register_heartbeat_lease_sign_submit_and_busy
     assert_eq!(srv.leases.load(Ordering::SeqCst), 0);
     drop(busy_guard);
 
-    // 2. Now idle -> leases task, executes typed task, signs canonical receipt, submits & verifies!
-    let out_ok = worker.run_once().await.unwrap();
-    match out_ok {
-        TickOutcome::TaskCompleted {
-            task_id,
-            receipt_id,
-            accepted,
-        } => {
-            assert_eq!(task_id, "task-zen8-verify-1");
-            assert!(receipt_id.starts_with("rcpt-"));
-            assert!(accepted);
-        }
-        other => panic!("expected TaskCompleted, got {other:?}"),
-    }
+    // 2. Simulated metadata-only stub is NOT real compute: run_once fails closed
+    // with Err before signing/submitting any receipt or triggering settlement.
+    let err = worker.run_once().await.unwrap_err();
+    assert!(
+        err.contains("simulated") || err.contains("refusing"),
+        "expected simulated-compute refusal, got {err}"
+    );
     assert_eq!(srv.leases.load(Ordering::SeqCst), 1);
-    assert_eq!(srv.submits.load(Ordering::SeqCst), 1);
-    assert_eq!(worker.metrics.receipts_accepted.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        srv.submits.load(Ordering::SeqCst),
+        0,
+        "simulated stub must never submit a receipt"
+    );
+    assert_eq!(worker.metrics.receipts_accepted.load(Ordering::Relaxed), 0);
 
     // 3. Defense-in-depth: if server tries to hand out a `shell` task, worker rejects locally & never submits!
     *srv.next_lease.lock().unwrap() = Some(json!({
@@ -672,7 +669,7 @@ async fn full_mock_http_round_trip_register_heartbeat_lease_sign_submit_and_busy
     ));
     assert_eq!(
         srv.submits.load(Ordering::SeqCst),
-        1,
+        0,
         "rejected task must never submit receipt"
     );
     assert_eq!(
@@ -833,6 +830,8 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
                 receipt_b_id: "rcpt-2222222222222222".into(),
                 payload_b_sha256: equiv_sha_b.into(),
                 signature_b_b64: equiv_sig_b,
+                preimage_a: String::new(),
+                preimage_b: String::new(),
             }),
             poai_envelope_b64: None,
             nonce: "stl-nonce-3".into(),
@@ -1204,7 +1203,7 @@ async fn network_worker_routes_register_heartbeat_and_submit_over_shared_zap_cli
         device_id: kp.node_id(),
         epoch_date: "2026-12-26".into(),
         nonce: "nonce_zap_1".into(),
-        output_digest: "deadbeef".into(),
+        output_digest: format!("sha256:{}", "de".repeat(32)),
         verifier_passed: true,
         verifier_pass_rate: 1.0,
         frobenius_norm: 0.01,

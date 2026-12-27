@@ -808,7 +808,7 @@ pub fn validate_leased_task(
     Ok(kind)
 }
 
-fn is_valid_sha256_digest(raw: &str) -> bool {
+pub(super) fn is_valid_sha256_digest(raw: &str) -> bool {
     let trimmed = raw.trim();
     let Some(hex_part) = trimmed.strip_prefix("sha256:") else {
         return false;
@@ -871,6 +871,12 @@ fn validate_vm_workload_lease(
 
 /// Serializes `ReceiptPayload` into the canonical deterministic byte string.
 pub fn canonical_receipt_payload(p: &ReceiptPayload) -> Result<Vec<u8>, String> {
+    if !is_valid_sha256_digest(p.output_digest.trim()) {
+        return Err(format!(
+            "refusing to sign community receipt with non-compute/unexecuted output_digest {:?}: expected measured sha256:<64 hex> digest",
+            p.output_digest
+        ));
+    }
     if !p.verifier_pass_rate.is_finite()
         || !p.frobenius_norm.is_finite()
         || !p.cosine_similarity.is_finite()
@@ -985,14 +991,28 @@ pub struct TaskExecutionOutput {
     pub cosine_similarity: f64,
 }
 
-/// Executes a pre-validated typed community task locally with zero shell/subprocess calls.
+/// Prefix marking `TaskExecutionOutput` that is a non-execution refusal record,
+/// never a measured compute output digest.
+pub const UNEXECUTED_OUTPUT_PREFIX: &str = "unexecuted:";
+
+/// Typed task metadata stub: hashes request metadata ONLY — it performs NO
+/// model inference, training, or VM workload and MUST NEVER be signed or
+/// submitted as payable compute.
+///
+/// Signature stays compatible with `network_worker/mod.rs` and `transport.rs`
+/// callers (which bind the non-`Result` output directly), but the returned
+/// output carries an explicit `unexecuted:` marker, `verifier_passed: false`,
+/// and zero metrics. Both signing seams those callers pass through next —
+/// `build_signed_poai_receipt_for_task` (`?` in `mod.rs`) and
+/// `sign_community_receipt` (`?` in both `mod.rs` and `transport.rs`) — refuse
+/// it with `Err`, so no receipt or settlement is ever signed or submitted.
 pub(super) fn execute_validated_typed_task(
     lease: &TaskLease,
     kind: AllowedTaskKind,
     profile: &CommunityHardwareProfile,
 ) -> TaskExecutionOutput {
     let mut hasher = Sha256::new();
-    hasher.update(b"hanzo-typed-exec/1\n");
+    hasher.update(b"hanzo-typed-metadata-only-unexecuted/2\n");
     hasher.update(lease.lease_id.as_bytes());
     hasher.update(b"\n");
     hasher.update(lease.task_id.as_bytes());
@@ -1016,16 +1036,85 @@ pub(super) fn execute_validated_typed_task(
     }
     let digest_hex = hex_lower(&hasher.finalize());
 
-    let frobenius_norm = match kind {
-        AllowedTaskKind::LoraStep | AllowedTaskKind::Zen8LoraMicroGrad => 0.85,
-        _ => 0.42,
-    };
-
     TaskExecutionOutput {
-        output_digest: format!("sha256:{digest_hex}"),
-        verifier_passed: true,
-        verifier_pass_rate: 1.0,
-        frobenius_norm,
-        cosine_similarity: 0.985,
+        output_digest: format!("{UNEXECUTED_OUTPUT_PREFIX}{digest_hex}"),
+        verifier_passed: false,
+        verifier_pass_rate: 0.0,
+        frobenius_norm: 0.0,
+        cosine_similarity: 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulated_typed_stub_produces_no_signable_receipt() {
+        let seed = [7u8; 32];
+        let kp = NodeKeypair::from_seed(&seed).unwrap();
+        let profile = CommunityHardwareProfile {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            backend: ComputeBackend::Cpu,
+            memory_gb: 32,
+            tier: DeviceTier::Tier1Cpu,
+            vm_capable: false,
+            hypervisor: "none".into(),
+            gpu_backend: String::new(),
+            gpu_bridge: String::new(),
+            vfio_available: false,
+        };
+        let lease: TaskLease = serde_json::from_value(serde_json::json!({
+            "lease_id": "clse_sim_1",
+            "task_id": "task_sim_1",
+            "task_kind": "zen8_synthetic_verify",
+            "device_id": kp.node_id(),
+            "epoch_date": "2026-12-27",
+            "tier": "tier1_cpu",
+            "backend": "cpu",
+            "model_id": "zen-4b",
+            "payload_hash": "cafebabe",
+            "nonce": "nonce-sim-1",
+            "issued_at": "2026-12-27T00:00:00Z",
+            "expires_at": "2026-12-27T01:00:00Z"
+        }))
+        .expect("lease fixture");
+        let kind = AllowedTaskKind::VerifierEval;
+        let out = execute_validated_typed_task(&lease, kind, &profile);
+        assert!(!out.verifier_passed);
+        assert!(out.output_digest.starts_with(UNEXECUTED_OUTPUT_PREFIX));
+        assert!(!is_valid_sha256_digest(&out.output_digest));
+
+        let payload = ReceiptPayload {
+            lease_id: lease.lease_id.clone(),
+            task_id: lease.task_id.clone(),
+            task_kind: lease.task_kind.clone(),
+            device_id: kp.node_id(),
+            epoch_date: lease.epoch_date.clone(),
+            nonce: lease.nonce.clone(),
+            output_digest: out.output_digest.clone(),
+            verifier_passed: out.verifier_passed,
+            verifier_pass_rate: out.verifier_pass_rate,
+            frobenius_norm: out.frobenius_norm,
+            cosine_similarity: out.cosine_similarity,
+            issued_at: "2026-12-27T00:00:00Z".into(),
+        };
+        assert!(sign_community_receipt(&kp, &payload).is_err());
+        assert!(verify_community_receipt(
+            &kp.public_key_b64(),
+            "rcpt-0000000000000000",
+            &payload,
+            "AAAA"
+        )
+        .is_err());
+        assert!(crate::network_worker::poai_receipt::build_signed_poai_receipt_for_task(
+            &kp,
+            "mainnet",
+            &lease,
+            &out,
+            1_797_500_000
+        )
+        .is_err());
     }
 }
