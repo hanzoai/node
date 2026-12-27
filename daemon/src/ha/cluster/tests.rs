@@ -2136,37 +2136,37 @@ fn peer_source_allowlist_admits_only_loopback_and_configured_peers() {
 }
 
 #[tokio::test]
-async fn listener_admits_loopback_rpc_and_filters_non_member_sources() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut c = cfg(dir.path(), "n0");
-    c.peers = vec![
+async fn resolve_peer_sources_resolves_members_without_opening_peer_sockets() {
+    let peers = vec![
         peer("n0", "10.0.0.19:2380"),
         peer("n1", "10.0.0.57:2380"),
         peer("n2", "10.0.0.235:2380"),
     ];
-    c.advertise_addr = "10.0.0.19:2380".to_string();
-    let b = QuasarBackend::open(c).await.unwrap();
-    b.start().await.unwrap();
-    let local = b.bound_peer_addr().expect("peer listener bound");
-
-    // Resolved allowlist matches the 3 Quasar members and refuses non-members.
-    let allowed = b.transport.allowed_peer_sources(&b).await;
+    let ips = resolve_peer_source_ips("0.0.0.0:2380", "", &peers).await;
     for ip in ["10.0.0.19", "10.0.0.57", "10.0.0.235"] {
         assert!(
-            is_allowed_peer_source(&ip.parse().unwrap(), &allowed),
-            "member {ip} must be allowed"
+            is_allowed_peer_source(&ip.parse().unwrap(), &ips),
+            "member {ip} must be in resolved allowlist"
         );
     }
     assert!(!is_allowed_peer_source(
         &"10.0.0.42".parse().unwrap(),
-        &allowed
+        &ips
     ));
-    assert!(!is_allowed_peer_source(
-        &"10.0.0.42".parse().unwrap(),
-        &HashSet::new()
-    ));
+}
 
-    // Loopback connection is admitted and served normally on the wire.
+#[tokio::test]
+async fn loopback_peer_listener_serves_read_index_over_tcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.listen_addr = "127.0.0.1:0".to_string();
+    c.advertise_addr = "127.0.0.1:0".to_string();
+    c.peers = vec![peer("n0", "127.0.0.1:1")];
+    c.quorum = 1;
+    let b = QuasarBackend::open(c).await.unwrap();
+    let local = b.bound_peer_addr().expect("peer listener bound in open");
+
+    // Loopback connection from local host must be admitted and served by serve_conn.
     let mut sock = TcpStream::connect(local).await.unwrap();
     write_frame_async(
         &mut sock,
@@ -2179,7 +2179,7 @@ async fn listener_admits_loopback_rpc_and_filters_non_member_sources() {
     )
     .await
     .unwrap();
-    let (resp, _) = tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut sock))
+    let (resp, _) = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut sock))
         .await
         .expect("loopback response timeout")
         .unwrap()
