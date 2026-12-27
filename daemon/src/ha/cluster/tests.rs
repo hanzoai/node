@@ -1809,6 +1809,41 @@ async fn a_member_alone_comes_back_when_there_is_room_again() {
     StorageBackend::stop(&b).await;
 }
 
+/// Ends the member's own loops, so that only the test calls `recover`.
+fn end_loops(b: &QuasarBackend) {
+    for task in std::mem::take(&mut *b.bg_tasks.lock().unwrap()) {
+        task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_whose_caller_went_away_keeps_the_promise_lock_to_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
+    b.store.log_failed(&enospc());
+    {
+        let _disk_is_slow = b.store.hold_commits();
+        let left = tokio::time::timeout(Duration::from_millis(200), b.recover()).await;
+        assert!(left.is_err(), "the recovery was to wait for the disk");
+        assert!(b.promise_mu.try_lock().is_err(), "a promise could run beside the recovery");
+    }
+    drop(b.promise_mu.lock().await);
+    assert!(!b.store.failed(), "the recovery did not end before it gave up the lock");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_stopped_member_does_not_open_its_store_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
+    b.store.log_failed(&enospc());
+    StorageBackend::stop(&b).await;
+    b.recover().await;
+    assert!(b.store.failed(), "a recovery ran after the member had stopped");
+}
+
 #[tokio::test]
 async fn a_promise_the_disk_had_no_room_for_stands_the_member_down_and_clears() {
     let dir = tempfile::tempdir().unwrap();

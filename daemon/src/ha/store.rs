@@ -2112,6 +2112,14 @@ pub enum GroupOut {
 pub type GroupResult = Result<GroupOut, BackendError>;
 
 #[cfg(test)]
+impl MvccStore {
+    /// Whatever needs the commit lock waits until the guard is dropped.
+    pub(crate) fn hold_commits(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.commit_mu.lock().unwrap()
+    }
+}
+
+#[cfg(test)]
 mod group_tests {
     use super::*;
 
