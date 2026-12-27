@@ -444,12 +444,11 @@ impl ZapTransport {
         })
     }
 
-    async fn start_listener(
+    fn start_listener(
         self: &Arc<Self>,
-        listen_addr: &str,
+        ln: TcpListener,
         backend: Arc<QuasarBackend>,
     ) -> io::Result<SocketAddr> {
-        let ln = bind_reuseaddr_listener(listen_addr).await?;
         let local = ln.local_addr()?;
         *self.bound_addr.lock().unwrap() = Some(local);
         let tr = Arc::clone(self);
@@ -970,9 +969,29 @@ impl QuasarBackend {
     }
 
     pub async fn open_with_overrides(
-        mut cfg: QuasarConfig,
+        cfg: QuasarConfig,
         peer_addr_overrides: HashMap<String, String>,
     ) -> Result<Arc<Self>, BackendError> {
+        Self::open_on(cfg, peer_addr_overrides, None).await
+    }
+
+    /// Accept an already bound socket when the peer list needs its address
+    /// before the store is opened. Keep the port reserved through startup.
+    pub(super) async fn open_on(
+        mut cfg: QuasarConfig,
+        peer_addr_overrides: HashMap<String, String>,
+        listener: Option<TcpListener>,
+    ) -> Result<Arc<Self>, BackendError> {
+        if let Some(ln) = &listener {
+            let addr = ln
+                .local_addr()
+                .map_err(|e| BackendError::Internal(e.to_string()))?;
+            if cfg.listen_addr != addr.to_string() {
+                return Err(BackendError::Internal(
+                    "quasar listener address mismatch".into(),
+                ));
+            }
+        }
         // A member acknowledges a write only after it is on stable storage.
         if cfg.is_clustered() {
             cfg.sync_writes = true;
@@ -1103,9 +1122,14 @@ impl QuasarBackend {
         backend.sync_membership_from_store();
 
         if cfg.is_clustered() && !listen_addr.is_empty() {
+            let socket = match listener {
+                Some(ln) => ln,
+                None => bind_reuseaddr_listener(&listen_addr).await.map_err(|e| {
+                    BackendError::Internal(format!("quasar listen {listen_addr}: {e}"))
+                })?,
+            };
             let local = transport
-                .start_listener(&listen_addr, Arc::clone(&backend))
-                .await
+                .start_listener(socket, Arc::clone(&backend))
                 .map_err(|e| BackendError::Internal(format!("quasar listen {listen_addr}: {e}")))?;
             if cfg.advertise_addr.is_empty() {
                 cfg.advertise_addr = local.to_string();

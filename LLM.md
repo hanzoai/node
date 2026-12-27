@@ -555,6 +555,8 @@ Cargo target directory because workspace crates can change without a version bum
 Only the historical baseline needs the bundled ZapDB v3.1.14. The release uses v3.1.13.
 The rejoin test uses a fresh key per attempt. It requires 40 acknowledged writes during
 isolation and verifies each key and revision on all three members after recovery.
+Quorum test clusters pass their bound loopback sockets to the backend during startup.
+No port is released between constructing the peer list and starting the listener.
 
 The Keeper writer skips idle session reads until a write, expiry or scheduled sweep.
 Cleanup checks the current lease on every retry so a renewed session keeps its nodes.

@@ -139,9 +139,11 @@ impl Cluster {
         let ids: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
         let dirs: Vec<_> = (0..n).map(|_| tempfile::tempdir().unwrap()).collect();
         let mut listen = Vec::new();
+        let mut sockets = Vec::with_capacity(n);
         for _ in 0..n {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
             listen.push(l.local_addr().unwrap().to_string());
+            sockets.push(l);
         }
         let mut links: Vec<Vec<Option<Link>>> = Vec::new();
         for i in 0..n {
@@ -162,8 +164,8 @@ impl Cluster {
             links,
             nodes: (0..n).map(|_| None).collect(),
         };
-        for i in 0..n {
-            c.boot(i).await;
+        for (i, socket) in sockets.into_iter().enumerate() {
+            c.boot(i, Some(socket)).await;
         }
         let all: Vec<_> = c.nodes.iter().flatten().cloned().collect();
         let started = futures_started(&all).await;
@@ -199,8 +201,10 @@ impl Cluster {
         cfg
     }
 
-    async fn boot(&mut self, i: usize) {
-        let b = QuasarBackend::open(self.cfg(i)).await.unwrap();
+    async fn boot(&mut self, i: usize, socket: Option<TcpListener>) {
+        let b = QuasarBackend::open_on(self.cfg(i), Default::default(), socket)
+            .await
+            .unwrap();
         self.nodes[i] = Some(Arc::new(b));
     }
 
@@ -208,7 +212,7 @@ impl Cluster {
         if let Some(b) = self.nodes[i].take() {
             b.stop().await;
         }
-        self.boot(i).await;
+        self.boot(i, None).await;
         self.nodes[i].as_ref().unwrap().start().await.unwrap();
     }
 
@@ -820,7 +824,7 @@ async fn a_writer_whose_disk_fails_hands_the_cluster_to_the_next_member() {
         b.stop().await;
     }
     std::fs::create_dir(cluster.dirs[0].path().join(crate::ha::hardstate::TMP_FILE)).unwrap();
-    cluster.boot(0).await;
+    cluster.boot(0, None).await;
 
     let survivor = cluster.backend(1);
     let mut wrote = false;

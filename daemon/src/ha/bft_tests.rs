@@ -30,11 +30,6 @@ use lux_consensus::vote::SignedVote;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn free_addr() -> String {
-    let port = crate::proc::free_port().expect("free port");
-    format!("127.0.0.1:{port}")
-}
-
 fn make_keypairs(names: &[&str]) -> Vec<ValidatorKeypair> {
     names
         .iter()
@@ -95,6 +90,35 @@ fn make_bft_cluster_configs(
         .collect()
 }
 
+async fn start_four(
+    names: [&str; 4],
+    dirs: &[tempfile::TempDir],
+) -> (Vec<QuasarConfig>, Vec<Arc<Arc<QuasarBackend>>>) {
+    let mut sockets = Vec::new();
+    let mut addrs = Vec::new();
+    for _ in 0..4 {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addrs.push(socket.local_addr().unwrap().to_string());
+        sockets.push(socket);
+    }
+    let cfgs = make_bft_cluster_configs(&names, &[1; 4], dirs, &addrs);
+    let mut nodes = Vec::new();
+    for (cfg, socket) in cfgs.iter().cloned().zip(sockets) {
+        let backend = QuasarBackend::open_on(cfg, Default::default(), Some(socket))
+            .await
+            .unwrap();
+        nodes.push(Arc::new(backend));
+    }
+    tokio::try_join!(
+        nodes[0].start(),
+        nodes[1].start(),
+        nodes[2].start(),
+        nodes[3].start()
+    )
+    .unwrap();
+    (cfgs, nodes)
+}
+
 fn sample_record(rev: i64, term: u64, key: &str, val: &[u8]) -> WalRecord {
     WalRecord {
         rec_type: MSG_LOG_ENTRY,
@@ -147,9 +171,10 @@ async fn min_bft_committee_four_enforced_and_under_four_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let peers: Vec<PeerInfo> = names
             .iter()
-            .map(|n| PeerInfo {
+            .enumerate()
+            .map(|(i, n)| PeerInfo {
                 id: n.clone(),
-                addr: free_addr(),
+                addr: format!("127.0.0.1:{}", 2380 + i),
             })
             .collect();
         let qcfg = QuasarConfig {
@@ -676,24 +701,7 @@ fn delayed_cert_withheld_across_restart_blocks_cross_round_equivocation() {
 #[tokio::test]
 async fn four_voter_bft_cluster_quorum_loss_uncertified_append_and_crash_recovery() {
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-    let addrs: Vec<String> = (0..4).map(|_| free_addr()).collect();
-    let names = ["n0", "n1", "n2", "n3"];
-    let cfgs = make_bft_cluster_configs(&names, &[1, 1, 1, 1], &dirs, &addrs);
-
-    let mut nodes = Vec::new();
-    for cfg in cfgs.clone() {
-        nodes.push(Arc::new(QuasarBackend::open(cfg).await.unwrap()));
-    }
-    let (r0, r1, r2, r3) = tokio::join!(
-        nodes[0].start(),
-        nodes[1].start(),
-        nodes[2].start(),
-        nodes[3].start()
-    );
-    r0.unwrap();
-    r1.unwrap();
-    r2.unwrap();
-    r3.unwrap();
+    let (cfgs, nodes) = start_four(["n0", "n1", "n2", "n3"], &dirs).await;
 
     // BFT mode must enforce 2/3 count (3-of-4) and sync_writes=true.
     assert_eq!(nodes[0].bft().unwrap().quorum_count(), 3);
@@ -713,10 +721,14 @@ async fn four_voter_bft_cluster_quorum_loss_uncertified_append_and_crash_recover
     assert!(cert1.voter_count() >= 3);
 
     // 2. Uncertified AppendReq / Snapshot RPC directly against a BFT peer MUST fail closed.
-    let raw_stream = tokio::net::TcpStream::connect(&addrs[1]).await.unwrap();
+    let raw_stream = tokio::net::TcpStream::connect(&cfgs[1].listen_addr)
+        .await
+        .unwrap();
     drop(raw_stream);
     {
-        let mut s = tokio::net::TcpStream::connect(&addrs[1]).await.unwrap();
+        let mut s = tokio::net::TcpStream::connect(&cfgs[1].listen_addr)
+            .await
+            .unwrap();
         let frame = crate::ha::zap::ZapFrame {
             msg_type: MSG_APPEND_REQ,
             flags: 0,
@@ -813,24 +825,7 @@ async fn four_voter_bft_cluster_quorum_loss_uncertified_append_and_crash_recover
 #[tokio::test]
 async fn asymmetric_partition_fences_stale_writer_and_prevents_split_brain() {
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-    let addrs: Vec<String> = (0..4).map(|_| free_addr()).collect();
-    let names = ["n0", "n1", "n2", "n3"];
-    let cfgs = make_bft_cluster_configs(&names, &[1, 1, 1, 1], &dirs, &addrs);
-
-    let mut nodes = Vec::new();
-    for cfg in cfgs.clone() {
-        nodes.push(Arc::new(QuasarBackend::open(cfg).await.unwrap()));
-    }
-    let (r0, r1, r2, r3) = tokio::join!(
-        nodes[0].start(),
-        nodes[1].start(),
-        nodes[2].start(),
-        nodes[3].start()
-    );
-    r0.unwrap();
-    r1.unwrap();
-    r2.unwrap();
-    r3.unwrap();
+    let (cfgs, nodes) = start_four(["n0", "n1", "n2", "n3"], &dirs).await;
 
     // Wait for n0 to establish writer role at initial term.
     for _ in 0..30 {
@@ -894,7 +889,9 @@ async fn asymmetric_partition_fences_stale_writer_and_prevents_split_brain() {
             records: vec![stale_rec],
         }),
     };
-    let mut s = tokio::net::TcpStream::connect(&addrs[1]).await.unwrap();
+    let mut s = tokio::net::TcpStream::connect(&cfgs[1].listen_addr)
+        .await
+        .unwrap();
     crate::ha::zap::write_frame_async(&mut s, &stale_vote_req)
         .await
         .unwrap();
@@ -943,24 +940,7 @@ async fn asymmetric_partition_fences_stale_writer_and_prevents_split_brain() {
 #[tokio::test]
 async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-    let addrs: Vec<String> = (0..4).map(|_| free_addr()).collect();
-    let names = ["k0", "k1", "k2", "k3"];
-    let cfgs = make_bft_cluster_configs(&names, &[1, 1, 1, 1], &dirs, &addrs);
-
-    let mut nodes = Vec::new();
-    for cfg in cfgs {
-        nodes.push(Arc::new(QuasarBackend::open(cfg).await.unwrap()));
-    }
-    let (r0, r1, r2, r3) = tokio::join!(
-        nodes[0].start(),
-        nodes[1].start(),
-        nodes[2].start(),
-        nodes[3].start()
-    );
-    r0.unwrap();
-    r1.unwrap();
-    r2.unwrap();
-    r3.unwrap();
+    let (_, nodes) = start_four(["k0", "k1", "k2", "k3"], &dirs).await;
 
     // Attach KeeperAdapter to follower k2 and another to writer k0 (zero NuRaft underneath).
     let keeper_writer = KeeperAdapter::start(Arc::clone(&nodes[0]) as Arc<dyn StorageBackend>)
