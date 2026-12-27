@@ -6,7 +6,7 @@
 //! Instead of binding wildcard LAN/WAN ports (`0.0.0.0:3691`, `0.0.0.0:19640`)
 //! or opening host firewall ports for consensus peers, `hanzod` binds loopback
 //! (`127.0.0.1`) and lets `zt tunnel` maintain an outbound-only authenticated
-//! mTLS tunnel to Hanzo's cloud-native ZT fabric (`https://api.hanzo.ai/v1/zerotrust`).
+//! mTLS tunnel to Hanzo's cloud-native ZT fabric (`https://api.hanzo.ai/v1/zt`).
 //!
 //! Activation:
 //! - Opt-in via `HANZOD_ZT=1|true|on|yes` or `hanzod.json` `zt.enabled == true`
@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-pub const DEFAULT_CONTROLLER: &str = "https://api.hanzo.ai/v1/zerotrust";
+pub const DEFAULT_CONTROLLER: &str = "https://api.hanzo.ai/v1/zt";
 pub const DEFAULT_ZT_ORG: &str = "hanzo";
 pub const QUASAR_PEER_PORT_BASE: u16 = 22380;
 pub const QUASAR_ZAP_PORT_BASE: u16 = 29180;
@@ -664,7 +664,7 @@ mod tests {
                 "tunnel",
                 "host",
                 "--controller",
-                "https://api.hanzo.ai/v1/zerotrust",
+                "https://api.hanzo.ai/v1/zt",
                 "--token-command",
                 "/Users/a/.hanzo/link/token",
             ]
@@ -792,7 +792,7 @@ mod tests {
 
         let args = tunnel_args(&resolved);
         assert!(args.contains(&"--dial-only".to_string()));
-        assert!(args.contains(&"https://api.hanzo.ai/v1/zerotrust".to_string()));
+        assert!(args.contains(&"https://api.hanzo.ai/v1/zt".to_string()));
 
         let overrides = consensus_quasar_overrides(&resolved.consensus_peers, Some("isis"));
         assert_eq!(
