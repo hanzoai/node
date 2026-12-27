@@ -856,10 +856,41 @@ struct ClusterState {
     writer_synced_term: u64,
 }
 
+pub fn parse_peer_addr_overrides(raw: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for item in raw.split([',', ';', '\n']) {
+        let item = item.trim();
+        if let Some((id, addr)) = item.split_once('@') {
+            let id = id.trim();
+            let addr = addr.trim();
+            if !id.is_empty() && !addr.is_empty() {
+                out.insert(id.to_string(), addr.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_peer_addr_overrides_from_env(self_node: &str) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> =
+        crate::zt::consensus_quasar_overrides_from_env(self_node)
+            .into_iter()
+            .collect();
+    if let Ok(raw) = std::env::var("HANZO_HA_PEER_OVERRIDES") {
+        for (id, addr) in parse_peer_addr_overrides(&raw) {
+            if id != self_node {
+                out.insert(id, addr);
+            }
+        }
+    }
+    out
+}
+
 pub struct QuasarBackend {
     cfg: QuasarConfig,
     membership: StdRwLock<Membership>,
     membership_rev: AtomicI64,
+    peer_addr_overrides: HashMap<String, String>,
     store: Arc<MvccStore>,
     bft: Option<Arc<QuasarBftEngine>>,
     transport: Arc<ZapTransport>,
@@ -907,7 +938,15 @@ pub struct QuasarBackend {
 }
 
 impl QuasarBackend {
-    pub async fn open(mut cfg: QuasarConfig) -> Result<Arc<Self>, BackendError> {
+    pub async fn open(cfg: QuasarConfig) -> Result<Arc<Self>, BackendError> {
+        let overrides = resolve_peer_addr_overrides_from_env(&cfg.node_id);
+        Self::open_with_overrides(cfg, overrides).await
+    }
+
+    pub async fn open_with_overrides(
+        mut cfg: QuasarConfig,
+        peer_addr_overrides: HashMap<String, String>,
+    ) -> Result<Arc<Self>, BackendError> {
         // A member acknowledges a write only after it is on stable storage.
         if cfg.is_clustered() {
             cfg.sync_writes = true;
@@ -998,6 +1037,7 @@ impl QuasarBackend {
             cfg: cfg.clone(),
             membership: StdRwLock::new(initial_membership),
             membership_rev: AtomicI64::new(0),
+            peer_addr_overrides,
             store,
             bft,
             transport: Arc::clone(&transport),
@@ -1209,9 +1249,27 @@ impl QuasarBackend {
         refusal("quasar: member halted")
     }
 
-    /// Live peer list (reflects runtime `reconfigure_members` scaling).
+    fn resolve_peer_addr(&self, id: &str, configured: &str) -> String {
+        if id != self.cfg.node_id {
+            if let Some(ov) = self.peer_addr_overrides.get(id) {
+                return ov.clone();
+            }
+        }
+        configured.to_string()
+    }
+
+    /// Live peer list (reflects runtime `reconfigure_members` scaling and local ZT dial overrides).
     fn peers(&self) -> Vec<PeerInfo> {
-        self.membership.read().unwrap().peers.clone()
+        self.membership
+            .read()
+            .unwrap()
+            .peers
+            .iter()
+            .map(|p| PeerInfo {
+                id: p.id.clone(),
+                addr: self.resolve_peer_addr(&p.id, &p.addr),
+            })
+            .collect()
     }
 
     fn member_ids(&self) -> Vec<String> {
@@ -1231,7 +1289,10 @@ impl QuasarBackend {
             .peers
             .iter()
             .filter(|p| p.id != self.cfg.node_id)
-            .cloned()
+            .map(|p| PeerInfo {
+                id: p.id.clone(),
+                addr: self.resolve_peer_addr(&p.id, &p.addr),
+            })
             .collect()
     }
 
@@ -1242,7 +1303,7 @@ impl QuasarBackend {
             .peers
             .iter()
             .find(|p| p.id == id)
-            .map(|p| p.addr.clone())
+            .map(|p| self.resolve_peer_addr(&p.id, &p.addr))
     }
 
     fn quorum(&self) -> usize {
