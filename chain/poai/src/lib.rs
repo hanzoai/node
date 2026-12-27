@@ -1,6 +1,8 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
+#![deny(warnings)]
+
 //! Proof-of-AI attestation (HIP-0001, HIP-1479): one validator's evidence, its
 //! signer, and the settlement of a closed epoch into `mint` transactions.
 //!
@@ -11,6 +13,7 @@
 //! one payload.
 
 pub mod evidence;
+pub mod issuer;
 pub mod node;
 pub mod receipt;
 pub mod settle;
@@ -235,6 +238,15 @@ pub fn records(
     Ok(out)
 }
 
+/// A node-signed v3 `Compute` statement awaiting pairing with an issuer-signed
+/// `Usage` statement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeStatement {
+    pub compute: String,
+    pub node_key: String,
+    pub compute_sig: String,
+}
+
 /// One validator's half of settlement.
 pub struct Validator {
     dir: PathBuf,
@@ -449,6 +461,82 @@ impl Validator {
             .join(format!("{}.json", hex::encode(workload)));
         let raw = std::fs::read(path).map_err(|_| "no compute receipt for that workload")?;
         serde_json::from_slice(&raw).map_err(err)
+    }
+
+    /// Node-signed `Compute` statements recorded on this node that have not yet
+    /// been paired into `evidence` or signed into an epoch line.
+    pub fn unpaired(&self, limit: usize) -> Result<Vec<ComputeStatement>, String> {
+        let limit = limit.clamp(1, 256);
+        let s = self.store.lock().map_err(err)?;
+        let mut claimed_ids: BTreeSet<String> = s
+            .pairs
+            .values()
+            .map(|(_, w)| hex::encode(w.claim))
+            .collect();
+        for line in s.lines.values() {
+            for c in &line.claims {
+                claimed_ids.insert(c.clone());
+            }
+        }
+        drop(s);
+
+        let mut rows: Vec<(u32, u64, String, ComputeStatement)> = Vec::new();
+        for entry in std::fs::read_dir(self.dir.join("compute")).map_err(err)? {
+            let path = entry.map_err(err)?.path();
+            if path.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(stmt) = serde_json::from_slice::<ComputeStatement>(&raw) else {
+                continue;
+            };
+            let Ok(cb) = evidence::bytes(&stmt.compute) else {
+                continue;
+            };
+            let Ok(c) = Compute::unmarshal(&cb) else {
+                continue;
+            };
+            let claim_hex = hex::encode(value::claim_id(&c.node, &c.workload));
+            if claimed_ids.contains(&claim_hex) {
+                continue;
+            }
+            rows.push((c.epoch, c.issued_at, hex::encode(c.workload), stmt));
+        }
+        rows.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        rows.truncate(limit);
+        Ok(rows.into_iter().map(|(_, _, _, stmt)| stmt).collect())
+    }
+
+    /// Read-only operational summary of this validator's PoAI state.
+    pub fn info(&self) -> Result<Value, String> {
+        let view = state::view(self.chain.as_ref())?;
+        let now = self.chain.now();
+        let epoch_secs = view.params.era_seconds / u64::from(view.params.era_epochs);
+        let current_epoch = now.saturating_sub(view.params.genesis_start) / epoch_secs;
+        let attester_index = self.index(&view).ok();
+        let unpaired = self.unpaired(256).map(|v| v.len()).unwrap_or(0);
+        let s = self.store.lock().map_err(err)?;
+        Ok(json!({
+            "network": self.network,
+            "chain_id": view.active.chain_id,
+            "attesters": view.active.pin.attesters.len(),
+            "threshold": view.active.pin.threshold,
+            "attester_index": attester_index,
+            "anchor_pinned": self.trust.anchor.is_some(),
+            "anchor_gen": view.anchor_gen,
+            "anchor_floor": view.anchor_floor,
+            "anchor_era": view.anchor_era,
+            "anchor_replay": view.anchor_replay,
+            "current_epoch": current_epoch,
+            "issuers": self.trust.issuers.len(),
+            "operators": self.trust.operators.len(),
+            "held_pairs": s.pairs.len(),
+            "settled_epochs": s.lines.len(),
+            "next_seq": s.next_seq(),
+            "unpaired_compute": unpaired,
+        }))
     }
 
     /// Verify a pair and keep it. Returns its leaf.
@@ -707,6 +795,15 @@ impl Validator {
         };
         match method {
             "poai_compute" => self.compute(text("workload")?),
+            "poai_unpaired" => {
+                let limit = p
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(64);
+                serde_json::to_value(self.unpaired(limit)?).map_err(err)
+            }
+            "poai_info" => self.info(),
             "poai_evidence" => {
                 let pair: Pair = serde_json::from_value(p.clone()).map_err(err)?;
                 Ok(json!({ "leaf": self.put(pair)? }))
