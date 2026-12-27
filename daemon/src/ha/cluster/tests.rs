@@ -60,6 +60,39 @@ async fn committed_changes_reschedule_expiry_without_deleting_a_replacement() {
     b.stop().await;
 }
 
+/// A watcher too slow for its stream must see every change or the end of the
+/// stream, never a stream that goes on after a gap.
+#[tokio::test]
+async fn a_watcher_overtaken_by_compaction_ends_without_a_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("quasar://{}?node-id=slow&sync=false", dir.path().display());
+    let b = QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap()).await.unwrap();
+    b.start().await.unwrap();
+    let mut events = b.watch_with_range(0, "/w/", "/w0").await.events;
+    let first = b.create("/w/a", vec![0], 0).await.unwrap();
+    let mut rev = first;
+    for i in 0..400u32 {
+        rev = b.update("/w/a", i.to_be_bytes().to_vec(), rev, 0).await.unwrap().0;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    b.compact(rev).await.unwrap();
+    rev = b.update("/w/a", vec![9], rev, 0).await.unwrap().0;
+
+    let mut seen = first - 1;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(batch) = events.recv().await {
+            for e in batch.events {
+                assert_eq!(e.kv.mod_revision, seen + 1, "a change is missing");
+                seen = e.kv.mod_revision;
+            }
+        }
+    })
+    .await
+    .expect("the stream must end");
+    assert!(seen < rev, "the watcher was not overtaken");
+    b.stop().await;
+}
+
 fn peer(id: &str, addr: &str) -> PeerInfo {
     PeerInfo {
         id: id.to_string(),
@@ -1689,6 +1722,23 @@ async fn stood_down_until_released(b: &Arc<QuasarBackend>) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("the member never rejoined");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promise_whose_caller_went_away_does_not_trip_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    let mut term = 10;
+    for _ in 0..200 {
+        term += 1;
+        let _ = tokio::time::timeout(Duration::ZERO, b.follow(term, Some("n1"))).await;
+        term += 1;
+        assert!(matches!(b.follow(term, Some("n1")).await, Ok(Grant::Granted(t)) if t == term));
+        let kept = hardstate::load(dir.path()).unwrap().expect("state file");
+        assert_eq!(kept.term, term, "an older promise was written over a newer one");
+    }
+    assert!(!b.halted());
+    StorageBackend::stop(&b).await;
 }
 
 #[tokio::test]

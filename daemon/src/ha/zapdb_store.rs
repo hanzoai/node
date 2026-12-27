@@ -113,6 +113,9 @@ const ZAPDB_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 fn open_db(path: &Path) -> io::Result<(Database, Keyspace, Keyspace, Keyspace)> {
     let db = Database::builder(path)
         .cache_size(ZAPDB_CACHE_BYTES)
+        // The index of a floor table is one block of megabytes. The cache holds no block larger
+        // than one of its shards (half a megabyte on 20 cores), so every lookup read it again.
+        .pin_lookup_blocks(true)
         .max_write_buffer_size(Some(ZAPDB_WRITE_BUF_BYTES))
         .max_journaling_size(ZAPDB_JOURNAL_BYTES)
         .open()
