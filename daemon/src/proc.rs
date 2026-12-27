@@ -566,6 +566,32 @@ pub fn owned_by_us_alone(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// `e` with the file it is about, and with its owner where that is why access was refused.
+pub fn at(path: &Path, e: io::Error) -> io::Error {
+    let owner = owner_in_the_way(path, &e).unwrap_or_default();
+    io::Error::new(e.kind(), format!("{}: {e}{owner}", path.display()))
+}
+
+#[cfg(unix)]
+fn owner_in_the_way(path: &Path, e: &io::Error) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if e.kind() != io::ErrorKind::PermissionDenied {
+        return None;
+    }
+    // A file that is not there yet was refused by its folder.
+    let (what, m) = match std::fs::metadata(path) {
+        Ok(m) => ("it", m),
+        Err(_) => ("its folder", std::fs::metadata(path.parent()?).ok()?),
+    };
+    let me = unsafe { libc::geteuid() };
+    (m.uid() != me).then(|| format!(" ({what} belongs to uid {}, hanzod runs as uid {me})", m.uid()))
+}
+
+#[cfg(not(unix))]
+fn owner_in_the_way(_: &Path, _: &io::Error) -> Option<String> {
+    None
+}
+
 /// Retry `probe` every 100 ms until it answers or `limit` passes.
 pub async fn until<F, Fut>(limit: Duration, mut probe: F) -> bool
 where
@@ -631,6 +657,24 @@ pub(crate) fn read_request(stream: &mut std::net::TcpStream) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_file_is_named_with_the_account_that_owns_it() {
+        let me = unsafe { libc::geteuid() };
+        let refused = || io::Error::from(io::ErrorKind::PermissionDenied);
+        // Root owns /etc on every system this runs on.
+        let own = at(Path::new("/etc"), refused()).to_string();
+        let folder = at(Path::new("/etc/hanzo-is-not-here"), refused()).to_string();
+        assert!(own.starts_with("/etc: ") && folder.starts_with("/etc/hanzo-is-not-here: "));
+        if me != 0 {
+            assert!(own.ends_with(&format!("(it belongs to uid 0, hanzod runs as uid {me})")), "{own}");
+            assert!(folder.contains("(its folder belongs to uid 0,"), "{folder}");
+        }
+        // Another failure has nothing to do with the owner.
+        let full = at(Path::new("/etc"), io::Error::from_raw_os_error(libc::ENOSPC));
+        assert!(!full.to_string().contains("belongs to"), "{full}");
+    }
 
     fn strip_inline_test_module(src: &str) -> &str {
         for marker in ["\n#[cfg(test)]", "\n#[cfg(all(test,"] {

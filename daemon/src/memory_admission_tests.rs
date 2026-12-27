@@ -229,3 +229,32 @@ fn unmanaged_large_model_filter_excludes_managed_pid_and_small_sidecars() {
     assert_eq!(unmanaged[0].lease_id, "peer-large");
     assert_eq!(filter_unmanaged_large_models(&leases, None).len(), 2);
 }
+
+/// The words the system VM reports when it may not start: they lead to the file.
+#[cfg(unix)]
+#[test]
+fn a_refused_reservation_names_the_file_in_the_way() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root is refused nothing
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("memory-admission.json");
+    let lock = dir.path().join("memory-admission.json.lock");
+    fs::write(&lock, "").unwrap();
+    let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+
+    mode(&lock, 0o000);
+    let e = reserve_job_at(ledger.clone(), "system-vm:k3s-node", 1, 0, None).err().unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+    assert!(e.to_string().contains(&lock.display().to_string()), "{e}");
+
+    // The lock opens, but the folder takes no new file.
+    mode(&lock, 0o600);
+    mode(dir.path(), 0o500);
+    let e = reserve_job_at(ledger.clone(), "system-vm:k3s-node", 1, 0, None).err().unwrap();
+    mode(dir.path(), 0o700);
+    assert!(e.to_string().contains("memory-admission.tmp"), "{e}");
+
+    assert!(reserve_job_at(ledger, "system-vm:k3s-node", 1, 0, None).is_ok());
+}

@@ -13,6 +13,7 @@
 //!   while forwarding `HANZO_MEMORY_ADMISSION_PATH` to child `hanzo-engine` processes so all
 //!   inference engines (daemon-managed or shell-launched) share ONE enforceable ledger.
 
+use crate::proc;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -442,22 +443,24 @@ impl FlockGuard {
     fn lock(ledger_path: &Path) -> io::Result<Self> {
         if let Some(parent) = ledger_path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent).map_err(|e| proc::at(parent, e))?;
             }
         }
         let mut lock_os = ledger_path.as_os_str().to_os_string();
         lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(PathBuf::from(lock_os))?;
+            .open(&lock_path)
+            .map_err(|e| proc::at(&lock_path, e))?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(io::Error::last_os_error());
+                return Err(proc::at(&lock_path, io::Error::last_os_error()));
             }
         }
         Ok(Self { _file: file })
@@ -525,8 +528,9 @@ fn read_ledger(path: &Path) -> AdmissionLedgerFile {
 
 fn write_ledger(path: &Path, l: &AdmissionLedgerFile) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_vec(l).map_err(io::Error::other)?)?;
-    fs::rename(tmp, path)
+    fs::write(&tmp, serde_json::to_vec(l).map_err(io::Error::other)?)
+        .map_err(|e| proc::at(&tmp, e))?;
+    fs::rename(tmp, path).map_err(|e| proc::at(path, e))
 }
 
 /// Admits and reserves `bytes` for a job in one step under the shared ledger lock

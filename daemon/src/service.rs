@@ -62,6 +62,9 @@ Group={LINUX_SERVICE_USER}\n\
 SupplementaryGroups=kvm render video\n\
 WorkingDirectory={LINUX_SERVICE_HOME}\n\
 Environment=\"HOME={LINUX_SERVICE_HOME}\"\n\
+RuntimeDirectory=hanzo\n\
+RuntimeDirectoryMode=0755\n\
+RuntimeDirectoryPreserve=yes\n\
 UMask=0027\n\
 CapabilityBoundingSet=\n\
 AmbientCapabilities=\n\
@@ -783,6 +786,7 @@ mod tests {
             false,
         );
         assert!(u.contains("ExecStart=/home/z/.local/bin/hanzod"));
+        assert!(!u.contains("RuntimeDirectory"), "/run/hanzo is the system service's");
         assert!(u.contains("KillMode=process"));
         assert!(u.contains("WantedBy=default.target"));
         assert!(!u.contains("Alias="));
@@ -837,6 +841,12 @@ mod tests {
         assert!(u.contains("DevicePolicy=closed"));
         assert!(u.contains("DeviceAllow=/dev/kvm rw"));
         assert!(u.contains("UMask=0027"));
+        // The ledgers that admit the system VM live in /run/hanzo. The unit makes that folder and
+        // gives it back to hanzo at every start, so no other account can own a file in it. It
+        // outlives a restart, because engines hold their leases there.
+        assert!(u.contains(
+            "RuntimeDirectory=hanzo\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n"
+        ));
         assert!(!u.contains("Nice=-10"));
         assert!(
             !u.contains("HOME=/root"),
