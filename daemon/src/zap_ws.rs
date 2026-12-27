@@ -446,6 +446,203 @@ pub fn encode_net_state_bin(device_id: &str, opted_in: bool, idle: bool, signed:
     w.finish()
 }
 
+/// Optional trailing binary TLV tag carrying hardware TEE / Confidential Compute
+/// telemetry in `METHOD_NET_ATTACH (0x0200)` and `METHOD_NET_STATE (0x0201)`.
+/// Appended strictly after the v1 wire prefix so older Cloud v1 decoders continue
+/// parsing all v1 fields untouched while newer decoders read trailing TLVs.
+pub const ZAP_TLV_TEE_CAPABILITIES: u8 = 0x01;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTeeCapabilities {
+    pub tier: String,
+    pub attestation_ready: bool,
+    pub workload_classes: Vec<String>,
+}
+
+pub fn tee_tier_to_code(tier: &str) -> u8 {
+    match tier.trim().to_ascii_lowercase().as_str() {
+        "public" => 0,
+        "confidential-cpu" => 1,
+        "confidential-cc" => 2,
+        "confidential-tee-io" => 3,
+        "unattested" => 4,
+        _ => 255,
+    }
+}
+
+pub fn code_to_tee_tier(code: u8) -> &'static str {
+    match code {
+        0 => "public",
+        1 => "confidential-cpu",
+        2 => "confidential-cc",
+        3 => "confidential-tee-io",
+        4 => "unattested",
+        _ => "",
+    }
+}
+
+pub fn encode_tee_tlv(
+    tee_tier: &str,
+    attestation_ready: bool,
+    workload_classes: &[&str],
+) -> Vec<u8> {
+    let mut val = BinWriter::with_capacity(32 + tee_tier.len() + workload_classes.len() * 12);
+    val.u8(tee_tier_to_code(tee_tier));
+    val.u8(u8::from(attestation_ready));
+    val.str(tee_tier);
+    let count = workload_classes.len().min(u16::MAX as usize);
+    val.u16(count as u16);
+    for wc in &workload_classes[..count] {
+        val.str(wc);
+    }
+    let body = val.finish();
+    let mut out = BinWriter::with_capacity(3 + body.len());
+    out.u8(ZAP_TLV_TEE_CAPABILITIES);
+    out.u16(body.len().min(u16::MAX as usize) as u16);
+    out.0.extend_from_slice(&body[..body.len().min(u16::MAX as usize)]);
+    out.finish()
+}
+
+pub fn decode_tee_tlv(tail: &[u8]) -> io::Result<Option<DecodedTeeCapabilities>> {
+    let mut r = BinReader::new(tail);
+    while r.off < r.b.len() {
+        let tag = r.u8()?;
+        let len = r.u16()? as usize;
+        if r.off + len > r.b.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ZAP TLV",
+            ));
+        }
+        let val_slice = &r.b[r.off..r.off + len];
+        r.off += len;
+        if tag == ZAP_TLV_TEE_CAPABILITIES {
+            let mut vr = BinReader::new(val_slice);
+            let tier_code = vr.u8()?;
+            let attestation_ready = vr.u8()? != 0;
+            let tier_str = vr.str()?;
+            let tier = if tier_str.is_empty() {
+                code_to_tee_tier(tier_code).to_string()
+            } else {
+                tier_str
+            };
+            let wc_count = vr.u16()? as usize;
+            let mut workload_classes = Vec::with_capacity(wc_count);
+            for _ in 0..wc_count {
+                workload_classes.push(vr.str()?);
+            }
+            return Ok(Some(DecodedTeeCapabilities {
+                tier,
+                attestation_ready,
+                workload_classes,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_net_attach_with_tee_bin(
+    device_id: &str,
+    share_scope: &str,
+    public_key: &str,
+    backend: &str,
+    memory_gb: u32,
+    chain_id: u64,
+    opted_in: bool,
+    consent_signed: bool,
+    idle: bool,
+    unix_ns: i64,
+    tee_tier: &str,
+    attestation_ready: bool,
+    workload_classes: &[&str],
+) -> Vec<u8> {
+    let mut out = encode_net_attach_bin(
+        device_id,
+        share_scope,
+        public_key,
+        backend,
+        memory_gb,
+        chain_id,
+        opted_in,
+        consent_signed,
+        idle,
+        unix_ns,
+    );
+    out.extend_from_slice(&encode_tee_tlv(
+        tee_tier,
+        attestation_ready,
+        workload_classes,
+    ));
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_net_state_with_tee_bin(
+    device_id: &str,
+    opted_in: bool,
+    idle: bool,
+    signed: bool,
+    unix_ns: i64,
+    tee_tier: &str,
+    attestation_ready: bool,
+    workload_classes: &[&str],
+) -> Vec<u8> {
+    let mut out = encode_net_state_bin(device_id, opted_in, idle, signed, unix_ns);
+    out.extend_from_slice(&encode_tee_tlv(
+        tee_tier,
+        attestation_ready,
+        workload_classes,
+    ));
+    out
+}
+
+/// Decodes the optional trailing TEE capabilities TLV from a `0x0200` attach frame.
+pub fn decode_net_attach_tee_bin(payload: &[u8]) -> io::Result<Option<DecodedTeeCapabilities>> {
+    let mut r = BinReader::new(payload);
+    if r.u8()? != ZAP_WIRE_V1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad net attach version",
+        ));
+    }
+    let _flags = r.u8()?;
+    let _backend = r.u8()?;
+    if r.off + 4 > r.b.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u32"));
+    }
+    r.off += 4; // memory_gb
+    let _chain_id = r.u64()?;
+    let _score = r.f64()?;
+    let _stake = r.f64()?;
+    let _device_id = r.str_ref()?;
+    let _org_id = r.str_ref()?;
+    let _owner = r.str_ref()?;
+    let _scope = r.str_ref()?;
+    let _pk = r.str_ref()?;
+    let hb_count = r.u16()? as usize;
+    for _ in 0..hb_count {
+        let _ts = r.i64()?;
+        let _hf = r.u8()?;
+    }
+    decode_tee_tlv(&r.b[r.off..])
+}
+
+/// Decodes the optional trailing TEE capabilities TLV from a `0x0201` state frame.
+pub fn decode_net_state_tee_bin(payload: &[u8]) -> io::Result<Option<DecodedTeeCapabilities>> {
+    let mut r = BinReader::new(payload);
+    if r.u8()? != ZAP_WIRE_V1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad net state version",
+        ));
+    }
+    let _flags = r.u8()?;
+    let _unix_ns = r.i64()?;
+    let _device_id = r.str_ref()?;
+    decode_tee_tlv(&r.b[r.off..])
+}
+
 pub struct DecodedNetTaskPush {
     pub lease_id: String,
     pub task_id: String,

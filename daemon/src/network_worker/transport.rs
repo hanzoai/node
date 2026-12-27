@@ -21,10 +21,10 @@ impl NetworkWorker {
     /// Zero HTTP polling loops, zero JSON serialization on the wire.
     pub async fn run_zap_session_once(&self) -> Result<(), String> {
         use crate::zap_ws::{
-            decode_net_submit_ack_view, decode_net_task_push_bin, encode_net_attach_bin,
-            encode_net_state_bin, encode_net_submit_bin, format_unix_nanos_rfc3339, now_unix_nanos,
-            METHOD_NET_ATTACH, METHOD_NET_SETTLE_PUSH, METHOD_NET_STATE, METHOD_NET_SUBMIT,
-            METHOD_NET_TASK_PUSH,
+            decode_net_submit_ack_view, decode_net_task_push_bin, encode_net_attach_with_tee_bin,
+            encode_net_state_with_tee_bin, encode_net_submit_bin, format_unix_nanos_rfc3339,
+            now_unix_nanos, METHOD_NET_ATTACH, METHOD_NET_SETTLE_PUSH, METHOD_NET_STATE,
+            METHOD_NET_SUBMIT, METHOD_NET_TASK_PUSH,
         };
 
         let policy = match self.load_active_policy() {
@@ -46,7 +46,8 @@ impl NetworkWorker {
         let (device_id, _, _) = self.resolve_device_identity(&policy, &kp);
         let (busy_reason, gpu_util) = self.busy_status(&policy).await;
         let is_idle = busy_reason.is_none();
-        let attach_payload = encode_net_attach_bin(
+        let tee = self.active_tee_report();
+        let attach_payload = encode_net_attach_with_tee_bin(
             &device_id,
             COMMUNITY_SHARE_SCOPE,
             &kp.public_key_b64(),
@@ -57,6 +58,9 @@ impl NetworkWorker {
             true,
             is_idle,
             now_unix_nanos(),
+            tee.tier,
+            tee.attestation_ready,
+            &tee.workload_classes,
         );
 
         let shared = self.shared_zap.lock().unwrap().clone();
@@ -226,7 +230,17 @@ impl NetworkWorker {
                             st.gpu_util_pct = util;
                             st.last_heartbeat = Some(rfc3339_now_utc());
                         }
-                        let state_bytes = encode_net_state_bin(&device_id, true, idle_now, true, now_unix_nanos());
+                        let tee_now = self.active_tee_report();
+                        let state_bytes = encode_net_state_with_tee_bin(
+                            &device_id,
+                            true,
+                            idle_now,
+                            true,
+                            now_unix_nanos(),
+                            tee_now.tier,
+                            tee_now.attestation_ready,
+                            &tee_now.workload_classes,
+                        );
                         zap_client
                             .call_ack(METHOD_NET_STATE, &state_bytes, Duration::from_secs(10))
                             .await

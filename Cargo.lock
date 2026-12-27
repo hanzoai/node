@@ -5368,6 +5368,7 @@ dependencies = [
 name = "hanzod"
 version = "0.6.22"
 dependencies = [
+ "alloy-primitives",
  "base64 0.22.1",
  "blst",
  "bytes",
@@ -5386,6 +5387,7 @@ dependencies = [
  "ksni",
  "libc",
  "lux-consensus",
+ "lux-evm",
  "ml-dsa",
  "prost",
  "rcgen 0.13.2",
