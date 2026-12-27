@@ -1005,6 +1005,15 @@ impl MvccStore {
         let _cguard = self
             .commit_lock()
             .map_err(|e| BackendError::Internal(e.to_string()))?;
+        // An entry already held is passed over below, which is right only for the same entry. The
+        // caller compared them before this lock, and a log that came back from a full disk can
+        // hold one more: the write the disk refused. Passing over a different entry would confirm
+        // one that is not here.
+        if let LogCheck::Conflict { reason, rev, .. } = self.check_log(records) {
+            return Err(BackendError::Internal(format!(
+                "quasar store: revision {rev} holds another entry ({reason})"
+            )));
+        }
         let mut expected_rev = self.current_revision.load(Ordering::Acquire);
         let mut compact_rev = self.compact_revision.load(Ordering::Acquire);
         let mut max_term = self.term.load(Ordering::Acquire);
@@ -2449,6 +2458,37 @@ mod fault_tests {
             3,
             "the write after recovery was not durable"
         );
+    }
+
+    #[test]
+    fn a_write_the_disk_refused_is_never_confirmed_as_another_writers() {
+        let refused = || {
+            let (dir, store) = open_with(2);
+            // The log took entry 3, and the disk reported no room before it was confirmed.
+            store
+                .wal
+                .append_records(&[entry(1, 3, "/k3", "first")], 1, 3, 1)
+                .unwrap();
+            store.log_failed(&enospc());
+            assert_eq!(store.current_revision(), 2);
+            (dir, store)
+        };
+
+        let (_dir, store) = refused();
+        let rival = [entry(2, 3, "/k3", "second"), entry(2, 4, "/k4", "second")];
+        // What a member checks before it commits finds nothing: entry 3 is not in the index yet.
+        assert!(!store.conflicts_with_log(&rival));
+        assert!(
+            store.commit_records(&rival).is_err(),
+            "an entry was confirmed that this store does not hold"
+        );
+        assert!(!store.conflicts_with_log(&[entry(1, 3, "/k3", "first")]));
+        assert_eq!(store.current_revision(), 3, "entry 4 was put after another writer's entry 3");
+
+        // The same entry, sent again, is confirmed.
+        let (_dir, store) = refused();
+        store.commit_records(&[entry(1, 3, "/k3", "first")]).unwrap();
+        assert_eq!(store.current_revision(), 3);
     }
 
     #[test]
