@@ -18,8 +18,9 @@ use crate::ha::hardstate::DbStopped;
 use crate::ha::store::key_fits;
 use crate::ha::wal::{ReplayStats, WAL_FILE_NAME, WAL_TMP_FILE_NAME};
 use crate::ha::zap::{
-    decode_snapshot_payload, decode_wal_record, encode_wal_record, read_frame, SnapshotData,
-    WalRecord, ZapFrame, MSG_COMPACT, MSG_LOG_ENTRY, MSG_SNAPSHOT,
+    decode_snapshot_payload, decode_wal_record, encode_wal_record, read_entry_payload, read_frame,
+    write_entry_payload_into, BinReader, SnapshotData, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY,
+    MSG_SNAPSHOT,
 };
 use zapdb::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use std::collections::{BTreeMap, HashSet};
@@ -73,13 +74,8 @@ fn encode_entry_bytes(rec: &WalRecord) -> Vec<u8> {
 
 #[inline]
 fn decode_entry_bytes(bytes: &[u8]) -> io::Result<WalRecord> {
-    let frame = ZapFrame {
-        msg_type: MSG_LOG_ENTRY,
-        flags: 0,
-        req_id: 0,
-        payload: bytes.to_vec(),
-    };
-    decode_wal_record(&frame)
+    let mut r = BinReader::new(bytes);
+    read_entry_payload(&mut r)
 }
 
 fn read_u64_be(ks: &Keyspace, key: &[u8]) -> io::Result<Option<u64>> {
@@ -684,9 +680,9 @@ impl ZapdbWal {
         ))
     }
 
-    pub fn append_records(
+    pub fn append_records<R: std::borrow::Borrow<WalRecord>>(
         &self,
-        records: &[WalRecord],
+        records: &[R],
         term: u64,
         current_rev: i64,
         last_entry_term: u64,
@@ -700,12 +696,16 @@ impl ZapdbWal {
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
 
         let mut batch = inner.db.batch();
+        let mut scratch = Vec::with_capacity(512);
         for rec in records {
+            let rec = rec.borrow();
             if rec.rec_type == MSG_LOG_ENTRY {
+                scratch.clear();
+                write_entry_payload_into(&mut scratch, rec);
                 batch.insert(
                     &inner.log,
                     rec.revision.to_be_bytes(),
-                    encode_entry_bytes(rec),
+                    scratch.as_slice(),
                 );
             }
         }
@@ -746,9 +746,12 @@ impl ZapdbWal {
             ));
         }
         let mut batch = inner.db.batch();
+        let mut scratch = Vec::with_capacity(512);
         for rec in promoted_floor {
             if !rec.deleted {
-                batch.insert(&inner.floor, rec.key.as_bytes(), encode_entry_bytes(rec));
+                scratch.clear();
+                write_entry_payload_into(&mut scratch, rec);
+                batch.insert(&inner.floor, rec.key.as_bytes(), scratch.as_slice());
             } else {
                 batch.remove(&inner.floor, rec.key.as_bytes());
             }

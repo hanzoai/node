@@ -1280,10 +1280,17 @@ impl KeeperAdapter {
         }
     }
 
-    async fn load_znode(&self, path: &str) -> Result<Option<(StoredZNode, KeyValue)>, KeeperError> {
-        let (_, kv_opt) = self.backend.get(&znode_key(path), 0, false).await?;
+    async fn load_znode_with_rev(
+        &self,
+        path: &str,
+    ) -> Result<(i64, Option<(StoredZNode, KeyValue)>), KeeperError> {
+        let (rev, kv_opt) = self.backend.get(&znode_key(path), 0, false).await?;
+        let zxid = self
+            .last_committed_zxid
+            .fetch_max(rev, Ordering::AcqRel)
+            .max(rev);
         let Some(kv) = kv_opt else {
-            return Ok(None);
+            return Ok((zxid, None));
         };
         let mut node = StoredZNode::decode(&kv.value)?;
         node.stat.czxid = kv.create_revision;
@@ -1297,7 +1304,11 @@ impl KeeperAdapter {
         } else {
             kv.mod_revision
         };
-        Ok(Some((node, kv)))
+        Ok((zxid, Some((node, kv))))
+    }
+
+    async fn load_znode(&self, path: &str) -> Result<Option<(StoredZNode, KeyValue)>, KeeperError> {
+        Ok(self.load_znode_with_rev(path).await?.1)
     }
 
     async fn load_session(&self, session_id: i64) -> Result<Option<(StoredSession, KeyValue)>, KeeperError> {
@@ -2084,8 +2095,8 @@ impl KeeperAdapter {
     {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(None).await?;
-        let zxid = self.read_barrier(None).await?;
-        let Some((node, _)) = self.load_znode(&norm).await? else {
+        let (zxid, loaded) = self.load_znode_with_rev(&norm).await?;
+        let Some((node, _)) = loaded else {
             if self.auth_config.require_auth && identities.is_empty() {
                 return Err(KeeperError::NoAuth(format!(
                     "authentication required for {norm}"
@@ -2120,8 +2131,8 @@ impl KeeperAdapter {
     ) -> Result<(Vec<u8>, ZNodeStat, i64), KeeperError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
-        let zxid = self.read_barrier(None).await?;
-        let Some((node, _)) = self.load_znode(&norm).await? else {
+        let (zxid, loaded) = self.load_znode_with_rev(&norm).await?;
+        let Some((node, _)) = loaded else {
             if self.auth_config.require_auth && identities.is_empty() {
                 return Err(KeeperError::NoAuth(format!(
                     "authentication required for {norm}"
@@ -2147,8 +2158,8 @@ impl KeeperAdapter {
     {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(None).await?;
-        let zxid = self.read_barrier(None).await?;
-        let stat = match self.load_znode(&norm).await? {
+        let (zxid, loaded) = self.load_znode_with_rev(&norm).await?;
+        let stat = match loaded {
             Some((node, _)) => {
                 self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
                 Some(node.stat)
@@ -2196,8 +2207,8 @@ impl KeeperAdapter {
     ) -> Result<(Option<ZNodeStat>, i64), KeeperError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
-        let zxid = self.read_barrier(None).await?;
-        let stat = match self.load_znode(&norm).await? {
+        let (zxid, loaded) = self.load_znode_with_rev(&norm).await?;
+        let stat = match loaded {
             Some((node, _)) => {
                 self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
                 Some(node.stat)
