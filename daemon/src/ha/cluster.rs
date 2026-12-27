@@ -400,6 +400,14 @@ struct CallFail {
     err: io::Error,
 }
 
+/// The answer to a request, and how far the attempts before the answered one
+/// got. The answer says nothing about those: a peer that refuses the second may
+/// have acted on the first, or may still be at it.
+struct Answer {
+    frame: ZapFrame,
+    earlier: Fate,
+}
+
 /// A pooled connection is reused only if the peer has not closed it since the
 /// last exchange: an idle connection holds no bytes, so a read that would block
 /// means it is still open. Writing a request into a dead connection is the one
@@ -601,6 +609,7 @@ impl ZapTransport {
     ) -> io::Result<ZapFrame> {
         self.exchange(addr, msg_type, payload, timeout, 2)
             .await
+            .map(|a| a.frame)
             .map_err(|f| f.err)
     }
 
@@ -613,7 +622,9 @@ impl ZapTransport {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<ZapFrame, CallFail> {
-        self.exchange(addr, msg_type, payload, timeout, 1).await
+        self.exchange(addr, msg_type, payload, timeout, 1)
+            .await
+            .map(|a| a.frame)
     }
 
     async fn exchange(
@@ -623,7 +634,7 @@ impl ZapTransport {
         payload: Vec<u8>,
         timeout: Duration,
         attempts: usize,
-    ) -> Result<ZapFrame, CallFail> {
+    ) -> Result<Answer, CallFail> {
         if self.closed.load(Ordering::Acquire) {
             return Err(CallFail {
                 fate: Fate::NotSent,
@@ -650,6 +661,7 @@ impl ZapTransport {
             _ => timeout,
         };
         for attempt in 0..attempts {
+            let earlier = fate;
             let pooled = if attempt == 0 { self.take_pooled(addr) } else { None };
             let mut pc = match pooled {
                 Some(c) => c,
@@ -723,7 +735,7 @@ impl ZapTransport {
                         continue;
                     }
                     self.put_pooled(addr, pc);
-                    return Ok(resp);
+                    return Ok(Answer { frame: resp, earlier });
                 }
                 Ok(Ok(None)) => {
                     last_err = Some(io::Error::new(
@@ -2786,15 +2798,15 @@ impl QuasarBackend {
             term,
             prev_rev,
             prev_term,
-            records: records.clone(),
+            records,
         };
-        let resp = match self
+        let (resp, earlier) = match self
             .transport
             .exchange(&peer.addr, MSG_APPEND_REQ, encode_append_req(&req), timeout, 2)
             .await
         {
-            Ok(f) if f.msg_type == MSG_APPEND_RESP => match decode_append_resp(&f.payload) {
-                Ok(r) => r,
+            Ok(a) if a.frame.msg_type == MSG_APPEND_RESP => match decode_append_resp(&a.frame.payload) {
+                Ok(r) => (r, a.earlier),
                 Err(_) => {
                     self.mark_peer_failed(&peer.id);
                     return PeerReply::Unknown;
@@ -2813,6 +2825,30 @@ impl QuasarBackend {
             }
         };
         self.clear_peer_failed(&peer.id);
+        // A peer that asks for a sync because its own write failed cannot say
+        // what of the records is on its disk.
+        let applied = earlier == Fate::Unknown || (resp.need_sync && !resp.err_msg.is_empty());
+        let reply = self.settle_append(peer, req, resp, timeout).await;
+        if !applied || reply == PeerReply::Accepted {
+            return reply;
+        }
+        // The records may be there already, whatever became of them this time.
+        if let PeerReply::Stale(t) = reply {
+            self.learn_locked(&mut self.state.write().unwrap(), t);
+        }
+        PeerReply::Unknown
+    }
+
+    /// Goes by a peer's answer to `req`: a peer that lags is brought up to date
+    /// and gets the records again. The result speaks for the answered append and
+    /// for what is sent from here on, not for an earlier attempt.
+    async fn settle_append(
+        &self,
+        peer: &PeerInfo,
+        req: AppendReq,
+        resp: AppendResp,
+        timeout: Duration,
+    ) -> PeerReply {
         if resp.stale_term {
             return PeerReply::Stale(resp.term);
         }
@@ -2851,10 +2887,10 @@ impl QuasarBackend {
             req
         } else {
             let mut batch = sync_payload.entries;
-            batch.extend(records);
+            batch.extend(req.records);
             AppendReq {
-                writer_id: self.cfg.node_id.clone(),
-                term,
+                writer_id: req.writer_id,
+                term: req.term,
                 prev_rev: resp.revision,
                 prev_term: 0,
                 records: batch,
@@ -2865,7 +2901,7 @@ impl QuasarBackend {
             .exchange(&peer.addr, MSG_APPEND_REQ, encode_append_req(&retry_req), timeout, 1)
             .await
         {
-            Ok(f) if f.msg_type == MSG_APPEND_RESP => match decode_append_resp(&f.payload) {
+            Ok(a) if a.frame.msg_type == MSG_APPEND_RESP => match decode_append_resp(&a.frame.payload) {
                 Ok(rr) if rr.stale_term => PeerReply::Stale(rr.term),
                 Ok(rr) if rr.ok => PeerReply::Accepted,
                 Ok(rr) if rr.need_sync => PeerReply::Unknown,

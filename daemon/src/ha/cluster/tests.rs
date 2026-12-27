@@ -12,6 +12,8 @@ use crate::ha::zap::{write_frame_async, SnapshotData};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
 
+mod lost_answer;
+
 #[tokio::test]
 async fn acknowledged_snapshot_can_take_longer_than_the_first_response_budget() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
