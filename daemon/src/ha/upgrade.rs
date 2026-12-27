@@ -1420,7 +1420,7 @@ mod tests {
         step_down_calls: Arc<AtomicUsize>,
     }
 
-    #[tonic::async_trait]
+    #[async_trait::async_trait]
     impl StorageBackend for NodeBackendView {
         async fn start(&self) -> Result<(), BackendError> {
             self.inner.start().await

@@ -13,7 +13,6 @@ use super::COMMUNITY_SHARE_SCOPE;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -191,6 +190,8 @@ pub struct ContributionPolicy {
     #[serde(default)]
     pub zen8_beta_opt_in: bool,
     #[serde(default)]
+    pub light_verifier: bool,
+    #[serde(default)]
     pub min_availability_pct: Option<f64>,
     #[serde(default)]
     pub qualification_hours: Option<u32>,
@@ -223,6 +224,7 @@ impl ContributionPolicy {
 
     fn is_legacy_zen8_default(&self) -> bool {
         !self.zen8_beta_opt_in
+            && !self.light_verifier
             && self.min_availability_pct.is_none()
             && self.qualification_hours.is_none()
             && self.committed_epoch_hours.is_none()
@@ -261,7 +263,7 @@ impl ContributionPolicy {
         if self.is_legacy_zen8_default() {
             return base;
         }
-        format!(
+        let extended = format!(
             "{base}\nzen8={};min_avail={};qual_h={};epoch_h={};idle_only={};stake={}",
             self.zen8_beta_opt_in,
             self.min_availability_pct
@@ -277,14 +279,18 @@ impl ContributionPolicy {
             self.stake_amount
                 .map(|v| format!("{v:.6}"))
                 .unwrap_or_default(),
-        )
+        );
+        if self.light_verifier {
+            format!("{extended};light_verifier=true")
+        } else {
+            extended
+        }
     }
 
-    /// Verifies the `hanzo-contribution-v1` signature & SHA-256 digest.
+    /// Verifies the `hanzo-contribution-v1` FIPS 204 ML-DSA-65 signature & SHA-256 digest.
     ///
-    /// Supports FIPS 204 ML-DSA-65 (1952-byte pubkey, 3309-byte sig) as the primary
-    /// post-quantum format and retains compatibility for legacy local CLI policy files
-    /// signed with 32-byte Ed25519 keys. (Compute receipts strictly require ML-DSA-65.)
+    /// Strictly requires FIPS 204 ML-DSA-65 (1952-byte pubkey, 3309-byte signature) and
+    /// unconditionally rejects unsigned payloads and legacy 32-byte Ed25519 keys/64-byte sigs.
     pub fn verify_signature(&self) -> Result<(), String> {
         if self.version != 1 {
             return Err(format!(
@@ -310,33 +316,23 @@ impl ContributionPolicy {
         let sig_bytes = B64_STD
             .decode(self.signature_b64.trim())
             .map_err(|e| format!("invalid base64 signature_b64: {e}"))?;
-        if pub_bytes.len() == MLDSA65_PUBKEY_BYTES {
-            mldsa65_verify(&pub_bytes, self.payload_sha256.as_bytes(), &sig_bytes)
-                .map_err(|e| format!("invalid ML-DSA-65 signature on contribution policy: {e}"))
-        } else if pub_bytes.len() == 32 && sig_bytes.len() == 64 {
-            UnparsedPublicKey::new(&ED25519, &pub_bytes)
-                .verify(self.payload_sha256.as_bytes(), &sig_bytes)
-                .map_err(|_| "invalid Ed25519 signature on contribution policy".to_string())
-        } else {
-            Err(format!(
-                "unsupported contribution policy key/signature lengths ({}/{})",
-                pub_bytes.len(),
-                sig_bytes.len()
-            ))
-        }
+        mldsa65_verify(&pub_bytes, self.payload_sha256.as_bytes(), &sig_bytes)
+            .map_err(|e| format!("invalid ML-DSA-65 signature on contribution policy: {e}"))
     }
 
     /// Strictly fail-closed opt-in check: returns `Ok(())` ONLY when:
     /// - `enabled == true`
-    /// - `zen8_beta_opt_in == true`
+    /// - `zen8_beta_opt_in == true || light_verifier == true`
     /// - `share_scope == "network"` (case-insensitive trimmed)
     /// - `consent_granted != Some(false)`
     /// - If any signature field is present, `verify_signature()` succeeds and `consent_granted == Some(true)`.
+    ///
+    /// Zero-capital Tier 0 light verification (`stake_amount: None | Some(0.0)`) is explicitly permitted.
     pub fn check_network_opt_in(&self) -> Result<(), String> {
         if !self.enabled {
             return Err("policy.enabled is false".to_string());
         }
-        if !self.zen8_beta_opt_in {
+        if !self.zen8_beta_opt_in && !self.light_verifier {
             return Err("policy.zen8_beta_opt_in is false".to_string());
         }
         if !self
@@ -442,7 +438,14 @@ impl NodeKeypair {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                if let Err(e) =
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                {
+                    eprintln!(
+                        "[network_worker] failed to chmod 0700 {}: {e}",
+                        parent.display()
+                    );
+                }
             }
         }
         let (kp, seed) = Self::generate()?;
@@ -531,7 +534,7 @@ fn parse_seed_32(raw: &[u8]) -> Result<[u8; 32], String> {
 
 fn write_key_file_0600(path: &Path, seed: &[u8; 32]) -> Result<(), String> {
     let content = format!("{}\n", hex_lower(seed));
-    let tmp = path.with_extension("ed25519.tmp");
+    let tmp = path.with_extension("mldsa65.tmp");
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -563,7 +566,12 @@ fn ensure_key_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            eprintln!(
+                "[network_worker] failed to chmod 0600 {}: {e}",
+                path.display()
+            );
+        }
     }
     #[cfg(not(unix))]
     {

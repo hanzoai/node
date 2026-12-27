@@ -36,9 +36,10 @@ use crate::host::{Config, Host};
 use crate::journal::Journal;
 use crate::keys::Keys;
 use crate::ledger::Ledger;
+use crate::native_chains::{MpcCommitteeMember, MpcCommitteeSnapshot, NativeChainSuite};
 use crate::qchain::QChainVm;
 use crate::relay::Relay;
-use crate::rpc::{Rpc, Serving};
+use crate::rpc::{ChainMeta, Rpc, Serving};
 use crate::run::{Flags, L2, MESH, PRODUCE, RPC, WINDOWS};
 use crate::spec::{self, Network, Spec};
 use crate::vm::{Id, Vm};
@@ -961,19 +962,50 @@ impl MultiNode {
             });
         }
 
-        // Register all enabled chains on ONE shared HTTP JSON-RPC server.
+        // Register all enabled EVM chains on ONE shared HTTP JSON-RPC server.
         // Register Lux's canonical `c` first when present so `/` advertises it
         // as primary.
         let mut rpc = Rpc::new(rpc_network_id, agent);
+        let register_evm_slot = |mut rpc: Rpc, slot: &Slot| -> Rpc {
+            let Some(primary_alias) = slot.aliases.first() else {
+                return rpc;
+            };
+            let upper_aliases: Vec<String> =
+                slot.aliases.iter().map(|a| a.to_ascii_uppercase()).collect();
+            let meta = ChainMeta::evm(
+                primary_alias.to_ascii_uppercase(),
+                slot.key.clone(),
+                slot.config.brand.clone(),
+                slot.config.network.clone(),
+                slot.config.network_id,
+                slot.config.chain_id,
+                upper_aliases,
+            );
+            rpc = rpc.with_meta(primary_alias, slot.chain.clone(), meta);
+            for secondary in slot.aliases.iter().skip(1) {
+                rpc = rpc.with_alias(secondary, primary_alias, slot.chain.clone());
+            }
+            rpc
+        };
         if let Some(lux_primary) = slots.iter().find(|s| s.aliases.iter().any(|a| a == "c")) {
-            rpc = rpc.with("c", lux_primary.chain.clone());
+            rpc = register_evm_slot(rpc, lux_primary);
         }
         for slot in &slots {
-            for alias in &slot.aliases {
-                rpc = rpc.with(alias, slot.chain.clone());
+            if slot.aliases.first().is_some_and(|a| a == "c") {
+                continue;
             }
+            rpc = register_evm_slot(rpc, slot);
         }
-        // Mount the embedded LP-4015 Q-Chain VM at `/ext/bc/Q/rpc` & `/v1/chain/q/rpc`.
+
+        let pre_metrics = Arc::new(MultiMetrics {
+            node_id: me,
+            rpc: rpc_at,
+            slots: slots.iter().map(|s| s.metrics.clone()).collect(),
+        });
+
+        // Mount all 6 embedded native chain VMs:
+        // Q-Chain (LP-4015 finality), B-Chain (bridge), M-Chain / T-Chain (MPC),
+        // F-Chain (FHE), Z-Chain (ZK), and A-Chain (AI / PoAI).
         let qchain_dir = data.join("qchain");
         std::fs::create_dir_all(&qchain_dir)
             .map_err(|e| format!("cannot create {}: {e}", qchain_dir.display()))?;
@@ -981,12 +1013,40 @@ impl MultiNode {
             QChainVm::open(&qchain_dir, [0u8; 32])
                 .map_err(|e| format!("cannot open Q-Chain ledger at {}: {e}", qchain_dir.display()))?,
         );
-        rpc = QChainVm::register_on_rpc(rpc, qchain.clone());
-        let pre_metrics = Arc::new(MultiMetrics {
-            node_id: me,
-            rpc: rpc_at,
-            slots: slots.iter().map(|s| s.metrics.clone()).collect(),
-        });
+        let committee_provider = {
+            let m = pre_metrics.clone();
+            Arc::new(move || {
+                // Anchor M-Chain / T-Chain to the primary mainnet validator committee
+                // (or first active slot if running a single environment).
+                let primary_slot = m
+                    .slots
+                    .iter()
+                    .find(|s| s.brand == "lux" && s.network == "mainnet")
+                    .or_else(|| m.slots.iter().find(|s| s.network == "mainnet"))
+                    .or_else(|| m.slots.first());
+                let Some(slot) = primary_slot else {
+                    return MpcCommitteeSnapshot { epoch: 1, threshold: 1, members: Vec::new() };
+                };
+                let connected: BTreeSet<NodeId> = slot.connected_peer_ids().into_iter().collect();
+                let members = slot
+                    .committee_members
+                    .iter()
+                    .enumerate()
+                    .map(|(seat, id)| MpcCommitteeMember {
+                        seat,
+                        node_id: alloy_primitives::hex::encode(id),
+                        connected: *id == m.node_id || connected.contains(id),
+                    })
+                    .collect();
+                MpcCommitteeSnapshot {
+                    epoch: 1,
+                    threshold: slot.quorum,
+                    members,
+                }
+            })
+        };
+        let native_suite = NativeChainSuite::open(data, qchain.clone(), committee_provider)?;
+        rpc = native_suite.register_on_rpc(rpc);
         {
             let m = pre_metrics.clone();
             rpc = rpc.with_info_handler(Arc::new(move |method, _params| match method {
@@ -1005,6 +1065,11 @@ impl MultiNode {
         {
             let m = pre_metrics.clone();
             let q = qchain.clone();
+            let b = native_suite.bchain.clone();
+            let mc = native_suite.mchain.clone();
+            let f = native_suite.fchain.clone();
+            let z = native_suite.zchain.clone();
+            let a = native_suite.achain.clone();
             rpc = rpc.with_cloud_state_provider(Arc::new(move || {
                 let qchain_tip = json!({
                     "height": q.height(),
@@ -1014,10 +1079,19 @@ impl MultiNode {
                         .latest_epoch_commitment()
                         .map(|e| format!("0x{}", alloy_primitives::hex::encode(e.commitment_root()))),
                 });
+                let native_chains = json!({
+                    "Q": {"height": q.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(q.last_accepted()))},
+                    "B": {"height": b.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(b.last_accepted()))},
+                    "M": {"height": mc.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(mc.last_accepted()))},
+                    "F": {"height": f.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(f.last_accepted()))},
+                    "Z": {"height": z.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(z.last_accepted()))},
+                    "A": {"height": a.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(a.last_accepted()))},
+                });
                 let ha = crate::rpc::current_cloud_state().unwrap_or_else(|| json!(null));
                 json!({
                     "nodeID": alloy_primitives::hex::encode(m.node_id),
                     "qchain": qchain_tip,
+                    "nativeChains": native_chains,
                     "ha": ha,
                     "committee": m.public_committee_json(),
                 })
@@ -1143,6 +1217,10 @@ impl MultiNode {
                 routes.join(", "),
             );
         }
+        println!(
+            "  native        Q (/v1/chain/Q/rpc), B (/v1/chain/B/rpc), M/T (/v1/chain/M/rpc, /v1/chain/T/rpc), F (/v1/chain/F/rpc), Z (/v1/chain/Z/rpc), A (/v1/chain/A/rpc)"
+        );
+        println!("  discovery     http://{}/v1/chains", self.serving.addr());
     }
 
     /// Drive all chains on lightweight per-chain threads until `running` is

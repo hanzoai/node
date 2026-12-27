@@ -731,7 +731,7 @@ struct ForgetsTheReply {
     fired: std::sync::atomic::AtomicBool,
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl StorageBackend for ForgetsTheReply {
     async fn start(&self) -> Result<(), BackendError> {
         self.inner.start().await

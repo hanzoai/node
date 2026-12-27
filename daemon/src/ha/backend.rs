@@ -150,20 +150,6 @@ impl fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
-impl BackendError {
-    pub fn to_tonic_status(&self) -> tonic::Status {
-        match self {
-            Self::KeyExists => tonic::Status::invalid_argument(self.to_string()),
-            Self::Compacted { .. } => tonic::Status::out_of_range(self.to_string()),
-            Self::FutureRev => tonic::Status::out_of_range(self.to_string()),
-            Self::NoLeader => tonic::Status::unavailable(self.to_string()),
-            Self::OutcomeUnknown(_) => tonic::Status::unavailable(self.to_string()),
-            Self::Unsupported(_) => tonic::Status::invalid_argument(self.to_string()),
-            Self::Internal(_) => tonic::Status::internal(self.to_string()),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchOp {
     Create {
@@ -187,7 +173,7 @@ pub enum BatchOp {
     },
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 pub trait StorageBackend: Send + Sync {
     async fn start(&self) -> Result<(), BackendError>;
     async fn stop(&self);

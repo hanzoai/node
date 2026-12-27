@@ -7,6 +7,8 @@
 //! ProgressNotify bookmarks.
 
 use crate::ha::backend::{BackendError, Event as BackendEvent, KeyValue as BackendKv, StorageBackend};
+pub use crate::ha::metrics::HaServerHandle as KineServerHandle;
+use crate::ha::metrics::bind_reuseaddr;
 use crate::ha::etcd_proto::{
     BoxStream, ClusterServer, ClusterService, CompactionRequest, CompactionResponse,
     DeleteRangeRequest, DeleteRangeResponse, Event, GrpcHealthServer, GrpcHealthService,
@@ -19,17 +21,27 @@ use crate::ha::etcd_proto::{
     EVENT_TYPE_PUT, HEALTH_NOT_SERVING, HEALTH_SERVING,
 };
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
-use tokio::task::JoinHandle;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
+
+/// Translates transport-agnostic [`BackendError`] into an etcd v3 gRPC [`Status`]
+/// strictly at the K3s `:2379` adapter boundary.
+fn backend_error_to_status(err: &BackendError) -> Status {
+    match err {
+        BackendError::KeyExists => Status::invalid_argument(err.to_string()),
+        BackendError::Compacted { .. } => Status::out_of_range(err.to_string()),
+        BackendError::FutureRev => Status::out_of_range(err.to_string()),
+        BackendError::NoLeader => Status::unavailable(err.to_string()),
+        BackendError::OutcomeUnknown(_) => Status::unavailable(err.to_string()),
+        BackendError::Unsupported(_) => Status::invalid_argument(err.to_string()),
+        BackendError::Internal(_) => Status::internal(err.to_string()),
+    }
+}
 
 const COMPACT_REV_KEY: &[u8] = b"compact_rev_key";
 const COMPACT_REV_API: &[u8] = b"compact_rev_key_apiserver";
@@ -44,29 +56,6 @@ pub struct KineAdapter {
     backend: Arc<dyn StorageBackend>,
     notify_interval: Duration,
     scheme: String,
-}
-
-/// Binds a TCP listener with `SO_REUSEADDR=1` so rapid restarts never hit
-/// `EADDRINUSE` on lingering `TIME_WAIT` connections from k3s or metrics scrapes.
-async fn bind_reuseaddr(listen_addr: &str) -> Result<TcpListener, String> {
-    let mut addrs = tokio::net::lookup_host(listen_addr)
-        .await
-        .map_err(|e| format!("resolve {listen_addr}: {e}"))?;
-    let addr = addrs
-        .next()
-        .ok_or_else(|| format!("unresolvable bind address {listen_addr:?}"))?;
-    let sock = if addr.is_ipv6() {
-        TcpSocket::new_v6()
-    } else {
-        TcpSocket::new_v4()
-    }
-    .map_err(|e| format!("socket {listen_addr}: {e}"))?;
-    sock.set_reuseaddr(true)
-        .map_err(|e| format!("reuseaddr {listen_addr}: {e}"))?;
-    sock.bind(addr)
-        .map_err(|e| format!("bind {listen_addr}: {e}"))?;
-    sock.listen(1024)
-        .map_err(|e| format!("listen {listen_addr}: {e}"))
 }
 
 /// Anti-amplification pacing for `Unavailable` (`etcdserver: no leader`) errors:
@@ -135,163 +124,8 @@ impl KineAdapter {
                 .await;
         });
 
-        handle.grpc_addr = Some(grpc_addr);
-        handle.shutdown_tx = StdMutex::new(Some(shutdown_tx));
-        handle.grpc_task = Some(grpc_task);
+        handle.attach_grpc(grpc_addr, shutdown_tx, grpc_task);
         Ok(handle)
-    }
-}
-
-impl KineServerHandle {
-    pub(super) async fn metrics_only(
-        backend: Arc<dyn StorageBackend>,
-        metrics_addr: &str,
-    ) -> Result<Self, String> {
-        let metrics_task = if !metrics_addr.is_empty() && metrics_addr != "0" {
-            let mln = bind_reuseaddr(metrics_addr)
-                .await
-                .map_err(|e| format!("kine metrics {e}"))?;
-            Some(tokio::spawn(async move {
-                serve_metrics_http(mln, backend).await;
-            }))
-        } else {
-            None
-        };
-
-        Ok(KineServerHandle {
-            grpc_addr: None,
-            shutdown_tx: StdMutex::new(None),
-            grpc_task: None,
-            metrics_task,
-            #[cfg(unix)]
-            bootstrap: None,
-        })
-    }
-}
-
-pub struct KineServerHandle {
-    pub grpc_addr: Option<SocketAddr>,
-    shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
-    grpc_task: Option<JoinHandle<()>>,
-    metrics_task: Option<JoinHandle<()>>,
-    #[cfg(unix)]
-    pub(super) bootstrap: Option<super::bootstrap_zap::Server>,
-}
-
-impl Drop for KineServerHandle {
-    fn drop(&mut self) {
-        if let Some(task) = self.metrics_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.grpc_task.take() {
-            task.abort();
-        }
-    }
-}
-
-impl KineServerHandle {
-    pub async fn stop(mut self) {
-        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-        if let Some(mt) = self.metrics_task.take() {
-            mt.abort();
-        }
-        if let Some(mut task) = self.grpc_task.take() {
-            if tokio::time::timeout(Duration::from_secs(3), &mut task).await.is_err() {
-                task.abort();
-            }
-        }
-    }
-}
-
-// ── Metrics & Healthz HTTP Server (:2381) ────────────────────────────────────
-
-async fn serve_metrics_http(ln: TcpListener, backend: Arc<dyn StorageBackend>) {
-    loop {
-        let Ok((mut stream, _)) = ln.accept().await else {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            continue;
-        };
-        let b = Arc::clone(&backend);
-        tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await
-            else {
-                return;
-            };
-            if n == 0 {
-                return;
-            }
-            let req_line = std::str::from_utf8(&buf[..n])
-                .unwrap_or("")
-                .lines()
-                .next()
-                .unwrap_or("");
-            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-            let b_status = Arc::clone(&b);
-            let Ok(st) = tokio::task::spawn_blocking(move || b_status.status()).await else {
-                return;
-            };
-            let (status_line, content_type, body) = match path {
-                "/healthz" | "/readyz" => {
-                    let code = if st.has_quorum {
-                        "200 OK"
-                    } else {
-                        "503 Service Unavailable"
-                    };
-                    let json = serde_json::json!({
-                        "ok": st.has_quorum,
-                        "backend": st.backend,
-                        "storage_engine": if st.storage_engine.is_empty() { "zapdb-3" } else { st.storage_engine.as_str() },
-                        "node_id": st.node_id,
-                        "writer_id": st.writer_id,
-                        "has_quorum": st.has_quorum,
-                        "term": st.term,
-                        "current_revision": st.current_revision,
-                        "compact_revision": st.compact_revision,
-                        "alive_peers": st.alive_peers,
-                        "db_size": st.db_size,
-                        "last_sync_error": st.last_sync_error,
-                        "sync_failures": st.sync_failures,
-                    });
-                    (code, "application/json", json.to_string())
-                }
-                "/metrics" => {
-                    let body = format!(
-                        "# TYPE hanzo_ha_current_revision gauge\n\
-hanzo_ha_current_revision {}\n\
-# TYPE hanzo_ha_compact_revision gauge\n\
-hanzo_ha_compact_revision {}\n\
-# TYPE hanzo_ha_term gauge\n\
-hanzo_ha_term {}\n\
-# TYPE hanzo_ha_quorum gauge\n\
-hanzo_ha_quorum {}\n\
-# TYPE hanzo_ha_alive_peers gauge\n\
-hanzo_ha_alive_peers {}\n\
-# TYPE hanzo_ha_db_size_bytes gauge\n\
-hanzo_ha_db_size_bytes {}\n\
-# TYPE hanzo_ha_sync_failures_total counter\n\
-hanzo_ha_sync_failures_total {}\n",
-                        st.current_revision,
-                        st.compact_revision,
-                        st.term,
-                        if st.has_quorum { 1 } else { 0 },
-                        st.alive_peers.len(),
-                        st.db_size,
-                        st.sync_failures,
-                    );
-                    ("200 OK", "text/plain; version=0.0.4", body)
-                }
-                _ => ("404 Not Found", "text/plain", "not found\n".to_string()),
-            };
-            let resp = format!(
-                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-        });
     }
 }
 
@@ -410,7 +244,7 @@ impl KineAdapter {
                 .backend
                 .get(&key, r.revision, r.keys_only)
                 .await
-                .map_err(|e| e.to_tonic_status())?;
+                .map_err(|e| backend_error_to_status(&e))?;
             let (kvs, count) = match kv {
                 Some(k) => (vec![to_pb_kv(k)], 1),
                 None => (Vec::new(), 0),
@@ -439,7 +273,7 @@ impl KineAdapter {
                 .backend
                 .list(&key, &end, limit, revision, r.keys_only)
                 .await
-                .map_err(|e| e.to_tonic_status())?;
+                .map_err(|e| backend_error_to_status(&e))?;
             current_rev = rev;
             kvs = list;
         }
@@ -458,7 +292,7 @@ impl KineAdapter {
                 .backend
                 .count(&key, &end, revision)
                 .await
-                .map_err(|e| e.to_tonic_status())?;
+                .map_err(|e| backend_error_to_status(&e))?;
             count = total;
             if r.count_only {
                 current_rev = count_rev;
@@ -503,7 +337,7 @@ impl KineAdapter {
                     responses: Vec::new(),
                 })
             }
-            Err(e) => Err(e.to_tonic_status()),
+            Err(e) => Err(backend_error_to_status(&e)),
         }
     }
 
@@ -522,16 +356,16 @@ impl KineAdapter {
                         .backend
                         .get(&key, 0, false)
                         .await
-                        .map_err(|e| e.to_tonic_status())?;
+                        .map_err(|e| backend_error_to_status(&e))?;
                     (r, existing, false)
                 }
-                Err(e) => return Err(e.to_tonic_status()),
+                Err(e) => return Err(backend_error_to_status(&e)),
             }
         } else {
             self.backend
                 .update(&key, value, revision, lease)
                 .await
-                .map_err(|e| e.to_tonic_status())?
+                .map_err(|e| backend_error_to_status(&e))?
         };
 
         let responses = if ok {
@@ -571,7 +405,7 @@ impl KineAdapter {
             .backend
             .delete(&key, revision)
             .await
-            .map_err(|e| e.to_tonic_status())?;
+            .map_err(|e| backend_error_to_status(&e))?;
         if !ok {
             let kvs: Vec<KeyValue> = kv.into_iter().map(to_pb_kv).collect();
             let count = kvs.len() as i64;
@@ -626,7 +460,7 @@ impl KineAdapter {
             .backend
             .get(COMPACT_REV_API_STR, 0, false)
             .await
-            .map_err(|e| e.to_tonic_status())?;
+            .map_err(|e| backend_error_to_status(&e))?;
 
         let (mod_rev, mut version, mut cur_value) = match kv {
             Some(k) => {
@@ -659,7 +493,7 @@ impl KineAdapter {
                         .backend
                         .get(COMPACT_REV_API_STR, 0, false)
                         .await
-                        .map_err(|e| e.to_tonic_status())?;
+                        .map_err(|e| backend_error_to_status(&e))?;
                     rev = r;
                     if let Some(k) = existing {
                         let (v, val) = decode_version(&k.value);
@@ -734,7 +568,7 @@ impl KvService for KineAdapter {
             self.backend
                 .compact(r.revision)
                 .await
-                .map_err(|e| e.to_tonic_status()),
+                .map_err(|e| backend_error_to_status(&e)),
         )
         .await?;
         Ok(Response::new(CompactionResponse {
@@ -765,19 +599,19 @@ impl KineAdapter {
                     .backend
                     .get(&key, 0, false)
                     .await
-                    .map_err(|e| e.to_tonic_status())?;
+                    .map_err(|e| backend_error_to_status(&e))?;
                 let existing = existing.ok_or_else(|| Status::internal("key vanished during put"))?;
                 let (new_rev, _, _) = self
                     .backend
                     .update(&key, r.value, existing.mod_revision, r.lease)
                     .await
-                    .map_err(|e| e.to_tonic_status())?;
+                    .map_err(|e| backend_error_to_status(&e))?;
                 if r.prev_kv {
                     prev_kv = Some(to_pb_kv(existing));
                 }
                 new_rev
             }
-            Err(e) => return Err(e.to_tonic_status()),
+            Err(e) => return Err(backend_error_to_status(&e)),
         };
 
         Ok(Response::new(PutResponse {
@@ -1404,7 +1238,7 @@ impl MaintenanceService for KineAdapter {
             .backend
             .db_size()
             .await
-            .map_err(|e| e.to_tonic_status())?;
+            .map_err(|e| backend_error_to_status(&e))?;
         let rev = self.backend.current_revision().await.unwrap_or(0);
         let backend_status = Arc::clone(&self.backend);
         let st = tokio::task::spawn_blocking(move || backend_status.status())

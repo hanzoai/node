@@ -14,12 +14,15 @@ pub const METHOD_WF_ATTACH: u32 = 0x0300;
 pub const METHOD_WF_READY: u32 = 0x0301;
 pub const METHOD_WF_WAKE_PUSH: u32 = 0x0302;
 
-// ---- Community Network Worker Binary ZAP Methods (0x0200..0x0204) ----
+// ---- Community Network Worker Binary ZAP Methods (0x0200..0x0207) ----
 pub const METHOD_NET_ATTACH: u32 = 0x0200;
 pub const METHOD_NET_STATE: u32 = 0x0201;
 pub const METHOD_NET_TASK_PUSH: u32 = 0x0202;
 pub const METHOD_NET_SUBMIT: u32 = 0x0203;
 pub const METHOD_NET_SETTLE_PUSH: u32 = 0x0204;
+pub const METHOD_NET_SETTLE_LIST: u32 = 0x0205;
+pub const METHOD_NET_SETTLE_ACK: u32 = 0x0206;
+pub const METHOD_NET_CHAIN_RPC: u32 = 0x0207;
 
 // ---- Little-Endian Binary ZAP Primitive Codec (Zero JSON) ----
 

@@ -211,6 +211,8 @@ pub fn detect_community_profile_with_vm(
         ComputeBackend::Cuda
     } else if has_backend("ROCM") {
         ComputeBackend::Rocm
+    } else if has_backend("IOS-METAL") || hw.os.eq_ignore_ascii_case("ios") {
+        ComputeBackend::IosMetal
     } else if has_backend("METAL") {
         ComputeBackend::Metal
     } else if !hw.gpus.is_empty() && (has_backend("WGPU") || has_backend("VULKAN")) {
@@ -257,7 +259,10 @@ pub fn detect_community_profile_with_vm(
     if let Some(cap) = safe_memory_cap_gb.filter(|&v| v > 0) {
         advertised = advertised.min(cap);
     }
-    let tier = classify_device_tier(backend, advertised);
+    let mut tier = classify_device_tier(backend, advertised);
+    if backend == ComputeBackend::Cpu && super::light_verifier::is_arm_sbc(hw) {
+        tier = DeviceTier::Tier0Edge;
+    }
 
     CommunityHardwareProfile {
         os: hw.os.clone(),
@@ -471,6 +476,10 @@ pub enum AllowedTaskKind {
     LoraStep,
     DataSynthesis,
     HmemEmbed,
+    // HIP-1502 §5 Tier-0 light-verifier stateless workloads (zero-capital)
+    LightVerify,
+    QosSample,
+    OssRelay,
     // Isolated microVM sandbox workload (gated on `vm_capable == true`)
     VmWorkload,
 }
@@ -489,6 +498,9 @@ impl AllowedTaskKind {
                 | Self::Zen8InferenceEval
                 | Self::Zen8DistillTrace
                 | Self::Zen8SyntheticVerify
+                | Self::LightVerify
+                | Self::QosSample
+                | Self::OssRelay
                 | Self::VmWorkload
         )
     }
@@ -503,6 +515,9 @@ impl AllowedTaskKind {
                 | Self::Zen8DistillTrace
                 | Self::Zen8LoraMicroGrad
                 | Self::Zen8SyntheticVerify
+                | Self::LightVerify
+                | Self::QosSample
+                | Self::OssRelay
                 | Self::VmWorkload
         )
     }
@@ -690,6 +705,9 @@ pub fn validate_leased_task(
         "lora_step" => AllowedTaskKind::LoraStep,
         "data_synthesis" => AllowedTaskKind::DataSynthesis,
         "hmem_embed" => AllowedTaskKind::HmemEmbed,
+        "light_verify" => AllowedTaskKind::LightVerify,
+        "qos_sample" => AllowedTaskKind::QosSample,
+        "oss_relay" => AllowedTaskKind::OssRelay,
         "vm_workload" => AllowedTaskKind::VmWorkload,
         _ => {
             return Err(TaskValidationError::UnsupportedTaskKind(

@@ -16,7 +16,14 @@
 
 pub use lux_node::engine::{evm_chain_id, Committee};
 pub use lux_node::multi::{ChainConfig, MultiMetrics, MultiNode, SlotInfo, SlotMetrics};
-pub use lux_node::rpc::{register_cloud_state_provider, sanitize_public_value, PublicStateProvider};
+pub use lux_node::native_chains::{
+    AChainVm, BChainVm, FChainVm, MChainVm, MpcCommitteeMember, MpcCommitteeProvider,
+    MpcCommitteeSnapshot, NativeBlock, NativeChainSuite, ZChainVm,
+};
+pub use lux_node::qchain::{EpochCommitment, QBlock, QChainVm};
+pub use lux_node::rpc::{
+    register_cloud_state_provider, sanitize_public_value, ChainMeta, PublicStateProvider,
+};
 pub use lux_node::run::{Command, Flags};
 pub use lux_node::spec::{
     Brand, Environment, Network, NetworkEntry, NetworkRegistry, SigningDomain, Spec, LUX, ZOO,

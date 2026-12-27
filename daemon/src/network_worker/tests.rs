@@ -80,6 +80,7 @@ fn make_signed_policy(
         hours_per_day: Some(24.0),
         schedule: None,
         zen8_beta_opt_in,
+        light_verifier: false,
         min_availability_pct: Some(99.0),
         qualification_hours: Some(24),
         committed_epoch_hours: Some(24),
