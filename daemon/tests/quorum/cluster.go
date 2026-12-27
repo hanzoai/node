@@ -37,6 +37,8 @@ type Cluster struct {
 	Nodes []*Node
 	// Logs is what has been read from each node's log so far.
 	Logs map[string][]Event
+	// Relays stand between the nodes, one for each direction, if there are any.
+	Relays []*Relay
 }
 
 // program is the hanzod under test.
@@ -66,19 +68,38 @@ func place(net, i int) (etcd, peer, metrics string) {
 // they agree on a writer. Clusters with different numbers do not touch.
 func Start(t *testing.T, net int) *Cluster {
 	t.Helper()
+	return start(t, net, false)
+}
+
+// StartRelayed does the same with a relay on every way from one node to another.
+func StartRelayed(t *testing.T, net int) *Cluster {
+	t.Helper()
+	return start(t, net, true)
+}
+
+func start(t *testing.T, net int, relayed bool) *Cluster {
+	t.Helper()
 	bin := program(t)
 	c := &Cluster{t: t, Logs: map[string][]Event{}}
-	var peers []string
 	for i, id := range []string{"a", "b", "c"} {
 		n := &Node{ID: id, bin: bin, dir: filepath.Join(t.TempDir(), id)}
 		n.Etcd, n.Peer, n.Metrics = place(net, i)
 		if err := os.MkdirAll(n.dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		peers = append(peers, id+"@"+n.Peer)
 		c.Nodes = append(c.Nodes, n)
 	}
-	for _, n := range c.Nodes {
+	t.Cleanup(c.stop)
+	for i, n := range c.Nodes {
+		var peers []string
+		for j, p := range c.Nodes {
+			at := p.Peer
+			if relayed && i != j {
+				at = between(net, i, j)
+				c.Relays = append(c.Relays, relay(t, at, n.ID, p.ID, p.Peer))
+			}
+			peers = append(peers, p.ID+"@"+at)
+		}
 		dsn := fmt.Sprintf("quasar://%s?node-id=%s&listen=%s&advertise=%s&peers=%s&quorum=2"+
 			"&heartbeat-interval=500ms&lease-timeout=15s&rpc-timeout=15s&sync=true",
 			filepath.Join(n.dir, "ha"), n.ID, n.Peer, n.Peer, strings.Join(peers, ","))
@@ -93,7 +114,6 @@ func Start(t *testing.T, net int) *Cluster {
 			"RUST_BACKTRACE=1",
 		}
 	}
-	t.Cleanup(c.stop)
 	for _, n := range c.Nodes {
 		n.start(t)
 	}
