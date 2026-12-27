@@ -801,7 +801,7 @@ fn dispatch_board_task(
 mod tests {
     use super::*;
     use crate::pins::Pins;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
 
     #[tokio::test]
@@ -811,8 +811,7 @@ mod tests {
         std::thread::spawn(move || {
             for _ in 0..2 {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 4096];
-                    let _ = s.read(&mut buf);
+                    crate::proc::read_request(&mut s);
                     let body = r#"{"choices":[{"message":{"content":"Pods healthy."}}]}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

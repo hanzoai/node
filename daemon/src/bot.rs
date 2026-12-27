@@ -847,7 +847,7 @@ fn enqueue_bot_activity(
 mod tests {
     use super::*;
     use crate::pins::Pins;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
 
     #[tokio::test]
@@ -856,8 +856,7 @@ mod tests {
         let addr = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
+                crate::proc::read_request(&mut s);
                 let body = r#"{"choices":[{"message":{"content":"Reviewed subsystem table cleanly."}}]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -926,9 +925,7 @@ mod tests {
         let srv = std::thread::spawn(move || {
             for _ in 0..2 {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 8192];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let raw = crate::proc::read_request(&mut s);
                     let first = raw.lines().next().unwrap_or("").to_string();
                     let body_str = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                     let body_json: Value = serde_json::from_str(body_str).unwrap_or_default();

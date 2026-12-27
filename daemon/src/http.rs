@@ -1346,12 +1346,17 @@ echo "ok"
             .unwrap();
             sse.flush().await.unwrap();
 
-            let mut buf = vec![0u8; 4096];
-            let n = tokio::time::timeout(std::time::Duration::from_secs(2), sse.read(&mut buf))
-                .await
-                .expect("initial SSE frame")
-                .unwrap();
-            let first = String::from_utf8_lossy(&buf[..n]).to_string();
+            // The head and the first event may arrive apart.
+            let mut raw = Vec::new();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !raw.windows(16).any(|w| w == b"event: snapshot\n") {
+                    if sse.read_buf(&mut raw).await.unwrap() == 0 {
+                        break;
+                    }
+                }
+            })
+            .await;
+            let first = String::from_utf8_lossy(&raw).to_string();
             assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "got {first}");
             assert!(first.contains("Content-Type: text/event-stream"), "got {first}");
             assert!(first.contains("Access-Control-Allow-Origin: https://hanzo.app"), "got {first}");
