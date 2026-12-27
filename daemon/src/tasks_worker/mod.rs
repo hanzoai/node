@@ -25,6 +25,8 @@ mod placement;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_ability;
+#[cfg(test)]
 mod tests_authz;
 #[cfg(test)]
 mod tests_authz_extra;
@@ -865,20 +867,30 @@ impl TasksWorker {
                 let (busy, _) = me.busy_status().await;
                 let attach_body =
                     encode_wf_attach_bin(&cfg.worker_id, &queues, busy.is_none());
-                let attached = matches!(
-                    zap_client
-                        .call_ack(METHOD_WF_ATTACH, &attach_body, Duration::from_secs(10))
-                        .await,
-                    Ok((200, _))
-                );
-                if !attached {
-                    me.state.lock().unwrap().sse_connected = false;
+                let refused = match zap_client
+                    .call_ack(METHOD_WF_ATTACH, &attach_body, Duration::from_secs(10))
+                    .await
+                {
+                    Ok((200, _)) => None,
+                    Ok((status, _)) => Some(format!("Cloud answered {status}")),
+                    Err(e) => Some(e.to_string()),
+                };
+                if refused.is_some() {
+                    {
+                        let mut st = me.state.lock().unwrap();
+                        st.stream_error = refused;
+                        st.sse_connected = false;
+                    }
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                     continue;
                 }
                 backoff = Duration::from_secs(1);
-                me.state.lock().unwrap().sse_connected = true;
+                {
+                    let mut st = me.state.lock().unwrap();
+                    st.stream_error = None;
+                    st.sse_connected = true;
+                }
                 me.wake();
 
                 let mut wake_rx = zap_client.subscribe_opcode(METHOD_WF_WAKE_PUSH);

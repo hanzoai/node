@@ -180,6 +180,7 @@ impl TasksWorker {
             &[JOBS_NS]
         };
         let claimant = linked.clone().unwrap_or_else(|| cfg.worker_id.clone());
+        let can = self.ability(&cfg);
         let mut claimed: Option<(String, ClaimedActivity)> = None;
         let gpu_queue = format!("gpu:{claimant}");
         let mut idle_queue = None;
@@ -213,8 +214,18 @@ impl TasksWorker {
                 let wid = claimant.clone();
                 let ns_name = ns.to_string();
                 let q_name = q.clone();
+                let can = can.clone();
                 let got = tokio::task::spawn_blocking(move || {
-                    claim_one(&api, &tok, &ns_name, &q_name, &wid, CLAIM_LEASE_SECS, wait)
+                    claim_one(
+                        &api,
+                        &tok,
+                        &ns_name,
+                        &q_name,
+                        &wid,
+                        CLAIM_LEASE_SECS,
+                        wait,
+                        &can,
+                    )
                 })
                 .await
                 .map_err(|e| e.to_string())??;

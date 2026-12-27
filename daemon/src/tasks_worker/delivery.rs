@@ -248,6 +248,16 @@ pub(super) enum ClaimOutcome {
     Forbidden(String),
 }
 
+/// What this machine can run, told with every claim so that Cloud hands out only that and
+/// leaves the rest to the machines it is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Ability {
+    pub(super) backends: Vec<String>,
+    /// The most memory a job may ask for; 0 when the machine's memory is not known.
+    pub(super) memory_gb: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn claim_one(
     api: &str,
     token: &str,
@@ -256,6 +266,7 @@ pub(super) fn claim_one(
     worker_id: &str,
     lease_secs: u64,
     wait_secs: u64,
+    can: &Ability,
 ) -> Result<ClaimOutcome, String> {
     validate_transport_endpoint(api, false)?;
     let url = format!("{api}{ENGINE_API}/namespaces/{namespace}/activities/claim");
@@ -264,6 +275,8 @@ pub(super) fn claim_one(
         "identity": worker_id,
         "leaseSeconds": lease_secs,
         "waitSeconds": wait_secs,
+        "backends": can.backends,
+        "memoryGb": can.memory_gb,
     });
     match ureq::post(&url)
         .timeout(Duration::from_secs(wait_secs + 10))
