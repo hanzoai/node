@@ -2470,6 +2470,16 @@ impl QuasarBackend {
         self.store.commit_records_async(records).await
     }
 
+    /// Commits a batch here that another member holds already. It can end up in
+    /// the log of the next writer whatever becomes of it here, so a batch that
+    /// is refused, or that the disk does not take, is an unknown outcome and
+    /// never one that was applied nowhere.
+    async fn commit_replicated(&self, prev_rev: i64, records: Vec<WalRecord>) -> Result<(), BackendError> {
+        self.commit_own(prev_rev, records)
+            .await
+            .map_err(|e| BackendError::OutcomeUnknown(format!("local commit after quorum: {e}")))
+    }
+
     async fn replicate_batch_to_quorum(
         self: &Arc<Self>,
         term: u64,
@@ -2500,12 +2510,7 @@ impl QuasarBackend {
             .replicate_cft_records(term, prev_rev, prev_term, records.clone())
             .await
         {
-            // A quorum holds the records. Whatever happens to the local commit,
-            // they will be in the next leader's log.
-            Ok(()) => self.commit_own(prev_rev, records).await.map_err(|e| match e {
-                BackendError::NoLeader => e,
-                e => BackendError::OutcomeUnknown(format!("local commit after quorum: {e}")),
-            }),
+            Ok(()) => self.commit_replicated(prev_rev, records).await,
             Err(e) => Err(e),
         };
         if written.is_err() {
@@ -2624,7 +2629,7 @@ impl QuasarBackend {
         .map_err(|e| BackendError::Internal(format!("quasar-bft admit cert join: {e}")))?
         .map_err(BackendError::from)?;
 
-        self.commit_own(prev_rev, records.clone()).await?;
+        self.commit_replicated(prev_rev, records.clone()).await?;
 
         // Replicate certified commit to peers and require >= quorum_count - 1 durable peer acks.
         let commit_payload = encode_bft_commit_req(&BftCommitReq {

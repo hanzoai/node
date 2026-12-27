@@ -1397,8 +1397,12 @@ async fn a_write_is_never_acknowledged_at_a_revision_another_writer_took() {
     *target.lock().unwrap() = Some(Arc::clone(&b));
     b.ingest_heartbeat(hello("n1", &n1)).await;
 
-    // The first attempt finds revision 1 taken and is not acknowledged; the
-    // retry is a new write at revision 2.
+    // The write finds revision 1 taken here, but n1 has taken it there: it is
+    // neither acknowledged nor sent again.
+    let first = b.create("/mine", b"a".to_vec(), 0).await;
+    assert!(matches!(first, Err(BackendError::OutcomeUnknown(_))), "{first:?}");
+    assert_eq!(value_of(&b, "/mine"), None);
+    // The next one is a new write at revision 2.
     let rev = b.create("/mine", b"a".to_vec(), 0).await.unwrap();
     let held = b.store.get("/mine", 0, false).unwrap().1.expect("the acknowledged write is not stored");
     assert_eq!(held.mod_revision, rev, "the acknowledged revision holds another entry");
