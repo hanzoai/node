@@ -95,7 +95,8 @@ struct HookRuntime(Option<Arc<tokio::runtime::Runtime>>);
 impl HookRuntime {
     fn new() -> Result<Self, String> {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
+            .max_blocking_threads(4)
             .thread_name("hanzo-ha-hook")
             .enable_all()
             .build()

@@ -808,6 +808,7 @@ async fn research_subsystem_runs_crud_health_vm_fallback_and_artifact_guards() {
                 sandbox: Some("workspace".into()),
                 owner_host: false,
                 env: Vec::new(),
+                compute_hint: None,
             },
         )
         .await
@@ -846,7 +847,7 @@ test "$7" = 'echo hi'
 echo vm-ran
 "#,
     );
-    let (code, so, _se, sb) = run_command_bounded(&ws, "echo hi", Some(&vm_ok), 5, &[])
+    let (code, so, _se, sb, _sampled) = run_command_bounded(&ws, "echo hi", Some(&vm_ok), 5, &[])
         .await
         .unwrap();
     assert_eq!(code, 0);
@@ -917,7 +918,7 @@ mod bounded_tests {
     #[tokio::test]
     async fn chatty_output_is_capped() {
         let dir = tempfile::tempdir().unwrap();
-        let (code, so, _, _) = run_command_bounded(
+        let (code, so, _, _, _sampled) = run_command_bounded(
             dir.path(),
             "head -c 8000000 /dev/zero | tr '\\0' x",
             None,

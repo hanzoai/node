@@ -63,7 +63,8 @@ pub struct Research {
     policy_path: PathBuf,
     policy_lock: Mutex<()>,
     conn: Mutex<Option<Connection>>,
-    ledger: Arc<Ledger>,
+    pub(crate) ledger: Arc<Ledger>,
+    compute_store: Arc<crate::compute_meter::ComputeMeterStore>,
     active: AtomicUsize,
     idle_notify: Arc<Notify>,
     allow_workspace: bool,
@@ -117,16 +118,34 @@ impl Research {
         ledger: Arc<Ledger>,
         idle_notify: Arc<Notify>,
     ) -> Self {
+        let default_db = paths::data().join("research").join("runs.sqlite");
+        let meter_path = if db_path == default_db {
+            paths::data().join("compute-cost.jsonl")
+        } else {
+            db_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("compute-cost.jsonl")
+        };
         Self {
             db_path,
             policy_path,
             policy_lock: Mutex::new(()),
             conn: Mutex::new(None),
             ledger,
+            compute_store: Arc::new(crate::compute_meter::ComputeMeterStore::open(meter_path)),
             active: AtomicUsize::new(0),
             idle_notify,
             allow_workspace: std::env::var("HANZO_RESEARCH_ALLOW_WORKSPACE").as_deref() == Ok("1"),
         }
+    }
+
+    pub fn compute_store(&self) -> &Arc<crate::compute_meter::ComputeMeterStore> {
+        &self.compute_store
+    }
+
+    pub fn compute_cost_summary(&self, window: &str, limit: usize) -> io::Result<Value> {
+        self.compute_store.summary(window, limit)
     }
 
     #[cfg(test)]
@@ -631,6 +650,7 @@ impl Research {
             started_at: rfc3339_utc(started_ts),
             ended_at: None,
             duration_ms: 0,
+            compute_cost: None,
             artifacts: Vec::new(),
             error: None,
         };
@@ -658,9 +678,11 @@ impl Research {
             run_command_bounded(&workspace, &command, vm_bin.as_deref(), max_secs, &req.env).await;
         let duration_ms = t0.elapsed().as_millis() as u64;
         let ended_str = rfc3339_utc(now_secs());
+        let mut ledger_cost_detail = json!({ "duration_ms": duration_ms });
 
         match exec_outcome {
-            Ok((code, stdout, stderr, actual_sandbox)) => {
+            Ok((code, stdout, stderr, actual_sandbox, mut sampled)) => {
+                sampled.wall_ms = duration_ms.max(1);
                 record.sandbox = actual_sandbox;
                 record.exit_code = Some(code);
                 record.duration_ms = duration_ms;
@@ -710,6 +732,49 @@ impl Research {
                     record.completion = "partial".to_string();
                     record.error = Some(format!("command exited with status {code}"));
                 }
+
+                let hw = crate::compute_meter::host_hardware();
+                let mut hint = req.compute_hint.clone().unwrap_or_else(|| {
+                    crate::compute_meter::default_hint_for_host(hw, Some("CPU"), None)
+                });
+                if hint.job_id.is_empty() {
+                    hint.job_id = record.id.clone();
+                }
+                if hint.worker_id.is_empty() {
+                    hint.worker_id = hw.hostname.clone();
+                }
+                if hint.benchmark.is_empty() {
+                    hint.benchmark = record.benchmark.clone();
+                }
+                if hint.source.is_empty() {
+                    hint.source = if who == "tasks-worker" {
+                        "cluster_job"
+                    } else {
+                        "local_research"
+                    }
+                    .to_string();
+                }
+                hint.status = record.status.clone();
+                hint.owner = who.to_string();
+                let cost_rec = crate::compute_meter::price_compute(
+                    hw,
+                    &hint,
+                    &sampled,
+                    &crate::hip0310_economics::MarketRateSchedule::default(),
+                );
+                let _ = self.compute_store.record(&cost_rec);
+                ledger_cost_detail = json!({
+                    "duration_ms": duration_ms,
+                    "cpu_core_hours": cost_rec.cpu_core_hours,
+                    "gpu_vram_gb_hours": cost_rec.gpu_vram_gb_hours,
+                    "ram_gb_hours": cost_rec.ram_gb_hours,
+                    "disk_io_bytes": cost_rec.disk_io_bytes,
+                    "estimated_kwh": cost_rec.estimated_kwh,
+                    "electricity_usd": cost_rec.electricity_usd,
+                    "total_cost_usd": cost_rec.total_cost_usd,
+                    "backend": cost_rec.backend,
+                });
+                record.compute_cost = Some(cost_rec);
             }
             Err(err_msg) => {
                 record.status = "faulted".to_string();
@@ -717,15 +782,54 @@ impl Research {
                 record.duration_ms = duration_ms;
                 record.ended_at = Some(ended_str);
                 record.error = Some(err_msg);
+                let hw = crate::compute_meter::host_hardware();
+                let mut hint = req.compute_hint.clone().unwrap_or_else(|| {
+                    crate::compute_meter::default_hint_for_host(hw, Some("CPU"), None)
+                });
+                if hint.job_id.is_empty() {
+                    hint.job_id = record.id.clone();
+                }
+                if hint.worker_id.is_empty() {
+                    hint.worker_id = hw.hostname.clone();
+                }
+                if hint.benchmark.is_empty() {
+                    hint.benchmark = record.benchmark.clone();
+                }
+                hint.status = "faulted".to_string();
+                hint.owner = who.to_string();
+                let sampled = crate::compute_meter::SampledResources {
+                    wall_ms: duration_ms.max(1),
+                    cpu_user_ms: 0,
+                    cpu_sys_ms: 0,
+                    peak_ram_bytes: 0,
+                    disk_read_bytes: 0,
+                    disk_write_bytes: 0,
+                };
+                let cost_rec = crate::compute_meter::price_compute(
+                    hw,
+                    &hint,
+                    &sampled,
+                    &crate::hip0310_economics::MarketRateSchedule::default(),
+                );
+                let _ = self.compute_store.record(&cost_rec);
+                ledger_cost_detail = json!({
+                    "duration_ms": duration_ms,
+                    "estimated_kwh": cost_rec.estimated_kwh,
+                    "electricity_usd": cost_rec.electricity_usd,
+                    "total_cost_usd": cost_rec.total_cost_usd,
+                    "backend": cost_rec.backend,
+                });
+                record.compute_cost = Some(cost_rec);
             }
         }
 
         self.save_run(&record)?;
         reserved.done = true;
-        self.ledger.record(
+        self.ledger.record_with(
             who,
             "research.finish",
             &format!("{} status={}", record.id, record.status),
+            ledger_cost_detail,
         );
         Ok(record)
     }

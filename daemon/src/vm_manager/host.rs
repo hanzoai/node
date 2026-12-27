@@ -27,8 +27,8 @@ pub(super) const MIN_MEMORY_MB: u64 = 256;
 pub(super) const MAX_MEMORY_MB: u64 = 8192;
 pub(super) const MIN_DISK_MB: u64 = 1024;
 pub(super) const MAX_DISK_MB: u64 = 32768;
-/// Host memory a VMM holds beyond the guest's RAM.
-const VMM_OVERHEAD_MB: u64 = 256;
+/// Host memory a pure `/dev/kvm` microVM holds beyond the guest's RAM.
+const VMM_OVERHEAD_MB: u64 = 64;
 /// Guest ports one VM may publish.
 pub(super) const MAX_PORTS: usize = 8;
 /// Memory snapshots plus disk checkpoints one VM may hold on this host.

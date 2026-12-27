@@ -1020,11 +1020,12 @@ impl Ha {
         // Run Quasar consensus + etcd v3 gRPC + metrics on a dedicated isolated Tokio
         // runtime so blocking I/O in other hanzod subsystems can never starve HA.
         let ha_workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(8, 16))
-            .unwrap_or(8);
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
         let dedicated_rt = DedicatedHaRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(ha_workers)
+                .max_blocking_threads(16)
                 .thread_name("hanzo-ha-rt")
                 .enable_all()
                 .build()
@@ -1279,11 +1280,15 @@ impl Ha {
                 return;
             }
             let mut consecutive_failures: u32 = 0;
+            let mut last_public_sig: Option<(i64, u64, bool, String, usize)> = None;
+            let mut last_public_at: Option<tokio::time::Instant> = None;
             loop {
                 if this.shutdown_flag.load(Ordering::Acquire) {
                     return;
                 }
                 let sleep_dur = if !this.is_native_running() {
+                    last_public_sig = None;
+                    last_public_at = None;
                     match this.ensure_running().await {
                         Ok(_) => {
                             consecutive_failures = 0;
@@ -1308,8 +1313,24 @@ impl Ha {
                     }
                 } else {
                     consecutive_failures = 0;
-                    this.refresh_public_state_cache().await;
-                    Duration::from_secs(5)
+                    let sig = this.backend_ref.lock().unwrap().as_ref().map(|b| {
+                        let st = b.status();
+                        (
+                            st.current_revision,
+                            st.term,
+                            st.has_quorum,
+                            st.writer_id,
+                            st.alive_peers.len(),
+                        )
+                    });
+                    let due = last_public_at
+                        .map_or(true, |t| t.elapsed() >= Duration::from_secs(60));
+                    if sig != last_public_sig || due {
+                        this.refresh_public_state_cache().await;
+                        last_public_sig = sig;
+                        last_public_at = Some(tokio::time::Instant::now());
+                    }
+                    Duration::from_secs(15)
                 };
                 if this.shutdown_flag.load(Ordering::Acquire) {
                     return;

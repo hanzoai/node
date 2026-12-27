@@ -954,3 +954,138 @@ fn a_wildcard_grant_never_reaches_a_shared_lane() {
         None
     );
 }
+
+#[tokio::test]
+async fn heartbeat_only_prefers_binary_zap_and_throttles_idle_http_keepalive() {
+    use crate::zap_ws::{
+        METHOD_WF_READY, METHOD_ZAP_AUTH, METHOD_ZAP_TICKET, ZAP_WIRE_V1,
+    };
+    use base64::Engine as _;
+    use ring::digest;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zaphttp::{router_request_parts, router_response};
+
+    const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    async fn read_ws(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut h = [0u8; 2];
+        sock.read_exact(&mut h).await.unwrap();
+        let mut len = (h[1] & 0x7F) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            sock.read_exact(&mut ext).await.unwrap();
+            len = u16::from_be_bytes(ext) as usize;
+        }
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).await.unwrap();
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).await.unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        payload
+    }
+
+    async fn write_ws(sock: &mut tokio::net::TcpStream, payload: &[u8]) {
+        let mut out = vec![0x82u8];
+        if payload.len() < 126 {
+            out.push(payload.len() as u8);
+        } else {
+            out.push(126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        sock.write_all(&out).await.unwrap();
+    }
+
+    let srv = MockTasksServer::start();
+    let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ln.local_addr().unwrap();
+
+    let zap_srv = tokio::spawn(async move {
+        let (mut sock, _) = ln.accept().await.unwrap();
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while !req.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).await.unwrap();
+            req.push(b[0]);
+        }
+        let key = String::from_utf8_lossy(&req)
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap();
+        let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+        ctx.update(key.as_bytes());
+        ctx.update(WS_GUID.as_bytes());
+        let accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let raw = read_ws(&mut sock).await;
+            let (m, p, _, body) = router_request_parts(&raw).unwrap();
+            seen.push(m);
+            match m {
+                METHOD_ZAP_AUTH => {
+                    write_ws(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1])).await;
+                }
+                METHOD_ZAP_TICKET => {
+                    write_ws(&mut sock, &router_response(501, p, b"no-ticket")).await;
+                }
+                METHOD_WF_READY => {
+                    assert_eq!(body[0], ZAP_WIRE_V1);
+                    write_ws(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1, 1])).await;
+                }
+                other => panic!("unexpected method 0x{other:04x}"),
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                METHOD_ZAP_AUTH,
+                METHOD_ZAP_TICKET,
+                METHOD_WF_READY,
+                METHOD_WF_READY,
+            ]
+        );
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let shared_zap = crate::zap_client::ZapClient::spawn(
+        format!("http://{ws_addr}"),
+        Arc::new(|| Some("test-jwt-token".to_string())),
+    );
+    assert!(shared_zap.wait_connected().await.is_some());
+    worker.set_shared_zap(shared_zap.clone());
+
+    worker
+        .register_and_heartbeat("test-jwt-token")
+        .await
+        .unwrap();
+    assert_eq!(srv.fleet_regs.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.fleet_hbs.load(Ordering::SeqCst), 1);
+
+    // Connected ZAP + recent HTTP heartbeat -> binary METHOD_WF_READY only, zero HTTP POST.
+    worker.heartbeat_only("test-jwt-token").await.unwrap();
+    assert_eq!(srv.fleet_hbs.load(Ordering::SeqCst), 1);
+    assert_eq!(worker.metrics.heartbeats.load(Ordering::SeqCst), 2);
+
+    // Once the sparse 90s keepalive window elapses, heartbeat_only refreshes HTTP lease once.
+    *worker.last_fleet_http_hb.lock().unwrap() =
+        Some(Instant::now() - Duration::from_secs(FLEET_HTTP_KEEPALIVE_SECS + 1));
+    worker.heartbeat_only("test-jwt-token").await.unwrap();
+    assert_eq!(srv.fleet_hbs.load(Ordering::SeqCst), 2);
+    assert_eq!(worker.metrics.heartbeats.load(Ordering::SeqCst), 3);
+
+    shared_zap.stop();
+    zap_srv.await.unwrap();
+}

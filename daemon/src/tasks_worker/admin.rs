@@ -23,6 +23,14 @@ impl TasksWorker {
             "port": self.engine.port(),
             "active_model": self.engine.active_model_id(),
         });
+        let zap_transport = self
+            .shared_zap
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.transport_kind())
+            .unwrap_or(if st.sse_connected { "zap" } else { "disconnected" });
+        let zap_ev = self.metrics.sse_events.load(Ordering::Relaxed);
         let metrics = json!({
             "polls": self.metrics.polls.load(Ordering::Relaxed),
             "busy_skips": self.metrics.busy_skips.load(Ordering::Relaxed),
@@ -31,7 +39,8 @@ impl TasksWorker {
             "jobs_failed": self.metrics.jobs_failed.load(Ordering::Relaxed),
             "deferred_busy": self.metrics.deferred_busy.load(Ordering::Relaxed),
             "heartbeats": self.metrics.heartbeats.load(Ordering::Relaxed),
-            "sse_events": self.metrics.sse_events.load(Ordering::Relaxed),
+            "zap_events": zap_ev,
+            "sse_events": zap_ev,
         });
         let mut out = json!({
             "ok": true,
@@ -76,6 +85,8 @@ impl TasksWorker {
             "last_error": st.last_error,
             "metrics": metrics,
         });
+        out["zap_connected"] = json!(st.sse_connected);
+        out["zap_transport"] = json!(zap_transport);
         out["zap_pq_endpoint"] = json!(cfg.zap_pq_endpoint);
         out["pq_zap_enforced"] = json!(cfg.zap_pq_configured());
         out["nic_link_gbps"] = json!(crate::disagg_router::detect_host_nic_link_gbps());
@@ -86,9 +97,18 @@ impl TasksWorker {
     pub fn summary_json(&self) -> Value {
         let cfg = self.cfg.lock().unwrap().clone();
         let st = self.state.lock().unwrap().clone();
+        let zap_transport = self
+            .shared_zap
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.transport_kind())
+            .unwrap_or(if st.sse_connected { "zap" } else { "disconnected" });
         json!({
             "enabled": cfg.enabled,
             "linked": st.linked,
+            "zap_connected": st.sse_connected,
+            "zap_transport": zap_transport,
             "sse_connected": st.sse_connected,
             "worker_id": cfg.worker_id,
             "device": (self.device)(),

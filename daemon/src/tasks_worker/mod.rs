@@ -77,6 +77,8 @@ pub(super) const FLEET_NS: &str = "fleet";
 pub(super) const JOBS_NS: &str = "gpu";
 pub(super) const LEGACY_JOBS_NS: &str = "gpu-jobs";
 const HEARTBEAT_SECS: u64 = 30;
+const IDLE_HEARTBEAT_SECS: u64 = 45;
+pub(super) const FLEET_HTTP_KEEPALIVE_SECS: u64 = 90;
 pub(super) const JOB_HEARTBEAT_SECS: u64 = 15;
 pub(super) const CLAIM_LEASE_SECS: u64 = 180;
 /// CPU jobs a worker runs at once unless `tasks_worker.cpu_slots` says otherwise.
@@ -183,6 +185,7 @@ pub struct TasksWorker {
     pub(super) cluster: Arc<ClusterCore>,
     pub(super) idle_notify: Arc<Notify>,
     pub(super) wake_notify: Arc<Notify>,
+    pub(super) zap_wake_notify: Arc<Notify>,
     pub(super) stopped: AtomicBool,
     token_override: Mutex<Option<String>>,
     /// Who this machine is signed in as, asked at each job: the person whose jobs it runs.
@@ -207,6 +210,9 @@ pub struct TasksWorker {
     pub(super) own_research: AtomicUsize,
     /// Optional daemon-wide shared multiplexed `/v1/zap` client (`ZapClient`).
     shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
+    /// Last time `/namespaces/fleet/activities/{wid}/{wid}/heartbeat` succeeded via HTTP,
+    /// used to throttle redundant idle HTTP POSTs to `FLEET_HTTP_KEEPALIVE_SECS` when ZAP is connected.
+    pub(super) last_fleet_http_hb: Mutex<Option<Instant>>,
 }
 
 /// One bad device reading makes the host load unknown.
@@ -299,6 +305,7 @@ impl TasksWorker {
             cluster,
             idle_notify,
             wake_notify: Arc::new(Notify::new()),
+            zap_wake_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
             token_override: Mutex::new(None),
             owner: signed_in,
@@ -315,6 +322,7 @@ impl TasksWorker {
             slots,
             own_research: AtomicUsize::new(0),
             shared_zap: Mutex::new(None),
+            last_fleet_http_hb: Mutex::new(None),
         })
     }
 
@@ -323,6 +331,7 @@ impl TasksWorker {
     /// `network_worker` and other subsystems.
     pub fn set_shared_zap(&self, client: Arc<crate::zap_client::ZapClient>) {
         *self.shared_zap.lock().unwrap() = Some(client);
+        self.wake();
     }
 
     #[cfg(test)]
@@ -359,6 +368,7 @@ impl TasksWorker {
             cluster,
             idle_notify,
             wake_notify: Arc::new(Notify::new()),
+            zap_wake_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
             token_override: Mutex::new(Some(token.to_string())),
             owner: || Some("sub-test-owner".to_string()),
@@ -375,11 +385,13 @@ impl TasksWorker {
             slots,
             own_research: AtomicUsize::new(0),
             shared_zap: Mutex::new(None),
+            last_fleet_http_hb: Mutex::new(None),
         })
     }
 
     pub fn wake(&self) {
         self.wake_notify.notify_one();
+        self.zap_wake_notify.notify_one();
     }
 
     /// This machine as detected: GPUs, CPUs, memory.
@@ -401,6 +413,7 @@ impl TasksWorker {
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.wake_notify.notify_waiters();
+        self.zap_wake_notify.notify_waiters();
         self.idle_notify.notify_waiters();
     }
 
@@ -800,6 +813,17 @@ impl TasksWorker {
             .unwrap_or(0)
     }
 
+    pub(super) fn is_zap_push_active(&self) -> bool {
+        if !self.state.lock().unwrap().sse_connected {
+            return false;
+        }
+        self.shared_zap
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.is_connected())
+    }
+
     /// Maintains ONE persistent zero-JSON native bidirectional ZAP stream
     /// (`ZapTransport`: QUIC WebTransport ML-KEM-1024 primary -> binary ZAP WS fallback)
     /// to `/v1/workflow/zap/<worker_id>` (zero HTTP SSE threads, zero polling, zero JSON).
@@ -818,16 +842,16 @@ impl TasksWorker {
                 if !cfg.enabled {
                     me.state.lock().unwrap().sse_connected = false;
                     tokio::select! {
-                        _ = me.wake_notify.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = me.zap_wake_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                     }
                     continue;
                 }
                 let Some(_tok) = me.active_token() else {
                     me.state.lock().unwrap().sse_connected = false;
                     tokio::select! {
-                        _ = me.wake_notify.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = me.zap_wake_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                     }
                     continue;
                 };
@@ -837,7 +861,10 @@ impl TasksWorker {
                 ) {
                     me.state.lock().unwrap().last_error = Some(err);
                     me.state.lock().unwrap().sse_connected = false;
-                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    tokio::select! {
+                        _ = me.zap_wake_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
                     continue;
                 }
 
@@ -918,24 +945,34 @@ impl TasksWorker {
         self.spawn_zap_listener();
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            let mut hb_tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
+            let hb_period = Duration::from_secs(IDLE_HEARTBEAT_SECS);
+            let mut hb_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + hb_period,
+                hb_period,
+            );
+            hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut registered = false;
+            let mut should_drain = true;
 
             while !me.stopped.load(Ordering::Relaxed) {
                 let enabled = me.cfg.lock().unwrap().enabled;
                 if !enabled {
                     me.state.lock().unwrap().linked = false;
                     registered = false;
-                    tokio::select! {
-                        _ = me.wake_notify.notified() => {}
-                        _ = hb_tick.tick() => {}
+                    should_drain = true;
+                    let woken = me.wake_notify.notified();
+                    tokio::pin!(woken);
+                    if me.stopped.load(Ordering::Relaxed) || me.cfg.lock().unwrap().enabled {
+                        continue;
                     }
+                    woken.await;
                     continue;
                 }
 
                 let Some(mut tok) = me.active_token() else {
                     me.state.lock().unwrap().linked = false;
                     registered = false;
+                    should_drain = true;
                     tokio::select! {
                         _ = me.wake_notify.notified() => {}
                         _ = hb_tick.tick() => {}
@@ -945,13 +982,17 @@ impl TasksWorker {
 
                 if !registered {
                     match me.register_and_heartbeat(&tok).await {
-                        Ok(()) => registered = true,
+                        Ok(()) => {
+                            registered = true;
+                            should_drain = true;
+                        }
                         Err(e) if me::is_http_401(&e) => {
                             if let Some(fresh) = me.refresh_active_token() {
                                 if fresh != tok {
                                     tok = fresh;
                                     if me.register_and_heartbeat(&tok).await.is_ok() {
                                         registered = true;
+                                        should_drain = true;
                                     }
                                 }
                             }
@@ -961,34 +1002,44 @@ impl TasksWorker {
                 }
 
                 // Pure push-triggered non-blocking drain (wait_secs = 0; zero long-polling).
-                let mut refreshed_on_401 = false;
-                while !me.stopped.load(Ordering::Relaxed) {
-                    match me.poll_and_dispatch(&tok, 0).await {
-                        Ok(true) => {
-                            refreshed_on_401 = false;
-                            match me.active_token() {
-                                Some(next) => tok = next,
-                                None => break,
+                // When ZAP push (`METHOD_WF_WAKE_PUSH`) is active, only initial boot,
+                // wake_notify, and idle_notify drain `/activities/claim`.
+                if should_drain {
+                    should_drain = false;
+                    let mut refreshed_on_401 = false;
+                    while !me.stopped.load(Ordering::Relaxed) {
+                        match me.poll_and_dispatch(&tok, 0).await {
+                            Ok(true) => {
+                                refreshed_on_401 = false;
+                                match me.active_token() {
+                                    Some(next) => tok = next,
+                                    None => break,
+                                }
                             }
-                        }
-                        Err(e) if !refreshed_on_401 && me::is_http_401(&e) => {
-                            refreshed_on_401 = true;
-                            match me.refresh_active_token() {
-                                Some(fresh) if fresh != tok => tok = fresh,
-                                _ => break,
+                            Err(e) if !refreshed_on_401 && me::is_http_401(&e) => {
+                                refreshed_on_401 = true;
+                                match me.refresh_active_token() {
+                                    Some(fresh) if fresh != tok => tok = fresh,
+                                    _ => break,
+                                }
                             }
+                            _ => break,
                         }
-                        _ => break,
                     }
                 }
 
                 tokio::select! {
-                    _ = me.wake_notify.notified() => {}
-                    _ = me.idle_notify.notified() => {}
+                    _ = me.wake_notify.notified() => {
+                        should_drain = true;
+                    }
+                    _ = me.idle_notify.notified() => {
+                        should_drain = true;
+                    }
                     _ = hb_tick.tick() => {
                         if let Some(t) = me.active_token() {
                             let _ = me.heartbeat_only(&t).await;
                         }
+                        should_drain = !me.is_zap_push_active();
                     }
                 }
             }

@@ -132,6 +132,8 @@ pub struct LocalResearchRun {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<String>,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_cost: Option<crate::compute_meter::ComputeCostRecord>,
     pub artifacts: Vec<ArtifactDigest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -165,6 +167,10 @@ pub struct ExecuteResearchReq {
     /// `CUDA_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES` scoping on multi-GPU hosts).
     #[serde(skip)]
     pub env: Vec<(String, String)>,
+    /// Internal compute metadata supplied by the daemon worker for fair-market
+    /// CPU + GPU + RAM + disk I/O + kWh accounting.
+    #[serde(skip)]
+    pub compute_hint: Option<crate::compute_meter::JobComputeHint>,
 }
 
 fn default_split() -> String {

@@ -19,7 +19,11 @@ use crate::zap_ws::{
 };
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+const TRANSPORT_DISCONNECTED: u8 = 0;
+const TRANSPORT_QUIC: u8 = 1;
+const TRANSPORT_WS: u8 = 2;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -125,6 +129,7 @@ pub struct ZapClient {
     next_promise: AtomicU32,
     next_sub: AtomicU32,
     connected: AtomicBool,
+    transport_kind: AtomicU8,
     connect_epoch: AtomicU64,
     connect_notify: Arc<Notify>,
     stopped: AtomicBool,
@@ -197,6 +202,7 @@ impl ZapClient {
             next_promise: AtomicU32::new(1),
             next_sub: AtomicU32::new(1),
             connected: AtomicBool::new(false),
+            transport_kind: AtomicU8::new(TRANSPORT_DISCONNECTED),
             connect_epoch: AtomicU64::new(0),
             connect_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
@@ -378,6 +384,14 @@ impl ZapClient {
         self.connected.load(Ordering::Relaxed)
     }
 
+    pub fn transport_kind(&self) -> &'static str {
+        match self.transport_kind.load(Ordering::Relaxed) {
+            TRANSPORT_QUIC => "quic",
+            TRANSPORT_WS => "ws",
+            _ => "disconnected",
+        }
+    }
+
     pub fn connect_epoch(&self) -> u64 {
         self.connect_epoch.load(Ordering::Relaxed)
     }
@@ -486,6 +500,7 @@ impl ZapClient {
         while !self.stopped.load(Ordering::Relaxed) {
             let Some(tok) = (self.token_fn)() else {
                 self.connected.store(false, Ordering::Relaxed);
+                self.transport_kind.store(TRANSPORT_DISCONNECTED, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             };
@@ -518,6 +533,7 @@ impl ZapClient {
 
                     if auth_status != Some(200) {
                         self.connected.store(false, Ordering::Relaxed);
+                        self.transport_kind.store(TRANSPORT_DISCONNECTED, Ordering::Relaxed);
                         self.connect_notify.notify_waiters();
                         sleep_jitter(backoff_ms).await;
                         backoff_ms = (backoff_ms * 2).min(30_000);
@@ -554,6 +570,11 @@ impl ZapClient {
                     }
 
                     backoff_ms = 500;
+                    let kind = match &zap {
+                        ZapTransport::Quic { .. } => TRANSPORT_QUIC,
+                        ZapTransport::Ws(_) => TRANSPORT_WS,
+                    };
+                    self.transport_kind.store(kind, Ordering::Relaxed);
                     self.connected.store(true, Ordering::Relaxed);
                     self.connect_epoch.fetch_add(1, Ordering::SeqCst);
                     self.connect_notify.notify_waiters();
@@ -680,10 +701,12 @@ impl ZapClient {
                         )));
                     }
                     self.connected.store(false, Ordering::Relaxed);
+                    self.transport_kind.store(TRANSPORT_DISCONNECTED, Ordering::Relaxed);
                     self.connect_notify.notify_waiters();
                 }
                 Err(_) => {
                     self.connected.store(false, Ordering::Relaxed);
+                    self.transport_kind.store(TRANSPORT_DISCONNECTED, Ordering::Relaxed);
                     self.connect_notify.notify_waiters();
                 }
             }
@@ -1268,6 +1291,7 @@ mod tests {
             next_promise: AtomicU32::new(1),
             next_sub: AtomicU32::new(1),
             connected: AtomicBool::new(false),
+            transport_kind: AtomicU8::new(TRANSPORT_DISCONNECTED),
             connect_epoch: AtomicU64::new(0),
             connect_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(true),

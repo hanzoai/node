@@ -189,6 +189,28 @@ impl TasksWorker {
                 if let Some(url) = shared_engine_url {
                     env.push(("HANZO_ENGINE_URL".to_string(), url.to_string()));
                 }
+                let req_backend = input
+                    .get("required_backend")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mem_gb = input
+                    .get("memory_gb")
+                    .or_else(|| input.get("min_memory_gb"))
+                    .and_then(Value::as_f64);
+                let mut compute_hint =
+                    crate::compute_meter::default_hint_for_host(&self.hw, req_backend, mem_gb);
+                compute_hint.job_id = wf_id.to_string();
+                compute_hint.worker_id = cfg.worker_id.clone();
+                compute_hint.device_id = (self.device)().unwrap_or_default();
+                compute_hint.benchmark = benchmark.clone();
+                compute_hint.source = "cluster_job".to_string();
+                compute_hint.owner = if by_owner { "owner" } else { "org" }.to_string();
+                if let Some(cpus) = input.get("cpus").and_then(Value::as_f64) {
+                    if cpus > 0.0 {
+                        compute_hint.declared_cpus = cpus;
+                    }
+                }
                 let req = ExecuteResearchReq {
                     id: Some(attempt::receipt_id(wf_id, execution_id, attempt)),
                     hypothesis_id,
@@ -215,6 +237,7 @@ impl TasksWorker {
                     sandbox: job_sandbox(input, is_queue_job, host_authorized, owner_host),
                     owner_host,
                     env,
+                    compute_hint: Some(compute_hint),
                 };
                 let _own = Own::hold(&self.own_research);
                 let run = self
@@ -232,12 +255,68 @@ impl TasksWorker {
                 }
             }
             super::eval::TYPE => {
+                let t0 = std::time::Instant::now();
                 let live = super::eval::Live::new(
                     Arc::clone(self),
                     cfg.cloud_api.clone(),
                     token.to_owned(),
                 );
-                super::eval::run(&live, input, super::eval::ITEM_TIMEOUT).await
+                let mut res = super::eval::run(&live, input, super::eval::ITEM_TIMEOUT).await?;
+                let wall_ms = (t0.elapsed().as_millis() as u64).max(1);
+                let mut prompt_toks = 0u64;
+                let mut comp_toks = 0u64;
+                if let Some(samples) = res.get("samples").and_then(Value::as_array) {
+                    for s in samples {
+                        prompt_toks += s.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        comp_toks += s.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    }
+                }
+                let is_engine = input.pointer("/route/engine").is_some();
+                let backend = if is_engine { None } else { Some("CPU") };
+                let mut hint = crate::compute_meter::default_hint_for_host(&self.hw, backend, None);
+                hint.job_id = wf_id.to_string();
+                hint.worker_id = cfg.worker_id.clone();
+                hint.device_id = (self.device)().unwrap_or_default();
+                hint.benchmark = input.get("eval").and_then(Value::as_str).unwrap_or("eval.run").to_string();
+                hint.source = "eval_job".to_string();
+                hint.status = "complete".to_string();
+                hint.prompt_tokens = prompt_toks;
+                hint.completion_tokens = comp_toks;
+                if wall_ms > 0 && comp_toks > 0 {
+                    hint.effective_tok_s = (comp_toks as f64) / ((wall_ms as f64) / 1000.0);
+                }
+                let sampled = crate::compute_meter::SampledResources {
+                    wall_ms,
+                    cpu_user_ms: wall_ms,
+                    cpu_sys_ms: 0,
+                    peak_ram_bytes: 0,
+                    disk_read_bytes: 0,
+                    disk_write_bytes: 0,
+                };
+                let cost = crate::compute_meter::price_compute(
+                    &self.hw,
+                    &hint,
+                    &sampled,
+                    &crate::hip0310_economics::MarketRateSchedule::default(),
+                );
+                let _ = self.research.compute_store().record(&cost);
+                self.research.ledger.record_with(
+                    "tasks-worker",
+                    "eval.compute",
+                    &hint.job_id,
+                    json!({
+                        "wall_ms": wall_ms,
+                        "prompt_tokens": prompt_toks,
+                        "completion_tokens": comp_toks,
+                        "gpu_vram_gb_hours": cost.gpu_vram_gb_hours,
+                        "estimated_kwh": cost.estimated_kwh,
+                        "total_cost_usd": cost.total_cost_usd,
+                    }),
+                );
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("compute_cost".into(), json!(cost));
+                }
+                Ok(res)
             }
             other => Err(format!("UnsupportedActivity: {other}")),
         }

@@ -523,6 +523,27 @@ async fn node_subsystem_covers_status_upstream_worker_share_policy_and_retired_r
         405
     );
 
+    // /v1/node/compute-cost GET & 405 guard
+    let cc_get = call_sub(
+        node.as_ref(),
+        "GET",
+        "/v1/node/compute-cost?window=24h&limit=5",
+        vec![],
+    )
+    .await;
+    assert_eq!(cc_get.status, 200);
+    let cc_doc: serde_json::Value = serde_json::from_slice(&cc_get.body).unwrap();
+    assert_eq!(
+        cc_doc["schema_version"],
+        crate::compute_meter::COMPUTE_COST_SCHEMA_VERSION
+    );
+    assert_eq!(
+        call_sub(node.as_ref(), "POST", "/v1/node/compute-cost", vec![])
+            .await
+            .status,
+        405
+    );
+
     // Non-canonical /v1/node/research/* and legacy /v1/hanzod/* return 404 directly on Node subsystem
     for retired in [
         "/v1/node/research/harnesses",

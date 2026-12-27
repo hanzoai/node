@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tokio_stream::StreamExt;
@@ -36,7 +36,7 @@ const COMPACT_REV_API: &[u8] = b"compact_rev_key_apiserver";
 const COMPACT_REV_API_STR: &str = "compact_rev_key_apiserver";
 const INVALID_WATCH_ID: i64 = -1;
 const EMULATED_ETCD_VERSION: &str = "3.5.13-kine";
-const DEFAULT_NOTIFY_INTERVAL: Duration = Duration::from_secs(5);
+const DEFAULT_NOTIFY_INTERVAL: Duration = Duration::from_secs(30);
 
 static NEXT_WATCH_ID: AtomicI64 = AtomicI64::new(1);
 
@@ -1057,6 +1057,7 @@ struct WatchSession {
     create_lock: AsyncMutex<()>,
     watches: StdMutex<HashMap<i64, ActiveWatch>>,
     notify_in_flight: AtomicBool,
+    progress_wake: Arc<Notify>,
 }
 
 impl WatchSession {
@@ -1113,6 +1114,9 @@ impl WatchSession {
                     progress_tx,
                 },
             );
+        }
+        if req.progress_notify {
+            self.progress_wake.notify_one();
         }
 
         let mut key = if req.key == COMPACT_REV_KEY {
@@ -1287,24 +1291,27 @@ impl WatchSession {
         if self.notify_in_flight.load(Ordering::Acquire) {
             return;
         }
-        let Ok(rev) = self.backend.current_revision().await else {
-            return;
-        };
-        let targets: Vec<(mpsc::Sender<i64>, i64)> = {
+        let candidates: Vec<(mpsc::Sender<i64>, i64)> = {
             let map = self.watches.lock().unwrap();
             let mut out = Vec::new();
             for (&id, w) in map.iter() {
                 if let Some(ptx) = &w.progress_tx {
                     let max_r = self.sender.max_revision(id);
                     if max_r > 0 {
-                        let notify_rev = if rev > 0 { max_r.min(rev) } else { max_r };
-                        out.push((ptx.clone(), notify_rev));
+                        out.push((ptx.clone(), max_r));
                     }
                 }
             }
             out
         };
-        for (ptx, notify_rev) in targets {
+        if candidates.is_empty() {
+            return;
+        }
+        let Ok(rev) = self.backend.current_revision().await else {
+            return;
+        };
+        for (ptx, max_r) in candidates {
+            let notify_rev = if rev > 0 { max_r.min(rev) } else { max_r };
             let _ = ptx.try_send(notify_rev);
         }
     }
@@ -1334,18 +1341,29 @@ impl WatchService for KineAdapter {
             create_lock: AsyncMutex::new(()),
             watches: StdMutex::new(HashMap::new()),
             notify_in_flight: AtomicBool::new(false),
+            progress_wake: Arc::new(Notify::new()),
         });
 
         let notify_interval = self.notify_interval;
         let sess_timer = Arc::clone(&session);
         let (done_tx, mut done_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(notify_interval);
-            tick.tick().await;
             loop {
+                let has_progress = sess_timer
+                    .watches
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|w| w.progress_tx.is_some());
+                if !has_progress {
+                    tokio::select! {
+                        _ = &mut done_rx => return,
+                        _ = sess_timer.progress_wake.notified() => continue,
+                    }
+                }
                 tokio::select! {
                     _ = &mut done_rx => return,
-                    _ = tick.tick() => {
+                    _ = tokio::time::sleep(notify_interval) => {
                         sess_timer.progress_if_synced().await;
                     }
                 }

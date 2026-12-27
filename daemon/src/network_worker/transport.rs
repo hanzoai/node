@@ -41,29 +41,28 @@ impl NetworkWorker {
         let Some(_tok) = self.active_token() else {
             return Err("network_worker: no active IAM token".to_string());
         };
-        let kp = self.ensure_keypair()?;
-        let profile = self.hardware_profile(&policy);
-        let (device_id, _, _) = self.resolve_device_identity(&policy, &kp);
-        let (busy_reason, gpu_util) = self.busy_status(&policy).await;
-        let is_idle = busy_reason.is_none();
-        let attach_payload = encode_net_attach_bin(
-            &device_id,
-            COMMUNITY_SHARE_SCOPE,
-            &kp.public_key_b64(),
-            profile.backend.as_str(),
-            profile.memory_gb,
-            HANZO_L1_MAINNET_CHAIN_ID,
-            true,
-            true,
-            is_idle,
-            now_unix_nanos(),
-        );
-
         let shared = self.shared_zap.lock().unwrap().clone();
         if let Some(zap_client) = shared {
             let Some(epoch) = zap_client.wait_connected().await else {
                 return Ok(());
             };
+            let kp = self.ensure_keypair()?;
+            let profile = self.hardware_profile(&policy);
+            let (device_id, _, _) = self.resolve_device_identity(&policy, &kp);
+            let (busy_reason, gpu_util) = self.busy_status(&policy).await;
+            let is_idle = busy_reason.is_none();
+            let attach_payload = encode_net_attach_bin(
+                &device_id,
+                COMMUNITY_SHARE_SCOPE,
+                &kp.public_key_b64(),
+                profile.backend.as_str(),
+                profile.memory_gb,
+                HANZO_L1_MAINNET_CHAIN_ID,
+                true,
+                true,
+                is_idle,
+                now_unix_nanos(),
+            );
             let (status, body) = zap_client
                 .call_ack(METHOD_NET_ATTACH, &attach_payload, Duration::from_secs(10))
                 .await

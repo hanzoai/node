@@ -20,6 +20,7 @@ pub(super) struct BoundedProcessOutput {
     pub(super) stderr: Vec<u8>,
     pub(super) stdout_truncated: bool,
     pub(super) stderr_truncated: bool,
+    pub(super) sampled: crate::compute_meter::SampledResources,
 }
 
 #[derive(Debug)]
@@ -77,6 +78,8 @@ pub(super) async fn run_process_bounded(
         }
     };
     let pid = child.id();
+    let t0 = std::time::Instant::now();
+    let sampler = crate::compute_meter::ProcessGroupSampler::start(pid);
     let mut guard = GroupGuard { pid, armed: true };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -97,6 +100,7 @@ pub(super) async fn run_process_bounded(
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
             guard.armed = false;
+            sampler.sample_now();
             #[cfg(unix)]
             if let Some(pgid) = pid {
                 if proc::process_group_alive(pgid) {
@@ -108,6 +112,8 @@ pub(super) async fn run_process_bounded(
                     .await;
                 }
             }
+            let wall_ms = (t0.elapsed().as_millis() as u64).max(1);
+            let sampled = sampler.finish(wall_ms).await;
             let (so, so_trunc) = so_task.await.unwrap_or_else(|_| (Vec::new(), false));
             let (se, se_trunc) = se_task.await.unwrap_or_else(|_| (Vec::new(), false));
             Ok(BoundedProcessOutput {
@@ -117,17 +123,22 @@ pub(super) async fn run_process_bounded(
                 stderr: se,
                 stdout_truncated: so_trunc,
                 stderr_truncated: se_trunc,
+                sampled,
             })
         }
         Ok(Err(e)) => {
             guard.armed = false;
+            drop(sampler);
             so_task.abort();
             se_task.abort();
             Err(ProcessRunError::Spawn(e))
         }
         Err(_) => {
             guard.armed = false;
+            sampler.sample_now();
             proc::terminate_process_group(&mut child, pid, proc::PGID_TERM_GRACE).await;
+            let wall_ms = (t0.elapsed().as_millis() as u64).max(1);
+            let _ = sampler.finish(wall_ms).await;
             so_task.abort();
             se_task.abort();
             Err(ProcessRunError::Timeout)
@@ -178,7 +189,7 @@ pub(super) async fn run_command_bounded(
     vm_bin: Option<&Path>,
     max_secs: u64,
     extra_env: &[(String, String)],
-) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
+) -> Result<(i32, Vec<u8>, Vec<u8>, String, crate::compute_meter::SampledResources), String> {
     if let Some(vm) = vm_bin {
         let mut vm_cmd = proc::bg_tokio_cmd(vm);
         // hanzo-vm boots disposable guests with run, not exec. Keep the
@@ -196,6 +207,7 @@ pub(super) async fn run_command_bounded(
                     out.stdout,
                     out.stderr,
                     "hanzo-vm".to_string(),
+                    out.sampled,
                 ));
             }
             Err(ProcessRunError::Timeout) => {
@@ -254,6 +266,8 @@ pub(super) async fn run_command_bounded(
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
     let pid = child.id();
+    let t0 = std::time::Instant::now();
+    let sampler = crate::compute_meter::ProcessGroupSampler::start(pid);
     let mut guard = GroupGuard { pid, armed: true };
     let so_task = tokio::spawn(read_capped(child.stdout.take()));
     let se_task = tokio::spawn(read_capped(child.stderr.take()));
@@ -264,6 +278,7 @@ pub(super) async fn run_command_bounded(
     match wait_res {
         Ok(Ok(status)) => {
             guard.armed = false;
+            sampler.sample_now();
             // The shell exited; cleanly tear down any stray background processes left
             // in its process group before collecting pipes so they cannot linger or hold
             // stdout/stderr open past completion.
@@ -278,6 +293,8 @@ pub(super) async fn run_command_bounded(
                     .await;
                 }
             }
+            let wall_ms = (t0.elapsed().as_millis() as u64).max(1);
+            let sampled = sampler.finish(wall_ms).await;
             let pipes = tokio::time::timeout_at(deadline, async {
                 let so = so_task.await.unwrap_or_default();
                 let se = se_task.await.unwrap_or_default();
@@ -285,7 +302,13 @@ pub(super) async fn run_command_bounded(
             })
             .await;
             match pipes {
-                Ok((so, se)) => Ok((status.code().unwrap_or(1), so, se, "workspace".to_string())),
+                Ok((so, se)) => Ok((
+                    status.code().unwrap_or(1),
+                    so,
+                    se,
+                    "workspace".to_string(),
+                    sampled,
+                )),
                 Err(_) => {
                     so_abort.abort();
                     se_abort.abort();
@@ -297,6 +320,7 @@ pub(super) async fn run_command_bounded(
         }
         Ok(Err(e)) => {
             guard.armed = false;
+            drop(sampler);
             proc::terminate_process_group(&mut child, pid, proc::PGID_TERM_GRACE).await;
             so_abort.abort();
             se_abort.abort();
@@ -304,7 +328,10 @@ pub(super) async fn run_command_bounded(
         }
         Err(_) => {
             guard.armed = false;
+            sampler.sample_now();
             proc::terminate_process_group(&mut child, pid, proc::PGID_TERM_GRACE).await;
+            let wall_ms = (t0.elapsed().as_millis() as u64).max(1);
+            let _ = sampler.finish(wall_ms).await;
             so_abort.abort();
             se_abort.abort();
             Err(format!(

@@ -90,7 +90,7 @@ pub const SETTLEMENT_SIG_DOMAIN: &str = "hanzo-network-settlement/1";
 pub const HANZO_L1_MAINNET_CHAIN_ID: u64 = 36963;
 pub const LUX_MAINNET_CHAIN_ID: u64 = 96369;
 
-pub const DEFAULT_NETWORK_HEARTBEAT_SECS: u64 = 30;
+pub const DEFAULT_NETWORK_HEARTBEAT_SECS: u64 = 120;
 pub const DEFAULT_NETWORK_MAX_GPU_UTIL_PCT: f64 = 5.0;
 pub const DEFAULT_TIER0_MAX_MODEL_PARAMS_B: f64 = 4.0;
 pub const DEFAULT_TIER0_MAX_LORA_PARAMS_B: f64 = 2.0;
@@ -142,11 +142,16 @@ impl Default for NetworkWorkerConfig {
             .get("safe_memory_cap_gb")
             .and_then(Value::as_u64)
             .map(|v| v as u32);
+        let heartbeat_secs = nw
+            .get("heartbeat_interval_secs")
+            .and_then(Value::as_u64)
+            .map(|s| s.max(30))
+            .unwrap_or(DEFAULT_NETWORK_HEARTBEAT_SECS);
         Self {
             cloud_api,
             policy_path: paths::contribute_policy(),
             key_path: paths::contribute_key(),
-            heartbeat_interval: Duration::from_secs(DEFAULT_NETWORK_HEARTBEAT_SECS),
+            heartbeat_interval: Duration::from_secs(heartbeat_secs),
             max_gpu_util_pct,
             probe_gpu_util: true,
             safe_memory_cap_gb,
@@ -267,6 +272,7 @@ impl NetworkWorker {
     /// with `tasks_worker` and other subsystems.
     pub fn set_shared_zap(&self, client: Arc<crate::zap_client::ZapClient>) {
         *self.shared_zap.lock().unwrap() = Some(client);
+        self.wake();
     }
 
     #[cfg(test)]
@@ -1009,25 +1015,38 @@ impl NetworkWorker {
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            let mut backoff = Duration::from_secs(1);
+            let mut backoff = Duration::from_secs(2);
             while !me.stopped.load(Ordering::Relaxed) {
+                let idle_sleep = me
+                    .cfg
+                    .lock()
+                    .unwrap()
+                    .heartbeat_interval
+                    .max(Duration::from_secs(30));
                 if me.load_active_policy().is_err() {
                     me.metrics.dormant_skips.fetch_add(1, Ordering::Relaxed);
                     tokio::select! {
                         _ = me.wake_notify.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                        _ = tokio::time::sleep(idle_sleep) => {}
+                    }
+                    continue;
+                }
+                if me.shared_zap.lock().unwrap().is_none() || me.active_token().is_none() {
+                    tokio::select! {
+                        _ = me.wake_notify.notified() => {}
+                        _ = tokio::time::sleep(idle_sleep) => {}
                     }
                     continue;
                 }
                 match me.run_zap_session_once().await {
-                    Ok(()) => backoff = Duration::from_secs(1),
+                    Ok(()) => backoff = Duration::from_secs(2),
                     Err(e) => {
                         me.state.lock().unwrap().last_error = Some(e);
                         tokio::select! {
                             _ = me.wake_notify.notified() => {}
                             _ = tokio::time::sleep(backoff) => {}
                         }
-                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                        backoff = (backoff * 2).min(idle_sleep);
                     }
                 }
             }

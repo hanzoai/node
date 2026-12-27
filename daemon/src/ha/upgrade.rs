@@ -1057,6 +1057,11 @@ impl ClusterUpgradeHandle {
         ops: Arc<dyn UpgradeInstallOps>,
     ) -> Self {
         let poll = cfg.poll_interval.max(Duration::from_millis(50));
+        let idle_poll = if poll >= Duration::from_secs(1) {
+            poll.max(Duration::from_secs(60))
+        } else {
+            poll
+        };
         let coordinator = ClusterUpgradeCoordinator::new(cfg, backend, ops);
         let stopped = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(Notify::new());
@@ -1069,10 +1074,14 @@ impl ClusterUpgradeHandle {
                 if stopped_bg.load(Ordering::Acquire) {
                     return;
                 }
-                let _ = coord_bg.tick_once().await;
+                let decision = coord_bg.tick_once().await;
                 if stopped_bg.load(Ordering::Acquire) {
                     return;
                 }
+                let wait = match decision {
+                    UpgradeTurnDecision::NoPlan | UpgradeTurnDecision::AlreadyUpToDate => idle_poll,
+                    _ => poll,
+                };
                 let notified = wake_bg.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
@@ -1081,7 +1090,7 @@ impl ClusterUpgradeHandle {
                 }
                 tokio::select! {
                     _ = notified => {}
-                    _ = tokio::time::sleep(poll) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
             }
         });

@@ -76,10 +76,10 @@ pub const ZAP_MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
 pub const ZAP_WRITE_CHUNK_SIZE: usize = 64 * 1024;
 /// Default per-chunk write-progress timeout before disconnecting a stalled peer.
 pub const ZAP_DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Default per-connection outbound queue byte cap (128 MiB) before slow-consumer eviction.
-pub const ZAP_DEFAULT_MAX_OUTBOUND_BYTES: usize = 128 * 1024 * 1024;
+/// Default per-connection outbound queue byte cap (16 MiB) before slow-consumer eviction.
+pub const ZAP_DEFAULT_MAX_OUTBOUND_BYTES: usize = 16 * 1024 * 1024;
 /// Default per-connection outbound queue frame cap before slow-consumer eviction.
-pub const ZAP_DEFAULT_MAX_OUTBOUND_FRAMES: usize = 16_384;
+pub const ZAP_DEFAULT_MAX_OUTBOUND_FRAMES: usize = 2_048;
 
 /// Default Hanzo Network chain ID (`hanzo.network`).
 pub const HANZO_NETWORK_CHAIN_ID: u32 = 36963;
@@ -1696,7 +1696,7 @@ impl Default for QuasarZapServerConfig {
             tls: QuasarZapTlsConfig::default(),
             cluster_seed: None,
             signers: Vec::new(),
-            session_reaper_interval: Duration::from_millis(250),
+            session_reaper_interval: Duration::from_secs(1),
             max_connections: 1024,
             write_timeout: ZAP_DEFAULT_WRITE_TIMEOUT,
             max_outbound_bytes: ZAP_DEFAULT_MAX_OUTBOUND_BYTES,
@@ -1853,6 +1853,10 @@ impl QuasarZapServer {
                 }
                 if reaper_shutdown.load(Ordering::Acquire) {
                     return;
+                }
+                let st = reaper_adapter.backend_status();
+                if st.members.len() > 1 && !st.writer_id.is_empty() && st.writer_id != st.node_id {
+                    continue;
                 }
                 if let Ok(reaped) = reaper_adapter.reap_expired_sessions_with_paths().await {
                     for (_sid, deleted_paths) in reaped {

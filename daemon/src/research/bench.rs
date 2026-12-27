@@ -227,10 +227,35 @@ impl Research {
             Err(_) => (None, None),
         };
 
-        self.ledger.record(
+        let hw = crate::compute_meter::host_hardware();
+        let mut bench_hint = crate::compute_meter::default_hint_for_host(hw, Some("CPU"), None);
+        bench_hint.job_id = format!("bench_{}_{}", now_secs(), duration_ms);
+        bench_hint.worker_id = hw.hostname.clone();
+        bench_hint.benchmark = format!("{harness}:{model}");
+        bench_hint.source = "research_bench".to_string();
+        bench_hint.status = if output.success { "complete" } else { "faulted" }.to_string();
+        bench_hint.owner = who.to_string();
+        let mut sampled = output.sampled.clone();
+        sampled.wall_ms = duration_ms.max(1);
+        let compute_cost = crate::compute_meter::price_compute(
+            hw,
+            &bench_hint,
+            &sampled,
+            &crate::hip0310_economics::MarketRateSchedule::default(),
+        );
+        let _ = self.compute_store().record(&compute_cost);
+        self.ledger.record_with(
             who,
             "research.bench.finish",
             &format!("harness={harness} backend={gen_backend} exit={exit_code}"),
+            json!({
+                "duration_ms": duration_ms,
+                "cpu_core_hours": compute_cost.cpu_core_hours,
+                "gpu_vram_gb_hours": compute_cost.gpu_vram_gb_hours,
+                "estimated_kwh": compute_cost.estimated_kwh,
+                "electricity_usd": compute_cost.electricity_usd,
+                "total_cost_usd": compute_cost.total_cost_usd,
+            }),
         );
 
         Response::json(
@@ -247,6 +272,7 @@ impl Research {
                 "pool": pool,
                 "exit_code": exit_code,
                 "duration_ms": duration_ms,
+                "compute_cost": compute_cost,
                 "report_sha256": report_sha256,
                 "report": report,
                 "stdout": stdout_text,

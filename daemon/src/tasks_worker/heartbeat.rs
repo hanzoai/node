@@ -8,7 +8,7 @@ use super::{rfc3339_now, TasksWorker, ENGINE_API, FLEET_NS, JOBS_NS, LEGACY_JOBS
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 impl TasksWorker {
     pub async fn register_and_heartbeat(self: &Arc<Self>, token: &str) -> Result<(), String> {
@@ -84,6 +84,7 @@ impl TasksWorker {
 
         match res {
             Ok(ts) => {
+                *self.last_fleet_http_hb.lock().unwrap() = Some(Instant::now());
                 self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
                 let mut st = self.state.lock().unwrap();
                 st.linked = true;
@@ -108,6 +109,47 @@ impl TasksWorker {
             st.busy_reason = busy_reason.clone();
             st.gpu_util_pct = gpu_util;
         }
+
+        // Prefer binary ZAP (`METHOD_WF_READY`) over the shared multiplexed `ZapClient`.
+        // When ZAP is connected, skip redundant idle HTTP/JSON `http_json_post` heartbeats
+        // unless the sparse fleet lease keepalive (`FLEET_HTTP_KEEPALIVE_SECS`, 90s) is due.
+        let shared = self.shared_zap.lock().unwrap().clone();
+        let zap_connected = shared.as_ref().is_some_and(|c| c.is_connected());
+        let mut zap_ready_sent = false;
+        if let Some(ref zap_client) = shared {
+            if zap_client.is_connected() {
+                let ready_body =
+                    crate::zap_ws::encode_wf_ready_bin(&self.claim_queues(), !is_busy);
+                if matches!(
+                    zap_client
+                        .call_ack(
+                            crate::zap_ws::METHOD_WF_READY,
+                            &ready_body,
+                            Duration::from_secs(5),
+                        )
+                        .await,
+                    Ok((st, _)) if (200..300).contains(&st)
+                ) {
+                    zap_ready_sent = true;
+                }
+            }
+        }
+
+        let http_keepalive_due = self
+            .last_fleet_http_hb
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(super::FLEET_HTTP_KEEPALIVE_SECS));
+
+        if zap_connected && zap_ready_sent && !http_keepalive_due {
+            let ts = rfc3339_now();
+            self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
+            let mut st = self.state.lock().unwrap();
+            st.linked = true;
+            st.last_heartbeat = Some(ts);
+            return Ok(());
+        }
+
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
         let tok = token.to_string();
@@ -143,22 +185,7 @@ impl TasksWorker {
 
         match res {
             Ok(ts) => {
-                // Keep Cloud's binary ZAP wake hub synced with live idle status
-                // over the shared multiplexed ZapClient (zero extra connection).
-                let shared = self.shared_zap.lock().unwrap().clone();
-                if let Some(zap_client) = shared {
-                    if zap_client.is_connected() {
-                        let ready_body =
-                            crate::zap_ws::encode_wf_ready_bin(&self.claim_queues(), !is_busy);
-                        let _ = zap_client
-                            .call_ack(
-                                crate::zap_ws::METHOD_WF_READY,
-                                &ready_body,
-                                Duration::from_secs(5),
-                            )
-                            .await;
-                    }
-                }
+                *self.last_fleet_http_hb.lock().unwrap() = Some(Instant::now());
                 self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
                 let mut st = self.state.lock().unwrap();
                 st.linked = true;

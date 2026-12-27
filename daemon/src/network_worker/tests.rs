@@ -1116,3 +1116,8 @@ async fn network_worker_routes_register_heartbeat_and_submit_over_shared_zap_cli
     shared_zap.stop();
     server.await.unwrap();
 }
+
+#[test]
+fn default_network_heartbeat_interval_is_lean_120s() {
+    assert_eq!(DEFAULT_NETWORK_HEARTBEAT_SECS, 120);
+}

@@ -40,10 +40,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 
 const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
 const DEFAULT_SYNC_INTERVAL_SECS: u64 = 300;
-const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 30;
+const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 120;
 const MIN_SYNC_INTERVAL_SECS: u64 = 15;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap per binary
 /// How long a heartbeat waits for the engine's model list before reporting the
@@ -402,10 +403,12 @@ pub struct SyncCore {
     engine: Arc<Engine>,
     ledger: Arc<Ledger>,
     ha: Mutex<Option<Arc<crate::ha::Ha>>>,
+    hw: HardwareInventory,
     /// The settings document the link is kept in (`hanzod.json`).
     settings: PathBuf,
     /// The device key this host links and signs with.
     key: Option<PathBuf>,
+    wake: Notify,
     stopped: AtomicBool,
 }
 
@@ -466,14 +469,17 @@ impl SyncCore {
             engine,
             ledger,
             ha: Mutex::new(None),
+            hw: detect_hardware(),
             settings,
             key,
+            wake: Notify::new(),
             stopped: AtomicBool::new(false),
         })
     }
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        self.wake.notify_waiters();
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -551,6 +557,7 @@ impl SyncCore {
         let cloned = cfg.clone();
         drop(cfg);
         cloned.save()?;
+        self.wake.notify_waiters();
         Ok(cloned)
     }
 
@@ -746,66 +753,79 @@ impl SyncCore {
     /// the beat is skipped and the reason recorded.
     fn beat_with(&self, token: Option<String>, providers: &[Value]) -> Result<Value, String> {
         let cfg = self.config();
-        let card = self.mesh.self_card();
-        let mesh_peers = self.mesh.placement_plan().healthy_nodes.saturating_sub(1);
-        let hw = detect_hardware();
+        let hw = self.hw.clone();
         let api = cfg.cloud_api.trim_end_matches('/').to_string();
         let version = env!("CARGO_PKG_VERSION");
-        let payload = build_compute_heartbeat_payload(&cfg, &card, &hw, mesh_peers);
 
         let post = |u: &str, b: &Value, t: Option<&str>| post_heartbeat(u, b, t);
         let prev = self.state.lock().unwrap().compute.linked();
         let gone = std::cell::Cell::new(false);
-        let outcome: Result<(u16, Value, Linked), (Option<u16>, String)> = (|| {
-            let token = token.as_deref().ok_or((
-                None,
-                "no device credential: the token command yielded none, or none is configured; beat skipped".to_string(),
-            ))?;
-            let path = self
-                .key
-                .as_deref()
-                .ok_or((None, "no config directory for the machine key".to_string()))?;
-            let kp = crate::machine::load_or_create_keypair(path).map_err(|e| (None, e))?;
-            let key = crate::machine::fingerprint(&kp);
-            let beat = |id: &str| {
-                let gpus = crate::machine::gpu_descriptors(&hw, Some(id));
-                crate::machine::beat(
+        let (mesh_peers, payload, outcome): (
+            usize,
+            Value,
+            Result<(u16, Value, Linked), (Option<u16>, String)>,
+        ) = if let Some(token) = token.as_deref() {
+            let card = self.mesh.self_card();
+            let mesh_peers = self.mesh.placement_plan().healthy_nodes.saturating_sub(1);
+            let payload = build_compute_heartbeat_payload(&cfg, &card, &hw, mesh_peers);
+            let res = (|| {
+                let path = self
+                    .key
+                    .as_deref()
+                    .ok_or((None, "no config directory for the machine key".to_string()))?;
+                let kp = crate::machine::load_or_create_keypair(path).map_err(|e| (None, e))?;
+                let key = crate::machine::fingerprint(&kp);
+                let beat = |id: &str| {
+                    let gpus = crate::machine::gpu_descriptors(&hw, Some(id));
+                    crate::machine::beat(
+                        &api,
+                        Some(token),
+                        &kp,
+                        id,
+                        version,
+                        &crate::machine::zap(Some(token), id),
+                        providers,
+                        &gpus,
+                        0,
+                        &post,
+                    )
+                    .map_err(|e| (None, e))
+                };
+                // An id is good only with the key that linked it: a replaced key links again.
+                if let Some(held) = prev.as_ref().filter(|l| l.key == key) {
+                    let (code, body) = beat(&held.id)?;
+                    if code != 404 {
+                        return Ok((code, body, held.clone()));
+                    }
+                    // The row is gone: deleted, or the bearer now names another owner or
+                    // org. Link and beat again now, not a cycle later.
+                    gone.set(true);
+                }
+                let link_gpus = crate::machine::gpu_descriptors(&hw, None);
+                let id = crate::machine::link(
                     &api,
                     Some(token),
                     &kp,
-                    id,
+                    &crate::machine::host_name(),
                     version,
-                    &crate::machine::zap(Some(token), id),
-                    providers,
-                    &gpus,
-                    0,
+                    &link_gpus,
                     &post,
-                )
-                .map_err(|e| (None, e))
-            };
-            // An id is good only with the key that linked it: a replaced key links again.
-            if let Some(held) = prev.as_ref().filter(|l| l.key == key) {
-                let (code, body) = beat(&held.id)?;
-                if code != 404 {
-                    return Ok((code, body, held.clone()));
-                }
-                // The row is gone: deleted, or the bearer now names another owner or
-                // org. Link and beat again now, not a cycle later.
-                gone.set(true);
-            }
-            let link_gpus = crate::machine::gpu_descriptors(&hw, None);
-            let id = crate::machine::link(
-                &api,
-                Some(token),
-                &kp,
-                &crate::machine::host_name(),
-                version,
-                &link_gpus,
-                &post,
-            )?;
-            let (code, body) = beat(&id)?;
-            Ok((code, body, Linked { id, key }))
-        })();
+                )?;
+                let (code, body) = beat(&id)?;
+                Ok((code, body, Linked { id, key }))
+            })();
+            (mesh_peers, payload, res)
+        } else {
+            (
+                0,
+                Value::Null,
+                Err((
+                    None,
+                    "no device credential: the token command yielded none, or none is configured; beat skipped"
+                        .to_string(),
+                )),
+            )
+        };
 
         // A link made under another key than the one on disk, or whose row a beat
         // found gone, is not this host's, whatever was answered after. 404 (the row
@@ -901,65 +921,115 @@ impl SyncCore {
         // Release auto-sync loop.
         let core_sync = self.clone();
         tokio::spawn(async move {
-            // Brief startup settle so mesh/identity initialize first.
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            // Brief startup settle so mesh/identity initialize first (interruptible on stop/wake).
+            {
+                let woken = core_sync.wake.notified();
+                tokio::pin!(woken);
+                if !core_sync.is_stopped() {
+                    tokio::select! {
+                        _ = &mut woken => {}
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    }
+                }
+            }
             while !core_sync.is_stopped() {
                 let cfg = core_sync.config();
-                if cfg.enabled {
-                    let c = core_sync.clone();
-                    let auto_apply = cfg.auto_apply;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if auto_apply {
-                            let _ = c.apply_now("hanzod/auto-sync", true);
-                        } else {
-                            let _ = c.check_now();
-                        }
-                    })
-                    .await;
+                if !cfg.enabled {
+                    let woken = core_sync.wake.notified();
+                    tokio::pin!(woken);
+                    if core_sync.is_stopped() || core_sync.config().enabled {
+                        continue;
+                    }
+                    woken.await;
+                    continue;
                 }
+                let c = core_sync.clone();
+                let auto_apply = cfg.auto_apply;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if auto_apply {
+                        let _ = c.apply_now("hanzod/auto-sync", true);
+                    } else {
+                        let _ = c.check_now();
+                    }
+                })
+                .await;
                 let sleep_secs = core_sync.config().interval_secs.max(MIN_SYNC_INTERVAL_SECS);
-                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+                let woken = core_sync.wake.notified();
+                tokio::pin!(woken);
+                if core_sync.is_stopped() {
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut woken => {}
+                    _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+                }
             }
         });
 
         // Compute-provider / mainnet-mining heartbeat loop.
         let core_hb = self.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            {
+                let woken = core_hb.wake.notified();
+                tokio::pin!(woken);
+                if !core_hb.is_stopped() {
+                    tokio::select! {
+                        _ = &mut woken => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                }
+            }
             let mut unsupported_logged = false;
+            let mut consecutive_failures: u32 = 0;
             while !core_hb.is_stopped() {
                 let cfg = core_hb.config();
-                let base_secs = cfg.heartbeat_interval_secs.max(10);
-                let mut sleep_secs = base_secs;
-                if cfg.compute_mining {
-                    let beaten = core_hb.heartbeat().await.is_ok();
-                    if core_hb.revoked() {
-                        eprintln!("hanzod sync: {}", revoked_error());
-                        break;
+                if !cfg.compute_mining {
+                    consecutive_failures = 0;
+                    let woken = core_hb.wake.notified();
+                    tokio::pin!(woken);
+                    if core_hb.is_stopped() || core_hb.config().compute_mining {
+                        continue;
                     }
-                    // Only a cloud whose link route is missing backs off; a beat's
-                    // 404 was linked and beaten again inside the heartbeat.
-                    let refused = core_hb.link_refused();
-                    if refused.is_some_and(is_unsupported_heartbeat_status) {
-                        if !unsupported_logged {
-                            unsupported_logged = true;
-                            eprintln!(
-                                "hanzod sync: {}/v1/devices link returned HTTP {} (unsupported); backing off to {}s",
-                                cfg.cloud_api.trim_end_matches('/'),
-                                refused.unwrap_or_default(),
-                                UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
-                            );
-                        }
-                    } else if beaten {
-                        unsupported_logged = false;
-                    }
-                    sleep_secs = next_heartbeat_sleep_secs(base_secs, refused);
+                    woken.await;
+                    continue;
                 }
-                let mut remaining = sleep_secs;
-                while remaining > 0 && !core_hb.is_stopped() {
-                    let chunk = remaining.min(5);
-                    tokio::time::sleep(Duration::from_secs(chunk)).await;
-                    remaining -= chunk;
+                let base_secs = cfg.heartbeat_interval_secs.max(10);
+                let beaten = core_hb.heartbeat().await.is_ok();
+                if core_hb.revoked() {
+                    eprintln!("hanzod sync: {}", revoked_error());
+                    break;
+                }
+                // Only a cloud whose link route is missing backs off; a beat's
+                // 404 was linked and beaten again inside the heartbeat.
+                let refused = core_hb.link_refused();
+                let sleep_secs = if refused.is_some_and(is_unsupported_heartbeat_status) {
+                    consecutive_failures = 0;
+                    if !unsupported_logged {
+                        unsupported_logged = true;
+                        eprintln!(
+                            "hanzod sync: {}/v1/devices link returned HTTP {} (unsupported); backing off to {}s",
+                            cfg.cloud_api.trim_end_matches('/'),
+                            refused.unwrap_or_default(),
+                            UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
+                        );
+                    }
+                    next_heartbeat_sleep_secs(base_secs, refused)
+                } else if beaten {
+                    unsupported_logged = false;
+                    consecutive_failures = 0;
+                    next_heartbeat_sleep_secs(base_secs, refused)
+                } else {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    next_heartbeat_failure_sleep_secs(base_secs, refused, consecutive_failures)
+                };
+                let woken = core_hb.wake.notified();
+                tokio::pin!(woken);
+                if core_hb.is_stopped() {
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut woken => {}
+                    _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
                 }
             }
         });
@@ -1485,6 +1555,21 @@ fn next_heartbeat_sleep_secs(base_interval_secs: u64, link_refused: Option<u16>)
     } else {
         base
     }
+}
+
+/// Exponential backoff on transient heartbeat failures / missing bearer token so
+/// idle or offline nodes do not hammer `/v1/devices`.
+fn next_heartbeat_failure_sleep_secs(
+    base_interval_secs: u64,
+    link_refused: Option<u16>,
+    consecutive_failures: u32,
+) -> u64 {
+    let base = next_heartbeat_sleep_secs(base_interval_secs, link_refused);
+    if link_refused.is_some_and(is_unsupported_heartbeat_status) || consecutive_failures <= 1 {
+        return base;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    (base.saturating_mul(1u64 << shift)).min(UNSUPPORTED_HEARTBEAT_BACKOFF_SECS)
 }
 
 fn post_heartbeat(
@@ -2016,6 +2101,21 @@ mod tests {
         assert_eq!(next_heartbeat_sleep_secs(30, Some(200)), 30);
         assert_eq!(next_heartbeat_sleep_secs(30, Some(503)), 30);
         assert_eq!(next_heartbeat_sleep_secs(30, None), 30);
+    }
+
+    #[test]
+    fn compute_heartbeat_uses_120s_default_and_backs_off_on_transient_failures() {
+        assert_eq!(DEFAULT_HEARTBEAT_INTERVAL_SECS, 120);
+        assert_eq!(next_heartbeat_failure_sleep_secs(120, None, 1), 120);
+        assert_eq!(next_heartbeat_failure_sleep_secs(120, None, 2), 240);
+        assert_eq!(next_heartbeat_failure_sleep_secs(120, None, 3), 480);
+        assert_eq!(next_heartbeat_failure_sleep_secs(120, None, 4), 960);
+        assert_eq!(next_heartbeat_failure_sleep_secs(120, None, 5), 1920);
+        assert_eq!(next_heartbeat_failure_sleep_secs(120, None, 10), 1920);
+        assert_eq!(
+            next_heartbeat_failure_sleep_secs(120, Some(404), 2),
+            UNSUPPORTED_HEARTBEAT_BACKOFF_SECS
+        );
     }
 
     #[cfg(unix)]

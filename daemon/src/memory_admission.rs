@@ -217,7 +217,7 @@ impl AdmissionPolicy {
             .ok()
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0)
-            .unwrap_or(0.85);
+            .unwrap_or(0.92);
 
         let frac_budget = (phys.total_bytes as f64 * fraction) as usize;
         let host_budget_bytes =

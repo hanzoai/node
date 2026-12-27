@@ -339,6 +339,19 @@ impl Subsystem for Hanzod {
             if req.path() == "/v1/node/capacity" {
                 return Ok(Reply::Whole(self.capacity(who, &req)));
             }
+            if req.path() == "/v1/node/compute-cost" {
+                if req.method != "GET" {
+                    return Ok(Reply::Whole(Response::error(405, "GET /v1/node/compute-cost")));
+                }
+                let window = crate::compute_meter::query_param(&req.target, "window").unwrap_or("all");
+                let limit = crate::compute_meter::query_param(&req.target, "limit")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(25);
+                return match self.research.compute_cost_summary(window, limit) {
+                    Ok(v) => Ok(Reply::Whole(Response::json(200, &v))),
+                    Err(e) => Ok(Reply::Whole(Response::error(500, &e.to_string()))),
+                };
+            }
             if req.path() == "/v1/node/upstream" {
                 return Ok(Reply::Whole(self.register(who, &req)));
             }

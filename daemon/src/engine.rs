@@ -3093,6 +3093,7 @@ impl Engine {
                 .collect(),
             ..req
         };
+        let infer_t0 = Instant::now();
         let fetched = fetch_with_auth(
             ([127, 0, 0, 1], port).into(),
             &upstream_req,
@@ -3103,7 +3104,32 @@ impl Engine {
             self.forget_identity();
         }
         let mut resp = fetched?;
-        self.record_usage_from_response(&resp);
+        let infer_ms = (infer_t0.elapsed().as_millis() as u64).max(1);
+        if let Some((prompt_toks, comp_toks, cached_toks)) = self.record_usage_from_response(&resp) {
+            if prompt_toks > 0 || comp_toks > 0 {
+                let who_c = who.to_string();
+                let model_c = model_hint
+                    .clone()
+                    .or_else(|| self.active_model_id())
+                    .unwrap_or_else(|| "local-model".to_string());
+                let vram_gb = crate::memory_admission::snapshot()
+                    .ok()
+                    .map(|s| (s.reserved_total_bytes as f64) / ((1u64 << 30) as f64))
+                    .unwrap_or(0.0);
+                tokio::task::spawn_blocking(move || {
+                    let _ = crate::compute_meter::record_local_inference(
+                        crate::compute_meter::shared_store(),
+                        &who_c,
+                        &model_c,
+                        infer_ms,
+                        prompt_toks,
+                        comp_toks,
+                        cached_toks,
+                        vram_gb,
+                    );
+                });
+            }
+        }
         if attests && resp.status < 400 {
             let outcome = self
                 .attest_generation(who, model_hint.as_deref(), port, upstream_auth.as_deref(), &plan, &resp.body)
@@ -3167,11 +3193,14 @@ impl Engine {
         self.dispatch_with_standing(&who, Standing::Socket, req).await
     }
 
-    fn record_usage_from_response(&self, resp: &Response) {
+    fn record_usage_from_response(&self, resp: &Response) -> Option<(u64, u64, u64)> {
         if resp.status >= 400 {
-            return;
+            return None;
         }
         self.metrics.requests.fetch_add(1, Ordering::Relaxed);
+        let mut prompt = 0u64;
+        let mut completion = 0u64;
+        let mut cached = 0u64;
         if let Ok(v) = serde_json::from_slice::<Value>(&resp.body) {
             if let Some(u) = v.get("usage") {
                 if let Some(p) = u
@@ -3179,6 +3208,7 @@ impl Engine {
                     .or_else(|| u.get("input_tokens"))
                     .and_then(|x| x.as_u64())
                 {
+                    prompt = p;
                     self.metrics.prompt_tokens.fetch_add(p, Ordering::Relaxed);
                 }
                 if let Some(c) = u
@@ -3186,6 +3216,7 @@ impl Engine {
                     .or_else(|| u.get("output_tokens"))
                     .and_then(|x| x.as_u64())
                 {
+                    completion = c;
                     self.metrics
                         .completion_tokens
                         .fetch_add(c, Ordering::Relaxed);
@@ -3195,6 +3226,7 @@ impl Engine {
                     .or_else(|| u.get("cache_read_input_tokens"))
                     .and_then(|x| x.as_u64())
                 {
+                    cached = k;
                     self.metrics.cached_tokens.fetch_add(k, Ordering::Relaxed);
                 }
             }
@@ -3208,6 +3240,7 @@ impl Engine {
                 self.metrics.avg_tps_milli.store(milli, Ordering::Relaxed);
             }
         }
+        Some((prompt, completion, cached))
     }
 
     /// Lock-free / zero-HTTP binary telemetry summary for local ZAP push frames:

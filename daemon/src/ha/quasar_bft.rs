@@ -683,31 +683,34 @@ impl QuasarBftEngine {
         std::fs::create_dir_all(&state_dir)
             .map_err(|e| BackendError::Internal(format!("quasar-bft mkdir: {e}")))?;
 
+        let bft_ks_opts = || KeyspaceCreateOptions::default().max_memtable_size(1024 * 1024);
         let db = Database::builder(&state_dir)
-            .cache_size(4 * 1024 * 1024)
-            .max_write_buffer_size(Some(8 * 1024 * 1024))
+            .cache_size(2 * 1024 * 1024)
+            .max_write_buffer_size(Some(2 * 1024 * 1024))
             .max_journaling_size(64 * 1024 * 1024)
+            .worker_threads(1)
+            .max_cached_files(Some(32))
             .open()
             .map_err(zapdb_io)
             .map_err(|e| BackendError::Internal(format!("quasar-bft open zapdb: {e}")))?;
         let votes = db
-            .keyspace(KS_VOTES, KeyspaceCreateOptions::default)
+            .keyspace(KS_VOTES, bft_ks_opts)
             .map_err(zapdb_io)
             .map_err(|e| BackendError::Internal(format!("quasar-bft ks votes: {e}")))?;
         let height_locks_ks = db
-            .keyspace(KS_HEIGHT_LOCKS, KeyspaceCreateOptions::default)
+            .keyspace(KS_HEIGHT_LOCKS, bft_ks_opts)
             .map_err(zapdb_io)
             .map_err(|e| BackendError::Internal(format!("quasar-bft ks height_locks: {e}")))?;
         let certs = db
-            .keyspace(KS_CERTS, KeyspaceCreateOptions::default)
+            .keyspace(KS_CERTS, bft_ks_opts)
             .map_err(zapdb_io)
             .map_err(|e| BackendError::Internal(format!("quasar-bft ks certs: {e}")))?;
         let bundles = db
-            .keyspace(KS_BUNDLES, KeyspaceCreateOptions::default)
+            .keyspace(KS_BUNDLES, bft_ks_opts)
             .map_err(zapdb_io)
             .map_err(|e| BackendError::Internal(format!("quasar-bft ks bundles: {e}")))?;
         let meta = db
-            .keyspace(KS_META, KeyspaceCreateOptions::default)
+            .keyspace(KS_META, bft_ks_opts)
             .map_err(zapdb_io)
             .map_err(|e| BackendError::Internal(format!("quasar-bft ks meta: {e}")))?;
 

@@ -526,12 +526,14 @@ impl UniverseReconciler {
         self.ledger.record(who, "reconcile.configure", &summary);
         let who_owned = who.to_string();
         let summary_owned = summary.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = commit_chain_op(
-                &chain_url, "hanzo", &who_owned, "universe.configure",
-                "/v1/reconcile", 200, "universe/config", &summary_owned,
-            );
-        });
+        if !chain_url.trim().is_empty() {
+            tokio::task::spawn_blocking(move || {
+                let _ = commit_chain_op(
+                    &chain_url, "hanzo", &who_owned, "universe.configure",
+                    "/v1/reconcile", 200, "universe/config", &summary_owned,
+                );
+            });
+        }
         Ok(self.status_json())
     }
 
@@ -590,22 +592,24 @@ impl UniverseReconciler {
 
         let status_code = if res.last_error.is_none() { 200 } else { 500 };
         let chain_url_owned = chain_url.to_string();
-        let org = target.id.clone();
-        let actor = who.to_string();
-        let state_key = format!("universe/{}", target.id);
-        let state_val = json!({
-            "repo": target.repo,
-            "env": target.env,
-            "revision": res.revision,
-            "target_node": target.target_node,
-            "ok": res.last_error.is_none(),
-        }).to_string();
-        res.chain_receipt = tokio::task::spawn_blocking(move || {
-            commit_chain_op(
-                &chain_url_owned, &org, &actor, "universe.reconcile",
-                "/v1/reconcile", status_code, &state_key, &state_val,
-            )
-        }).await.ok().flatten();
+        if !chain_url_owned.trim().is_empty() {
+            let org = target.id.clone();
+            let actor = who.to_string();
+            let state_key = format!("universe/{}", target.id);
+            let state_val = json!({
+                "repo": target.repo,
+                "env": target.env,
+                "revision": res.revision,
+                "target_node": target.target_node,
+                "ok": res.last_error.is_none(),
+            }).to_string();
+            res.chain_receipt = tokio::task::spawn_blocking(move || {
+                commit_chain_op(
+                    &chain_url_owned, &org, &actor, "universe.reconcile",
+                    "/v1/reconcile", status_code, &state_key, &state_val,
+                )
+            }).await.ok().flatten();
+        }
         res
     }
 

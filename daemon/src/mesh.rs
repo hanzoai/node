@@ -29,8 +29,13 @@ use tokio::sync::Notify;
 
 pub const DEFAULT_MESH_PORT: u16 = 3691;
 pub const MIN_WRITABLE_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB safety floor
-const SUSPECT_AFTER_MS: u64 = 45_000;
-const OFFLINE_AFTER_MS: u64 = 120_000;
+const SUSPECT_AFTER_MS: u64 = 180_000;
+const OFFLINE_AFTER_MS: u64 = 360_000;
+const MESH_UDP_BEACON_FAST_SECS: u64 = 5;
+const MESH_UDP_BEACON_IDLE_SECS: u64 = 60;
+const MESH_GOSSIP_FAST_SECS: u64 = 5;
+const MESH_GOSSIP_IDLE_SECS: u64 = 60;
+const MESH_FAST_BURSTS: u8 = 2;
 const MAX_GOSSIP_PEERS: usize = 64;
 const MAX_WIRE_BYTES: usize = 256 * 1024;
 
@@ -1036,6 +1041,9 @@ impl MeshFabric {
 
     pub async fn probe_once(self: &Arc<Self>) -> usize {
         let targets: Vec<String> = self.seeds.lock().unwrap().iter().cloned().collect();
+        if targets.is_empty() {
+            return 0;
+        }
         let self_addr = self.self_card().mesh_addr;
         let mut reached = 0usize;
         for target in targets {
@@ -1151,11 +1159,28 @@ impl MeshFabric {
                 let me_tx = Arc::clone(self);
                 tokio::spawn(async move {
                     let bcast: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), actual_port);
+                    let mut fast_remaining = MESH_FAST_BURSTS;
                     while !me_tx.stopped.load(Ordering::Relaxed) {
                         if let Ok(bytes) = serde_json::to_vec(&me_tx.self_card()) {
                             let _ = udp.send_to(&bytes, bcast).await;
                         }
-                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        let wait_secs = if fast_remaining > 0 {
+                            fast_remaining -= 1;
+                            MESH_UDP_BEACON_FAST_SECS
+                        } else {
+                            MESH_UDP_BEACON_IDLE_SECS
+                        };
+                        let woken = me_tx.wake.notified();
+                        tokio::pin!(woken);
+                        if me_tx.stopped.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = &mut woken => {
+                                fast_remaining = MESH_FAST_BURSTS;
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                        }
                     }
                 });
             }
@@ -1163,11 +1188,25 @@ impl MeshFabric {
 
         let me_gossip = Arc::clone(self);
         tokio::spawn(async move {
+            let mut fast_remaining = MESH_FAST_BURSTS;
             while !me_gossip.stopped.load(Ordering::Relaxed) {
                 let _ = me_gossip.probe_once().await;
+                let wait_secs = if fast_remaining > 0 {
+                    fast_remaining -= 1;
+                    MESH_GOSSIP_FAST_SECS
+                } else {
+                    MESH_GOSSIP_IDLE_SECS
+                };
+                let woken = me_gossip.wake.notified();
+                tokio::pin!(woken);
+                if me_gossip.stopped.load(Ordering::Relaxed) {
+                    break;
+                }
                 tokio::select! {
-                    _ = me_gossip.wake.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_secs(12)) => {}
+                    _ = &mut woken => {
+                        fast_remaining = MESH_FAST_BURSTS;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
                 }
             }
         });

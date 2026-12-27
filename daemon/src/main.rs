@@ -24,6 +24,7 @@ mod chain;
 mod cloud;
 mod cluster;
 mod coding;
+mod compute_meter;
 mod computer;
 mod daemon;
 mod dev;
@@ -279,6 +280,10 @@ fn main() -> ExitCode {
         Some("install") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             return ExitCode::from(service::run_install(&rest) as u8);
+        }
+        Some("compute-cost") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return ExitCode::from(compute_meter::run_cli(&rest) as u8);
         }
         Some("uninstall") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
