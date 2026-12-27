@@ -1286,31 +1286,23 @@ mod tests {
             let hash_before = before.hash();
             let root_before = before.world().root();
 
-            // Built-in upgrade document exists for every one of the 9 chains.
+            // Built-in upgrade document exists for every one of the 9 chains and
+            // applies cleanly through strict `upgrade()`.
             let upg_doc = entry
                 .default_upgrade()
                 .unwrap_or_else(|| panic!("{brand}/{env} missing default upgrade doc"));
+            let mut via_upgrade = before.clone();
+            upgrade(&mut via_upgrade, upg_doc)
+                .unwrap_or_else(|e| panic!("{brand}/{env} upgrade(): {e}"));
+            via_upgrade.verify().unwrap_or_else(|e| panic!("{brand}/{env} verify(): {e}"));
+
             let mut via_default = before.clone();
             let added = apply_default_pq_upgrade(&mut via_default).expect("apply default");
             assert!(!apply_default_pq_upgrade(&mut via_default).expect("idempotent second apply"));
             via_default.verify().unwrap_or_else(|e| panic!("{brand}/{env} verify(): {e}"));
-            if brand != "hanzo" {
-                // Non-Hanzo chains do not carry aiMiningConfig at block 0, so the
-                // strict luxd upgrade() document applies cleanly and identically.
-                let mut via_upgrade = before.clone();
-                upgrade(&mut via_upgrade, upg_doc)
-                    .unwrap_or_else(|e| panic!("{brand}/{env} upgrade(): {e}"));
-                via_upgrade.verify().unwrap_or_else(|e| panic!("{brand}/{env} verify(): {e}"));
-                assert_eq!(via_default.hash(), via_upgrade.hash());
-                assert_eq!(via_default.activations, via_upgrade.activations);
-                assert_eq!(via_default.poai, via_upgrade.poai);
-            } else {
-                // Hanzo genesis already activates aiMiningConfig at block 0;
-                // apply_default_pq_upgrade preserves it (strict upgrade() would
-                // refuse a second enable of an already-active precompile).
-                assert_eq!(via_default.poai, before.poai);
-                assert!(via_default.poai.is_some(), "{brand}/{env}: PoAI config present");
-            }
+            assert_eq!(via_default.hash(), via_upgrade.hash());
+            assert_eq!(via_default.activations, via_upgrade.activations);
+            assert_eq!(via_default.poai, via_upgrade.poai);
 
             // Never include hybrid X-Wing in strict-PQ defaults.
             assert!(
@@ -1378,51 +1370,18 @@ mod tests {
                 continue;
             }
 
-            if brand == "hanzo" {
-                // hanzo/testnet and hanzo/devnet activate PoAI + anchoring stack at
-                // block 0 from genesis; default strict-PQ schedule stays after block 0.
-                assert_eq!(via_default.hash(), hash_before);
-                assert_eq!(via_default.world().root(), root_before);
-                assert!(
-                    via_default
-                        .activations
-                        .iter()
-                        .any(|a| a.address == lux_evm::poai::ADDRESS && a.at == 0),
-                    "{brand}/{env}: aiMiningConfig active at genesis"
-                );
-                assert_eq!(entry.pq_upgrade_timestamp(), Some(PQ_UPGRADE_TIMESTAMP));
-                for (key, hex_addr) in crate::precompile::STRICT_PQ {
-                    let addr: Address = hex_addr.parse().expect("addr");
-                    assert!(
-                        via_default
-                            .activations
-                            .iter()
-                            .any(|a| a.address == addr && a.at == PQ_UPGRADE_TIMESTAMP),
-                        "{brand}/{env}: {key} scheduled at {PQ_UPGRADE_TIMESTAMP}"
-                    );
-                }
-                if entry.environment == Environment::Devnet {
-                    assert_eq!(
-                        via_default.chain.pq_only_timestamp,
-                        Some(PQ_UPGRADE_TIMESTAMP)
-                    );
-                } else {
-                    assert_eq!(via_default.chain.pq_only_timestamp, None);
-                }
-                continue;
-            }
-
-            // The six Lux and Zoo networks keep block-0 hash & stateRoot identical.
+            // All other 8 canonical networks MUST keep block-0 hash & stateRoot 100% identical.
             assert_eq!(
-                via_default.hash(),
+                via_upgrade.hash(),
                 hash_before,
-                "{brand}/{env}: block-0 hash changed after default upgrade!"
+                "{brand}/{env}: block-0 hash changed after upgrade()!"
             );
             assert_eq!(
-                via_default.world().root(),
+                via_upgrade.world().root(),
                 root_before,
-                "{brand}/{env}: block-0 stateRoot changed after default upgrade!"
+                "{brand}/{env}: block-0 stateRoot changed after upgrade()!"
             );
+            assert_eq!(via_default.hash(), hash_before);
             assert!(
                 !via_default.activations.iter().any(|a| a.address == lux_evm::poai::ADDRESS),
                 "{brand}/{env}: aiMiningConfig must stay on its separate track"

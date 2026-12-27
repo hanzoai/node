@@ -1596,42 +1596,6 @@ mod tests {
                 );
                 continue;
             }
-            if slot.brand == "hanzo" {
-                // hanzo/testnet and hanzo/devnet carry the same block-0 PoAI +
-                // anchoring genesis as single-chain hanzo_chain::HANZO; strict-PQ
-                // upgrades stay at PQ_UPGRADE_TIMESTAMP and do not alter block 0.
-                assert_eq!(prepared.hash(), raw_hash);
-                assert!(prepared.poai.is_some(), "{}: PoAI config present", slot.key());
-                assert!(
-                    prepared
-                        .activations
-                        .iter()
-                        .any(|a| a.address == lux_evm::poai::ADDRESS && a.at == 0),
-                    "{}: aiMiningConfig active at genesis",
-                    slot.key()
-                );
-                for (_, hex) in crate::precompile::STRICT_PQ {
-                    let addr: alloy_primitives::Address = hex.parse().unwrap();
-                    assert!(
-                        prepared
-                            .activations
-                            .iter()
-                            .any(|a| a.address == addr && a.at == crate::genesis::PQ_UPGRADE_TIMESTAMP),
-                        "{}: strict-PQ precompile {hex} scheduled at {}",
-                        slot.key(),
-                        crate::genesis::PQ_UPGRADE_TIMESTAMP
-                    );
-                }
-                if slot.network == "devnet" {
-                    assert_eq!(
-                        prepared.chain.pq_only_timestamp,
-                        Some(crate::genesis::PQ_UPGRADE_TIMESTAMP)
-                    );
-                } else {
-                    assert_eq!(prepared.chain.pq_only_timestamp, None);
-                }
-                continue;
-            }
             assert_eq!(
                 prepared.hash(),
                 raw_hash,
