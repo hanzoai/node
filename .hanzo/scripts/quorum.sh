@@ -60,9 +60,20 @@ fetch() {
   (cd "$tests" && go mod download && go mod verify)
   # shellcheck source=cargo-env.sh
   . "$root/.hanzo/scripts/cargo-env.sh"
+  zapdb
   for checkout in "$@"; do
     cargo fetch --locked --manifest-path "$checkout/Cargo.toml"
   done
+}
+
+# hanzod is locked to zapdb v3.1.14, which its public repository does not have: that
+# ends at v3.1.13. The two commits on top are in a bundle beside this script. The lock
+# file names the commit, so nothing else can be built in its place.
+zapdb() {
+  local url=https://github.com/lux-rs/zapdb.git repo=$work/zapdb.git
+  [ -d "$repo" ] || git clone --quiet --bare "$url" "$repo"
+  git -C "$repo" fetch --quiet "$root/.hanzo/scripts/zapdb-v3.1.14.bundle" 'refs/tags/*:refs/tags/*'
+  git config --global "url.file://$repo.insteadOf" "$url"
 }
 
 # The release profile without link-time optimisation and at the first
