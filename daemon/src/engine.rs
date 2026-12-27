@@ -4940,20 +4940,17 @@ http.server.HTTPServer((host, port), H).serve_forever()
     //
     // The "engine" is this test binary re-executed through a shell shim at
     // `$HOME/.hanzo/bin/hanzo-engine`; `engine.env` selects its behaviour. Env and data dir
-    // are process-wide, so every lifecycle test holds ENV_LOCK.
-
-    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+    // are process-wide, so every lifecycle test holds the data directory alone.
 
     struct Rig {
         _tmp: tempfile::TempDir,
         pins: Arc<Pins>,
         model: PathBuf,
         port: u16,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _data: paths::TestData,
     }
 
     fn rig(mode: &str, extra: Value) -> Rig {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -4990,7 +4987,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
             serde_json::to_vec(&json!({ "engine": engine })).unwrap(),
         )
         .unwrap();
-        std::env::set_var("HANZO_DATA_DIR", &data);
+        let held = paths::TestData::at(&data);
         // The shim is pinned by digest, so no HOME or pin-policy change is needed.
         let pins = Arc::new(Pins::of(
             "{}",
@@ -4999,7 +4996,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
             } } })
             .to_string(),
         ));
-        Rig { _tmp: tmp, pins, model, port, _lock: lock }
+        Rig { _tmp: tmp, pins, model, port, _data: held }
     }
 
     /// The fake engine. A no-op unless spawned by a rig through the shim.

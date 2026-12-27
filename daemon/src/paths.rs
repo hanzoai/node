@@ -130,6 +130,38 @@ pub fn resolve_http_addr(cfg: &serde_json::Value) -> String {
     resolve_http_addr_from(env_addr.as_deref(), env_port.as_deref(), cfg_addr)
 }
 
+/// The data directory of one test. The variable belongs to the whole process, so
+/// a test that points it at its own folder holds it alone until this is dropped.
+#[cfg(test)]
+pub(crate) struct TestData {
+    prev: Option<std::ffi::OsString>,
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestData {
+    pub(crate) fn at(dir: &std::path::Path) -> Self {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("HANZO_DATA_DIR");
+        std::env::set_var("HANZO_DATA_DIR", dir);
+        Self {
+            prev,
+            _alone: alone,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestData {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var("HANZO_DATA_DIR", v),
+            None => std::env::remove_var("HANZO_DATA_DIR"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

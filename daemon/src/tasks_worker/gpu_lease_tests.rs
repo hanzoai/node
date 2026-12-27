@@ -384,8 +384,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
     perms.set_mode(0o755);
     std::fs::set_permissions(&fake_bin, perms).unwrap();
 
-    let prev_data = std::env::var_os("HANZO_DATA_DIR");
-    std::env::set_var("HANZO_DATA_DIR", dir.path());
+    let _data = crate::paths::TestData::at(dir.path());
     let cfg_path = dir.path().join("hanzod.json");
     std::fs::write(
         &cfg_path,
@@ -696,10 +695,5 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
     assert_eq!(worker.gpu_lease.active_readers(), 0);
     assert!(!worker.gpu_lease.writer_active());
 
-    // Clean up child engine and env.
     worker.engine.unload().await;
-    match prev_data {
-        Some(v) => std::env::set_var("HANZO_DATA_DIR", v),
-        None => std::env::remove_var("HANZO_DATA_DIR"),
-    }
 }

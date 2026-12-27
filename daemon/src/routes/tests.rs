@@ -115,28 +115,6 @@ async fn platform_subsystem_serves_capabilities_and_health_and_rejects_bad_metho
     assert_eq!(unknown_resp.status, 404);
 }
 
-struct EnvVarGuard {
-    key: &'static str,
-    prev: Option<std::ffi::OsString>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, val: &std::path::Path) -> Self {
-        let prev = std::env::var_os(key);
-        unsafe { std::env::set_var(key, val) };
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match &self.prev {
-            Some(v) => unsafe { std::env::set_var(self.key, v) },
-            None => unsafe { std::env::remove_var(self.key) },
-        }
-    }
-}
-
 fn build_routes(dir: &std::path::Path) -> (Arc<Hanzod>, Arc<Table>) {
     let ledger = Arc::new(Ledger::open(dir.join("ledger")));
     let pins = Arc::new(Pins::load(&dir.join("pins.json")));
@@ -212,7 +190,7 @@ async fn call_sub(sub: &dyn Subsystem, method: &str, target: &str, body: Vec<u8>
 #[tokio::test]
 async fn node_subsystem_covers_status_upstream_worker_share_policy_and_retired_routes() {
     let dir = tempfile::tempdir().unwrap();
-    let _env = EnvVarGuard::set("HANZO_DATA_DIR", dir.path());
+    let _data = crate::paths::TestData::at(dir.path());
     let (node, _table) = build_routes(dir.path());
 
     assert_eq!(node.name(), "node");
