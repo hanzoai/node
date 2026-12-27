@@ -2079,3 +2079,113 @@ async fn zt_peer_overrides_route_remote_dials_over_loopback_across_reconfig() {
     assert_eq!(remotes.get("ra").map(String::as_str), Some("127.0.0.1:22384"));
     StorageBackend::stop(&b).await;
 }
+
+#[test]
+fn peer_addr_host_parses_socket_scheme_and_bare_forms() {
+    let cases = [
+        ("10.0.0.19:2380", Some("10.0.0.19")),
+        ("10.0.0.19", Some("10.0.0.19")),
+        ("http://10.0.0.19:2380", Some("10.0.0.19")),
+        ("https://node1.lan:2380/path", Some("node1.lan")),
+        ("[fd00::19]:2380", Some("fd00::19")),
+        ("fd00::19", Some("fd00::19")),
+        ("0.0.0.0:2380", None),
+        ("[::]:2380", None),
+        ("", None),
+        ("   ", None),
+    ];
+    for (input, want) in cases {
+        assert_eq!(peer_addr_host(input).as_deref(), want, "input {input:?}");
+    }
+}
+
+#[test]
+fn peer_source_allowlist_admits_only_loopback_and_configured_peers() {
+    let allowed: HashSet<IpAddr> = [
+        "10.0.0.19".parse().unwrap(),
+        "10.0.0.57".parse().unwrap(),
+        "10.0.0.235".parse().unwrap(),
+    ]
+    .into_iter()
+    .collect();
+
+    // Loopback always admitted even if cache is empty.
+    assert!(is_allowed_peer_source(
+        &"127.0.0.1".parse().unwrap(),
+        &HashSet::new()
+    ));
+    assert!(is_allowed_peer_source(
+        &"::1".parse().unwrap(),
+        &HashSet::new()
+    ));
+
+    for ip in ["10.0.0.19", "10.0.0.57", "10.0.0.235"] {
+        assert!(is_allowed_peer_source(
+            &ip.parse().unwrap(),
+            &allowed
+        ));
+    }
+
+    // Non-member LAN host (ra 10.0.0.42), K8s pod subnet and public IPs refused.
+    for ip in ["10.0.0.42", "10.0.0.99", "10.42.1.50", "192.168.1.10", "8.8.8.8"] {
+        assert!(
+            !is_allowed_peer_source(&ip.parse().unwrap(), &allowed),
+            "non-member {ip} must be refused"
+        );
+    }
+}
+
+#[tokio::test]
+async fn listener_admits_loopback_rpc_and_filters_non_member_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![
+        peer("n0", "10.0.0.19:2380"),
+        peer("n1", "10.0.0.57:2380"),
+        peer("n2", "10.0.0.235:2380"),
+    ];
+    c.advertise_addr = "10.0.0.19:2380".to_string();
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.start().await.unwrap();
+    let local = b.bound_peer_addr().expect("peer listener bound");
+
+    // Resolved allowlist matches the 3 Quasar members and refuses non-members.
+    let allowed = b.transport.allowed_peer_sources(&b).await;
+    for ip in ["10.0.0.19", "10.0.0.57", "10.0.0.235"] {
+        assert!(
+            is_allowed_peer_source(&ip.parse().unwrap(), &allowed),
+            "member {ip} must be allowed"
+        );
+    }
+    assert!(!is_allowed_peer_source(
+        &"10.0.0.42".parse().unwrap(),
+        &allowed
+    ));
+    assert!(!is_allowed_peer_source(
+        &"10.0.0.42".parse().unwrap(),
+        &HashSet::new()
+    ));
+
+    // Loopback connection is admitted and served normally on the wire.
+    let mut sock = TcpStream::connect(local).await.unwrap();
+    write_frame_async(
+        &mut sock,
+        &ZapFrame {
+            msg_type: MSG_READ_INDEX_REQ,
+            flags: 0,
+            req_id: 4242,
+            payload: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let (resp, _) = tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut sock))
+        .await
+        .expect("loopback response timeout")
+        .unwrap()
+        .expect("stream closed before response");
+    assert_eq!(resp.msg_type, MSG_READ_INDEX_RESP);
+    assert_eq!(resp.req_id, 4242);
+
+    b.stop().await;
+}
