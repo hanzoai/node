@@ -80,17 +80,25 @@ zapdb() {
 # optimisation level: the same code and checks, built with four jobs in the memory
 # this job may use.
 profile() {
+  local checkout
+  checkout=$(cd "$1" && pwd -P)
   # shellcheck source=cargo-env.sh
   . "$root/.hanzo/scripts/cargo-env.sh"
   export CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$work/target
   export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_DEBUG=0
+  # The three worktrees share the same package version. The checkout with
+  # the fix can be older on disk than the baseline test executable.
+  if [[ -f "$work/checkout" && $(<"$work/checkout") != "$checkout" ]]; then
+    cargo clean --locked --offline --release --manifest-path "$checkout/Cargo.toml" -p hanzod
+  fi
+  printf '%s\n' "$checkout" > "$work/checkout"
 }
 
 build() {
   local checkout=$1 name=$2
   echo "hanzod of $(git -C "$checkout" log -1 --format='%H %s')"
   [ -z "$(git -C "$checkout" status --porcelain)" ] || { echo "::error::$checkout is not as committed"; exit 1; }
-  profile
+  profile "$checkout"
   nice -n 19 cargo build --release --locked --offline --manifest-path "$checkout/Cargo.toml" -p hanzod --bin hanzod
   install -m 755 "$CARGO_TARGET_DIR/release/hanzod" "$work/$name"
   "$work/$name" --version
@@ -98,7 +106,7 @@ build() {
 
 units() {
   local checkout=$1 pattern=$2
-  profile
+  profile "$checkout"
   nice -n 19 cargo test --release --locked --offline --manifest-path "$checkout/Cargo.toml" -p hanzod --lib "$pattern"
 }
 

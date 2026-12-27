@@ -550,6 +550,9 @@ worker never grades, sees no gold and writes no job-level identity. A shard's it
 
 ## Quorum member durability (`daemon/src/ha/cluster.rs`, `hardstate.rs`)
 
+The quorum CI job shares compiled dependencies across worktrees. When the checkout changes,
+`.hanzo/scripts/quorum.sh` clears only the job's `hanzod` build products so each revision runs its own code.
+
 A member acknowledges nothing it has not first made durable.
 
 - **Term and vote.** `quasar.state` in the data dir holds the highest term the member has joined and the
