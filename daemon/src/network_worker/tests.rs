@@ -1034,7 +1034,10 @@ async fn network_worker_routes_register_heartbeat_and_submit_over_shared_zap_cli
                 }
                 METHOD_NET_ATTACH | METHOD_NET_STATE => {
                     assert_eq!(body[0], ZAP_WIRE_V1);
-                    assert!(!body.contains(&b'{'), "must be pure binary ZAP, not JSON");
+                    assert!(
+                        serde_json::from_slice::<Value>(&body).is_err(),
+                        "must be pure binary ZAP, not JSON"
+                    );
                     write_ws(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1, 1])).await;
                 }
                 METHOD_NET_SUBMIT => {

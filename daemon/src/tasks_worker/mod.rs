@@ -42,7 +42,7 @@ pub use config::{GrantOpError, TrustedGrant, WorkerConfig, WorkerConfigPatch, Wo
 pub use hardware::GpuInventory;
 pub use hardware::{
     canonical_arch, canonical_os, ci_labels_for, detect_hardware, gpu_backend, parse_memory_gb,
-    sanitize_hostname, uname_arch, HardwareInventory,
+    sanitize_hostname, HardwareInventory,
 };
 
 use crate::bot::Bot;
@@ -829,10 +829,9 @@ impl TasksWorker {
     /// to `/v1/workflow/zap/<worker_id>` (zero HTTP SSE threads, zero polling, zero JSON).
     fn spawn_zap_listener(self: &Arc<Self>) {
         use crate::zap_ws::{
-            decode_wf_wake_push_view, encode_wf_attach_bin, encode_wf_ready_bin, ZapTransport,
+            decode_wf_wake_push_view, encode_wf_attach_bin, encode_wf_ready_bin,
             METHOD_WF_ATTACH, METHOD_WF_READY, METHOD_WF_WAKE_PUSH,
         };
-        const ATTACH_PROMISE: u32 = 1;
 
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -1005,7 +1004,6 @@ impl TasksWorker {
                 // When ZAP push (`METHOD_WF_WAKE_PUSH`) is active, only initial boot,
                 // wake_notify, and idle_notify drain `/activities/claim`.
                 if should_drain {
-                    should_drain = false;
                     let mut refreshed_on_401 = false;
                     while !me.stopped.load(Ordering::Relaxed) {
                         match me.poll_and_dispatch(&tok, 0).await {

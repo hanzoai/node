@@ -21,6 +21,7 @@ use crate::ha::zap::{
     decode_snapshot_payload, decode_wal_record, encode_wal_record, read_frame, SnapshotData,
     WalRecord, ZapFrame, MSG_COMPACT, MSG_LOG_ENTRY, MSG_SNAPSHOT,
 };
+use zapdb::config::PinningPolicy;
 use zapdb::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -113,22 +114,20 @@ const ZAPDB_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 fn open_db(path: &Path) -> io::Result<(Database, Keyspace, Keyspace, Keyspace)> {
     let db = Database::builder(path)
         .cache_size(ZAPDB_CACHE_BYTES)
-        // The index of a floor table is one block of megabytes. The cache holds no block larger
-        // than one of its shards (half a megabyte on 20 cores), so every lookup read it again.
-        .pin_lookup_blocks(true)
         .max_write_buffer_size(Some(ZAPDB_WRITE_BUF_BYTES))
         .max_journaling_size(ZAPDB_JOURNAL_BYTES)
         .open()
         .map_err(zapdb_err)?;
-    let meta = db
-        .keyspace(KS_META, KeyspaceCreateOptions::default)
-        .map_err(zapdb_err)?;
-    let floor = db
-        .keyspace(KS_FLOOR, KeyspaceCreateOptions::default)
-        .map_err(zapdb_err)?;
-    let log = db
-        .keyspace(KS_LOG, KeyspaceCreateOptions::default)
-        .map_err(zapdb_err)?;
+    // Pin index & filter blocks across all LSM levels so multi-MB floor lookups stay in RAM instead
+    // of bypassing small sharded block-cache slots.
+    let pin_all = || {
+        KeyspaceCreateOptions::default()
+            .filter_block_pinning_policy(PinningPolicy::all(true))
+            .index_block_pinning_policy(PinningPolicy::all(true))
+    };
+    let meta = db.keyspace(KS_META, pin_all).map_err(zapdb_err)?;
+    let floor = db.keyspace(KS_FLOOR, pin_all).map_err(zapdb_err)?;
+    let log = db.keyspace(KS_LOG, pin_all).map_err(zapdb_err)?;
     Ok((db, meta, floor, log))
 }
 

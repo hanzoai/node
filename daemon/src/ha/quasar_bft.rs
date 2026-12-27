@@ -37,6 +37,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use zapdb::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
