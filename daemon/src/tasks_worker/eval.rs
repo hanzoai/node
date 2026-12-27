@@ -424,8 +424,7 @@ impl Local for Live {
 /// redirect that would carry the credential elsewhere.
 fn gateway(api: &str, credential: &str, body: &[u8]) -> Result<Response, String> {
     use std::io::Read;
-    let agent = ureq::AgentBuilder::new().redirects(0).build();
-    let sent = agent
+    let sent = crate::zap_client::shared_http_agent_no_redirects()
         .post(&format!("{api}/v1/chat/completions"))
         .timeout(ITEM_TIMEOUT)
         .set("Authorization", &format!("Bearer {credential}"))

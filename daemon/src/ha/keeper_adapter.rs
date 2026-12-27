@@ -928,6 +928,8 @@ const REAP_RETRY: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct Reaped {
     active: HashSet<i64>,
+    revision: Option<i64>,
+    earliest_expiry_ms: u64,
     swept: Option<std::time::Instant>,
     /// Whether that sweep left a session behind.
     failed: bool,
@@ -1703,18 +1705,32 @@ impl KeeperAdapter {
 
     /// Reaps any expired sessions and returns `(session_id, deleted_ephemeral_paths)` for each.
     ///
-    /// Every pass reads the sessions. The znodes are read, once for all sessions of the pass, only
-    /// when a session has ended since the last one, and every [`ORPHAN_SWEEP`] for what no pass saw.
+    /// A writer can reuse the session list until a write, expiry or periodic sweep.
+    /// Read znodes once for all ended sessions and every [`ORPHAN_SWEEP`] for orphans.
     /// After a pass that left a session behind the next one waits [`REAP_RETRY`].
     pub async fn reap_expired_sessions_with_paths(
         &self,
     ) -> Result<Vec<(i64, Vec<String>)>, KeeperError> {
         let mut last = self.reaped.lock().await;
         let now = now_millis();
-        let (_, sess_kvs) = self
+        let wait = if last.failed { REAP_RETRY } else { ORPHAN_SWEEP };
+        let due = last.swept.is_none_or(|at| at.elapsed() >= wait);
+        let status = self.backend.status();
+        let authoritative = status.members.len() <= 1 || status.writer_id == status.node_id;
+        if !due
+            && !last.failed
+            && authoritative
+            && last.revision == Some(status.current_revision)
+            && now < last.earliest_expiry_ms
+        {
+            return Ok(Vec::new());
+        }
+        let (revision, sess_kvs) = self
             .backend
             .list(&format!("{SESSION_PREFIX}/"), &format!("{SESSION_PREFIX}0"), 0, 0, false)
             .await?;
+        let observed = (authoritative && status.current_revision == revision).then_some(revision);
+        let mut earliest_expiry_ms = u64::MAX;
         let mut active = HashSet::new();
         let mut ended = BTreeSet::new();
         for kv in sess_kvs {
@@ -1722,15 +1738,16 @@ impl KeeperAdapter {
                 if sess.expires_at_ms <= now {
                     ended.insert(sess.session_id);
                 } else {
+                    earliest_expiry_ms = earliest_expiry_ms.min(sess.expires_at_ms);
                     active.insert(sess.session_id);
                 }
             }
         }
         let vanished = last.active.iter().any(|sid| !active.contains(sid) && !ended.contains(sid));
-        let wait = if last.failed { REAP_RETRY } else { ORPHAN_SWEEP };
-        let due = last.swept.is_none_or(|at| at.elapsed() >= wait);
         if !due && (last.failed || (ended.is_empty() && !vanished)) {
             last.active = active;
+            last.revision = observed;
+            last.earliest_expiry_ms = earliest_expiry_ms;
             return Ok(Vec::new());
         }
 
@@ -1745,20 +1762,36 @@ impl KeeperAdapter {
         let mut failed = false;
         for sid in ended {
             let found = owned.remove(&sid).unwrap_or_default();
-            match self.destroy_session(sid, Some(found)).await {
-                Ok((_, paths)) => out.push((sid, paths)),
+            match self.destroy_session(sid, Some((now, found))).await {
+                Ok(Some((_, paths))) => out.push((sid, paths)),
+                Ok(None) => continue,
                 Err(_) => {
                     failed = true;
-                    out.push((sid, Vec::new()));
                 }
             }
         }
-        *last = Reaped { active, swept: Some(std::time::Instant::now()), failed };
+        *last = Reaped {
+            active,
+            swept: Some(std::time::Instant::now()),
+            failed,
+            revision: if out.is_empty() && !failed { observed } else { None },
+            earliest_expiry_ms,
+        };
         Ok(out)
     }
 
     /// The ephemeral znodes by the session that owns them.
     async fn ephemerals(&self) -> Result<HashMap<i64, Vec<Ephemeral>>, KeeperError> {
+        #[derive(Deserialize)]
+        struct EphemeralStatProbe {
+            #[serde(default)]
+            ephemeral_owner: i64,
+        }
+        #[derive(Deserialize)]
+        struct EphemeralNodeProbe {
+            stat: EphemeralStatProbe,
+        }
+
         #[cfg(test)]
         self.sweeps.fetch_add(1, Ordering::Relaxed);
         let (_, kvs) = self
@@ -1770,7 +1803,7 @@ impl KeeperAdapter {
             let Some(path) = kv.key.strip_prefix(ZNODE_PREFIX).filter(|path| *path != "/") else {
                 continue;
             };
-            let Ok(zn) = StoredZNode::decode(&kv.value) else {
+            let Ok(zn) = serde_json::from_slice::<EphemeralNodeProbe>(&kv.value) else {
                 continue;
             };
             if zn.stat.ephemeral_owner != 0 {
@@ -1787,20 +1820,28 @@ impl KeeperAdapter {
         &self,
         session_id: i64,
     ) -> Result<(i64, Vec<String>), KeeperError> {
-        self.destroy_session(session_id, None).await
+        self.destroy_session(session_id, None)
+            .await?
+            .ok_or(KeeperError::SessionExpired(session_id))
     }
 
-    /// Deletes a session and the ephemeral znodes it owns, atomically. `found` are those znodes
-    /// where the caller has them; they are read again when something changed meanwhile.
+    /// Deletes a session and its ephemeral znodes atomically. A sweep supplies its cutoff
+    /// and the nodes it saw. Return None if a renewal invalidated the sweep.
     async fn destroy_session(
         &self,
         session_id: i64,
-        mut found: Option<Vec<Ephemeral>>,
-    ) -> Result<(i64, Vec<String>), KeeperError> {
+        sweep: Option<(u64, Vec<Ephemeral>)>,
+    ) -> Result<Option<(i64, Vec<String>)>, KeeperError> {
         const MAX_CAS_RETRIES: u32 = 8;
+        let cutoff = sweep.as_ref().map(|(at, _)| *at);
+        let mut found = sweep.map(|(_, nodes)| nodes);
         for attempt in 0..MAX_CAS_RETRIES {
             let mut ops = Vec::new();
-            if let Some((_, sess_kv)) = self.load_session(session_id).await? {
+            if let Some((session, sess_kv)) = self.load_session(session_id).await? {
+                // A heartbeat can commit between the listing and any retry.
+                if cutoff.is_some_and(|at| session.expires_at_ms > at) {
+                    return Ok(None);
+                }
                 ops.push(BatchOp::Delete {
                     key: sess_kv.key,
                     expected_rev: Some(sess_kv.mod_revision),
@@ -1810,6 +1851,10 @@ impl KeeperAdapter {
                 Some(owned) => owned,
                 None => self.ephemerals().await?.remove(&session_id).unwrap_or_default(),
             };
+            if ops.is_empty() && !owned.is_empty() {
+                // A new owner of the same session id invalidates the orphan scan.
+                ops.push(BatchOp::CheckRev { key: session_key(session_id), expected_rev: 0 });
+            }
 
             let mut parent_decrements: BTreeMap<String, i32> = BTreeMap::new();
             for node in &owned {
@@ -1839,13 +1884,13 @@ impl KeeperAdapter {
             }
 
             if ops.is_empty() {
-                return Ok((self.backend.current_revision().await?, Vec::new()));
+                return Ok(Some((self.backend.current_revision().await?, Vec::new())));
             }
             let (rev, ok) = self.backend.commit_batch(ops).await?;
             if ok {
                 self.last_committed_zxid.fetch_max(rev, Ordering::AcqRel);
                 deleted_paths.sort();
-                return Ok((rev, deleted_paths));
+                return Ok(Some((rev, deleted_paths)));
             }
             tokio::time::sleep(Duration::from_millis(2 + (attempt as u64 * 3))).await;
         }

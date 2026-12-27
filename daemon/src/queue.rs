@@ -184,7 +184,8 @@ fn request_json(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, ApiError> {
-    let req = ureq::request(method, &format!("{base_url}{path}"))
+    let req = crate::zap_client::shared_http_agent()
+        .request(method, &format!("{base_url}{path}"))
         .timeout(Duration::from_secs(20))
         .set("Authorization", &format!("Bearer {tok}"));
     let res = match body {

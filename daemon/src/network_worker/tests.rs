@@ -534,9 +534,11 @@ impl MockNetworkCloud {
                             &req.signature,
                         )
                         .expect("receipt ML-DSA-65 signature and rcpt-<sha256[:16]> must verify");
+                        assert_eq!(req.version, POAI_RECEIPT_VERSION);
+                        assert_eq!(req.sig_alg, POAI_SIG_ALG_MLDSA65);
                         if let Some(ref poai) = req.poai_receipt {
-                            poai.verify_v2(Some("mainnet"), 0, 0, None, None)
-                                .expect("unified PoAI v2 ML-DSA-65 receipt must verify");
+                            poai.verify(Some("mainnet"), 0, 0, None, None)
+                                .expect("unified PoAI v1 ML-DSA-65 receipt must verify");
                         }
                         (
                             200,
@@ -680,6 +682,7 @@ async fn full_mock_http_round_trip_register_heartbeat_lease_sign_submit_and_busy
     // 4. Clean status JSON never exposes private key material.
     let st = worker.status_json();
     assert_eq!(st["registered"], true);
+    assert_eq!(st["receipt_version"], POAI_RECEIPT_VERSION);
     assert_eq!(st["sig_alg"], POAI_SIG_ALG_MLDSA65);
     assert_eq!(st["mldsa65_public_key"], kp.public_key_hex());
     assert!(st.get("private_key").is_none());
@@ -708,10 +711,58 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
     });
     assert!(missing_signer.check_ready().is_err());
 
-    // 3. Spin up mock Cloud settlements + mock Hanzo L1 JSON-RPC server.
+    // 3. Spin up mock Cloud settlements + mock Hanzo L1 36963 JSON-RPC server.
     let (auth_kp, _) = NodeKeypair::generate().unwrap();
     let (bad_operator_kp, _) = NodeKeypair::generate().unwrap();
     let (_, relayer_seed) = NodeKeypair::generate().unwrap();
+    let pq_safe_addr = "0xf20a4a5500000000000000000000000000000001";
+    let anchor_env_b64 = B64_STD.encode(b"LWZP\x01mock-anchor-envelope");
+    let mint_env_b64 = B64_STD.encode(b"LWZP\x01mock-mint-envelope");
+
+    // Retired legacy configs (hanzo_submitSettlement, ed25519, non-0x0300...0000 contract) fail closed.
+    let legacy_contract = SettlementClient::new(SettlementConfig {
+        enabled: true,
+        cloud_api: "http://127.0.0.1:9".into(),
+        chain_rpc_url: Some("http://127.0.0.1:9/rpc".into()),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some("0x2222222222222222222222222222222222222222".into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
+        ..Default::default()
+    });
+    assert!(legacy_contract
+        .check_ready()
+        .unwrap_err()
+        .contains("retired"));
+
+    let legacy_rpc_method = SettlementClient::new(SettlementConfig {
+        enabled: true,
+        cloud_api: "http://127.0.0.1:9".into(),
+        chain_rpc_url: Some("http://127.0.0.1:9/rpc".into()),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some(POAI_PRECOMPILE_ADDRESS.into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
+        rpc_method: Some("hanzo_submitSettlement".into()),
+        ..Default::default()
+    });
+    assert!(legacy_rpc_method
+        .check_ready()
+        .unwrap_err()
+        .contains("hanzo_submitSettlement"));
+
+    let legacy_ed25519 = SettlementClient::new(SettlementConfig {
+        enabled: true,
+        cloud_api: "http://127.0.0.1:9".into(),
+        chain_rpc_url: Some("http://127.0.0.1:9/rpc".into()),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some(POAI_PRECOMPILE_ADDRESS.into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
+        sig_alg: Some("ed25519".into()),
+        ..Default::default()
+    });
+    assert!(legacy_ed25519.check_ready().unwrap_err().contains("ed25519"));
 
     let rec_credit = sign_settlement(
         &auth_kp,
@@ -719,7 +770,7 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
             settlement_id: "stl-credit-001".into(),
             kind: SettlementKind::SiCredit,
             device_id: "node-abc1234567890000".into(),
-            owner_address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            owner_address: pq_safe_addr.into(),
             epoch_date: "2026-12-22".into(),
             receipt_id: "rcpt-0185e440d3018dfe".into(),
             si_credit_units: 55_000_000,
@@ -727,7 +778,28 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
             slash_bps: 0,
             slash_reason: None,
             fault_evidence: None,
+            poai_envelope_b64: Some(mint_env_b64),
             nonce: "stl-nonce-1".into(),
+            payload_sha256: String::new(),
+            signature_b64: String::new(),
+        },
+    );
+    let rec_anchor = sign_settlement(
+        &auth_kp,
+        SettlementRecord {
+            settlement_id: "stl-anchor-002".into(),
+            kind: SettlementKind::ApplyAnchor,
+            device_id: "node-abc1234567890000".into(),
+            owner_address: pq_safe_addr.into(),
+            epoch_date: "2026-12-22".into(),
+            receipt_id: "rcpt-anchor0000000002".into(),
+            si_credit_units: 0,
+            stake_amount_units: 0,
+            slash_bps: 0,
+            slash_reason: None,
+            fault_evidence: None,
+            poai_envelope_b64: Some(anchor_env_b64),
+            nonce: "stl-nonce-2".into(),
             payload_sha256: String::new(),
             signature_b64: String::new(),
         },
@@ -735,21 +807,21 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
     let equiv_sha_a = "1111111111111111111111111111111111111111111111111111111111111111";
     let equiv_sha_b = "2222222222222222222222222222222222222222222222222222222222222222";
     let equiv_sig_a = bad_operator_kp
-        .sign_b64(format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{equiv_sha_a}").as_bytes());
+        .sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{equiv_sha_a}").as_bytes());
     let equiv_sig_b = bad_operator_kp
-        .sign_b64(format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{equiv_sha_b}").as_bytes());
-    let rec_slash = sign_settlement(
+        .sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{equiv_sha_b}").as_bytes());
+    let rec_slash_retired = sign_settlement(
         &auth_kp,
         SettlementRecord {
-            settlement_id: "stl-slash-002".into(),
+            settlement_id: "stl-slash-retired-003".into(),
             kind: SettlementKind::ByzantineSlash,
             device_id: bad_operator_kp.node_id(),
-            owner_address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            owner_address: pq_safe_addr.into(),
             epoch_date: "2026-12-22".into(),
             receipt_id: "rcpt-deadbeefcafebabe".into(),
             si_credit_units: 0,
             stake_amount_units: 1_000_000_000,
-            slash_bps: 2500, // 25% fraud slash
+            slash_bps: 2500,
             slash_reason: Some("equivocation_double_sign".into()),
             fault_evidence: Some(FaultEvidence::Equivocation {
                 operator_pubkey_b64: bad_operator_kp.public_key_b64(),
@@ -761,14 +833,15 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
                 payload_b_sha256: equiv_sha_b.into(),
                 signature_b_b64: equiv_sig_b,
             }),
-            nonce: "stl-nonce-2".into(),
+            poai_envelope_b64: None,
+            nonce: "stl-nonce-3".into(),
             payload_sha256: String::new(),
             signature_b64: String::new(),
         },
     );
     // Tampered record (wrong slash_bps=9000 & broken digest) MUST be rejected!
-    let mut rec_tampered = rec_slash.clone();
-    rec_tampered.settlement_id = "stl-tampered-003".into();
+    let mut rec_tampered = rec_slash_retired.clone();
+    rec_tampered.settlement_id = "stl-tampered-004".into();
     rec_tampered.receipt_id = "rcpt-tampered00000001".into();
     rec_tampered.slash_bps = 9000;
 
@@ -779,7 +852,7 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
     let ack_calls = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let records_payload = json!({
-        "settlements": [rec_credit, rec_slash, rec_tampered]
+        "settlements": [rec_credit, rec_anchor, rec_slash_retired, rec_tampered]
     });
 
     let rpc_c = Arc::clone(&rpc_calls);
@@ -798,22 +871,49 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
             let resp_body = match (method.as_str(), path.as_str()) {
                 ("GET", "/v1/network/settlements") => records_payload.to_string(),
                 ("POST", "/rpc") => {
-                    let idx = rpc_c.fetch_add(1, Ordering::SeqCst) + 1;
                     let v: Value = serde_json::from_str(&body_str).unwrap();
                     assert_eq!(v["jsonrpc"], "2.0");
-                    assert_eq!(v["method"], "hanzo_submitSettlement");
-                    assert_eq!(
-                        v["params"][0]["chainId"],
-                        format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID)
-                    );
-                    let data = v["params"][0]["data"].as_str().unwrap();
-                    assert!(data.starts_with("0x") && data.len() >= 10 + 64 * 5);
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "result": format!("0x{:064x}", idx),
-                    })
-                    .to_string()
+                    match v["method"].as_str().unwrap_or("") {
+                        "eth_chainId" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID),
+                        })
+                        .to_string(),
+                        "eth_getCode" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": "0x608060405260043610610022",
+                        })
+                        .to_string(),
+                        "eth_getTransactionCount" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": "0x7",
+                        })
+                        .to_string(),
+                        "eth_sendRawTransaction" => {
+                            let idx = rpc_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            let raw_hex = v["params"][0].as_str().unwrap();
+                            let raw_bytes = hex_decode(raw_hex).unwrap();
+                            assert_eq!(raw_bytes[0], PQ_TX_TYPE);
+                            let mut slice = raw_bytes.as_slice();
+                            let decoded = lux_evm::pq_tx::LuxTx::decode_2718(&mut slice).unwrap();
+                            assert!(decoded.is_pq());
+                            assert_eq!(decoded.chain_id(), Some(HANZO_L1_MAINNET_CHAIN_ID));
+                            assert_eq!(decoded.to(), Some(lux_evm::poai::ADDRESS));
+                            assert!(decoded.recover_signer().is_ok());
+                            let sel = u32::from_be_bytes(decoded.input()[..4].try_into().unwrap());
+                            assert!(sel == POAI_SELECTOR_MINT || sel == POAI_SELECTOR_APPLY_ANCHOR);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": format!("0x{:064x}", idx),
+                            })
+                            .to_string()
+                        }
+                        other => panic!("unexpected rpc method {other}"),
+                    }
                 }
                 ("POST", "/v1/admin/network/settlements/ack") => {
                     ack_c.fetch_add(1, Ordering::SeqCst);
@@ -844,25 +944,27 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
         cloud_api: addr.clone(),
         chain_rpc_url: Some(format!("{addr}/rpc")),
         chain_id: HANZO_L1_MAINNET_CHAIN_ID,
-        settlement_contract: Some("0x2222222222222222222222222222222222222222".into()),
+        settlement_contract: Some(POAI_PRECOMPILE_ADDRESS.into()),
         signer_key_hex: Some(hex_lower(&relayer_seed)),
         trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
         admin_token: Some("admin-test-token".into()),
         state_path: Some(state_dir.path().join("settlement_state.json")),
+        ..Default::default()
     });
 
-    // Cycle 1: 3 polled -> 2 valid submitted (NOT confirmed/acked yet!), 1 tampered rejected.
+    // Cycle 1: 4 polled -> 2 valid submitted (MINT + APPLY_ANCHOR, NOT confirmed/acked yet!),
+    // 2 rejected (retired slashStake + tampered record).
     let r1 = client.poll_and_settle_once().unwrap();
     assert_eq!(
         r1,
         SettlementCycleReport {
-            polled: 3,
+            polled: 4,
             validated: 2,
             submitted: 2,
             finalized: 0,
             acknowledged: 0,
             skipped_duplicate: 0,
-            rejected: 1,
+            rejected: 2,
         }
     );
     assert_eq!(rpc_calls.load(Ordering::SeqCst), 2);
@@ -872,10 +974,11 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
         "must NEVER ack before finality"
     );
     let tx1 = client.submitted_tx_hash("stl-credit-001").unwrap();
-    let tx2 = client.submitted_tx_hash("stl-slash-002").unwrap();
+    let tx2 = client.submitted_tx_hash("stl-anchor-002").unwrap();
     assert!(client.confirmed_tx_hash("stl-credit-001").is_none());
-    assert!(client.confirmed_tx_hash("stl-slash-002").is_none());
-    assert!(client.submitted_tx_hash("stl-tampered-003").is_none());
+    assert!(client.confirmed_tx_hash("stl-anchor-002").is_none());
+    assert!(client.submitted_tx_hash("stl-slash-retired-003").is_none());
+    assert!(client.submitted_tx_hash("stl-tampered-004").is_none());
 
     // Reactive on-chain finality events finalize both transactions idempotently.
     let t1 = client
@@ -916,20 +1019,20 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
     ));
     assert_eq!(ack_calls.load(Ordering::SeqCst), 2);
     assert_eq!(client.confirmed_tx_hash("stl-credit-001"), Some(tx1));
-    assert_eq!(client.confirmed_tx_hash("stl-slash-002"), Some(tx2));
+    assert_eq!(client.confirmed_tx_hash("stl-anchor-002"), Some(tx2));
 
     // Cycle 2 (idempotency): re-polling same records skips the 2 finalized ones with 0 new RPC calls!
     let r2 = client.poll_and_settle_once().unwrap();
     assert_eq!(
         r2,
         SettlementCycleReport {
-            polled: 3,
+            polled: 4,
             validated: 0,
             submitted: 0,
             finalized: 0,
             acknowledged: 0,
             skipped_duplicate: 2,
-            rejected: 1,
+            rejected: 2,
         }
     );
     assert_eq!(
@@ -941,4 +1044,188 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
 
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
+}
+
+#[tokio::test]
+async fn network_worker_routes_register_heartbeat_and_submit_over_shared_zap_client() {
+    use crate::zap_ws::{
+        BinWriter, METHOD_NET_ATTACH, METHOD_NET_STATE, METHOD_NET_SUBMIT, METHOD_ZAP_AUTH,
+        METHOD_ZAP_TICKET, ZAP_WIRE_V1,
+    };
+    use base64::Engine as _;
+    use ring::digest;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use zaphttp::{router_request_parts, router_response};
+
+    const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    async fn read_ws(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut h = [0u8; 2];
+        sock.read_exact(&mut h).await.unwrap();
+        let mut len = (h[1] & 0x7F) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            sock.read_exact(&mut ext).await.unwrap();
+            len = u16::from_be_bytes(ext) as usize;
+        }
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).await.unwrap();
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).await.unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        payload
+    }
+
+    async fn write_ws(sock: &mut tokio::net::TcpStream, payload: &[u8]) {
+        let mut out = vec![0x82u8];
+        if payload.len() < 126 {
+            out.push(payload.len() as u8);
+        } else {
+            out.push(126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        sock.write_all(&out).await.unwrap();
+    }
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = ln.accept().await.unwrap();
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while !req.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).await.unwrap();
+            req.push(b[0]);
+        }
+        let key = String::from_utf8_lossy(&req)
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap();
+        let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+        ctx.update(key.as_bytes());
+        ctx.update(WS_GUID.as_bytes());
+        let accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let raw = read_ws(&mut sock).await;
+            let (m, p, _, body) = router_request_parts(&raw).unwrap();
+            seen.push(m);
+            match m {
+                METHOD_ZAP_AUTH => {
+                    write_ws(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1])).await;
+                }
+                METHOD_ZAP_TICKET => {
+                    write_ws(&mut sock, &router_response(501, p, b"no-ticket")).await;
+                }
+                METHOD_NET_ATTACH => {
+                    assert_eq!(body[0], ZAP_WIRE_V1);
+                    assert!(!body.contains(&b'{'), "must be pure binary ZAP, not JSON");
+                    let tee = crate::zap_ws::decode_net_attach_tee_bin(&body)
+                        .unwrap()
+                        .expect("TEE TLV must be attached to 0x0200");
+                    assert!(!tee.tier.is_empty());
+                    write_ws(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1, 1])).await;
+                }
+                METHOD_NET_STATE => {
+                    assert_eq!(body[0], ZAP_WIRE_V1);
+                    assert!(!body.contains(&b'{'), "must be pure binary ZAP, not JSON");
+                    let tee = crate::zap_ws::decode_net_state_tee_bin(&body)
+                        .unwrap()
+                        .expect("TEE TLV must be attached to 0x0201");
+                    assert!(!tee.tier.is_empty());
+                    write_ws(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1, 1])).await;
+                }
+                METHOD_NET_SUBMIT => {
+                    assert_eq!(body[0], ZAP_WIRE_V1);
+                    let mut ack = BinWriter::with_capacity(64);
+                    ack.u8(ZAP_WIRE_V1);
+                    ack.u8(1); // accepted=true
+                    ack.f64(1.0);
+                    ack.f64(0.25);
+                    ack.f64(1.0);
+                    ack.str("rcpt-zap-01");
+                    ack.str("sha256:abc");
+                    ack.str("verified");
+                    write_ws(&mut sock, &router_response(200, p, &ack.finish())).await;
+                }
+                other => panic!("unexpected method 0x{other:04x}"),
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                METHOD_ZAP_AUTH,
+                METHOD_ZAP_TICKET,
+                METHOD_NET_ATTACH,
+                METHOD_NET_STATE,
+                METHOD_NET_SUBMIT,
+            ]
+        );
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    // Point HTTP cloud_api to dead port 1 to prove zero HTTP fallback is ever used!
+    let (worker, _research) = build_worker(dir.path(), "http://127.0.0.1:1", test_hw_tier2_gpu());
+    let shared_zap = crate::zap_client::ZapClient::spawn(
+        format!("http://{addr}"),
+        Arc::new(|| Some("zap-tok".to_string())),
+    );
+    assert!(shared_zap.wait_connected().await.is_some());
+    worker.set_shared_zap(shared_zap.clone());
+
+    let kp = worker.ensure_keypair().unwrap();
+    let policy = make_signed_policy(&kp, true, true, "network", true);
+
+    let reg = worker.register_node(&policy).await.unwrap();
+    assert_eq!(reg["transport"], "zap");
+    let hb = worker.send_heartbeat(&policy, true, Some(2.0)).await.unwrap();
+    assert_eq!(hb["transport"], "zap");
+
+    let payload = ReceiptPayload {
+        lease_id: "clse_zap_1".into(),
+        task_id: "task-zap-1".into(),
+        task_kind: "zen8_synthetic_verify".into(),
+        device_id: kp.node_id(),
+        epoch_date: "2026-12-26".into(),
+        nonce: "nonce_zap_1".into(),
+        output_digest: "deadbeef".into(),
+        verifier_passed: true,
+        verifier_pass_rate: 1.0,
+        frobenius_norm: 0.01,
+        cosine_similarity: 0.999,
+        issued_at: rfc3339_now_utc(),
+    };
+    let (receipt_id, sig) = sign_community_receipt(&kp, &payload).unwrap();
+    let submit = worker
+        .submit_receipt(&SubmitReceiptRequest {
+            version: POAI_RECEIPT_VERSION,
+            receipt_id,
+            sig_alg: POAI_SIG_ALG_MLDSA65.to_string(),
+            payload,
+            signature: sig,
+            poai_receipt: None,
+            observed_frobenius_norm: None,
+        })
+        .await
+        .unwrap();
+    assert!(submit.accepted);
+    assert_eq!(submit.receipt_id, "rcpt-zap-01");
+
+    shared_zap.stop();
+    server.await.unwrap();
 }

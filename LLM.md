@@ -550,8 +550,12 @@ worker never grades, sees no gold and writes no job-level identity. A shard's it
 
 ## Quorum member durability (`daemon/src/ha/cluster.rs`, `hardstate.rs`)
 
-The quorum CI job shares compiled dependencies across worktrees. When the checkout changes,
-`.hanzo/scripts/quorum.sh` clears only the job's `hanzod` build products so each revision runs its own code.
+Quorum CI adds just the lost-answer tests to the baseline. The candidate uses a separate
+Cargo target directory because workspace crates can change without a version bump.
+Only the historical baseline needs the bundled ZapDB v3.1.14. The release uses v3.1.13.
+
+The Keeper writer skips idle session reads until a write, expiry or scheduled sweep.
+Cleanup checks the current lease on every retry so a renewed session keeps its nodes.
 
 A member acknowledges nothing it has not first made durable.
 

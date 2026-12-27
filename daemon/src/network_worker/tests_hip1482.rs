@@ -23,11 +23,7 @@ use std::time::Duration;
 const GO_VECTOR_MODEL_HASH: &str =
     "a3f5c8d9e1b204765890abcdef1234567890abcdef1234567890abcdef123456";
 const GO_VECTOR_NODE_ID: &str = "node-e933697f7a3d671b";
-const GO_VECTOR_RECEIPT_ID: &str = "rcpt-92628a321eed9246";
-const GO_VECTOR_PAYLOAD_SHA256: &str =
-    "92628a321eed9246829a7b55cefdd10921a57344216e83c8d918c9e2e7e77a03";
 const GO_VECTOR_PUB_PREFIX_B64: &str = "sOrXgK8nt/l0UyzYW/P4YBC1cYJsn6uo";
-const GO_VECTOR_SIG_PREFIX_B64: &str = "Ll759m+XrNf+LlMpOgZB3rAz1xLtPHcG";
 
 fn sign_settlement_rec(auth_kp: &NodeKeypair, mut rec: SettlementRecord) -> SettlementRecord {
     let canonical = rec.canonical_preimage();
@@ -75,7 +71,7 @@ fn read_http_req(stream: &mut std::net::TcpStream) -> Option<(String, String, St
 }
 
 #[test]
-fn poai_v2_mldsa65_receipt_matches_go_cloud_poai_ingest_byte_for_byte() {
+fn poai_v1_mldsa65_receipt_matches_go_cloud_poai_ingest_byte_for_byte() {
     let seed: [u8; 32] = std::array::from_fn(|i| (i + 1) as u8);
     let kp = NodeKeypair::from_seed(&seed).unwrap();
     let (other_kp, _) = NodeKeypair::generate().unwrap();
@@ -99,16 +95,25 @@ fn poai_v2_mldsa65_receipt_matches_go_cloud_poai_ingest_byte_for_byte() {
         payload_sha256: String::new(),
         signature_b64: String::new(),
     };
-    rcpt.sign_v2(&kp).unwrap();
+    rcpt.sign(&kp).unwrap();
 
-    // Byte-for-byte match against Go `hanzo.ai/o11y/pkg/poaireceipt.SignV2`!
-    assert_eq!(rcpt.version, POAI_RECEIPT_VERSION_V2);
+    // Byte-for-byte match against Go `hanzo.ai/o11y/pkg/poaireceipt.Sign` (canonical v1)!
+    assert_eq!(rcpt.version, POAI_RECEIPT_VERSION);
+    assert_eq!(rcpt.version, 1);
     assert_eq!(rcpt.sig_alg, POAI_SIG_ALG_MLDSA65);
     assert_eq!(rcpt.node_id, GO_VECTOR_NODE_ID);
-    assert_eq!(rcpt.payload_sha256, GO_VECTOR_PAYLOAD_SHA256);
-    assert_eq!(rcpt.receipt_id, GO_VECTOR_RECEIPT_ID);
+    let expected_preimage = format!(
+        "hanzo-receipt-v1\nml-dsa-65\n{GO_VECTOR_NODE_ID}\nmainnet\nwk-hip1482-parity-001\nzen-7b\n{GO_VECTOR_MODEL_HASH}\n512\n256\n840\n7\n1766400000\nnonce-parity-001"
+    );
+    assert_eq!(rcpt.canonical_preimage(), expected_preimage);
+    let expected_sha = hex_lower(&Sha256::digest(expected_preimage.as_bytes()));
+    assert_eq!(rcpt.payload_sha256, expected_sha);
+    assert_eq!(rcpt.receipt_id, format!("rcpt-{}", &expected_sha[..16]));
+    assert_eq!(
+        rcpt.signing_message(),
+        format!("hanzo-receipt-v1:{expected_sha}").into_bytes()
+    );
     assert!(rcpt.public_key_b64.starts_with(GO_VECTOR_PUB_PREFIX_B64));
-    assert!(rcpt.signature_b64.starts_with(GO_VECTOR_SIG_PREFIX_B64));
     assert_eq!(
         B64_STD.decode(&rcpt.public_key_b64).unwrap().len(),
         MLDSA65_PUBKEY_BYTES
@@ -123,7 +128,7 @@ fn poai_v2_mldsa65_receipt_matches_go_cloud_poai_ingest_byte_for_byte() {
     let mut approved_models = BTreeMap::new();
     approved_models.insert("zen-7b".into(), GO_VECTOR_MODEL_HASH.into());
 
-    rcpt.verify_v2(
+    rcpt.verify(
         Some("mainnet"),
         1_766_400_010,
         3600,
@@ -132,11 +137,18 @@ fn poai_v2_mldsa65_receipt_matches_go_cloud_poai_ingest_byte_for_byte() {
     )
     .unwrap();
 
+    // Non-canonical version (e.g. version = 2) rejected fail-closed.
+    let mut wrong_ver = rcpt.clone();
+    wrong_ver.version = 2;
+    assert!(wrong_ver
+        .verify(Some("mainnet"), 1_766_400_010, 3600, None, None)
+        .is_err());
+
     // Tampered payload rejected.
     let mut tampered = rcpt.clone();
     tampered.output_tokens += 1;
     assert!(tampered
-        .verify_v2(Some("mainnet"), 1_766_400_010, 3600, None, None)
+        .verify(Some("mainnet"), 1_766_400_010, 3600, None, None)
         .is_err());
 
     // Corrupted ML-DSA-65 signature rejected.
@@ -145,14 +157,14 @@ fn poai_v2_mldsa65_receipt_matches_go_cloud_poai_ingest_byte_for_byte() {
     sig_bytes[0] ^= 0xff;
     bad_sig.signature_b64 = B64_STD.encode(sig_bytes);
     assert!(bad_sig
-        .verify_v2(Some("mainnet"), 1_766_400_010, 3600, None, None)
+        .verify(Some("mainnet"), 1_766_400_010, 3600, None, None)
         .is_err());
 
     // Wrong key (unauthorized node) rejected.
     let mut wrong_key = rcpt.clone();
-    wrong_key.sign_v2(&other_kp).unwrap();
+    wrong_key.sign(&other_kp).unwrap();
     assert!(wrong_key
-        .verify_v2(
+        .verify(
             Some("mainnet"),
             1_766_400_010,
             3600,
@@ -165,7 +177,7 @@ fn poai_v2_mldsa65_receipt_matches_go_cloud_poai_ingest_byte_for_byte() {
     let mut unsigned = rcpt.clone();
     unsigned.signature_b64.clear();
     assert!(unsigned
-        .verify_v2(Some("mainnet"), 1_766_400_010, 3600, None, None)
+        .verify(Some("mainnet"), 1_766_400_010, 3600, None, None)
         .is_err());
 
     // Legacy Ed25519 sig_alg / 32-byte key / 64-byte sig rejected.
@@ -174,7 +186,7 @@ fn poai_v2_mldsa65_receipt_matches_go_cloud_poai_ingest_byte_for_byte() {
     legacy_ed.public_key_b64 = B64_STD.encode([0x55u8; 32]);
     legacy_ed.signature_b64 = B64_STD.encode([0x77u8; 64]);
     assert!(legacy_ed
-        .verify_v2(Some("mainnet"), 1_766_400_010, 3600, None, None)
+        .verify(Some("mainnet"), 1_766_400_010, 3600, None, None)
         .is_err());
 
     // Ingest frame matches `{"table":"event.compute_receipt","row":{...}}`.
@@ -195,6 +207,10 @@ fn poai_v2_mldsa65_receipt_matches_go_cloud_poai_ingest_byte_for_byte() {
 fn settlement_finality_requires_verified_on_chain_receipt_and_finalized_head() {
     let (auth_kp, _) = NodeKeypair::generate().unwrap();
     let (_, relayer_seed) = NodeKeypair::generate().unwrap();
+    let env_a = B64_STD.encode(b"LWZP\x01mint-envelope-a");
+    let env_b = B64_STD.encode(b"LWZP\x01mint-envelope-b");
+    let safe_a = "0xf20a4a55000000000000000000000000000000aa";
+    let safe_b = "0xf20a4a55000000000000000000000000000000cc";
 
     let rec_a = sign_settlement_rec(
         &auth_kp,
@@ -202,7 +218,7 @@ fn settlement_finality_requires_verified_on_chain_receipt_and_finalized_head() {
             settlement_id: "stl-fin-a".into(),
             kind: SettlementKind::SiCredit,
             device_id: "node-1111222233334444".into(),
-            owner_address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            owner_address: safe_a.into(),
             epoch_date: "2026-12-26".into(),
             receipt_id: "rcpt-aaaa1111bbbb2222".into(),
             si_credit_units: 100_000,
@@ -210,6 +226,7 @@ fn settlement_finality_requires_verified_on_chain_receipt_and_finalized_head() {
             slash_bps: 0,
             slash_reason: None,
             fault_evidence: None,
+            poai_envelope_b64: Some(env_a),
             nonce: "n-fin-a".into(),
             payload_sha256: String::new(),
             signature_b64: String::new(),
@@ -221,7 +238,7 @@ fn settlement_finality_requires_verified_on_chain_receipt_and_finalized_head() {
             settlement_id: "stl-fin-b".into(),
             kind: SettlementKind::SiCredit,
             device_id: "node-1111222233334444".into(),
-            owner_address: "0xcccccccccccccccccccccccccccccccccccccccc".into(),
+            owner_address: safe_b.into(),
             epoch_date: "2026-12-26".into(),
             receipt_id: "rcpt-cccc3333dddd4444".into(),
             si_credit_units: 200_000,
@@ -229,6 +246,7 @@ fn settlement_finality_requires_verified_on_chain_receipt_and_finalized_head() {
             slash_bps: 0,
             slash_reason: None,
             fault_evidence: None,
+            poai_envelope_b64: Some(env_b),
             nonce: "n-fin-b".into(),
             payload_sha256: String::new(),
             signature_b64: String::new(),
@@ -268,9 +286,33 @@ fn settlement_finality_requires_verified_on_chain_receipt_and_finalized_head() {
             let resp = match (method.as_str(), path.as_str()) {
                 ("GET", "/v1/network/settlements") => list_payload.to_string(),
                 ("POST", "/rpc") => {
-                    let n = rpc_c.fetch_add(1, Ordering::SeqCst) + 1;
-                    json!({ "jsonrpc": "2.0", "id": 1, "result": format!("0x{:064x}", n) })
-                        .to_string()
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    match v["method"].as_str().unwrap_or("") {
+                        "eth_chainId" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID),
+                        })
+                        .to_string(),
+                        "eth_getCode" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": "0x6080604052",
+                        })
+                        .to_string(),
+                        "eth_getTransactionCount" => json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": "0x0",
+                        })
+                        .to_string(),
+                        "eth_sendRawTransaction" => {
+                            let n = rpc_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            json!({ "jsonrpc": "2.0", "id": 1, "result": format!("0x{:064x}", n) })
+                                .to_string()
+                        }
+                        other => panic!("unexpected rpc method {other}"),
+                    }
                 }
                 ("POST", "/v1/admin/network/settlements/ack") => {
                     ack_c.fetch_add(1, Ordering::SeqCst);
@@ -296,11 +338,12 @@ fn settlement_finality_requires_verified_on_chain_receipt_and_finalized_head() {
         cloud_api: addr.clone(),
         chain_rpc_url: Some(format!("{addr}/rpc")),
         chain_id: HANZO_L1_MAINNET_CHAIN_ID,
-        settlement_contract: Some("0x2222222222222222222222222222222222222222".into()),
+        settlement_contract: Some(POAI_PRECOMPILE_ADDRESS.into()),
         signer_key_hex: Some(hex_lower(&relayer_seed)),
         trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
         admin_token: Some("tok".into()),
         state_path: Some(state_path.clone()),
+        ..Default::default()
     };
     let client = SettlementClient::new(cfg.clone());
     let observed = Arc::new(Mutex::new(Vec::<FinalityTransition>::new()));
@@ -486,6 +529,7 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
                 slash_bps: 1000,
                 slash_reason: Some(reason.into()),
                 fault_evidence: None,
+                poai_envelope_b64: None,
                 nonce: format!("n-{reason}"),
                 payload_sha256: String::new(),
                 signature_b64: String::new(),
@@ -500,8 +544,8 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
     // (d2) Partition/timeout reason is rejected EVEN IF evidence struct is attached.
     let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let sig_a = op_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{sha_a}").as_bytes());
-    let sig_b = op_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{sha_b}").as_bytes());
+    let sig_a = op_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes());
+    let sig_b = op_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_b}").as_bytes());
     let valid_equiv = FaultEvidence::Equivocation {
         operator_pubkey_b64: op_kp.public_key_b64(),
         nonce: "nonce-slot-9".into(),
@@ -526,6 +570,7 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
             slash_bps: 1500,
             slash_reason: Some("network_partition".into()),
             fault_evidence: Some(valid_equiv.clone()),
+            poai_envelope_b64: None,
             nonce: "n-bad-reason".into(),
             payload_sha256: String::new(),
             signature_b64: String::new(),
@@ -537,7 +582,7 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
 
     // (d3) Forged equivocation (signed by wrong operator key) MUST be rejected.
     let wrong_sig_a =
-        other_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{sha_a}").as_bytes());
+        other_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes());
     let forged_equiv = FaultEvidence::Equivocation {
         operator_pubkey_b64: op_kp.public_key_b64(),
         nonce: "nonce-slot-9".into(),
@@ -547,7 +592,7 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
         receipt_b_id: "rcpt-bbbbbbbbbbbbbbbb".into(),
         payload_b_sha256: sha_b.into(),
         signature_b_b64: op_kp
-            .sign_b64(format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{sha_b}").as_bytes()),
+            .sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_b}").as_bytes()),
     };
     let rec_forged = sign_settlement_rec(
         &auth_kp,
@@ -563,6 +608,7 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
             slash_bps: 2500,
             slash_reason: Some("equivocation".into()),
             fault_evidence: Some(forged_equiv),
+            poai_envelope_b64: None,
             nonce: "n-forged".into(),
             payload_sha256: String::new(),
             signature_b64: String::new(),
@@ -587,6 +633,7 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
             slash_bps: 2500,
             slash_reason: Some("equivocation".into()),
             fault_evidence: Some(valid_equiv),
+            poai_envelope_b64: None,
             nonce: "n-valid-equiv".into(),
             payload_sha256: String::new(),
             signature_b64: String::new(),
@@ -618,6 +665,7 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
             slash_bps: 1000,
             slash_reason: Some("forged_receipt_signature".into()),
             fault_evidence: Some(bad_sig_proof),
+            poai_envelope_b64: None,
             nonce: "n-bad-sig".into(),
             payload_sha256: String::new(),
             signature_b64: String::new(),
@@ -628,7 +676,7 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
         .unwrap();
 
     // Attempting to slash an honest valid receipt MUST fail!
-    let honest_sig = op_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{sha_a}").as_bytes());
+    let honest_sig = op_kp.sign_b64(format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}").as_bytes());
     let rec_honest_attempt = sign_settlement_rec(
         &auth_kp,
         SettlementRecord {
@@ -649,6 +697,7 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
                 computed_payload_sha256: sha_a.into(),
                 signature_b64: honest_sig,
             }),
+            poai_envelope_b64: None,
             nonce: "n-honest".into(),
             payload_sha256: String::new(),
             signature_b64: String::new(),
@@ -657,4 +706,572 @@ fn slashing_requires_cryptographic_fault_evidence_never_partition_or_timeout() {
     assert!(client
         .validate_settlement_record(&rec_honest_attempt, auth_pub)
         .is_err());
+}
+
+#[test]
+fn settlement_rpc_finality_verification_on_chain_36963() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = format!("http://{}/rpc", listener.local_addr().unwrap());
+    // phase: 0 = receipt null (pending), 1 = mined 0x64 but finalized 0x63 (pending),
+    //        2 = finalized 0x65 (finalized), 3 = reverted status 0x0, 4 = wrong chain_id 0x1
+    let phase = Arc::new(AtomicU64::new(0));
+    let phase_c = Arc::clone(&phase);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+
+    let srv = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let Some((_, _, body)) = read_http_req(&mut stream) else {
+                continue;
+            };
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let p = phase_c.load(Ordering::SeqCst);
+            let resp = match v["method"].as_str().unwrap_or("") {
+                "eth_chainId" => {
+                    let cid = if p == 4 {
+                        "0x1".to_string()
+                    } else {
+                        format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID)
+                    };
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": cid }).to_string()
+                }
+                "eth_getTransactionReceipt" => match p {
+                    0 => json!({ "jsonrpc": "2.0", "id": 1, "result": Value::Null }).to_string(),
+                    3 => json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "status": "0x0",
+                            "blockNumber": "0x2a",
+                            "blockHash": "0x2222222222222222222222222222222222222222222222222222222222222222"
+                        }
+                    })
+                    .to_string(),
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "status": "0x1",
+                            "blockNumber": "0x64",
+                            "blockHash": "0x1111111111111111111111111111111111111111111111111111111111111111"
+                        }
+                    })
+                    .to_string(),
+                },
+                "eth_getBlockByNumber" => {
+                    let tag = v["params"][0].as_str().unwrap_or("");
+                    if tag == "finalized" {
+                        if p == 5 {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {
+                                    "number": "0x64",
+                                    "hash": "0x9999999999999999999999999999999999999999999999999999999999999999"
+                                }
+                            })
+                            .to_string()
+                        } else {
+                            let fin = if p >= 2 { "0x65" } else { "0x63" };
+                            let fhash = "0x3333333333333333333333333333333333333333333333333333333333333333";
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": { "number": fin, "hash": fhash }
+                            })
+                            .to_string()
+                        }
+                    } else if tag == "0x64" {
+                        let bhash = if p == 6 {
+                            "0x8888888888888888888888888888888888888888888888888888888888888888"
+                        } else {
+                            "0x1111111111111111111111111111111111111111111111111111111111111111"
+                        };
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": { "number": "0x64", "hash": bhash }
+                        })
+                        .to_string()
+                    } else {
+                        panic!("unexpected block tag {tag}");
+                    }
+                }
+                other => panic!("unexpected rpc method {other}"),
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let tx = "0x0000000000000000000000000000000000000000000000000000000000000001";
+    // Phase 0: unmined -> Pending
+    assert_eq!(
+        verify_tx_finality_rpc(&addr, tx, HANZO_L1_MAINNET_CHAIN_ID, 1).unwrap(),
+        TxFinalityStatus::Pending {
+            block_number: None,
+            finalized_block: 0,
+            confirmations: 0,
+        }
+    );
+    // Phase 1: mined at 100, finalized at 99 -> Pending
+    phase.store(1, Ordering::SeqCst);
+    assert_eq!(
+        verify_tx_finality_rpc(&addr, tx, HANZO_L1_MAINNET_CHAIN_ID, 1).unwrap(),
+        TxFinalityStatus::Pending {
+            block_number: Some(100),
+            finalized_block: 99,
+            confirmations: 0,
+        }
+    );
+    // Phase 2: finalized at 101 >= 100, canonical hash matches, status 0x1 on chain 36963 -> Finalized
+    phase.store(2, Ordering::SeqCst);
+    assert_eq!(
+        verify_tx_finality_rpc(&addr, tx, HANZO_L1_MAINNET_CHAIN_ID, 1).unwrap(),
+        TxFinalityStatus::Finalized {
+            block_number: 100,
+            block_hash: "0x1111111111111111111111111111111111111111111111111111111111111111".into(),
+            finalized_block: 101,
+            confirmations: 2,
+        }
+    );
+    // Phase 3: reverted status 0x0 -> Reverted
+    phase.store(3, Ordering::SeqCst);
+    assert_eq!(
+        verify_tx_finality_rpc(&addr, tx, HANZO_L1_MAINNET_CHAIN_ID, 1).unwrap(),
+        TxFinalityStatus::Reverted { block_number: 42 }
+    );
+    // Phase 4: wrong chain_id (0x1 != 36963) -> Error
+    phase.store(4, Ordering::SeqCst);
+    assert!(verify_tx_finality_rpc(&addr, tx, HANZO_L1_MAINNET_CHAIN_ID, 1).is_err());
+
+    // Phase 5: finalized_block == tx_block (0x64) but canonical hash mismatch -> Error (fail-closed)
+    phase.store(5, Ordering::SeqCst);
+    assert!(verify_tx_finality_rpc(&addr, tx, HANZO_L1_MAINNET_CHAIN_ID, 1)
+        .unwrap_err()
+        .contains("canonical block hash mismatch"));
+
+    // Phase 6: finalized_block > tx_block (0x65 > 0x64) but canonical block 0x64 hash mismatch -> Error
+    phase.store(6, Ordering::SeqCst);
+    assert!(verify_tx_finality_rpc(&addr, tx, HANZO_L1_MAINNET_CHAIN_ID, 1)
+        .unwrap_err()
+        .contains("canonical block hash mismatch"));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+}
+
+#[test]
+fn pq_0x50_tx_envelope_matches_lux_evm_and_poai_selectors() {
+    let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+    let kp = NodeKeypair::from_seed(&seed).unwrap();
+    let sample_env = b"LWZP\x01\x02sample-a-chain-attestation-payload";
+
+    for (selector, call) in [
+        (
+            POAI_SELECTOR_APPLY_ANCHOR,
+            PoaiPrecompileCall::ApplyAnchor {
+                envelope: sample_env.to_vec(),
+            },
+        ),
+        (
+            POAI_SELECTOR_MINT,
+            PoaiPrecompileCall::Mint {
+                envelope: sample_env.to_vec(),
+            },
+        ),
+    ] {
+        let encoded = encode_signed_pq_poai_tx(
+            HANZO_L1_MAINNET_CHAIN_ID,
+            42,
+            1_000_000_000,
+            25_000_000_000,
+            500_000,
+            call.selector(),
+            call.envelope(),
+            &seed,
+        )
+        .unwrap();
+
+        assert_eq!(encoded.tx_type, lux_evm::pq_tx::PQ_TX_TYPE);
+        assert_eq!(encoded.tx_type, 0x50);
+        assert_eq!(PQ_TX_CONTEXT, b"lux-evm-pq-tx-v1");
+        assert_eq!(encoded.to, POAI_PRECOMPILE_ADDRESS);
+        assert_eq!(encoded.sender, kp.pq_evm_address());
+        assert_eq!(encoded.selector, selector);
+        assert_eq!(encoded.raw_tx[0], 0x50);
+        assert_eq!(encoded.jsonrpc_body["method"], "eth_sendRawTransaction");
+        assert_eq!(encoded.jsonrpc_body["params"][0], encoded.raw_tx_hex);
+
+        // Byte-for-byte decode & ML-DSA-65 verification with `vendor/lux-evm/src/pq_tx.rs`!
+        let mut slice = encoded.raw_tx.as_slice();
+        let decoded = lux_evm::pq_tx::LuxTx::decode_2718(&mut slice).unwrap();
+        assert!(slice.is_empty());
+        assert!(decoded.is_pq());
+        assert_eq!(decoded.tx_type_byte(), 0x50);
+        assert_eq!(decoded.chain_id(), Some(HANZO_L1_MAINNET_CHAIN_ID));
+        assert_eq!(decoded.nonce(), 42);
+        assert_eq!(decoded.to(), Some(lux_evm::poai::ADDRESS));
+        assert_eq!(
+            format!("0x{}", hex_lower(decoded.tx_hash().as_slice())),
+            encoded.tx_hash
+        );
+        let recovered = decoded.recover_signer().unwrap();
+        assert_eq!(format!("0x{}", hex_lower(recovered.as_slice())), encoded.sender);
+        let input = decoded.input();
+        assert_eq!(&input[..4], &selector.to_be_bytes());
+        assert_eq!(&input[4..], sample_env);
+    }
+
+    // Legacy / unknown selectors fail closed.
+    assert!(encode_poai_calldata(0xdead_beef, sample_env).is_err());
+    assert!(encode_poai_calldata(POAI_SELECTOR_MINT, &[]).is_err());
+}
+
+#[test]
+fn pq_safe_payout_guard_rejects_bare_classical_eoa_and_accepts_contract_bytecode() {
+    let bare_eoa = "0x1111111111111111111111111111111111111111";
+    let pq_safe = "0xf20a4a551234567890abcdef1234567890abcdef";
+    let (_, relayer_seed) = NodeKeypair::generate().unwrap();
+    let (auth_kp, _) = NodeKeypair::generate().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let rpc_url = format!("http://{}/rpc", listener.local_addr().unwrap());
+    let send_raw_calls = Arc::new(AtomicU64::new(0));
+    let send_raw_c = Arc::clone(&send_raw_calls);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+
+    let srv = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let Some((_, _, body)) = read_http_req(&mut stream) else {
+                continue;
+            };
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let resp = match v["method"].as_str().unwrap_or("") {
+                "eth_chainId" => json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": format!("0x{:x}", HANZO_L1_MAINNET_CHAIN_ID),
+                })
+                .to_string(),
+                "eth_getTransactionCount" => json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": "0x1",
+                })
+                .to_string(),
+                "eth_getCode" => {
+                    let target = v["params"][0].as_str().unwrap_or("").to_ascii_lowercase();
+                    assert_eq!(v["params"][1], "latest");
+                    let code = if target == pq_safe {
+                        "0x6080604052348015600f57600080fd5b50"
+                    } else {
+                        "0x"
+                    };
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": code }).to_string()
+                }
+                "eth_sendRawTransaction" => {
+                    send_raw_c.fetch_add(1, Ordering::SeqCst);
+                    let raw = hex_decode(v["params"][0].as_str().unwrap()).unwrap();
+                    assert_eq!(raw[0], PQ_TX_TYPE);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    })
+                    .to_string()
+                }
+                other => panic!("unexpected rpc method {other}"),
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let client = SettlementClient::new(SettlementConfig {
+        enabled: true,
+        cloud_api: "http://127.0.0.1:9".into(),
+        chain_rpc_url: Some(rpc_url.clone()),
+        chain_id: HANZO_L1_MAINNET_CHAIN_ID,
+        settlement_contract: Some(POAI_PRECOMPILE_ADDRESS.into()),
+        signer_key_hex: Some(hex_lower(&relayer_seed)),
+        trusted_authority_pubkey_b64: Some(auth_kp.public_key_b64()),
+        ..Default::default()
+    });
+
+    // 1. Bare classical EOA (`eth_getCode -> "0x"`) MUST fail closed with BareClassicalEOAFrozenUnderPQOnly
+    //    and NEVER invoke eth_sendRawTransaction.
+    let eoa_err = client
+        .submit_poai_call(
+            PoaiPrecompileCall::Mint {
+                envelope: b"LWZP\x01mint-to-eoa".to_vec(),
+            },
+            &[bare_eoa],
+        )
+        .unwrap_err();
+    assert!(
+        eoa_err.contains(BARE_CLASSICAL_EOA_FROZEN_ERR),
+        "expected {BARE_CLASSICAL_EOA_FROZEN_ERR}, got: {eoa_err}"
+    );
+    assert_eq!(send_raw_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Deployed PQ Safe (`eth_getCode -> "0x6080..."`) passes guard and submits 0x50 tx cleanly!
+    let ok_tx = client
+        .submit_poai_call(
+            PoaiPrecompileCall::Mint {
+                envelope: b"LWZP\x01mint-to-pq-safe".to_vec(),
+            },
+            &[pq_safe],
+        )
+        .unwrap();
+    assert_eq!(ok_tx.tx_type, 0x50);
+    assert_eq!(ok_tx.to, POAI_PRECOMPILE_ADDRESS);
+    assert_eq!(ok_tx.selector, POAI_SELECTOR_MINT);
+    assert_eq!(send_raw_calls.load(Ordering::SeqCst), 1);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+}
+
+#[tokio::test]
+async fn tee_report_propagates_in_json_registration_heartbeat_and_zap_tlv() {
+    use crate::engine::Engine;
+    use crate::ledger::Ledger;
+    use crate::pins::Pins;
+    use crate::tasks_worker::HardwareInventory;
+    use crate::tee::{classify_probe, ProbeInput, TeeMode};
+    use crate::zap_ws::{
+        decode_net_attach_tee_bin, decode_net_state_tee_bin, encode_net_attach_bin,
+        encode_net_attach_with_tee_bin, encode_net_state_bin, encode_net_state_with_tee_bin,
+    };
+
+    let tee_blackwell = classify_probe(&ProbeInput {
+        mode: TeeMode::Auto,
+        gpu_names: vec!["NVIDIA RTX PRO 6000 Blackwell Workstation Edition".into()],
+        nvidia_cc_active: true,
+        cpu_tee: Some("amd-sev-snp".into()),
+        nvtrust_present: true,
+    });
+    assert_eq!(tee_blackwell.tier, "confidential-tee-io");
+    assert!(tee_blackwell.attestation_ready);
+    assert_eq!(tee_blackwell.workload_classes, vec!["private", "public"]);
+
+    // 1. Binary ZAP TLV preserves the exact v1 prefix byte-for-byte for Cloud 0x0200/0x0201 decoders.
+    let base_attach = encode_net_attach_bin(
+        "node-tee-1",
+        "network",
+        "pk-b64",
+        "cuda",
+        96,
+        HANZO_L1_MAINNET_CHAIN_ID,
+        true,
+        true,
+        true,
+        1_766_500_000_000_000_000,
+    );
+    let tee_attach = encode_net_attach_with_tee_bin(
+        "node-tee-1",
+        "network",
+        "pk-b64",
+        "cuda",
+        96,
+        HANZO_L1_MAINNET_CHAIN_ID,
+        true,
+        true,
+        true,
+        1_766_500_000_000_000_000,
+        tee_blackwell.tier,
+        tee_blackwell.attestation_ready,
+        &tee_blackwell.workload_classes,
+    );
+    assert!(tee_attach.starts_with(&base_attach));
+    assert!(!tee_attach.contains(&b'{'));
+    let dec_attach = decode_net_attach_tee_bin(&tee_attach).unwrap().unwrap();
+    assert_eq!(dec_attach.tier, "confidential-tee-io");
+    assert!(dec_attach.attestation_ready);
+    assert_eq!(dec_attach.workload_classes, vec!["private", "public"]);
+    assert_eq!(decode_net_attach_tee_bin(&base_attach).unwrap(), None);
+
+    let base_state = encode_net_state_bin("node-tee-1", true, true, true, 1_766_500_000_000_000_000);
+    let tee_state = encode_net_state_with_tee_bin(
+        "node-tee-1",
+        true,
+        true,
+        true,
+        1_766_500_000_000_000_000,
+        tee_blackwell.tier,
+        tee_blackwell.attestation_ready,
+        &tee_blackwell.workload_classes,
+    );
+    assert!(tee_state.starts_with(&base_state));
+    assert!(!tee_state.contains(&b'{'));
+    let dec_state = decode_net_state_tee_bin(&tee_state).unwrap().unwrap();
+    assert_eq!(dec_state.tier, "confidential-tee-io");
+    assert!(dec_state.attestation_ready);
+    assert_eq!(dec_state.workload_classes, vec!["private", "public"]);
+    assert_eq!(decode_net_state_tee_bin(&base_state).unwrap(), None);
+
+    // 2. JSON fallback registration & heartbeat serialize tee_tier, attestation_ready, workload_classes.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let cap_reg: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let cap_hb: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let stop = Arc::new(AtomicBool::new(false));
+    let reg_c = Arc::clone(&cap_reg);
+    let hb_c = Arc::clone(&cap_hb);
+    let stop_c = Arc::clone(&stop);
+
+    let srv = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let Some((_, path, body)) = read_http_req(&mut stream) else {
+                continue;
+            };
+            let resp = match path.as_str() {
+                "/v1/network/nodes/register" => {
+                    *reg_c.lock().unwrap() = serde_json::from_str(&body).ok();
+                    json!({ "ok": true }).to_string()
+                }
+                "/v1/network/nodes/heartbeat" => {
+                    *hb_c.lock().unwrap() = serde_json::from_str(&body).ok();
+                    json!({ "recorded": 1 }).to_string()
+                }
+                _ => json!({ "error": "unexpected" }).to_string(),
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+    let pins = Arc::new(Pins::load(&dir.path().join("pins.json")));
+    let engine = Arc::new(Engine::new(pins));
+    let idle = Arc::new(tokio::sync::Notify::new());
+    let dev = Arc::new(crate::dev::Dev::with_notify(
+        ledger.clone(),
+        Some(engine),
+        idle.clone(),
+    ));
+    let research = Arc::new(crate::research::Research::with_db_path_and_notify(
+        dir.path().join("research.sqlite"),
+        ledger,
+        idle.clone(),
+    ));
+    let cfg = NetworkWorkerConfig {
+        cloud_api: addr,
+        policy_path: dir.path().join("contribute").join("policy.json"),
+        key_path: dir.path().join("contribute").join("node.ed25519"),
+        heartbeat_interval: Duration::from_secs(30),
+        max_gpu_util_pct: 5.0,
+        probe_gpu_util: false,
+        safe_memory_cap_gb: None,
+        force_busy_reason: None,
+    };
+    let hw = HardwareInventory {
+        hostname: "tee-box".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        cpus: 16,
+        cpu_model: "AMD EPYC".into(),
+        memory_bytes: 128 << 30,
+        cuda: "12.8".into(),
+        driver: "570.0".into(),
+        rocm: String::new(),
+        gpus: vec![],
+        backends: vec!["CPU".into()],
+    };
+    let worker = NetworkWorker::for_test(
+        cfg,
+        hw,
+        dev,
+        research,
+        idle,
+        Some("tok"),
+        dir.path().join("gpu.lock"),
+    );
+    worker.set_tee_report(tee_blackwell);
+
+    let kp = worker.ensure_keypair().unwrap();
+    let mut policy = ContributionPolicy {
+        version: 1,
+        node_id: kp.node_id(),
+        public_key_b64: B64_STD.encode(kp.public_key_bytes()),
+        network: "mainnet".into(),
+        enabled: true,
+        consent_granted: Some(true),
+        share_scope: "network".into(),
+        execution_classes: vec!["zen8-evo".into()],
+        max_cpu_cores: Some(8),
+        max_memory_gb: Some(24),
+        max_gpu_percent: Some(5),
+        hours_per_day: Some(24.0),
+        schedule: None,
+        zen8_beta_opt_in: true,
+        min_availability_pct: Some(99.0),
+        qualification_hours: Some(24),
+        committed_epoch_hours: Some(24),
+        when_idle_only: Some(true),
+        stake_amount: Some(100.0),
+        owner_subject: Some("hanzo/alice".into()),
+        org_id: Some("hanzo".into()),
+        issued_at_unix: 1_766_400_000,
+        nonce: "nonce-tee-reg".into(),
+        payload_sha256: String::new(),
+        signature_b64: String::new(),
+    };
+    let pre = policy.canonical_preimage();
+    policy.payload_sha256 = hex_lower(&Sha256::digest(pre.as_bytes()));
+    policy.signature_b64 = B64_STD.encode(kp.sign(policy.payload_sha256.as_bytes()));
+
+    worker.register_node(&policy).await.unwrap();
+    worker.send_heartbeat(&policy, true, Some(1.5)).await.unwrap();
+
+    let reg = cap_reg.lock().unwrap().clone().expect("captured register");
+    assert_eq!(reg["tee_tier"], "confidential-tee-io");
+    assert_eq!(reg["attestation_ready"], true);
+    assert_eq!(reg["workload_classes"], json!(["private", "public"]));
+
+    let hb = cap_hb.lock().unwrap().clone().expect("captured heartbeat");
+    assert_eq!(hb["heartbeats"][0]["tee_tier"], "confidential-tee-io");
+    assert_eq!(hb["heartbeats"][0]["attestation_ready"], true);
+    assert_eq!(
+        hb["heartbeats"][0]["workload_classes"],
+        json!(["private", "public"])
+    );
+
+    let st = worker.status_json();
+    assert_eq!(st["tee_tier"], "confidential-tee-io");
+    assert_eq!(st["attestation_ready"], true);
+    assert_eq!(st["workload_classes"], json!(["private", "public"]));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
 }

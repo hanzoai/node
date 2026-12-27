@@ -17,18 +17,19 @@ use crate::ha::store::{
     records_fit, snapshot_fits, GroupOp, GroupOut, GroupResult, LogCheck, MvccStore,
 };
 use crate::ha::zap::{
-    code_to_error, decode_append_req, decode_append_resp, decode_batch_ops,
-    decode_bft_commit_req, decode_bft_sync_req, decode_bft_sync_resp, decode_bft_vote_req,
-    decode_bft_vote_resp, decode_forward_write_req, decode_forward_write_resp, decode_heartbeat,
-    decode_position_bytes, decode_read_index_resp, decode_records_bundle, decode_snapshot_payload,
-    decode_sync_req, decode_sync_resp, encode_append_req, encode_append_resp, encode_batch_ops,
-    encode_bft_commit_req, encode_bft_sync_req, encode_bft_sync_resp, encode_bft_vote_req,
-    encode_bft_vote_resp, encode_forward_write_req, encode_forward_write_resp, encode_heartbeat,
-    encode_position_bytes, encode_read_index_resp, encode_records_bundle, encode_snapshot_payload,
-    encode_sync_req, encode_sync_resp, error_to_code, read_frame_async, write_frame_async,
-    AppendReq, AppendResp, BftCommitReq, BftSyncReq, BftSyncResp, BftVoteReq, BftVoteResp,
-    ForwardWriteReq, ForwardWriteResp, HeartbeatMsg, ReadIndexResp, SnapshotData, SyncReq,
-    SyncResp, WalRecord, ZapFrame, ERR_CODE_NONE, ERR_CODE_NO_LEADER, MSG_APPEND_REQ, MSG_APPEND_RESP,
+    code_to_error, configure_low_latency_tcp, decode_append_req, decode_append_resp,
+    decode_batch_ops, decode_bft_commit_req, decode_bft_sync_req, decode_bft_sync_resp,
+    decode_bft_vote_req, decode_bft_vote_resp, decode_forward_write_req, decode_forward_write_resp,
+    decode_heartbeat, decode_position_bytes, decode_read_index_resp, decode_records_bundle,
+    decode_snapshot_payload, decode_sync_req, decode_sync_resp, encode_append_req,
+    encode_append_resp, encode_batch_ops, encode_bft_commit_req, encode_bft_sync_req,
+    encode_bft_sync_resp, encode_bft_vote_req, encode_bft_vote_resp, encode_forward_write_req,
+    encode_forward_write_resp, encode_heartbeat, encode_position_bytes, encode_read_index_resp,
+    encode_records_bundle, encode_snapshot_payload, encode_sync_req, encode_sync_resp,
+    error_to_code, read_frame_async, write_frame_async_with_buf, AppendReq, AppendResp,
+    BftCommitReq, BftSyncReq, BftSyncResp, BftVoteReq, BftVoteResp, ForwardWriteReq,
+    ForwardWriteResp, HeartbeatMsg, ReadIndexResp, SnapshotData, SyncReq, SyncResp, WalRecord,
+    ZapFrame, ERR_CODE_NONE, ERR_CODE_NO_LEADER, MSG_APPEND_REQ, MSG_APPEND_RESP,
     MSG_BFT_COMMIT_REQ, MSG_BFT_COMMIT_RESP, MSG_BFT_SYNC_REQ, MSG_BFT_SYNC_RESP,
     MSG_BFT_VOTE_REQ, MSG_BFT_VOTE_RESP, MSG_COMPACT, MSG_FORWARD_WRITE_REQ,
     MSG_FORWARD_WRITE_RESP, MSG_HEARTBEAT_REQ, MSG_HEARTBEAT_RESP, MSG_READ_INDEX_REQ,
@@ -381,6 +382,7 @@ async fn bind_reuseaddr_listener(listen_addr: &str) -> io::Result<TcpListener> {
 
 struct PooledConn {
     stream: BufReader<TcpStream>,
+    write_buf: Vec<u8>,
     last_used: Instant,
 }
 
@@ -458,7 +460,7 @@ impl ZapTransport {
                 }
                 match ln.accept().await {
                     Ok((stream, _peer)) => {
-                        let _ = stream.set_nodelay(true);
+                        configure_low_latency_tcp(&stream);
                         let tr_conn = Arc::clone(&tr);
                         let b_conn = Arc::clone(&backend);
                         tokio::spawn(async move {
@@ -479,7 +481,8 @@ impl ZapTransport {
     }
 
     async fn serve_conn(&self, stream: TcpStream, backend: Arc<QuasarBackend>) {
-        let mut br = BufReader::with_capacity(64 * 1024, stream);
+        let mut br = BufReader::with_capacity(16 * 1024, stream);
+        let mut write_buf = Vec::new();
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return;
@@ -499,7 +502,14 @@ impl ZapTransport {
                     req_id: req.req_id,
                     payload: Vec::new(),
                 };
-                if !matches!(tokio::time::timeout(self.rpc_timeout, write_frame_async(br.get_mut(), &ack)).await, Ok(Ok(_))) {
+                if !matches!(
+                    tokio::time::timeout(
+                        self.rpc_timeout,
+                        write_frame_async_with_buf(br.get_mut(), &ack, &mut write_buf),
+                    )
+                    .await,
+                    Ok(Ok(_))
+                ) {
                     return;
                 }
             }
@@ -513,7 +523,7 @@ impl ZapTransport {
             };
             let write_res = tokio::time::timeout(
                 write_timeout,
-                write_frame_async(br.get_mut(), &resp),
+                write_frame_async_with_buf(br.get_mut(), &resp, &mut write_buf),
             )
             .await;
             match write_res {
@@ -567,9 +577,10 @@ impl ZapTransport {
     async fn dial(&self, addr: &str, timeout: Duration) -> io::Result<PooledConn> {
         match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
             Ok(Ok(s)) => {
-                let _ = s.set_nodelay(true);
+                configure_low_latency_tcp(&s);
                 Ok(PooledConn {
-                    stream: BufReader::with_capacity(64 * 1024, s),
+                    stream: BufReader::with_capacity(16 * 1024, s),
+                    write_buf: Vec::new(),
                     last_used: Instant::now(),
                 })
             }
@@ -658,8 +669,11 @@ impl ZapTransport {
             let started = tokio::time::Instant::now();
             let deadline = started + timeout;
             let start_deadline = started + start_budget;
-            match tokio::time::timeout_at(start_deadline, write_frame_async(pc.stream.get_mut(), &frame))
-                .await
+            match tokio::time::timeout_at(
+                start_deadline,
+                write_frame_async_with_buf(pc.stream.get_mut(), &frame, &mut pc.write_buf),
+            )
+            .await
             {
                 Ok(Ok(_)) => fate = Fate::Unknown,
                 Ok(Err(e)) => {
@@ -868,10 +882,41 @@ struct ClusterState {
     writer_synced_term: u64,
 }
 
+pub fn parse_peer_addr_overrides(raw: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for item in raw.split([',', ';', '\n']) {
+        let item = item.trim();
+        if let Some((id, addr)) = item.split_once('@') {
+            let id = id.trim();
+            let addr = addr.trim();
+            if !id.is_empty() && !addr.is_empty() {
+                out.insert(id.to_string(), addr.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_peer_addr_overrides_from_env(self_node: &str) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> =
+        crate::zt::consensus_quasar_overrides_from_env(self_node)
+            .into_iter()
+            .collect();
+    if let Ok(raw) = std::env::var("HANZO_HA_PEER_OVERRIDES") {
+        for (id, addr) in parse_peer_addr_overrides(&raw) {
+            if id != self_node {
+                out.insert(id, addr);
+            }
+        }
+    }
+    out
+}
+
 pub struct QuasarBackend {
     cfg: QuasarConfig,
     membership: StdRwLock<Membership>,
     membership_rev: AtomicI64,
+    peer_addr_overrides: HashMap<String, String>,
     store: Arc<MvccStore>,
     bft: Option<Arc<QuasarBftEngine>>,
     transport: Arc<ZapTransport>,
@@ -919,7 +964,15 @@ pub struct QuasarBackend {
 }
 
 impl QuasarBackend {
-    pub async fn open(mut cfg: QuasarConfig) -> Result<Arc<Self>, BackendError> {
+    pub async fn open(cfg: QuasarConfig) -> Result<Arc<Self>, BackendError> {
+        let overrides = resolve_peer_addr_overrides_from_env(&cfg.node_id);
+        Self::open_with_overrides(cfg, overrides).await
+    }
+
+    pub async fn open_with_overrides(
+        mut cfg: QuasarConfig,
+        peer_addr_overrides: HashMap<String, String>,
+    ) -> Result<Arc<Self>, BackendError> {
         // A member acknowledges a write only after it is on stable storage.
         if cfg.is_clustered() {
             cfg.sync_writes = true;
@@ -1010,6 +1063,7 @@ impl QuasarBackend {
             cfg: cfg.clone(),
             membership: StdRwLock::new(initial_membership),
             membership_rev: AtomicI64::new(0),
+            peer_addr_overrides,
             store,
             bft,
             transport: Arc::clone(&transport),
@@ -1221,9 +1275,27 @@ impl QuasarBackend {
         refusal("quasar: member halted")
     }
 
-    /// Live peer list (reflects runtime `reconfigure_members` scaling).
+    fn resolve_peer_addr(&self, id: &str, configured: &str) -> String {
+        if id != self.cfg.node_id {
+            if let Some(ov) = self.peer_addr_overrides.get(id) {
+                return ov.clone();
+            }
+        }
+        configured.to_string()
+    }
+
+    /// Live peer list (reflects runtime `reconfigure_members` scaling and local ZT dial overrides).
     fn peers(&self) -> Vec<PeerInfo> {
-        self.membership.read().unwrap().peers.clone()
+        self.membership
+            .read()
+            .unwrap()
+            .peers
+            .iter()
+            .map(|p| PeerInfo {
+                id: p.id.clone(),
+                addr: self.resolve_peer_addr(&p.id, &p.addr),
+            })
+            .collect()
     }
 
     fn member_ids(&self) -> Vec<String> {
@@ -1243,7 +1315,10 @@ impl QuasarBackend {
             .peers
             .iter()
             .filter(|p| p.id != self.cfg.node_id)
-            .cloned()
+            .map(|p| PeerInfo {
+                id: p.id.clone(),
+                addr: self.resolve_peer_addr(&p.id, &p.addr),
+            })
             .collect()
     }
 
@@ -1254,7 +1329,7 @@ impl QuasarBackend {
             .peers
             .iter()
             .find(|p| p.id == id)
-            .map(|p| p.addr.clone())
+            .map(|p| self.resolve_peer_addr(&p.id, &p.addr))
     }
 
     fn quorum(&self) -> usize {

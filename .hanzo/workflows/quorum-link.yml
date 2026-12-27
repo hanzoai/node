@@ -40,7 +40,8 @@ jobs:
           git worktree prune
           git worktree add --detach "$at/base" "$BASE"
           git worktree add --detach "$at/red" "$BASE"
-          git -C "$at/red" checkout "$(git rev-parse HEAD)" -- daemon/src/ha/cluster
+          git -C "$at/red" checkout "$(git rev-parse HEAD)" -- daemon/src/ha/cluster/tests/lost_answer.rs
+          printf '\nmod lost_answer;\n' >> "$at/red/daemon/src/ha/cluster/tests.rs"
           git -C "$at/red" status --short
       - name: Fetch once, below 25 MB/s
         run: bash .hanzo/scripts/quorum.sh fetch "${RUNNER_TEMP:-/tmp}/base" .
@@ -73,3 +74,6 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 45
         run: bash .hanzo/scripts/quorum.sh units . 'ha::'
+      - name: Interrupted secure connection
+        if: ${{ !cancelled() }}
+        run: bash .hanzo/scripts/quorum.sh units . a_secure_connect_that_is_cut_off_is_an_error_not_a_crash

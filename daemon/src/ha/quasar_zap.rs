@@ -16,6 +16,7 @@ use crate::ha::keeper_adapter::{
     Acl, CreateMode, KeeperAdapter, KeeperError, KeeperOp, KeeperOpResult, WatchEventType,
     ZNodeStat, SESSION_PASSWORD_LEN,
 };
+use crate::ha::zap::configure_low_latency_tcp;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use blst::min_pk::SecretKey as BlsSecretKey;
@@ -34,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
@@ -263,7 +264,8 @@ pub fn encode_zap_raw(op: u16, payload: &[u8]) -> Vec<u8> {
     buf
 }
 
-pub fn decode_zap_raw(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
+/// Zero-copy decode of a `lux.network/zap` v1/v2 frame into `(op, payload_slice)`.
+pub fn decode_zap_raw_view(raw: &[u8]) -> Option<(u16, &[u8])> {
     if raw.len() < ZAP_HEADER_SIZE + 8 {
         return None;
     }
@@ -297,7 +299,7 @@ pub fn decode_zap_raw(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
         raw[root_off + 7],
     ]) as usize;
     if len == 0 {
-        return Some((op, Vec::new()));
+        return Some((op, &[]));
     }
     let data_pos = (root_off as i64).checked_add(rel_off)?;
     if data_pos < ZAP_HEADER_SIZE as i64 {
@@ -308,9 +310,71 @@ pub fn decode_zap_raw(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
     if end > total_sz {
         return None;
     }
-    Some((op, raw[start..end].to_vec()))
+    Some((op, &raw[start..end]))
 }
 
+#[allow(dead_code)]
+pub fn decode_zap_raw(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let (op, slice) = decode_zap_raw_view(raw)?;
+    Some((op, slice.to_vec()))
+}
+
+/// Encodes `[corr_id:4][flag:4][ZAP hdr:16][root slot:8][payload]` in ONE single
+/// heap allocation (eliminating two intermediate Vec allocations + payload copies).
+pub fn encode_correlated_zap_raw(corr_id: u32, flag: u32, op: u16, payload: &[u8]) -> Vec<u8> {
+    let zap_total = ZAP_HEADER_SIZE + 8 + payload.len();
+    let mut out = Vec::with_capacity(ZAP_CORRELATED_HDR_SIZE + zap_total);
+    out.extend_from_slice(&corr_id.to_le_bytes());
+    out.extend_from_slice(&flag.to_le_bytes());
+    out.extend_from_slice(b"ZAP\0");
+    out.extend_from_slice(&ZAP_WIRE_VERSION_2.to_le_bytes());
+    out.extend_from_slice(&(op << 8).to_le_bytes());
+    out.extend_from_slice(&(ZAP_HEADER_SIZE as u32).to_le_bytes());
+    out.extend_from_slice(&(zap_total as u32).to_le_bytes());
+    if !payload.is_empty() {
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+    } else {
+        out.extend_from_slice(&[0u8; 8]);
+    }
+    out
+}
+
+/// Encodes a correlated ZAP v2 frame directly into ONE buffer by letting `write_payload`
+/// append payload bytes in-place and then patching the ZAP total size and root slot.
+fn encode_correlated_zap_raw_with(
+    corr_id: u32,
+    flag: u32,
+    op: u16,
+    payload_cap: usize,
+    write_payload: impl FnOnce(&mut Vec<u8>),
+) -> Vec<u8> {
+    let hdr_len = ZAP_CORRELATED_HDR_SIZE + ZAP_HEADER_SIZE + 8;
+    let mut out = Vec::with_capacity(hdr_len + payload_cap);
+    out.extend_from_slice(&corr_id.to_le_bytes());
+    out.extend_from_slice(&flag.to_le_bytes());
+    out.extend_from_slice(b"ZAP\0");
+    out.extend_from_slice(&ZAP_WIRE_VERSION_2.to_le_bytes());
+    out.extend_from_slice(&(op << 8).to_le_bytes());
+    out.extend_from_slice(&(ZAP_HEADER_SIZE as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // patched below
+    out.extend_from_slice(&[0u8; 8]); // root slot patched below
+    write_payload(&mut out);
+    let payload_len = out.len() - hdr_len;
+    let zap_total = (ZAP_HEADER_SIZE + 8 + payload_len) as u32;
+    let zap_off = ZAP_CORRELATED_HDR_SIZE;
+    out[zap_off + 12..zap_off + 16].copy_from_slice(&zap_total.to_le_bytes());
+    if payload_len > 0 {
+        out[zap_off + ZAP_HEADER_SIZE..zap_off + ZAP_HEADER_SIZE + 4]
+            .copy_from_slice(&8u32.to_le_bytes());
+        out[zap_off + ZAP_HEADER_SIZE + 4..zap_off + ZAP_HEADER_SIZE + 8]
+            .copy_from_slice(&(payload_len as u32).to_le_bytes());
+    }
+    out
+}
+
+#[allow(dead_code)]
 pub fn wrap_zap_correlated(corr_id: u32, flag: u32, zap_msg: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ZAP_CORRELATED_HDR_SIZE + zap_msg.len());
     out.extend_from_slice(&corr_id.to_le_bytes());
@@ -566,23 +630,23 @@ pub fn decode_quasar_read_resp(raw: &[u8]) -> Option<QuasarReadResponse> {
 const READ_RESP_OK_STAMP_OFFSET: usize = ZAP_CORRELATED_HDR_SIZE + ZAP_HEADER_SIZE + 8 + 1 + 4;
 
 /// Builds a correlated `0x3A` `ok=true` `QuasarReadResponse` frame with placeholder
-/// `(epoch=0, height=0, state_hash=[0; 32])` BEFORE acquiring `QuasarChainTracker`'s
-/// mutex so multi-megabyte responses (e.g. listing 10k+ parts) never copy bytes under
-/// the lock. Call [`patch_read_resp_stamp`] under the tracker lock right before send.
+/// `(epoch=0, height=0, state_hash=[0; 32])` in ONE single allocation BEFORE acquiring
+/// `QuasarChainTracker`'s mutex so multi-megabyte responses (e.g. listing 10k+ parts)
+/// never copy bytes under the lock or perform 3x intermediate copies.
+/// Call [`patch_read_resp_stamp`] under the tracker lock right before send.
 fn build_ok_read_resp_frame(corr_id: u32, data: Vec<u8>) -> Vec<u8> {
-    let placeholder = QuasarReadResponse {
-        ok: true,
-        err: String::new(),
-        epoch: 0,
-        height: 0,
-        state_hash: [0u8; 32],
-        data,
-    };
-    let rzap = encode_zap_raw(
+    encode_correlated_zap_raw_with(
+        corr_id,
+        ZAP_REQ_FLAG_RESP,
         ZAP_OP_CLIENT_READ_LINEARIZABLE,
-        &encode_quasar_read_resp(&placeholder),
-    );
-    wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &rzap)
+        1 + 4 + 8 + 8 + 32 + 4 + data.len(),
+        |dst| {
+            dst.push(1u8); // ok = true
+            dst.extend_from_slice(&0u32.to_be_bytes()); // err = ""
+            dst.extend_from_slice(&[0u8; 48]); // epoch(8) + height(8) + state_hash(32)
+            append_bytes_be(dst, &data);
+        },
+    )
 }
 
 fn patch_read_resp_stamp(frame: &mut [u8], epoch: u64, height: u64, state_hash: &[u8; 32]) {
@@ -632,12 +696,13 @@ pub fn decode_quasar_watch_event(raw: &[u8]) -> Option<QuasarWatchEvent> {
 // ── FIPS 204 ML-DSA-65 + BLS12-381 QuasarCert Signing & Verification ────────────
 
 /// Validator cryptographic signer producing dual-layer BLS12-381 + FIPS 204 ML-DSA-65
-/// signatures for `QuasarCert`.
+/// signatures for `QuasarCert`. Caches pre-expanded ML-DSA-65 and BLS12-381 signing keys
+/// so every certified commit avoids repeated SHAKE256 + NTT matrix expansion.
 #[derive(Clone)]
 pub struct QuasarValidatorSigner {
     pub node_id: String,
-    bls_sk: [u8; 32],
-    mldsa_seed: [u8; 32],
+    bls_sk: Arc<BlsSecretKey>,
+    mldsa_sk: Arc<SigningKey<MlDsa65>>,
     mldsa_pub_raw: Vec<u8>,
 }
 
@@ -678,8 +743,8 @@ impl QuasarValidatorSigner {
 
         Ok(Self {
             node_id: node_id.to_string(),
-            bls_sk: bls_sk.to_bytes(),
-            mldsa_seed,
+            bls_sk: Arc::new(bls_sk),
+            mldsa_sk: Arc::new(sk),
             mldsa_pub_raw,
         })
     }
@@ -693,8 +758,8 @@ impl QuasarValidatorSigner {
     }
 
     pub fn sign_mldsa65(&self, message: &[u8]) -> Result<Vec<u8>, String> {
-        let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(self.mldsa_seed));
-        let sig = sk
+        let sig = self
+            .mldsa_sk
             .expanded_key()
             .sign_deterministic(message, QUASAR_FIPS_MLDSA_CONTEXT)
             .map_err(|_| "quasar-zap: ML-DSA-65 signing failed".to_string())?;
@@ -702,9 +767,11 @@ impl QuasarValidatorSigner {
     }
 
     pub fn sign_bls(&self, message: &[u8]) -> Result<Vec<u8>, String> {
-        let sk = BlsSecretKey::from_bytes(&self.bls_sk)
-            .map_err(|e| format!("quasar-zap: invalid BLS secret key: {e:?}"))?;
-        Ok(sk.sign(message, BLS_QUASAR_DST, &[]).compress().to_vec())
+        Ok(self
+            .bls_sk
+            .sign(message, BLS_QUASAR_DST, &[])
+            .compress()
+            .to_vec())
     }
 }
 
@@ -1854,6 +1921,14 @@ impl QuasarZapServer {
                 if reaper_shutdown.load(Ordering::Acquire) {
                     return;
                 }
+                let st = reaper_adapter.backend_status();
+                if !st.has_quorum
+                    || (st.members.len() > 1
+                        && !st.writer_id.is_empty()
+                        && st.writer_id != st.node_id)
+                {
+                    continue;
+                }
                 if let Ok(reaped) = reaper_adapter.reap_expired_sessions_with_paths().await {
                     for (_sid, deleted_paths) in reaped {
                         if deleted_paths.is_empty() {
@@ -2161,7 +2236,7 @@ async fn accept_loop(
                 continue;
             }
         };
-        let _ = stream.set_nodelay(true);
+        configure_low_latency_tcp(&stream);
         if active_connections.load(Ordering::Acquire) >= max_conns {
             drop(stream);
             continue;
@@ -2393,7 +2468,10 @@ async fn serve_connection<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (raw_reader, mut writer) = tokio::io::split(stream);
+    // Buffer incoming TCP/TLS reads so each frame header + payload (and pipelined bursts)
+    // drain in one BiLock acquisition / syscall instead of two separate reads per frame.
+    let mut reader = BufReader::with_capacity(16 * 1024, raw_reader);
 
     // 1. ZAP v2 NodeID Handshake ([4B LE len][80B ZAP handshake]).
     let hs_raw = match tokio::time::timeout(Duration::from_secs(10), read_le_frame(&mut reader)).await
@@ -2444,7 +2522,7 @@ async fn serve_connection<S>(
         let write_timeout = conn_limits.write_timeout;
 
         tokio::spawn(async move {
-            let mut batch_buf = Vec::<u8>::with_capacity(ZAP_WRITE_CHUNK_SIZE);
+            let mut batch_buf = Vec::<u8>::with_capacity(4096);
             let mut pending_frame: Option<Vec<u8>> = None;
             let mut write_failed = false;
 
@@ -2721,15 +2799,13 @@ async fn serve_connection<S>(
                                     state_hash: [0u8; 32],
                                     data: Vec::new(),
                                 };
-                                let rzap = encode_zap_raw(
+                                let frame = encode_correlated_zap_raw(
+                                    corr_id,
+                                    ZAP_REQ_FLAG_RESP,
                                     ZAP_OP_CLIENT_READ_LINEARIZABLE,
                                     &encode_quasar_read_resp(&resp),
                                 );
-                                if !out_tx_c.send(wrap_zap_correlated(
-                                    corr_id,
-                                    ZAP_REQ_FLAG_RESP,
-                                    &rzap,
-                                )) {
+                                if !out_tx_c.send(frame) {
                                     break;
                                 }
                             }
@@ -2773,12 +2849,13 @@ async fn serve_connection<S>(
                                 ),
                             ),
                         };
-                        let rzap = encode_zap_raw(resp_op, &encode_lease_resp(&resp));
-                        if !out_tx_c.send(wrap_zap_correlated(
+                        let frame = encode_correlated_zap_raw(
                             corr_id,
                             ZAP_REQ_FLAG_RESP,
-                            &rzap,
-                        )) {
+                            resp_op,
+                            &encode_lease_resp(&resp),
+                        );
+                        if !out_tx_c.send(frame) {
                             break;
                         }
                     }
@@ -2841,21 +2918,25 @@ async fn serve_connection<S>(
         if flag != ZAP_REQ_FLAG_REQ {
             continue;
         }
-        let Some((op, payload)) = decode_zap_raw(inner_zap) else {
+        let Some((op, payload)) = decode_zap_raw_view(inner_zap) else {
             continue;
         };
 
         match op {
             ZAP_OP_CLIENT_APPLY_BATCH => {
-                let parsed = decode_quasar_apply_req(&payload);
+                let parsed = decode_quasar_apply_req(payload);
                 let Some((req_id, include_cert, items)) = parsed else {
                     let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
                         ok: false,
                         height: chain.last_height(),
                         err: "malformed ApplyBatch request".into(),
                     });
-                    let z = encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &ack);
-                    if !out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &z)) {
+                    if !out_tx.send(encode_correlated_zap_raw(
+                        corr_id,
+                        ZAP_REQ_FLAG_RESP,
+                        ZAP_OP_CLIENT_APPLY_BATCH,
+                        &ack,
+                    )) {
                         break ReadExit::Abort;
                     }
                     continue;
@@ -2869,8 +2950,12 @@ async fn serve_connection<S>(
                     height: chain.last_height(),
                     err: String::new(),
                 });
-                let ack_zap = encode_zap_raw(ZAP_OP_CLIENT_APPLY_BATCH, &ack);
-                if !out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &ack_zap)) {
+                if !out_tx.send(encode_correlated_zap_raw(
+                    corr_id,
+                    ZAP_REQ_FLAG_RESP,
+                    ZAP_OP_CLIENT_APPLY_BATCH,
+                    &ack,
+                )) {
                     break ReadExit::Abort;
                 }
 
@@ -2891,7 +2976,10 @@ async fn serve_connection<S>(
             }
             ZAP_OP_CLIENT_READ_LINEARIZABLE => {
                 if work_tx
-                    .send(ConnWork::ReadLinearizable { corr_id, payload })
+                    .send(ConnWork::ReadLinearizable {
+                        corr_id,
+                        payload: payload.to_vec(),
+                    })
                     .is_err()
                 {
                     break if conn_session_expired.load(Ordering::Acquire) {
@@ -2916,8 +3004,12 @@ async fn serve_connection<S>(
                     height: chain.last_height(),
                     err: String::new(),
                 });
-                let azap = encode_zap_raw(ZAP_OP_CLIENT_WATCH_SUBSCRIBE, &ack);
-                if !out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &azap)) {
+                if !out_tx.send(encode_correlated_zap_raw(
+                    corr_id,
+                    ZAP_REQ_FLAG_RESP,
+                    ZAP_OP_CLIENT_WATCH_SUBSCRIBE,
+                    &ack,
+                )) {
                     break ReadExit::Abort;
                 }
             }
@@ -2926,7 +3018,7 @@ async fn serve_connection<S>(
                     .send(ConnWork::LeaseOp {
                         corr_id,
                         op,
-                        payload,
+                        payload: payload.to_vec(),
                     })
                     .is_err()
                 {
@@ -2939,8 +3031,12 @@ async fn serve_connection<S>(
                     height: chain.last_height(),
                     err: format!("unsupported Quasar ZAP opcode 0x{op:02x}"),
                 });
-                let azap = encode_zap_raw(op, &ack);
-                if !out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &azap)) {
+                if !out_tx.send(encode_correlated_zap_raw(
+                    corr_id,
+                    ZAP_REQ_FLAG_RESP,
+                    op,
+                    &ack,
+                )) {
                     break ReadExit::Abort;
                 }
             }
@@ -6124,5 +6220,199 @@ pub(crate) mod tests {
         drop(healthy);
         handle.stop().await;
         backend.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bench_quasar_zap_server_crypto_and_reaper() {
+        use std::time::Instant;
+
+        fn summarize_us(samples_ns: &mut [u64]) -> (f64, f64, f64) {
+            samples_ns.sort_unstable();
+            let pct = |p: f64| -> f64 {
+                let idx = (((samples_ns.len() as f64) * p) as usize)
+                    .min(samples_ns.len().saturating_sub(1));
+                samples_ns[idx] as f64 / 1000.0
+            };
+            (pct(0.50), pct(0.95), pct(0.99))
+        }
+
+        // 1. ML-DSA-65 + BLS12-381 QuasarCert signing benchmark
+        let signer = QuasarValidatorSigner::derive(b"bench-cluster-seed", "dgx").unwrap();
+        let digest = [0x42u8; 32];
+        // Warmup
+        for _ in 0..3 {
+            let _ = signer.sign_mldsa65(&digest).unwrap();
+            let _ = signer.sign_bls(&digest).unwrap();
+        }
+        let sig_iters = 40usize;
+        let mut sig_ns = Vec::with_capacity(sig_iters);
+        let t_sig = Instant::now();
+        for _ in 0..sig_iters {
+            let t0 = Instant::now();
+            let _ = signer.sign_mldsa65(&digest).unwrap();
+            let _ = signer.sign_bls(&digest).unwrap();
+            sig_ns.push(t0.elapsed().as_nanos() as u64);
+        }
+        let (p50, p95, p99) = summarize_us(&mut sig_ns);
+        eprintln!(
+            "BENCH_QUASAR_CERT_SIGN iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} sigs/s",
+            sig_iters,
+            p50,
+            p95,
+            p99,
+            sig_iters as f64 / t_sig.elapsed().as_secs_f64()
+        );
+
+        // 2. QuasarZapServer :9182 binary LEASE_GET roundtrip + idle reaper benchmark
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("quasar://{}?node-id=bench-qz&sync=false", dir.path().display());
+        let backend: Arc<dyn StorageBackend> = Arc::new(
+            QuasarBackend::open(crate::ha::cluster::parse_quasar_dsn(&dsn).unwrap())
+                .await
+                .unwrap(),
+        );
+        backend.start().await.unwrap();
+        let adapter = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+
+        // Populate 200 persistent znodes + 1 lease key so reaper benchmark reflects real fleet state
+        for i in 0..200u32 {
+            let _ = adapter
+                .create(
+                    &format!("/bench_z_{i:04}"),
+                    vec![0x33u8; 128],
+                    CreateMode::Persistent,
+                    None,
+                )
+                .await;
+        }
+        let lease_val = br#"{"service":"postgres","holder":"dgx","epoch":7}"#;
+        let _ = backend
+            .create("/hanzo/ha/leases/postgres", lease_val.to_vec(), 0)
+            .await
+            .unwrap();
+
+        // Idle reaper benchmark: 50 ticks with 200 znodes and no expired sessions
+        let _ = adapter.reap_expired_sessions_with_paths().await.unwrap(); // initial sweep
+        let reap_iters = 50usize;
+        let mut reap_ns = Vec::with_capacity(reap_iters);
+        let t_reap = Instant::now();
+        for _ in 0..reap_iters {
+            let t0 = Instant::now();
+            let reaped = adapter.reap_expired_sessions_with_paths().await.unwrap();
+            reap_ns.push(t0.elapsed().as_nanos() as u64);
+            assert!(reaped.is_empty());
+        }
+        let (p50, p95, p99) = summarize_us(&mut reap_ns);
+        eprintln!(
+            "BENCH_KEEPER_IDLE_REAP znodes=200 iters={} p50={:.1}us p95={:.1}us p99={:.1}us total={:.1}ms",
+            reap_iters,
+            p50,
+            p95,
+            p99,
+            t_reap.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let handle = QuasarZapServer::serve(
+            Arc::clone(&adapter),
+            "127.0.0.1:0",
+            QuasarZapServerConfig {
+                node_id: "bench-qz".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut stream = TcpStream::connect(handle.listen_addr).await.unwrap();
+        let _ = stream.set_nodelay(true);
+        write_le_frame(&mut stream, &encode_zap_node_id_handshake("bench-cli"))
+            .await
+            .unwrap();
+        let _ = read_le_frame(&mut stream).await.unwrap().unwrap();
+
+        let req_payload = encode_lease_get_req("/hanzo/ha/leases/postgres");
+        let req_zap = encode_zap_raw(ZAP_OP_LEASE_GET, &req_payload);
+
+        // Warmup
+        for cid in 1..=20u32 {
+            let frame = wrap_zap_correlated(cid, ZAP_REQ_FLAG_REQ, &req_zap);
+            write_le_frame(&mut stream, &frame).await.unwrap();
+            let raw = read_le_frame(&mut stream).await.unwrap().unwrap();
+            let (rcid, flag, inner) = unwrap_zap_correlated(&raw).unwrap();
+            assert_eq!((rcid, flag), (cid, ZAP_REQ_FLAG_RESP));
+            let (op, body) = decode_zap_raw(inner).unwrap();
+            assert_eq!(op, ZAP_OP_LEASE_GET_RESP);
+            assert!(decode_lease_resp(&body).unwrap().ok);
+        }
+
+        let rtt_iters = 500usize;
+        let mut rtt_ns = Vec::with_capacity(rtt_iters);
+        let t_rtt = Instant::now();
+        for cid in 100..(100 + rtt_iters as u32) {
+            let t0 = Instant::now();
+            let frame = wrap_zap_correlated(cid, ZAP_REQ_FLAG_REQ, &req_zap);
+            write_le_frame(&mut stream, &frame).await.unwrap();
+            let raw = read_le_frame(&mut stream).await.unwrap().unwrap();
+            let (rcid, flag, inner) = unwrap_zap_correlated(&raw).unwrap();
+            let (op, body) = decode_zap_raw(inner).unwrap();
+            let resp = decode_lease_resp(&body).unwrap();
+            rtt_ns.push(t0.elapsed().as_nanos() as u64);
+            assert_eq!((rcid, flag, op, resp.ok), (cid, ZAP_REQ_FLAG_RESP, ZAP_OP_LEASE_GET_RESP, true));
+        }
+        let (p50, p95, p99) = summarize_us(&mut rtt_ns);
+        eprintln!(
+            "BENCH_QUASAR_ZAP_9182_LEASE_GET iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            rtt_iters,
+            p50,
+            p95,
+            p99,
+            rtt_iters as f64 / t_rtt.elapsed().as_secs_f64()
+        );
+
+        drop(stream);
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    #[test]
+    fn single_alloc_correlated_and_read_frames_match_reference_wire_bytes() {
+        for payload in [&b""[..], &b"hello-quasar"[..], &vec![0x5Au8; 8192][..]] {
+            let ref_bytes = wrap_zap_correlated(
+                42,
+                ZAP_REQ_FLAG_RESP,
+                &encode_zap_raw(ZAP_OP_LEASE_GET_RESP, payload),
+            );
+            let fast_bytes =
+                encode_correlated_zap_raw(42, ZAP_REQ_FLAG_RESP, ZAP_OP_LEASE_GET_RESP, payload);
+            assert_eq!(fast_bytes, ref_bytes);
+
+            let (cid, flag, inner) = unwrap_zap_correlated(&fast_bytes).unwrap();
+            assert_eq!((cid, flag), (42, ZAP_REQ_FLAG_RESP));
+            assert_eq!(
+                decode_zap_raw_view(inner),
+                Some((ZAP_OP_LEASE_GET_RESP, payload))
+            );
+        }
+
+        let hash = [0xABu8; 32];
+        let data = b"read-response-payload".to_vec();
+        let ref_read = wrap_zap_correlated(
+            99,
+            ZAP_REQ_FLAG_RESP,
+            &encode_zap_raw(
+                ZAP_OP_CLIENT_READ_LINEARIZABLE,
+                &encode_quasar_read_resp(&QuasarReadResponse {
+                    ok: true,
+                    err: String::new(),
+                    epoch: 11,
+                    height: 222,
+                    state_hash: hash,
+                    data: data.clone(),
+                }),
+            ),
+        );
+        let mut fast_read = build_ok_read_resp_frame(99, data);
+        patch_read_resp_stamp(&mut fast_read, 11, 222, &hash);
+        assert_eq!(fast_read, ref_read);
     }
 }

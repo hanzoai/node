@@ -66,13 +66,12 @@ fetch() {
   done
 }
 
-# hanzod is locked to zapdb v3.1.14, which its public repository does not have: that
-# ends at v3.1.13. The two commits on top are in a bundle beside this script. The lock
-# file names the commit, so nothing else can be built in its place.
+# The historical baseline needs two unpublished commits on top of v3.1.13.
+# Its lockfile names the bundled commit. The candidate uses the public tag.
 zapdb() {
   local url=https://github.com/lux-rs/zapdb.git repo=$work/zapdb.git
   [ -d "$repo" ] || git clone --quiet --bare "$url" "$repo"
-  git -C "$repo" fetch --quiet "$root/.hanzo/scripts/zapdb-v3.1.14.bundle" 'refs/tags/*:refs/tags/*'
+  git -C "$repo" fetch --quiet "$root/.hanzo/scripts/zapdb-v3.1.14.bundle" 'refs/tags/v3.1.14:refs/tags/v3.1.14'
   git config --global "url.file://$repo.insteadOf" "$url"
 }
 
@@ -86,12 +85,11 @@ profile() {
   . "$root/.hanzo/scripts/cargo-env.sh"
   export CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$work/target
   export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_DEBUG=0
-  # The three worktrees share the same package version. The checkout with
-  # the fix can be older on disk than the baseline test executable.
-  if [[ -f "$work/checkout" && $(<"$work/checkout") != "$checkout" ]]; then
-    cargo clean --locked --offline --release --manifest-path "$checkout/Cargo.toml" -p hanzod
+  # Only the baseline and its test fixture have identical workspace dependencies.
+  # Head can change any crate without changing its version or advancing its mtime.
+  if [[ "$checkout" == "$(cd "$root" && pwd -P)" ]]; then
+    export CARGO_TARGET_DIR=$work/target-head
   fi
-  printf '%s\n' "$checkout" > "$work/checkout"
 }
 
 build() {
@@ -107,7 +105,11 @@ build() {
 units() {
   local checkout=$1 pattern=$2
   profile "$checkout"
-  nice -n 19 cargo test --release --locked --offline --manifest-path "$checkout/Cargo.toml" -p hanzod --lib "$pattern"
+  nice -n 19 cargo test --release --locked --offline --manifest-path "$checkout/Cargo.toml" -p hanzod --lib "$pattern" 2>&1 | tee "$work/units.log"
+  grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$work/units.log" || {
+    echo "::error::No passing tests for $pattern"
+    exit 1
+  }
 }
 
 # A test that has never failed proves nothing. The step has to fail, and with

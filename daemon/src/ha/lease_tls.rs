@@ -17,6 +17,7 @@
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::lease_coordinator::HaWriterLease;
 use crate::ha::quasar_zap::{build_pure_pq_server_acceptor, QuasarZapTlsConfig};
+use crate::ha::zap::configure_low_latency_tcp;
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerEntry};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -126,7 +127,7 @@ impl LeaseTlsServer {
                 let Ok((tcp, _peer)) = accepted else {
                     continue;
                 };
-                let _ = tcp.set_nodelay(true);
+                configure_low_latency_tcp(&tcp);
                 let acceptor = acceptor.clone();
                 let state = Arc::clone(&state);
                 let active = Arc::clone(&accept_active);
@@ -311,14 +312,15 @@ async fn write_http_response<S: AsyncWrite + Unpin>(
         _ => "Internal Server Error",
     };
     let conn = if keep_alive { "keep-alive" } else { "close" };
-    let head = format!(
+    let mut frame = Vec::with_capacity(128 + payload.len());
+    use std::io::Write as _;
+    let _ = write!(
+        frame,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         payload.len()
     );
-    tokio::time::timeout(IO_TIMEOUT, stream.write_all(head.as_bytes()))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))??;
-    tokio::time::timeout(IO_TIMEOUT, stream.write_all(&payload))
+    frame.extend_from_slice(&payload);
+    tokio::time::timeout(IO_TIMEOUT, stream.write_all(&frame))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))??;
     tokio::time::timeout(IO_TIMEOUT, stream.flush())

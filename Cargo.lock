@@ -5368,6 +5368,7 @@ dependencies = [
 name = "hanzod"
 version = "0.6.22"
 dependencies = [
+ "alloy-primitives",
  "base64 0.22.1",
  "blst",
  "bytes",
@@ -5386,6 +5387,7 @@ dependencies = [
  "ksni",
  "libc",
  "lux-consensus",
+ "lux-evm",
  "ml-dsa",
  "prost",
  "rcgen 0.13.2",
@@ -13282,8 +13284,8 @@ dependencies = [
 
 [[package]]
 name = "zapdb"
-version = "3.1.14"
-source = "git+https://github.com/lux-rs/zapdb.git?tag=v3.1.14#91c3a30041c0eaa80347b81a5c16df94d325de7a"
+version = "3.1.13"
+source = "git+https://github.com/lux-rs/zapdb.git?tag=v3.1.13#01da350eb84e817df27b88b82ee640862ed595eb"
 dependencies = [
  "byteorder-lite",
  "byteview",

@@ -131,8 +131,37 @@ async fn a_znode_changed_since_the_reading_still_goes_with_its_session() {
     adapter.set("/t/gone", b"y".to_vec(), -1).await.unwrap();
     node(&adapter, "/t/late", Some(sid)).await;
     expire(&backend, sid).await;
-    let (_, paths) = adapter.destroy_session(sid, stale).await.unwrap();
+    let (_, paths) = adapter.destroy_session(sid, Some((now_millis(), stale.unwrap()))).await.unwrap().unwrap();
     assert_eq!(paths, vec!["/t/gone".to_string(), "/t/late".to_string()]);
+}
+
+#[tokio::test]
+async fn a_heartbeat_after_the_scan_preserves_the_session_and_its_nodes() {
+    let (_dir, _backend, adapter) = open_test_adapter().await;
+    node(&adapter, "/t", None).await;
+    let sid = adapter.create_session(Duration::from_secs(60)).await.unwrap().session_id;
+    node(&adapter, "/t/live", Some(sid)).await;
+    let cutoff = adapter.load_session(sid).await.unwrap().unwrap().0.expires_at_ms;
+    let stale = adapter.ephemerals().await.unwrap().remove(&sid).unwrap();
+    adapter.heartbeat_session(sid, Duration::from_secs(300)).await.unwrap();
+    assert!(adapter.destroy_session(sid, Some((cutoff, stale))).await.unwrap().is_none());
+    assert!(adapter.is_session_alive(sid).await.unwrap());
+    assert!(there(&adapter, "/t/live").await);
+    let (_, paths) = adapter.close_session_with_paths(sid).await.unwrap();
+    assert_eq!(paths, vec!["/t/live".to_string()]);
+}
+
+#[tokio::test]
+async fn the_periodic_sweep_runs_even_at_an_unchanged_revision() {
+    let (_dir, _backend, adapter) = open_test_adapter().await;
+    adapter.reap_expired_sessions_with_paths().await.unwrap();
+    let before = adapter.sweeps.load(Ordering::Relaxed);
+    let mut last = adapter.reaped.lock().await;
+    assert_eq!(last.revision, Some(adapter.backend_status().current_revision));
+    last.swept = Some(std::time::Instant::now() - ORPHAN_SWEEP);
+    drop(last);
+    adapter.reap_expired_sessions_with_paths().await.unwrap();
+    assert_eq!(adapter.sweeps.load(Ordering::Relaxed), before + 1);
 }
 
 #[tokio::test]

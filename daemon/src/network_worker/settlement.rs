@@ -1,23 +1,25 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Strictly opt-in, fail-closed on-chain Stake-for-SI & Byzantine slashing settlement
-//! relay client targeting Hanzo L1 (`36963`) and Lux (`96369`) EVM JSON-RPC endpoints.
+//! Strictly opt-in, fail-closed on-chain Proof-of-AI settlement relay client
+//! targeting the live Hanzo L1 (`36963`) `0x50` PQ transaction lane and canonical
+//! PoAI precompile `0x0300000000000000000000000000000000000000` (`MINT = 0x0700_0000`,
+//! `APPLY_ANCHOR = 0x0c00_0000`).
 //!
-//! Safety & HIP-1482 finality invariants:
-//! - Submitting a transaction to RPC NEVER marks a settlement `Confirmed` or `Finalized`.
-//!   It durably records `SettlementState::Submitted { tx_hash, idempotency_key, .. }`.
-//! - A settlement transitions to `SettlementState::Finalized` ONLY via reactive on-chain
-//!   receipt/block finality events proving `status == 1`, `block_number.is_some()`, matching
-//!   `chain_id`, and `block_number <= finalized_head` (zero polling or sleep loops).
-//! - Settlement records are deduplicated by deterministic `idempotency_key` (derived from
-//!   receipt commitment, kind, epoch, and owner) persisted durably across restarts.
-//! - Byzantine slashing REQUIRES verifiable cryptographic `FaultEvidence` (ML-DSA-65
-//!   equivocation or invalid signed receipt proof). Network partitions, timeouts, or
-//!   missing evidence unconditionally fail closed with zero slashing.
+//! Legacy `hanzo_submitSettlement` / Ed25519 `creditSI` / `slashStake` paths are
+//! permanently retired and fail closed.
 
 use super::poai_receipt::{decode_b64_any, mldsa65_verify, MLDSA65_PUBKEY_BYTES};
 use super::policy::{hex_decode, hex_lower, NodeKeypair};
+pub use super::settlement_pq::{
+    encode_poai_calldata, encode_signed_pq_poai_tx, submit_pq_poai_tx_rpc,
+    verify_pq_safe_payout_recipient_rpc, verify_tx_finality_rpc, EncodedPqPoaiTx,
+    PoaiPrecompileCall, TxFinalityStatus, BARE_CLASSICAL_EOA_FROZEN_ERR,
+    DEFAULT_PQ_MAX_FEE_PER_GAS, DEFAULT_PQ_MAX_PRIORITY_FEE_PER_GAS, DEFAULT_PQ_POAI_GAS_LIMIT,
+    POAI_PRECOMPILE_ADDRESS, POAI_SELECTOR_APPLY_ANCHOR, POAI_SELECTOR_MINT, PQ_TX_CONTEXT,
+    PQ_TX_TYPE,
+};
+use super::settlement_pq::{fetch_pending_nonce_rpc, validate_evm_address};
 use super::settlement_state::{
     verify_fault_evidence, ChainFinalityEvent, DurableSettlementStore, FaultEvidence,
     FinalityTransition, OnChainTxReceipt, SettlementState,
@@ -27,19 +29,22 @@ use super::{
     LUX_MAINNET_CHAIN_ID, SETTLEMENT_SIG_DOMAIN, ZEN8_SLASH_BPS_MAX, ZEN8_SLASH_BPS_MIN,
 };
 use crate::paths;
+use lux_evm::poai::{
+    envelope::Envelope as PoaiEnvelope, value::Record as PoaiRecord, ADDRESS as POAI_ADDRESS,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sha3::Keccak256;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SettlementKind {
-    #[serde(rename = "si_credit")]
+    #[serde(rename = "si_credit", alias = "mint", alias = "poai_mint")]
     SiCredit,
+    #[serde(rename = "apply_anchor", alias = "poai_anchor")]
+    ApplyAnchor,
     #[serde(rename = "byzantine_slash")]
     ByzantineSlash,
 }
@@ -48,6 +53,7 @@ impl SettlementKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::SiCredit => "si_credit",
+            Self::ApplyAnchor => "apply_anchor",
             Self::ByzantineSlash => "byzantine_slash",
         }
     }
@@ -72,6 +78,9 @@ pub struct SettlementRecord {
     pub slash_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault_evidence: Option<FaultEvidence>,
+    /// Base64/Base64URL A-chain warp attestation envelope forwarded to `0x0300...0000`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poai_envelope_b64: Option<String>,
     pub nonce: String,
     pub payload_sha256: String,
     pub signature_b64: String,
@@ -86,41 +95,37 @@ impl SettlementRecord {
             .as_ref()
             .map(FaultEvidence::commitment_sha256)
             .unwrap_or_default();
-        if ev_hash.is_empty() {
-            format!(
-                "{SETTLEMENT_SIG_DOMAIN}\nsettlement_id={}\nkind={}\ndevice_id={}\nowner_address={}\nepoch_date={}\nreceipt_id={}\nsi_credit_units={}\nstake_amount_units={}\nslash_bps={}\nslash_reason={}\nnonce={}\n",
-                self.settlement_id.trim(),
-                self.kind.as_str(),
-                self.device_id.trim(),
-                self.owner_address.trim().to_ascii_lowercase(),
-                self.epoch_date.trim(),
-                self.receipt_id.trim(),
-                self.si_credit_units,
-                self.stake_amount_units,
-                self.slash_bps,
-                self.slash_reason.as_deref().unwrap_or("").trim(),
-                self.nonce.trim(),
-            )
-        } else {
-            format!(
-                "{SETTLEMENT_SIG_DOMAIN}\nsettlement_id={}\nkind={}\ndevice_id={}\nowner_address={}\nepoch_date={}\nreceipt_id={}\nsi_credit_units={}\nstake_amount_units={}\nslash_bps={}\nslash_reason={}\nfault_evidence_sha256={ev_hash}\nnonce={}\n",
-                self.settlement_id.trim(),
-                self.kind.as_str(),
-                self.device_id.trim(),
-                self.owner_address.trim().to_ascii_lowercase(),
-                self.epoch_date.trim(),
-                self.receipt_id.trim(),
-                self.si_credit_units,
-                self.stake_amount_units,
-                self.slash_bps,
-                self.slash_reason.as_deref().unwrap_or("").trim(),
-                self.nonce.trim(),
-            )
+        let env_hash = self
+            .poai_envelope_b64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| hex_lower(&Sha256::digest(s.as_bytes())))
+            .unwrap_or_default();
+        let mut out = format!(
+            "{SETTLEMENT_SIG_DOMAIN}\nsettlement_id={}\nkind={}\ndevice_id={}\nowner_address={}\nepoch_date={}\nreceipt_id={}\nsi_credit_units={}\nstake_amount_units={}\nslash_bps={}\nslash_reason={}\n",
+            self.settlement_id.trim(),
+            self.kind.as_str(),
+            self.device_id.trim(),
+            self.owner_address.trim().to_ascii_lowercase(),
+            self.epoch_date.trim(),
+            self.receipt_id.trim(),
+            self.si_credit_units,
+            self.stake_amount_units,
+            self.slash_bps,
+            self.slash_reason.as_deref().unwrap_or("").trim(),
+        );
+        if !ev_hash.is_empty() {
+            out.push_str(&format!("fault_evidence_sha256={ev_hash}\n"));
         }
+        if !env_hash.is_empty() {
+            out.push_str(&format!("poai_envelope_sha256={env_hash}\n"));
+        }
+        out.push_str(&format!("nonce={}\n", self.nonce.trim()));
+        out
     }
 
-    /// Deterministic idempotency key bound to receipt commitment, kind, epoch, and owner
-    /// so replaying a durable outbox entry or duplicate record NEVER double-settles.
+    /// Deterministic idempotency key bound to receipt commitment, kind, epoch, and owner.
     pub fn idempotency_key(&self) -> String {
         let material = format!(
             "hanzo-settlement-idempotency/1\n{}\n{}\n{}\n{}\n",
@@ -133,8 +138,7 @@ impl SettlementRecord {
     }
 }
 
-/// Strictly opt-in configuration for the on-chain Stake-for-SI & Slashing settlement relay.
-/// Fail-closed whenever `enabled == false` or any required RPC / contract / key field is missing.
+/// Strictly opt-in configuration for the on-chain `0x50` PQ PoAI settlement relay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettlementConfig {
     pub enabled: bool,
@@ -147,9 +151,18 @@ pub struct SettlementConfig {
     pub trusted_authority_pubkey_b64: Option<String>,
     #[serde(default)]
     pub admin_token: Option<String>,
-    /// Optional durable state file path for crash-safe Submitted/Finalized persistence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_alg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fee_per_gas: Option<u128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_priority_fee_per_gas: Option<u128>,
 }
 
 impl Default for SettlementConfig {
@@ -164,6 +177,11 @@ impl Default for SettlementConfig {
             trusted_authority_pubkey_b64: None,
             admin_token: None,
             state_path: None,
+            rpc_method: None,
+            sig_alg: None,
+            gas_limit: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
         }
     }
 }
@@ -171,15 +189,18 @@ impl Default for SettlementConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettlementRpcPayload {
     pub chain_id: u64,
+    pub tx_type: u8,
     pub to: String,
-    pub function_signature: String,
+    pub sender: String,
+    pub selector: u32,
+    pub nonce: u64,
     pub calldata: String,
+    pub raw_tx_hex: String,
+    pub tx_hash: String,
     pub settlement_id: String,
     pub idempotency_key: String,
     pub kind: SettlementKind,
     pub payload_sha256: String,
-    pub relayer_pubkey_hex: String,
-    pub relayer_signature_b64: String,
     pub jsonrpc_body: Value,
 }
 
@@ -194,50 +215,6 @@ pub struct SettlementCycleReport {
     pub rejected: usize,
 }
 
-fn validate_evm_address(addr: &str) -> Result<[u8; 20], String> {
-    let trimmed = addr.trim();
-    let hex_part = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .ok_or_else(|| format!("EVM address must start with 0x: {trimmed:?}"))?;
-    if hex_part.len() != 40 {
-        return Err(format!(
-            "EVM address must be 20 bytes (40 hex chars): {trimmed:?}"
-        ));
-    }
-    let decoded = hex_decode(hex_part)?;
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&decoded);
-    Ok(out)
-}
-
-fn abi_selector(signature: &str) -> [u8; 4] {
-    let hash = Keccak256::digest(signature.as_bytes());
-    [hash[0], hash[1], hash[2], hash[3]]
-}
-
-fn abi_word_bytes32(bytes: &[u8; 32]) -> [u8; 32] {
-    *bytes
-}
-
-fn abi_word_address(addr: &[u8; 20]) -> [u8; 32] {
-    let mut word = [0u8; 32];
-    word[12..32].copy_from_slice(addr);
-    word
-}
-
-fn abi_word_u128(v: u128) -> [u8; 32] {
-    let mut word = [0u8; 32];
-    word[16..32].copy_from_slice(&v.to_be_bytes());
-    word
-}
-
-fn abi_word_u64(v: u64) -> [u8; 32] {
-    let mut word = [0u8; 32];
-    word[24..32].copy_from_slice(&v.to_be_bytes());
-    word
-}
-
 fn settlement_chain_label(chain_id: u64) -> &'static str {
     match chain_id {
         HANZO_L1_MAINNET_CHAIN_ID => "hanzo-mainnet",
@@ -246,6 +223,24 @@ fn settlement_chain_label(chain_id: u64) -> &'static str {
         36964 => "hanzo-devnet",
         _ => "custom-evm",
     }
+}
+
+fn extract_payout_recipients(rec: &SettlementRecord, envelope_bytes: &[u8]) -> Vec<String> {
+    let mut unique = BTreeSet::new();
+    if let Ok(addr) = validate_evm_address(&rec.owner_address) {
+        unique.insert(format!("0x{}", hex_lower(&addr)));
+    }
+    if let Ok(env) = PoaiEnvelope::parse(envelope_bytes) {
+        if let Ok(poai_rec) = PoaiRecord::unmarshal(&env.message.payload) {
+            if poai_rec.user != [0u8; 20] {
+                unique.insert(format!("0x{}", hex_lower(&poai_rec.user)));
+            }
+            if poai_rec.provider != [0u8; 20] {
+                unique.insert(format!("0x{}", hex_lower(&poai_rec.provider)));
+            }
+        }
+    }
+    unique.into_iter().collect()
 }
 
 pub(super) fn load_settlement_config_from_hanzod_json() -> Option<SettlementConfig> {
@@ -260,8 +255,8 @@ pub(super) fn load_settlement_config_from_hanzod_json() -> Option<SettlementConf
 
 type FinalityListener = Arc<dyn Fn(&FinalityTransition) + Send + Sync>;
 
-/// On-chain Stake-for-SI & Byzantine slashing settlement relay client with
-/// durable idempotent state tracking and event-driven finality verification.
+/// On-chain `0x50` PQ PoAI settlement relay client with PQ Safe payout guard,
+/// durable idempotent state tracking, and verified finalized-block confirmation.
 pub struct SettlementClient {
     cfg: SettlementConfig,
     store: Mutex<DurableSettlementStore>,
@@ -269,6 +264,7 @@ pub struct SettlementClient {
     finalized_heads: Mutex<HashMap<u64, u64>>,
 }
 
+#[allow(dead_code)]
 impl SettlementClient {
     pub fn new(cfg: SettlementConfig) -> Self {
         let store = DurableSettlementStore::load(cfg.state_path.as_ref());
@@ -280,17 +276,41 @@ impl SettlementClient {
         }
     }
 
-    /// Registers a reactive listener invoked on every finality state transition.
     pub fn set_finality_listener(&self, listener: FinalityListener) {
         *self.listener.lock().unwrap() = Some(listener);
     }
 
-    /// Strict fail-closed readiness check: refuses to operate unless explicitly enabled
-    /// and configured with chain RPC URL, contract address, signer key, and trusted
-    /// 1952-byte FIPS 204 ML-DSA-65 authority public key.
+    /// Strict fail-closed readiness check: rejects disabled configs and any retired
+    /// legacy `hanzo_submitSettlement` / Ed25519 / non-`0x0300...0000` contract settings.
     pub fn check_ready(&self) -> Result<(String, String, NodeKeypair, Vec<u8>), String> {
         if !self.cfg.enabled {
             return Err("settlement relay is disabled (strict opt-in)".to_string());
+        }
+        if let Some(method) = self
+            .cfg
+            .rpc_method
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !method.eq_ignore_ascii_case("eth_sendRawTransaction") {
+                return Err(format!(
+                    "legacy settlement rpc_method {method:?} is retired; only canonical eth_sendRawTransaction on the 0x50 PQ lane is allowed"
+                ));
+            }
+        }
+        if let Some(alg) = self
+            .cfg
+            .sig_alg
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !alg.eq_ignore_ascii_case("ml-dsa-65") {
+                return Err(format!(
+                    "legacy settlement sig_alg {alg:?} is retired; FIPS 204 ml-dsa-65 is required on the 0x50 PQ lane"
+                ));
+            }
         }
         let rpc = self
             .cfg
@@ -310,8 +330,15 @@ impl SettlementClient {
             .settlement_contract
             .as_deref()
             .map(str::trim)
-            .ok_or_else(|| "settlement relay requires settlement_contract address".to_string())?;
-        validate_evm_address(contract)?;
+            .ok_or_else(|| {
+                format!("settlement relay requires canonical PoAI precompile {POAI_PRECOMPILE_ADDRESS}")
+            })?;
+        let contract_bytes = validate_evm_address(contract)?;
+        if contract_bytes != *POAI_ADDRESS.as_slice() {
+            return Err(format!(
+                "legacy settlement_contract {contract} is retired; only canonical PoAI precompile {POAI_PRECOMPILE_ADDRESS} (0x0300...0000) is permitted on the 0x50 PQ lane"
+            ));
+        }
 
         let signer_hex = self
             .cfg
@@ -343,11 +370,9 @@ impl SettlementClient {
             ));
         }
 
-        Ok((rpc, contract.to_ascii_lowercase(), relayer_kp, auth_raw))
+        Ok((rpc, POAI_PRECOMPILE_ADDRESS.to_string(), relayer_kp, auth_raw))
     }
 
-    /// Validates a settlement record's bounds, cryptographic fault evidence (for slashes),
-    /// SHA-256 canonical digest, and FIPS 204 ML-DSA-65 authority signature.
     pub fn validate_settlement_record(
         &self,
         rec: &SettlementRecord,
@@ -369,6 +394,22 @@ impl SettlementClient {
                 }
                 if rec.slash_bps != 0 {
                     return Err("si_credit settlement must have slash_bps == 0".to_string());
+                }
+            }
+            SettlementKind::ApplyAnchor => {
+                if rec.slash_bps != 0 {
+                    return Err("apply_anchor settlement must have slash_bps == 0".to_string());
+                }
+                let env = rec
+                    .poai_envelope_b64
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "apply_anchor settlement requires poai_envelope_b64".to_string()
+                    })?;
+                if decode_b64_any(env)?.is_empty() {
+                    return Err("apply_anchor settlement poai_envelope_b64 decoded empty".to_string());
                 }
             }
             SettlementKind::ByzantineSlash => {
@@ -404,98 +445,116 @@ impl SettlementClient {
             .map_err(|e| format!("invalid ML-DSA-65 signature on settlement record: {e}"))
     }
 
-    /// Builds canonical EVM ABI calldata (Keccak-256 4-byte selector + 32-byte words)
-    /// and a signed JSON-RPC 2.0 settlement payload for Hanzo L1 (`36963`) / Lux (`96369`).
+    pub fn verify_pq_safe_payout_recipient(&self, recipient: &str) -> Result<Vec<u8>, String> {
+        let (rpc_url, _, _, _) = self.check_ready()?;
+        verify_pq_safe_payout_recipient_rpc(&rpc_url, recipient)
+    }
+
     pub fn build_settlement_rpc_payload(
         &self,
         rec: &SettlementRecord,
         contract: &str,
         relayer_kp: &NodeKeypair,
+        nonce: u64,
     ) -> Result<SettlementRpcPayload, String> {
-        let owner_addr = validate_evm_address(&rec.owner_address)?;
-        let idempotency_key = rec.idempotency_key();
-        let sid_hash: [u8; 32] = Keccak256::digest(rec.settlement_id.as_bytes()).into();
-        let rcpt_hash: [u8; 32] = Keccak256::digest(rec.receipt_id.as_bytes()).into();
-
-        let (fn_sig, mut calldata_bytes) = match rec.kind {
-            SettlementKind::SiCredit => {
-                let sig = "creditSI(bytes32,address,uint256,bytes32,uint64)";
-                let mut buf = Vec::with_capacity(4 + 32 * 5);
-                buf.extend_from_slice(&abi_selector(sig));
-                buf.extend_from_slice(&abi_word_bytes32(&sid_hash));
-                buf.extend_from_slice(&abi_word_address(&owner_addr));
-                buf.extend_from_slice(&abi_word_u128(rec.si_credit_units));
-                buf.extend_from_slice(&abi_word_bytes32(&rcpt_hash));
-                buf.extend_from_slice(&abi_word_u64(self.cfg.chain_id));
-                (sig.to_string(), buf)
-            }
+        let contract_bytes = validate_evm_address(contract)?;
+        if contract_bytes != *POAI_ADDRESS.as_slice() {
+            return Err(format!(
+                "legacy contract {contract} retired; only canonical PoAI precompile {POAI_PRECOMPILE_ADDRESS} is allowed"
+            ));
+        }
+        let selector = match rec.kind {
+            SettlementKind::SiCredit => POAI_SELECTOR_MINT,
+            SettlementKind::ApplyAnchor => POAI_SELECTOR_APPLY_ANCHOR,
             SettlementKind::ByzantineSlash => {
-                let sig = "slashStake(bytes32,address,uint16,uint256,bytes32,uint64)";
-                let mut buf = Vec::with_capacity(4 + 32 * 6);
-                buf.extend_from_slice(&abi_selector(sig));
-                buf.extend_from_slice(&abi_word_bytes32(&sid_hash));
-                buf.extend_from_slice(&abi_word_address(&owner_addr));
-                buf.extend_from_slice(&abi_word_u64(rec.slash_bps as u64));
-                buf.extend_from_slice(&abi_word_u128(rec.stake_amount_units));
-                buf.extend_from_slice(&abi_word_bytes32(&rcpt_hash));
-                buf.extend_from_slice(&abi_word_u64(self.cfg.chain_id));
-                (sig.to_string(), buf)
+                return Err(format!(
+                    "legacy slashStake path is retired; PoAI precompile {POAI_PRECOMPILE_ADDRESS} supports only MINT (0x{POAI_SELECTOR_MINT:08x}) and APPLY_ANCHOR (0x{POAI_SELECTOR_APPLY_ANCHOR:08x})"
+                ));
             }
         };
-        let calldata = format!("0x{}", hex_lower(&calldata_bytes));
-        calldata_bytes.clear();
-
-        let relayer_msg = format!(
-            "hanzo-settlement-relay/2\nchain_id={}\nto={}\nidempotency_key={}\ncalldata={}\npayload_sha256={}\n",
+        let env_b64 = rec
+            .poai_envelope_b64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "settlement {} requires poai_envelope_b64 for 0x0300...0000 selector 0x{selector:08x}; legacy creditSI/hanzo_submitSettlement path is retired",
+                    rec.settlement_id
+                )
+            })?;
+        let envelope = decode_b64_any(env_b64)?;
+        let encoded = encode_signed_pq_poai_tx(
             self.cfg.chain_id,
-            contract,
-            idempotency_key,
-            calldata,
-            rec.payload_sha256.trim().to_ascii_lowercase()
-        );
-        let relayer_sig = relayer_kp.sign_b64(relayer_msg.as_bytes());
-        let relayer_pub_hex = relayer_kp.public_key_hex();
-
-        let jsonrpc_body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "hanzo_submitSettlement",
-            "params": [{
-                "chainId": format!("0x{:x}", self.cfg.chain_id),
-                "to": contract,
-                "data": calldata,
-                "settlementId": rec.settlement_id,
-                "idempotencyKey": idempotency_key,
-                "kind": rec.kind.as_str(),
-                "payloadSha256": rec.payload_sha256,
-                "relayerSigAlg": "ml-dsa-65",
-                "relayerPublicKey": relayer_pub_hex,
-                "relayerSignature": relayer_sig,
-            }]
-        });
+            nonce,
+            self.cfg
+                .max_priority_fee_per_gas
+                .unwrap_or(DEFAULT_PQ_MAX_PRIORITY_FEE_PER_GAS),
+            self.cfg
+                .max_fee_per_gas
+                .unwrap_or(DEFAULT_PQ_MAX_FEE_PER_GAS),
+            self.cfg.gas_limit.unwrap_or(DEFAULT_PQ_POAI_GAS_LIMIT),
+            selector,
+            &envelope,
+            relayer_kp.seed_bytes(),
+        )?;
 
         Ok(SettlementRpcPayload {
-            chain_id: self.cfg.chain_id,
-            to: contract.to_string(),
-            function_signature: fn_sig,
-            calldata,
+            chain_id: encoded.chain_id,
+            tx_type: encoded.tx_type,
+            to: encoded.to,
+            sender: encoded.sender,
+            selector: encoded.selector,
+            nonce: encoded.nonce,
+            calldata: encoded.calldata_hex,
+            raw_tx_hex: encoded.raw_tx_hex,
+            tx_hash: encoded.tx_hash,
             settlement_id: rec.settlement_id.clone(),
-            idempotency_key,
+            idempotency_key: rec.idempotency_key(),
             kind: rec.kind,
             payload_sha256: rec.payload_sha256.clone(),
-            relayer_pubkey_hex: relayer_pub_hex,
-            relayer_signature_b64: relayer_sig,
-            jsonrpc_body,
+            jsonrpc_body: encoded.jsonrpc_body,
         })
     }
 
-    /// Fetches pending settlements, validates each record (including cryptographic
-    /// fault evidence for any slashing record), and submits new idempotent entries
-    /// to the L1 RPC.
-    ///
-    /// Returning a `tx_hash` records `SettlementState::Submitted` durably and NEVER
-    /// marks the settlement `Confirmed`/`Finalized`. Finalization occurs exclusively
-    /// upon verified on-chain receipt + finalized head events.
+    pub fn submit_poai_call(
+        &self,
+        call: PoaiPrecompileCall,
+        payout_recipients: &[&str],
+    ) -> Result<EncodedPqPoaiTx, String> {
+        let (rpc_url, _, relayer_kp, _) = self.check_ready()?;
+        if matches!(call, PoaiPrecompileCall::Mint { .. }) && payout_recipients.is_empty() {
+            return Err(format!(
+                "{BARE_CLASSICAL_EOA_FROZEN_ERR}: MINT submission requires explicit payout recipient(s) for PQ Safe bytecode verification"
+            ));
+        }
+        let sender = relayer_kp.pq_evm_address();
+        let nonce = fetch_pending_nonce_rpc(&rpc_url, &sender)?;
+        let encoded = encode_signed_pq_poai_tx(
+            self.cfg.chain_id,
+            nonce,
+            self.cfg
+                .max_priority_fee_per_gas
+                .unwrap_or(DEFAULT_PQ_MAX_PRIORITY_FEE_PER_GAS),
+            self.cfg
+                .max_fee_per_gas
+                .unwrap_or(DEFAULT_PQ_MAX_FEE_PER_GAS),
+            self.cfg.gas_limit.unwrap_or(DEFAULT_PQ_POAI_GAS_LIMIT),
+            call.selector(),
+            call.envelope(),
+            relayer_kp.seed_bytes(),
+        )?;
+        let submitted_hash = submit_pq_poai_tx_rpc(
+            &rpc_url,
+            self.cfg.chain_id,
+            &encoded.raw_tx_hex,
+            payout_recipients,
+        )?;
+        let mut out = encoded;
+        out.tx_hash = submitted_hash;
+        Ok(out)
+    }
+
     pub fn poll_and_settle_once(&self) -> Result<SettlementCycleReport, String> {
         let (rpc_url, contract, relayer_kp, authority_pub) = self.check_ready()?;
         let api = self.cfg.cloud_api.trim_end_matches('/');
@@ -516,6 +575,8 @@ impl SettlementClient {
             polled: records.len(),
             ..Default::default()
         };
+        let mut next_nonce: Option<u64> = None;
+        let relayer_sender = relayer_kp.pq_evm_address();
 
         for rec in records {
             let idem_key = rec.idempotency_key();
@@ -539,10 +600,53 @@ impl SettlementClient {
                 report.rejected += 1;
                 continue;
             }
+            if rec.kind == SettlementKind::ByzantineSlash {
+                report.rejected += 1;
+                continue;
+            }
+            let Some(env_b64) = rec
+                .poai_envelope_b64
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                report.rejected += 1;
+                continue;
+            };
+            let Ok(envelope_bytes) = decode_b64_any(env_b64) else {
+                report.rejected += 1;
+                continue;
+            };
+            if envelope_bytes.is_empty() {
+                report.rejected += 1;
+                continue;
+            }
             report.validated += 1;
 
-            let rpc_payload = self.build_settlement_rpc_payload(&rec, &contract, &relayer_kp)?;
-            let tx_hash = submit_settlement_rpc(&rpc_url, &rpc_payload.jsonrpc_body)?;
+            let recipients_owned = if rec.kind == SettlementKind::SiCredit {
+                extract_payout_recipients(&rec, &envelope_bytes)
+            } else {
+                Vec::new()
+            };
+            let recipient_refs: Vec<&str> = recipients_owned.iter().map(String::as_str).collect();
+
+            for recipient in &recipient_refs {
+                verify_pq_safe_payout_recipient_rpc(&rpc_url, recipient)?;
+            }
+
+            let nonce = match next_nonce {
+                Some(n) => n,
+                None => fetch_pending_nonce_rpc(&rpc_url, &relayer_sender)?,
+            };
+            let rpc_payload =
+                self.build_settlement_rpc_payload(&rec, &contract, &relayer_kp, nonce)?;
+            let tx_hash = submit_pq_poai_tx_rpc(
+                &rpc_url,
+                self.cfg.chain_id,
+                &rpc_payload.raw_tx_hex,
+                &recipient_refs,
+            )?;
+            next_nonce = Some(nonce.saturating_add(1));
 
             let submitted_state = SettlementState::Submitted {
                 settlement_id: rec.settlement_id.clone(),
@@ -565,8 +669,6 @@ impl SettlementClient {
         Ok(report)
     }
 
-    /// Event-driven finality callback invoked when an on-chain receipt arrives for
-    /// a submitted transaction alongside the chain's current `finalized_head`.
     pub fn on_chain_receipt(
         &self,
         receipt: OnChainTxReceipt,
@@ -733,7 +835,6 @@ impl SettlementClient {
         Ok(transition)
     }
 
-    /// Reactive callback invoked when the L1 chain advances its finalized head.
     pub fn on_finalized_head(
         &self,
         chain_id: u64,
@@ -780,7 +881,6 @@ impl SettlementClient {
         Ok(transitions)
     }
 
-    /// Processes a combined reactive chain finality event (receipts + finalized head).
     pub fn on_chain_event(
         &self,
         event: ChainFinalityEvent,
@@ -816,12 +916,10 @@ impl SettlementClient {
         Ok(())
     }
 
-    /// Returns the finalized tx hash ONLY after verified on-chain finality (`Finalized`).
     pub fn confirmed_tx_hash(&self, settlement_id: &str) -> Option<String> {
         self.finalized_tx_hash(settlement_id)
     }
 
-    /// Returns the finalized tx hash ONLY when in `SettlementState::Finalized`.
     pub fn finalized_tx_hash(&self, settlement_id: &str) -> Option<String> {
         let store = self.store.lock().unwrap();
         match store.by_settlement_id(settlement_id)? {
@@ -830,7 +928,6 @@ impl SettlementClient {
         }
     }
 
-    /// Returns the submitted tx hash for a `Submitted` or `Finalized` settlement.
     pub fn submitted_tx_hash(&self, settlement_id: &str) -> Option<String> {
         let store = self.store.lock().unwrap();
         match store.by_settlement_id(settlement_id)? {
@@ -840,7 +937,6 @@ impl SettlementClient {
         }
     }
 
-    /// Returns the full durable [`SettlementState`] for `settlement_id`.
     pub fn settlement_state(&self, settlement_id: &str) -> Option<SettlementState> {
         self.store
             .lock()
@@ -849,7 +945,73 @@ impl SettlementClient {
             .cloned()
     }
 
-    /// Returns the full durable [`SettlementState`] keyed by `idempotency_key`.
+    pub fn verify_and_finalize_submitted_rpc(
+        &self,
+        min_confirmations: u64,
+    ) -> Result<Vec<FinalityTransition>, String> {
+        let (rpc_url, _, _, _) = self.check_ready()?;
+        let pending_txs: Vec<(String, u64)> = {
+            let store = self.store.lock().unwrap();
+            store
+                .entries
+                .values()
+                .filter_map(|st| match st {
+                    SettlementState::Submitted {
+                        tx_hash, chain_id, ..
+                    } => Some((tx_hash.clone(), *chain_id)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut transitions = Vec::with_capacity(pending_txs.len());
+        for (tx_hash, chain_id) in pending_txs {
+            match verify_tx_finality_rpc(&rpc_url, &tx_hash, chain_id, min_confirmations)? {
+                TxFinalityStatus::Finalized {
+                    block_number,
+                    finalized_block,
+                    ..
+                } => {
+                    transitions.push(self.on_chain_receipt(
+                        OnChainTxReceipt {
+                            tx_hash,
+                            chain_id,
+                            status: 1,
+                            block_number: Some(block_number),
+                        },
+                        finalized_block,
+                    )?);
+                }
+                TxFinalityStatus::Pending {
+                    block_number,
+                    finalized_block,
+                    ..
+                } => {
+                    transitions.push(self.on_chain_receipt(
+                        OnChainTxReceipt {
+                            tx_hash,
+                            chain_id,
+                            status: 1,
+                            block_number,
+                        },
+                        finalized_block,
+                    )?);
+                }
+                TxFinalityStatus::Reverted { block_number } => {
+                    transitions.push(self.on_chain_receipt(
+                        OnChainTxReceipt {
+                            tx_hash,
+                            chain_id,
+                            status: 0,
+                            block_number: Some(block_number),
+                        },
+                        block_number,
+                    )?);
+                }
+            }
+        }
+        Ok(transitions)
+    }
+
     pub fn settlement_state_by_key(&self, idempotency_key: &str) -> Option<SettlementState> {
         self.store
             .lock()
@@ -857,36 +1019,4 @@ impl SettlementClient {
             .by_idempotency_key(idempotency_key)
             .cloned()
     }
-}
-
-fn submit_settlement_rpc(rpc_url: &str, body: &Value) -> Result<String, String> {
-    let resp = ureq::post(rpc_url)
-        .timeout(Duration::from_secs(15))
-        .set("Content-Type", "application/json")
-        .send_string(&body.to_string())
-        .map_err(|e| format!("chain RPC {rpc_url}: {e}"))?;
-    let val: Value = serde_json::from_reader(resp.into_reader())
-        .map_err(|e| format!("chain RPC decode: {e}"))?;
-    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
-        return Err(format!("chain RPC error: {err}"));
-    }
-    let tx_hash = val
-        .get("result")
-        .and_then(|r| {
-            r.as_str()
-                .or_else(|| r.get("tx_hash").and_then(Value::as_str))
-                .or_else(|| r.get("txHash").and_then(Value::as_str))
-        })
-        .map(str::trim)
-        .ok_or_else(|| "chain RPC response missing result tx_hash".to_string())?;
-    let hex_part = tx_hash
-        .strip_prefix("0x")
-        .or_else(|| tx_hash.strip_prefix("0X"))
-        .ok_or_else(|| format!("chain RPC tx_hash must be 0x-prefixed: {tx_hash:?}"))?;
-    if hex_part.len() != 64 || hex_decode(hex_part).is_err() {
-        return Err(format!(
-            "chain RPC tx_hash must be 32-byte hex: {tx_hash:?}"
-        ));
-    }
-    Ok(format!("0x{}", hex_part.to_ascii_lowercase()))
 }

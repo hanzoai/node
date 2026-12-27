@@ -575,7 +575,8 @@ impl Bot {
             "stream": false,
         });
         tokio::task::spawn_blocking(move || {
-            let resp = ureq::post(&format!("{api}/v1/chat/completions"))
+            let resp = crate::zap_client::shared_http_agent()
+                .post(&format!("{api}/v1/chat/completions"))
                 .timeout(Duration::from_secs(30))
                 .set("Authorization", &format!("Bearer {tok}"))
                 .set("Content-Type", "application/json")
@@ -798,7 +799,8 @@ fn sync_bot_schedule(cloud_api: &str, token: &str, bot: &BotRecord) -> Result<()
         },
         "state": { "paused": !bot.enabled }
     });
-    let _ = ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/schedules"))
+    let _ = crate::zap_client::shared_http_agent()
+        .post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/schedules"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
@@ -831,7 +833,8 @@ fn enqueue_bot_activity(
         },
         "requestId": act_id,
     });
-    ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/activities"))
+    crate::zap_client::shared_http_agent()
+        .post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/activities"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")

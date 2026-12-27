@@ -120,19 +120,6 @@ impl EmbeddedMultiConfig {
             (None, Some(_)) => None,
         };
 
-        let peers = match peers_env {
-            Some(raw) => raw
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    s.parse::<SocketAddr>()
-                        .map_err(|e| format!("invalid HANZO_CHAIN_PEERS entry {s:?}: {e}"))
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            None => Vec::new(),
-        };
-
         let rpc_str = get("HANZO_CHAIN_RPC").unwrap_or_else(|| DEFAULT_MULTI_RPC.to_string());
         let rpc = rpc_str
             .parse::<SocketAddr>()
@@ -142,6 +129,40 @@ impl EmbeddedMultiConfig {
         let mesh = mesh_str
             .parse::<SocketAddr>()
             .map_err(|e| format!("invalid HANZO_CHAIN_MESH {mesh_str:?}: {e}"))?;
+
+        let zt_consensus_peers = crate::zt::parse_consensus_peers(
+            get("HANZOD_ZT_CONSENSUS_PEERS").as_deref(),
+            None,
+        );
+        let zt_self = get("HANZOD_ZT_NODE")
+            .or_else(|| get("HANZO_HA_NODE_ID"))
+            .or_else(|| get("HANZOD_WORKER_ID"))
+            .or_else(|| get("HOSTNAME"));
+
+        let peers = match peers_env {
+            Some(ref raw) if raw.eq_ignore_ascii_case("zt") => {
+                if zt_consensus_peers.is_empty() {
+                    return Err(
+                        "HANZO_CHAIN_PEERS=zt requires HANZOD_ZT_CONSENSUS_PEERS to be set"
+                            .to_string(),
+                    );
+                }
+                crate::zt::consensus_chain_peer_bases(&zt_consensus_peers, zt_self.as_deref(), mesh)
+            }
+            Some(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    s.parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid HANZO_CHAIN_PEERS entry {s:?}: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None if !zt_consensus_peers.is_empty() => {
+                crate::zt::consensus_chain_peer_bases(&zt_consensus_peers, zt_self.as_deref(), mesh)
+            }
+            None => Vec::new(),
+        };
 
         let brands = get("HANZO_CHAIN_BRANDS")
             .map(|raw| {
@@ -619,5 +640,27 @@ mod tests {
         assert_eq!(cfg2.pq_finality_heights.get("lux/mainnet"), Some(&1083850));
         assert_eq!(cfg2.pq_finality_heights.get("zoo/mainnet"), Some(&1850));
         assert_eq!(cfg2.pq_finality_heights.get("hanzo/devnet"), Some(&1120));
+    }
+
+    #[test]
+    fn derives_zt_loopback_chain_peers_from_consensus_peers() {
+        let mut env = HashMap::new();
+        env.insert("HANZO_CHAIN_MULTI".into(), "1".into());
+        env.insert("HANZO_CHAIN_PEERS".into(), "zt".into());
+        env.insert("HANZOD_ZT_CONSENSUS_PEERS".into(), "evo,dgx,van,isis,ra".into());
+        env.insert("HANZOD_ZT_NODE".into(), "isis".into());
+        let cfg = EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z")))
+            .unwrap()
+            .expect("enabled");
+        assert_eq!(
+            cfg.peers,
+            vec![
+                "127.0.0.1:29640".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:29650".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:29660".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:19640".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:29680".parse::<SocketAddr>().unwrap(),
+            ]
+        );
     }
 }

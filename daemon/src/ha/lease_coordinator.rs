@@ -251,8 +251,11 @@ impl Probe {
 async fn verify_http(url: &str, timeout: Duration) -> Verdict {
     let url = url.to_string();
     tokio::task::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-        match agent.get(&url).call() {
+        match crate::zap_client::shared_http_agent()
+            .get(&url)
+            .timeout(timeout)
+            .call()
+        {
             Ok(resp) if (200..300).contains(&resp.status()) => Verdict::Primary,
             Ok(_) | Err(ureq::Error::Status(_, _)) => Verdict::NotPrimary,
             Err(ureq::Error::Transport(_)) => Verdict::Unreachable,

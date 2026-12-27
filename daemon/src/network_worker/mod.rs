@@ -13,7 +13,7 @@
 //!   typed workload classes and unconditionally rejects `shell`/`exec`/`command`/
 //!   `blind_holdout` workloads or models exceeding the node's safe memory tier.
 //! - Signs work receipts with the node's persistent FIPS 204 ML-DSA-65 key
-//!   (`~/.hanzo/contribute/node.ed25519`, mode `0600`) using unified `hanzo-receipt-v2:`
+//!   (`~/.hanzo/contribute/node.ed25519`, mode `0600`) using unified `hanzo-receipt-v1:`
 //!   domain separation matching Cloud `apps/o11y/poai_ingest.go` (`hanzo.ai/o11y/pkg/poaireceipt`).
 //! - Respects `when_idle_only` and `max_gpu_util <= 5%` headroom checks before leasing.
 //! - On-chain `SettlementClient` is strictly opt-in and fail-closed unless a chain RPC
@@ -24,6 +24,7 @@ mod poai_receipt;
 mod policy;
 mod protocol;
 mod settlement;
+mod settlement_pq;
 mod settlement_state;
 #[cfg(test)]
 mod tests;
@@ -37,8 +38,8 @@ mod transport;
 pub use poai_receipt::{
     build_signed_poai_receipt_for_task, derive_mldsa65_node_id, mldsa65_public_key_from_seed,
     mldsa65_sign_deterministic, mldsa65_verify, PoAIComputeReceipt, PoAIComputeReceiptRow,
-    PoAIIngestFrame, MLDSA65_PUBKEY_BYTES, MLDSA65_SIG_BYTES, POAI_DOMAIN_RECEIPT_V2_PREFIX,
-    POAI_EVENT_DB, POAI_RECEIPT_VERSION_V2, POAI_SIG_ALG_MLDSA65, POAI_TABLE_COMPUTE_RECEIPT,
+    PoAIIngestFrame, MLDSA65_PUBKEY_BYTES, MLDSA65_SIG_BYTES, POAI_DOMAIN_RECEIPT_PREFIX,
+    POAI_EVENT_DB, POAI_RECEIPT_VERSION, POAI_SIG_ALG_MLDSA65, POAI_TABLE_COMPUTE_RECEIPT,
 };
 #[allow(unused_imports)]
 pub use policy::{
@@ -57,8 +58,13 @@ pub use protocol::{
 };
 #[allow(unused_imports)]
 pub use settlement::{
-    SettlementClient, SettlementConfig, SettlementCycleReport, SettlementKind, SettlementRecord,
-    SettlementRpcPayload,
+    encode_poai_calldata, encode_signed_pq_poai_tx, submit_pq_poai_tx_rpc,
+    verify_pq_safe_payout_recipient_rpc, verify_tx_finality_rpc, EncodedPqPoaiTx,
+    PoaiPrecompileCall, SettlementClient, SettlementConfig, SettlementCycleReport, SettlementKind,
+    SettlementRecord, SettlementRpcPayload, TxFinalityStatus, BARE_CLASSICAL_EOA_FROZEN_ERR,
+    DEFAULT_PQ_MAX_FEE_PER_GAS, DEFAULT_PQ_MAX_PRIORITY_FEE_PER_GAS, DEFAULT_PQ_POAI_GAS_LIMIT,
+    POAI_PRECOMPILE_ADDRESS, POAI_SELECTOR_APPLY_ANCHOR, POAI_SELECTOR_MINT, PQ_TX_CONTEXT,
+    PQ_TX_TYPE,
 };
 #[allow(unused_imports)]
 pub use settlement_state::{
@@ -219,6 +225,8 @@ pub struct NetworkWorker {
     gpu_lock_path: PathBuf,
     gpu_util_cache: Mutex<Option<(Instant, Option<f64>)>>,
     keypair: Mutex<Option<Arc<NodeKeypair>>>,
+    tee_cache: Mutex<Option<(Instant, crate::tee::TeeMode, crate::tee::TeeReport)>>,
+    tee_override: Mutex<Option<crate::tee::TeeReport>>,
     pub(super) settlement: Option<Arc<SettlementClient>>,
     pub(super) shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
 }
@@ -257,6 +265,8 @@ impl NetworkWorker {
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
             keypair: Mutex::new(None),
+            tee_cache: Mutex::new(None),
+            tee_override: Mutex::new(None),
             settlement,
             shared_zap: Mutex::new(None),
         })
@@ -299,6 +309,8 @@ impl NetworkWorker {
             gpu_lock_path,
             gpu_util_cache: Mutex::new(None),
             keypair: Mutex::new(None),
+            tee_cache: Mutex::new(None),
+            tee_override: Mutex::new(None),
             settlement: None,
             shared_zap: Mutex::new(None),
         })
@@ -307,6 +319,31 @@ impl NetworkWorker {
     #[cfg(test)]
     pub fn set_vm_gpu_profile(&self, profile: VmGpuProfile) {
         *self.vm_gpu.lock().unwrap() = profile;
+    }
+
+    #[cfg(test)]
+    pub fn set_tee_report(&self, report: crate::tee::TeeReport) {
+        *self.tee_override.lock().unwrap() = Some(report);
+    }
+
+    /// Returns the active [`crate::tee::TeeReport`] via `crate::tee::detect()`
+    /// (respecting `HANZO_TEE_MODE`, cached briefly per mode to avoid subprocess spam).
+    pub fn active_tee_report(&self) -> crate::tee::TeeReport {
+        if let Some(ref forced) = *self.tee_override.lock().unwrap() {
+            return forced.clone();
+        }
+        let mode = crate::tee::TeeMode::from_env();
+        {
+            let guard = self.tee_cache.lock().unwrap();
+            if let Some((at, cached_mode, ref rep)) = *guard {
+                if cached_mode == mode && at.elapsed() < Duration::from_secs(30) {
+                    return rep.clone();
+                }
+            }
+        }
+        let detected = crate::tee::detect();
+        *self.tee_cache.lock().unwrap() = Some((Instant::now(), mode, detected.clone()));
+        detected
     }
 
     pub fn wake(&self) {
@@ -514,7 +551,10 @@ impl NetworkWorker {
         }
     }
 
-    /// Registers this opted-in community node via `POST /v1/network/nodes/register`.
+    /// Registers this opted-in community node.
+    /// Uses native binary ZAP (`METHOD_NET_ATTACH = 0x0200`) over the daemon's
+    /// shared `Arc<ZapClient>` when attached (zero JSON on the wire); falls back
+    /// to pooled HTTP JSON only when no `ZapClient` is attached (e.g. unit tests).
     pub async fn register_node(&self, policy: &ContributionPolicy) -> Result<Value, String> {
         policy.check_network_opt_in()?;
         let kp = self.ensure_keypair()?;
@@ -522,6 +562,66 @@ impl NetworkWorker {
         let (device_id, owner_subject, org_id) = self.resolve_device_identity(policy, &kp);
         let pub_b64 = kp.public_key_b64();
         let pub_hex = kp.public_key_hex();
+
+        let shared = self.shared_zap.lock().unwrap().clone();
+        let tee = self.active_tee_report();
+        let tee_workloads: Vec<String> = tee
+            .workload_classes
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        if let Some(zap_client) = shared {
+            use crate::zap_ws::{
+                encode_net_attach_with_tee_bin, now_unix_nanos, METHOD_NET_ATTACH,
+            };
+            let attach_payload = encode_net_attach_with_tee_bin(
+                &device_id,
+                COMMUNITY_SHARE_SCOPE,
+                &pub_b64,
+                profile.backend.as_str(),
+                profile.memory_gb,
+                HANZO_L1_MAINNET_CHAIN_ID,
+                true,
+                true,
+                true,
+                now_unix_nanos(),
+                tee.tier,
+                tee.attestation_ready,
+                &tee.workload_classes,
+            );
+            let (status, body) = zap_client
+                .call_unary(METHOD_NET_ATTACH, &attach_payload, Duration::from_secs(10))
+                .await
+                .map_err(|e| format!("network_worker zap register: {e}"))?;
+            if status != 200 {
+                return Err(format!(
+                    "network_worker zap register refused ({status}): {}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+            self.metrics.registrations.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut st = self.state.lock().unwrap();
+                st.dormant = false;
+                st.dormant_reason = None;
+                st.registered = true;
+                st.device_id = Some(device_id.clone());
+                st.public_key_hex = Some(pub_hex);
+                st.public_key_b64 = Some(pub_b64);
+                st.backend = Some(profile.backend);
+                st.tier = Some(profile.tier);
+                st.memory_gb = profile.memory_gb;
+                st.last_error = None;
+            }
+            return Ok(json!({
+                "ok": true,
+                "transport": "zap",
+                "device_id": device_id,
+                "tee_tier": tee.tier,
+                "attestation_ready": tee.attestation_ready,
+                "workload_classes": tee_workloads,
+            }));
+        }
 
         let payload = CommunityNodeRegistration {
             device: Zen8ContributorDevice {
@@ -547,6 +647,9 @@ impl NetworkWorker {
             gpu_backend: profile.gpu_backend.clone(),
             gpu_bridge: profile.gpu_bridge.clone(),
             execution_classes: execution_classes_for(profile.vm_capable, &policy.execution_classes),
+            tee_tier: tee.tier.to_string(),
+            attestation_ready: tee.attestation_ready,
+            workload_classes: tee_workloads,
         };
 
         let api = self.cfg.lock().unwrap().cloud_api.clone();
@@ -554,6 +657,8 @@ impl NetworkWorker {
         let os = profile.os.clone();
         let arch = profile.arch.clone();
         let pub_hex_hdr = pub_hex.clone();
+        let tee_tier_hdr = tee.tier;
+        let tee_att_hdr = if tee.attestation_ready { "true" } else { "false" };
 
         let body_json = serde_json::to_value(&payload).map_err(|e| e.to_string())?;
         let resp = tokio::task::spawn_blocking(move || {
@@ -562,6 +667,8 @@ impl NetworkWorker {
                 ("X-Hanzo-MLDSA65-PubKey-Hex", pub_hex_hdr.as_str()),
                 ("X-Hanzo-OS", os.as_str()),
                 ("X-Hanzo-Arch", arch.as_str()),
+                ("X-Hanzo-TEE-Tier", tee_tier_hdr),
+                ("X-Hanzo-TEE-Attestation-Ready", tee_att_hdr),
             ];
             http_post_json(
                 &api,
@@ -591,7 +698,10 @@ impl NetworkWorker {
         Ok(resp)
     }
 
-    /// Sends a signed availability heartbeat via `POST /v1/network/nodes/heartbeat`.
+    /// Sends an availability heartbeat.
+    /// Uses compact ~28-byte binary ZAP (`METHOD_NET_STATE = 0x0201`) over the
+    /// shared `Arc<ZapClient>` when attached; falls back to pooled HTTP JSON only
+    /// when no `ZapClient` is attached.
     pub async fn send_heartbeat(
         &self,
         policy: &ContributionPolicy,
@@ -603,6 +713,55 @@ impl NetworkWorker {
         let profile = self.hardware_profile(policy);
         let (device_id, _, _) = self.resolve_device_identity(policy, &kp);
         let ts = rfc3339_now_utc();
+
+        let shared = self.shared_zap.lock().unwrap().clone();
+        let tee = self.active_tee_report();
+        let tee_workloads: Vec<String> = tee
+            .workload_classes
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        if let Some(zap_client) = shared {
+            use crate::zap_ws::{
+                encode_net_state_with_tee_bin, now_unix_nanos, METHOD_NET_STATE,
+            };
+            let state_payload = encode_net_state_with_tee_bin(
+                &device_id,
+                true,
+                idle,
+                true,
+                now_unix_nanos(),
+                tee.tier,
+                tee.attestation_ready,
+                &tee.workload_classes,
+            );
+            let (status, body) = zap_client
+                .call_unary(METHOD_NET_STATE, &state_payload, Duration::from_secs(10))
+                .await
+                .map_err(|e| format!("network_worker zap heartbeat: {e}"))?;
+            if status != 200 {
+                return Err(format!(
+                    "network_worker zap heartbeat refused ({status}): {}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+            self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut st = self.state.lock().unwrap();
+                st.last_heartbeat = Some(ts.clone());
+                st.last_error = None;
+            }
+            return Ok(json!({
+                "ok": true,
+                "transport": "zap",
+                "device_id": device_id,
+                "ts": ts,
+                "tee_tier": tee.tier,
+                "attestation_ready": tee.attestation_ready,
+                "workload_classes": tee_workloads,
+            }));
+        }
+
         let hb_sig_msg = format!("hanzo-community-heartbeat/1\n{device_id}\n{ts}\ntrue\n{idle}\n");
         let hb_sig = kp.sign_base64url(hb_sig_msg.as_bytes());
         let uptime_secs = self.started_at.elapsed().as_secs().to_string();
@@ -610,6 +769,8 @@ impl NetworkWorker {
         let util_str = gpu_util_pct
             .map(|u| format!("{u:.2}"))
             .unwrap_or_else(|| "0.00".to_string());
+        let tee_tier_hdr = tee.tier;
+        let tee_att_hdr = if tee.attestation_ready { "true" } else { "false" };
 
         let batch = HeartbeatBatchRequest {
             heartbeats: vec![Zen8Heartbeat {
@@ -618,6 +779,9 @@ impl NetworkWorker {
                 opted_in: true,
                 idle,
                 signed: true,
+                tee_tier: tee.tier.to_string(),
+                attestation_ready: tee.attestation_ready,
+                workload_classes: tee_workloads,
             }],
         };
 
@@ -630,6 +794,8 @@ impl NetworkWorker {
                 ("X-Hanzo-GPU-Util-Pct", util_str.as_str()),
                 ("X-Hanzo-Memory-Cap-GB", mem_str.as_str()),
                 ("X-Hanzo-Uptime-Secs", uptime_secs.as_str()),
+                ("X-Hanzo-TEE-Tier", tee_tier_hdr),
+                ("X-Hanzo-TEE-Attestation-Ready", tee_att_hdr),
             ];
             http_post_json(
                 &api,
@@ -673,7 +839,8 @@ impl NetworkWorker {
 
         let result = tokio::task::spawn_blocking(move || -> Result<Option<TaskLease>, String> {
             let url = format!("{api}/v1/network/tasks/lease");
-            let mut r = ureq::post(&url)
+            let mut r = crate::zap_client::shared_http_agent()
+                .post(&url)
                 .timeout(Duration::from_secs(12))
                 .set("Content-Type", "application/json");
             if let Some(tok) = token.as_deref() {
@@ -705,11 +872,74 @@ impl NetworkWorker {
         Ok(result)
     }
 
-    /// Posts a signed canonical `hanzo-community-receipt/1` receipt to `POST /v1/network/tasks/submit`.
+    /// Submits a signed canonical `hanzo-community-receipt/1` receipt.
+    /// Uses native binary ZAP (`METHOD_NET_SUBMIT = 0x0203`) over the daemon's
+    /// shared `Arc<ZapClient>` when attached (zero JSON on the wire); falls back
+    /// to pooled HTTP JSON only when no `ZapClient` is attached.
     pub async fn submit_receipt(
         &self,
         req: &SubmitReceiptRequest,
     ) -> Result<SubmitReceiptResponse, String> {
+        let shared = self.shared_zap.lock().unwrap().clone();
+        if let Some(zap_client) = shared {
+            use crate::zap_ws::{
+                decode_net_submit_ack_view, encode_net_submit_bin, now_unix_nanos,
+                METHOD_NET_SUBMIT,
+            };
+            let submit_bytes = encode_net_submit_bin(
+                &req.receipt_id,
+                &req.payload.lease_id,
+                &req.payload.task_id,
+                &req.payload.task_kind,
+                &req.payload.device_id,
+                &req.payload.epoch_date,
+                &req.payload.nonce,
+                &req.payload.output_digest,
+                req.payload.verifier_passed,
+                req.payload.verifier_pass_rate,
+                req.payload.frobenius_norm,
+                req.payload.cosine_similarity,
+                now_unix_nanos(),
+                &req.signature,
+                HANZO_L1_MAINNET_CHAIN_ID,
+            );
+            let (status, body) = zap_client
+                .call_unary(METHOD_NET_SUBMIT, &submit_bytes, Duration::from_secs(15))
+                .await
+                .map_err(|e| format!("network_worker zap submit: {e}"))?;
+            if status != 200 {
+                return Err(format!(
+                    "network_worker zap submit refused ({status}): {}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+            let (accepted, slashed, zen8_beta_unlocked, receipt_id, _receipt_sha, _state) =
+                decode_net_submit_ack_view(&body)
+                    .map_err(|e| format!("decode zap submit ack: {e}"))?;
+            let out = SubmitReceiptResponse {
+                accepted,
+                slashed,
+                receipt_id: receipt_id.to_string(),
+                zen8_beta_unlocked,
+                si_weight: 0.0,
+                credit_earned: 0.0,
+            };
+            self.metrics
+                .receipts_submitted
+                .fetch_add(1, Ordering::Relaxed);
+            if out.accepted {
+                self.metrics
+                    .receipts_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            {
+                let mut st = self.state.lock().unwrap();
+                st.last_receipt_id = Some(req.receipt_id.clone());
+                st.last_error = None;
+            }
+            return Ok(out);
+        }
+
         let api = self.cfg.lock().unwrap().cloud_api.clone();
         let token = self.active_token();
         let body_json = serde_json::to_value(req).map_err(|e| e.to_string())?;
@@ -749,7 +979,7 @@ impl NetworkWorker {
     /// 2. Ensures node registration + sends signed heartbeat with live idle status.
     /// 3. If idle (`when_idle_only` & `gpu_util <= 5%`), leases one task.
     /// 4. Runs defense-in-depth `validate_leased_task` before executing.
-    /// 5. Executes typed task, signs canonical Ed25519 receipt, and submits to Cloud.
+    /// 5. Executes typed task, signs canonical FIPS 204 ML-DSA-65 v1 receipt, and submits to Cloud.
     pub async fn run_once(&self) -> Result<TickOutcome, String> {
         self.metrics.ticks.fetch_add(1, Ordering::Relaxed);
         let policy = match self.load_active_policy() {
@@ -824,6 +1054,7 @@ impl NetworkWorker {
             &output,
             now_secs() as i64,
         )?;
+        poai_receipt.verify(Some(&poai_receipt.network), 0, 0, None, None)?;
         let receipt_payload = ReceiptPayload {
             lease_id: lease.lease_id.clone(),
             task_id: lease.task_id.clone(),
@@ -847,6 +1078,7 @@ impl NetworkWorker {
             &signature,
         )?;
         let submit_req = SubmitReceiptRequest {
+            version: POAI_RECEIPT_VERSION,
             receipt_id: receipt_id.clone(),
             sig_alg: POAI_SIG_ALG_MLDSA65.to_string(),
             payload: receipt_payload,
@@ -898,6 +1130,7 @@ impl NetworkWorker {
     pub fn summary_json(&self) -> Value {
         let st = self.state.lock().unwrap().clone();
         let vm_gpu = self.vm_gpu.lock().unwrap().clone();
+        let tee = self.active_tee_report();
         let policy = self.load_active_policy().ok();
         let execution_classes = self.advertised_execution_classes(policy.as_ref());
         json!({
@@ -913,6 +1146,9 @@ impl NetworkWorker {
             "gpu_backend": vm_gpu.gpu_backend,
             "gpu_bridge": vm_gpu.gpu_bridge,
             "execution_classes": execution_classes,
+            "tee_tier": tee.tier,
+            "attestation_ready": tee.attestation_ready,
+            "workload_classes": tee.workload_classes,
             "busy": st.busy,
             "busy_reason": st.busy_reason,
         })
@@ -922,6 +1158,7 @@ impl NetworkWorker {
         let cfg = self.cfg.lock().unwrap().clone();
         let st = self.state.lock().unwrap().clone();
         let vm_gpu = self.vm_gpu.lock().unwrap().clone();
+        let tee = self.active_tee_report();
         let policy = self.load_active_policy().ok();
         let policy_active = policy.as_ref().is_some_and(|p| p.is_network_opted_in());
         let execution_classes = self.advertised_execution_classes(policy.as_ref());
@@ -935,6 +1172,7 @@ impl NetworkWorker {
             "cloud_api": cfg.cloud_api,
             "policy_path": cfg.policy_path.display().to_string(),
             "device_id": st.device_id,
+            "receipt_version": POAI_RECEIPT_VERSION,
             "sig_alg": POAI_SIG_ALG_MLDSA65,
             "mldsa65_public_key": st.public_key_hex,
             "public_key_b64": st.public_key_b64,
@@ -946,6 +1184,9 @@ impl NetworkWorker {
             "gpu_backend": vm_gpu.gpu_backend,
             "gpu_bridge": vm_gpu.gpu_bridge,
             "execution_classes": execution_classes,
+            "tee_tier": tee.tier,
+            "attestation_ready": tee.attestation_ready,
+            "workload_classes": tee.workload_classes,
             "max_gpu_util_pct": cfg.max_gpu_util_pct,
             "busy": st.busy,
             "busy_reason": st.busy_reason,

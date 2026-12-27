@@ -302,6 +302,7 @@ async fn serve_until_with_init(
                 if !peer.ip().is_loopback() {
                     continue;
                 }
+                let _ = s.set_nodelay(true);
                 let (api, cfg, init_flag) = (api.clone(), cfg.clone(), initialized.clone());
                 tokio::spawn(async move {
                     let _ = tokio::time::timeout(IO_TIMEOUT, handle(s, &cfg, api.as_ref(), &init_flag)).await;

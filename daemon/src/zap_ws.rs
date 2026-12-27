@@ -8,13 +8,14 @@
 //!
 //! ZERO `serde_json`, ZERO UTF-8 text scanning, ZERO base64 bloat, ZERO polling.
 
+use crate::ha::zap::configure_low_latency_tcp;
 use base64::Engine as _;
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -155,13 +156,48 @@ impl<'a> BinReader<'a> {
     }
 }
 
-// ---- Core /v1/zap Multiplexer & Event Bus Methods (0x0001..0x0013) ----
+// ---- Core /v1/zap Multiplexer & Event Bus Methods (0x0001..0x0021) ----
 pub const METHOD_ZAP_AUTH: u32 = 0x0001;
 pub const METHOD_ZAP_PING: u32 = 0x0002;
+pub const METHOD_ZAP_TICKET: u32 = 0x0003;
 pub const METHOD_ZAP_SUBSCRIBE: u32 = 0x0010;
 pub const METHOD_ZAP_UNSUBSCRIBE: u32 = 0x0011;
 pub const METHOD_ZAP_ACK: u32 = 0x0012;
 pub const METHOD_ZAP_EVENT_PUSH: u32 = 0x0013;
+pub const METHOD_ZAP_GRAPHQL: u32 = 0x0020;
+pub const METHOD_ZAP_MCP: u32 = 0x0021;
+
+/// Canonical media type for binary HTTP/2 `POST /v1/zap` envelopes.
+pub const ZAP_CONTENT_TYPE: &str = "application/x-zap";
+/// 4-byte ASCII magic prefix for stateless cross-pod AES-256-GCM ZAP session tickets.
+pub const ZAP_TICKET_MAGIC: &[u8; 4] = b"ZPT1";
+/// Minimum valid binary ticket size: 4B magic + 12B GCM nonce + 16B GCM tag.
+pub const ZAP_TICKET_MIN_BYTES: usize = 32;
+/// Default server-side ticket TTL (`zapmux.DefaultTicketTTL = 5 * time.Minute`).
+pub const ZAP_TICKET_DEFAULT_TTL: Duration = Duration::from_secs(300);
+/// Proactive refresh margin before ticket expiry (60s prior to 5m TTL).
+pub const ZAP_TICKET_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+
+/// Returns true if `raw` is a well-formed `"ZPT1"` stateless binary session ticket.
+pub fn is_session_ticket(raw: &[u8]) -> bool {
+    raw.len() >= ZAP_TICKET_MIN_BYTES && raw.starts_with(ZAP_TICKET_MAGIC)
+}
+
+/// Encodes a `METHOD_ZAP_TICKET (0x0003)` request payload (empty per HIP-1501 / `zapmux.go`).
+pub fn encode_ticket_req_bin() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Zero-copy validation of a `"ZPT1"` binary ticket returned by `METHOD_ZAP_TICKET (0x0003)`.
+pub fn decode_ticket_resp_view(raw: &[u8]) -> io::Result<&[u8]> {
+    if !is_session_ticket(raw) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid ZPT1 session ticket",
+        ));
+    }
+    Ok(raw)
+}
 
 pub fn encode_subscribe_bin(sub_id: u32, cursor_seq: u64, topic: &str) -> Vec<u8> {
     let mut w = BinWriter::with_capacity(16 + topic.len());
@@ -410,6 +446,203 @@ pub fn encode_net_state_bin(device_id: &str, opted_in: bool, idle: bool, signed:
     w.finish()
 }
 
+/// Optional trailing binary TLV tag carrying hardware TEE / Confidential Compute
+/// telemetry in `METHOD_NET_ATTACH (0x0200)` and `METHOD_NET_STATE (0x0201)`.
+/// Appended strictly after the v1 wire prefix so older Cloud v1 decoders continue
+/// parsing all v1 fields untouched while newer decoders read trailing TLVs.
+pub const ZAP_TLV_TEE_CAPABILITIES: u8 = 0x01;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTeeCapabilities {
+    pub tier: String,
+    pub attestation_ready: bool,
+    pub workload_classes: Vec<String>,
+}
+
+pub fn tee_tier_to_code(tier: &str) -> u8 {
+    match tier.trim().to_ascii_lowercase().as_str() {
+        "public" => 0,
+        "confidential-cpu" => 1,
+        "confidential-cc" => 2,
+        "confidential-tee-io" => 3,
+        "unattested" => 4,
+        _ => 255,
+    }
+}
+
+pub fn code_to_tee_tier(code: u8) -> &'static str {
+    match code {
+        0 => "public",
+        1 => "confidential-cpu",
+        2 => "confidential-cc",
+        3 => "confidential-tee-io",
+        4 => "unattested",
+        _ => "",
+    }
+}
+
+pub fn encode_tee_tlv(
+    tee_tier: &str,
+    attestation_ready: bool,
+    workload_classes: &[&str],
+) -> Vec<u8> {
+    let mut val = BinWriter::with_capacity(32 + tee_tier.len() + workload_classes.len() * 12);
+    val.u8(tee_tier_to_code(tee_tier));
+    val.u8(u8::from(attestation_ready));
+    val.str(tee_tier);
+    let count = workload_classes.len().min(u16::MAX as usize);
+    val.u16(count as u16);
+    for wc in &workload_classes[..count] {
+        val.str(wc);
+    }
+    let body = val.finish();
+    let mut out = BinWriter::with_capacity(3 + body.len());
+    out.u8(ZAP_TLV_TEE_CAPABILITIES);
+    out.u16(body.len().min(u16::MAX as usize) as u16);
+    out.0.extend_from_slice(&body[..body.len().min(u16::MAX as usize)]);
+    out.finish()
+}
+
+pub fn decode_tee_tlv(tail: &[u8]) -> io::Result<Option<DecodedTeeCapabilities>> {
+    let mut r = BinReader::new(tail);
+    while r.off < r.b.len() {
+        let tag = r.u8()?;
+        let len = r.u16()? as usize;
+        if r.off + len > r.b.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ZAP TLV",
+            ));
+        }
+        let val_slice = &r.b[r.off..r.off + len];
+        r.off += len;
+        if tag == ZAP_TLV_TEE_CAPABILITIES {
+            let mut vr = BinReader::new(val_slice);
+            let tier_code = vr.u8()?;
+            let attestation_ready = vr.u8()? != 0;
+            let tier_str = vr.str()?;
+            let tier = if tier_str.is_empty() {
+                code_to_tee_tier(tier_code).to_string()
+            } else {
+                tier_str
+            };
+            let wc_count = vr.u16()? as usize;
+            let mut workload_classes = Vec::with_capacity(wc_count);
+            for _ in 0..wc_count {
+                workload_classes.push(vr.str()?);
+            }
+            return Ok(Some(DecodedTeeCapabilities {
+                tier,
+                attestation_ready,
+                workload_classes,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_net_attach_with_tee_bin(
+    device_id: &str,
+    share_scope: &str,
+    public_key: &str,
+    backend: &str,
+    memory_gb: u32,
+    chain_id: u64,
+    opted_in: bool,
+    consent_signed: bool,
+    idle: bool,
+    unix_ns: i64,
+    tee_tier: &str,
+    attestation_ready: bool,
+    workload_classes: &[&str],
+) -> Vec<u8> {
+    let mut out = encode_net_attach_bin(
+        device_id,
+        share_scope,
+        public_key,
+        backend,
+        memory_gb,
+        chain_id,
+        opted_in,
+        consent_signed,
+        idle,
+        unix_ns,
+    );
+    out.extend_from_slice(&encode_tee_tlv(
+        tee_tier,
+        attestation_ready,
+        workload_classes,
+    ));
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_net_state_with_tee_bin(
+    device_id: &str,
+    opted_in: bool,
+    idle: bool,
+    signed: bool,
+    unix_ns: i64,
+    tee_tier: &str,
+    attestation_ready: bool,
+    workload_classes: &[&str],
+) -> Vec<u8> {
+    let mut out = encode_net_state_bin(device_id, opted_in, idle, signed, unix_ns);
+    out.extend_from_slice(&encode_tee_tlv(
+        tee_tier,
+        attestation_ready,
+        workload_classes,
+    ));
+    out
+}
+
+/// Decodes the optional trailing TEE capabilities TLV from a `0x0200` attach frame.
+pub fn decode_net_attach_tee_bin(payload: &[u8]) -> io::Result<Option<DecodedTeeCapabilities>> {
+    let mut r = BinReader::new(payload);
+    if r.u8()? != ZAP_WIRE_V1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad net attach version",
+        ));
+    }
+    let _flags = r.u8()?;
+    let _backend = r.u8()?;
+    if r.off + 4 > r.b.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u32"));
+    }
+    r.off += 4; // memory_gb
+    let _chain_id = r.u64()?;
+    let _score = r.f64()?;
+    let _stake = r.f64()?;
+    let _device_id = r.str_ref()?;
+    let _org_id = r.str_ref()?;
+    let _owner = r.str_ref()?;
+    let _scope = r.str_ref()?;
+    let _pk = r.str_ref()?;
+    let hb_count = r.u16()? as usize;
+    for _ in 0..hb_count {
+        let _ts = r.i64()?;
+        let _hf = r.u8()?;
+    }
+    decode_tee_tlv(&r.b[r.off..])
+}
+
+/// Decodes the optional trailing TEE capabilities TLV from a `0x0201` state frame.
+pub fn decode_net_state_tee_bin(payload: &[u8]) -> io::Result<Option<DecodedTeeCapabilities>> {
+    let mut r = BinReader::new(payload);
+    if r.u8()? != ZAP_WIRE_V1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad net state version",
+        ));
+    }
+    let _flags = r.u8()?;
+    let _unix_ns = r.i64()?;
+    let _device_id = r.str_ref()?;
+    decode_tee_tlv(&r.b[r.off..])
+}
+
 pub struct DecodedNetTaskPush {
     pub lease_id: String,
     pub task_id: String,
@@ -510,10 +743,24 @@ pub fn encode_net_submit_bin(
 
 // ---- Transport Layer: QUIC WebTransport (ML-KEM-1024) Primary -> Binary ZAP WS Fallback ----
 
-/// Converts an HTTP(S) base URL + path into a WS(S) URL.
+/// Converts an HTTP(S), WS(S), or Pure-PQ `zap+pq://` base URL + path into a WS(S) URL.
+/// Rejects plaintext `zap://` fail-closed.
 pub fn ws_url_for(api_base: &str, path: &str) -> Result<String, String> {
-    let base = api_base.trim().trim_end_matches('/');
-    let rest = if let Some(h) = base.strip_prefix("https://") {
+    let raw = api_base.trim();
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("zap://") {
+        return Err(format!(
+            "fail-closed: plain zap:// is forbidden ({raw}); use zap+pq://"
+        ));
+    }
+    let base = raw.trim_end_matches('/');
+    let rest = if lower.starts_with("zap+pq://") {
+        let h = raw["zap+pq://".len()..].trim_end_matches('/');
+        if h.is_empty() {
+            return Err("empty zap+pq:// host".to_string());
+        }
+        format!("wss://{h}")
+    } else if let Some(h) = base.strip_prefix("https://") {
         format!("wss://{h}")
     } else if let Some(h) = base.strip_prefix("http://") {
         format!("ws://{h}")
@@ -529,13 +776,27 @@ pub fn ws_url_for(api_base: &str, path: &str) -> Result<String, String> {
     }
 }
 
-/// Derives the `https://zap.<apex><path>` WebTransport QUIC URL for an `https://api.<apex>` base.
+/// Derives the `https://zap.<apex><path>` WebTransport QUIC URL for an `https://api.<apex>`
+/// or `zap+pq://<host>` base. Rejects plaintext `zap://` fail-closed.
 pub fn quic_url_for(api_base: &str, path: &str) -> Option<String> {
     let base = api_base.trim().trim_end_matches('/');
-    let host = base.strip_prefix("https://")?;
+    let lower = base.to_ascii_lowercase();
+    if lower.starts_with("zap://") {
+        return None;
+    }
+    let (explicit_pq, host) = if let Some(h) = base.strip_prefix("zap+pq://") {
+        if h.is_empty() {
+            return None;
+        }
+        (true, h)
+    } else if let Some(h) = base.strip_prefix("https://") {
+        (false, h)
+    } else {
+        return None;
+    };
     let zap_host = if let Some(apex) = host.strip_prefix("api.") {
         format!("zap.{apex}")
-    } else if host.starts_with("zap.") {
+    } else if host.starts_with("zap.") || explicit_pq {
         host.to_string()
     } else {
         return None;
@@ -547,6 +808,47 @@ pub fn quic_url_for(api_base: &str, path: &str) -> Option<String> {
     }
 }
 
+/// Builds a cached TLS 1.3 client config pinned to ML-KEM-1024 (`mlkem1024_provider`)
+/// for outbound WebTransport / ZAP-over-TLS connections to Hanzo Cloud. Caching preserves
+/// the native root CA store (avoiding repeated `/etc/ssl/certs` disk parses) AND keeps
+/// rustls's TLS 1.3 session ticket resumption cache warm across reconnects.
+fn pq_tls_client_config(alpn: Option<&[u8]>) -> io::Result<Arc<rustls::ClientConfig>> {
+    fn build(alpn: Option<&[u8]>) -> io::Result<Arc<rustls::ClientConfig>> {
+        let roots = wtransport::tls::build_native_cert_store();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            crate::ha::quasar_zap::mlkem1024_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        if let Some(proto) = alpn {
+            cfg.alpn_protocols = vec![proto.to_vec()];
+        }
+        Ok(Arc::new(cfg))
+    }
+
+    if alpn.is_none() {
+        static WSS_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+        if let Some(cfg) = WSS_CFG.get() {
+            return Ok(Arc::clone(cfg));
+        }
+        let cfg = build(None)?;
+        let _ = WSS_CFG.set(Arc::clone(&cfg));
+        return Ok(cfg);
+    }
+    if alpn == Some(wtransport::tls::WEBTRANSPORT_ALPN) {
+        static WT_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+        if let Some(cfg) = WT_CFG.get() {
+            return Ok(Arc::clone(cfg));
+        }
+        let cfg = build(alpn)?;
+        let _ = WT_CFG.set(Arc::clone(&cfg));
+        return Ok(cfg);
+    }
+    build(alpn)
+}
+
 /// Unified bidirectional binary ZAP transport: prefers native QUIC WebTransport
 /// (ML-KEM-1024 TLS 1.3) when reachable, seamlessly falling back to raw binary
 /// ZAP over WebSocket when UDP/443 QUIC is unavailable.
@@ -556,6 +858,7 @@ pub enum ZapTransport {
         _conn: wtransport::Connection,
         send: wtransport::SendStream,
         recv: wtransport::RecvStream,
+        write_buf: Vec<u8>,
     },
     Ws(ZapWsStream),
 }
@@ -579,9 +882,10 @@ impl ZapTransport {
 
     pub async fn connect_quic(url: &str) -> io::Result<Self> {
         let other = |e: &dyn std::fmt::Display| io::Error::other(e.to_string());
+        let tls_cfg = (*pq_tls_client_config(Some(wtransport::tls::WEBTRANSPORT_ALPN))?).clone();
         let config = wtransport::ClientConfig::builder()
             .with_bind_default()
-            .with_native_certs()
+            .with_custom_tls(tls_cfg)
             .keep_alive_interval(Some(Duration::from_secs(15)))
             .build();
         let endpoint = wtransport::Endpoint::client(config).map_err(|e| other(&e))?;
@@ -597,18 +901,28 @@ impl ZapTransport {
             _conn: conn,
             send,
             recv,
+            write_buf: Vec::with_capacity(4096),
         })
     }
 
     pub async fn send_binary(&mut self, env: &[u8]) -> io::Result<()> {
         match self {
-            Self::Quic { send, .. } => {
-                let mut buf = Vec::with_capacity(4 + env.len());
-                buf.extend_from_slice(&(env.len() as u32).to_le_bytes());
-                buf.extend_from_slice(env);
-                send.write_all(&buf)
+            Self::Quic {
+                send, write_buf, ..
+            } => {
+                write_buf.clear();
+                write_buf.reserve(4 + env.len());
+                write_buf.extend_from_slice(&(env.len() as u32).to_le_bytes());
+                write_buf.extend_from_slice(env);
+                let res = send
+                    .write_all(write_buf)
                     .await
-                    .map_err(|e| io::Error::other(e.to_string()))
+                    .map_err(|e| io::Error::other(e.to_string()));
+                if write_buf.capacity() > 64 * 1024 {
+                    write_buf.clear();
+                    write_buf.shrink_to(16 * 1024);
+                }
+                res
             }
             Self::Ws(ws) => ws.send_binary(env).await,
         }
@@ -643,10 +957,25 @@ impl ZapTransport {
 trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 
-/// Bidirectional binary ZAP stream over WebSocket.
+/// Bidirectional binary ZAP stream over WebSocket with buffered reads and
+/// zero-allocation coalesced single-syscall frame writes.
 pub struct ZapWsStream {
-    io: Box<dyn AsyncStream>,
+    io: BufReader<Box<dyn AsyncStream>>,
+    write_buf: Vec<u8>,
     rng: SystemRandom,
+}
+
+#[inline]
+fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
+    let mask_u32 = u32::from_ne_bytes(mask);
+    let mut chunks = data.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        let v = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ mask_u32;
+        chunk.copy_from_slice(&v.to_ne_bytes());
+    }
+    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+        *b ^= mask[i];
+    }
 }
 
 impl ZapWsStream {
@@ -668,18 +997,11 @@ impl ZapWsStream {
         };
         let (host, port) = parse_host_port(authority, if tls { 443 } else { 80 })?;
         let tcp = TcpStream::connect((host.as_str(), port)).await?;
-        let _ = tcp.set_nodelay(true);
+        configure_low_latency_tcp(&tcp);
 
-        let mut io_box: Box<dyn AsyncStream> = if tls {
-            let roots = wtransport::tls::build_native_cert_store();
-            // Two crypto providers are linked in, so rustls cannot pick a default by itself.
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let cfg = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(io::Error::other)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let connector = TlsConnector::from(Arc::new(cfg));
+        let raw_io: Box<dyn AsyncStream> = if tls {
+            let cfg = pq_tls_client_config(None)?;
+            let connector = TlsConnector::from(cfg);
             let server_name = rustls_pki_types::ServerName::try_from(host.clone())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
             let tls_stream = connector.connect(server_name, tcp).await?;
@@ -687,6 +1009,7 @@ impl ZapWsStream {
         } else {
             Box::new(tcp)
         };
+        let mut io_box = BufReader::with_capacity(16 * 1024, raw_io);
 
         let rng = SystemRandom::new();
         let mut nonce = [0u8; 16];
@@ -751,7 +1074,11 @@ impl ZapWsStream {
             ));
         }
 
-        Ok(Self { io: io_box, rng })
+        Ok(Self {
+            io: io_box,
+            write_buf: Vec::with_capacity(4096),
+            rng,
+        })
     }
 
     pub async fn send_binary(&mut self, payload: &[u8]) -> io::Result<()> {
@@ -815,28 +1142,31 @@ impl ZapWsStream {
             .fill(&mut mask)
             .map_err(|_| io::Error::other("zap_ws: mask RNG failure"))?;
 
-        let mut header = Vec::with_capacity(14);
-        header.push(0x80 | (opcode & 0x0F));
         let len = payload.len();
+        self.write_buf.clear();
+        self.write_buf.reserve(14 + len);
+        self.write_buf.push(0x80 | (opcode & 0x0F));
         if len < 126 {
-            header.push(0x80 | (len as u8));
+            self.write_buf.push(0x80 | (len as u8));
         } else if len <= 65535 {
-            header.push(0x80 | 126);
-            header.extend_from_slice(&(len as u16).to_be_bytes());
+            self.write_buf.push(0x80 | 126);
+            self.write_buf.extend_from_slice(&(len as u16).to_be_bytes());
         } else {
-            header.push(0x80 | 127);
-            header.extend_from_slice(&(len as u64).to_be_bytes());
+            self.write_buf.push(0x80 | 127);
+            self.write_buf.extend_from_slice(&(len as u64).to_be_bytes());
         }
-        header.extend_from_slice(&mask);
+        self.write_buf.extend_from_slice(&mask);
+        let payload_start = self.write_buf.len();
+        self.write_buf.extend_from_slice(payload);
+        xor_mask_in_place(&mut self.write_buf[payload_start..], mask);
 
-        let mut masked = payload.to_vec();
-        for (i, byte) in masked.iter_mut().enumerate() {
-            *byte ^= mask[i & 3];
+        let res = self.io.get_mut().write_all(&self.write_buf).await;
+        if self.write_buf.capacity() > 64 * 1024 {
+            self.write_buf.clear();
+            self.write_buf.shrink_to(16 * 1024);
         }
-
-        self.io.write_all(&header).await?;
-        self.io.write_all(&masked).await?;
-        self.io.flush().await
+        res?;
+        self.io.get_mut().flush().await
     }
 
     async fn read_frame(&mut self) -> io::Result<Option<(bool, u8, Vec<u8>)>> {
@@ -874,9 +1204,7 @@ impl ZapWsStream {
             self.io.read_exact(&mut payload).await?;
         }
         if masked {
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte ^= mask[i & 3];
-            }
+            xor_mask_in_place(&mut payload, mask);
         }
         Ok(Some((fin, opcode, payload)))
     }
@@ -924,6 +1252,22 @@ mod tests {
             quic_url_for("http://127.0.0.1:8080", "/v1/workflow/zap/w1"),
             None
         );
+        // Pure-PQ zap+pq:// derives both QUIC WebTransport and WSS endpoints.
+        assert_eq!(
+            quic_url_for("zap+pq://api.hanzo.ai", "/v1/zap").as_deref(),
+            Some("https://zap.hanzo.ai/v1/zap")
+        );
+        assert_eq!(
+            quic_url_for("zap+pq://zap.hanzo.ai:443", "/v1/zap").as_deref(),
+            Some("https://zap.hanzo.ai:443/v1/zap")
+        );
+        assert_eq!(
+            ws_url_for("zap+pq://zap.hanzo.ai", "/v1/ws").unwrap(),
+            "wss://zap.hanzo.ai/v1/ws"
+        );
+        // Plaintext zap:// is rejected fail-closed.
+        assert!(ws_url_for("zap://api.hanzo.ai", "/v1/ws").is_err());
+        assert_eq!(quic_url_for("zap://api.hanzo.ai", "/v1/zap"), None);
     }
 
     #[test]
@@ -970,6 +1314,16 @@ mod tests {
         assert_eq!(dec.model_params_b, 35.0);
         assert!(dec.requires_full_precision);
         assert!(!dec.consolidation_shard);
+
+        // MethodTicket (0x0003) & "ZPT1" stateless ticket validation
+        assert_eq!(METHOD_ZAP_TICKET, 0x0003);
+        assert!(encode_ticket_req_bin().is_empty());
+        let mut fake_ticket = vec![0x42u8; 64];
+        fake_ticket[0..4].copy_from_slice(ZAP_TICKET_MAGIC);
+        assert!(is_session_ticket(&fake_ticket));
+        assert_eq!(decode_ticket_resp_view(&fake_ticket).unwrap(), fake_ticket.as_slice());
+        assert!(!is_session_ticket(b"ZPT1"));
+        assert!(decode_ticket_resp_view(&[0u8; 64]).is_err());
     }
 
     #[tokio::test]
@@ -1053,6 +1407,114 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { drop(listener.accept().await) });
-        assert!(ZapWsStream::connect(&format!("wss://{addr}/v1/ws")).await.is_err());
+        assert!(ZapWsStream::connect(&format!("wss://{addr}/v1/ws"))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn bench_zap_ws_binary_roundtrip() {
+        use std::time::Instant;
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = ln.accept().await.unwrap();
+            let _ = sock.set_nodelay(true);
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut b).await.unwrap();
+                req.push(b[0]);
+            }
+            let req_str = String::from_utf8_lossy(&req);
+            let key = req_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+            ctx.update(key.as_bytes());
+            ctx.update(WS_GUID.as_bytes());
+            let accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            let mut out = Vec::with_capacity(512);
+            loop {
+                let mut h = [0u8; 2];
+                if sock.read_exact(&mut h).await.is_err() {
+                    break;
+                }
+                let mut len = (h[1] & 0x7F) as usize;
+                if len == 126 {
+                    let mut ext = [0u8; 2];
+                    sock.read_exact(&mut ext).await.unwrap();
+                    len = u16::from_be_bytes(ext) as usize;
+                }
+                let mut mask = [0u8; 4];
+                sock.read_exact(&mut mask).await.unwrap();
+                let mut payload = vec![0u8; len];
+                sock.read_exact(&mut payload).await.unwrap();
+                for (i, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask[i & 3];
+                }
+                let (_, promise, _, _) = router_request_parts(&payload).unwrap();
+                let ack = router_response(200, promise, &[ZAP_WIRE_V1, 1]);
+                out.clear();
+                out.push(0x80 | OP_BIN);
+                out.push(ack.len() as u8);
+                out.extend_from_slice(&ack);
+                if sock.write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut client = ZapTransport::connect_auto(&format!("http://{addr}"))
+            .await
+            .unwrap();
+        let payload = vec![0x42u8; 256];
+        for p in 1..=20u32 {
+            let env = router_request(METHOD_NET_STATE, p, &[], &payload);
+            client.send_binary(&env).await.unwrap();
+            let raw = client.recv_binary().await.unwrap().unwrap();
+            let (_, rp, _) = router_response_parts(&raw).unwrap();
+            assert_eq!(rp, p);
+        }
+
+        let iters = 500usize;
+        let mut lat_ns = Vec::with_capacity(iters);
+        let t_all = Instant::now();
+        for p in 100..(100 + iters as u32) {
+            let env = router_request(METHOD_NET_STATE, p, &[], &payload);
+            let t0 = Instant::now();
+            client.send_binary(&env).await.unwrap();
+            let raw = client.recv_binary().await.unwrap().unwrap();
+            lat_ns.push(t0.elapsed().as_nanos() as u64);
+            let (_, rp, _) = router_response_parts(&raw).unwrap();
+            assert_eq!(rp, p);
+        }
+        lat_ns.sort_unstable();
+        let pct = |q: f64| lat_ns[(((iters as f64) * q) as usize).min(iters - 1)] as f64 / 1000.0;
+        eprintln!(
+            "BENCH_ZAP_WS_RTT payload=256B iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            iters,
+            pct(0.50),
+            pct(0.95),
+            pct(0.99),
+            iters as f64 / t_all.elapsed().as_secs_f64()
+        );
+        drop(client);
+        server.await.unwrap();
     }
 }

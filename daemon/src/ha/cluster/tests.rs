@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::ha::backend::StorageBackend;
-use crate::ha::zap::SnapshotData;
+use crate::ha::zap::{write_frame_async, SnapshotData};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
 
@@ -2030,5 +2030,53 @@ async fn dynamic_membership_scales_smoothly_3_to_5_and_back_to_3_with_majority_q
     assert_eq!(m3_down.len(), 3);
     assert_eq!(q3_down, 2);
     assert_eq!(b.status().quorum, 2);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn zt_peer_overrides_route_remote_dials_over_loopback_across_reconfig() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "isis");
+    c.peers = vec![
+        peer("dgx", "10.0.0.19:2380"),
+        peer("evo", "10.0.0.57:2380"),
+        peer("isis", "127.0.0.1:2380"),
+        peer("ra", "10.0.0.42:2380"),
+        peer("van", "10.0.0.235:2380"),
+    ];
+    c.quorum = 3;
+    c.listen_addr = String::new();
+    let overrides = parse_peer_addr_overrides(
+        "evo@127.0.0.1:22380,dgx@127.0.0.1:22381,van@127.0.0.1:22382,ra@127.0.0.1:22384",
+    );
+    let b = QuasarBackend::open_with_overrides(c, overrides).await.unwrap();
+
+    assert_eq!(b.peer_addr("evo").as_deref(), Some("127.0.0.1:22380"));
+    assert_eq!(b.peer_addr("dgx").as_deref(), Some("127.0.0.1:22381"));
+    assert_eq!(b.peer_addr("van").as_deref(), Some("127.0.0.1:22382"));
+    assert_eq!(b.peer_addr("ra").as_deref(), Some("127.0.0.1:22384"));
+    // Self keeps its own configured address.
+    assert_eq!(b.peer_addr("isis").as_deref(), Some("127.0.0.1:2380"));
+
+    // Replicated membership update carrying LAN IPs still resolves through local ZT loopback proxies.
+    b.apply_membership_local(
+        vec![
+            peer("dgx", "10.0.0.19:2380"),
+            peer("evo", "10.0.0.57:2380"),
+            peer("isis", "127.0.0.1:2380"),
+            peer("ra", "10.0.0.42:2380"),
+            peer("van", "10.0.0.235:2380"),
+        ],
+        42,
+    );
+    let remotes: std::collections::HashMap<String, String> = b
+        .remote_peers()
+        .into_iter()
+        .map(|p| (p.id, p.addr))
+        .collect();
+    assert_eq!(remotes.get("evo").map(String::as_str), Some("127.0.0.1:22380"));
+    assert_eq!(remotes.get("dgx").map(String::as_str), Some("127.0.0.1:22381"));
+    assert_eq!(remotes.get("van").map(String::as_str), Some("127.0.0.1:22382"));
+    assert_eq!(remotes.get("ra").map(String::as_str), Some("127.0.0.1:22384"));
     StorageBackend::stop(&b).await;
 }

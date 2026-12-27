@@ -7,7 +7,7 @@
 
 use super::poai_receipt::{
     decode_b64_any, derive_mldsa65_node_id, mldsa65_verify, normalize_hash32, MLDSA65_PUBKEY_BYTES,
-    POAI_DOMAIN_RECEIPT_V2_PREFIX,
+    POAI_DOMAIN_RECEIPT_PREFIX,
 };
 use super::policy::hex_lower;
 use super::settlement::{SettlementKind, SettlementRecord};
@@ -238,6 +238,18 @@ impl DurableSettlementStore {
             serde_json::to_vec_pretty(self).map_err(|e| format!("encode settlement state: {e}"))?;
         let tmp = p.with_extension("json.tmp");
         use std::io::Write as _;
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("open {}: {e}", tmp.display()))?
+        };
+        #[cfg(not(unix))]
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -351,8 +363,8 @@ pub fn verify_fault_evidence(
                 .map_err(|e| format!("equivocation signature_a_b64: {e}"))?;
             let sig_b = decode_b64_any(signature_b_b64)
                 .map_err(|e| format!("equivocation signature_b_b64: {e}"))?;
-            let msg_a = format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{sha_a}");
-            let msg_b = format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{sha_b}");
+            let msg_a = format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_a}");
+            let msg_b = format!("{POAI_DOMAIN_RECEIPT_PREFIX}{sha_b}");
             mldsa65_verify(&pub_raw, msg_a.as_bytes(), &sig_a)
                 .map_err(|e| format!("equivocation signature_a invalid: {e}"))?;
             mldsa65_verify(&pub_raw, msg_b.as_bytes(), &sig_b)
@@ -395,7 +407,7 @@ pub fn verify_fault_evidence(
             let digest_mismatch = claimed != computed;
             let sig_invalid = mldsa65_verify(
                 &pub_raw,
-                format!("{POAI_DOMAIN_RECEIPT_V2_PREFIX}{claimed}").as_bytes(),
+                format!("{POAI_DOMAIN_RECEIPT_PREFIX}{claimed}").as_bytes(),
                 &sig_raw,
             )
             .is_err();
