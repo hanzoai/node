@@ -923,6 +923,19 @@ impl QChainVm {
         self.state.lock().unwrap().tip_height
     }
 
+    /// Resolve a historical signing anchor from locally accepted Q history only.
+    pub(crate) fn receipt_anchor(&self, epoch: u64, height: u64, tip: Id) -> Option<EpochCommitment> {
+        let (block, commitment) = {
+            let st = self.state.lock().unwrap();
+            (st.blocks_by_height.get(&height)?.clone(), st.epochs.get(&epoch)?.clone())
+        };
+        if block.hash() != tip || block.finality_scheme_id != FINALITY_SCHEME_PULSAR65 {
+            return None;
+        }
+        block.validate_strict_pq(None, Some(height), &commitment).ok()?;
+        Some(commitment)
+    }
+
     /// Latest accepted Z-Chain epoch commitment, if any.
     pub fn latest_epoch_commitment(&self) -> Option<EpochCommitment> {
         let st = self.state.lock().unwrap();

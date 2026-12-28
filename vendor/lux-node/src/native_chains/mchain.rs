@@ -8,6 +8,10 @@
 //! and Q-Chain's Pulsar-65 epoch commitment, coordinating threshold key sets and
 //! signing requests across CGGMP21, FROST, ML-DSA-65, and Pulsar-65.
 
+mod receipt;
+pub use receipt::receipt_digest;
+use receipt::Receipt;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -103,16 +107,22 @@ impl SignRequest {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum MChainOp {
     SignRequest { request: SignRequest },
+    Complete { receipt: Receipt },
 }
 
 struct MChainState {
     core: NativeChainCore,
     requests: BTreeMap<[u8; 32], SignRequest>,
+    receipts: BTreeMap<Id, Receipt>,
 }
 
 impl MChainState {
     fn apply_op(&mut self, op: MChainOp, block_height: u64) {
         match op {
+            MChainOp::Complete { receipt } => {
+                self.requests.get_mut(&receipt.id).expect("validated request").status = "completed".into();
+                self.receipts.insert(receipt.id, receipt);
+            }
             MChainOp::SignRequest { mut request } => {
                 request.block_height = block_height;
                 self.requests.insert(request.request_id, request);
@@ -140,6 +150,7 @@ impl MChainVm {
             state: Mutex::new(MChainState {
                 core: NativeChainCore::new_in_memory("M", b'M', native_genesis_tip("M")),
                 requests: BTreeMap::new(),
+                receipts: BTreeMap::new(),
             }),
         }
     }
@@ -151,11 +162,10 @@ impl MChainVm {
         committee_provider: MpcCommitteeProvider,
     ) -> Result<Self, String> {
         let (core, replayed) = NativeChainCore::open(dir, "M", b'M', native_genesis_tip("M"))?;
-        let mut st = MChainState { core, requests: BTreeMap::new() };
+        let mut st = MChainState { core, requests: BTreeMap::new(), receipts: BTreeMap::new() };
         for blk in replayed {
-            if let Ok(op) = serde_json::from_slice::<MChainOp>(&blk.payload) {
-                st.apply_op(op, blk.height);
-            }
+            let op = st.checked_op(&qchain, &blk).map_err(|e| e.to_string())?;
+            st.apply_op(op, blk.height);
         }
         Ok(Self { qchain, committee_provider, state: Mutex::new(st) })
     }
@@ -348,7 +358,12 @@ impl Vm for MChainVm {
     }
 
     fn verify(&self, id: &Id) -> Result<(), Error> {
-        self.state.lock().unwrap().core.verify_id(id)
+        let st = self.state.lock().unwrap();
+        st.core.verify_id(id)?;
+        if let Some(blk) = st.core.pending.get(id) {
+            st.checked_op(&self.qchain, blk)?;
+        }
+        Ok(())
     }
 
     fn accept(&self, id: &Id) -> Result<(), Error> {
@@ -358,11 +373,9 @@ impl Vm for MChainVm {
         }
         let blk = st.core.pending.get(id).cloned().ok_or(Error::NotFound)?;
         let height = blk.height;
-        let op = serde_json::from_slice::<MChainOp>(&blk.payload).ok();
+        let op = st.checked_op(&self.qchain, &blk)?;
         st.core.accept_block(blk)?;
-        if let Some(op) = op {
-            st.apply_op(op, height);
-        }
+        st.apply_op(op, height);
         Ok(())
     }
 
@@ -455,10 +468,14 @@ impl Vm for MChainVm {
                 let id_hex = parse_string_param(params, &["requestId", "request_id", "id"])?;
                 let id = parse_hex32(&id_hex, "requestId")?;
                 let st = self.state.lock().unwrap();
-                st.requests
-                    .get(&id)
-                    .map(SignRequest::to_json)
-                    .ok_or(Error::NotFound)
+                st.result(&self.qchain, id)
+            }
+            "submitSignResult" => self.submit_result(params),
+            "getReceiptDigest" => {
+                let value = parse_string_param(params, &["requestId", "id"])?;
+                let id = parse_hex32(&value, "requestId")?;
+                let st = self.state.lock().unwrap();
+                st.challenge(&self.qchain, id).map(|(json, _, _)| json)
             }
             "submitSignRequest" => self.submit_sign_request(params),
             "getStatus" => {

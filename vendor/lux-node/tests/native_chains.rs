@@ -855,3 +855,83 @@ fn native_block_wire_codec_round_trips_and_rejects_tampering() {
     tampered[last] ^= 0x01;
     assert!(NativeBlock::unmarshal(&tampered).is_err());
 }
+
+#[test]
+fn pulsar_receipts_require_both_signatures_and_a_finalized_epoch() {
+    use alloy_primitives::hex::encode_prefixed;
+    use lux_node::{native_chains::MChainVm, vm::Vm};
+    on_big_stack(|| {
+        let (golden, mut block, _) = load_golden_qchain();
+        let (sk, pk) = deterministic_mldsa65(93);
+        let sign = |msg: &[u8]| {
+            sk.expanded_key().sign_deterministic(msg, &[])
+                .unwrap()
+                .encode()
+                .as_slice()
+                .to_vec()
+        };
+        let mut ec = golden.latest_epoch_commitment().unwrap();
+        ec.epoch = 1;
+        ec.group_public_key = pk;
+        ec.group_public_key_hash = lux_node::qchain::group_public_key_hash(&ec.group_public_key);
+        block.group_public_key_hash = ec.group_public_key_hash;
+        block.pulsar_threshold_signature = sign(&block.transcript_hash());
+        let q = Arc::new(QChainVm::new_in_memory(block.parent_qblock_hash));
+        q.register_epoch_commitment(ec.clone()).unwrap();
+        let dir = Scratch::new("sign-receipts");
+        let open = || MChainVm::open(&dir.0, q.clone(), test_committee_provider()).unwrap();
+        let m = open();
+        let digest = [33u8; 32];
+        let request = |nonce| json!([{"protocol":"pulsar65","messageHash":encode_prefixed(digest),"requester":"fixture","nonce":nonce}]);
+        let unanchored = m.call("mvm.submitSignRequest", &request(0)).unwrap();
+        assert!(m
+            .call("mvm.getReceiptDigest", &json!([unanchored["requestId"]]))
+            .is_err());
+        q.accept_qblock(block).unwrap();
+        let new = m.call("mvm.submitSignRequest", &request(1)).unwrap();
+        let id = &new["requestId"];
+        let query = json!([id]);
+        let challenge = m.call("mvm.getReceiptDigest", &query).unwrap();
+        let h = hex_arr::<32>(challenge["receiptDigest"].as_str().unwrap());
+        let submit = |payload: &Value| m.call("mvm.submitSignResult", &json!([payload]));
+        let proof = json!({"requestId":id,"signature":encode_prefixed(sign(&digest)),"receiptSignature":encode_prefixed(sign(&h))});
+        for field in ["signature", "receiptSignature"] {
+            let mut bad = proof.clone();
+            bad[field] = json!(encode_prefixed(sign(&[42; 32])));
+            assert!(submit(&bad).is_err());
+        }
+        let other = m.call("mvm.submitSignRequest", &request(2)).unwrap();
+        let mut replay = proof.clone();
+        replay["requestId"] = other["requestId"].clone();
+        assert!(submit(&replay).is_err());
+        assert_eq!(m.height(), 3);
+        let completed = submit(&proof).unwrap();
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(completed["signature"], proof["signature"]);
+        assert!(submit(&proof).is_err());
+        assert_eq!(m.height(), 4);
+        ec.epoch = 2;
+        q.register_epoch_commitment(ec).unwrap();
+        assert!(submit(&replay).is_err());
+        drop(m);
+        let restored = open();
+        assert_eq!(
+            restored.call("tvm.getSignRequest", &query).unwrap(),
+            completed
+        );
+        assert_eq!(
+            restored.call("mvm.getStatus", &json!([])).unwrap()["completedSignRequests"],
+            1
+        );
+    })
+}
+
+#[test]
+fn receipt_matches_go_and_cpp_hanzo_to_zoo_vector() {
+    use lux_node::native_chains::mchain::receipt_digest;
+    let id = hex_arr::<32>("00ec7d51844594e550a77b22ca93519b4bde4debf06fc979bc20d00476e84afa");
+    let message = hex_arr::<32>("76fa6159eec1a70eecdfd5010e885797656d3978edf092b6ff0d1656040f7bbd");
+    let expected = hex_arr::<32>("f40e471e2db1d509bf3934f644d54d8e69e35cd872f8e20f7a569ff05eaa67e4");
+    assert_eq!(receipt_digest(&id, &message, 1, &[0x42; 48], &[0x66; 32]), expected);
+    assert_ne!(receipt_digest(&id, &message, 2, &[0x42; 48], &[0x66; 32]), expected);
+}
