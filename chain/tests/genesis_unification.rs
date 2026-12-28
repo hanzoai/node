@@ -89,19 +89,21 @@ fn hanzo_single_chain_and_multi_chain_genesis_are_identical() {
                 single_g.poai.is_some(),
                 "hanzo/{net_name}: aiMining Some/None differs"
             );
-            assert!(
+            assert_eq!(
                 multi_g.poai.is_some(),
-                "hanzo/{net_name}: aiMining must be Some from genesis"
+                net_name == "mainnet",
+                "hanzo/{net_name}: unexpected PoAI schedule"
             );
             assert_eq!(multi_g.poai, single_g.poai);
             let poai_addr = lux_node::precompile::address_of("aiMiningConfig")
                 .expect("aiMiningConfig precompile registered");
-            assert!(
+            assert_eq!(
                 multi_g
                     .activations
                     .iter()
                     .any(|a| a.address == poai_addr && a.at == 0),
-                "hanzo/{net_name}: aiMiningConfig must be active at blockTimestamp 0"
+                net_name == "mainnet",
+                "hanzo/{net_name}: unexpected aiMiningConfig activation"
             );
         }
     }

@@ -194,15 +194,13 @@ mod tests {
     }
 
     #[test]
-    fn hanzo_genesis_activates_ai_mining_and_anchoring_precompiles_at_genesis() {
+    fn hanzo_genesis_applies_poai_once_through_mainnet_upgrade() {
         let required_keys = [
             ("aiMiningConfig", "0x0300000000000000000000000000000000000000"),
             ("attestationConfig", "0x0300000000000000000000000000000000000001"),
             ("aivmBridgeConfig", "0x0300000000000000000000000000000000000004"),
             ("anchorConfig", "0x0700000000000000000000000000000000000010"),
         ];
-
-        let mut a_chain_ids = BTreeSet::new();
 
         for net in HANZO.networks() {
             let mut g = lux_node::genesis::parse(net.genesis)
@@ -216,12 +214,19 @@ mod tests {
                     .unwrap_or_else(|| panic!("{key} must be registered"));
                 assert_eq!(format!("{addr:#x}"), expected_addr);
                 assert!(
-                    g.activations.iter().any(|a| a.address == addr && a.at == 0),
-                    "hanzo/{}: {key} ({expected_addr}) must be active at blockTimestamp 0",
+                    !g.activations.iter().any(|a| a.address == addr && a.at == 0),
+                    "hanzo/{}: {key} ({expected_addr}) must not be embedded in raw genesis",
                     net.name
                 );
             }
 
+            lux_node::genesis::apply_default_pq_upgrade(&mut g).expect("default schedule");
+            assert!(!lux_node::genesis::apply_default_pq_upgrade(&mut g).unwrap());
+            g.verify().expect("post-upgrade genesis");
+            if net.name != "mainnet" {
+                assert!(g.poai.is_none());
+                continue;
+            }
             let poai = g
                 .poai
                 .as_ref()
@@ -236,17 +241,6 @@ mod tests {
                 "hanzo/{}: PoAI threshold must exceed 2/3 of attesters",
                 net.name
             );
-            assert!(
-                a_chain_ids.insert(poai.a_chain),
-                "hanzo/{}: aChainId must be distinct across mainnet/testnet/devnet",
-                net.name
-            );
-
-            // Built-in default strict-PQ upgrade must compose cleanly & idempotently.
-            lux_node::genesis::apply_default_pq_upgrade(&mut g)
-                .unwrap_or_else(|e| panic!("hanzo/{} default PQ upgrade failed: {e}", net.name));
-            g.verify()
-                .unwrap_or_else(|e| panic!("hanzo/{} post-upgrade verify failed: {e}", net.name));
         }
     }
 
