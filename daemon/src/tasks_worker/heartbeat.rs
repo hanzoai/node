@@ -89,6 +89,8 @@ impl TasksWorker {
                 st.linked = true;
                 st.last_heartbeat = Some(ts);
                 st.last_error = None;
+                drop(st);
+                self.spawn_scientist_telemetry(token.to_string());
                 Ok(())
             }
             Err(e) => {
@@ -163,6 +165,8 @@ impl TasksWorker {
                 let mut st = self.state.lock().unwrap();
                 st.linked = true;
                 st.last_heartbeat = Some(ts);
+                drop(st);
+                self.spawn_scientist_telemetry(token.to_string());
                 Ok(())
             }
             Err(e) => {

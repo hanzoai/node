@@ -23,6 +23,7 @@ mod hardware;
 mod heartbeat;
 mod placement;
 mod run;
+mod scientist_telemetry;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -70,7 +71,7 @@ pub(crate) use hardware::companion_hanzo_link_running;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -214,6 +215,10 @@ pub struct TasksWorker {
     pub(super) own_research: AtomicUsize,
     /// Optional daemon-wide shared multiplexed `/v1/zap` client (`ZapClient`).
     pub(super) shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
+    /// Non-overlapping guard for passive local scientist/engine telemetry.
+    pub(super) scientist_hb_inflight: AtomicBool,
+    /// Unix timestamp until which `/v1/research/scientists/heartbeat` is skipped after 404.
+    pub(super) scientist_hb_404_until: AtomicU64,
 }
 
 /// One bad device reading makes the host load unknown.
@@ -323,6 +328,8 @@ impl TasksWorker {
             slots,
             own_research: AtomicUsize::new(0),
             shared_zap: Mutex::new(None),
+            scientist_hb_inflight: AtomicBool::new(false),
+            scientist_hb_404_until: AtomicU64::new(0),
         })
     }
 
@@ -384,6 +391,8 @@ impl TasksWorker {
             slots,
             own_research: AtomicUsize::new(0),
             shared_zap: Mutex::new(None),
+            scientist_hb_inflight: AtomicBool::new(false),
+            scientist_hb_404_until: AtomicU64::new(0),
         })
     }
 
