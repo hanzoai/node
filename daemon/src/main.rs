@@ -660,7 +660,10 @@ async fn run() -> std::io::Result<()> {
     std::fs::write(&pidfile, std::process::id().to_string())?;
     tokio::spawn(socket::serve(sock, d.clone()));
     #[cfg(unix)]
-    door::open().await;
+    {
+        let fabric = mesh_fabric.clone();
+        door::open(move || fabric.device_id()).await;
+    }
     #[cfg(unix)]
     let local_zap_sock_path = {
         let p = local_zap::socket_path();

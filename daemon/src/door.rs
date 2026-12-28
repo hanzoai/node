@@ -7,6 +7,10 @@
 //! service, else beside its other socket. The network's service for this
 //! computer forwards to the port, which answers nothing but the dial.
 //!
+//! A dial names the computer it wants (`Computer: dev_...`); another computer's
+//! is refused, so what one does never lands on a second machine that shares its
+//! network identity.
+//!
 //! A caller is joined to a waiting seat and the two streams are piped, so what
 //! runs over them is the seat's own frames and nothing is read here. The seat is
 //! answered only when its caller arrives, and that answer's `Caller` says who
@@ -25,7 +29,7 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 /// Where callers arrive: what the network's service forwards to.
-const PORT: u16 = 3695;
+pub const PORT: u16 = 3695;
 /// Seats kept waiting; an older one is closed for a newer.
 const WAITING: usize = 4;
 /// How long a caller waits for the seat to dial back in.
@@ -38,12 +42,19 @@ fn socket() -> PathBuf {
     let system = Path::new("/run/hanzo");
     // SAFETY: a NUL-terminated constant.
     let ours = unsafe { libc::access(c"/run/hanzo".as_ptr(), libc::W_OK) } == 0;
-    if ours { system.join("door.sock") } else { crate::paths::data().join("door.sock") }
+    if ours {
+        system.join("door.sock")
+    } else {
+        crate::paths::data().join("door.sock")
+    }
 }
 
+/// This computer's device id, empty while it is not linked.
+type Own = Box<dyn Fn() -> String + Send + Sync>;
+
 /// Opens both sides. A side that cannot open is said and left closed.
-pub async fn open() {
-    let door = Arc::new(Door::new());
+pub async fn open(own: impl Fn() -> String + Send + Sync + 'static) {
+    let door = Arc::new(Door::new(Box::new(own)));
     match bind(&socket()).await {
         Ok(seats) => {
             tokio::spawn(door.clone().seats(seats));
@@ -85,7 +96,10 @@ impl Head {
         loop {
             if let Some(end) = all.windows(4).position(|w| w == b"\r\n\r\n") {
                 let rest = all.split_off(end + 4);
-                return Ok(Head { text: String::from_utf8_lossy(&all).into_owned(), rest });
+                return Ok(Head {
+                    text: String::from_utf8_lossy(&all).into_owned(),
+                    rest,
+                });
             }
             let n = from.read(&mut chunk).await?;
             if n == 0 || all.len() + n > 4096 {
@@ -96,7 +110,12 @@ impl Head {
     }
 
     fn header(&self, name: &str) -> Option<&str> {
-        self.text.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
+        self.text
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
     }
 
     /// An upgrade to the seat's frames on `path`, and nothing else.
@@ -105,23 +124,37 @@ impl Head {
         let mut parts = line.split(' ');
         parts.next() == Some("GET")
             && parts.next() == Some(path)
-            && self.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("zapd"))
+            && self
+                .header("upgrade")
+                .is_some_and(|u| u.eq_ignore_ascii_case("zapd"))
     }
 }
 
-async fn refuse(to: &mut (impl tokio::io::AsyncWrite + Unpin), status: &str, why: &str) -> io::Result<()> {
-    let refusal = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{why}", why.len());
+async fn refuse(
+    to: &mut (impl tokio::io::AsyncWrite + Unpin),
+    status: &str,
+    why: &str,
+) -> io::Result<()> {
+    let refusal = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{why}",
+        why.len()
+    );
     to.write_all(refusal.as_bytes()).await
 }
 
 struct Door {
+    own: Own,
     seats: Mutex<VecDeque<UnixStream>>,
     came: Notify,
 }
 
 impl Door {
-    fn new() -> Door {
-        Door { seats: Mutex::new(VecDeque::new()), came: Notify::new() }
+    fn new(own: Own) -> Door {
+        Door {
+            own,
+            seats: Mutex::new(VecDeque::new()),
+            came: Notify::new(),
+        }
     }
 
     async fn seats(self: Arc<Self>, on: UnixListener) {
@@ -168,6 +201,15 @@ impl Door {
         if !head.asks("/v1/computer/dial") {
             return refuse(&mut caller, "404 Not Found", "only a dial is answered here").await;
         }
+        let own = (self.own)();
+        if own.is_empty() || head.header("computer") != Some(own.as_str()) {
+            return refuse(
+                &mut caller,
+                "421 Misdirected Request",
+                "that is another computer",
+            )
+            .await;
+        }
         // Unsaid is an agent: only a person allows a held step.
         let who = match head.header("caller") {
             Some(c) if c.eq_ignore_ascii_case("person") => "person",
@@ -175,11 +217,18 @@ impl Door {
         };
         let answer = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: zapd\r\nConnection: Upgrade\r\nCaller: {who}\r\n\r\n");
         let Ok(mut seat) = tokio::time::timeout(PATIENCE, self.seat(&answer)).await else {
-            return refuse(&mut caller, "503 Service Unavailable", "no seat is waiting on this computer").await;
+            return refuse(
+                &mut caller,
+                "503 Service Unavailable",
+                "no seat is waiting on this computer",
+            )
+            .await;
         };
         caller.write_all(answer.as_bytes()).await?;
         seat.write_all(&head.rest).await?;
-        tokio::io::copy_bidirectional(&mut caller, &mut seat).await.map(drop)
+        tokio::io::copy_bidirectional(&mut caller, &mut seat)
+            .await
+            .map(drop)
     }
 
     /// The newest seat still there, told who has come.
@@ -190,7 +239,11 @@ impl Door {
             // Registered before looking, so a seat arriving in between is not missed.
             came.as_mut().enable();
             loop {
-                let next = self.seats.lock().unwrap_or_else(PoisonError::into_inner).pop_back();
+                let next = self
+                    .seats
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
                 let Some(mut seat) = next else { break };
                 // A waiting seat sends nothing: readable means it has gone.
                 let gone = !matches!(seat.try_read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
@@ -218,7 +271,7 @@ mod tests {
     }
 
     async fn open(dir: &Path) -> (PathBuf, std::net::SocketAddr) {
-        let door = Arc::new(Door::new());
+        let door = Arc::new(Door::new(Box::new(|| "dev_a".to_string())));
         let path = dir.join("door.sock");
         let seats = bind(&path).await.unwrap();
         let callers = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -239,15 +292,22 @@ mod tests {
     async fn a_caller_is_joined_to_the_seat_and_the_bytes_pass_both_ways() {
         let dir = tempfile::tempdir().unwrap();
         let (path, at) = open(dir.path()).await;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o666);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
         for (said, heard) in [("Caller: person\r\n", "person"), ("", "agent")] {
             let mut seat = sit(&path).await;
-            // One that has already gone, newer than the one that waits.
-            drop(sit(&path).await);
+            // One that has already gone, newer than the one that waits. Shut down,
+            // not dropped: a child another test spawns may still hold its descriptor.
+            sit(&path).await.shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
             let mut caller = TcpStream::connect(at).await.unwrap();
-            let dial = format!("GET /v1/computer/dial HTTP/1.1\r\nUpgrade: zapd\r\n{said}\r\nearly");
+            let dial = format!("GET /v1/computer/dial HTTP/1.1\r\nUpgrade: zapd\r\nComputer: dev_a\r\n{said}\r\nearly");
             caller.write_all(dial.as_bytes()).await.unwrap();
-            assert!(head(&mut seat).await.contains(&format!("Caller: {heard}\r\n")));
+            assert!(head(&mut seat)
+                .await
+                .contains(&format!("Caller: {heard}\r\n")));
             assert!(head(&mut caller).await.starts_with("HTTP/1.1 101 "));
             let mut got = [0; 5];
             seat.read_exact(&mut got).await.unwrap();
@@ -262,16 +322,47 @@ mod tests {
     async fn a_caller_waits_for_a_seat_and_the_port_answers_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
         let (path, at) = open(dir.path()).await;
-        for other in [SEAT, b"GET /v1/node HTTP/1.1\r\n\r\n", b"GET /v1/computer/dial HTTP/1.1\r\n\r\n"] {
+        for other in [
+            SEAT,
+            b"GET /v1/node HTTP/1.1\r\n\r\n",
+            b"GET /v1/computer/dial HTTP/1.1\r\n\r\n",
+        ] {
             let mut caller = TcpStream::connect(at).await.unwrap();
             caller.write_all(other).await.unwrap();
             assert!(head(&mut caller).await.starts_with("HTTP/1.1 404 "));
         }
         let mut caller = TcpStream::connect(at).await.unwrap();
-        caller.write_all(b"GET /v1/computer/dial HTTP/1.1\r\nUpgrade: zapd\r\n\r\n").await.unwrap();
+        caller
+            .write_all(
+                b"GET /v1/computer/dial HTTP/1.1\r\nUpgrade: zapd\r\nComputer: dev_a\r\n\r\n",
+            )
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut seat = sit(&path).await;
         assert!(head(&mut seat).await.contains("Caller: agent"));
         assert!(head(&mut caller).await.starts_with("HTTP/1.1 101 "));
+    }
+
+    #[tokio::test]
+    async fn a_dial_for_another_computer_reaches_no_seat() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, at) = open(dir.path()).await;
+        let mut seat = sit(&path).await;
+        for named in ["Computer: dev_b\r\n", ""] {
+            let mut caller = TcpStream::connect(at).await.unwrap();
+            let dial = format!("GET /v1/computer/dial HTTP/1.1\r\nUpgrade: zapd\r\n{named}\r\n");
+            caller.write_all(dial.as_bytes()).await.unwrap();
+            assert!(
+                head(&mut caller).await.starts_with("HTTP/1.1 421 "),
+                "{named}"
+            );
+        }
+        // The seat was not told of either.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), seat.read_u8())
+                .await
+                .is_err()
+        );
     }
 }

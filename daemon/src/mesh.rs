@@ -745,6 +745,11 @@ impl MeshFabric {
         })
     }
 
+    /// The `/v1/devices` record this host is, empty when unlinked.
+    pub fn device_id(&self) -> String {
+        self.device_id.lock().unwrap().clone()
+    }
+
     /// Names the `/v1/devices` record this host is on its card; empty when unlinked.
     pub fn set_device_id(&self, id: &str) {
         *self.device_id.lock().unwrap() = id.to_string();

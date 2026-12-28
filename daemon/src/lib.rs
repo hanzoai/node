@@ -339,7 +339,10 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     tokio::spawn(socket::serve(sock, d.clone()));
                 }
                 #[cfg(unix)]
-                door::open().await;
+                {
+                    let fabric = mesh_fabric.clone();
+                    door::open(move || fabric.device_id()).await;
+                }
                 #[cfg(unix)]
                 let local_zap_sock_path = {
                     let p = local_zap::socket_path();
