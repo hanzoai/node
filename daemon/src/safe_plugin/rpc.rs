@@ -43,8 +43,14 @@ impl PqSignerInfo {
     }
 }
 
-/// Issue a raw JSON-RPC 2.0 call and return its `result` JSON value.
-pub async fn rpc_call_value(rpc_url: &str, method: &str, params: Value) -> Result<Value, String> {
+/// Issue a raw JSON-RPC 2.0 call with an explicit per-request timeout and return
+/// its `result` JSON value.
+pub async fn rpc_call_value_with_timeout(
+    rpc_url: &str,
+    method: &str,
+    params: Value,
+    timeout: std::time::Duration,
+) -> Result<Value, String> {
     let url = rpc_url.to_string();
     let payload = json!({
         "jsonrpc": "2.0",
@@ -56,6 +62,7 @@ pub async fn rpc_call_value(rpc_url: &str, method: &str, params: Value) -> Resul
     tokio::task::spawn_blocking(move || {
         let resp = crate::zap_client::shared_http_agent()
             .post(&url)
+            .timeout(timeout)
             .set("Content-Type", "application/json")
             .send_bytes(&body_bytes)
             .map_err(|e| format!("rpc transport error: {e}"))?;
@@ -71,6 +78,24 @@ pub async fn rpc_call_value(rpc_url: &str, method: &str, params: Value) -> Resul
     })
     .await
     .map_err(|e| format!("rpc task join error: {e}"))?
+}
+
+/// Issue a raw JSON-RPC 2.0 call and return its `result` JSON value.
+pub async fn rpc_call_value(rpc_url: &str, method: &str, params: Value) -> Result<Value, String> {
+    rpc_call_value_with_timeout(rpc_url, method, params, std::time::Duration::from_secs(15)).await
+}
+
+/// Issue a JSON-RPC call with an explicit timeout expecting a hex string result.
+pub async fn rpc_call_hex_with_timeout(
+    rpc_url: &str,
+    method: &str,
+    params: Value,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let val = rpc_call_value_with_timeout(rpc_url, method, params, timeout).await?;
+    val.as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "rpc result is not a string".to_string())
 }
 
 /// Issue a JSON-RPC call expecting a hex string result.

@@ -18,6 +18,7 @@ mod attest;
 mod auth;
 mod bot;
 mod brand;
+mod bridge_plugin;
 mod capacity;
 mod catalog;
 mod chain;
@@ -39,6 +40,7 @@ mod evo_chain;
 mod evo_mining;
 #[allow(dead_code)]
 mod evo_quorum;
+mod explorer_plugin;
 mod gen_runner;
 mod ha;
 mod hardening;
@@ -618,6 +620,8 @@ async fn run() -> std::io::Result<()> {
             embedded: embedded_chain.clone(),
         }),
         Arc::new(routes::SafePlugin::from_env()),
+        Arc::new(routes::BridgePlugin::from_env()),
+        Arc::new(routes::ExplorerPlugin::from_env()),
     ];
     let table = Arc::new(table::Table::new(subs));
     if let Err(violations) = table.validate_canonical_prefixes() {
