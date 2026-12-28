@@ -16,6 +16,7 @@ use crate::ha::keeper_adapter::{
     Acl, CreateMode, KeeperAdapter, KeeperError, KeeperOp, KeeperOpResult, KeeperWatchEvent,
     WatchEventType, WatchKind, ZNodeStat, SESSION_PASSWORD_LEN,
 };
+use crate::zap_ws::fill;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{json, Value};
@@ -1048,7 +1049,9 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut last_heartbeat_persist = Instant::now();
     let heartbeat_persist_interval = (session_ttl / 4).max(Duration::from_millis(250));
 
-    let mut len_buf = [0u8; 4];
+    // The length prefix read so far. A watch event cancels the read, and the
+    // bytes already taken from the stream must survive that.
+    let mut rx = Vec::with_capacity(4);
 
     loop {
         if shutting_down.load(Ordering::Acquire) {
@@ -1084,11 +1087,12 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     break;
                 }
             }
-            read_res = tokio::time::timeout(remaining, stream.read_exact(&mut len_buf)) => {
-                let Ok(Ok(_)) = read_res else {
+            read_res = tokio::time::timeout(remaining, fill(&mut stream, &mut rx, 4)) => {
+                let Ok(Ok(true)) = read_res else {
                     break;
                 };
-                let frame_len = i32::from_be_bytes(len_buf);
+                let frame_len = i32::from_be_bytes([rx[0], rx[1], rx[2], rx[3]]);
+                rx.clear();
                 if frame_len <= 0 || (frame_len as usize) > MAX_FRAME_BYTES {
                     break;
                 }

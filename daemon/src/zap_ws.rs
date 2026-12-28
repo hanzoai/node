@@ -274,7 +274,7 @@ impl ZapTransport {
 /// Grows `rx` to `n` bytes. What has been taken from `r` is in `rx` at every
 /// await, so dropping this future loses nothing. `false`: the stream ended
 /// before the frame began; an end inside a frame is an error.
-async fn fill<R: AsyncRead + Unpin>(r: &mut R, rx: &mut Vec<u8>, n: usize) -> io::Result<bool> {
+pub(crate) async fn fill<R: AsyncRead + Unpin>(r: &mut R, rx: &mut Vec<u8>, n: usize) -> io::Result<bool> {
     while rx.len() < n {
         let want = n - rx.len();
         rx.reserve(want);
