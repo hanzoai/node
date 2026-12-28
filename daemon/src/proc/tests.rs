@@ -10,11 +10,17 @@ fn a_refused_file_is_named_with_the_account_that_owns_it() {
     let folder = at(Path::new("/etc/hanzo-is-not-here"), refused()).to_string();
     assert!(own.starts_with("/etc: ") && folder.starts_with("/etc/hanzo-is-not-here: "));
     if me != 0 {
-        assert!(own.ends_with(&format!("(it belongs to uid 0, hanzod runs as uid {me})")), "{own}");
+        assert!(
+            own.ends_with(&format!("(it belongs to uid 0, hanzod runs as uid {me})")),
+            "{own}"
+        );
         assert!(folder.contains("(its folder belongs to uid 0,"), "{folder}");
     }
     // Another failure has nothing to do with the owner.
-    let full = at(Path::new("/etc"), io::Error::from_raw_os_error(libc::ENOSPC));
+    let full = at(
+        Path::new("/etc"),
+        io::Error::from_raw_os_error(libc::ENOSPC),
+    );
     assert!(!full.to_string().contains("belongs to"), "{full}");
 }
 
@@ -87,9 +93,7 @@ fn no_unguarded_command_new_in_daemon_src() {
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
-            if path == proc_file
-                || path.file_name().and_then(|n| n.to_str()) == Some("tests.rs")
-            {
+            if path == proc_file || path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
                 continue;
             }
             scanned += 1;
@@ -132,8 +136,7 @@ fn test_rate_limited_signature_suppression() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_terminate_reaps_process_group_grandchildren() {
-    let pid_file =
-        std::env::temp_dir().join(format!("hanzod-pg-test-{}.pid", std::process::id()));
+    let pid_file = std::env::temp_dir().join(format!("hanzod-pg-test-{}.pid", std::process::id()));
     let _ = std::fs::remove_file(&pid_file);
     let script = format!("sleep 30 & echo $! > {} && wait", pid_file.display());
     let mut child = bg_tokio_cmd("sh")
@@ -159,8 +162,7 @@ async fn test_terminate_reaps_process_group_grandchildren() {
     // Wait briefly for kernel to clean up the terminated grandchild.
     let mut alive = true;
     for _ in 0..20 {
-        let rc = unsafe { libc::kill(gc_pid, 0) };
-        if rc != 0 {
+        if !process_alive(gc_pid as u32) {
             alive = false;
             break;
         }
@@ -263,8 +265,7 @@ async fn nvidia_smi_single_flight_blocks_overlapping_spawns_and_releases_on_pani
 
     // 3. Timeout: caller unblocks promptly, hung child is killed & reaped, guard resets.
     let t0 = std::time::Instant::now();
-    let outcome =
-        run_guarded_cmd_async("sh", &["-c", "sleep 10"], Duration::from_millis(80)).await;
+    let outcome = run_guarded_cmd_async("sh", &["-c", "sleep 10"], Duration::from_millis(80)).await;
     assert!(matches!(outcome, NvidiaSmiOutcome::Skipped));
     assert!(
         t0.elapsed() < Duration::from_secs(2),
@@ -349,14 +350,79 @@ async fn terminate_process_group_kills_background_child_and_sigterm_trapper() {
         !process_group_alive(pgid),
         "process group {pgid} must be dead"
     );
-    assert_ne!(
-        unsafe { libc::kill(bg_pid, 0) },
-        0,
+    assert!(
+        !process_alive(bg_pid as u32),
         "background child {bg_pid} survived"
     );
-    assert_ne!(
-        unsafe { libc::kill(trap_pid, 0) },
-        0,
+    assert!(
+        !process_alive(trap_pid as u32),
         "sigterm-trapping child {trap_pid} survived"
     );
+}
+
+/// A command in its own group that exits at once and is not waited for.
+#[cfg(unix)]
+async fn gone_but_unreaped(cmd: &mut tokio::process::Command) -> tokio::process::Child {
+    let child = cmd.spawn().unwrap();
+    let pid = child.id().unwrap();
+    for _ in 0..500 {
+        if !process_alive(pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    child
+}
+
+#[cfg(unix)]
+fn exists(pid: i32) -> bool {
+    // SAFETY: signal 0 delivers nothing.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_zombie_is_not_a_live_process_group_pipe_or_mark() {
+    let run = RunProcesses::new();
+    let mut child = run
+        .scope(async {
+            let mut cmd = bg_tokio_cmd("sh");
+            cmd.args(["-c", "exit 0"]);
+            RunProcesses::adopt(&mut cmd);
+            let child = gone_but_unreaped(&mut cmd).await;
+            RunProcesses::spawned(child.id());
+            child
+        })
+        .await;
+    let pid = child.id().unwrap();
+
+    assert!(exists(pid as i32), "the zombie is there to be judged");
+    assert!(!process_alive(pid));
+    assert!(!process_group_alive(pid));
+    assert_eq!(run.left(), None);
+    child.wait().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_group_is_alive_while_one_member_runs() {
+    // The leader becomes a zombie and leaves a member behind.
+    let mut cmd = bg_tokio_cmd("sh");
+    cmd.args(["-c", "sleep 30 & exit 0"]);
+    let mut leader = gone_but_unreaped(&mut cmd).await;
+    let group = leader.id().unwrap();
+
+    let alive = process_group_alive(group);
+    // SAFETY: the group is the one spawned above.
+    unsafe { libc::kill(-(group as libc::pid_t), libc::SIGKILL) };
+    assert!(alive, "a running member keeps its group alive");
+    for _ in 0..500 {
+        if !process_group_alive(group) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!process_group_alive(group));
+    leader.wait().await.unwrap();
 }

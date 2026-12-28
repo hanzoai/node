@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::process::Child;
 
+#[cfg(unix)]
+mod live;
+#[cfg(unix)]
+pub use live::{process_alive, process_group_alive};
 mod teardown;
 pub use teardown::{collect_descendant_pids, spawn_process_group_teardown, RunProcesses};
 
@@ -343,20 +347,6 @@ pub fn free_port() -> io::Result<u16> {
 /// Default grace period between `SIGTERM` and `SIGKILL` during process-group teardown.
 pub const PGID_TERM_GRACE: Duration = Duration::from_secs(3);
 
-/// Returns `true` if any process in Unix process group `pgid` still exists.
-#[cfg(unix)]
-pub fn process_group_alive(pgid: u32) -> bool {
-    if pgid == 0 {
-        return false;
-    }
-    let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
-    if rc == 0 {
-        true
-    } else {
-        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-}
-
 #[cfg(unix)]
 fn signal_group_and_descendants(pgid: u32, extra_pids: &[u32], sig: libc::c_int) {
     let my_pgid = unsafe { libc::getpgrp() };
@@ -386,13 +376,7 @@ fn any_target_alive(pgid: u32, extra_pids: &[u32]) -> bool {
     if process_group_alive(pgid) {
         return true;
     }
-    extra_pids.iter().any(|&pid| {
-        if pid == 0 {
-            return false;
-        }
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    })
+    extra_pids.iter().any(|&pid| process_alive(pid))
 }
 
 /// Cleanly tears down a child and its entire Unix process group (`-pgid`, plus any
