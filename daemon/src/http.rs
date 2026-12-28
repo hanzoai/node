@@ -292,6 +292,10 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
     if head.method.eq_ignore_ascii_case("OPTIONS") {
         return respond(&mut c, &cors_preflight_for(origin.as_deref()), origin.as_deref()).await;
     }
+    if let Some(end) = crate::door::End::of(&head.method, &head.target, header(&head.headers, "upgrade")) {
+        let caller = header(&head.headers, "caller").unwrap_or_default();
+        return crate::door::DOOR.take(end, c, caller, &head.rest).await;
+    }
     if header(&head.headers, "transfer-encoding").is_some() {
         return respond(&mut c, &Response::error(400, "send a Content-Length body"), origin.as_deref()).await;
     }

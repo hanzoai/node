@@ -28,6 +28,7 @@ mod computer;
 mod daemon;
 mod dev;
 mod dev_native;
+mod door;
 #[allow(dead_code)]
 mod disagg_router;
 mod engine;

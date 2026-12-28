@@ -19,6 +19,7 @@ mod computer;
 mod daemon;
 mod dev;
 mod dev_native;
+mod door;
 pub mod disagg_router;
 mod engine;
 mod engine_spec;
