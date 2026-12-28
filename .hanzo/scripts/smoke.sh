@@ -11,29 +11,28 @@ trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev
 "$bin" --data "$d" --publish > "$d/committee"
 test -s "$d/committee"
 
-read -r rpc_port mesh_port < <(python3 -c '
-import socket
-s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s1.bind(("127.0.0.1", 0))
-s2.bind(("127.0.0.1", 0))
-print(s1.getsockname()[1], s2.getsockname()[1])
-s1.close()
-s2.close()
-')
+port_in_use() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1
+}
+
+pick_free_port() {
+  local avoid=${1:-0} p
+  for _ in $(seq 1 64); do
+    p=$((20000 + (RANDOM % 35000)))
+    [ "$p" -ne "$avoid" ] || continue
+    if ! port_in_use "$p"; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+rpc_port=$(pick_free_port 0)
+mesh_port=$(pick_free_port "$rpc_port")
 
 # Fail immediately if anything is already listening on our ephemeral ports.
-if python3 -c '
-import socket, sys
-for p in (int(sys.argv[1]), int(sys.argv[2])):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(0.2)
-    if s.connect_ex(("127.0.0.1", p)) == 0:
-        s.close()
-        sys.exit(0)
-    s.close()
-sys.exit(1)
-' "$rpc_port" "$mesh_port"; then
+if port_in_use "$rpc_port" || port_in_use "$mesh_port"; then
   echo "::error::ephemeral smoke port already bound (rpc=$rpc_port mesh=$mesh_port)" >&2
   exit 1
 fi

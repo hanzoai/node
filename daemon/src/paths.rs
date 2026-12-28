@@ -103,6 +103,17 @@ pub fn contribute_settlement_state() -> PathBuf {
     )
 }
 
+/// `~/.hanzo/contribute/receipt_outbox.log`: durable torn-tail safe append-only binary receipt outbox (mode 0600).
+#[allow(dead_code)]
+pub fn contribute_receipt_outbox() -> PathBuf {
+    resolve_contribute_file(
+        std::env::var("HANZO_CONTRIBUTE_RECEIPT_OUTBOX_PATH")
+            .ok()
+            .as_deref(),
+        "receipt_outbox.log",
+    )
+}
+
 /// Loopback HTTP view of the same routes, for callers that cannot speak ZAP.
 pub const HTTP_ADDR: &str = "127.0.0.1:3690";
 

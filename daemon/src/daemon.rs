@@ -151,6 +151,12 @@ fn render_metrics(table: &Table) -> Response {
             if up { 1 } else { 0 }
         ));
     }
+    body.push_str("# HELP hanzod_http_accept_errors_total Connections not accepted.\n");
+    body.push_str("# TYPE hanzod_http_accept_errors_total counter\n");
+    body.push_str(&format!(
+        "hanzod_http_accept_errors_total {}\n",
+        crate::http::ACCEPT_ERRORS.load(std::sync::atomic::Ordering::Relaxed)
+    ));
     Response {
         status: 200,
         headers: vec![(
@@ -159,6 +165,13 @@ fn render_metrics(table: &Table) -> Response {
         )],
         body: body.into_bytes(),
     }
+}
+
+fn readiness_response(ready: bool) -> Response {
+    Response::json(
+        if ready { 200 } else { 503 },
+        &serde_json::json!({ "ok": ready, "ready": ready }),
+    )
 }
 
 impl Daemon {
@@ -221,13 +234,7 @@ impl Daemon {
             return (Reply::Whole(Response::json(200, &body)), None);
         }
         if raw_path == "/readyz" {
-            return (
-                Reply::Whole(Response::json(
-                    200,
-                    &serde_json::json!({ "ok": true, "ready": true }),
-                )),
-                None,
-            );
+            return (Reply::Whole(readiness_response(crate::chain::embedded_ready())), None);
         }
         if raw_path == "/metrics" {
             return (Reply::Whole(render_metrics(&self.table)), None);
@@ -276,6 +283,10 @@ impl Daemon {
             || path.starts_with("/v1/apps/")
             || path == "/v1/mcp"
             || path.starts_with("/v1/mcp/");
+        // Stateless, permissionless, DB-free chain plugins (`/v1/safe/*`, `/v1/bridge/*`, `/v1/explorer/*`).
+        let local_chain_plugin = matches_prefix(&path, "/v1/safe")
+            || matches_prefix(&path, "/v1/bridge")
+            || matches_prefix(&path, "/v1/explorer");
         let local_probe = req.method == "GET"
             && matches!(
                 path.as_str(),
@@ -283,6 +294,7 @@ impl Daemon {
                     | "/v1/platform/capabilities"
                     | "/v1/node"
                     | "/v1/node/health"
+                    | "/v1/node/capabilities"
                     | "/v1/node/inventory"
                     | "/v1/node/capacity"
                     | "/v1/node/worker"
@@ -330,7 +342,9 @@ impl Daemon {
             );
         let sandbox_route = path == "/v1/sandbox" || path.starts_with("/v1/sandbox/");
         let mut token: Option<Principal> = None;
-        let who = if local_apps {
+        let who = if local_chain_plugin {
+            String::new()
+        } else if local_apps {
             me::effective_identity().map(|id| me::label(&id)).unwrap_or_default()
         } else if sandbox_route {
             match req.bearer() {
@@ -608,6 +622,18 @@ pub(crate) mod test_oidc {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn validator_ready_response_fails_closed_without_internal_details() {
+        for (ready, code) in [(false, 503), (true, 200)] {
+            let r = super::readiness_response(ready);
+            assert_eq!(r.status, code);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap(),
+                serde_json::json!({ "ok": ready, "ready": ready })
+            );
+        }
+    }
+
     use super::*;
     use crate::table::{Fut, Subsystem};
 
@@ -791,6 +817,7 @@ pub(crate) mod tests {
             "/v1/platform/capabilities",
             "/v1/node",
             "/v1/node/health",
+            "/v1/node/capabilities",
             "/v1/node/inventory",
             "/v1/node/capacity",
             "/v1/node/worker",

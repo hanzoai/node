@@ -29,12 +29,13 @@ use super::{
 };
 #[path = "attempt.rs"]
 pub(super) mod attempt;
+use super::lease::{Keeper, Lease};
 #[path = "slices.rs"]
 mod slices;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::OwnedSemaphorePermit;
 
 const ENGINE_SUSPEND_DRAIN: Duration = Duration::from_secs(5);
@@ -51,6 +52,8 @@ fn is_subprocess_gpu_activity(act_type: &str) -> bool {
 /// lease, suspended resident-engine handle, GPU lock, and ledger memory reservation.
 pub(super) struct Admitted {
     pub(super) act: ClaimedActivity,
+    /// Keeps the lease, from the claim on.
+    pub(super) keeper: Keeper,
     pub(super) namespace: String,
     pub(super) target_gpu_index: Option<usize>,
     pub(super) cfg: WorkerConfig,
@@ -179,7 +182,7 @@ impl TasksWorker {
         };
         let claimant = linked.clone().unwrap_or_else(|| cfg.worker_id.clone());
         let can = self.ability(&cfg);
-        let mut claimed: Option<(String, ClaimedActivity)> = None;
+        let mut claimed: Option<(String, ClaimedActivity, Lease)> = None;
         let gpu_queue = format!("gpu:{claimant}");
         let mut idle_queue = None;
         let mut attempted_polls = 0usize;
@@ -213,6 +216,7 @@ impl TasksWorker {
                 let ns_name = ns.to_string();
                 let q_name = q.clone();
                 let can = can.clone();
+                let sent = (tokio::time::Instant::now(), SystemTime::now());
                 let got = tokio::task::spawn_blocking(move || {
                     claim_one(
                         &api,
@@ -230,7 +234,8 @@ impl TasksWorker {
                 match got {
                     ClaimOutcome::Claimed(act) => {
                         self.forbidden_queues.lock().unwrap().remove(&fkey);
-                        claimed = Some((ns.to_string(), act));
+                        let lease = Lease::claimed(&act, sent);
+                        claimed = Some((ns.to_string(), act, lease));
                         break 'poll_namespaces;
                     }
                     ClaimOutcome::Empty => {
@@ -276,7 +281,7 @@ impl TasksWorker {
             }
         }
 
-        let Some((namespace, mut act)) = claimed else {
+        let Some((namespace, mut act, lease)) = claimed else {
             let mut state = self.state.lock().unwrap();
             if attempted_polls > 0 && forbidden_count == attempted_polls {
                 state.last_error = last_forbidden;
@@ -308,6 +313,15 @@ impl TasksWorker {
         if !safe_id(&wf_id) || !safe_id(&run_id) {
             return Ok(None);
         }
+        // Beats from here, so a slow admission cannot lose a job before it starts. Every
+        // return below drops the keeper, which ends it.
+        let keeper = self.keep_lease(
+            lease,
+            token,
+            &cfg,
+            &format!("{namespace}/activities/{wf_id}/{run_id}"),
+            &act.lease_token,
+        );
 
         let eval = act.r#type.name == super::eval::TYPE;
         let gpu = needs_gpu(&act.input);
@@ -803,6 +817,7 @@ impl TasksWorker {
         }
         Ok(Some(Admitted {
             act,
+            keeper,
             namespace,
             target_gpu_index,
             cfg,

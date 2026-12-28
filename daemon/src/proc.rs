@@ -7,6 +7,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::process::Child;
 
+#[cfg(unix)]
+mod live;
+#[cfg(unix)]
+pub use live::{process_alive, process_group_alive};
+#[allow(dead_code)] // the binary raises; the library only restores
+mod nofile;
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use nofile::raise_open_files;
+mod teardown;
+pub use teardown::{collect_descendant_pids, spawn_process_group_teardown, RunProcesses};
+
 /// Process-wide single-flight lock preventing overlapping `nvidia-smi` spawns
 /// across all `hanzod` subsystems (`tasks_worker`, `engine_spec`, `tee`, `hardware`).
 /// If a child blocks in Linux kernel `D` state (e.g. NVIDIA RM write lock),
@@ -214,10 +226,12 @@ pub fn bg_std_cmd(program: impl AsRef<OsStr>) -> std::process::Command {
         use std::os::unix::process::CommandExt as _;
         #[cfg(target_os = "linux")]
         let parent_pid = unsafe { libc::getpid() };
-        // Safety: async-signal-safe syscalls only (`setpgid`, `prctl`, `getppid`, `_exit`).
+        // Safety: async-signal-safe syscalls only (`setpgid`, `getrlimit`, `setrlimit`,
+        // `prctl`, `getppid`, `_exit`).
         unsafe {
             cmd.pre_exec(move || {
                 let _ = libc::setpgid(0, 0);
+                nofile::restore_in_child();
                 #[cfg(target_os = "linux")]
                 {
                     let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
@@ -245,10 +259,12 @@ pub fn bg_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
     {
         #[cfg(target_os = "linux")]
         let parent_pid = unsafe { libc::getpid() };
-        // Safety: async-signal-safe syscalls only (`setpgid`, `prctl`, `getppid`, `_exit`).
+        // Safety: async-signal-safe syscalls only (`setpgid`, `getrlimit`, `setrlimit`,
+        // `prctl`, `getppid`, `_exit`).
         unsafe {
             cmd.pre_exec(move || {
                 let _ = libc::setpgid(0, 0);
+                nofile::restore_in_child();
                 #[cfg(target_os = "linux")]
                 {
                     let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
@@ -340,71 +356,6 @@ pub fn free_port() -> io::Result<u16> {
 /// Default grace period between `SIGTERM` and `SIGKILL` during process-group teardown.
 pub const PGID_TERM_GRACE: Duration = Duration::from_secs(3);
 
-/// Returns `true` if any process in Unix process group `pgid` still exists.
-#[cfg(unix)]
-pub fn process_group_alive(pgid: u32) -> bool {
-    if pgid == 0 {
-        return false;
-    }
-    let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
-    if rc == 0 {
-        true
-    } else {
-        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-}
-
-/// On Linux, walks `/proc` to collect every descendant PID of `root_pid` (breadth-first)
-/// so grandchildren that created their own process group/session (e.g. `hanzo-gate` ->
-/// `hanzo-engine`) are also terminated alongside `-pgid`.
-#[cfg(target_os = "linux")]
-pub fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
-    use std::collections::{HashMap, VecDeque};
-    let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        let Some(rparen) = stat.rfind(')') else {
-            continue;
-        };
-        // Field 4 of /proc/<pid>/stat is PPID (index 1 after ') <state> ').
-        if let Some(ppid) = stat
-            .get(rparen + 2..)
-            .and_then(|rest| rest.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            children_of.entry(ppid).or_default().push(pid);
-        }
-    }
-    let mut out = Vec::new();
-    let mut q = VecDeque::new();
-    q.push_back(root_pid);
-    while let Some(cur) = q.pop_front() {
-        if let Some(kids) = children_of.get(&cur) {
-            for &kid in kids {
-                if kid != root_pid && !out.contains(&kid) {
-                    out.push(kid);
-                    q.push_back(kid);
-                }
-            }
-        }
-    }
-    out
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn collect_descendant_pids(_root_pid: u32) -> Vec<u32> {
-    Vec::new()
-}
-
 #[cfg(unix)]
 fn signal_group_and_descendants(pgid: u32, extra_pids: &[u32], sig: libc::c_int) {
     let my_pgid = unsafe { libc::getpgrp() };
@@ -434,13 +385,7 @@ fn any_target_alive(pgid: u32, extra_pids: &[u32]) -> bool {
     if process_group_alive(pgid) {
         return true;
     }
-    extra_pids.iter().any(|&pid| {
-        if pid == 0 {
-            return false;
-        }
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    })
+    extra_pids.iter().any(|&pid| process_alive(pid))
 }
 
 /// Cleanly tears down a child and its entire Unix process group (`-pgid`, plus any
@@ -462,6 +407,7 @@ pub async fn terminate_process_group(child: &mut Child, pgid: Option<u32>, grace
     {
         let _ = (pgid, grace);
         let _ = child.kill().await;
+        RunProcesses::cut_short();
     }
 
     let deadline = tokio::time::Instant::now() + grace;
@@ -494,26 +440,6 @@ pub async fn terminate_process_group(child: &mut Child, pgid: Option<u32>, grace
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
-}
-
-/// Drop-safe background process-group teardown (`SIGTERM` -> grace -> `SIGKILL` to `-pgid`
-/// and captured descendants) for cancelled/dropped tasks.
-pub fn spawn_process_group_teardown(pgid: u32, extra_pids: Vec<u32>, grace: Duration) {
-    #[cfg(unix)]
-    {
-        signal_group_and_descendants(pgid, &extra_pids, libc::SIGTERM);
-        std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + grace;
-            while any_target_alive(pgid, &extra_pids) && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if any_target_alive(pgid, &extra_pids) {
-                signal_group_and_descendants(pgid, &extra_pids, libc::SIGKILL);
-            }
-        });
-    }
-    #[cfg(not(unix))]
-    let _ = (pgid, extra_pids, grace);
 }
 
 /// SIGTERM the process group (and child PID), then SIGKILL the process group after `grace`.

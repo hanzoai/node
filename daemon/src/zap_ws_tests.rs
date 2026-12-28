@@ -286,3 +286,235 @@ async fn bench_zap_ws_binary_roundtrip() {
     drop(client);
     server.await.unwrap();
 }
+
+// ---- A read that another event interrupts ----
+
+use tokio::io::DuplexStream;
+
+/// A client stream and the server's end of it.
+fn duplex(capacity: usize) -> (ZapWsStream, DuplexStream) {
+    let (near, far) = tokio::io::duplex(capacity);
+    let io = BufReader::with_capacity(16 * 1024, Box::new(near) as Box<dyn AsyncStream>);
+    (ZapWsStream::over(io, SystemRandom::new()), far)
+}
+
+/// One turn of a `select!` loop in which another event is ready: the read takes
+/// what has arrived and, unless that completes an event, is dropped.
+async fn turn(ws: &mut ZapWsStream) -> Option<ZapRecv> {
+    tokio::select! {
+        biased;
+        got = ws.recv_event() => Some(got.expect("read")),
+        _ = std::future::ready(()) => None,
+    }
+}
+
+/// One unmasked server frame.
+fn frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![opcode | if fin { 0x80 } else { 0 }];
+    match payload.len() {
+        n @ 0..=125 => out.push(n as u8),
+        n @ 126..=65535 => {
+            out.push(126);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        n => {
+            out.push(127);
+            out.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+fn body(tag: u8, len: usize) -> Vec<u8> {
+    (0..len).map(|i| tag.wrapping_add(i as u8)).collect()
+}
+
+/// Delivers two frames with the first cut at `cut`, another event firing in the pause.
+async fn interrupted_at(cut: usize, len: usize) {
+    let (mut ws, mut far) = duplex(1 << 20);
+    let (first, second) = (body(1, len), body(2, 40));
+    let wire = frame(true, OP_BIN, &first);
+    far.write_all(&wire[..cut]).await.unwrap();
+    assert_eq!(turn(&mut ws).await, None);
+    far.write_all(&wire[cut..]).await.unwrap();
+    far.write_all(&frame(true, OP_BIN, &second)).await.unwrap();
+    drop(far);
+    assert_eq!(ws.recv_event().await.unwrap(), ZapRecv::Binary(first));
+    assert_eq!(ws.recv_event().await.unwrap(), ZapRecv::Binary(second));
+    assert_eq!(ws.recv_event().await.unwrap(), ZapRecv::Closed);
+}
+
+#[tokio::test]
+async fn an_interrupted_read_keeps_the_frame() {
+    interrupted_at(150, 300).await;
+}
+
+#[tokio::test]
+async fn an_event_inside_or_after_the_length_keeps_the_frame() {
+    // Inside the two fixed bytes, inside the extended length, between length and body.
+    for cut in [1, 3, 4] {
+        interrupted_at(cut, 300).await;
+    }
+}
+
+#[tokio::test]
+async fn a_frame_larger_than_the_read_buffer_survives_interruption() {
+    let (mut ws, mut far) = duplex(1 << 20);
+    let big = body(7, 100_000);
+    let wire = frame(true, OP_BIN, &big);
+    let mut got = None;
+    for chunk in wire.chunks(7_000) {
+        assert_eq!(got, None);
+        far.write_all(chunk).await.unwrap();
+        got = turn(&mut ws).await;
+    }
+    drop(far);
+    let got = match got {
+        Some(event) => event,
+        None => ws.recv_event().await.unwrap(),
+    };
+    assert_eq!(got, ZapRecv::Binary(big));
+}
+
+#[tokio::test]
+async fn end_of_stream_inside_a_frame_is_an_error() {
+    let whole = frame(true, OP_BIN, &body(3, 300));
+    let opening = frame(false, OP_BIN, b"first half of a message");
+    for cut in [
+        &whole[..1],
+        &whole[..3],
+        &whole[..4],
+        &whole[..200],
+        &opening[..],
+    ] {
+        let (mut ws, mut far) = duplex(1 << 20);
+        far.write_all(cut).await.unwrap();
+        drop(far);
+        let err = ws.recv_event().await.expect_err("a short frame");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::UnexpectedEof,
+            "{} bytes",
+            cut.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_pong_is_sent_whole() {
+    let (mut ws, mut far) = duplex(16);
+    let ping = body(9, 100);
+    let wire = frame(true, OP_PING, &ping);
+    let feed = async {
+        far.write_all(&wire).await.unwrap();
+        far
+    };
+    // The server does not drain the pong yet, so the read blocks while writing it.
+    let (mut far, _) = tokio::join!(feed, async {
+        for _ in 0..16 {
+            assert_eq!(turn(&mut ws).await, None);
+            tokio::task::yield_now().await;
+        }
+    });
+    let client = async {
+        ws.send_binary(b"next").await.unwrap();
+    };
+    let server = async {
+        for (opcode, expected) in [(OP_PONG, &ping[..]), (OP_BIN, b"next")] {
+            let mut head = [0u8; 6];
+            far.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], 0x80 | opcode);
+            assert_eq!(usize::from(head[1] & 0x7F), expected.len());
+            let mut payload = vec![0u8; expected.len()];
+            far.read_exact(&mut payload).await.unwrap();
+            xor_mask_in_place(&mut payload, [head[2], head[3], head[4], head[5]]);
+            assert_eq!(payload, expected);
+        }
+    };
+    tokio::join!(client, server);
+}
+
+#[tokio::test]
+async fn many_frames_arrive_whole_with_events_at_random_points() {
+    // xorshift64 from a fixed seed: the same cuts on every run.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let (mut ws, mut far) = duplex(4 << 20);
+    let mut wire = Vec::new();
+    let mut sent = Vec::new();
+    for i in 0..200u32 {
+        let len = if i % 41 == 0 { 70_000 } else { next(600) };
+        let message = body(i as u8, len);
+        if i % 5 == 0 {
+            let (a, b) = message.split_at(len / 2);
+            wire.extend(frame(false, OP_BIN, a));
+            wire.extend(frame(true, OP_PONG, b"between fragments"));
+            wire.extend(frame(true, OP_CONT, b));
+        } else {
+            wire.extend(frame(true, OP_BIN, &message));
+        }
+        sent.push(message);
+    }
+    let mut got = Vec::new();
+    let mut at = 0;
+    while at < wire.len() {
+        let end = (at + 1 + next(900)).min(wire.len());
+        far.write_all(&wire[at..end]).await.unwrap();
+        at = end;
+        // Zero or more events complete per chunk; the last turn is always interrupted.
+        while let Some(event) = turn(&mut ws).await {
+            got.push(event);
+        }
+    }
+    drop(far);
+    loop {
+        match ws.recv_event().await.expect("read") {
+            ZapRecv::Closed => break,
+            event => got.push(event),
+        }
+    }
+    let got: Vec<Vec<u8>> = got
+        .into_iter()
+        .map(|event| match event {
+            ZapRecv::Binary(message) => message,
+            other => panic!("not a message: {other:?}"),
+        })
+        .collect();
+    assert_eq!(got.len(), sent.len());
+    assert!(got == sent, "a message was changed or reordered");
+}
+
+#[tokio::test]
+async fn an_interrupted_quic_frame_is_kept() {
+    let (mut near, mut far) = tokio::io::duplex(1 << 20);
+    let message = body(5, 300);
+    let mut wire = (message.len() as u32).to_le_bytes().to_vec();
+    wire.extend_from_slice(&message);
+    let mut rx = Vec::new();
+    // Inside the length, between length and body, inside the body.
+    let mut from = 0;
+    for to in [2, 4, 100] {
+        far.write_all(&wire[from..to]).await.unwrap();
+        from = to;
+        tokio::select! {
+            biased;
+            got = read_prefixed(&mut near, &mut rx) => panic!("finished early: {got:?}"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+    far.write_all(&wire[from..]).await.unwrap();
+    far.write_all(&wire[..50]).await.unwrap();
+    drop(far);
+    let got = read_prefixed(&mut near, &mut rx).await.unwrap();
+    assert_eq!(got, Some(message));
+    let err = read_prefixed(&mut near, &mut rx)
+        .await
+        .expect_err("a short frame");
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+}

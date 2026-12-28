@@ -176,6 +176,9 @@ impl Table {
             "vm",
             "sandbox",
             "si-at-home",
+            "safe",
+            "bridge",
+            "explorer",
         ];
 
         let mut violations = Vec::new();

@@ -320,6 +320,19 @@ pub fn host_name() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn wire_gpus(gpus: &[GpuDescriptor]) -> Vec<Value> {
+    gpus.iter()
+        .map(|g| {
+            json!({
+                "index": g.index,
+                "name": g.name,
+                "backend": g.backend,
+                "memory_gb": g.memory_gb,
+            })
+        })
+        .collect()
+}
+
 /// Link this host (idempotent on the key) and learn its id.
 #[allow(clippy::too_many_arguments)]
 pub fn link(
@@ -338,7 +351,7 @@ pub fn link(
         "arch": canonical_arch(),
         "version": version,
         "key": URL_SAFE_NO_PAD.encode(kp.public_key().as_ref()),
-        "gpus": gpus,
+        "gpus": wire_gpus(gpus),
     });
     let (code, val) = post(
         &format!("{}/v1/devices", api.trim_end_matches('/')),
@@ -425,26 +438,12 @@ pub fn beat(
     busy: i32,
     post: &dyn Fn(&str, &Value, Option<&str>) -> Result<(u16, Value), String>,
 ) -> Result<(u16, Value), String> {
-    let wire_gpus: Vec<Value> = gpus
-        .iter()
-        .map(|g| {
-            let mut m = serde_json::Map::new();
-            m.insert("index".into(), json!(g.index));
-            m.insert("name".into(), json!(g.name));
-            m.insert("backend".into(), json!(g.backend));
-            m.insert("memory_gb".into(), json!(g.memory_gb));
-            if !g.uuid.is_empty() {
-                m.insert("uuid".into(), json!(g.uuid));
-            }
-            Value::Object(m)
-        })
-        .collect();
     let doc = json!({
         "at": rfc3339_now(),
         "version": version,
         "zap": zap,
         "providers": providers,
-        "gpus": wire_gpus,
+        "gpus": wire_gpus(gpus),
         "busy": busy,
     });
     let url = format!("{}/v1/devices/{id}/heartbeat", api.trim_end_matches('/'));
@@ -918,15 +917,15 @@ mod tests {
             assert_eq!(beat_gpus.len(), expected_len);
             if expected_len > 0 {
                 assert!(beat_gpus[0].get("id").is_none());
+                assert!(beat_gpus[0].get("uuid").is_none());
                 assert_eq!(beat_gpus[0]["index"], 0);
                 assert_eq!(beat_gpus[0]["backend"], "CUDA");
                 assert!(beat_gpus[0]["memory_gb"].as_u64().unwrap() > 0);
-                assert!(!beat_gpus[0]["uuid"].as_str().unwrap().is_empty());
             }
             if expected_len == 8 {
                 assert!(beat_gpus[7].get("id").is_none());
+                assert!(beat_gpus[7].get("uuid").is_none());
                 assert_eq!(beat_gpus[7]["index"], 7);
-                assert_eq!(beat_gpus[7]["uuid"], "GPU-h200-0007");
             }
         }
     }

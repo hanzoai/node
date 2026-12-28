@@ -1,5 +1,7 @@
 # node
 
+Start the resident daemon with `hanzod` and no arguments. Unknown commands exit before opening any services. Use `hanzo compute fleet` to list devices.
+
 `hanzod` — the single unified Hanzo daemon and sole Desktop, Bot, and Team backend per machine (v0.4.0, HIP-0106 / HIP-1330 / HIP-1400). Rust. One binary.
 
 `hanzod` (`daemon/`) owns `<data_local_dir>/hanzo/hanzod.zap.sock` (0600) and

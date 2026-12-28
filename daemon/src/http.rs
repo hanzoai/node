@@ -9,6 +9,7 @@ use crate::runtimes;
 use crate::table::Reply;
 use crate::zap::{self, Request, Response};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -27,11 +28,15 @@ const PAGES: &[&str] = &[
     "https://hanzo.ai",
 ];
 
+/// Connections the listener could not take, out of descriptors for one (`EMFILE`).
+pub static ACCEPT_ERRORS: AtomicU64 = AtomicU64::new(0);
+
 pub async fn serve(l: TcpListener, d: Arc<Daemon>) {
     loop {
         let (conn, peer) = match l.accept().await {
             Ok(v) => v,
             Err(e) => {
+                ACCEPT_ERRORS.fetch_add(1, Ordering::Relaxed);
                 crate::proc::rate_limited_eprintln(
                     "http.accept",
                     &format!("hanzod http accept error: {e}"),

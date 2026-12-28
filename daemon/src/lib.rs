@@ -9,6 +9,7 @@ mod attest;
 mod auth;
 mod bot;
 mod brand;
+pub mod bridge_plugin;
 mod capacity;
 mod catalog;
 mod chain;
@@ -26,8 +27,9 @@ mod events;
 pub mod evo_chain;
 pub mod evo_mining;
 pub mod evo_quorum;
+pub mod explorer_plugin;
 mod gen_runner;
-mod ha;
+pub mod ha;
 pub mod hardening;
 pub mod hip0310_economics;
 mod http;
@@ -46,8 +48,9 @@ mod mesh;
 mod mesh_cloud;
 mod mine;
 pub mod network_worker;
+pub mod node_capabilities;
 mod o11y;
-mod paths;
+pub mod paths;
 mod pins;
 mod plugin;
 mod proc;
@@ -57,6 +60,7 @@ mod reconcile;
 mod research;
 mod routes;
 mod runtimes;
+pub mod safe_plugin;
 mod sandbox_vm;
 pub mod si_at_home;
 pub mod si_at_home_api;
@@ -69,10 +73,10 @@ mod storage_admission;
 mod sync;
 mod system_vm;
 mod table;
-mod tasks_worker;
+pub mod tasks_worker;
 mod team;
 mod tee;
-mod vm_manager;
+pub mod vm_manager;
 mod vm_node;
 mod worker;
 #[allow(dead_code)]
@@ -296,6 +300,9 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         ledger,
                         embedded: None,
                     }),
+                    Arc::new(routes::SafePlugin::from_env()),
+                    Arc::new(routes::BridgePlugin::from_env()),
+                    Arc::new(routes::ExplorerPlugin::from_env()),
                 ];
                 let table = Arc::new(table::Table::new(subs));
                 if let Err(violations) = table.validate_canonical_prefixes() {
@@ -463,7 +470,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "apps": "dir+zip+mcp",
             "zap": true
         },
-        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/capacity", "/v1/node/worker", "/v1/node/network-worker", "/v1/node/worker/grants", "/v1/node/mine", "/v1/node/share-policy", "/v1/iam", "/v1/apps", "/v1/mcp", "/apps/{id}/", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/research/harnesses", "/v1/research/bench", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles", "/v1/si-at-home"],
+        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/capabilities", "/v1/node/capacity", "/v1/node/worker", "/v1/node/network-worker", "/v1/node/worker/grants", "/v1/node/mine", "/v1/node/share-policy", "/v1/iam", "/v1/apps", "/v1/mcp", "/apps/{id}/", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/research/harnesses", "/v1/research/bench", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/safe", "/v1/bridge", "/v1/explorer", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles", "/v1/si-at-home"],
     });
     match CString::new(payload.to_string()) {
         Ok(cs) => cs.into_raw(),
@@ -485,8 +492,8 @@ pub extern "C" fn hanzod_ffi_free_string(ptr: *mut c_char) {
 mod route_conformance_tests {
     use super::*;
 
-    #[test]
-    fn registered_subsystems_pass_canonical_route_conformance_guard() {
+    #[tokio::test]
+    async fn registered_subsystems_pass_canonical_route_conformance_guard() {
         let tmp = tempfile::tempdir().unwrap();
         let pins = Arc::new(pins::Pins::load(&tmp.path().join("pins.json")));
         let ledger = Arc::new(ledger::Ledger::open(tmp.path().join("ledger")));
@@ -614,6 +621,9 @@ mod route_conformance_tests {
                 ledger,
                 embedded: None,
             }),
+            Arc::new(routes::SafePlugin::from_env()),
+            Arc::new(routes::BridgePlugin::from_env()),
+            Arc::new(routes::ExplorerPlugin::from_env()),
         ];
 
         let table = table::Table::new(subs);
@@ -629,6 +639,9 @@ mod route_conformance_tests {
             "/v1/iam",
             "/v1/ai",
             "/v1/ai/catalog",
+            "/v1/safe",
+            "/v1/bridge",
+            "/v1/explorer",
         ] {
             assert!(
                 prefixes.contains(&required),

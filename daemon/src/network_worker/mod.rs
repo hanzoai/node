@@ -25,6 +25,8 @@ pub mod light_verifier;
 mod poai_receipt;
 mod policy;
 mod protocol;
+#[allow(dead_code)]
+pub mod receipt_envelope;
 mod settlement;
 mod settlement_pq;
 mod settlement_state;
@@ -74,6 +76,14 @@ pub use protocol::{
     HeartbeatBatchRequest, LeaseRequest, ReceiptPayload, SubmitReceiptRequest,
     SubmitReceiptResponse, TaskExecutionOutput, TaskLease, TaskValidationError,
     Zen8ContributorDevice, Zen8Heartbeat,
+};
+#[allow(unused_imports)]
+pub use receipt_envelope::{
+    build_achain_attestation_params, flush_outbox_to_achain_vm, submit_envelope_to_achain_rpc,
+    submit_envelope_to_achain_vm, AChainAttestationReceipt, EconomicSettlementRecord,
+    OutboxEnqueueOutcome, OutboxError, ReceiptEnvelopeV1, ReceiptKind, ReceiptOutbox,
+    RECEIPT_ENVELOPE_BIN_MAGIC, RECEIPT_ENVELOPE_FRAME_MAGIC, RECEIPT_ENVELOPE_SIGNING_DOMAIN,
+    RECEIPT_ENVELOPE_VERSION, RECEIPT_OUTBOX_FILENAME, RECEIPT_OUTBOX_JOURNAL_MAGIC,
 };
 #[allow(unused_imports)]
 pub use settlement::{
@@ -389,6 +399,24 @@ impl NetworkWorker {
 
     pub fn wake(&self) {
         self.wake_notify.notify_one();
+    }
+
+    pub fn device_id(&self) -> Option<String> {
+        if let Some(id) = self.state.lock().unwrap().device_id.clone() {
+            if !id.trim().is_empty() {
+                return Some(id);
+            }
+        }
+        self.keypair
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|kp| kp.node_id())
+    }
+
+    pub fn is_active(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        !st.dormant && st.registered
     }
 
     pub fn shutdown(&self) {

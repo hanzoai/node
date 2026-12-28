@@ -1,7 +1,14 @@
 //! The canonical subsystems `hanzod` answers itself, with no process behind them:
 //! - `/v1/platform` (`/v1/platform/health`, `/v1/platform/capabilities`)
-//! - `/v1/node` (`/v1/node`, `/v1/node/health`, `/v1/node/inventory`, `/v1/node/capacity`, `/v1/node/worker`, `/v1/node/worker/grants`, `/v1/node/upstream`, `/v1/node/tee`, `/v1/node/share-policy`)
+//! - `/v1/node` (`/v1/node`, `/v1/node/health`, `/v1/node/capabilities`, `/v1/node/inventory`, `/v1/node/capacity`, `/v1/node/worker`, `/v1/node/worker/grants`, `/v1/node/upstream`, `/v1/node/tee`, `/v1/node/share-policy`)
 //! - `/v1/iam` (`/v1/iam`, `/v1/iam/me`, `/v1/iam/list`, `/v1/iam/token`)
+//! - `/v1/safe` (`/v1/safe/health`, `/v1/safe/chains`, `/v1/safe/chains/:chain_id/...`)
+//! - `/v1/bridge` (`/v1/bridge/health`, `/v1/bridge/networks`, `/v1/bridge/tokens`, `/v1/bridge/routes`, `/v1/bridge/native-status`, `/v1/bridge/swaps/:tx_hash`)
+//! - `/v1/explorer` (`/v1/explorer/health`, `/v1/explorer/chains`, `/v1/explorer/chains/:chain_id/...`)
+
+pub use crate::bridge_plugin::BridgePlugin;
+pub use crate::explorer_plugin::ExplorerPlugin;
+pub use crate::safe_plugin::SafePlugin;
 
 use crate::me;
 use crate::table::{Fut, Reply, Subsystem, Table};
@@ -286,6 +293,45 @@ impl Subsystem for Hanzod {
                     _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/zt"))),
                 };
             }
+            if req.path() == "/v1/node/capabilities" {
+                return match req.method.as_str() {
+                    "GET" => {
+                        let hw = self.tasks_worker.hardware();
+                        let device_id = self
+                            .tasks_worker
+                            .linked_device_id()
+                            .or_else(|| self.network_worker.device_id());
+                        let embedded_chain_slots = crate::chain::active_embedded().and_then(|e| {
+                            let (running, count, _, _) = e.binary_counts();
+                            running.then_some(count as usize)
+                        });
+                        let ctx = crate::node_capabilities::NodeRuntimeContext {
+                            device_id,
+                            air_gapped: is_air_gapped(),
+                            placement: active_placement(),
+                            embedded_chain_slots,
+                            ha_active: self.ha.is_some(),
+                            engine_running: self
+                                .engine
+                                .as_ref()
+                                .is_some_and(|e| e.port().is_some()),
+                            tasks_worker_enabled: self.tasks_worker.is_enabled(),
+                            network_worker_active: self.network_worker.is_active(),
+                            mesh_active: true,
+                            storage_active: true,
+                            research_active: true,
+                            runtime_available: crate::research::discover_hanzo_vm().is_some(),
+                            vm_gpu: Some(crate::vm_manager::detect_vm_gpu_profile()),
+                        };
+                        let caps = crate::node_capabilities::build_node_capabilities(hw, &ctx);
+                        Ok(Reply::Whole(Response::json(200, &json!(caps))))
+                    }
+                    _ => Ok(Reply::Whole(Response::error(
+                        405,
+                        "GET /v1/node/capabilities",
+                    ))),
+                };
+            }
             if req.path() == "/v1/node/health" {
                 let b = crate::brand::current();
                 return match req.method.as_str() {
@@ -565,7 +611,8 @@ impl Subsystem for Hanzod {
                         "reconcile",
                         "cluster",
                         "cloud",
-                        "chain"
+                        "chain",
+                        "safe"
                     ],
                     "capabilities": {
                         "dev": crate::dev_native::HARNESS_NAME,

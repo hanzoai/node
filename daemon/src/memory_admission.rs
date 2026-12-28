@@ -320,6 +320,24 @@ fn is_dir_writable(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn linux_process_start_ticks(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rparen = stat.rfind(')')?;
+        stat.get(rparen + 2..)?
+            .split_whitespace()
+            .nth(19)?
+            .parse::<u64>()
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 fn is_pid_alive(pid: u32, expected_start_ticks: Option<u64>) -> bool {
     if pid == 0 {
         return false;
@@ -331,24 +349,13 @@ fn is_pid_alive(pid: u32, expected_start_ticks: Option<u64>) -> bool {
             return false;
         }
     }
-    #[cfg(target_os = "linux")]
     if let Some(expected) = expected_start_ticks {
-        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
-            if let Some(rparen) = stat.rfind(')') {
-                if let Some(actual) = stat
-                    .get(rparen + 2..)
-                    .and_then(|rest| rest.split_whitespace().nth(19))
-                    .and_then(|v| v.parse::<u64>().ok())
-                {
-                    if actual != expected {
-                        return false;
-                    }
-                }
+        if let Some(actual) = linux_process_start_ticks(pid) {
+            if actual != expected {
+                return false;
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = expected_start_ticks;
     true
 }
 
@@ -651,10 +658,74 @@ fn effective_available_with_gtt(
         .min(phys.total_bytes.saturating_sub(gtt_used))
 }
 
+/// Environment variable exported to spawned GPU job subprocesses naming the
+/// parent `memory-admission.json` job reservation (`job:<id>`) so child
+/// `hanzo-engine` instances never subtract their own parent job's reservation.
+pub const ADMISSION_LEASE_ID_ENV: &str = "HANZO_ADMISSION_LEASE_ID";
+
+/// Cloneable handle to update the live PID of an active [`JobReservation`]
+/// without transferring ownership of its `Drop` guard.
+#[derive(Debug, Clone)]
+pub struct JobLeaseHandle {
+    ledger_path: PathBuf,
+    lease_id: String,
+}
+
+impl JobLeaseHandle {
+    /// Atomically updates the recorded PID (and Linux start ticks) for this
+    /// reservation in `memory-admission.json` so `hanzo-engine` credits the
+    /// actual child process's resident RSS instead of `hanzod`'s PID.
+    pub fn update_pid(&self, pid: u32) -> io::Result<()> {
+        if pid == 0 {
+            return Ok(());
+        }
+        let _g = FlockGuard::lock(&self.ledger_path)?;
+        let mut ledger = read_ledger(&self.ledger_path);
+        let mut changed = false;
+        for rec in &mut ledger.leases {
+            if rec.lease_id == self.lease_id {
+                rec.pid = pid;
+                rec.process_start_ticks = linux_process_start_ticks(pid);
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            write_ledger(&self.ledger_path, &ledger)?;
+        }
+        Ok(())
+    }
+}
+
 /// A held share of memory for one queued job. Dropping it releases the share.
 pub struct JobReservation {
     ledger_path: PathBuf,
     lease_id: String,
+    model_id: String,
+}
+
+impl JobReservation {
+    #[allow(dead_code)]
+    pub fn lease_id(&self) -> &str {
+        &self.lease_id
+    }
+
+    /// Canonical reservation identifier (`job:<id>`) recorded as `model_id` in
+    /// `memory-admission.json` and exported via `HANZO_ADMISSION_LEASE_ID`.
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    pub fn lease_handle(&self) -> JobLeaseHandle {
+        JobLeaseHandle {
+            ledger_path: self.ledger_path.clone(),
+            lease_id: self.lease_id.clone(),
+        }
+    }
+
+    pub fn update_pid(&self, pid: u32) -> io::Result<()> {
+        self.lease_handle().update_pid(pid)
+    }
 }
 
 impl Drop for JobReservation {
@@ -744,12 +815,13 @@ pub fn reserve_job_at(
         ));
     }
     let lease_id = format!("job-{job_id}-{}", std::process::id());
+    let model_id = format!("job:{job_id}");
     ledger.leases.retain(|l| l.lease_id != lease_id);
     ledger.leases.push(MemoryLeaseRecord {
         lease_id: lease_id.clone(),
         pid: std::process::id(),
-        process_start_ticks: None,
-        model_id: format!("job:{job_id}"),
+        process_start_ticks: linux_process_start_ticks(std::process::id()),
+        model_id: model_id.clone(),
         weights_bytes: 0,
         kv_bytes: 0,
         overhead_bytes: bytes,
@@ -760,6 +832,7 @@ pub fn reserve_job_at(
     Ok(JobReservation {
         ledger_path,
         lease_id,
+        model_id,
     })
 }
 

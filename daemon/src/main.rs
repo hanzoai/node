@@ -18,6 +18,7 @@ mod attest;
 mod auth;
 mod bot;
 mod brand;
+mod bridge_plugin;
 mod capacity;
 mod catalog;
 mod chain;
@@ -39,6 +40,7 @@ mod evo_chain;
 mod evo_mining;
 #[allow(dead_code)]
 mod evo_quorum;
+mod explorer_plugin;
 mod gen_runner;
 mod ha;
 mod hardening;
@@ -63,6 +65,8 @@ mod mesh;
 mod mesh_cloud;
 mod mine;
 mod network_worker;
+#[allow(dead_code)]
+mod node_capabilities;
 mod o11y;
 mod paths;
 mod pins;
@@ -74,6 +78,7 @@ mod reconcile;
 mod research;
 mod routes;
 mod runtimes;
+mod safe_plugin;
 mod sandbox_vm;
 mod service;
 mod si_at_home;
@@ -119,6 +124,26 @@ fn config() -> serde_json::Value {
         .unwrap_or_default()
 }
 
+const USAGE: &str = "\
+usage: hanzod [command]
+
+With no command, runs the daemon.
+
+  status        what the running daemon reports of itself
+  version       this binary's version
+  queue         submit, list, read and cancel queue jobs
+  worker        serve queue jobs only
+  admit         exit 1 when a caller must wait
+  chain         run the chain with validator flags
+  ha-serve      run the state store only
+  ha-preflight  check the state store settings a restart would load
+  posture       report this host's hardening
+  harden        harden this host
+  tap-up        create the network device the cluster VM uses
+  si-at-home    contribute this machine
+  install       install the service
+  uninstall     remove the service";
+
 fn main() -> ExitCode {
     // Install aws-lc-rs as the process-level rustls CryptoProvider before any
     // Tokio task or HTTP/WebTransport client initializes TLS; daemon enables
@@ -128,12 +153,19 @@ fn main() -> ExitCode {
 
     let active_brand = brand::current();
 
+    let arg1 = std::env::args().nth(1);
+    let chain_mode = std::env::var("HANZOD_MODE").as_deref() == Ok("chain");
+    // Every long-running mode, before it opens a listener or a peer.
+    #[cfg(unix)]
+    if chain_mode || matches!(arg1.as_deref(), None | Some("worker" | "ha-serve")) {
+        proc::raise_open_files();
+    }
+
     // Self-exec chain mode invoked by Steward (preserves clean argv for `lux-node`).
-    if std::env::var("HANZOD_MODE").as_deref() == Ok("chain") {
+    if chain_mode {
         return hanzo_chain::run_brand_id(active_brand.id());
     }
 
-    let arg1 = std::env::args().nth(1);
     match arg1.as_deref() {
         Some("--version") | Some("-V") | Some("version") => {
             println!(
@@ -301,7 +333,17 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(1);
         }
-        _ => {}
+        Some("--help") | Some("-h") | Some("help") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        // A second daemon would take the ports of the one this host runs, so only
+        // a bare `hanzod` starts it.
+        Some(other) => {
+            eprintln!("hanzod: no command {other:?}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+        None => {}
     }
 
     proc::detach_standalone_console();
@@ -585,6 +627,9 @@ async fn run() -> std::io::Result<()> {
             ledger: ledger.clone(),
             embedded: embedded_chain.clone(),
         }),
+        Arc::new(routes::SafePlugin::from_env()),
+        Arc::new(routes::BridgePlugin::from_env()),
+        Arc::new(routes::ExplorerPlugin::from_env()),
     ];
     let table = Arc::new(table::Table::new(subs));
     if let Err(violations) = table.validate_canonical_prefixes() {

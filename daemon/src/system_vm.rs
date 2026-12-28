@@ -1217,6 +1217,13 @@ async fn supervise_loop(
                 continue;
             }
         };
+        // Record the live `hanzo-vm` child PID on the `job:system-vm:*` lease so
+        // `hanzo-engine` credits the VM's resident RSS instead of `hanzod`'s PID.
+        if let Some(child_pid) = child.id() {
+            if let Err(e) = reservation.update_pid(child_pid) {
+                eprintln!("hanzod system_vm: failed to update admission lease pid to {child_pid}: {e}");
+            }
+        }
 
         let (mut stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
             (Some(i), Some(o)) => (i, o),

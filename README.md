@@ -49,7 +49,7 @@ validator votes with, and a 96-byte proof it holds that key.
 
 ```
 for n in 0 1 2 3 4; do
-  hanzod --network devnet --data n$n --committee committee.txt \
+  hanzod chain --network devnet --data n$n --committee committee.txt \
     --peers 127.0.0.1:19631,127.0.0.1:19633,127.0.0.1:19635,127.0.0.1:19637,127.0.0.1:19639 \
     --rpc 127.0.0.1:$((19630 + 2*n)) --mesh 127.0.0.1:$((19631 + 2*n)) &
 done
@@ -222,3 +222,16 @@ listed in [NOTICE](NOTICE).
 Computer route CI retry after lux-rs/node fetch failure.
 
 Computer route CI retry after deploy token provisioning.
+
+### Embedded validator startup readiness
+
+When embedded validation is configured, the daemon returns HTTP 503 on
+`/readyz` until a live worker reports running chain slots. Configuration
+failures, aborted startup and worker exit keep the daemon unready. The
+response contains only the boolean fields `ok` and `ready`. Use `/healthz`
+for process liveness. An installation with validation disabled has no
+validator readiness dependency.
+
+A deployment still needs to check its expected genesis hashes, public RPC
+responses, peer quorum and ledger agreement before advancing the rollout.
+Do not use local readiness to authorize settlement.

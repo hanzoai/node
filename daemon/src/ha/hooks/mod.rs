@@ -33,7 +33,11 @@ mod server;
 pub use fence::{Fence, FenceRecord};
 pub use kv::KvBackend;
 pub use pg::{writer_addr, FollowTemplate, PgBackend, Sql};
-pub use server::{serve, spawn_from_env, HookConfig, HookHandle};
+#[allow(unused_imports)]
+pub use server::{
+    decode_hook_zap_request, encode_hook_zap_request, serve, spawn_from_env, HookBind, HookConfig,
+    HookHandle, HookOp, DEFAULT_KV_HOOK_URL, DEFAULT_PG_HOOK_URL, MAX_HOOK_ZAP_PAYLOAD,
+};
 
 use serde::{Deserialize, Serialize};
 use std::future::Future;

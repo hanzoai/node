@@ -1,197 +1,155 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Execution lifecycle, lease heartbeating, and terminal result delivery for an
+//! Execution lifecycle, lease heartbeating (timed in `lease.rs`), and terminal result delivery for an
 //! admitted `TasksWorker` job.
 
 use super::claim::Admitted;
 use super::delivery::{
     heartbeat_body, http_json_post, post_terminal_with_retry, safe_id, terminal_report,
-    TERMINAL_DELIVERY_ATTEMPTS, TERMINAL_DELIVERY_BASE_BACKOFF,
+    ClaimedActivity, TERMINAL_DELIVERY_ATTEMPTS, TERMINAL_DELIVERY_BASE_BACKOFF,
 };
-use super::{TasksWorker, ENGINE_API, JOB_HEARTBEAT_SECS};
+use super::lease::{self, Beat, Keeper, Lease, Stop};
+use super::{TasksWorker, WorkerConfig, ENGINE_API};
+use crate::machine::task_claims;
+use crate::proc::RunProcesses;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::task::JoinSet;
 
-// Each job renews its own lease. Fleet telemetry has its own worker-wide
-// clock and must never delay a claim or multiply with the number of jobs.
-fn renewal_clock(period: Duration) -> tokio::time::Interval {
-    let mut clock = tokio::time::interval(period);
-    // The first tick is immediate. Admission may already have spent part
-    // of this lease. Never replay a burst after an overloaded interval.
-    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    clock
-}
+/// How often a job's leftover processes are looked for again.
+const HELD_CHECK: Duration = Duration::from_secs(5);
 
-fn retry_after(failures: u32, period: Duration, error: Option<&str>) -> Duration {
-    // Never accelerate a rate-limited or denied request. For transport
-    // timeouts, two 12s attempts can leave only 6s in a 45s lease.
-    if error.is_some_and(|e| e.starts_with("HTTP 4") && !e.starts_with("HTTP 408 ")) {
-        return period;
+// Only the signed device heartbeat may acknowledge a vouched assignment.
+// The caller owns the reference for exactly the execution future's lifetime.
+fn executing_claim(
+    activity: &ClaimedActivity,
+    queue_only: bool,
+    api: &str,
+    device: impl FnOnce() -> Option<String>,
+) -> Option<Arc<task_claims::Assignment>> {
+    let vouched = activity.vouched.as_ref()?;
+    if queue_only || vouched.task_claim.is_empty() || activity.lease_token.is_empty() {
+        return None;
     }
-    Duration::from_secs(1 << failures.min(4)).min(period)
-}
-
-// A rejected lease is different from a missed response. A gateway error
-// alone cannot establish that another worker took over.
-fn lease_revoked(error: &str) -> bool {
-    if error.starts_with("HTTP 409 ") {
-        error.contains("activity conflict: paused")
-            || error.contains("activity paused")
-            || error.contains("activity terminal")
-            || error.contains("activity conflict: stale lease")
-            || error.contains("no worker holds that job")
-    } else {
-        error.starts_with("HTTP 403 ")
-            && (error.contains("that job is held by another worker")
-                || error.contains("a report on a job carries the lease it was taken under"))
-    }
+    activity.sender()?;
+    activity.sender_org()?;
+    let id = device().filter(|id| super::is_device_id(id))?;
+    task_claims::enter(queue_only, api, &id, &vouched.task_claim)
 }
 
 impl TasksWorker {
+    /// Starts keeping the lease of a job just claimed. `job` is its path under
+    /// `namespaces/`.
+    pub(super) fn keep_lease(
+        self: &Arc<Self>,
+        lease: Lease,
+        claimed: &str,
+        cfg: &WorkerConfig,
+        job: &str,
+        lease_token: &str,
+    ) -> Keeper {
+        let me = Arc::clone(self);
+        let claimed = claimed.to_owned();
+        let api = cfg.cloud_api.clone();
+        let path = format!("{ENGINE_API}/namespaces/{job}/heartbeat");
+        let wid = cfg.worker_id.clone();
+        let lease_token = lease_token.to_owned();
+        Keeper::start(lease, move || {
+            Arc::clone(&me).heartbeat_job(
+                claimed.clone(),
+                api.clone(),
+                path.clone(),
+                heartbeat_body(&wid, &lease_token),
+            )
+        })
+    }
+
     pub(super) async fn run_admitted(self: &Arc<Self>, mut job: Admitted) -> Result<bool, String> {
         let token = job.token.clone();
-        // A dropped JoinSet cancels renewal on every return and on unwind.
-        let mut renewal = JoinSet::new();
-        {
-            let me = Arc::clone(self);
-            let tok = token.clone();
-            let api = job.cfg.cloud_api.clone();
-            let ns = job.namespace.clone();
-            let wid = job.cfg.worker_id.clone();
-            let wf = job.wf_id.clone();
-            let run = job.run_id.clone();
-            let lease = job.act.lease_token.clone();
-            renewal.spawn(async move {
-                let period = Duration::from_secs(JOB_HEARTBEAT_SECS);
-                let mut clock = renewal_clock(period);
-                let mut failures = 0u32;
-                loop {
-                    clock.tick().await;
-                    let Some(current) = me.lease_credential(&tok).await else {
-                        return Err("no matching worker credential for lease renewal");
-                    };
-                    let mut active_cred = current;
-                    let mut beat = {
-                        let api_c = api.clone();
-                        let ns_c = ns.clone();
-                        let auth = format!("Bearer {active_cred}");
-                        let wid_c = wid.clone();
-                        let wf_c = wf.clone();
-                        let run_c = run.clone();
-                        let lease_c = lease.clone();
-                        tokio::task::spawn_blocking(move || {
-                            http_json_post(
-                                &api_c,
-                                &auth,
-                                &format!(
-                                    "{ENGINE_API}/namespaces/{ns_c}/activities/{wf_c}/{run_c}/heartbeat"
-                                ),
-                                &heartbeat_body(&wid_c, &lease_c),
-                            )
-                        })
-                        .await
-                    };
-                    if let Ok(Err(e)) = &beat {
-                        if crate::me::is_http_401(e) {
-                            if let Some(fresh) = me.refresh_lease_credential(&tok).await {
-                                if fresh != active_cred {
-                                    active_cred = fresh;
-                                    let api_c = api.clone();
-                                    let ns_c = ns.clone();
-                                    let auth = format!("Bearer {active_cred}");
-                                    let wid_c = wid.clone();
-                                    let wf_c = wf.clone();
-                                    let run_c = run.clone();
-                                    let lease_c = lease.clone();
-                                    beat = tokio::task::spawn_blocking(move || {
-                                        http_json_post(
-                                            &api_c,
-                                            &auth,
-                                            &format!(
-                                                "{ENGINE_API}/namespaces/{ns_c}/activities/{wf_c}/{run_c}/heartbeat"
-                                            ),
-                                            &heartbeat_body(&wid_c, &lease_c),
-                                        )
-                                    })
-                                    .await;
-                                }
-                            }
-                        }
+        let mut keeper = job.keeper;
+        let lease = keeper.lease().clone();
+
+        // `processes` follows what the run starts, so nothing the job held is released
+        // while any of it may still be running.
+        let processes = RunProcesses::new();
+        let mut stop = None;
+        let run = if keeper.has_stopped() {
+            stop = Some(keeper.stopped().await);
+            Err(String::new())
+        } else if lease.expired() {
+            stop = Some(Stop::Lost(lease.lost("it ran out before the job started")));
+            Err(String::new())
+        } else {
+            tokio::select! {
+                biased;
+                ended = keeper.stopped() => {
+                    stop = Some(ended);
+                    Err(String::new())
+                }
+                r = processes.scope(async {
+                    let _claim = executing_claim(
+                        &job.act,
+                        job.cfg.queue_only,
+                        &job.cfg.cloud_api,
+                        || (self.device)(),
+                    );
+                    self.execute_claimed(
+                        &job.act.r#type.name,
+                        &job.wf_id,
+                        &job.run_id,
+                        job.act.attempt.max(1),
+                        &job.act.input,
+                        &job.cfg,
+                        &token,
+                        job.is_queue_job,
+                        job.by_owner,
+                        job.by_org_member,
+                        job.by_grant,
+                        job.target_gpu_index,
+                        job.shared_engine_url.as_deref(),
+                        job.reservation.as_ref(),
+                    ).await
+                }) => r,
+                _ = tokio::time::sleep(job.slice_limit.unwrap_or_default()), if job.slice_limit.is_some() => {
+                    Err("research window ended".to_string())
+                }
+            }
+        };
+        // A run that ended as the lease did has not succeeded.
+        if stop.is_none() && lease.expired() {
+            stop = Some(Stop::Lost(lease.lost("no heartbeat was accepted in time")));
+        }
+
+        let left = processes.settle().await;
+        if let Some(why) = &left {
+            eprintln!(
+                "hanzod tasks_worker: {}/{}: {why}; keeping its memory reservation and GPU lease",
+                job.wf_id, job.run_id
+            );
+            let held = (
+                job.reservation.take(),
+                job.suspended_engine.take(),
+                job._gpu_lock.take(),
+                job._exclusive_writer.take(),
+                job._shared_reader.take(),
+                job._slot.take(),
+            );
+            let processes = processes.clone();
+            tokio::spawn(async move {
+                while processes.left().is_some() {
+                    tokio::time::sleep(HELD_CHECK).await;
+                }
+                let (reservation, suspended, _lock, _writer, _reader, _slot) = held;
+                drop(reservation);
+                if let Some(suspended) = suspended {
+                    if let Err(e) = suspended.restore().await {
+                        eprintln!("hanzod tasks_worker: failed to restore resident engine: {e}");
                     }
-                    let error = match beat {
-                        Ok(Ok(_)) => {
-                            failures = 0;
-                            continue;
-                        }
-                        Ok(Err(e)) if lease_revoked(&e) => return Ok(()),
-                        Ok(Err(e)) => Some(e),
-                        Err(_) => None,
-                    };
-                    if failures == 0 {
-                        crate::proc::rate_limited_eprintln(
-                            "tasks_worker.renew",
-                            "hanzod tasks_worker: job renewal unconfirmed, retrying",
-                        );
-                    }
-                    clock.reset_after(retry_after(failures, period, error.as_deref()));
-                    failures = failures.saturating_add(1);
                 }
             });
         }
-
-        // A job's input never supplies a machine binding. Acknowledgement
-        // exists only while executing under this Cloud-issued claim.
-        let observation = job.act.vouched.as_ref().and_then(|v| {
-            if v.task_claim.is_empty()
-                || job.act.lease_token.is_empty()
-                || job.act.sender().is_none()
-                || job.act.sender_org().is_none()
-            {
-                return None;
-            }
-            let id = (self.device)()?;
-            if !super::is_device_id(&id) {
-                return None;
-            }
-            crate::machine::task_claims::enter(
-                job.cfg.queue_only,
-                &job.cfg.cloud_api,
-                &id,
-                &v.task_claim,
-            )
-        });
-        let mut stopped = None;
-        let outcome = tokio::select! {
-            r = self.execute_claimed(
-                &job.act.r#type.name,
-                &job.wf_id,
-                &job.run_id,
-                job.act.attempt.max(1),
-                &job.act.input,
-                &job.cfg,
-                &token,
-                job.is_queue_job,
-                job.by_owner,
-                job.by_org_member,
-                job.by_grant,
-                job.target_gpu_index,
-                job.shared_engine_url.as_deref(),
-            ) => r,
-            reason = renewal.join_next() => {
-                stopped = reason;
-                Err("lease renewal stopped".to_string())
-            }
-            _ = tokio::time::sleep(job.slice_limit.unwrap_or_default()), if job.slice_limit.is_some() => {
-                Err("research window ended".to_string())
-            }
-        };
-        drop(observation);
-        // Signed execution ends here. Keep the lease during engine
-        // restoration and the fenced terminal acknowledgement.
 
         // Release the job's memory reservation BEFORE reloading the suspended resident
         // engine so memory_admission sees the freed RAM immediately, while keeping the
@@ -203,13 +161,38 @@ impl TasksWorker {
             }
         }
 
-        if let Some(stop) = stopped.or_else(|| renewal.try_join_next()) {
-            // Never report a result against a paused, closed or lost lease.
-            return match stop {
-                Ok(Ok(())) => Ok(true),
-                Ok(Err(reason)) => Err(reason.to_owned()),
-                Err(_) => Err("job renewal task failed".to_owned()),
-            };
+        if stop == Some(Stop::Paused) {
+            return Ok(true);
+        }
+        // Credential refresh can await IAM. Check the lease after that wait.
+        let delivery_credential = match self.lease_credential(&token).await {
+            Some(cred) => cred,
+            None => self
+                .refresh_lease_credential(&token)
+                .await
+                .ok_or_else(|| "no matching worker credential for result delivery".to_string())?,
+        };
+
+        // Decided last, so the lease is kept while the engine is restored: a stop that
+        // arrived meanwhile, or a lease that ran out, still denies the run its result.
+        if stop.is_none() {
+            if keeper.has_stopped() {
+                stop = Some(keeper.stopped().await);
+            } else if lease.expired() {
+                stop = Some(Stop::Lost(lease.lost("no heartbeat was accepted in time")));
+            }
+        }
+        let lost = matches!(stop, Some(Stop::Lost(_)));
+        if let Some(Stop::Lost(cause)) = &stop {
+            eprintln!("hanzod tasks_worker: {}/{}: {cause}", job.wf_id, job.run_id);
+        }
+        let paused_by_operator = stop == Some(Stop::Paused);
+        // Processes left behind are a failure too, unless the job already has a worse one.
+        let run = left.map_or(run, Err);
+        let outcome = lease::verdict(stop.as_ref(), run);
+
+        if paused_by_operator {
+            return Ok(true);
         }
 
         let bridge_id = |k: &str| {
@@ -225,14 +208,7 @@ impl TasksWorker {
 
         let api = job.cfg.cloud_api.clone();
         let wid = job.cfg.worker_id.clone();
-        let mut lease = match self.lease_credential(&token).await {
-            Some(cred) => cred,
-            None => self
-                .refresh_lease_credential(&token)
-                .await
-                .ok_or_else(|| "no matching worker credential for result delivery".to_string())?,
-        };
-        let mut auth = format!("Bearer {lease}");
+        let mut auth = format!("Bearer {delivery_credential}");
         let (path, payload, bridge_reason, succeeded) = terminal_report(
             &job.namespace,
             &job.wf_id,
@@ -262,9 +238,11 @@ impl TasksWorker {
         if let Err(ref e) = delivered {
             if crate::me::is_http_401(e) {
                 if let Some(fresh) = self.refresh_lease_credential(&token).await {
-                    if fresh != lease {
-                        lease = fresh;
-                        auth = format!("Bearer {lease}");
+                    if fresh != delivery_credential {
+                        if succeeded && (keeper.has_stopped() || lease.expired()) {
+                            return Err("lease ended before terminal retry".to_string());
+                        }
+                        auth = format!("Bearer {fresh}");
                         let api_d = api.clone();
                         let auth_d = auth.clone();
                         let path_d = path.clone();
@@ -285,10 +263,18 @@ impl TasksWorker {
                 }
             }
         }
-        drop(renewal);
+        // Keep the single claim-time renewal task alive through acknowledgement.
+        // The bridge has no part in extending the activity lease.
+        drop(keeper);
         let api_term = api.clone();
         let auth_term = auth.clone();
         if let Err(e) = delivered {
+            if lost {
+                // Expected: the job is no longer this worker's to report on.
+                eprintln!("hanzod tasks_worker: the lost job's failure report was not taken: {e}");
+                self.metrics.jobs_failed.fetch_add(1, Ordering::Relaxed);
+                return Ok(true);
+            }
             eprintln!(
                 "hanzod tasks_worker: terminal result delivery failed (leaving lease recoverable): {e}"
             );
@@ -323,71 +309,35 @@ impl TasksWorker {
         }
         Ok(true)
     }
-}
-
-#[cfg(test)]
-mod renewal_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn first_renewal_does_not_wait_for_a_period() {
-        let mut clock = renewal_clock(Duration::from_secs(15));
-        assert_eq!(
-            clock.missed_tick_behavior(),
-            tokio::time::MissedTickBehavior::Delay
-        );
-        tokio::time::timeout(Duration::from_secs(1), clock.tick())
-            .await
-            .expect("first tick must be immediate after admission");
-    }
-
-    #[test]
-    fn retry_is_bounded_by_normal_cadence() {
-        let period = Duration::from_secs(15);
-        let delays = [0, 1, 2, 3, 4, u32::MAX].map(|n| retry_after(n, period, None).as_secs());
-        assert_eq!(delays, [1, 2, 4, 8, 15, 15]);
-        assert!(period.as_secs() + 2 * 12 + delays[0] + delays[1] < 45);
-    }
-
-    #[test]
-    fn denial_does_not_accelerate_traffic() {
-        let period = Duration::from_secs(15);
-        for denied in [
-            "HTTP 429 on /heartbeat",
-            "HTTP 403 on /heartbeat",
-            "HTTP 401 on /heartbeat",
-        ] {
-            assert_eq!(retry_after(0, period, Some(denied)), period);
+    /// One heartbeat on a claimed job, with a fresh credential once on a 401.
+    async fn heartbeat_job(
+        self: Arc<Self>,
+        claimed: String,
+        api: String,
+        path: String,
+        body: Value,
+    ) -> Beat {
+        let Some(mut credential) = self.lease_credential(&claimed).await else {
+            return Beat::Terminal;
+        };
+        let post = |credential: &str| {
+            let (api, path, body) = (api.clone(), path.clone(), body.clone());
+            let auth = format!("Bearer {credential}");
+            tokio::task::spawn_blocking(move || http_json_post(&api, &auth, &path, &body))
+        };
+        let mut answer = post(&credential).await;
+        if matches!(&answer, Ok(Err(e)) if crate::me::is_http_401(e)) {
+            if let Some(fresh) = self.refresh_lease_credential(&claimed).await {
+                if fresh != credential {
+                    credential = fresh;
+                    answer = post(&credential).await;
+                }
+            }
         }
-        for transient in [
-            "HTTP 408 on /heartbeat",
-            "HTTP 503 on /heartbeat",
-            "timeout",
-        ] {
-            assert!(retry_after(0, period, Some(transient)) < period);
-        }
-    }
-
-    #[test]
-    fn cloud_fence_is_distinct_from_a_network_failure() {
-        for error in [
-            "HTTP 409 on /heartbeat: activity conflict: stale lease: lease expired",
-            "HTTP 409 on /heartbeat: no worker holds that job",
-            "HTTP 409 on /heartbeat: activity conflict: paused",
-            "HTTP 409 on /heartbeat: activity terminal: status=COMPLETED",
-            "HTTP 403 on /heartbeat: that job is held by another worker",
-            "HTTP 403 on /heartbeat: a report on a job carries the lease it was taken under",
-        ] {
-            assert!(lease_revoked(error));
-        }
-        for error in [
-            "HTTP 503 on /heartbeat: activity terminal",
-            "HTTP 429 on /heartbeat: slow down",
-            "HTTP 401 on /heartbeat: unauthorized",
-            "HTTP 409 on /heartbeat: concurrent request",
-            "transport timeout",
-        ] {
-            assert!(!lease_revoked(error));
+        // Fleet presence runs on the worker-wide clock in mod.rs.
+        match answer {
+            Ok(answer) => lease::judge(answer),
+            Err(e) => Beat::Failed(format!("heartbeat task failed: {e}")),
         }
     }
 }
