@@ -319,7 +319,7 @@ impl TasksWorker {
                 Err(reason) => {
                     self.release_or_let_expire(
                         &cfg.cloud_api,
-                        &namespace,
+                        ns,
                         token,
                         &cfg.worker_id,
                         &wf_id,
@@ -363,7 +363,7 @@ impl TasksWorker {
         if let GpuJobMode::Defer(reason) = gpu_mode {
             self.release_or_let_expire(
                 &cfg.cloud_api,
-                &namespace,
+                ns,
                 token,
                 &cfg.worker_id,
                 &wf_id,
@@ -386,7 +386,7 @@ impl TasksWorker {
         {
             self.release_or_let_expire(
                 &cfg.cloud_api,
-                &namespace,
+                ns,
                 token,
                 &cfg.worker_id,
                 &wf_id,
@@ -461,7 +461,7 @@ impl TasksWorker {
         if let Some(reason) = refusal {
             self.release_or_let_expire(
                 &cfg.cloud_api,
-                &namespace,
+                ns,
                 token,
                 &cfg.worker_id,
                 &wf_id,
@@ -485,7 +485,7 @@ impl TasksWorker {
         {
             self.release_or_let_expire(
                 &cfg.cloud_api,
-                &namespace,
+                ns,
                 token,
                 &cfg.worker_id,
                 &wf_id,
@@ -500,7 +500,7 @@ impl TasksWorker {
         if let Some(reason) = self.placement_mismatch(&act.input).await {
             self.release_or_let_expire(
                 &cfg.cloud_api,
-                &namespace,
+                ns,
                 token,
                 &cfg.worker_id,
                 &wf_id,
@@ -531,7 +531,7 @@ impl TasksWorker {
             if let (Some(reason), _) = self.busy_status_for_gpu(check_gpu, target_gpu_index).await {
                 self.release_or_let_expire(
                     &cfg.cloud_api,
-                    &namespace,
+                    ns,
                     token,
                     &cfg.worker_id,
                     &wf_id,
@@ -561,7 +561,7 @@ impl TasksWorker {
             ) {
                 self.release_or_let_expire(
                     &cfg.cloud_api,
-                    &namespace,
+                    ns,
                     token,
                     &cfg.worker_id,
                     &wf_id,
@@ -593,7 +593,7 @@ impl TasksWorker {
                 Err(reason) => {
                     self.release_or_let_expire(
                         &cfg.cloud_api,
-                        &namespace,
+                        ns,
                         token,
                         &cfg.worker_id,
                         &wf_id,
@@ -617,7 +617,7 @@ impl TasksWorker {
                     Err(reason) => {
                         self.release_or_let_expire(
                             &cfg.cloud_api,
-                            &namespace,
+                            ns,
                             token,
                             &cfg.worker_id,
                             &wf_id,
@@ -634,7 +634,7 @@ impl TasksWorker {
             let Some(taken_slot) = self.slots.take(gpu) else {
                 self.release_or_let_expire(
                     &cfg.cloud_api,
-                    &namespace,
+                    ns,
                     token,
                     &cfg.worker_id,
                     &wf_id,
@@ -657,7 +657,7 @@ impl TasksWorker {
             let Ok(lock) = self.hold_gpu_lock_for_index(require_gpu_lock, target_gpu_index) else {
                 self.release_or_let_expire(
                     &cfg.cloud_api,
-                    &namespace,
+                    ns,
                     token,
                     &cfg.worker_id,
                     &wf_id,
@@ -700,7 +700,7 @@ impl TasksWorker {
                         Err(_) => {
                             self.release_or_let_expire(
                                 &cfg.cloud_api,
-                                &namespace,
+                                ns,
                                 token,
                                 &cfg.worker_id,
                                 &wf_id,
@@ -736,7 +736,7 @@ impl TasksWorker {
                     }
                     self.release_or_let_expire(
                         &cfg.cloud_api,
-                        &namespace,
+                        ns,
                         token,
                         &cfg.worker_id,
                         &wf_id,
@@ -781,7 +781,7 @@ impl TasksWorker {
                     drop(gpu_lock);
                     self.release_or_let_expire(
                         &cfg.cloud_api,
-                        &namespace,
+                        ns,
                         token,
                         &cfg.worker_id,
                         &wf_id,
@@ -797,7 +797,7 @@ impl TasksWorker {
         }
         Ok(Some(Admitted {
             act,
-            namespace,
+            namespace: ns.to_string(),
             target_gpu_index,
             cfg,
             token: token.to_string(),
