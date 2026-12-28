@@ -203,20 +203,13 @@ impl TasksWorker {
                     (Some(repo), Some(commit)) => Some(Checkout::new(repo, commit, token)?),
                     _ => return Err("InvalidConfig: repo and ref go together".to_string()),
                 };
-                let on_spawn: Option<Arc<dyn Fn(u32) + Send + Sync>> = reservation.map(|res| {
+                // The engine knows its parent's lease by this name and by hanzod's pid on it.
+                if let Some(res) = reservation {
                     env.push((
                         crate::memory_admission::ADMISSION_LEASE_ID_ENV.to_string(),
                         res.model_id().to_string(),
                     ));
-                    let handle = res.lease_handle();
-                    Arc::new(move |pid: u32| {
-                        if let Err(e) = handle.update_pid(pid) {
-                            eprintln!(
-                                "hanzod tasks_worker: failed to update admission lease pid to {pid}: {e}"
-                            );
-                        }
-                    }) as Arc<dyn Fn(u32) + Send + Sync>
-                });
+                }
                 let req = ExecuteResearchReq {
                     id: Some(attempt::receipt_id(wf_id, execution_id, attempt)),
                     hypothesis_id,
@@ -250,7 +243,7 @@ impl TasksWorker {
                 let _own = Own::hold(&self.own_research);
                 let mut run = self
                     .research
-                    .execute_with_spawn_hook("tasks-worker", req, on_spawn)
+                    .execute("tasks-worker", req)
                     .await
                     .map_err(|e| e.to_string())?;
                 let blobs = std::mem::take(&mut run.blobs);

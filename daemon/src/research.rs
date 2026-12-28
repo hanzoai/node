@@ -539,15 +539,6 @@ impl Research {
         who: &str,
         req: ExecuteResearchReq,
     ) -> io::Result<LocalResearchRun> {
-        self.execute_with_spawn_hook(who, req, None).await
-    }
-
-    pub async fn execute_with_spawn_hook(
-        &self,
-        who: &str,
-        req: ExecuteResearchReq,
-        on_spawn: Option<Arc<dyn Fn(u32) + Send + Sync>>,
-    ) -> io::Result<LocalResearchRun> {
         let benchmark = req.benchmark.trim().to_string();
         let command = req.command.trim().to_string();
         if benchmark.is_empty() || command.is_empty() {
@@ -680,15 +671,8 @@ impl Research {
                 if fetched {
                     record.commit_sha = detect_git_head(&workspace).await;
                 }
-                run_command_bounded_with_spawn(
-                    &workspace,
-                    &command,
-                    vm_bin.as_deref(),
-                    max_secs,
-                    &req.env,
-                    on_spawn.as_deref(),
-                )
-                .await
+                run_command_bounded(&workspace, &command, vm_bin.as_deref(), max_secs, &req.env)
+                    .await
             }
             Err(why) => Err(why),
         };

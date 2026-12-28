@@ -575,3 +575,41 @@ async fn memory_is_released_once_only_zombies_remain() {
     assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
     assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_job_is_told_its_lease_which_stays_on_hanzods_pid() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.queue_only();
+    worker.cfg.lock().unwrap().min_free_memory_gb = 0;
+    let command = format!(
+        "printf '%s ' \"$HANZO_ADMISSION_LEASE_ID\"; cat '{}'",
+        worker.ledger_path.display()
+    );
+    srv.queued.lock().unwrap().push((
+        P3.into(),
+        json!({
+            "execution": { "workflowId": "told", "runId": "r-told" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": P3,
+            "input": { "command": command, "memory_gb": 1 }
+        }),
+    ));
+
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+
+    let reports = srv.reports.lock().unwrap();
+    let (_, done) = reports
+        .iter()
+        .find(|(path, _)| path.ends_with("/complete"))
+        .expect("the job completed");
+    let said = done["result"]["output_tail"].as_str().unwrap();
+    assert!(said.contains("job:told "), "{said}");
+    let pid = format!("\"pid\":{},", std::process::id());
+    assert!(said.contains(&pid), "{said}");
+}

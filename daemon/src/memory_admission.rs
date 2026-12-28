@@ -621,8 +621,12 @@ pub fn still_owed(asked: usize, usage: Usage, age: Duration) -> usize {
     reserved.saturating_sub(usage.used)
 }
 
-/// What running jobs have taken of what they asked, by lease: their leases carry only
-/// the rest, and the node's ceiling counts both.
+/// `hanzo-engine` takes a process tree's resident memory off that tree's leases on
+/// Linux and reads none elsewhere. So a job's lease in the file is its whole
+/// reservation where the engine subtracts, and only what is still owed where not.
+const ENGINE_READS_PROCESSES: bool = cfg!(target_os = "linux");
+
+/// What running jobs have taken of what they asked, by lease.
 static TAKEN: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
@@ -651,9 +655,12 @@ impl JobLease {
         let Some(lease) = ledger.leases.iter_mut().find(|l| l.lease_id == self.lease_id) else {
             return Ok(());
         };
-        let owed = still_owed(self.asked, usage, age);
-        lease.total_bytes = owed;
-        lease.overhead_bytes = owed;
+        let mut bytes = still_owed(self.asked, usage, age);
+        if ENGINE_READS_PROCESSES {
+            bytes = bytes.saturating_add(usage.used);
+        }
+        lease.total_bytes = bytes;
+        lease.overhead_bytes = bytes;
         taken().insert(self.lease_id.clone(), usage.used);
         write_ledger(&self.ledger_path, &ledger)
     }
@@ -764,8 +771,13 @@ fn outstanding_bytes_with(
             let bytes = system_vms.entry(lease.pid).or_default();
             *bytes = bytes.saturating_add(lease.total_bytes);
         } else {
-            // A job's lease already holds only what its processes have yet to take.
-            outstanding = outstanding.saturating_add(lease.total_bytes);
+            // A job's lease, less what its processes have been seen to take.
+            let had = if ENGINE_READS_PROCESSES {
+                taken().get(&lease.lease_id).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            outstanding = outstanding.saturating_add(lease.total_bytes.saturating_sub(had));
         }
     }
     let mut credited_pids = std::collections::BTreeSet::<u32>::new();
@@ -1030,7 +1042,11 @@ pub fn reserve_job_at(
             .iter()
             .map(|l| {
                 let had = held.get(&l.lease_id).copied().unwrap_or(0);
-                l.total_bytes.saturating_add(had)
+                if ENGINE_READS_PROCESSES {
+                    l.total_bytes
+                } else {
+                    l.total_bytes.saturating_add(had)
+                }
             })
             .fold(0usize, usize::saturating_add);
         drop(held);

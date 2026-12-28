@@ -366,7 +366,13 @@ fn a_leases_file_entry_carries_only_what_is_still_owed() {
         peak: 3 * MIB,
     };
     held.lease().account(usage).unwrap();
-    assert_eq!(active_leases_at(&path).unwrap()[0].total_bytes, MIB);
+    // Linux engines take the job's resident memory off themselves.
+    let carried = if cfg!(target_os = "linux") {
+        4 * MIB
+    } else {
+        MIB
+    };
+    assert_eq!(active_leases_at(&path).unwrap()[0].total_bytes, carried);
     drop(held);
     assert!(active_leases_at(&path).unwrap().is_empty());
 }

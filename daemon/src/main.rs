@@ -170,6 +170,15 @@ fn main() -> ExitCode {
     }
 
     match arg1.as_deref() {
+        // These two take no arguments: asked for help, they print it and start nothing.
+        Some("worker" | "ha-serve")
+            if std::env::args()
+                .skip(2)
+                .any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) =>
+        {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
         Some("--version") | Some("-V") | Some("version") => {
             println!(
                 "{} {} (brand={} dev={} harness={}/{} chain=embedded engine={})",
