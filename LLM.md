@@ -450,6 +450,12 @@ one too). A change that stops the engine shuts the gate and waits for the flight
 outlasts its limit the gate opens and the change is refused (409 `busy`); the engine was not touched.
 Callers that dial the engine's own port bypass the gate: use `/v1/ai`.
 
+A serving engine that exits, or whose `/health` says `engine_unresponsive`, is stopped, unlisted and
+started again by the supervisor pass (`Engine::supervise`, `engine/recovery.rs`), with or without
+`autostart`: at once the first time, then 10 s doubling to 5 min until one serves ten minutes. Demand
+starts wait out the same delay; a load, reload or unload clears it. A declared `engines[]` entry is a
+separate child (`ManagedEnginePool`): its refusal does not touch this one.
+
 `POST /v1/ai/swap` (operator, bearer; also `/v1/engine/swap`) `{version?, checkpoint?, sha256?,
 drain_secs?, admit_secs?}`: drain, stop, start the new plan, verify, release. `version` names
 `hanzo-engine-<version>` beside the binary in use (`engine.bin`); `checkpoint` is a directory the
