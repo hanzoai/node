@@ -37,7 +37,7 @@ pub mod wal;
 pub mod zap;
 
 use crate::ha::backend::{BackendError, BackendKind, BackendStatus, StorageBackend};
-use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend};
+use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend, QuasarPeerTlsConfig};
 use crate::ha::keeper_adapter::{parse_digest_users, KeeperAdapter, KeeperAuthConfig};
 use crate::ha::keeper_server::{
     KeeperServer, KeeperServerConfig, KeeperServerHandle, KeeperTlsConfig,
@@ -115,6 +115,10 @@ pub struct HaConfig {
     pub lease_tls: QuasarZapTlsConfig,
     /// Optional Bearer token file (`HANZO_HA_LEASE_TOKEN_FILE`) authorizing lease writes.
     pub lease_token_file: Option<PathBuf>,
+    /// Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65`) config for the
+    /// `:2380` Quasar consensus peer mesh (`HANZO_HA_PEER_REQUIRE_TLS` /
+    /// `HANZO_HA_PEER_TLS_{CERT,KEY,CA,SERVER_NAME}` or `quasar://...?tls=true`).
+    pub peer_tls: QuasarPeerTlsConfig,
     pub data_dir: PathBuf,
     pub quasar_listen: String,
     pub quasar_advertise: String,
@@ -242,6 +246,7 @@ impl HaConfig {
                 "keeper_require_auth": cfg.keeper_require_auth,
                 "quasar_zap_listen": cfg.quasar_zap_listen,
                 "quasar_zap_tls_mtls": cfg.quasar_zap_tls.is_enabled(),
+                "quasar_peer_tls_mtls": cfg.peer_tls.is_enabled(),
                 "sync_writes": cfg.client_endpoint().contains("sync=true"),
                 "writer_services": services,
             }),
@@ -633,26 +638,101 @@ impl HaConfig {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
         let endpoint_override = str_opt(&["HANZO_HA_ENDPOINT"], "endpoint");
-        let (node_id, quasar_listen, peers, quorum) = if let Some(ref ep) = endpoint_override {
-            if let Ok(parsed) = parse_quasar_dsn(ep) {
-                let p_str = parsed
-                    .peers
-                    .iter()
-                    .map(|p| format!("{}@{}", p.id, p.addr))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                (
-                    if parsed.node_id.is_empty() { node_id } else { parsed.node_id },
-                    if parsed.listen_addr.is_empty() { quasar_listen } else { parsed.listen_addr },
-                    if p_str.is_empty() { peers } else { p_str },
-                    parsed.quorum as u32,
-                )
-            } else {
-                (node_id, quasar_listen, peers, quorum)
-            }
+        let parsed_ep = endpoint_override
+            .as_deref()
+            .and_then(|ep| parse_quasar_dsn(ep).ok());
+        let (node_id, quasar_listen, peers, quorum) = if let Some(ref parsed) = parsed_ep {
+            let p_str = parsed
+                .peers
+                .iter()
+                .map(|p| format!("{}@{}", p.id, p.addr))
+                .collect::<Vec<_>>()
+                .join(",");
+            (
+                if parsed.node_id.is_empty() { node_id } else { parsed.node_id.clone() },
+                if parsed.listen_addr.is_empty() { quasar_listen } else { parsed.listen_addr.clone() },
+                if p_str.is_empty() { peers } else { p_str },
+                parsed.quorum as u32,
+            )
         } else {
             (node_id, quasar_listen, peers, quorum)
         };
+
+        let dsn_peer_tls = parsed_ep.as_ref().and_then(|p| p.peer_tls.as_ref());
+        let peer_require_tls = str_opt(
+            &["HANZO_HA_PEER_REQUIRE_TLS", "HANZO_QUASAR_PEER_REQUIRE_TLS"],
+            "peer_require_tls",
+        )
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or_else(|| {
+            json_cfg
+                .get("peer_require_tls")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        }) || dsn_peer_tls.is_some_and(QuasarPeerTlsConfig::is_enabled);
+        let peer_tls_cert = str_opt(
+            &["HANZO_HA_PEER_TLS_CERT", "HANZO_QUASAR_PEER_TLS_CERT"],
+            "peer_tls_cert",
+        )
+        .map(PathBuf::from)
+        .or_else(|| dsn_peer_tls.and_then(|t| t.tls.cert_path.clone()));
+        let peer_tls_key = str_opt(
+            &["HANZO_HA_PEER_TLS_KEY", "HANZO_QUASAR_PEER_TLS_KEY"],
+            "peer_tls_key",
+        )
+        .map(PathBuf::from)
+        .or_else(|| dsn_peer_tls.and_then(|t| t.tls.key_path.clone()));
+        let peer_tls_ca = str_opt(
+            &["HANZO_HA_PEER_TLS_CA", "HANZO_QUASAR_PEER_TLS_CA"],
+            "peer_tls_ca",
+        )
+        .map(PathBuf::from)
+        .or_else(|| dsn_peer_tls.and_then(|t| t.tls.ca_path.clone()));
+        let peer_tls_server_name = str_opt(
+            &[
+                "HANZO_HA_PEER_TLS_SERVER_NAME",
+                "HANZO_QUASAR_PEER_TLS_SERVER_NAME",
+            ],
+            "peer_tls_server_name",
+        )
+        .or_else(|| dsn_peer_tls.and_then(|t| t.server_name.clone()));
+        let peer_tls_requested = peer_require_tls
+            || peer_tls_cert.is_some()
+            || peer_tls_key.is_some()
+            || peer_tls_ca.is_some();
+        let peer_tls = QuasarPeerTlsConfig {
+            tls: QuasarZapTlsConfig {
+                enabled: peer_tls_requested,
+                require_client_cert: true,
+                cert_path: if peer_tls_requested {
+                    peer_tls_cert.or_else(|| quasar_zap_tls.cert_path.clone())
+                } else {
+                    None
+                },
+                key_path: if peer_tls_requested {
+                    peer_tls_key.or_else(|| quasar_zap_tls.key_path.clone())
+                } else {
+                    None
+                },
+                ca_path: if peer_tls_requested {
+                    peer_tls_ca.or_else(|| quasar_zap_tls.ca_path.clone())
+                } else {
+                    None
+                },
+                ..Default::default()
+            },
+            server_name: peer_tls_server_name,
+        };
+        if peer_tls.is_enabled()
+            && (peer_tls.tls.cert_path.is_none()
+                || peer_tls.tls.key_path.is_none()
+                || peer_tls.tls.ca_path.is_none())
+        {
+            keeper_config_errors.push(
+                "quasar peer Pure-PQ mTLS (:2380) requires HANZO_HA_PEER_TLS_{CERT,KEY,CA} or HANZO_HA_QUASAR_ZAP_TLS_{CERT,KEY,CA}"
+                    .into(),
+            );
+        }
 
         let bootstrap_zap_socket = str_opt(
             &["HANZO_HA_BOOTSTRAP_ZAP_SOCKET"],
@@ -729,6 +809,7 @@ impl HaConfig {
             lease_tls_listen,
             lease_tls,
             lease_token_file,
+            peer_tls,
             data_dir,
             quasar_listen,
             quasar_advertise,
@@ -1023,11 +1104,14 @@ impl Ha {
         }
 
         let dsn = self.cfg.client_endpoint();
-        let qcfg = parse_quasar_dsn(&dsn).map_err(|e| {
+        let mut qcfg = parse_quasar_dsn(&dsn).map_err(|e| {
             *self.last_error.lock().unwrap() = Some(e.clone());
             *self.mode.lock().unwrap() = "error".into();
             io::Error::new(io::ErrorKind::InvalidInput, e)
         })?;
+        if self.cfg.peer_tls.is_enabled() {
+            qcfg.peer_tls = Some(self.cfg.peer_tls.clone());
+        }
 
         // Run Quasar consensus + etcd v3 gRPC + metrics on a dedicated isolated Tokio
         // runtime so blocking I/O in other hanzod subsystems can never starve HA.
@@ -1527,6 +1611,7 @@ impl Ha {
                 })
                 .unwrap_or(Value::Null),
             "quasar_listen": self.cfg.quasar_listen,
+            "quasar_peer_tls_mtls": self.cfg.peer_tls.is_enabled(),
             "peers": self.cfg.peers,
             "quorum": self.cfg.quorum,
             "last_error": self.last_error.lock().unwrap().clone(),
@@ -3018,6 +3103,7 @@ mod tests {
             lease_tls_listen: None,
             lease_tls: QuasarZapTlsConfig::default(),
             lease_token_file: None,
+            peer_tls: QuasarPeerTlsConfig::default(),
             data_dir: dir.path().to_path_buf(),
             quasar_listen: String::new(),
             quasar_advertise: String::new(),
@@ -3858,6 +3944,7 @@ mod tests {
                     rpc_timeout: Duration::from_secs(2),
                     sync_writes: false,
                     bft: None,
+                    peer_tls: None,
                 };
                 let b = QuasarBackend::open(cfg).await.expect("open quasar");
                 Arc::new(b)
@@ -3938,6 +4025,7 @@ mod tests {
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
             bft: None,
+            peer_tls: None,
         };
 
         let node_a = Arc::new(
@@ -4040,6 +4128,7 @@ mod tests {
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
             bft: None,
+            peer_tls: None,
         };
         let quasar = Arc::new(QuasarBackend::open(cfg).await.unwrap());
         let backend: Arc<dyn StorageBackend> = quasar;
@@ -4341,6 +4430,7 @@ mod tests {
             lease_tls_listen: None,
             lease_tls: QuasarZapTlsConfig::default(),
             lease_token_file: None,
+            peer_tls: QuasarPeerTlsConfig::default(),
             data_dir: dir.path().to_path_buf(),
             quasar_listen: format!("127.0.0.1:{quasar_port}"),
             quasar_advertise: format!("127.0.0.1:{quasar_port}"),
@@ -4429,6 +4519,7 @@ mod tests {
             rpc_timeout: Duration::from_millis(100),
             sync_writes: false,
             bft: None,
+            peer_tls: None,
         };
 
         let backend_a: Arc<dyn StorageBackend> = Arc::new(
@@ -4515,6 +4606,7 @@ mod tests {
                     rpc_timeout: Duration::from_secs(2),
                     sync_writes: false,
                     bft: None,
+                    peer_tls: None,
                 };
                 let backend = QuasarBackend::open(cfg).await.unwrap();
                 let r1 = backend.create("/offload/k1", b"v1".to_vec(), 0).await.unwrap();
@@ -4568,6 +4660,7 @@ mod tests {
             lease_tls_listen: None,
             lease_tls: QuasarZapTlsConfig::default(),
             lease_token_file: None,
+            peer_tls: QuasarPeerTlsConfig::default(),
             data_dir: d.to_path_buf(),
             quasar_listen: format!("127.0.0.1:{qp}"),
             quasar_advertise: format!("127.0.0.1:{qp}"),
@@ -4801,5 +4894,47 @@ mod tests {
         );
 
         ha.stop_embedded().await;
+    }
+
+    #[tokio::test]
+    async fn quasar_peer_tls_config_fails_closed_when_incomplete_and_inherits_zap_certs() {
+        let mut missing = HashMap::new();
+        missing.insert("HANZO_HA_PEER_REQUIRE_TLS".into(), "true".into());
+        let bad = HaConfig::from_sources(&Value::Null, &missing);
+        assert!(
+            bad.config_error
+                .as_deref()
+                .is_some_and(|e| e.contains("quasar peer Pure-PQ mTLS")),
+            "expected peer mTLS config error, got: {:?}",
+            bad.config_error
+        );
+        let (ok, report) = HaConfig::preflight(&Value::Null, &missing).await;
+        assert!(!ok);
+        assert_eq!(report["quasar_peer_tls_mtls"], true);
+
+        // When HANZO_HA_PEER_REQUIRE_TLS=1 and HANZO_HA_QUASAR_ZAP_TLS_* are set,
+        // peer TLS cleanly reuses the cluster's Pure-PQ ML-DSA certificates.
+        let mut inherited = HashMap::new();
+        inherited.insert("HANZO_HA_PEER_REQUIRE_TLS".into(), "1".into());
+        inherited.insert("HANZO_HA_QUASAR_ZAP_TLS_CERT".into(), "/etc/ha/peer.crt".into());
+        inherited.insert("HANZO_HA_QUASAR_ZAP_TLS_KEY".into(), "/etc/ha/peer.key".into());
+        inherited.insert("HANZO_HA_QUASAR_ZAP_TLS_CA".into(), "/etc/ha/ca.crt".into());
+        inherited.insert(
+            "HANZO_HA_PEER_TLS_SERVER_NAME".into(),
+            "quasar.hanzo.internal".into(),
+        );
+        let good = HaConfig::from_sources(&Value::Null, &inherited);
+        assert!(good.config_error.is_none(), "{:?}", good.config_error);
+        assert!(good.peer_tls.is_enabled());
+        assert_eq!(good.peer_tls.tls.cert_path, Some(PathBuf::from("/etc/ha/peer.crt")));
+        assert_eq!(good.peer_tls.tls.key_path, Some(PathBuf::from("/etc/ha/peer.key")));
+        assert_eq!(good.peer_tls.tls.ca_path, Some(PathBuf::from("/etc/ha/ca.crt")));
+        assert_eq!(
+            good.peer_tls.server_name.as_deref(),
+            Some("quasar.hanzo.internal")
+        );
+        let (ok, report) = HaConfig::preflight(&Value::Null, &inherited).await;
+        assert!(ok, "{report:#}");
+        assert_eq!(report["quasar_peer_tls_mtls"], true);
     }
 }

@@ -170,6 +170,7 @@ async fn pure_pq_zap_kv_and_watch_roundtrip() {
         rpc_timeout: Duration::from_secs(2),
         sync_writes: false,
         bft: None,
+        peer_tls: None,
     };
     let qb = QuasarBackend::open(qcfg).await.unwrap();
     qb.start().await.unwrap();
@@ -522,6 +523,7 @@ async fn live_go_interop_quasar_zap_kv_server() {
         rpc_timeout: Duration::from_secs(2),
         sync_writes: false,
         bft: None,
+        peer_tls: None,
     };
     let qb = QuasarBackend::open(qcfg).await.unwrap();
     qb.start().await.unwrap();

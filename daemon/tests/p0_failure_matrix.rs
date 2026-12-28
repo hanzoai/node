@@ -98,6 +98,7 @@ fn make_five_node_bft_cluster(
                 local_secret_key: kps[i].secret_key,
                 validators: validators.clone(),
             }),
+            peer_tls: None,
         })
         .collect();
 

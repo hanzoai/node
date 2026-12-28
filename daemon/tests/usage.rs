@@ -3,10 +3,10 @@
 use std::time::Duration;
 use tokio::process::Command;
 
-async fn run(arg: &str) -> (Option<i32>, String, String) {
+async fn run_args(args: &[&str]) -> (Option<i32>, String, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hanzod"));
-    cmd.arg(arg)
+    cmd.args(args)
         .env_remove("HANZOD_MODE")
         .env("HANZO_HA_ENABLED", "0")
         .env("HANZO_DATA_DIR", dir.path())
@@ -16,7 +16,7 @@ async fn run(arg: &str) -> (Option<i32>, String, String) {
         .expect("command started the resident daemon")
         .expect("run hanzod");
     let left = std::fs::read_dir(dir.path()).expect("read dir").count();
-    assert_eq!(left, 0, "`hanzod {arg}` wrote to its data directory");
+    assert_eq!(left, 0, "`hanzod {:?}` wrote to its data directory", args);
     (
         out.status.code(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -26,8 +26,8 @@ async fn run(arg: &str) -> (Option<i32>, String, String) {
 
 #[tokio::test]
 async fn unknown_command_is_refused() {
-    for arg in ["devices", "--no-such-flag"] {
-        let (code, _, err) = run(arg).await;
+    for arg in ["devices", "--no-such-flag", "-x"] {
+        let (code, _, err) = run_args(&[arg]).await;
         assert_eq!(code, Some(2), "{arg}: {err}");
         assert!(err.contains(arg) && err.contains("usage: hanzod"), "{err}");
     }
@@ -36,8 +36,33 @@ async fn unknown_command_is_refused() {
 #[tokio::test]
 async fn help_prints_usage() {
     for arg in ["--help", "-h", "help"] {
-        let (code, out, _) = run(arg).await;
+        let (code, out, _) = run_args(&[arg]).await;
         assert_eq!(code, Some(0));
         assert!(out.starts_with("usage: hanzod"), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn version_prints_version_and_exits_cleanly() {
+    for arg in ["--version", "-V", "version"] {
+        let (code, out, _) = run_args(&[arg]).await;
+        assert_eq!(code, Some(0), "{arg}");
+        assert!(out.contains("hanzod") && out.contains("chain=embedded"), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn resident_subcommand_help_and_unknown_flags_never_start_daemon() {
+    for sub in ["ha-serve", "worker", "status", "ha-preflight"] {
+        for flag in ["--help", "-h"] {
+            let (code, out, err) = run_args(&[sub, flag]).await;
+            assert_eq!(code, Some(0), "hanzod {sub} {flag}: stderr={err}");
+            assert!(out.starts_with(&format!("usage: hanzod {sub}")), "{out}");
+        }
+    }
+    for sub in ["ha-serve", "worker", "status"] {
+        let (code, _, err) = run_args(&[sub, "--unknown-flag"]).await;
+        assert_eq!(code, Some(2), "hanzod {sub} --unknown-flag: {err}");
+        assert!(err.contains("--unknown-flag") && err.contains("usage: hanzod"), "{err}");
     }
 }

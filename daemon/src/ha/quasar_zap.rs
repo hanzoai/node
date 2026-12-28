@@ -1085,7 +1085,7 @@ pub fn build_pure_pq_client_connector(
     Ok(tokio_rustls::TlsConnector::from(Arc::new(client_cfg)))
 }
 
-fn verify_negotiated_server_tls(
+pub(crate) fn verify_negotiated_server_tls(
     conn: &rustls::ServerConnection,
     cfg: &QuasarZapTlsConfig,
 ) -> Result<(), String> {
@@ -1101,6 +1101,22 @@ fn verify_negotiated_server_tls(
     }
     if cfg.require_client_cert && conn.peer_certificates().is_none_or(|c| c.is_empty()) {
         return Err("quasar-zap TLS: missing verified client certificate".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_negotiated_client_tls(conn: &rustls::ClientConnection) -> Result<(), String> {
+    if conn.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
+        return Err("quasar-zap client TLS: peer did not negotiate TLS 1.3".into());
+    }
+    let kx = conn
+        .negotiated_key_exchange_group()
+        .map(|g| g.name())
+        .ok_or_else(|| "quasar-zap client TLS: missing negotiated key exchange group".to_string())?;
+    if kx != NamedGroup::MLKEM1024 {
+        return Err(format!(
+            "quasar-zap client TLS: forbidden key exchange group {kx:?}"
+        ));
     }
     Ok(())
 }
@@ -4747,6 +4763,7 @@ pub(crate) mod tests {
             rpc_timeout: Duration::from_secs(2),
             sync_writes: false,
             bft: None,
+            peer_tls: None,
         };
         let qb = QuasarBackend::open(qcfg).await.unwrap();
         let backend: Arc<dyn StorageBackend> = Arc::new(qb);
@@ -5388,6 +5405,7 @@ pub(crate) mod tests {
                 rpc_timeout: Duration::from_secs(2),
                 sync_writes: false,
                 bft: None,
+                peer_tls: None,
             };
             let qb = QuasarBackend::open(qcfg).await.unwrap();
             let backend: Arc<dyn StorageBackend> = Arc::new(qb);
