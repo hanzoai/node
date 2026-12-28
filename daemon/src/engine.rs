@@ -60,6 +60,8 @@ use tokio::net::TcpStream;
 use tokio::process::Child;
 use tokio::sync::Mutex;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod holders;
 mod recovery;
 mod swap;
 pub use swap::Target;
@@ -1898,6 +1900,18 @@ impl Engine {
 
     /// Supervise resident `hanzo-engine`: every ten seconds, [`Self::supervise`].
     pub fn spawn_autostart_supervisor(self: &Arc<Self>) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let engine = Arc::clone(self);
+            tokio::spawn(async move {
+                let ledger = crate::memory_admission::default_ledger_path();
+                if let Err(e) = Arc::clone(&engine).watch_holders(ledger).await {
+                    engine
+                        .logs
+                        .push("WARN", format!("admission holders are not watched: {e}"));
+                }
+            });
+        }
         let engine = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -5306,6 +5320,8 @@ http.server.HTTPServer((host, port), H).serve_forever()
     }
 
     mod swapping;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod holding;
 
     #[cfg(unix)]
     fn gone(pid: u32) -> bool {

@@ -498,7 +498,8 @@ An engine hanzod did not start, on the engine port, is refused (409 `foreign`). 
 whether a model fits: it reads the checkpoint's headers and reserves on the shared ledger, and hanzod keeps no
 estimate of its own. What hanzod adds is the node capacity policy's memory, written to the ledger as
 `ceiling_bytes`, which every engine on the node holds to. `admit_secs` starts a refused engine
-(`ERR_UNIFIED_MEMORY_ADMISSION_DENIED`) again until it fits; nothing running is stopped to make room. Reads of the engine (`GET` through `/v1/ai`, `/v1/learning/identity`) never start one.
+(`ERR_UNIFIED_MEMORY_ADMISSION_DENIED`) again until it fits; nothing running is stopped to make room. When another program's large model lets go (its lease leaves the file, or it
+exits), a resident model hanzod wants is started at once (`engine/holders.rs`). Reads of the engine (`GET` through `/v1/ai`, `/v1/learning/identity`) never start one.
 
 `GET /v1/inventory`, `/v1/cloud/state` and `/v1/learning/identity` are answered by hanzod itself (`/v1/node/inventory`,
 `/v1/ha/public-state`, the engine's own); none waits on a local cloud host or its pin (`daemon::read_door`).
