@@ -49,6 +49,7 @@ mod mesh_cloud;
 mod mine;
 pub mod network_worker;
 mod o11y;
+mod org;
 mod paths;
 mod pins;
 mod plugin;
@@ -341,7 +342,8 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 #[cfg(unix)]
                 {
                     let fabric = mesh_fabric.clone();
-                    door::open(move || fabric.device_id()).await;
+                    engine.org.join(&sync::resolve_cloud_api());
+                    door::open(move || fabric.device_id(), engine.clone()).await;
                 }
                 #[cfg(unix)]
                 let local_zap_sock_path = {

@@ -66,6 +66,7 @@ mod mesh_cloud;
 mod mine;
 mod network_worker;
 mod o11y;
+mod org;
 mod paths;
 mod pins;
 mod plugin;
@@ -662,7 +663,8 @@ async fn run() -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let fabric = mesh_fabric.clone();
-        door::open(move || fabric.device_id()).await;
+        engine.org.join(&sync::resolve_cloud_api());
+        door::open(move || fabric.device_id(), engine.clone()).await;
     }
     #[cfg(unix)]
     let local_zap_sock_path = {

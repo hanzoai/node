@@ -436,6 +436,8 @@ pub struct Engine {
     metrics: LocalMetrics,
     cached_engine_version: StdMutex<Option<String>>,
     pulls: Arc<local_models::PullManager>,
+    /// The organisation's loaded model, for when none is loaded here.
+    pub(crate) org: crate::org::Org,
     /// True while explicitly unloaded for maintenance/upgrade so the autostart supervisor
     /// keeps `:36900` offline without requiring operators to stop `hanzod` (Quasar/SQL/IAM/S3).
     maintenance_paused: AtomicBool,
@@ -519,6 +521,7 @@ impl Engine {
             metrics: LocalMetrics::default(),
             cached_engine_version: StdMutex::new(None),
             pulls,
+            org: crate::org::Org::default(),
             maintenance_paused: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             lifecycle: Mutex::new(()),
@@ -1988,6 +1991,13 @@ impl Engine {
                 if let Some(rt) = picked {
                     return external(rt.port, rt.id.clone());
                 }
+            }
+        }
+
+        // Nothing loaded here: a computer of the organisation that has it answers.
+        if default_rt == "hanzo-engine" && self.port().is_none() {
+            if let Some(port) = self.org.port(model_hint.unwrap_or("zen7")).await {
+                return external(port, "org".into());
             }
         }
 

@@ -93,7 +93,7 @@ fn env_bool(name: &str) -> Option<bool> {
     })
 }
 
-fn resolve_cloud_api() -> String {
+pub(crate) fn resolve_cloud_api() -> String {
     if let Ok(env_url) = std::env::var("HANZO_API_URL") {
         if !env_url.trim().is_empty() {
             return env_url.trim().trim_end_matches('/').to_string();
@@ -140,7 +140,7 @@ pub(crate) fn resolve_bearer_token() -> Option<String> {
 /// bearer, and the beat is skipped rather than sent with another credential. So a
 /// host holding a fleet credential is always the fleet's `node` and never relinks
 /// as a person's `desktop`. Without the command it is [`resolve_bearer_token`].
-fn device_bearer() -> Option<String> {
+pub(crate) fn device_bearer() -> Option<String> {
     bearer(
         me::token_command().as_deref(),
         me::command_token,

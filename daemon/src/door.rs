@@ -17,7 +17,12 @@
 //! dialled. It dials again to wait for the next.
 //!
 //! The network decides who reaches this; the daemon does not decide again.
+//!
+//! The port also lends this computer's loaded model to another of the
+//! organisation that has none: `GET /v1/models` and `POST /v1/chat/completions`
+//! go to the engine while one is up, and nowhere else.
 
+use crate::engine::Engine;
 use std::collections::VecDeque;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -34,6 +39,8 @@ pub const PORT: u16 = 3695;
 const WAITING: usize = 4;
 /// How long a caller waits for the seat to dial back in.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// The largest request lent to the engine: a screen and what is said about it.
+const BODY: usize = 32 << 20;
 /// How long a connection has to say what it is.
 const HEAD: Duration = Duration::from_secs(5);
 
@@ -53,8 +60,8 @@ fn socket() -> PathBuf {
 type Own = Box<dyn Fn() -> String + Send + Sync>;
 
 /// Opens both sides. A side that cannot open is said and left closed.
-pub async fn open(own: impl Fn() -> String + Send + Sync + 'static) {
-    let door = Arc::new(Door::new(Box::new(own)));
+pub async fn open(own: impl Fn() -> String + Send + Sync + 'static, engine: Arc<Engine>) {
+    let door = Arc::new(Door::new(Box::new(own), engine));
     match bind(&socket()).await {
         Ok(seats) => {
             tokio::spawn(door.clone().seats(seats));
@@ -118,6 +125,12 @@ impl Head {
             .map(|(_, v)| v.trim())
     }
 
+    fn wants(&self, method: &str, path: &str) -> bool {
+        let line = self.text.lines().next().unwrap_or_default();
+        let mut parts = line.split(' ');
+        parts.next() == Some(method) && parts.next() == Some(path)
+    }
+
     /// An upgrade to the seat's frames on `path`, and nothing else.
     fn asks(&self, path: &str) -> bool {
         let line = self.text.lines().next().unwrap_or_default();
@@ -144,14 +157,16 @@ async fn refuse(
 
 struct Door {
     own: Own,
+    engine: Arc<Engine>,
     seats: Mutex<VecDeque<UnixStream>>,
     came: Notify,
 }
 
 impl Door {
-    fn new(own: Own) -> Door {
+    fn new(own: Own, engine: Arc<Engine>) -> Door {
         Door {
             own,
+            engine,
             seats: Mutex::new(VecDeque::new()),
             came: Notify::new(),
         }
@@ -179,6 +194,52 @@ impl Door {
         }
     }
 
+    /// Passes one model request to the engine and its answer back.
+    async fn lend(&self, mut caller: TcpStream, head: Head) -> io::Result<()> {
+        let Some(port) = self.engine.port() else {
+            return refuse(
+                &mut caller,
+                "503 Service Unavailable",
+                "no model is loaded here",
+            )
+            .await;
+        };
+        let length = head
+            .header("content-length")
+            .map_or(Ok(0), str::parse::<usize>)
+            .ok()
+            .filter(|n| *n <= BODY);
+        let Some(length) = length else {
+            return refuse(&mut caller, "413 Content Too Large", "too large a request").await;
+        };
+        let line: Vec<&str> = head
+            .text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split(' ')
+            .collect();
+        let asked = format!("{} {}", line[0], line[1]);
+        let mut body = head.rest;
+        let have = body.len().min(length);
+        body.resize(length, 0);
+        caller.read_exact(&mut body[have..]).await?;
+        if length > 0 {
+            body = self.engine.normalize_body_for_active(body);
+            self.engine.touch();
+        }
+        let mut engine = TcpStream::connect(("127.0.0.1", port)).await?;
+        engine.set_nodelay(true)?;
+        let request = format!(
+            "{asked} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        engine.write_all(request.as_bytes()).await?;
+        engine.write_all(&body).await?;
+        tokio::io::copy(&mut engine, &mut caller).await?;
+        caller.shutdown().await
+    }
+
     /// Keeps a seat until a caller comes for it.
     async fn wait(&self, mut seat: UnixStream) -> io::Result<()> {
         let head = tokio::time::timeout(HEAD, Head::read(&mut seat)).await??;
@@ -198,6 +259,9 @@ impl Door {
     async fn join(&self, mut caller: TcpStream) -> io::Result<()> {
         caller.set_nodelay(true)?;
         let head = tokio::time::timeout(HEAD, Head::read(&mut caller)).await??;
+        if head.wants("GET", "/v1/models") || head.wants("POST", "/v1/chat/completions") {
+            return self.lend(caller, head).await;
+        }
         if !head.asks("/v1/computer/dial") {
             return refuse(&mut caller, "404 Not Found", "only a dial is answered here").await;
         }
@@ -271,7 +335,9 @@ mod tests {
     }
 
     async fn open(dir: &Path) -> (PathBuf, std::net::SocketAddr) {
-        let door = Arc::new(Door::new(Box::new(|| "dev_a".to_string())));
+        let pins = Arc::new(crate::pins::Pins::of("{}", "{}"));
+        let engine = Arc::new(Engine::new(pins));
+        let door = Arc::new(Door::new(Box::new(|| "dev_a".to_string()), engine));
         let path = dir.join("door.sock");
         let seats = bind(&path).await.unwrap();
         let callers = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -286,6 +352,20 @@ mod tests {
         seat.write_all(SEAT).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         seat
+    }
+
+    #[tokio::test]
+    async fn a_model_request_with_nothing_loaded_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, at) = open(dir.path()).await;
+        for request in [
+            "GET /v1/models HTTP/1.1\r\n\r\n",
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            let mut caller = TcpStream::connect(at).await.unwrap();
+            caller.write_all(request.as_bytes()).await.unwrap();
+            assert!(head(&mut caller).await.starts_with("HTTP/1.1 503"));
+        }
     }
 
     #[tokio::test]
