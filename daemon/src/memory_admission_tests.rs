@@ -327,3 +327,187 @@ fn unmanaged_large_model_filter_excludes_managed_pid_and_small_sidecars() {
     assert_eq!(unmanaged[0].lease_id, "peer-large");
     assert_eq!(filter_unmanaged_large_models(&leases, None).len(), 2);
 }
+
+#[test]
+fn dgx_zen7_mini_admitted_alongside_resident_system_vm_lease() {
+    // Reproduces dgx (121.69 GiB GB10) with 57 GiB MemAvailable and a resident
+    // 48.25 GiB `job:system-vm:dgx-k3s` lease supervised by hanzod (pid 764892)
+    // with child `hanzo-vm` (pid 765137). Only unmaterialized VM bytes are
+    // subtracted from MemAvailable so Zen7-Mini-35B-A3B-PTQ1_0 (19.64 GiB total
+    // incl. 8 GiB OS floor) is admitted rather than falsely collapsing to ~9.8 GiB.
+    let vm_total = 48 * GIB + (GIB / 4);
+    let leases = vec![MemoryLeaseRecord {
+        lease_id: "job-system-vm:dgx-k3s-764892".into(),
+        pid: 764892,
+        process_start_ticks: None,
+        model_id: "job:system-vm:dgx-k3s".into(),
+        weights_bytes: 0,
+        kv_bytes: 0,
+        overhead_bytes: vm_total,
+        total_bytes: vm_total,
+        updated_at_unix: 0,
+    }];
+    let phys = PhysicalMemory {
+        total_bytes: 121 * GIB + (706 * MIB),
+        available_bytes: 57 * GIB,
+        swap_used_bytes: 0,
+    };
+    let policy = AdmissionPolicy {
+        infra_reserve_bytes: 8 * GIB,
+        host_budget_bytes: 103 * GIB,
+        max_concurrent_large_models: 1,
+    };
+    let rss_map = |pid: u32| match pid {
+        764892 => 900 * MIB,
+        765137 => 46 * GIB + 512 * MIB,
+        _ => 0,
+    };
+    let weights = 9 * GIB + 655 * MIB; // ~9.64 GiB PTQ1_0 core
+    let requested = weights + DEFAULT_RUNTIME_OVERHEAD_BYTES; // ~11.64 GiB (+ 8 GiB = 19.64 GiB)
+    check_admission_math_with(
+        "Zen7-Mini-35B-A3B-PTQ1_0",
+        weights,
+        requested,
+        phys,
+        policy,
+        &leases,
+        rss_map,
+        |p| if p == 764892 { vec![765137] } else { vec![] },
+        0,
+    )
+    .expect("Zen7-Mini must be admitted when dgx-k3s RAM is already resident in MemAvailable");
+}
+
+#[test]
+fn dgx_zen7_mini_denied_when_system_vm_swapped_out_leaves_insufficient_physical_ram() {
+    // Reproduces the 2026-12-27T23:07Z dgx receipt: 34.51 GiB MemAvailable,
+    // 17.24 GiB swap used, hanzo-vm only 25.81 GiB resident in RAM (rest swapped).
+    // Swap must NEVER be credited as materialized physical RAM, so unmaterialized
+    // remains ~21.54 GiB and effective_avail ~12.97 GiB < 19.64 GiB -> safely denied.
+    let vm_total = 51_808_043_008; // 48.25 GiB
+    let leases = vec![MemoryLeaseRecord {
+        lease_id: "job-system-vm:dgx-k3s-764892".into(),
+        pid: 764892,
+        process_start_ticks: None,
+        model_id: "job:system-vm:dgx-k3s".into(),
+        weights_bytes: 0,
+        kv_bytes: 0,
+        overhead_bytes: vm_total,
+        total_bytes: vm_total,
+        updated_at_unix: 0,
+    }];
+    let phys = PhysicalMemory {
+        total_bytes: 130_660_753_408,
+        available_bytes: 37_058_777_088, // 34.51 GiB
+        swap_used_bytes: 18_514_534_400, // 17.24 GiB
+    };
+    let policy = AdmissionPolicy {
+        infra_reserve_bytes: 8 * GIB,
+        host_budget_bytes: 111_061_640_396,
+        max_concurrent_large_models: 1,
+    };
+    let rss_map = |pid: u32| match pid {
+        764892 => 900 * MIB,
+        765137 => 25 * GIB + 840 * MIB, // swapped guest pages excluded from VmRSS
+        _ => 0,
+    };
+    let weights = 9 * GIB + 655 * MIB;
+    let requested = weights + DEFAULT_RUNTIME_OVERHEAD_BYTES;
+    let err = check_admission_math_with(
+        "Zen7-Mini-35B-A3B-PTQ1_0",
+        weights,
+        requested,
+        phys,
+        policy,
+        &leases,
+        rss_map,
+        |p| if p == 764892 { vec![765137] } else { vec![] },
+        0,
+    )
+    .expect_err("swapped-out VM pages must not be credited as free physical RAM")
+    .to_string();
+    assert!(err.contains("ERR_UNIFIED_MEMORY_ADMISSION_DENIED"), "{err}");
+    assert!(err.contains("MemAvailable 34.51 GiB"), "{err}");
+    assert!(err.contains("unmaterialized leases"), "{err}");
+}
+
+#[test]
+fn multiple_system_vm_leases_on_same_supervisor_never_double_credit_vm_rss() {
+    // Two system-VM leases supervised by the same hanzod PID (4000):
+    // VM A (48 GiB) is resident (46 GiB RSS), VM B (16 GiB) is still booting (0 RSS).
+    // Grouping by supervisor PID + deduplicating credited PIDs ensures VM A's 46 GiB
+    // RSS is credited ONCE (leaving 17 GiB unmaterialized), NOT twice (which would
+    // falsely erase VM B's 16 GiB startup reservation).
+    let leases = vec![
+        MemoryLeaseRecord {
+            lease_id: "job-system-vm:k3s-4000".into(),
+            pid: 4000,
+            process_start_ticks: None,
+            model_id: "job:system-vm:k3s".into(),
+            weights_bytes: 0,
+            kv_bytes: 0,
+            overhead_bytes: 48 * GIB,
+            total_bytes: 48 * GIB,
+            updated_at_unix: 1,
+        },
+        MemoryLeaseRecord {
+            lease_id: "job-system-vm:aux-4000".into(),
+            pid: 4000,
+            process_start_ticks: None,
+            model_id: "job:system-vm:aux".into(),
+            weights_bytes: 0,
+            kv_bytes: 0,
+            overhead_bytes: 16 * GIB,
+            total_bytes: 16 * GIB,
+            updated_at_unix: 1,
+        },
+    ];
+    let mut rss_queries = std::collections::BTreeMap::<u32, usize>::new();
+    let out = outstanding_bytes_with(
+        &leases,
+        |pid| {
+            *rss_queries.entry(pid).or_default() += 1;
+            match pid {
+                4000 => GIB,
+                4001 => 46 * GIB,
+                4002 => 0,
+                _ => 0,
+            }
+        },
+        |_| vec![4001, 4002],
+    );
+    assert_eq!(out, 17 * GIB, "must reserve 64 - (1 + 46) = 17 GiB, never double-credit");
+    assert_eq!(rss_queries.get(&4000), Some(&1));
+    assert_eq!(rss_queries.get(&4001), Some(&1));
+    assert_eq!(rss_queries.get(&4002), Some(&1));
+}
+
+#[test]
+fn check_admission_math_respects_gtt_pinned_memory_cap() {
+    let phys = PhysicalMemory {
+        total_bytes: 122 * GIB,
+        available_bytes: 60 * GIB,
+        swap_used_bytes: 0,
+    };
+    let policy = AdmissionPolicy {
+        infra_reserve_bytes: 8 * GIB,
+        host_budget_bytes: 103 * GIB,
+        max_concurrent_large_models: 1,
+    };
+    // 105 GiB pinned in AMD GTT leaves only 17 GiB of physical total, even though
+    // MemAvailable reports 60 GiB -> 19 GiB request (11 + 8) must be denied.
+    let err = check_admission_math_with(
+        "zen7-mini",
+        9 * GIB,
+        11 * GIB,
+        phys,
+        policy,
+        &[],
+        |_| 0,
+        |_| vec![],
+        105 * GIB,
+    )
+    .expect_err("pinned GTT cap must be enforced by check_spawn_admission")
+    .to_string();
+    assert!(err.contains("ERR_UNIFIED_MEMORY_ADMISSION_DENIED"), "{err}");
+}
