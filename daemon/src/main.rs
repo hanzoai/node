@@ -122,6 +122,26 @@ fn config() -> serde_json::Value {
         .unwrap_or_default()
 }
 
+const USAGE: &str = "\
+usage: hanzod [command]
+
+With no command, runs the daemon.
+
+  status        what the running daemon reports of itself
+  version       this binary's version
+  queue         submit, list, read and cancel queue jobs
+  worker        serve queue jobs only
+  admit         exit 1 when a caller must wait
+  chain         run the chain with validator flags
+  ha-serve      run the state store only
+  ha-preflight  check the state store settings a restart would load
+  posture       report this host's hardening
+  harden        harden this host
+  tap-up        create the network device the cluster VM uses
+  si-at-home    contribute this machine
+  install       install the service
+  uninstall     remove the service";
+
 fn main() -> ExitCode {
     // Install aws-lc-rs as the process-level rustls CryptoProvider before any
     // Tokio task or HTTP/WebTransport client initializes TLS; daemon enables
@@ -304,7 +324,17 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(1);
         }
-        _ => {}
+        Some("--help") | Some("-h") | Some("help") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        // A second daemon would take the ports of the one this host runs, so only
+        // a bare `hanzod` starts it.
+        Some(other) => {
+            eprintln!("hanzod: no command {other:?}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+        None => {}
     }
 
     proc::detach_standalone_console();
