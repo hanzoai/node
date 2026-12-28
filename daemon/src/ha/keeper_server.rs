@@ -426,7 +426,7 @@ impl KeeperTlsConfig {
             ));
         }
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(super::quasar_zap::mlkem1024_provider());
         let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
             Arc::clone(&provider),
@@ -3157,9 +3157,42 @@ mod tests {
             );
         }
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::ha::quasar_zap::mlkem1024_provider());
         let mut client_roots = rustls::RootCertStore::empty();
         client_roots.add(ca_cert.der().clone()).unwrap();
+
+        // 1b. Classical TLS client (ring::default_provider without MLKEM1024) MUST be rejected fail-closed.
+        {
+            let classical_provider = Arc::new(rustls::crypto::ring::default_provider());
+            let classical_key = PrivateKeyDer::try_from(cli_key.serialize_der()).unwrap();
+            let classical_cfg = rustls::ClientConfig::builder_with_provider(classical_provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(client_roots.clone())
+                .with_client_auth_cert(vec![cli_cert.der().clone()], classical_key)
+                .unwrap();
+            let connector = TlsConnector::from(Arc::new(classical_cfg));
+            let tcp = TcpStream::connect(server.listen_addr).await.unwrap();
+            let res = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await;
+            let rejected = match res {
+                Err(_) => true,
+                Ok(mut tls) => {
+                    let _ = tls.write_all(b"ruok").await;
+                    let _ = tls.flush().await;
+                    let mut buf = Vec::new();
+                    match tls.read_to_end(&mut buf).await {
+                        Err(_) => true,
+                        Ok(_) => buf.is_empty(),
+                    }
+                }
+            };
+            assert!(
+                rejected,
+                "classical TLS client without MLKEM1024 must be rejected by KeeperServer"
+            );
+        }
 
         // 2. TLS 1.3 client with NO client certificate MUST be rejected.
         {
@@ -3240,6 +3273,11 @@ mod tests {
                 .connect(ServerName::try_from("localhost").unwrap(), tcp)
                 .await
                 .unwrap();
+            assert_eq!(
+                tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()),
+                Some(rustls::NamedGroup::MLKEM1024),
+                "KeeperServer must negotiate Pure-PQ MLKEM1024 key exchange"
+            );
             tls.write_all(b"ruok").await.unwrap();
             tls.flush().await.unwrap();
             let mut out = String::new();

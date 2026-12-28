@@ -113,15 +113,45 @@ pub struct Position {
     pub reseeded: bool,
 }
 
+/// Source metadata read from `backup_label.old` on a Postgres volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupLabel {
+    /// Volume restored via `pg_basebackup` / streaming base backup with explicit `START TIMELINE`.
+    BaseBackup { timeline: u64 },
+    /// Volume resynchronized via `pg_rewind`: records the divergence ancestor timeline
+    /// from `START WAL LOCATION (file <8-hex-tli>...)` and optional `START TIME` UNIX seconds.
+    Rewind {
+        branch_timeline: u64,
+        started_at_unix: Option<u64>,
+    },
+}
+
+fn unix_now_secs() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 /// The engine-specific primitives. Each verifies its own effect before returning.
 pub trait Backend: Send + Sync {
     fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>>;
     /// Whether a primary that a newer writer supersedes keeps a tail it cannot
     /// shed by following, so it must be re-seeded before it may write again.
     fn reseed_on_demotion(&self) -> bool;
-    /// The timeline the base backup this engine's volume was restored from was taken on;
-    /// `None` when the volume was not restored from one.
-    fn restored_from(&self) -> BoxFut<'_, Result<Option<u64>, HookError>>;
+    /// Source backup/rewind metadata read from the volume label (`backup_label.old`),
+    /// or `None` when the volume has none.
+    fn restored_from(&self) -> BoxFut<'_, Result<Option<BackupLabel>, HookError>>;
+    /// Combined single-round-trip position + backup-label query used when `reseed_above` is set.
+    fn role_position_and_backup(
+        &self,
+    ) -> BoxFut<'_, Result<(Role, u64, Option<u64>, Result<Option<BackupLabel>, HookError>), HookError>> {
+        Box::pin(async move {
+            let (role, position, timeline) = self.role_position().await?;
+            let backup = self.restored_from().await;
+            Ok((role, position, timeline, backup))
+        })
+    }
     /// Refuse every write and drop writers. Returns once a write is refused.
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>>;
     /// Become a writable primary. Returns once the engine is a primary that accepts writes.
@@ -202,15 +232,23 @@ impl<B: Backend> Hook<B> {
 
     pub async fn position(&self) -> Result<Position, HookError> {
         let rec = self.fence.read().map_err(|e| HookError::Engine(format!("fence unreadable: {e}")))?;
-        let (role, position, timeline) = self.backend.role_position().await?;
-        self.observe(timeline);
+        let (role, position, timeline, reseeded) = if rec.reseed_above.is_some() {
+            let (role, position, timeline, backup) = self.backend.role_position_and_backup().await?;
+            self.observe(timeline);
+            let reseeded = evaluate_reseeded(&rec, role, timeline, backup);
+            (role, position, timeline, reseeded)
+        } else {
+            let (role, position, timeline) = self.backend.role_position().await?;
+            self.observe(timeline);
+            (role, position, timeline, true)
+        };
         Ok(Position {
             role,
             position,
             timeline,
             fenced_epoch: rec.epoch,
             ready: self.ready.load(Ordering::SeqCst),
-            reseeded: self.reseeded(&rec, role, timeline).await,
+            reseeded,
         })
     }
 
@@ -230,8 +268,18 @@ impl<B: Backend> Hook<B> {
         }
         // Persist first: if the engine step fails the fence still stands.
         let reseed_above = self.superseded(&rec, call).await;
+        let fenced_at_unix = match reseed_above {
+            None => None,
+            Some(_) if rec.reseed_above.is_some() && rec.reseed_above == reseed_above => rec.fenced_at_unix,
+            Some(_) => unix_now_secs(),
+        };
         self.fence
-            .persist(FenceRecord { epoch: call.epoch, holder: call.holder.clone(), reseed_above })
+            .persist(FenceRecord {
+                epoch: call.epoch,
+                holder: call.holder.clone(),
+                reseed_above,
+                fenced_at_unix,
+            })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
         *self.until.lock().unwrap() = None;
         self.backend.fence_writes().await?;
@@ -268,26 +316,6 @@ impl<B: Backend> Hook<B> {
         }
     }
 
-    /// An unmarked engine has nothing to shed. A marked one is re-seeded once it is a
-    /// standby on a timeline later than the mark whose volume was restored from a base
-    /// backup taken on a later timeline too. An engine that cannot say is not.
-    async fn reseeded(&self, rec: &FenceRecord, role: Role, timeline: Option<u64>) -> bool {
-        let Some(mark) = rec.reseed_above.map(threshold) else { return true };
-        if role != Role::Replica || !timeline.is_some_and(|t| t > mark) {
-            return false;
-        }
-        match self.backend.restored_from().await {
-            Ok(backup) => backup.is_some_and(|t| t > mark),
-            Err(e) => {
-                crate::proc::rate_limited_eprintln(
-                    "ha.hook.restored_from",
-                    &format!("hanzod ha hook: cannot tell whether the volume was re-seeded: {}", e.message()),
-                );
-                false
-            }
-        }
-    }
-
     pub async fn promote(&self, call: &Call) -> Result<Position, HookError> {
         let _g = self.gate.lock().await;
         self.ready.store(false, Ordering::SeqCst);
@@ -312,15 +340,20 @@ impl<B: Backend> Hook<B> {
             return Err(HookError::Stale(format!("this node is {}, not {}", self.node, call.holder)));
         }
         if rec.reseed_above.is_some() {
-            let (role, _, timeline) = self.backend.role_position().await?;
-            if !self.reseeded(&rec, role, timeline).await {
+            let (role, _, timeline, backup) = self.backend.role_position_and_backup().await?;
+            if !evaluate_reseeded(&rec, role, timeline, backup) {
                 return Err(HookError::Unsupported(
                     "this engine was superseded by a newer writer and must be re-seeded from it before it promotes".into(),
                 ));
             }
         }
         self.fence
-            .persist(FenceRecord { epoch: call.epoch, holder: call.holder.clone(), reseed_above: None })
+            .persist(FenceRecord {
+                epoch: call.epoch,
+                holder: call.holder.clone(),
+                reseed_above: None,
+                fenced_at_unix: None,
+            })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
         self.backend.make_writable(call).await?;
         if let Ok((_, _, timeline)) = self.backend.role_position().await {
@@ -345,6 +378,49 @@ fn threshold(mark: u64) -> u64 {
         UNPROVABLE
     } else {
         mark
+    }
+}
+
+/// An unmarked engine has nothing to shed. A marked one is re-seeded once it is a
+/// standby on a timeline later than the mark whose volume was restored from a base
+/// backup taken on a later timeline OR resynchronized via `pg_rewind` (with `START TIME`
+/// at/after the fence, or for legacy fence files without `fenced_at_unix`, with common
+/// divergence ancestor timeline `branch_timeline >= mark`). An engine that cannot say is not.
+fn evaluate_reseeded(
+    rec: &FenceRecord,
+    role: Role,
+    timeline: Option<u64>,
+    backup: Result<Option<BackupLabel>, HookError>,
+) -> bool {
+    let Some(mark) = rec.reseed_above.map(threshold) else {
+        return true;
+    };
+    let Some(cur_tli) = timeline.filter(|&t| t > mark) else {
+        return false;
+    };
+    if role != Role::Replica {
+        return false;
+    }
+    match backup {
+        Ok(Some(BackupLabel::BaseBackup { timeline })) => timeline > mark,
+        Ok(Some(BackupLabel::Rewind { branch_timeline, started_at_unix })) => {
+            if branch_timeline > cur_tli {
+                return false;
+            }
+            match (rec.fenced_at_unix, started_at_unix) {
+                // Allow 1s sub-second truncation margin between SystemTime::now() and pg_rewind START TIME.
+                (Some(fenced_at), Some(started_at)) => started_at + 1 >= fenced_at,
+                (Some(_), None) | (None, _) => branch_timeline >= mark,
+            }
+        }
+        Ok(None) => false,
+        Err(e) => {
+            crate::proc::rate_limited_eprintln(
+                "ha.hook.restored_from",
+                &format!("hanzod ha hook: cannot tell whether the volume was re-seeded: {}", e.message()),
+            );
+            false
+        }
     }
 }
 
@@ -452,7 +528,7 @@ mod tests {
     #[tokio::test]
     async fn a_restarted_hook_fences_the_engine_until_promote_or_keepalive() {
         let d = tempfile::tempdir().unwrap();
-        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 4, holder: "dgx".into(), reseed_above: None }).unwrap();
+        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 4, holder: "dgx".into(), reseed_above: None, fenced_at_unix: None }).unwrap();
         let (addr, st) = kvt::fake(true, 10).await;
         let h = Hook::new("dgx", Fence::new(d.path().join("fence")), KvBackend::new(addr, None, 1));
         h.init().await.unwrap();
@@ -696,7 +772,7 @@ mod tests {
     #[tokio::test]
     async fn a_mark_an_older_hanzod_left_on_no_timeline_is_not_one_any_timeline_exceeds() {
         let (h, f, d) = pg_hook("dgx", true, 9000);
-        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 13, holder: "evo".into(), reseed_above: Some(0) }).unwrap();
+        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 13, holder: "evo".into(), reseed_above: Some(0), fenced_at_unix: None }).unwrap();
         standby(&f, 1, Some(1));
         assert!(!h.position().await.unwrap().reseeded);
     }
@@ -733,6 +809,57 @@ mod tests {
         let (h, f, _d) = pg_hook("dgx", true, 100);
         f.0.lock().unwrap().no_files = true;
         assert!(h.position().await.unwrap().reseeded, "an unmarked engine has nothing to shed and nothing is read");
+    }
+
+    #[tokio::test]
+    async fn pg_rewind_standby_on_later_timeline_is_reseeded_and_stale_rewind_is_refused() {
+        // Real sql-0 / sql-1 case: legacy fence (fenced_at_unix = None) with reseed_above = 6,
+        // pg_rewind divergence at timeline 6 (hex 00000006), standby now streaming on timeline 11.
+        let (h, f, d) = pg_hook("van", true, 9000);
+        Fence::new(d.path().join("fence"))
+            .persist(FenceRecord {
+                epoch: 20,
+                holder: "dgx".into(),
+                reseed_above: Some(6),
+                fenced_at_unix: None,
+            })
+            .unwrap();
+        {
+            let mut p = f.0.lock().unwrap();
+            p.recovery = true;
+            p.timeline = 11;
+            p.backup_raw = Some("rewind:0x00000006:1797899246".into());
+        }
+        let pos = h.position().await.unwrap();
+        assert_eq!((pos.role, pos.timeline, pos.reseeded), (Role::Replica, Some(11), true));
+        let promoted = h.promote(&call(21, "van")).await.unwrap();
+        assert_eq!((promoted.role, promoted.reseeded), (Role::Primary, true));
+        assert_eq!(mark(&d), None);
+
+        // Stale pg_rewind case (e.g. sql-2 carrying an old 2026-12-24 rewind from branch TLI 9 when fenced at TLI 11):
+        let (h, f, d) = pg_hook("dgx", true, 9000);
+        Fence::new(d.path().join("fence"))
+            .persist(FenceRecord {
+                epoch: 25,
+                holder: "evo".into(),
+                reseed_above: Some(11),
+                fenced_at_unix: Some(1_798_500_000),
+            })
+            .unwrap();
+        {
+            let mut p = f.0.lock().unwrap();
+            p.recovery = true;
+            p.timeline = 12;
+            // Old rewind from before the fence timestamp: must remain unreseeded=false.
+            p.backup_raw = Some("rewind:0x00000009:1798073757".into());
+        }
+        assert!(!h.position().await.unwrap().reseeded);
+        assert_eq!(h.promote(&call(26, "dgx")).await.unwrap_err().status(), 501);
+
+        // Re-rewound AFTER fenced_at_unix, even with branch_timeline < mark: reseeded = true.
+        f.0.lock().unwrap().backup_raw = Some("rewind:0x00000009:1798500005".into());
+        assert!(h.position().await.unwrap().reseeded);
+        assert_eq!(h.promote(&call(26, "dgx")).await.unwrap().role, Role::Primary);
     }
 
     #[tokio::test]

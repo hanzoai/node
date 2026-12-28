@@ -519,9 +519,22 @@ impl ZapClient {
     }
 
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
+        self.stopped.store(true, Ordering::SeqCst);
         self.connect_notify.notify_waiters();
         self.reconnect_notify.notify_waiters();
+    }
+
+    async fn sleep_or_stopped(&self, dur: Duration) {
+        let sig = self.reconnect_notify.notified();
+        tokio::pin!(sig);
+        sig.as_mut().enable();
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        tokio::select! {
+            _ = sig => {}
+            _ = tokio::time::sleep(dur) => {}
+        }
     }
 
     /// Allocates a unique monotonic correlation/promise ID across all callers
@@ -606,11 +619,19 @@ impl ZapClient {
 
     async fn run_loop(self: Arc<Self>, mut out_rx: mpsc::Receiver<OutboundFrame>) {
         let mut backoff_ms: u64 = 500;
-        while !self.stopped.load(Ordering::Relaxed) {
-            let Some(mut tok) = (self.token_fn)() else {
+        while !self.stopped.load(Ordering::Acquire) {
+            let tok_fn = Arc::clone(&self.token_fn);
+            let maybe_tok = tokio::task::spawn_blocking(move || (tok_fn)())
+                .await
+                .ok()
+                .flatten();
+            if self.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(mut tok) = maybe_tok else {
                 self.connected.store(false, Ordering::Relaxed);
                 self.connect_notify.notify_waiters();
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                self.sleep_or_stopped(Duration::from_secs(3)).await;
                 continue;
             };
             let api = self.api_base.lock().unwrap().clone();
@@ -672,7 +693,7 @@ impl ZapClient {
                         });
                         self.connected.store(false, Ordering::Relaxed);
                         self.connect_notify.notify_waiters();
-                        sleep_jitter(backoff_ms).await;
+                        self.sleep_or_stopped(backoff_with_jitter(backoff_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(30_000);
                         continue;
                     }
@@ -895,8 +916,8 @@ impl ZapClient {
                     self.connect_notify.notify_waiters();
                 }
             }
-            if !self.stopped.load(Ordering::Relaxed) {
-                sleep_jitter(backoff_ms).await;
+            if !self.stopped.load(Ordering::Acquire) {
+                self.sleep_or_stopped(backoff_with_jitter(backoff_ms)).await;
                 backoff_ms = (backoff_ms * 2).min(30_000);
             }
         }
@@ -946,13 +967,13 @@ async fn post_zap_envelope(url: &str, env: Vec<u8>) -> io::Result<(u32, Vec<u8>)
     .map_err(|e| io::Error::other(format!("zap http join: {e}")))?
 }
 
-async fn sleep_jitter(base_ms: u64) {
+fn backoff_with_jitter(base_ms: u64) -> Duration {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(0);
     let jitter = nanos % (base_ms / 4).max(1);
-    tokio::time::sleep(Duration::from_millis(base_ms + jitter)).await;
+    Duration::from_millis(base_ms + jitter)
 }
 
 #[cfg(test)]

@@ -27,7 +27,6 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 
 fn tls_acceptor(dir: &std::path::Path) -> io::Result<TlsAcceptor> {
-    use rustls::crypto::{aws_lc_rs, CryptoProvider};
     use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     // The client CA is dedicated to K3s bootstrap. Do not inherit the
     // datastore or system trust roots, or accept a shared writable key.
@@ -50,10 +49,7 @@ fn tls_acceptor(dir: &std::path::Path) -> io::Result<TlsAcceptor> {
             .collect::<Result<_, _>>()
             .map_err(io::Error::other)
     };
-    let provider = Arc::new(CryptoProvider {
-        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
-        ..aws_lc_rs::default_provider()
-    });
+    let provider = super::quasar_zap::build_pure_pq_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     for cert in certs("ca.crt")? {
         roots.add(cert).map_err(io::Error::other)?;
@@ -491,5 +487,107 @@ mod tests {
             .unwrap();
         db.stop().await;
         assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn tls_acceptor_enforces_pure_pq_mlkem1024_mldsa_and_rejects_hybrid() {
+        use crate::ha::quasar_zap::{
+            build_pure_pq_client_connector, tests::generate_ephemeral_pure_pq_pki,
+            QuasarZapTlsConfig,
+        };
+        use rustls::crypto::{aws_lc_rs, CryptoProvider};
+        use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsConnector;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tls_dir = dir.path().join("tls");
+        fs::create_dir(&tls_dir).unwrap();
+        fs::set_permissions(&tls_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let pki = generate_ephemeral_pure_pq_pki("bootstrap");
+        for (file, pem) in [
+            ("ca.crt", &pki.ca_cert_pem),
+            ("tls.crt", &pki.server_cert_pem),
+            ("tls.key", &pki.server_key_pem),
+        ] {
+            let p = tls_dir.join(file);
+            fs::write(&p, pem).unwrap();
+            let mode = if file == "tls.key" { 0o600 } else { 0o644 };
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        let acceptor = tls_acceptor(&tls_dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let _ = tls.write_all(b"ok").await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        // Hybrid X25519MLKEM768 client must be rejected fail-closed.
+        let hybrid_provider = Arc::new(CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            ..aws_lc_rs::default_provider()
+        });
+        let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(pki.ca_cert_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(ca_certs);
+        let cli_certs: Vec<_> = CertificateDer::pem_slice_iter(pki.client_cert_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let cli_key = PrivateKeyDer::from_pem_slice(pki.client_key_pem.as_bytes()).unwrap();
+        let hybrid_cfg = rustls::ClientConfig::builder_with_provider(hybrid_provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cli_certs, cli_key)
+            .unwrap();
+        let hybrid_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let hybrid_res = TlsConnector::from(Arc::new(hybrid_cfg))
+            .connect(ServerName::try_from("localhost").unwrap(), hybrid_tcp)
+            .await;
+        let hybrid_rejected = match hybrid_res {
+            Err(_) => true,
+            Ok(mut tls) => {
+                let mut buf = Vec::new();
+                tls.read_to_end(&mut buf).await.is_err() || buf.is_empty()
+            }
+        };
+        assert!(
+            hybrid_rejected,
+            "hybrid X25519MLKEM768 client must be refused by Pure-PQ bootstrap_zap"
+        );
+
+        // Pure-PQ MLKEM1024 + ML-DSA-65 client succeeds.
+        let cli_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.client_cert_pem),
+            key_pem: Some(pki.client_key_pem),
+            ca_pem: Some(pki.ca_cert_pem),
+            ..Default::default()
+        };
+        let pq_conn = build_pure_pq_client_connector(&cli_tls).unwrap();
+        let pq_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls = pq_conn
+            .connect(ServerName::try_from("localhost").unwrap(), pq_tcp)
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        tls.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"ok");
     }
 }

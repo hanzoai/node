@@ -1196,6 +1196,10 @@ impl Elector {
             &live_members
         };
         if let Err(why) = eligible(&self.node_id, &lease.node, lease.epoch, active_members, &records) {
+            crate::proc::rate_limited_eprintln(
+                "ha.promote.ineligible",
+                &format!("hanzod ha {}: not eligible to promote: {why}", self.service.name),
+            );
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
         let epoch = lease.epoch.max(st.high_water) + 1;

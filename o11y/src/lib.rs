@@ -144,10 +144,15 @@ impl CollectorHandle {
 
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
-        for task in self.tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        for mut task in self.tasks {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
         }
-        self.client.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.client.close()).await;
     }
 }
 

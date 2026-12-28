@@ -295,7 +295,7 @@ pub async fn write_frame_async_with_buf<W: AsyncWrite + Unpin>(
         w.write_all(&hdr).await?;
     } else if w.is_write_vectored() {
         write_all_vectored_async(w, &hdr, &f.payload).await?;
-    } else {
+    } else if total <= 64 * 1024 {
         scratch.clear();
         scratch.reserve(total);
         scratch.extend_from_slice(&hdr);
@@ -305,6 +305,10 @@ pub async fn write_frame_async_with_buf<W: AsyncWrite + Unpin>(
             scratch.clear();
             scratch.shrink_to(16 * 1024);
         }
+    } else {
+        // Avoid duplicating multi-megabyte snapshot payloads into a scratch buffer.
+        w.write_all(&hdr).await?;
+        w.write_all(&f.payload).await?;
     }
     Ok(total)
 }

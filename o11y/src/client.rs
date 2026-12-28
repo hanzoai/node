@@ -495,9 +495,14 @@ impl O11yClient {
     }
 
     pub async fn close(&self) {
-        self.inner.spans.close().await;
-        self.inner.logs.close().await;
-        self.inner.metrics.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                self.inner.spans.close(),
+                self.inner.logs.close(),
+                self.inner.metrics.close(),
+            );
+        })
+        .await;
     }
 
     fn default_resource(&self) -> BTreeMap<String, String> {
@@ -591,5 +596,22 @@ mod tests {
         assert_eq!(st.logs_sent, 1);
         assert_eq!(st.metrics_sent, 1);
         assert_eq!(st.send_errors, 0);
+    }
+
+    #[tokio::test]
+    async fn client_close_is_bounded_when_lane_lock_is_held() {
+        let client = O11yClient::new_plaintext_loopback(
+            "test-node",
+            "127.0.0.1:1".into(),
+            "127.0.0.1:1".into(),
+            "127.0.0.1:1".into(),
+        );
+        let _held = client.inner.spans.conn.lock().await;
+        let started = std::time::Instant::now();
+        client.close().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "O11yClient::close must stay bounded when a lane lock is held"
+        );
     }
 }

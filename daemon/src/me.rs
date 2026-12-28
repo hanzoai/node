@@ -347,6 +347,14 @@ struct CachedCmdToken {
 }
 
 static LAST_CMD_TOKEN: std::sync::Mutex<Option<CachedCmdToken>> = std::sync::Mutex::new(None);
+static TOKEN_SHELL_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const TOKEN_SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Signal all in-flight and future token shell invocations (`HANZO_TOKEN_COMMAND` /
+/// `~/.hanzo/link/token`) to stop immediately so daemon shutdown never hangs on `curl`/`sed`.
+pub fn stop_token_commands() {
+    TOKEN_SHELL_STOPPED.store(true, std::sync::atomic::Ordering::Release);
+}
 
 /// Clear any cached token for `cmd` (or all commands when `None`) so the next
 /// on-demand fetch re-executes the token command immediately (e.g. after HTTP 401).
@@ -373,6 +381,9 @@ pub fn command_token(cmd: &str) -> Option<String> {
 fn command_token_inner(cmd: &str, force: bool) -> Option<String> {
     const NEGATIVE_CACHE_SECS: i64 = 15;
     const OPAQUE_CACHE_SECS: i64 = 60;
+    if TOKEN_SHELL_STOPPED.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -408,6 +419,47 @@ fn command_token_inner(cmd: &str, force: bool) -> Option<String> {
 }
 
 fn run_token_shell(cmd_str: &str) -> Option<std::process::Output> {
+    run_token_shell_bounded(cmd_str, TOKEN_SHELL_TIMEOUT, &TOKEN_SHELL_STOPPED)
+}
+
+fn kill_std_child_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Some(pgid) = u32::try_from(child.id()).ok().filter(|&p| p > 0) {
+        let extra = crate::proc::collect_descendant_pids(pgid);
+        let my_pgid = unsafe { libc::getpgrp() };
+        let target = pgid as libc::pid_t;
+        if target > 0 && target != my_pgid {
+            unsafe {
+                let _ = libc::kill(-target, libc::SIGKILL);
+            }
+        }
+        for pid in extra {
+            if pid > 0 {
+                let p = pid as libc::pid_t;
+                unsafe {
+                    let dpgid = libc::getpgid(p);
+                    if dpgid > 0 && dpgid != my_pgid && dpgid != target {
+                        let _ = libc::kill(-dpgid, libc::SIGKILL);
+                    }
+                    let _ = libc::kill(p, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_token_shell_bounded(
+    cmd_str: &str,
+    timeout: std::time::Duration,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Option<std::process::Output> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    if stopped.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     let mut c = if cfg!(windows) {
         let mut cmd = crate::proc::bg_std_cmd("cmd.exe");
         cmd.args(["/C", cmd_str]);
@@ -417,7 +469,70 @@ fn run_token_shell(cmd_str: &str) -> Option<std::process::Output> {
         cmd.args(["-c", cmd_str]);
         cmd
     };
-    c.output().ok()
+    c.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = c.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = reader.join().unwrap_or_default();
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) => {
+                if stopped.load(std::sync::atomic::Ordering::Acquire)
+                    || started.elapsed() >= timeout
+                {
+                    kill_std_child_group(&mut child);
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                kill_std_child_group(&mut child);
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod token_shell_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn token_shell_timeout_and_stop_reap_grandchild_processes() {
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("child.pid");
+        let cmd = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let out = run_token_shell_bounded(&cmd, Duration::from_millis(200), &stopped);
+        assert!(out.is_none(), "timed-out token shell must abort cleanly");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        if let Ok(raw) = std::fs::read_to_string(&pidfile) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                assert!(!crate::proc::process_alive(pid), "grandchild {pid} must not survive token shell timeout");
+            }
+        }
+    }
 }
 
 /// Active user inference credential for `hanzo-gen` / `dev` model routing:
