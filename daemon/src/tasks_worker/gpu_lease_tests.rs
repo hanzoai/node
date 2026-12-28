@@ -210,7 +210,7 @@ async fn unmanaged_large_model_in_ledger_defers_exclusive_gpu_job_cleanly() {
             "type": { "name": "hanzod.run" },
             "taskQueue": GPU,
             "vouched": { "submitter": "sub-test-owner", "org": "hanzo" },
-            "input": { "command": "echo should-defer", "memory_gb": 32 }
+            "input": { "command": "echo should-defer", "memory_gb": 8 }
         }),
     ));
 
