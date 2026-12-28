@@ -11,21 +11,60 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+struct HeartbeatTelemetry {
+    queue_only: bool,
+    gpus_count: usize,
+    ts: String,
+    is_busy: bool,
+    busy_reason: Option<String>,
+    gpu_busy: bool,
+    gpu_busy_reason: Option<String>,
+    active_dev: usize,
+    active_res: usize,
+    gpu_util: Option<f64>,
+    placement: Value,
+}
+
+fn build_fleet_heartbeat_body(t: &HeartbeatTelemetry) -> Value {
+    json!({
+        "details": {
+            "task_claim_mode": task_claims::mode(t.queue_only),
+            "gpus": t.gpus_count,
+            "ts": t.ts,
+            "busy": t.is_busy,
+            "busy_reason": t.busy_reason,
+            "busyReason": t.busy_reason,
+            "gpu_busy": t.gpu_busy,
+            "gpuBusy": t.gpu_busy,
+            "gpu_busy_reason": t.gpu_busy_reason,
+            "gpuBusyReason": t.gpu_busy_reason,
+            "active_dev_sessions": t.active_dev,
+            "activeDevSessions": t.active_dev,
+            "active_research_runs": t.active_res,
+            "activeResearchRuns": t.active_res,
+            "gpu_util": t.gpu_util,
+            "gpuUtil": t.gpu_util,
+            "placement": t.placement,
+        }
+    })
+}
+
 impl TasksWorker {
     pub async fn register_and_heartbeat(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let (busy_reason, gpu_util) = self.busy_status().await;
+        let (busy_reason, gpu_busy, gpu_busy_reason, gpu_util) = self.telemetry_busy_status().await;
         let is_busy = busy_reason.is_some();
         {
             let mut st = self.state.lock().unwrap();
             st.idle_queue = None;
             st.busy = is_busy;
             st.busy_reason = busy_reason.clone();
+            st.gpu_busy = gpu_busy;
+            st.gpu_busy_reason = gpu_busy_reason.clone();
             st.gpu_util_pct = gpu_util;
         }
 
         let reg = self.registration_payload(&cfg.worker_id);
-        let claim_mode = task_claims::mode(cfg.queue_only);
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
         let placement = self.placement(&cfg).await;
@@ -61,18 +100,18 @@ impl TasksWorker {
             )?;
 
             let ts = rfc3339_now();
-            let hb_body = json!({
-                "details": {
-                    "task_claim_mode": claim_mode,
-                    "gpus": gpus_count,
-                    "ts": ts,
-                    "busy": is_busy,
-                    "busy_reason": busy_reason,
-                    "active_dev_sessions": active_dev,
-                    "active_research_runs": active_res,
-                    "gpu_util": gpu_util,
-                    "placement": placement,
-                }
+            let hb_body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
+                queue_only: cfg.queue_only,
+                gpus_count,
+                ts: ts.clone(),
+                is_busy,
+                busy_reason,
+                gpu_busy,
+                gpu_busy_reason,
+                active_dev,
+                active_res,
+                gpu_util,
+                placement,
             });
             http_json_post(
                 &api,
@@ -103,13 +142,14 @@ impl TasksWorker {
 
     pub async fn heartbeat_only(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let claim_mode = task_claims::mode(cfg.queue_only);
-        let (busy_reason, gpu_util) = self.busy_status().await;
+        let (busy_reason, gpu_busy, gpu_busy_reason, gpu_util) = self.telemetry_busy_status().await;
         let is_busy = busy_reason.is_some();
         {
             let mut st = self.state.lock().unwrap();
             st.busy = is_busy;
             st.busy_reason = busy_reason.clone();
+            st.gpu_busy = gpu_busy;
+            st.gpu_busy_reason = gpu_busy_reason.clone();
             st.gpu_util_pct = gpu_util;
         }
         let api = cfg.cloud_api.clone();
@@ -122,18 +162,18 @@ impl TasksWorker {
 
         let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let ts = rfc3339_now();
-            let hb_body = json!({
-                "details": {
-                    "task_claim_mode": claim_mode,
-                    "gpus": gpus_count,
-                    "ts": ts,
-                    "busy": is_busy,
-                    "busy_reason": busy_reason,
-                    "active_dev_sessions": active_dev,
-                    "active_research_runs": active_res,
-                    "gpu_util": gpu_util,
-                    "placement": placement,
-                }
+            let hb_body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
+                queue_only: cfg.queue_only,
+                gpus_count,
+                ts: ts.clone(),
+                is_busy,
+                busy_reason,
+                gpu_busy,
+                gpu_busy_reason,
+                active_dev,
+                active_res,
+                gpu_util,
+                placement,
             });
             http_json_post(
                 &api,
@@ -310,5 +350,45 @@ impl TasksWorker {
             }
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn fleet_mode_preserves_gpu_telemetry_without_acknowledging_a_job() {
+        for (queue_only, mode) in [(false, "embedded"), (true, "unsupported_queue_only")] {
+            let body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
+                queue_only,
+                gpus_count: 1,
+                ts: "2026-12-27T00:00:00Z".into(),
+                is_busy: false,
+                busy_reason: None,
+                gpu_busy: true,
+                gpu_busy_reason: Some("active_gpu_slot".into()),
+                active_dev: 0,
+                active_res: 1,
+                gpu_util: Some(81.5),
+                placement: Value::Null,
+            });
+            let details = &body["details"];
+            assert_eq!(details["task_claim_mode"], mode);
+            assert_eq!(details["busy"], false);
+            assert_eq!(details["gpu_busy"], true);
+            assert_eq!(details["gpu_util"], 81.5);
+            assert_eq!(details["gpu_busy_reason"], "active_gpu_slot");
+            assert_eq!(details["active_research_runs"], 1);
+            for (a, b) in [
+                ("gpu_busy", "gpuBusy"),
+                ("gpu_util", "gpuUtil"),
+                ("gpu_busy_reason", "gpuBusyReason"),
+                ("active_research_runs", "activeResearchRuns"),
+            ] {
+                assert_eq!(details[a], details[b]);
+            }
+            assert!(details.get("task_claims").is_none());
+        }
     }
 }

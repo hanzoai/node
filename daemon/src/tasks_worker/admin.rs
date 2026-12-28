@@ -40,7 +40,6 @@ impl TasksWorker {
             "linked": st.linked,
             "sse_connected": st.sse_connected,
             "worker_id": cfg.worker_id,
-            "task_claim_mode": task_claims::mode(cfg.queue_only),
             "hostname": self.hw.hostname,
             "cloud_api": cfg.cloud_api,
             "namespace": JOBS_NS,
@@ -69,10 +68,9 @@ impl TasksWorker {
             "max_job_memory_gb": cfg.max_job_memory_gb,
             "min_free_memory_gb": cfg.min_free_memory_gb,
             "min_free_disk_gb": cfg.min_free_disk_gb,
+            "p1_reserve_gb": cfg.p1_reserve_gb,
             "max_shared_readers_per_model": cfg.max_shared_readers_per_model,
             "gpu_lease": self.gpu_lease.snapshot_json(),
-            "active_dev_sessions": self.dev.active_sessions_count(),
-            "active_research_runs": self.research.active_runs(),
             "slots": self.slots.json(),
             "last_heartbeat": st.last_heartbeat,
             "last_error": st.last_error,
@@ -86,6 +84,11 @@ impl TasksWorker {
             .map(str::to_owned)
             .or_else(|| (self.org)()));
         out["zap_pq_endpoint"] = json!(cfg.zap_pq_endpoint);
+        out["task_claim_mode"] = json!(task_claims::mode(cfg.queue_only));
+        out["p1_reserve_gb"] = json!(cfg.p1_reserve_gb);
+        out["active_dev_sessions"] = json!(self.dev.active_sessions_count());
+        out["active_research_runs"] = json!(self.research.active_runs());
+        out["stream_error"] = json!(st.stream_error);
         out["pq_zap_enforced"] = json!(cfg.zap_pq_configured());
         out["nic_link_gbps"] = json!(crate::disagg_router::detect_host_nic_link_gbps());
         out["disagg_routing"] = crate::disagg_router::disagg_routing_summary();

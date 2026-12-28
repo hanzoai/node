@@ -27,6 +27,8 @@ mod stream;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_ability;
+#[cfg(test)]
 mod tests_authz;
 #[cfg(test)]
 mod tests_authz_extra;
@@ -121,6 +123,10 @@ impl Slots {
     pub(super) fn take(&self, gpu: bool) -> Option<OwnedSemaphorePermit> {
         let slot = if gpu { &self.gpu } else { &self.cpu };
         Arc::clone(slot).try_acquire_owned().ok()
+    }
+
+    pub(super) fn gpu_running(&self) -> usize {
+        self.gpu_limit.saturating_sub(self.gpu.available_permits())
     }
 
     fn json(&self) -> Value {
@@ -736,6 +742,51 @@ impl TasksWorker {
         gpu_index: Option<usize>,
     ) -> (Option<String>, Option<f64>) {
         self.busy_status_inner(gpu, gpu_index, false).await
+    }
+
+    pub(super) async fn telemetry_busy_status(
+        &self,
+    ) -> (Option<String>, bool, Option<String>, Option<f64>) {
+        let cfg = self.cfg.lock().unwrap().clone();
+        let watch_gpu = !self.gpu_withheld();
+        let claim_busy = self.busy_status_inner(true, None, true).await;
+        let util = match claim_busy.1 {
+            Some(u) => Some(u),
+            None => self.sample_gpu_util(cfg.probe_gpu_util && watch_gpu).await,
+        };
+        let gpu_busy_reason = claim_busy
+            .0
+            .clone()
+            .or_else(|| self.detect_local_gpu_activity(watch_gpu, &cfg, util));
+        let gpu_busy = gpu_busy_reason.is_some();
+        (claim_busy.0, gpu_busy, gpu_busy_reason, util)
+    }
+
+    fn detect_local_gpu_activity(
+        &self,
+        watch_gpu: bool,
+        cfg: &WorkerConfig,
+        util: Option<f64>,
+    ) -> Option<String> {
+        if self.dev.active_sessions_count() > 0 {
+            return Some("active_dev_session".into());
+        }
+        if self.research.active_runs() > 0 {
+            return Some("active_research_run".into());
+        }
+        if self.slots.gpu_running() > 0 {
+            return Some("active_gpu_slot".into());
+        }
+        if watch_gpu && self.gpu_lock_held_for_host_poll() {
+            return Some("local_gpu_lock_held".into());
+        }
+        let util_threshold = cfg.max_gpu_util_pct.min(15.0);
+        if let Some(u) = util {
+            if u >= util_threshold {
+                return Some("gpu_utilization_high".into());
+            }
+        }
+        None
     }
 
     async fn busy_status_inner(
