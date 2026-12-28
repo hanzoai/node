@@ -941,3 +941,87 @@ fn receipt_matches_go_and_cpp_hanzo_to_zoo_vector() {
     assert_eq!(receipt_digest(&id, &message, 1, &[0x42; 48], &[0x66; 32]), expected);
     assert_ne!(receipt_digest(&id, &message, 2, &[0x42; 48], &[0x66; 32]), expected);
 }
+
+/// Offline interoperability only. The Go peer owns a disposable 4-of-5 test
+/// committee. No production keys, RPC servers or destination transactions.
+#[test]
+#[ignore = "requires the Pulsar Go test peer in PULSAR_TEST_PEER"]
+fn pulsar_four_of_five_q_m_b_receipt() {
+    use alloy_primitives::hex::{decode, encode, encode_prefixed};
+    use lux_node::{native_chains::MChainVm, vm::Vm};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    on_big_stack(|| {
+        let mut child = Command::new(std::env::var_os("PULSAR_TEST_PEER").unwrap())
+            .args(["-test.run=^TestMVMReceiptPeer$", "-test.timeout=45s"])
+            .env("MVM_OFFLINE_PEER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut tx = child.stdin.take().unwrap();
+        let mut rx = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut receive = |tag: &str| {
+            let line = rx.next().expect("peer exited").unwrap();
+            let (label, bytes) = line.split_once(' ').expect("missing response");
+            assert_eq!(label, tag, "unexpected test peer output");
+            decode(bytes).unwrap()
+        };
+        let pk = receive("public");
+        let mut sign = |tag: &str, msg: &[u8; 32]| {
+            writeln!(tx, "{}", encode(msg)).unwrap();
+            receive(tag)
+        };
+        let (golden, mut block, _) = load_golden_qchain();
+        let mut ec = golden.latest_epoch_commitment().unwrap();
+        ec.epoch = 1;
+        ec.group_public_key = pk;
+        ec.group_public_key_hash = lux_node::qchain::group_public_key_hash(&ec.group_public_key);
+        block.group_public_key_hash = ec.group_public_key_hash;
+        block.pulsar_threshold_signature = sign("qblock", &block.transcript_hash());
+        let q = Arc::new(QChainVm::new_in_memory(block.parent_qblock_hash));
+        q.register_epoch_commitment(ec.clone()).unwrap();
+        q.accept_qblock(block.clone()).unwrap();
+        let b = BChainVm::new_in_memory(q.clone());
+        let m = MChainVm::new_in_memory(q, test_committee_provider());
+        let lock = json!([{
+            "sourceChainId":96369,"destChainId":36963,"token":"LUX","amount":"100",
+            "sender":"0x1000000000000000000000000000000000000001",
+            "recipient":"0x2000000000000000000000000000000000000002",
+            "nonce":7,"lockTxHash":encode_prefixed([17u8;32]),"lockBlockHeight":42,
+            "qblockWireHex":encode_prefixed(block.marshal())
+        }]);
+        let locked = b.call("bvm.submitLockProof", &lock).unwrap();
+        assert_eq!(locked["accepted"], true);
+        assert!(b.call("bvm.submitLockProof", &lock).is_err());
+        let transfer = hex_arr::<32>(locked["transferId"].as_str().unwrap());
+        let digest = BChainVm::mint_attestation_digest(&transfer, 36963, "100");
+        let req = json!([{"protocol":"pulsar65","requester":"fixture","nonce":7,"messageHash":encode_prefixed(digest)}]);
+        let record = m.call("mvm.submitSignRequest", &req).unwrap();
+        let id = &record["requestId"];
+        let challenge = m.call("mvm.getReceiptDigest", &json!([id])).unwrap();
+        let h = hex_arr::<32>(challenge["receiptDigest"].as_str().unwrap());
+        let signature = sign("mint", &digest);
+        let receipt = sign("receipt", &h);
+        assert!(child.wait().unwrap().success());
+        let proof = json!([{"requestId":id,"signature":encode_prefixed(signature),"receiptSignature":encode_prefixed(receipt)}]);
+        let completed = m.call("mvm.submitSignResult", &proof).unwrap();
+        assert_eq!(completed["status"], "completed");
+        assert!(m.call("mvm.submitSignResult", &proof).is_err());
+        let attestation = json!([{"transferId":locked["transferId"],"scheme":"pulsar65",
+            "attester":"pulsar65-epoch-1","signature":completed["signature"]}]);
+        let result = b.call("bvm.submitMintAttestation", &attestation).unwrap();
+        assert_eq!(result["verified"], true);
+        assert!(b.call("bvm.submitMintAttestation", &attestation).is_err());
+        assert_eq!(
+            b.call("bvm.getStatus", &json!([])).unwrap()["mintedTransfers"],
+            0
+        );
+        if std::env::var_os("MVM_PRINT_PUBLIC_FIXTURE").is_some() {
+            println!(
+                "PUBLIC_FIXTURE {}",
+                json!({"publicKey":encode_prefixed(ec.group_public_key),"result":completed})
+            );
+        }
+    });
+}
