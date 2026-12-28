@@ -342,6 +342,59 @@ fn bchain_full_bridge_lifecycle_with_qchain_finality_and_mldsa65_attestation() {
         let (_, h) = rpc(at, "/v1/chain/B/rpc", "bvm.getHeight", json!([]));
         assert_eq!(h["result"]["height"], 2);
         assert_eq!(h["result"]["transferCount"], 1);
+
+        // Native bridge_* JSON-RPC compatibility aliases (lux-bridge /v1/bridge/info & /quote)
+        for method in ["bridge_getInfo", "bridge.getInfo"] {
+            let (code, info) = rpc(at, "/v1/chain/B/rpc", method, json!([]));
+            assert_eq!(code, 200, "{method}: {info}");
+            assert!(info["error"].is_null(), "{method} must not return -32601: {info}");
+            assert_eq!(info["result"]["chainId"], "B");
+            assert_eq!(info["result"]["version"], "bchain/warp-v1");
+            assert_eq!(info["result"]["healthy"], true);
+            assert_eq!(info["result"]["threshold"], 1);
+            assert_eq!(info["result"]["height"], 2);
+            assert_eq!(info["result"]["qchainHeight"], 1);
+            assert!(info["result"]["supportedChains"].as_array().unwrap().len() >= 5);
+            assert!(info["result"]["supportedRoutes"].as_array().unwrap().len() >= 5);
+            assert_eq!(info["result"]["totalTransfers"], 1);
+            assert_eq!(info["result"]["totalBridged"], "1000000000000000000");
+        }
+
+        for method in ["bridge_estimateFee", "bridge.estimateFee"] {
+            let (code, est) = rpc(
+                at,
+                "/v1/chain/B/rpc",
+                method,
+                json!({
+                    "sourceChain": "LUX_MAINNET",
+                    "destChain": "ETHEREUM_MAINNET",
+                    "sourceAsset": "LUSDC",
+                    "destAsset": "USDC",
+                    "amount": "100",
+                }),
+            );
+            assert_eq!(code, 200, "{method}: {est}");
+            assert!(est["error"].is_null(), "{method} must not return -32601: {est}");
+            assert_eq!(est["result"]["feeAmount"], "1.05");
+            assert_eq!(est["result"]["netAmount"], "98.95");
+            assert_eq!(est["result"]["protocolFee"], "1");
+            assert_eq!(est["result"]["gasFee"], "0.05");
+            assert_eq!(est["result"]["estimatedTime"], 180);
+        }
+
+        // Invalid bridge_estimateFee inputs return JSON-RPC -32602 (not -32601)
+        let (_, bad_est) = rpc(
+            at,
+            "/v1/chain/B/rpc",
+            "bridge_estimateFee",
+            json!({
+                "sourceChain": "LUX_MAINNET",
+                "destChain": "LUX_MAINNET",
+                "sourceAsset": "LUX",
+                "amount": "10",
+            }),
+        );
+        assert_eq!(bad_est["error"]["code"], -32602, "{bad_est}");
     });
 }
 

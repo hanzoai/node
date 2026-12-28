@@ -353,11 +353,13 @@ pub fn refused(genesis: &Genesis) -> Vec<String> {
         .collect()
 }
 
-/// Whether lux-evm runs the precompile at `address`: Proof-of-AI, a BLS12-381
-/// module, or a post-quantum module (`mldsaConfig`, `mlkemConfig`,
-/// `slhdsaConfig`, `xwingConfig`).
+/// Whether lux-evm runs the precompile at `address`: Proof-of-AI, the
+/// leaderless DEX suite (`0x9996..0x9999`), a BLS12-381 module, or a
+/// post-quantum module (`mldsaConfig`, `mlkemConfig`, `slhdsaConfig`,
+/// `xwingConfig`).
 pub fn runs(address: &Address) -> bool {
     *address == lux_evm::poai::ADDRESS
+        || lux_evm::dex::is_dex_address(address)
         || lux_evm::precompile::MODULES
             .iter()
             .chain(lux_evm::precompile::LATTICE)
@@ -1177,7 +1179,7 @@ mod tests {
             .iter()
             .map(|r| r.split(' ').next().unwrap_or_default().to_string())
             .collect();
-        assert_eq!(names, ["warpConfig", "dexSettleConfig"], "what mainnet prints it refuses");
+        assert_eq!(names, ["warpConfig"], "what mainnet prints it refuses");
         // A config naming nothing runs Go's defaults: every fork from genesis,
         // Cancun included, and the system precompiles.
         let bare = parse(LIVE).expect("bare");
@@ -1568,10 +1570,9 @@ mod tests {
         let luxd = include_str!("../tests/vectors/luxd_localnet_upgrade.json");
         assert!(upgrade(&mut parse(LIVE).expect("genesis"), luxd).is_err());
         assert_eq!(name_of(&lux_evm::rules::WARP), "warpConfig");
-        // BLS is run here; the AlwaysOn DEX settlement precompile is not.
+        // BLS and the AlwaysOn DEX settlement precompile are both run here.
         let refused = refused(&g);
-        assert_eq!(refused.len(), 1, "{refused:?}");
-        assert!(refused[0].starts_with("dexSettleConfig"), "{refused:?}");
+        assert!(refused.is_empty(), "{refused:?}");
     }
 
     #[test]

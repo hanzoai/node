@@ -67,6 +67,7 @@ use revm::precompile::bls12_381_utils::msm_required_gas;
 use revm::precompile::{PrecompileError, PrecompileId};
 use revm::primitives::{address, hardfork::SpecId, Address, Bytes, U256};
 
+use crate::dex;
 use crate::mldsa;
 use crate::mlkem;
 use crate::poai;
@@ -520,6 +521,8 @@ pub struct Precompiles {
     /// Whether Proof-of-AI crediting is turned on: the one stateful precompile
     /// this crate runs, because it is the one every chain needs.
     poai: bool,
+    /// Whether the leaderless on-chain CLOB DEX suite (`0x9996..0x9999`) is active.
+    dex: bool,
 }
 
 impl Precompiles {
@@ -532,6 +535,7 @@ impl Precompiles {
             profile,
             refused: Vec::new(),
             poai: false,
+            dex: false,
         }
     }
 
@@ -541,6 +545,7 @@ impl Precompiles {
     pub fn serving(mut self, active: &[Address]) -> Self {
         self.modules.retain(|m| active.contains(&m.address));
         self.poai = active.contains(&poai::ADDRESS);
+        self.dex = active.iter().any(dex::is_dex_address);
         self
     }
 
@@ -560,7 +565,10 @@ impl Precompiles {
 
     /// The family the precompile at `address` belongs to, if one lives there.
     pub fn op(&self, address: &Address) -> Option<Op> {
-        if self.module(address).is_some() || self.serves_poai(address) {
+        if self.module(address).is_some()
+            || self.serves_poai(address)
+            || self.serves_dex(address)
+        {
             // Go's `opForPrecompile` type-switches on the implementation and
             // has no case for the `precompileAdapter` an overrider installs, so
             // a module falls to the arm every profile admits. The consequence
@@ -577,9 +585,17 @@ impl Precompiles {
         self.poai && *address == poai::ADDRESS
     }
 
+    /// Whether `address` is part of the leaderless DEX precompile suite and active.
+    pub fn serves_dex(&self, address: &Address) -> bool {
+        self.dex && dex::is_dex_address(address)
+    }
+
     /// Whether anything answers at `address`.
     pub fn contains(&self, address: &Address) -> bool {
-        self.module(address).is_some() || self.serves_poai(address) || self.inner.contains(address)
+        self.module(address).is_some()
+            || self.serves_poai(address)
+            || self.serves_dex(address)
+            || self.inner.contains(address)
     }
 
     /// The profile this set is gated by.
@@ -640,12 +656,13 @@ fn serve(
     }
 }
 
-/// The journal, as the Proof-of-AI call sees it: storage words, native
-/// balances, logs and the block's clock. A database error cannot be answered
-/// from inside the call, so the first one is parked and ends the transaction.
+/// The journal, as stateful precompiles (PoAI, DEX) see it: storage words,
+/// native balances, logs and the block's clock. A database error cannot be
+/// answered from inside the call, so the first one is parked and ends the tx.
 struct JournalHost<'a, J: JournalTr> {
     journal: &'a mut J,
     timestamp: u64,
+    block_number: u64,
     fatal: Option<String>,
 }
 
@@ -691,6 +708,109 @@ impl<J: JournalTr> poai::Host for JournalHost<'_, J> {
     }
 }
 
+impl<J: JournalTr> dex::Host for JournalHost<'_, J> {
+    fn get(&mut self, who: Address, key: revm::primitives::B256) -> revm::primitives::B256 {
+        poai::Ledger::get(self, who, key)
+    }
+
+    fn set(&mut self, who: Address, key: revm::primitives::B256, value: revm::primitives::B256) {
+        poai::Ledger::set(self, who, key, value)
+    }
+
+    fn transfer_native(&mut self, from: Address, to: Address, amount: U256) -> bool {
+        if amount.is_zero() {
+            return true;
+        }
+        match self.journal.transfer(from, to, amount) {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            Err(e) => {
+                self.fatal.get_or_insert_with(|| format!("{e:?}"));
+                false
+            }
+        }
+    }
+
+    fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+
+    fn block_number(&self) -> u64 {
+        self.block_number
+    }
+
+    fn log(&mut self, log: revm::primitives::Log) {
+        self.journal.log(log);
+    }
+}
+
+/// One call to the leaderless DEX precompile suite (`0x9996..0x9999`).
+fn serve_dex<CTX: ContextTr>(
+    context: &mut CTX,
+    inputs: &CallInputs,
+) -> Result<InterpreterResult, String> {
+    let input: Vec<u8> = match &inputs.input {
+        CallInput::SharedBuffer(range) => context
+            .local()
+            .shared_memory_buffer_slice(range.clone())
+            .map_or_else(Vec::new, |s| s.to_vec()),
+        CallInput::Bytes(b) => b.to_vec(),
+    };
+    let value = match inputs.value {
+        revm::interpreter::CallValue::Transfer(v) => v,
+        _ => U256::ZERO,
+    };
+    let timestamp = context.block().timestamp().saturating_to::<u64>();
+    let block_number = context.block().number().saturating_to::<u64>();
+    let mut host = JournalHost {
+        journal: context.journal_mut(),
+        timestamp,
+        block_number,
+        fatal: None,
+    };
+    let out = dex::run(
+        &mut host,
+        inputs.bytecode_address,
+        inputs.target_address,
+        inputs.caller,
+        value,
+        &input,
+        inputs.gas_limit,
+        inputs.is_static,
+    );
+    if let Some(why) = host.fatal {
+        return Err(format!("the state under DEX could not be read: {why}"));
+    }
+    let mut gas = Gas::new(inputs.gas_limit);
+    let _ = gas.record_cost(inputs.gas_limit.saturating_sub(out.gas));
+    Ok(match out.result {
+        Ok(bytes) => InterpreterResult {
+            result: InstructionResult::Return,
+            gas,
+            output: Bytes::from(bytes),
+        },
+        Err(dex::Error::OutOfGas) => InterpreterResult {
+            result: InstructionResult::PrecompileOOG,
+            gas,
+            output: Bytes::new(),
+        },
+        Err(e) => {
+            if context.journal().depth() == 1 {
+                context.local_mut().set_precompile_error_context(format!(
+                    "{}: {}",
+                    dex::config_key(&inputs.bytecode_address),
+                    e.name()
+                ));
+            }
+            InterpreterResult {
+                result: InstructionResult::PrecompileError,
+                gas,
+                output: Bytes::new(),
+            }
+        }
+    })
+}
+
 /// One call to Proof-of-AI. The price is flat and charged first; a refusal
 /// keeps it, as every module's does, and the journal checkpoint the frame
 /// opened is what makes the call all-or-nothing.
@@ -706,9 +826,11 @@ fn serve_poai<CTX: ContextTr>(
         CallInput::Bytes(b) => b.to_vec(),
     };
     let timestamp = context.block().timestamp().saturating_to::<u64>();
+    let block_number = context.block().number().saturating_to::<u64>();
     let mut host = JournalHost {
         journal: context.journal_mut(),
         timestamp,
+        block_number,
         fatal: None,
     };
     let out = poai::run(
@@ -774,6 +896,9 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Precompiles {
         }
         if self.serves_poai(&inputs.bytecode_address) {
             return serve_poai(context, inputs).map(Some);
+        }
+        if self.serves_dex(&inputs.bytecode_address) {
+            return serve_dex(context, inputs).map(Some);
         }
         if let Some(m) = self.module(&inputs.bytecode_address) {
             // A module answers alone. The gate is not consulted because Go's

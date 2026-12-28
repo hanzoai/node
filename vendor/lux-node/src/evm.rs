@@ -2875,15 +2875,21 @@ mod tests {
 
     #[test]
     fn a_sender_whose_transaction_reaches_an_unrun_precompile_is_refused_a_while() {
-        // The DEX settlement precompile is on from 2025-12-26, and only running
-        // a transaction finds out that it gets there; no block may carry it.
-        let c = chain();
-        let dex = lux_evm::precompile::ALWAYS_ON[0].address;
+        // Warp (`0x0200..0005`) is an unrun precompile; only running a
+        // transaction finds out that it gets there; no block may carry it.
+        let warp = lux_evm::rules::WARP;
+        let mut g = Genesis {
+            alloc: vec![(who(7), lux_evm::Alloc::funded(U256::from(10u64).pow(U256::from(21u64))))],
+            fee: tests_support::UNMETERED,
+            ..lux_evm::genesis::localnet()
+        };
+        g.activations.push(lux_evm::precompile::Activation { address: warp, at: 0 });
+        let c = Evm::new(g);
         let send = |nonce: u64, to: Address| {
             let raw = raw_transfer(nonce, c.chain_id(), to, U256::from(1u64));
             c.call("eth_sendRawTransaction", &json!([format!("0x{}", hex(&raw))]))
         };
-        send(0, dex).expect("admitted: nothing short of running it tells");
+        send(0, warp).expect("admitted: nothing short of running it tells");
         send(1, who(9)).expect("admitted");
         assert_eq!(c.build().err(), Some(Error::Empty), "nonce 0 dropped, nonce 1 behind it");
         assert_eq!(c.pending(), 0, "what its sender had waiting went with it");

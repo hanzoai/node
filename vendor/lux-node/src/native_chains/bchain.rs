@@ -19,6 +19,9 @@ use serde_json::{json, Value};
 use crate::qchain::{QBlock, QChainVm, PULSAR65_PK_LEN, PULSAR65_SIG_LEN};
 use crate::vm::{Block, Error, Id, Vm};
 
+use super::bchain_bridge_rpc::{
+    rpc_bridge_estimate_fee, rpc_bridge_get_info, rpc_bvm_get_status, BridgeInfoInput,
+};
 use super::{
     hex_decode, hex_encode, native_genesis_tip, opt_str, opt_u64, param_object, parse_hex32,
     parse_string_param, req_str, req_u64, sha3_256_parts, unix_now, verify_mldsa65,
@@ -596,38 +599,43 @@ impl Vm for BChainVm {
             }
             "bvm.submitLockProof" => self.submit_lock_proof(params),
             "bvm.submitMintAttestation" => self.submit_mint_attestation(params),
-            "bvm.getStatus" => {
-                let (qh, qtip, qepoch, _) = self.qchain.tip_snapshot();
-                let st = self.state.lock().unwrap();
-                let mut locked = 0usize;
-                let mut attested = 0usize;
-                let mut minted = 0usize;
-                for t in st.transfers.values() {
-                    match t.status {
-                        TransferStatus::Locked => locked += 1,
-                        TransferStatus::Attested => attested += 1,
-                        TransferStatus::Minted => minted += 1,
-                    }
-                }
-                Ok(json!({
-                    "chain": "B",
-                    "vm": self.version(),
-                    "healthy": true,
-                    "height": st.core.tip_height,
-                    "tipHash": format!("0x{}", hex_encode(&st.core.tip_hash)),
-                    "genesisHash": format!("0x{}", hex_encode(&st.core.genesis_tip)),
-                    "stateRoot": format!("0x{}", hex_encode(&st.core.state_root)),
-                    "qchainHeight": qh,
-                    "qchainTipHash": format!("0x{}", hex_encode(&qtip)),
-                    "qchainEpoch": qepoch,
-                    "totalTransfers": st.transfers.len(),
-                    "lockedTransfers": locked,
-                    "attestedTransfers": attested,
-                    "mintedTransfers": minted,
-                    "threshold": st.threshold,
-                }))
+            "bvm.getStatus" => Ok(rpc_bvm_get_status(self.info_snapshot("bchain/warp-v1"))),
+            "bridge_getInfo" | "bridge.getInfo" => {
+                Ok(rpc_bridge_get_info(self.info_snapshot("bchain/warp-v1")))
             }
+            "bridge_estimateFee" | "bridge.estimateFee" => rpc_bridge_estimate_fee(params),
             other => Err(Error::NoMethod(other.to_string())),
+        }
+    }
+}
+
+impl BChainVm {
+    fn info_snapshot<'a>(&'a self, vm_version: &'a str) -> BridgeInfoInput<'a> {
+        let st = self.state.lock().unwrap();
+        let (mut locked, mut attested, mut minted, mut bridged) = (0, 0, 0, 0u128);
+        for t in st.transfers.values() {
+            match t.status {
+                TransferStatus::Locked => locked += 1,
+                TransferStatus::Attested => attested += 1,
+                TransferStatus::Minted => minted += 1,
+            }
+            if let Ok(amt) = t.amount.trim().parse::<u128>() {
+                bridged = bridged.saturating_add(amt);
+            }
+        }
+        BridgeInfoInput {
+            vm_version,
+            qchain: &self.qchain,
+            height: st.core.tip_height,
+            tip_hash: st.core.tip_hash,
+            genesis_hash: st.core.genesis_tip,
+            state_root: st.core.state_root,
+            threshold: st.threshold,
+            total_transfers: st.transfers.len(),
+            locked_transfers: locked,
+            attested_transfers: attested,
+            minted_transfers: minted,
+            total_bridged: bridged,
         }
     }
 }
