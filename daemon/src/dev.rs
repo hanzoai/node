@@ -211,6 +211,9 @@ impl Dev {
         }
 
         // Collection: /v1/dev/sessions
+        if method == "GET" && path == "/v1/dev/agents" {
+            return Response::json(200, &json!({ "agents": *self.native.agents().borrow() }));
+        }
         if path == "/v1/dev/sessions" {
             return match method {
                 "GET" => match self.native.list_sessions() {

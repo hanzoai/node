@@ -186,6 +186,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     Some(engine.clone()),
                     idle_notify.clone(),
                 ));
+                let agents = dev_sub.native.agents();
                 let research_sub = Arc::new(research::Research::with_notify(
                     ledger.clone(),
                     idle_notify.clone(),
@@ -328,6 +329,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     engine.clone(),
                     Some(mesh_fabric.clone()),
                 );
+                tokio::spawn(events_bus.clone().follow(agents));
                 let d = Arc::new(daemon::Daemon {
                     table: table.clone(),
                     verifier: Arc::new(auth::Verifier::new(origin).kept_at(paths::data().join("signin.json"))),

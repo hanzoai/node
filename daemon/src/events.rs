@@ -94,6 +94,9 @@ pub struct NodeEventSnapshot {
     pub active_model: String,
     #[serde(default)]
     pub ci_labels: Vec<String>,
+    /// The agents this hanzod is running.
+    #[serde(default)]
+    pub agents: Vec<crate::dev_native::Agent>,
     #[serde(skip)]
     pub binary_peers: Vec<(String, String, String, String)>,
     #[serde(skip)]
@@ -127,6 +130,7 @@ impl NodeEventSnapshot {
             && self.cpu_model == other.cpu_model
             && self.active_model == other.active_model
             && self.ci_labels == other.ci_labels
+            && self.agents == other.agents
             && self.binary_peers == other.binary_peers
             && self.binary_active_models == other.binary_active_models
             && stable_card(&self.self_card) == stable_card(&other.self_card)
@@ -600,6 +604,8 @@ fn collect_snapshot(
         cpu_model,
         active_model,
         ci_labels,
+        // Told by their runner through `follow`, not measured.
+        agents: Vec::new(),
         binary_peers,
         binary_active_models,
     }
@@ -688,7 +694,7 @@ impl StateBus {
                 let eng_c = engine.clone();
                 let mesh_c = mesh.clone();
 
-                let next = match tokio::task::spawn_blocking(move || {
+                let mut next = match tokio::task::spawn_blocking(move || {
                     collect_snapshot(&node_c, &http_c, &eng_c, mesh_c.as_ref(), &prev_disk, true)
                 })
                 .await
@@ -696,11 +702,21 @@ impl StateBus {
                     Ok(s) => s,
                     Err(_) => continue,
                 };
+                next.agents = producer.snapshot().agents.clone();
                 producer.publish_if_changed(next);
             }
         });
 
         bus
+    }
+
+    /// Publishes the running agents each time the list changes.
+    pub async fn follow(self: Arc<Self>, mut agents: watch::Receiver<Vec<crate::dev_native::Agent>>) {
+        while agents.changed().await.is_ok() {
+            let mut next = (*self.snapshot()).clone();
+            next.agents = agents.borrow_and_update().clone();
+            self.publish_if_changed(next);
+        }
     }
 
     /// Returns a handle that wakes the producer on state changes (model load/unload,

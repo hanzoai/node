@@ -129,7 +129,35 @@ pub struct RunTurnReq {
     pub link_session_id: Option<String>,
 }
 
+/// An agent hanzod is running: a turn of a session, in its folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    pub program: String,
+    pub folder: String,
+    /// The session the turn belongs to.
+    pub task: String,
+    /// When the turn began, in milliseconds since the epoch.
+    pub since: i64,
+}
+
+/// Lists an agent until dropped.
+struct Shown {
+    tracker: Arc<TurnTracker>,
+    agent: Agent,
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        self.tracker.agents.send_modify(|all| {
+            if let Some(at) = all.iter().position(|a| *a == self.agent) {
+                all.remove(at);
+            }
+        });
+    }
+}
+
 pub(super) struct TurnTracker {
+    pub(super) agents: watch::Sender<Vec<Agent>>,
     pub(super) active_turns: AtomicUsize,
     pub(super) session_counts: Mutex<HashMap<String, usize>>,
     pub(super) active_cancels: Mutex<HashMap<String, (u64, watch::Sender<bool>)>>,
@@ -241,6 +269,7 @@ impl DevNative {
             ledger,
             engine,
             tracker: Arc::new(TurnTracker {
+                agents: watch::channel(Vec::new()).0,
                 active_turns: AtomicUsize::new(0),
                 session_counts: Mutex::new(HashMap::new()),
                 active_cancels: Mutex::new(HashMap::new()),
@@ -252,6 +281,28 @@ impl DevNative {
 
     pub fn active_turns(&self) -> usize {
         self.tracker.active_turns.load(Ordering::SeqCst)
+    }
+
+    /// The agents running now, and every change to that list.
+    pub fn agents(&self) -> watch::Receiver<Vec<Agent>> {
+        self.tracker.agents.subscribe()
+    }
+
+    fn show(&self, program: &str, session_id: &str) -> Shown {
+        let agent = Agent {
+            program: program.to_string(),
+            folder: self
+                .get_session_summary(session_id)
+                .map(|s| s.workspace)
+                .unwrap_or_default(),
+            task: session_id.to_string(),
+            since: now_ms(),
+        };
+        self.tracker.agents.send_modify(|all| all.push(agent.clone()));
+        Shown {
+            tracker: self.tracker.clone(),
+            agent,
+        }
     }
 
     pub fn is_session_running(&self, session_id: &str) -> bool {
@@ -352,12 +403,14 @@ impl DevNative {
             let root = self.resolve_gen_root();
             let agent_bin = Self::agent_binary_name(req.backend.as_deref(), &root);
             if hanzo_gen::exe::find_for_root(&root, &agent_bin).is_some() {
+                let _shown = self.show(&agent_bin, session_id);
                 return self
                     .run_turn_gen(who, session_id, req, request_bearer, root, cancel_rx)
                     .await;
             }
         }
 
+        let _shown = self.show("hanzod", session_id);
         self.run_turn_core_fallback(who, session_id, req, request_bearer, cancel_rx)
             .await
     }

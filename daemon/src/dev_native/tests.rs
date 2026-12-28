@@ -560,3 +560,28 @@ fn source_files_under_1000_lines() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn an_agent_is_listed_while_its_turn_runs() {
+    let dir = tempdir().unwrap();
+    let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+    let native = Arc::new(DevNative::with_db_path(dir.path().join("dev.sqlite"), ledger, None));
+    let session = native
+        .create_session(
+            "hanzo/z",
+            CreateSessionReq {
+                label: None,
+                workspace: Some(dir.path().display().to_string()),
+                model: None,
+                prelude: None,
+            },
+        )
+        .unwrap();
+    let watch = native.agents();
+    let shown = native.show("dev", &session.id);
+    assert_eq!(watch.borrow()[0].program, "dev");
+    assert_eq!(watch.borrow()[0].folder, session.workspace);
+    assert_eq!(watch.borrow()[0].task, session.id);
+    drop(shown);
+    assert!(watch.borrow().is_empty());
+}

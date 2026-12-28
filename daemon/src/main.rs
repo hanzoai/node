@@ -479,6 +479,7 @@ async fn run() -> std::io::Result<()> {
         Some(engine.clone()),
         idle_notify.clone(),
     ));
+    let agents = dev_sub.native.agents();
     let research_sub = Arc::new(research::Research::with_notify(
         ledger.clone(),
         idle_notify.clone(),
@@ -628,6 +629,7 @@ async fn run() -> std::io::Result<()> {
     let http = paths::resolve_http_addr(&config());
     let events_bus =
         events::StateBus::start(http.clone(), engine.clone(), Some(mesh_fabric.clone()));
+    tokio::spawn(events_bus.clone().follow(agents));
     let d = Arc::new(daemon::Daemon {
         table: table.clone(),
         verifier: Arc::new(auth::Verifier::new(origin).kept_at(paths::data().join("signin.json"))),
