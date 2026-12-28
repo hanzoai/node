@@ -19,6 +19,7 @@ mod computer;
 mod daemon;
 mod dev;
 mod dev_native;
+#[cfg(unix)]
 mod door;
 pub mod disagg_router;
 mod engine;
@@ -337,6 +338,8 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 if let Ok(sock) = socket::bind().await {
                     tokio::spawn(socket::serve(sock, d.clone()));
                 }
+                #[cfg(unix)]
+                door::open().await;
                 #[cfg(unix)]
                 let local_zap_sock_path = {
                     let p = local_zap::socket_path();
