@@ -400,17 +400,125 @@ fn encode_receipts(receipts: &[LuxReceipt]) -> Vec<u8> {
     out
 }
 
-/// Where an accepted block is.
+/// Sentinel length marking an absent disk [`Span`] inside a compact [`Link`].
+const NO_SPAN: u32 = u32::MAX;
+
+/// Where an accepted block is, packed without padding (64 bytes instead of 88).
 #[derive(Clone, Copy, Debug)]
 struct Link {
     id: Id,
     /// Its block gas cost, as derived when it was verified: what Go serves.
     cost: u64,
-    /// Its record in `blocks`. The genesis has none: it is derived from the
-    /// genesis document, never written.
-    block: Option<Span>,
-    /// Its record in `receipts`, when that file could be written.
-    receipts: Option<Span>,
+    /// Offset of its record in `blocks` (0 when absent).
+    block_at: u64,
+    /// Offset of its record in `receipts` (0 when absent).
+    receipts_at: u64,
+    /// Byte length in `blocks`, or [`NO_SPAN`] for genesis.
+    block_len: u32,
+    /// Byte length in `receipts`, or [`NO_SPAN`] when absent.
+    receipts_len: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Link>() == 64);
+
+impl Link {
+    #[inline]
+    fn new(id: Id, cost: u64, block: Option<Span>, receipts: Option<Span>) -> Self {
+        let (block_at, block_len) = match block {
+            Some(s) => {
+                debug_assert_ne!(s.len, NO_SPAN);
+                (s.at, s.len)
+            }
+            None => (0, NO_SPAN),
+        };
+        let (receipts_at, receipts_len) = match receipts {
+            Some(s) => {
+                debug_assert_ne!(s.len, NO_SPAN);
+                (s.at, s.len)
+            }
+            None => (0, NO_SPAN),
+        };
+        Self { id, cost, block_at, receipts_at, block_len, receipts_len }
+    }
+
+    #[inline]
+    fn block_span(&self) -> Option<Span> {
+        (self.block_len != NO_SPAN).then_some(Span { at: self.block_at, len: self.block_len })
+    }
+
+    #[inline]
+    fn receipts_span(&self) -> Option<Span> {
+        (self.receipts_len != NO_SPAN)
+            .then_some(Span { at: self.receipts_at, len: self.receipts_len })
+    }
+}
+
+/// Paged vector of [`Link`] entries (`4096 * 64 B = 256 KiB` per full page).
+///
+/// Avoids `Vec` 2x capacity doubling on million-block chains (which wasted
+/// ~88 MiB right after crossing 1M blocks on `lux/mainnet`) and keeps full pages
+/// above glibc's 128 KiB `mmap` threshold so transient clones `munmap` cleanly.
+const LINK_PAGE_SHIFT: usize = 12;
+const LINK_PAGE_SIZE: usize = 1 << LINK_PAGE_SHIFT;
+const LINK_PAGE_MASK: usize = LINK_PAGE_SIZE - 1;
+
+#[derive(Clone, Debug, Default)]
+struct ChainLinks {
+    pages: Vec<Vec<Link>>,
+    len: usize,
+}
+
+impl ChainLinks {
+    fn single(first: Link) -> Self {
+        let mut s = Self::default();
+        s.push(first);
+        s
+    }
+
+    fn with_capacity(n: usize) -> Self {
+        let pages_n = (n + LINK_PAGE_SIZE - 1) / LINK_PAGE_SIZE;
+        Self { pages: Vec::with_capacity(pages_n), len: 0 }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&Link> {
+        if idx >= self.len {
+            return None;
+        }
+        self.pages.get(idx >> LINK_PAGE_SHIFT)?.get(idx & LINK_PAGE_MASK)
+    }
+
+    #[inline]
+    fn push(&mut self, link: Link) {
+        let offset = self.len & LINK_PAGE_MASK;
+        if offset == 0 {
+            self.pages.push(Vec::with_capacity(LINK_PAGE_SIZE));
+        }
+        self.pages.last_mut().expect("page allocated").push(link);
+        self.len += 1;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Link> {
+        self.pages.iter().flat_map(|p| p.iter())
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.pages.iter().map(|p| p.capacity() * std::mem::size_of::<Link>()).sum()
+    }
+}
+
+impl std::ops::Index<usize> for ChainLinks {
+    type Output = Link;
+
+    #[inline]
+    fn index(&self, idx: usize) -> &Link {
+        self.get(idx).expect("chain height out of bounds")
+    }
 }
 
 /// Everything the chain knows, under one lock.
@@ -426,7 +534,7 @@ struct Held {
     verified: BTreeMap<Id, World>,
     pending: Pool,
     /// The accepted chain, one link per height from the genesis.
-    chain: Vec<Link>,
+    chain: ChainLinks,
     /// The height of every accepted block, by id.
     heights: HashMap<Id, u64>,
     /// Where every accepted transaction is: its block's height, and its index
@@ -669,7 +777,7 @@ impl Evm {
             verified: BTreeMap::new(),
             // No block's base fee is below the schedule's minimum.
             pending: Pool::new(u128::from(genesis.fee.min_base_fee)),
-            chain: vec![Link { id, cost: 0, block: None, receipts: None }],
+            chain: ChainLinks::single(Link::new(id, 0, None, None)),
             heights: HashMap::from([(id, 0)]),
             located: HashMap::new(),
             undecided: VecDeque::new(),
@@ -752,7 +860,7 @@ impl Evm {
         if n_links != expected_links || n_links > CHECKPOINT_MAX_LINKS {
             return Err(format!("bad link count {n_links} for height {height}"));
         }
-        let mut chain = Vec::with_capacity(n_links as usize);
+        let mut chain = ChainLinks::with_capacity(n_links as usize);
         let mut heights = HashMap::with_capacity(n_links as usize);
         for i in 0..n_links {
             let id = read_id(&mut r).map_err(|e| format!("read link id {i}: {e}"))?;
@@ -777,22 +885,24 @@ impl Evm {
                     return Err(format!("link {i} receipts span exceeds receipts_end"));
                 }
             }
-            chain.push(Link { id, cost, block, receipts });
+            chain.push(Link::new(id, cost, block, receipts));
             heights.insert(id, i);
         }
-        if chain[0].id != self.first.id() || chain[0].block.is_some() {
+        if chain[0].id != self.first.id() || chain[0].block_span().is_some() {
             return Err("checkpoint genesis link mismatch".into());
         }
         let last_link = chain[height as usize];
         if last_link.id != last_id || last_link.cost != last_cost {
             return Err("checkpoint tip link mismatch".into());
         }
-        let last_span = last_link.block.ok_or_else(|| "tip link missing block span".to_string())?;
+        let last_span =
+            last_link.block_span().ok_or_else(|| "tip link missing block span".to_string())?;
         if last_span.at + 4 + u64::from(last_span.len) != blocks_end {
             return Err("tip block span does not end at blocks_end".into());
         }
-        let last_r_span =
-            last_link.receipts.ok_or_else(|| "tip link missing receipts span".to_string())?;
+        let last_r_span = last_link
+            .receipts_span()
+            .ok_or_else(|| "tip link missing receipts span".to_string())?;
         if last_r_span.at + 4 + u64::from(last_r_span.len) != receipts_end {
             return Err("tip receipts span does not end at receipts_end".into());
         }
@@ -874,10 +984,10 @@ impl Evm {
                 return Ok(());
             }
             let last_link = held.chain[height as usize];
-            let Some(b_span) = last_link.block else {
+            let Some(b_span) = last_link.block_span() else {
                 return Ok(());
             };
-            let Some(r_span) = last_link.receipts else {
+            let Some(r_span) = last_link.receipts_span() else {
                 return Ok(());
             };
             let blocks_end = b_span.at + 4 + u64::from(b_span.len);
@@ -918,11 +1028,11 @@ impl Evm {
             w.write_all(&last_cost.to_le_bytes())?;
             world.write_snapshot(&mut w)?;
             w.write_all(&(chain.len() as u64).to_le_bytes())?;
-            for link in &chain {
+            for link in chain.iter() {
                 w.write_all(&link.id)?;
                 w.write_all(&link.cost.to_le_bytes())?;
-                write_span(&mut w, link.block)?;
-                write_span(&mut w, link.receipts)?;
+                write_span(&mut w, link.block_span())?;
+                write_span(&mut w, link.receipts_span())?;
             }
             w.write_all(&(located.len() as u64).to_le_bytes())?;
             for (tx_hash, (h, idx)) in &located {
@@ -1043,7 +1153,7 @@ impl Evm {
             end = span.at + 4 + u64::from(span.len);
             let id = sealed.id();
             let cost = env.block_gas_cost;
-            held.settle(sealed, Link { id, cost, block: Some(span), receipts: kept });
+            held.settle(sealed, Link::new(id, cost, Some(span), kept));
             replayed += 1;
         }
         drop(blocks);
@@ -1210,7 +1320,7 @@ impl Evm {
             if let Some(b) = held.blocks.get(&link.id) {
                 return Ok(Some(b.clone()));
             }
-            if link.block.is_none() {
+            if link.block_span().is_none() {
                 return Ok(Some(self.first.clone()));
             }
             let Some(files) = &self.files else {
@@ -1337,7 +1447,7 @@ impl Evm {
 
         held.world = held.verified.remove(id).expect("just checked");
         let cost = sealed.cost.expect("a verified block's cost is derived");
-        held.settle(sealed, Link { id: *id, cost, block: Some(block), receipts });
+        held.settle(sealed, Link::new(*id, cost, Some(block), receipts));
         Ok(())
     }
 
@@ -1437,7 +1547,7 @@ fn rebuild(
     // A read that fails says so without saying why: the reason is this node's
     // disk, and the caller is anyone with a socket.
     let unreadable = || Error::Invalid(format!("block {height} could not be read back"));
-    let span = link.block.ok_or_else(unreadable)?;
+    let span = link.block_span().ok_or_else(unreadable)?;
     let raw = blocks(span).map_err(|_| unreadable())?;
     let mut read = raw.len() as u64;
     let mut sealed = Sealed::read(raw).map_err(|_| unreadable())?;
@@ -1446,7 +1556,7 @@ fn rebuild(
     }
     sealed.cost = Some(link.cost);
     if receipts && !sealed.transactions().is_empty() {
-        let span = link.receipts.ok_or_else(unreadable)?;
+        let span = link.receipts_span().ok_or_else(unreadable)?;
         let raw = receipts_of(span).map_err(|_| unreadable())?;
         read += raw.len() as u64;
         sealed.built.receipts =
@@ -1998,7 +2108,7 @@ impl Evm {
             Ok(())
         };
         for (height, link) in (from..).zip(&links) {
-            let b = match (&self.files, link.block) {
+            let b = match (&self.files, link.block_span()) {
                 (Some(files), Some(span)) => {
                     // The header's bloom says which blocks cannot match, and
                     // those are skipped without reading anything behind it.
@@ -4073,7 +4183,7 @@ mod durable {
         let mut headers = c.first.raw.len() as u64;
         let mut blocks = headers;
         for (h, l) in links.iter().enumerate().skip(1) {
-            let span = l.block.expect("recorded");
+            let span = l.block_span().expect("recorded");
             headers += head(files, span, h as u64).expect("a header").1;
             blocks += u64::from(span.len);
         }
@@ -4290,7 +4400,7 @@ mod durable {
             let held = heap().saturating_sub(before) / 1024;
             let index = {
                 let h = c.lock();
-                h.chain.capacity() * std::mem::size_of::<Link>()
+                h.chain.allocated_bytes()
                     + h.heights.capacity() * (32 + 8 + 1)
                     + h.located.capacity() * (32 + 12 + 1)
             };
@@ -4782,5 +4892,34 @@ mod durable {
         let reopened = Evm::open(genesis, &dir).expect("falls back past loose marker");
         assert_eq!(reopened.height(), 1);
         assert_eq!(reopened.last_accepted(), tip);
+    }
+
+    #[test]
+    fn chain_links_compact_layout_and_paging() {
+        assert_eq!(std::mem::size_of::<Link>(), 64);
+        let total = LINK_PAGE_SIZE * 2 + 17;
+        let mut links = ChainLinks::with_capacity(total);
+        for i in 0..total {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let b = (i != 0).then_some(Span { at: i as u64 * 128, len: 64 });
+            let r = (i % 3 == 1).then_some(Span { at: i as u64 * 32, len: 16 });
+            links.push(Link::new(id, i as u64 * 7, b, r));
+        }
+        assert_eq!(links.len(), total);
+        assert!(links.get(total).is_none());
+        assert_eq!(links[0].block_span(), None);
+        assert_eq!(links[0].receipts_span(), None);
+        for (idx, l) in links.iter().enumerate() {
+            assert_eq!(l.cost, idx as u64 * 7);
+            assert_eq!(l.block_span(), (idx != 0).then_some(Span { at: idx as u64 * 128, len: 64 }));
+            assert_eq!(
+                l.receipts_span(),
+                (idx % 3 == 1).then_some(Span { at: idx as u64 * 32, len: 16 })
+            );
+            assert_eq!(links[idx].id, l.id);
+        }
+        // Paged allocation stays tight (3 pages of LINK_PAGE_SIZE instead of 4x doubling).
+        assert_eq!(links.allocated_bytes(), 3 * LINK_PAGE_SIZE * 64);
     }
 }
