@@ -539,6 +539,7 @@ async fn shared_zap_client_call_http_uses_cached_ticket_and_retries_401_with_bea
         reconnect_epoch: AtomicU64::new(0),
         reconnect_notify: Arc::new(Notify::new()),
         stopped: AtomicBool::new(true),
+        error: Mutex::new(None),
         out_tx,
         opcode_subs: Arc::new(Mutex::new(HashMap::new())),
         topic_subs: Arc::new(Mutex::new(HashMap::new())),
