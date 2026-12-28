@@ -141,13 +141,43 @@ REVOKE ALL ON FUNCTION pg_catalog.pg_read_file(text), pg_catalog.pg_read_file(te
 
 REVOKE ALL ON SCHEMA hanzo_ha FROM PUBLIC;
 
--- The timeline the volume's base backup began on: the START TIMELINE of backup_label.old in the data directory, and
--- nothing else of it, nor of any other file.
+-- The timeline the volume's base backup or pg_rewind began on: START TIMELINE (pg_basebackup) or
+-- BACKUP METHOD: pg_rewind + START WAL LOCATION file timeline + optional START TIME epoch of
+-- backup_label.old in the data directory, and nothing else of it, nor of any other file.
 CREATE OR REPLACE FUNCTION hanzo_ha.backup_label_timeline() RETURNS text
-LANGUAGE sql STABLE SECURITY DEFINER
+LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
-  SELECT coalesce(substring(pg_catalog.pg_read_file('backup_label.old', 0, 4096, true) FROM 'START TIMELINE: ([0-9]+)'), '')
+DECLARE
+  txt text := pg_catalog.pg_read_file('backup_label.old', 0, 4096, true);
+  base_tli text;
+  rewind_hex text;
+  started_raw text;
+  started_epoch text;
+BEGIN
+  IF txt IS NULL THEN
+    RETURN '';
+  END IF;
+  base_tli := substring(txt FROM 'START TIMELINE: ([0-9]+)');
+  IF base_tli IS NOT NULL THEN
+    RETURN base_tli;
+  END IF;
+  IF substring(txt FROM 'BACKUP METHOD:[[:space:]]*pg_rewind') IS NOT NULL THEN
+    rewind_hex := substring(txt FROM 'START WAL LOCATION:[^()]*\(file ([0-9A-Fa-f]{8})');
+    IF rewind_hex IS NOT NULL THEN
+      started_raw := substring(txt FROM 'START TIME:[[:space:]]*([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?: [^\r\n]+)?)');
+      IF started_raw IS NOT NULL THEN
+        BEGIN
+          started_epoch := floor(extract(epoch FROM started_raw::timestamptz))::bigint::text;
+        EXCEPTION WHEN OTHERS THEN
+          started_epoch := NULL;
+        END;
+      END IF;
+      RETURN 'rewind:0x' || lower(rewind_hex) || coalesce(':' || started_epoch, '');
+    END IF;
+  END IF;
+  RETURN '';
+END
 $$;
 
 -- Drops the writers already connected: the client sessions of roles that are not superusers, the hook's own

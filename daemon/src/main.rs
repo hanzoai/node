@@ -462,7 +462,9 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("runtime");
-    if let Err(e) = rt.block_on(run()) {
+    let res = rt.block_on(run());
+    rt.shutdown_timeout(std::time::Duration::from_secs(3));
+    if let Err(e) = res {
         eprintln!("hanzod: {e}");
         return ExitCode::from(1);
     }
@@ -652,7 +654,7 @@ async fn run() -> std::io::Result<()> {
         research_sub.clone(),
         idle_notify,
     );
-    network_worker.set_shared_zap(shared_zap);
+    network_worker.set_shared_zap(shared_zap.clone());
     let mesh_fabric = mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
     let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
     let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone(), engine.clone());
@@ -853,6 +855,7 @@ async fn run() -> std::io::Result<()> {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+    me::stop_token_commands();
     if let Some(tr) = target_runner {
         tr.shutdown();
     }
@@ -870,14 +873,15 @@ async fn run() -> std::io::Result<()> {
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
     network_worker.shutdown();
+    shared_zap.stop();
     chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = tokio::time::timeout(system_vm::shutdown_budget(), async {
-        table.stop_all().await;
         engine.unload().await;
-        ha_sub.stop_embedded().await;
         for h in ha_hooks {
             h.shutdown().await;
         }
+        ha_sub.stop_embedded().await;
+        table.stop_all().await;
         if let Some(ec) = embedded_chain {
             let _ = tokio::task::spawn_blocking(move || ec.shutdown()).await;
         }

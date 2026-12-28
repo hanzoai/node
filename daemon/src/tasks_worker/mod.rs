@@ -443,7 +443,11 @@ impl TasksWorker {
     }
 
     pub fn shutdown(&self) {
+        me::stop_token_commands();
         self.stopped.store(true, Ordering::SeqCst);
+        if let Some(ref z) = *self.shared_zap.lock().unwrap() {
+            z.stop();
+        }
         self.wake_notify.notify_waiters();
         self.idle_notify.notify_waiters();
     }

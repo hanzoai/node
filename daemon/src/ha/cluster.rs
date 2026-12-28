@@ -66,6 +66,8 @@ pub const HA_CLUSTER_MEMBERS_KEY: &str = "/hanzo/ha/cluster/members";
 
 /// Most writes one group commit takes; the rest wait for the next.
 const GROUP_MAX: usize = 256;
+/// Transfer budget for large monolithic Quasar snapshot / compacted sync frames (~150-200 MB over ZT links).
+const SNAPSHOT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(180);
 
 struct GroupSlot {
     id: u64,
@@ -820,7 +822,7 @@ impl ZapTransport {
             let mut resp = backend.handle_frame(req).await;
             resp.req_id = req_id;
             let write_timeout = if matches!(resp.msg_type, MSG_SYNC_RESP | MSG_BFT_SYNC_RESP) {
-                self.rpc_timeout.max(Duration::from_secs(60))
+                self.rpc_timeout.max(SNAPSHOT_TRANSFER_TIMEOUT)
             } else {
                 self.rpc_timeout
             };
@@ -1056,19 +1058,24 @@ impl ZapTransport {
                     }
                 }
             }
-            let reply = async {
-                let first = read_frame_async(&mut pc.stream).await?;
-                if want_ack && first.as_ref().is_some_and(|(f, _)| {
-                    f.req_id == req_id && f.flags == SYNC_ACCEPTED
-                        && f.msg_type == msg_type && f.payload.is_empty()
-                }) {
-                    read_frame_async(&mut pc.stream).await
-                } else {
-                    // Earlier servers return the complete response directly.
-                    Ok(first)
+            let reply_res = if want_ack {
+                match tokio::time::timeout_at(deadline, read_frame_async(&mut pc.stream)).await {
+                    Ok(Ok(Some((f, _))))
+                        if f.req_id == req_id
+                            && f.flags == SYNC_ACCEPTED
+                            && f.msg_type == msg_type
+                            && f.payload.is_empty() =>
+                    {
+                        // Snapshot disk hydration + full transfer may take the full `timeout`
+                        // after the peer confirms receipt via `SYNC_ACCEPTED`.
+                        tokio::time::timeout(timeout, read_frame_async(&mut pc.stream)).await
+                    }
+                    other => other,
                 }
+            } else {
+                tokio::time::timeout_at(deadline, read_frame_async(&mut pc.stream)).await
             };
-            match tokio::time::timeout_at(deadline, reply).await {
+            match reply_res {
                 Ok(Ok(Some((resp, _)))) => {
                     if resp.req_id != req_id {
                         last_err = Some(io::Error::new(
@@ -2660,7 +2667,7 @@ impl QuasarBackend {
                     from_rev,
                     force_snapshot,
                 }),
-                self.cfg.rpc_timeout.max(Duration::from_secs(60)),
+                self.cfg.rpc_timeout.max(SNAPSHOT_TRANSFER_TIMEOUT),
             )
             .await
             .map_err(|e| BackendError::Internal(format!("quasar sync rpc: {e}")))?;
@@ -3246,9 +3253,10 @@ impl QuasarBackend {
             let Some(snap) = sync_payload.snapshot else {
                 return PeerReply::Refused;
             };
+            let snap_timeout = timeout.max(SNAPSHOT_TRANSFER_TIMEOUT);
             let snap_resp = match self
                 .transport
-                .call(&peer.addr, MSG_SNAPSHOT, encode_snapshot_payload(&snap), timeout)
+                .call(&peer.addr, MSG_SNAPSHOT, encode_snapshot_payload(&snap), snap_timeout)
                 .await
             {
                 Ok(f) if f.msg_type == MSG_APPEND_RESP => f,

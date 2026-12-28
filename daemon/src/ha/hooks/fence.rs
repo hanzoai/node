@@ -16,9 +16,13 @@ pub struct FenceRecord {
     /// Set when a newer writer superseded this node's primary engine: the
     /// engine's timeline then (`u64::MAX` when none was known). The engine counts as
     /// re-seeded only once it is a standby on a later timeline restored from a base
-    /// backup taken on one; a promote clears the mark.
+    /// backup or pg_rewind taken after the fence; a promote clears the mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reseed_above: Option<u64>,
+    /// Unix timestamp (seconds) when `reseed_above` was first recorded for this fence;
+    /// used to verify `pg_rewind` `START TIME` on the restored volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fenced_at_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,12 +78,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = Fence::new(d.path().join("fence"));
         assert_eq!(f.read().unwrap().epoch, 0);
-        f.persist(FenceRecord { epoch: 5, holder: "a".into(), reseed_above: None }).unwrap();
-        assert!(f.persist(FenceRecord { epoch: 4, holder: "b".into(), reseed_above: None }).is_err());
-        assert_eq!(f.read().unwrap(), FenceRecord { epoch: 5, holder: "a".into(), reseed_above: None });
-        f.persist(FenceRecord { epoch: 6, holder: "b".into(), reseed_above: Some(1) }).unwrap();
+        f.persist(FenceRecord { epoch: 5, holder: "a".into(), reseed_above: None, fenced_at_unix: None }).unwrap();
+        assert!(f.persist(FenceRecord { epoch: 4, holder: "b".into(), reseed_above: None, fenced_at_unix: None }).is_err());
+        assert_eq!(f.read().unwrap(), FenceRecord { epoch: 5, holder: "a".into(), reseed_above: None, fenced_at_unix: None });
+        f.persist(FenceRecord { epoch: 6, holder: "b".into(), reseed_above: Some(1), fenced_at_unix: Some(1_700_000_000) }).unwrap();
         let again = Fence::new(d.path().join("fence")).read().unwrap();
-        assert_eq!((again.epoch, again.reseed_above), (6, Some(1)));
+        assert_eq!((again.epoch, again.reseed_above, again.fenced_at_unix), (6, Some(1), Some(1_700_000_000)));
     }
 
     #[test]
@@ -87,7 +91,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("fence");
         std::fs::write(&p, br#"{"epoch":3,"holder":"a"}"#).unwrap();
-        assert_eq!(Fence::new(p).read().unwrap().reseed_above, None);
+        let rec = Fence::new(&p).read().unwrap();
+        assert_eq!((rec.reseed_above, rec.fenced_at_unix), (None, None));
+        std::fs::write(&p, br#"{"epoch":6,"holder":"evo","reseed_above":6}"#).unwrap();
+        let legacy = Fence::new(p).read().unwrap();
+        assert_eq!((legacy.reseed_above, legacy.fenced_at_unix), (Some(6), None));
     }
 
     #[test]

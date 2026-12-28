@@ -242,7 +242,7 @@ impl HookConfig {
                 let follow = get("HANZO_HA_PG_FOLLOW_CONNINFO")
                     .map(|v| FollowTemplate::parse(&v).map_err(|e| format!("HANZO_HA_PG_FOLLOW_CONNINFO: {e}")))
                     .transpose()?;
-                let sql = PgSessions { conninfo_file: PathBuf::from(file), timeout: Duration::from_secs(10) };
+                let sql = PgSessions { conninfo_file: PathBuf::from(file), timeout: Duration::from_secs(5) };
                 Ok(Arc::new(Hook::new(
                     &self.node,
                     fence,

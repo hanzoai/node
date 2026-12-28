@@ -3,7 +3,7 @@
 
 //! KV hook: fence with `min-replicas-to-write`, promote with `REPLICAOF NO ONE`.
 
-use super::{Backend, BoxFut, Call, HookError, Role};
+use super::{Backend, BackupLabel, BoxFut, Call, HookError, Role};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -124,7 +124,7 @@ impl Backend for KvBackend {
     }
 
     /// A master that resyncs is never marked, so no one asks.
-    fn restored_from(&self) -> BoxFut<'_, Result<Option<u64>, HookError>> {
+    fn restored_from(&self) -> BoxFut<'_, Result<Option<BackupLabel>, HookError>> {
         Box::pin(async { Ok(None) })
     }
 

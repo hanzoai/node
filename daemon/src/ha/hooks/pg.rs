@@ -12,7 +12,7 @@
 //! slot are the operations that widen what the engine does, and each is refused unless its own session says its role
 //! is no superuser.
 
-use super::{Backend, BoxFut, Call, HookError, Role};
+use super::{Backend, BackupLabel, BoxFut, Call, HookError, Role};
 use crate::ha::pg_tls::{conninfo_of, pairs};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -231,6 +231,54 @@ pub(crate) fn quote_lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// What the hook runs to read role, WAL position, WAL timeline, backup label, and whether its role is a superuser
+/// in a single round trip (reducing PQ TLS handshakes and PG session count when `reseed_above` is set).
+const POSITION_WITH_BACKUP: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
+    THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
+    (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+    hanzo_ha.backup_label_timeline(), \
+    current_setting('is_superuser')";
+
+/// Parse `hanzo_ha.backup_label_timeline()` return values:
+/// - `""` -> `None`
+/// - `"<decimal>"` -> `BaseBackup { timeline }`
+/// - `"rewind:<0xhex|decimal>[:<epoch>]"` -> `Rewind { branch_timeline, started_at_unix }`
+pub(crate) fn parse_backup_label(raw: &str) -> Result<Option<BackupLabel>, HookError> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if let Some(rest) = raw.strip_prefix("rewind:") {
+        let mut parts = rest.split(':');
+        let tli_raw = parts.next().unwrap_or("");
+        let branch_timeline = if let Some(hex) = tli_raw.strip_prefix("0x").or_else(|| tli_raw.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16)
+        } else if tli_raw.len() == 8 && tli_raw.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F')) {
+            u64::from_str_radix(tli_raw, 16)
+        } else {
+            tli_raw.parse::<u64>()
+        }
+        .ok()
+        .filter(|t| *t > 0)
+        .ok_or_else(|| HookError::Engine(format!("bad rewind timeline {raw:?}")))?;
+        let started_at_unix = match parts.next() {
+            Some(ep) if !ep.is_empty() => Some(
+                ep.parse::<u64>()
+                    .map_err(|_| HookError::Engine(format!("bad rewind timestamp {raw:?}")))?,
+            ),
+            _ => None,
+        };
+        if parts.next().is_some() {
+            return Err(HookError::Engine(format!("bad backup label {raw:?}")));
+        }
+        return Ok(Some(BackupLabel::Rewind { branch_timeline, started_at_unix }));
+    }
+    raw.parse::<u64>()
+        .ok()
+        .filter(|t| *t > 0)
+        .map(|timeline| Some(BackupLabel::BaseBackup { timeline }))
+        .ok_or_else(|| HookError::Engine(format!("bad backup timeline {raw:?}")))
+}
+
 impl<S: Sql> Backend for PgBackend<S> {
     fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
         Box::pin(async move {
@@ -266,24 +314,48 @@ impl<S: Sql> Backend for PgBackend<S> {
         true
     }
 
-    /// A volume restored from a base backup keeps the label of it beside the data
-    /// (`backup_label.old`), and the label names the timeline the backup began on. A
-    /// volume that was never restored has none; a role that cannot call the function that
-    /// reads it (`provision.sql`) gets an error.
-    fn restored_from(&self) -> BoxFut<'_, Result<Option<u64>, HookError>> {
+    /// A volume restored from a base backup or pg_rewind keeps the label beside the data
+    /// (`backup_label.old`). A volume that was never restored has none; a role that cannot call
+    /// the function that reads it (`provision.sql`) gets an error.
+    fn restored_from(&self) -> BoxFut<'_, Result<Option<BackupLabel>, HookError>> {
         Box::pin(async move {
             let r = self.sql.rows(BACKUP_TIMELINE).await?;
             let row = r.first().filter(|r| r.len() == 2).ok_or_else(|| HookError::Engine("no backup label row".into()))?;
             unprivileged(row.get(1).map(String::as_str))?;
-            if row[0].is_empty() {
-                return Ok(None);
+            parse_backup_label(&row[0])
+        })
+    }
+
+    fn role_position_and_backup(
+        &self,
+    ) -> BoxFut<'_, Result<(Role, u64, Option<u64>, Result<Option<BackupLabel>, HookError>), HookError>> {
+        Box::pin(async move {
+            match self.sql.rows(POSITION_WITH_BACKUP).await {
+                Ok(r) => {
+                    let row = r
+                        .first()
+                        .filter(|r| r.len() == 5)
+                        .ok_or_else(|| HookError::Engine("no position row".into()))?;
+                    unprivileged(row.get(4).map(String::as_str))?;
+                    let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
+                    let pos = row[1]
+                        .split('.')
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .ok_or_else(|| HookError::Engine(format!("bad lsn {:?}", row[1])))?;
+                    let timeline = u64::from_str_radix(&row[2], 16)
+                        .ok()
+                        .filter(|t| *t > 0)
+                        .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
+                    let backup = parse_backup_label(&row[3]);
+                    Ok((role, pos, Some(timeline), backup))
+                }
+                Err(e) if lacks_the_right(&e) => {
+                    let (role, pos, timeline) = self.role_position().await?;
+                    Ok((role, pos, timeline, Err(e)))
+                }
+                Err(e) => Err(e),
             }
-            row[0]
-                .parse::<u64>()
-                .ok()
-                .filter(|t| *t > 0)
-                .map(Some)
-                .ok_or_else(|| HookError::Engine(format!("bad backup timeline {:?}", row[0])))
         })
     }
 
@@ -449,6 +521,8 @@ pub(crate) mod tests {
         pub timeline: u64,
         /// The timeline the volume's base backup began on, if the volume was restored from one.
         pub backup: Option<u64>,
+        /// Raw `backup_label_timeline()` result override for `pg_rewind` and error-path testing.
+        pub backup_raw: Option<String>,
         /// The role may not read the data directory's files.
         pub no_files: bool,
         /// The role the hook connects as is a superuser (it should not be).
@@ -562,9 +636,17 @@ pub(crate) mod tests {
                 let su = if is_super(&p) { "on" } else { "off" }.to_string();
                 if sql == BACKUP_TIMELINE {
                     if p.no_files {
-                        return Err(HookError::Engine("fake: permission denied for function backup_label_timeline".into()));
+                        return Err(HookError::Engine("fake: permission denied for function backup_label_timeline (SQLSTATE 42501)".into()));
                     }
-                    return Ok(vec![vec![p.backup.map(|t| t.to_string()).unwrap_or_default(), su]]);
+                    let b = p.backup_raw.clone().unwrap_or_else(|| p.backup.map(|t| t.to_string()).unwrap_or_default());
+                    return Ok(vec![vec![b, su]]);
+                }
+                if sql == POSITION_WITH_BACKUP {
+                    if p.no_files {
+                        return Err(HookError::Engine("fake: permission denied for function backup_label_timeline (SQLSTATE 42501)".into()));
+                    }
+                    let b = p.backup_raw.clone().unwrap_or_else(|| p.backup.map(|t| t.to_string()).unwrap_or_default());
+                    return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline), b, su]]);
                 }
                 if sql == IN_RECOVERY {
                     return Ok(vec![vec![p.recovery.to_string(), su]]);
@@ -903,7 +985,7 @@ pub(crate) mod tests {
         sent.extend(log);
 
         assert!(sent.len() >= 12, "{sent:?}");
-        for sql in [IN_RECOVERY, BACKUP_TIMELINE, DROP_WRITERS] {
+        for sql in [IN_RECOVERY, BACKUP_TIMELINE, POSITION_WITH_BACKUP, DROP_WRITERS] {
             sent.push(sql.to_string());
         }
         for sql in sent {
@@ -1229,5 +1311,38 @@ pub(crate) mod tests {
             ]),
             "ANY 2 (sql_0, sql_1, sql_2, sql_3, sql_4)"
         );
+    }
+
+    #[test]
+    fn backup_label_parser_supports_basebackup_and_pg_rewind() {
+        assert_eq!(parse_backup_label("").unwrap(), None);
+        assert_eq!(
+            parse_backup_label("11").unwrap(),
+            Some(BackupLabel::BaseBackup { timeline: 11 })
+        );
+        assert_eq!(
+            parse_backup_label("rewind:0x00000006:1797899246").unwrap(),
+            Some(BackupLabel::Rewind {
+                branch_timeline: 6,
+                started_at_unix: Some(1797899246),
+            })
+        );
+        assert_eq!(
+            parse_backup_label("rewind:0x0000000a").unwrap(),
+            Some(BackupLabel::Rewind {
+                branch_timeline: 10,
+                started_at_unix: None,
+            })
+        );
+        assert_eq!(
+            parse_backup_label("rewind:6:1797899246").unwrap(),
+            Some(BackupLabel::Rewind {
+                branch_timeline: 6,
+                started_at_unix: Some(1797899246),
+            })
+        );
+        assert!(parse_backup_label("0").is_err());
+        assert!(parse_backup_label("rewind:0").is_err());
+        assert!(parse_backup_label("rewind:0x00000006:not_ts").is_err());
     }
 }
