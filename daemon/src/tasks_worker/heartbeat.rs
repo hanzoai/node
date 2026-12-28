@@ -5,6 +5,7 @@
 
 use super::delivery::http_json_post;
 use super::{rfc3339_now, TasksWorker, ENGINE_API, FLEET_NS, JOBS_NS, LEGACY_JOBS_NS};
+use crate::machine::task_claims;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ impl TasksWorker {
         }
 
         let reg = self.registration_payload(&cfg.worker_id);
+        let claim_mode = task_claims::mode(cfg.queue_only);
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
         let placement = self.placement(&cfg).await;
@@ -61,6 +63,7 @@ impl TasksWorker {
             let ts = rfc3339_now();
             let hb_body = json!({
                 "details": {
+                    "task_claim_mode": claim_mode,
                     "gpus": gpus_count,
                     "ts": ts,
                     "busy": is_busy,
@@ -100,6 +103,7 @@ impl TasksWorker {
 
     pub async fn heartbeat_only(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
+        let claim_mode = task_claims::mode(cfg.queue_only);
         let (busy_reason, gpu_util) = self.busy_status().await;
         let is_busy = busy_reason.is_some();
         {
@@ -120,6 +124,7 @@ impl TasksWorker {
             let ts = rfc3339_now();
             let hb_body = json!({
                 "details": {
+                    "task_claim_mode": claim_mode,
                     "gpus": gpus_count,
                     "ts": ts,
                     "busy": is_busy,

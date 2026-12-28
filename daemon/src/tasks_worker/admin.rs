@@ -11,6 +11,7 @@ use super::{
     gpu_lease, hardware, rfc3339_now, sanitize_hostname, GrantOpError, TasksWorker, TrustedGrant,
     WorkerConfigPatch, JOBS_NS,
 };
+use crate::machine::task_claims;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
@@ -39,6 +40,7 @@ impl TasksWorker {
             "linked": st.linked,
             "sse_connected": st.sse_connected,
             "worker_id": cfg.worker_id,
+            "task_claim_mode": task_claims::mode(cfg.queue_only),
             "hostname": self.hw.hostname,
             "cloud_api": cfg.cloud_api,
             "namespace": JOBS_NS,
@@ -283,6 +285,7 @@ impl TasksWorker {
 
     pub(super) fn registration_payload(&self, worker_id: &str) -> Value {
         let cap = self.effective();
+        let claim_mode = task_claims::mode(self.cfg.lock().unwrap().queue_only);
         let gpus: &[hardware::GpuInventory] = if cap.gpus == 0 { &[] } else { &self.hw.gpus };
         let mut reg = json!({
             "hostname": worker_id,
@@ -294,6 +297,7 @@ impl TasksWorker {
             "physical": self.physical(),
             "version": format!("hanzod/{}", env!("CARGO_PKG_VERSION")),
             "jobQueue": JOBS_NS,
+            "task_claim_mode": claim_mode,
             "gpus": gpus,
             "nicLinkGbps": crate::disagg_router::detect_host_nic_link_gbps(),
             "capabilities": self.capabilities(),

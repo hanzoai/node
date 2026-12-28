@@ -381,6 +381,7 @@ async fn queue_worker() -> std::io::Result<()> {
         idle_notify,
     );
     worker.queue_only();
+    eprintln!("hanzod worker: standalone mode reports Tasks leases without signed device acknowledgements");
     let _handle = worker.spawn();
     eprintln!("hanzod worker: serving {:?}", worker.claim_queues());
     #[cfg(unix)]

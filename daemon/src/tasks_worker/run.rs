@@ -121,7 +121,12 @@ impl TasksWorker {
             if !super::is_device_id(&id) {
                 return None;
             }
-            crate::machine::task_claims::enter(&job.cfg.cloud_api, &id, &v.task_claim)
+            crate::machine::task_claims::enter(
+                job.cfg.queue_only,
+                &job.cfg.cloud_api,
+                &id,
+                &v.task_claim,
+            )
         });
         let mut paused_by_operator = false;
         let outcome = tokio::select! {

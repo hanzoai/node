@@ -52,7 +52,8 @@ mod tests {
         let id = "device";
         let beat = json!({"busy":1, "version":"current"});
         let reference = "a".repeat(64);
-        let active = super::super::task_claims::enter("beat-service", id, &reference).unwrap();
+        let active =
+            super::super::task_claims::enter(false, "beat-service", id, &reference).unwrap();
         let refs = super::super::task_claims::current("beat-service", id);
         let envelope = body(&pair, id, &beat, &refs);
         let msg = envelope["beat"].as_str().unwrap();

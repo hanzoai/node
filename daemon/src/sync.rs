@@ -931,6 +931,7 @@ impl SyncCore {
                 let cfg = core_hb.config();
                 let base_secs = cfg.heartbeat_interval_secs.max(10);
                 let mut sleep_secs = base_secs;
+                let mut registered_device = None;
                 if cfg.compute_mining {
                     let beaten = core_hb.heartbeat().await.is_ok();
                     if core_hb.revoked() {
@@ -952,15 +953,20 @@ impl SyncCore {
                         }
                     } else if beaten {
                         unsupported_logged = false;
+                        let st = core_hb.state.lock().unwrap();
+                        if st.compute.registered {
+                            registered_device = st.compute.machine_id.clone();
+                        }
                     }
                     sleep_secs = next_heartbeat_sleep_secs(base_secs, refused);
                 }
-                let mut remaining = sleep_secs;
-                while remaining > 0 && !core_hb.is_stopped() {
-                    let chunk = remaining.min(5);
-                    tokio::time::sleep(Duration::from_secs(chunk)).await;
-                    remaining -= chunk;
-                }
+                crate::machine::task_claims::wait_for_heartbeat(
+                    sleep_secs,
+                    &cfg.cloud_api,
+                    registered_device.as_deref(),
+                    || core_hb.is_stopped(),
+                )
+                .await;
             }
         });
     }
