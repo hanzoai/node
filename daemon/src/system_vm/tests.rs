@@ -141,6 +141,20 @@ printf 'eof\n' >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
     assert_eq!(st.restarts, 0);
     assert!(st.zap_endpoint.as_deref().is_some_and(|e| e.starts_with("zap+unix://")));
 
+    // Verify `job:system-vm:k3s-node` in memory-admission.json records the `hanzo-vm`
+    // child PID rather than `hanzod`'s PID so `hanzo-engine` credits VM RSS accurately.
+    let child_pid = st.pid.unwrap();
+    assert_ne!(child_pid, std::process::id());
+    let active = memory_admission::active_leases_at(&mem_ledger).unwrap();
+    let vm_lease = active
+        .iter()
+        .find(|l| l.model_id == "job:system-vm:k3s-node")
+        .expect("system-vm lease must be present in memory-admission.json");
+    assert_eq!(
+        vm_lease.pid, child_pid,
+        "system-vm lease must carry hanzo-vm child PID, not hanzod PID"
+    );
+
     let argv = std::fs::read_to_string(dir.path().join("system/k3s-node/argv")).unwrap();
     assert!(argv.contains("--persist=k3s-node"));
     assert!(!argv.contains("--no-copy-rootfs"));
@@ -211,6 +225,16 @@ done
     let st = svm.status();
     assert_eq!(st.consecutive_failures, 0);
     assert_eq!(st.backoff_ms, 0);
+    let respawned_pid = st.pid.expect("respawned VM must report child PID");
+    let active = memory_admission::active_leases_at(&mem_ledger).unwrap();
+    let vm_lease = active
+        .iter()
+        .find(|l| l.model_id == "job:system-vm:k3s-node")
+        .expect("respawned system-vm lease must exist");
+    assert_eq!(
+        vm_lease.pid, respawned_pid,
+        "respawned system-vm lease must carry new hanzo-vm child PID"
+    );
 
     let stopped = svm.stop("test").await;
     assert_eq!(stopped.state, "stopped");

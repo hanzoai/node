@@ -32,6 +32,7 @@ impl TasksWorker {
         by_grant: bool,
         target_gpu_index: Option<usize>,
         shared_engine_url: Option<&str>,
+        reservation: Option<&crate::memory_admission::JobReservation>,
     ) -> Result<Value, String> {
         if is_queue_job {
             if !matches!(act_type, "hanzod.run" | "echo") {
@@ -189,6 +190,20 @@ impl TasksWorker {
                 if let Some(url) = shared_engine_url {
                     env.push(("HANZO_ENGINE_URL".to_string(), url.to_string()));
                 }
+                let on_spawn: Option<Arc<dyn Fn(u32) + Send + Sync>> = reservation.map(|res| {
+                    env.push((
+                        crate::memory_admission::ADMISSION_LEASE_ID_ENV.to_string(),
+                        res.model_id().to_string(),
+                    ));
+                    let handle = res.lease_handle();
+                    Arc::new(move |pid: u32| {
+                        if let Err(e) = handle.update_pid(pid) {
+                            eprintln!(
+                                "hanzod tasks_worker: failed to update admission lease pid to {pid}: {e}"
+                            );
+                        }
+                    }) as Arc<dyn Fn(u32) + Send + Sync>
+                });
                 let req = ExecuteResearchReq {
                     id: Some(attempt::receipt_id(wf_id, execution_id, attempt)),
                     hypothesis_id,
@@ -219,7 +234,7 @@ impl TasksWorker {
                 let _own = Own::hold(&self.own_research);
                 let run = self
                     .research
-                    .execute("tasks-worker", req)
+                    .execute_with_spawn_hook("tasks-worker", req, on_spawn)
                     .await
                     .map_err(|e| e.to_string())?;
                 if run.status == "complete" {

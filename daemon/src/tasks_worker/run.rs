@@ -83,6 +83,7 @@ impl TasksWorker {
                     job.by_grant,
                     job.target_gpu_index,
                     job.shared_engine_url.as_deref(),
+                    job.reservation.as_ref(),
                 )) => r,
                 _ = tokio::time::sleep(job.slice_limit.unwrap_or_default()), if job.slice_limit.is_some() => {
                     Err("research window ended".to_string())
