@@ -906,6 +906,12 @@ fn pulsar_receipts_require_both_signatures_and_a_finalized_epoch() {
         assert!(submit(&replay).is_err());
         assert_eq!(m.height(), 3);
         let completed = submit(&proof).unwrap();
+        // Same synthetic response consumed by Go's independent CIRCL verifier.
+        let fixture: Value = serde_json::from_str(include_str!("vectors/rust-mvm-receipt.json")).unwrap();
+        assert_eq!(fixture["publicKey"], encode_prefixed(&ec.group_public_key));
+        let mut observed = completed.clone();
+        observed["timestamp"] = fixture["result"]["timestamp"].clone();
+        assert_eq!(observed, fixture["result"]);
         assert_eq!(completed["status"], "completed");
         assert_eq!(completed["signature"], proof["signature"]);
         assert!(submit(&proof).is_err());
