@@ -222,3 +222,16 @@ listed in [NOTICE](NOTICE).
 Computer route CI retry after lux-rs/node fetch failure.
 
 Computer route CI retry after deploy token provisioning.
+
+### Embedded validator startup readiness
+
+When embedded validation is configured, the daemon returns HTTP 503 on
+`/readyz` until a live worker reports running chain slots. Configuration
+failures, aborted startup and worker exit keep the daemon unready. The
+response contains only the boolean fields `ok` and `ready`. Use `/healthz`
+for process liveness. An installation with validation disabled has no
+validator readiness dependency.
+
+A deployment still needs to check its expected genesis hashes, public RPC
+responses, peer quorum and ledger agreement before advancing the rollout.
+Do not use local readiness to authorize settlement.

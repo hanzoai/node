@@ -4,13 +4,16 @@
 //! In-memory MVCC B-tree index backed by ZAPDB v3 (`zapdb/`).
 //! Semantics match `pkg/drivers/quasar/store.go` with atomic LSM compaction.
 
-use crate::ha::backend::{key_in_range, BackendError, BatchOp, Event, EventBatch, KeyValue};
+use crate::ha::backend::{
+    below, key_in_range, BackendError, BatchOp, Event, EventBatch, KeyValue,
+};
 use crate::ha::hardstate::{self, Fault, MAX_TERM};
 use crate::ha::wal::ReplayStats;
 use crate::ha::zap::{SnapshotData, SyncResp, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
@@ -115,6 +118,26 @@ impl Entry {
         Self::from_record_offloaded(rec, prev, false)
     }
 
+    fn into_record_offloaded(
+        rec: WalRecord,
+        prev: Option<Weak<Entry>>,
+        value_on_disk: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            term: rec.term,
+            revision: rec.revision,
+            key: rec.key,
+            value: if value_on_disk { None } else { rec.value },
+            value_on_disk,
+            create_revision: rec.create_revision,
+            version: rec.version,
+            lease: rec.lease,
+            created: rec.created,
+            deleted: rec.deleted,
+            prev,
+        })
+    }
+
     fn from_record_offloaded(
         rec: &WalRecord,
         prev: Option<Weak<Entry>>,
@@ -200,6 +223,9 @@ pub struct MvccStore {
     /// acknowledged entry in it; any other refusal, and a panic under the
     /// commit lock, set `BROKEN`, which only a restart clears.
     fault: AtomicU8,
+    /// The keys [`Self::children`] has looked at.
+    #[cfg(test)]
+    pub(crate) steps: AtomicU64,
     dir: PathBuf,
     wal: ZapdbWal,
     notify_tx: watch::Sender<i64>,
@@ -246,7 +272,8 @@ impl MvccStore {
                 ),
             ));
         }
-        let loaded = Loaded::from(&snap, Some(&offloaded));
+        let loaded = Loaded::from_owned(snap, Some(&offloaded));
+        trim_allocator();
         let (notify_tx, _) = watch::channel(loaded.cur_rev);
 
         Ok(Arc::new(Self {
@@ -258,6 +285,8 @@ impl MvccStore {
             last_entry_term: AtomicU64::new(loaded.last_entry_term),
             closed: AtomicBool::new(false),
             fault: AtomicU8::new(SOUND),
+            #[cfg(test)]
+            steps: AtomicU64::new(0),
             dir: dir.to_path_buf(),
             wal,
             notify_tx,
@@ -347,7 +376,7 @@ impl MvccStore {
         let _cguard = self.commit_lock()?;
         self.wal.reopen()?;
         let (snap, _, offloaded) = self.wal.replay_index(floor_offload_min_bytes())?;
-        let loaded = Loaded::from(&snap, Some(&offloaded));
+        let loaded = Loaded::from_owned(snap, Some(&offloaded));
         let mut inner = self.inner.write().unwrap();
         let held_rev = self.current_revision.load(Ordering::Acquire);
         let held_term = self.last_entry_term.load(Ordering::Acquire);
@@ -376,6 +405,7 @@ impl MvccStore {
         drop(inner);
         drop(_cguard);
         let _ = self.notify_tx.send(rev);
+        trim_allocator();
         Ok(())
     }
 
@@ -980,14 +1010,15 @@ impl MvccStore {
 
     // ── Durable Commit & Snapshot Install ────────────────────────────────────
 
-    /// Lets a write through to the log. A store that ran out of room tries to
-    /// recover first; a broken one refuses.
+    /// Lets a write through to the log, under the commit lock: a write that
+    /// waited there while another failed is refused as well. Only `recover`
+    /// brings back a store that ran out of room, and only its owner calls it.
     fn admit(&self) -> Result<(), BackendError> {
         match self.fault() {
             None => Ok(()),
-            Some(Fault::Full) => self
-                .recover()
-                .map_err(|e| BackendError::Internal(format!("quasar store: out of room: {e}"))),
+            Some(Fault::Full) => Err(BackendError::Internal(
+                "quasar store: out of room; refused until the member has recovered".into(),
+            )),
             Some(Fault::Broken) => Err(BackendError::Internal(
                 "quasar store: the log failed; restart the member".into(),
             )),
@@ -1009,10 +1040,10 @@ impl MvccStore {
                 "a key outside 1..={MAX_KEY_LEN} bytes"
             )));
         }
-        self.admit()?;
         let _cguard = self
             .commit_lock()
             .map_err(|e| BackendError::Internal(e.to_string()))?;
+        self.admit()?;
         // An entry already held is passed over below, which is right only for the same entry. The
         // caller compared them before this lock, and a log that came back from a full disk can
         // hold one more: the write the disk refused. Passing over a different entry would confirm
@@ -1132,6 +1163,7 @@ impl MvccStore {
                     }
                 }
             }
+            trim_allocator();
         }
         drop(_cguard);
 
@@ -1181,10 +1213,10 @@ impl MvccStore {
                 "a snapshot key outside 1..={MAX_KEY_LEN} bytes"
             )));
         }
-        self.admit()?;
         let _cguard = self
             .commit_lock()
             .map_err(|e| BackendError::Internal(e.to_string()))?;
+        self.admit()?;
         if snap.current_revision < self.current_revision.load(Ordering::Acquire) {
             return Ok(false);
         }
@@ -1766,6 +1798,52 @@ impl MvccStore {
         }
     }
 
+    /// The keys one level below `prefix`, which ends in '/'. The first key found further down
+    /// names the child it belongs to, and the walk goes on after all that is below that child:
+    /// the cost is that of the children, however much each of them holds.
+    pub fn children(
+        &self,
+        prefix: &str,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Vec<KeyValue>), BackendError> {
+        let mut found = Vec::new();
+        let inner = self.inner.read().unwrap();
+        let rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        if revision > 0 {
+            if revision > rev {
+                return Err(BackendError::FutureRev);
+            }
+            if revision < compact_rev {
+                return Err(BackendError::Compacted { compact_rev });
+            }
+        }
+        let mut range = inner.keys.range::<str, _>((Bound::Excluded(prefix), Bound::Unbounded));
+        while let Some((k, hist)) = range.next() {
+            #[cfg(test)]
+            self.steps.fetch_add(1, Ordering::Relaxed);
+            let Some(rest) = k.strip_prefix(prefix) else {
+                break;
+            };
+            match rest.find('/') {
+                None => found.extend(live_at(hist, revision)),
+                Some(i) => {
+                    let next = below(&k[..prefix.len() + i + 1]);
+                    range = inner
+                        .keys
+                        .range::<str, _>((Bound::Included(next.as_str()), Bound::Unbounded));
+                }
+            }
+        }
+        drop(inner);
+        let kvs = found
+            .iter()
+            .map(|e| e.to_key_value_with(&self.wal, keys_only))
+            .collect();
+        Ok((rev, kvs))
+    }
+
     pub fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
         self.scan_visible(key, end, 0, revision, |_| {})
     }
@@ -1853,6 +1931,16 @@ impl MvccStore {
     }
 }
 
+/// What a key holds at `revision`, or now for 0 and below, unless it is deleted there.
+fn live_at(hist: &[Arc<Entry>], revision: i64) -> Option<Arc<Entry>> {
+    let e = if revision > 0 {
+        at_revision_hist(hist, revision)
+    } else {
+        hist.last()
+    };
+    e.filter(|e| !e.deleted).cloned()
+}
+
 fn latest_in<'a>(inner: &'a StoreInner, key: &str) -> Option<&'a Arc<Entry>> {
     inner.keys.get(key).and_then(|h| h.last())
 }
@@ -1892,7 +1980,61 @@ struct Loaded {
     last_entry_term: u64,
 }
 
+#[inline]
+fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
+
 impl Loaded {
+    fn from_owned(snap: SnapshotData, pre_offloaded: Option<&HashSet<String>>) -> Self {
+        let mut inner = StoreInner {
+            generation: 0,
+            log: Vec::new(),
+            keys: BTreeMap::new(),
+        };
+        let mut term: u64 = 0;
+        let mut compact_rev: i64 = 0;
+        let mut cur_rev: i64 = 0;
+        let mut last_entry_term: u64 = 0;
+        if snap.current_revision > 0
+            || !snap.floor_entries.is_empty()
+            || !snap.log_entries.is_empty()
+            || snap.term > 0
+        {
+            load_snapshot_owned_into(
+                &mut inner,
+                &mut term,
+                &mut compact_rev,
+                &mut cur_rev,
+                &mut last_entry_term,
+                snap,
+                pre_offloaded,
+                floor_offload_min_bytes(),
+            );
+        }
+        if term > MAX_TERM {
+            term = inner
+                .keys
+                .values()
+                .flatten()
+                .map(|e| e.term)
+                .filter(|t| *t <= MAX_TERM)
+                .max()
+                .unwrap_or(0);
+        }
+        Self {
+            inner,
+            term,
+            compact_rev,
+            cur_rev,
+            last_entry_term,
+        }
+    }
+
+    #[cfg(test)]
     fn from(snap: &SnapshotData, pre_offloaded: Option<&HashSet<String>>) -> Self {
         let mut inner = StoreInner {
             generation: 0,
@@ -1938,6 +2080,57 @@ impl Loaded {
             cur_rev,
             last_entry_term,
         }
+    }
+}
+
+fn load_snapshot_owned_into(
+    inner: &mut StoreInner,
+    term: &mut u64,
+    compact_rev: &mut i64,
+    cur_rev: &mut i64,
+    last_entry_term: &mut u64,
+    snap: SnapshotData,
+    pre_offloaded: Option<&HashSet<String>>,
+    offload_min_bytes: usize,
+) {
+    inner.keys.clear();
+    inner.log.clear();
+    if snap.term > *term {
+        *term = snap.term;
+    }
+    *compact_rev = snap.compact_revision;
+    *cur_rev = snap.current_revision;
+    *last_entry_term = snap.last_entry_term;
+
+    for rec in snap.floor_entries {
+        let on_disk = match pre_offloaded {
+            Some(set) => set.contains(&rec.key),
+            None => {
+                offload_min_bytes > 0
+                    && !rec.deleted
+                    && rec
+                        .value
+                        .as_ref()
+                        .is_some_and(|v| v.len() >= offload_min_bytes)
+            }
+        };
+        let hist = inner.keys.entry(rec.key.clone()).or_default();
+        let prev = hist.last().map(Arc::downgrade);
+        let e = Entry::into_record_offloaded(rec, prev, on_disk);
+        hist.push(e);
+    }
+
+    inner.log.reserve(snap.log_entries.len());
+    let snap_cur_rev = snap.current_revision;
+    for rec in snap.log_entries {
+        let hist = inner.keys.entry(rec.key.clone()).or_default();
+        let prev = hist.last().map(Arc::downgrade);
+        let e = Entry::into_record_offloaded(rec, prev, false);
+        if e.revision == snap_cur_rev {
+            *last_entry_term = e.term;
+        }
+        hist.push(Arc::clone(&e));
+        inner.log.push(e);
     }
 }
 
@@ -2109,6 +2302,17 @@ pub enum GroupOut {
 }
 
 pub type GroupResult = Result<GroupOut, BackendError>;
+
+#[cfg(test)]
+mod children_tests;
+
+#[cfg(test)]
+impl MvccStore {
+    /// Whatever needs the commit lock waits until the guard is dropped.
+    pub(crate) fn hold_commits(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.commit_mu.lock().unwrap()
+    }
+}
 
 #[cfg(test)]
 mod group_tests {
@@ -2519,11 +2723,26 @@ mod fault_tests {
     }
 
     #[test]
-    fn a_write_to_a_store_that_ran_out_of_room_recovers_it_first() {
+    fn a_store_out_of_room_refuses_every_write_until_it_is_brought_back() {
         let (dir, store) = open_with(2);
+        let snap = SnapshotData {
+            term: 1,
+            compact_revision: 0,
+            current_revision: 3,
+            last_entry_term: 1,
+            floor_entries: Vec::new(),
+            log_entries: (1..=3).map(|r| entry(1, r, &format!("/k{r}"), "v")).collect(),
+        };
         store.log_failed(&enospc());
+        // A new entry, one it holds already and a snapshot: none brings it back.
+        assert!(store.commit_records(&[entry(1, 3, "/k3", "v3")]).is_err());
+        assert!(store.commit_records(&[entry(1, 2, "/k2", "v2")]).is_err());
+        assert!(store.install_snapshot(&snap).is_err());
+        assert_eq!(store.fault(), Some(Fault::Full));
+        assert_eq!(store.current_revision(), 2);
+
+        store.recover().unwrap();
         store.commit_records(&[entry(1, 3, "/k3", "v3")]).unwrap();
-        assert!(!store.failed());
         drop(store);
         let again = MvccStore::open(dir.path(), true).unwrap();
         assert_eq!(
@@ -2531,6 +2750,21 @@ mod fault_tests {
             3,
             "the write after recovery was not durable"
         );
+    }
+
+    #[test]
+    fn a_write_that_waited_while_the_disk_filled_up_is_refused() {
+        let (_dir, store) = open_with(2);
+        let held = store.commit_mu.lock().unwrap();
+        let waiting = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || store.commit_records(&[entry(1, 3, "/k3", "v3")]))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        store.log_failed(&enospc());
+        drop(held);
+        assert!(waiting.join().unwrap().is_err(), "a write went on after the disk was full");
+        assert_eq!(store.current_revision(), 2);
     }
 
     #[test]
@@ -2551,6 +2785,7 @@ mod fault_tests {
         let rival = [entry(2, 3, "/k3", "second"), entry(2, 4, "/k4", "second")];
         // What a member checks before it commits finds nothing: entry 3 is not in the index yet.
         assert!(!store.conflicts_with_log(&rival));
+        store.recover().unwrap();
         assert!(
             store.commit_records(&rival).is_err(),
             "an entry was confirmed that this store does not hold"
@@ -2560,6 +2795,7 @@ mod fault_tests {
 
         // The same entry, sent again, is confirmed.
         let (_dir, store) = refused();
+        store.recover().unwrap();
         store.commit_records(&[entry(1, 3, "/k3", "first")]).unwrap();
         assert_eq!(store.current_revision(), 3);
     }

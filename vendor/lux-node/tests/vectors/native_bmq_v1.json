@@ -1,0 +1,101 @@
+{
+  "cases": [
+    {
+      "lock": {
+        "amount": "1000000000000000000",
+        "destChainId": 36963,
+        "lockBlockHeight": 12345,
+        "lockTxHash": "0x747117cf660f2ca2cc2e41f3c3a59fd0f4bff41c3981aaff9985bbfaf6d9357b",
+        "nonce": 0,
+        "recipient": "bob",
+        "sender": "alice",
+        "sourceChainId": 96369,
+        "token": "LUX",
+        "warpProof": "0x01020304"
+      },
+      "name": "lux-to-hanzo",
+      "requestId": "0x4e17945bfa652b93be12ff99bc6d6c1088ff6a1676ac6b7eb79d1bddd49d67de",
+      "sign": {
+        "keySetId": "mldsa65-epoch-1",
+        "messageHash": "0xea5c426299c692f019268d3d435b2d143699451d54f48bcb9cae2ca0ff6e2c17",
+        "nonce": 0,
+        "protocol": "mldsa65",
+        "requester": "validator-1"
+      },
+      "transferId": "0xf50d9ca5f90759aafc6675d0b46ee1d4a9004e60710e188a98f917cbaf496bf7"
+    },
+    {
+      "lock": {
+        "amount": "1",
+        "destChainId": 200200,
+        "lockBlockHeight": 12345,
+        "lockTxHash": "0xd6b8baa105ee51b660f8a8d917015b844ec12bb551018b9997dca950dfa32ca9",
+        "nonce": 42,
+        "recipient": "bob",
+        "sender": "alice",
+        "sourceChainId": 36963,
+        "token": "AI",
+        "warpProof": "0x01020304"
+      },
+      "name": "hanzo-to-zoo",
+      "requestId": "0x00ec7d51844594e550a77b22ca93519b4bde4debf06fc979bc20d00476e84afa",
+      "sign": {
+        "keySetId": "pulsar65-epoch-1",
+        "messageHash": "0x76fa6159eec1a70eecdfd5010e885797656d3978edf092b6ff0d1656040f7bbd",
+        "nonce": 42,
+        "protocol": "pulsar65",
+        "requester": "validator-1"
+      },
+      "transferId": "0x4ba3cb2a900935128b2c6e758f4d18ae9a2111e09200b41b3d87fb3e9c450b8d"
+    },
+    {
+      "lock": {
+        "amount": "18446744073709551616",
+        "destChainId": 96369,
+        "lockBlockHeight": 12345,
+        "lockTxHash": "0x2715cf1683bb6b99e46c2fcf8fae9badc94c962c5544a1923c2cf97753cf713d",
+        "nonce": 9007199254740993,
+        "recipient": "bob",
+        "sender": "alice",
+        "sourceChainId": 200200,
+        "token": "ZOO",
+        "warpProof": "0x01020304"
+      },
+      "name": "zoo-to-lux",
+      "requestId": "0x7a3e23274d0064664f23b24d9e6bc5bce8183327ce8355d39bca355ce21076f1",
+      "sign": {
+        "keySetId": "mldsa65-epoch-1",
+        "messageHash": "0x49b380a016224ba406e6810f46838568c84947b79dfb0d822b750343ffbb205e",
+        "nonce": 9007199254740993,
+        "protocol": "mldsa65",
+        "requester": "validator-1"
+      },
+      "transferId": "0xf5675a1c7143a337a05a7f878fed056ea51df963b64ab6013e5abcb3191561ad"
+    },
+    {
+      "lock": {
+        "amount": "2500000",
+        "destChainId": 200200,
+        "lockBlockHeight": 12345,
+        "lockTxHash": "0xf0a5d61f03c92c114380e5b73015a8e0bb2f920dc8a9e209e49e98816d6d1423",
+        "nonce": 18446744073709551615,
+        "recipient": "bob",
+        "sender": "alice",
+        "sourceChainId": 96369,
+        "token": "USDC",
+        "warpProof": "0x01020304"
+      },
+      "name": "max-nonce",
+      "requestId": "0xb5848ea5f0514c355a208c9afa06e0241a968c52357af2e44bd4a66361dfb1de",
+      "sign": {
+        "keySetId": "pulsar65-epoch-1",
+        "messageHash": "0xbee94875be233330b381da62032ddce167e3c94806e15531cfc63c8ce46218c3",
+        "nonce": 18446744073709551615,
+        "protocol": "pulsar65",
+        "requester": "validator-1"
+      },
+      "transferId": "0x269ced5ce2182fcd08ff62c6f91c6b31803bce823e9cd24a6329b98064388aeb"
+    }
+  ],
+  "version": 1
+}

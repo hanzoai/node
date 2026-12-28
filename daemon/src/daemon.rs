@@ -15,10 +15,10 @@
 //! * On the socket (mode 0600, peer uid checked) no bearer is needed for hanzod's
 //!   own routes; cloud's own routes enforce IAM themselves.
 //! * On the loopback port (reachable by any local process, and by a web page)
-//!   every route needs a verified bearer, except `/v1/ai` (local inference),
-//!   `/v1/computer` (the local desktop backend), and read-only health/status probes.
-//! * The access token (`/v1/iam/token`) and cloud upstream (`/v1/node/upstream`)
-//!   routes are socket-only.
+//!   every route needs a verified bearer, except `/v1/ai` (local inference) and
+//!   read-only health/status probes.
+//! * The access token (`/v1/iam/token`), cloud upstream (`/v1/node/upstream`) and
+//!   desktop control (`/v1/computer`) routes are socket-only.
 
 use crate::auth::{Principal, Verifier};
 use crate::me;
@@ -161,6 +161,13 @@ fn render_metrics(table: &Table) -> Response {
     }
 }
 
+fn readiness_response(ready: bool) -> Response {
+    Response::json(
+        if ready { 200 } else { 503 },
+        &serde_json::json!({ "ok": ready, "ready": ready }),
+    )
+}
+
 impl Daemon {
     /// Direct pure binary ZAP dispatch for SI @ Home opcodes (`0x50..=0x5A`, even opcodes).
     /// Bypasses `zaphttp`, `http.rs`, and `serde_json` completely.
@@ -221,13 +228,7 @@ impl Daemon {
             return (Reply::Whole(Response::json(200, &body)), None);
         }
         if raw_path == "/readyz" {
-            return (
-                Reply::Whole(Response::json(
-                    200,
-                    &serde_json::json!({ "ok": true, "ready": true }),
-                )),
-                None,
-            );
+            return (Reply::Whole(readiness_response(crate::chain::embedded_ready())), None);
         }
         if raw_path == "/metrics" {
             return (Reply::Whole(render_metrics(&self.table)), None);
@@ -270,16 +271,14 @@ impl Daemon {
         let path = req.path().to_string();
         let local_inference = crate::engine::is_local_inference_path(&path)
             && !crate::engine::is_engine_mutating_admin_request(&req.method, &path);
-        // Desktop control is local by definition: the app needs it without a
-        // cloud sign-in. Reads are open; act ops carry their own approval and
-        // audit trail inside the subsystem, which is the same on either door.
-        let local_computer = path == "/v1/computer" || path.starts_with("/v1/computer/");
         // Local app catalog, static bundles, and native MCP app-control enforce their own
         // strict paid entitlement gate (402 Payment Required) and accept license bearers.
         let local_apps = path == "/v1/apps"
             || path.starts_with("/v1/apps/")
             || path == "/v1/mcp"
             || path.starts_with("/v1/mcp/");
+        // Stateless, permissionless, DB-free Safe Client Gateway plugin (`/v1/safe/*`).
+        let local_safe = path == "/v1/safe" || path.starts_with("/v1/safe/");
         let local_probe = req.method == "GET"
             && matches!(
                 path.as_str(),
@@ -287,6 +286,7 @@ impl Daemon {
                     | "/v1/platform/capabilities"
                     | "/v1/node"
                     | "/v1/node/health"
+                    | "/v1/node/capabilities"
                     | "/v1/node/inventory"
                     | "/v1/node/capacity"
                     | "/v1/node/worker"
@@ -334,7 +334,9 @@ impl Daemon {
             );
         let sandbox_route = path == "/v1/sandbox" || path.starts_with("/v1/sandbox/");
         let mut token: Option<Principal> = None;
-        let who = if local_apps {
+        let who = if local_safe {
+            String::new()
+        } else if local_apps {
             me::effective_identity().map(|id| me::label(&id)).unwrap_or_default()
         } else if sandbox_route {
             match req.bearer() {
@@ -382,14 +384,19 @@ impl Daemon {
                     }
                     Err((s, e)) => return refuse(s, &e),
                 },
-                None if via == Via::Http && !local_inference && !local_computer && !local_probe => {
+                None if via == Via::Http && !local_inference && !local_probe => {
                     return refuse(401, "a bearer is required")
                 }
                 None if via == Via::Http && local_probe => String::new(),
                 None => me::effective_identity().map(|id| me::label(&id)).unwrap_or_default(),
             }
         };
-        if via == Via::Http && (path == "/v1/iam/token" || path == "/v1/node/upstream") {
+        if via == Via::Http
+            && (path == "/v1/iam/token"
+                || path == "/v1/node/upstream"
+                || path == "/v1/computer"
+                || path.starts_with("/v1/computer/"))
+        {
             return refuse(403, "this route is served on the socket only");
         }
         // Top-level OpenAI/Anthropic inference paths (/v1/models, /v1/chat/completions,
@@ -606,7 +613,19 @@ pub(crate) mod test_oidc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    #[test]
+    fn validator_ready_response_fails_closed_without_internal_details() {
+        for (ready, code) in [(false, 503), (true, 200)] {
+            let r = super::readiness_response(ready);
+            assert_eq!(r.status, code);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap(),
+                serde_json::json!({ "ok": ready, "ready": ready })
+            );
+        }
+    }
+
     use super::*;
     use crate::table::{Fut, Subsystem};
 
@@ -682,7 +701,7 @@ mod tests {
         }
     }
 
-    fn test_daemon() -> Daemon {
+    pub(crate) fn test_daemon() -> Daemon {
         let table = Table::new(vec![
             Arc::new(StubSub::ok("platform", "/v1/platform")),
             Arc::new(StubSub::ok("node", "/v1/node")),
@@ -790,6 +809,7 @@ mod tests {
             "/v1/platform/capabilities",
             "/v1/node",
             "/v1/node/health",
+            "/v1/node/capabilities",
             "/v1/node/inventory",
             "/v1/node/capacity",
             "/v1/node/worker",
@@ -810,12 +830,15 @@ mod tests {
             assert_eq!(r.status, 401, "{protected} must require bearer over HTTP");
         }
 
-        // Socket-only placement gate: /v1/iam/token and /v1/node/upstream (and Wave-1 aliases)
+        // Socket-only placement gate: the token, the upstream (and their Wave-1 aliases)
+        // and desktop control.
         for sock_only in [
             "/v1/iam/token",
             "/v1/node/upstream",
             "/v1/identity/token",
             "/v1/hanzod/upstream",
+            "/v1/computer",
+            "/v1/computer/screenshot",
         ] {
             let (Reply::Whole(r_http), _) = d.handle(Via::Http, req("GET", sock_only)).await else {
                 panic!();

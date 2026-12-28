@@ -855,3 +855,122 @@ fn native_block_wire_codec_round_trips_and_rejects_tampering() {
     tampered[last] ^= 0x01;
     assert!(NativeBlock::unmarshal(&tampered).is_err());
 }
+
+/// Exercise the shared, unsigned bridge vectors through local native VMs.
+/// A queued M request is not an attestation or a completed settlement.
+#[test]
+fn native_bmq_v1_wire_conformance() {
+    let corpus: Value = match std::env::var_os("LUX_BMQ_VECTORS") {
+        Some(path) => serde_json::from_slice(&std::fs::read(path).expect("read LUX_BMQ_VECTORS")),
+        None => serde_json::from_str(include_str!("vectors/native_bmq_v1.json")),
+    }
+    .expect("parse native BMQ vectors");
+    assert_eq!(corpus["version"], 1);
+    let cases = corpus["cases"].as_array().expect("cases array");
+    assert!(!cases.is_empty());
+
+    on_big_stack(|| {
+        let (qchain, block, _) = load_golden_qchain();
+        let qhash = qchain.accept_qblock(block).expect("verify Q fixture");
+        let suite = NativeChainSuite::new_in_memory(qchain, test_committee_provider());
+        let serving = suite
+            .register_on_rpc(Rpc::new(1, "native-bmq-test"))
+            .listen("127.0.0.1:0".parse().unwrap())
+            .expect("listen on loopback");
+        let at = serving.addr();
+        let (_, qstatus) = rpc(at, "/v1/chain/Q/rpc", "qvm.getStatus", json!([]));
+        let anchor = &qstatus["result"];
+        assert_eq!(anchor["height"], 1);
+        assert_eq!(anchor["epoch"], 1);
+        assert_eq!(
+            anchor["tipHash"],
+            format!("0x{}", alloy_primitives::hex::encode(qhash))
+        );
+        for (i, case) in cases.iter().enumerate() {
+            let name = case["name"].as_str().expect("case name");
+            let lock = &case["lock"];
+            let (code, response) = rpc(at, "/v1/chain/B/rpc", "bvm.submitLockProof", json!([lock]));
+            assert_eq!(code, 200, "{name}: {response}");
+            let result = &response["result"];
+            assert_eq!(result["accepted"], true, "{name}: {response}");
+            assert_eq!(result["transferId"], case["transferId"], "{name}");
+            let transfer = &result["transfer"];
+            assert_eq!(transfer["status"], "locked", "{name}");
+            assert_eq!(transfer["qchainHeight"], anchor["height"], "{name}");
+            assert_eq!(transfer["qchainTipHash"], anchor["tipHash"], "{name}");
+            assert_eq!(transfer["nonce"], lock["nonce"], "{name}");
+            let digest = BChainVm::mint_attestation_digest(
+                &hex_arr(result["transferId"].as_str().unwrap()),
+                transfer["destChainId"].as_u64().unwrap(),
+                transfer["amount"].as_str().unwrap(),
+            );
+            let sign = &case["sign"];
+            let message = format!("0x{}", alloy_primitives::hex::encode(digest));
+            assert_eq!(message, sign["messageHash"], "{name}");
+
+            let (code, response) = rpc(
+                at,
+                "/v1/chain/M/rpc",
+                "mvm.submitSignRequest",
+                json!([sign]),
+            );
+            assert_eq!(code, 200, "{name}: {response}");
+            let result = &response["result"];
+            assert_eq!(result["accepted"], true, "{name}: {response}");
+            assert_eq!(result["requestId"], case["requestId"], "{name}");
+            let (_, read) = rpc(
+                at,
+                "/v1/chain/M/rpc",
+                "mvm.getSignRequest",
+                json!([case["requestId"]]),
+            );
+            let request = &read["result"];
+            assert_eq!(request, &result["request"], "{name}: {read}");
+            assert_eq!(request["messageHash"], message, "{name}");
+            assert_eq!(request["nonce"], sign["nonce"], "{name}");
+            assert_eq!(request["status"], "pending", "{name}");
+            assert!(request.get("signature").is_none(), "{name}");
+            assert_eq!(request["qchainHeight"], anchor["height"], "{name}");
+
+            // Replays must leave both the tip and state root unchanged.
+            for (path, status, submit, params) in [
+                (
+                    "/v1/chain/B/rpc",
+                    "bvm.getStatus",
+                    "bvm.submitLockProof",
+                    lock,
+                ),
+                (
+                    "/v1/chain/M/rpc",
+                    "mvm.getStatus",
+                    "mvm.submitSignRequest",
+                    sign,
+                ),
+            ] {
+                let (_, before) = rpc(at, path, status, json!([]));
+                assert_eq!(before["result"]["height"], i + 1, "{name}: {status}");
+                assert_eq!(
+                    before["result"]["qchainTipHash"], anchor["tipHash"],
+                    "{name}: {status}"
+                );
+                assert_eq!(
+                    before["result"]["qchainEpoch"], anchor["epoch"],
+                    "{name}: {status}"
+                );
+                let (code, replay) = rpc(at, path, submit, json!([params]));
+                assert_eq!(code, 200, "{name}: {submit}");
+                assert!(
+                    replay["error"]["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("duplicate")),
+                    "{name}: {replay}"
+                );
+                let (_, after) = rpc(at, path, status, json!([]));
+                assert_eq!(after, before, "{name}: {submit} replay changed state");
+            }
+        }
+        let (_, status) = rpc(at, "/v1/chain/M/rpc", "mvm.getStatus", json!([]));
+        assert_eq!(status["result"]["pendingSignRequests"], cases.len());
+        assert_eq!(status["result"]["completedSignRequests"], 0);
+    });
+}

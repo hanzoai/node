@@ -614,12 +614,13 @@ impl FlockGuard {
             .create(true)
             .read(true)
             .write(true)
-            .open(&lock_path)?;
+            .open(&lock_path)
+            .map_err(|e| crate::proc::at(&lock_path, e))?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(io::Error::last_os_error());
+                return Err(crate::proc::at(&lock_path, io::Error::last_os_error()));
             }
         }
         Ok(Self { file })
@@ -664,9 +665,8 @@ fn write_ledger_atomic(ledger_path: &Path, ledger: &StorageLedgerFile) -> io::Re
     let body = serde_json::to_vec_pretty(ledger)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let tmp = ledger_path.with_extension("json.tmp");
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, ledger_path)?;
-    Ok(())
+    fs::write(&tmp, body).map_err(|e| crate::proc::at(&tmp, e))?;
+    fs::rename(&tmp, ledger_path).map_err(|e| crate::proc::at(ledger_path, e))
 }
 
 /// Checks whether this host can safely admit a workload right now (fail-closed, persists cooldown).

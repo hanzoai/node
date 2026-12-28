@@ -65,6 +65,8 @@ mod mesh;
 mod mesh_cloud;
 mod mine;
 mod network_worker;
+#[allow(dead_code)]
+mod node_capabilities;
 mod o11y;
 mod org;
 mod paths;
@@ -77,6 +79,7 @@ mod reconcile;
 mod research;
 mod routes;
 mod runtimes;
+mod safe_plugin;
 mod sandbox_vm;
 mod service;
 mod si_at_home;
@@ -592,6 +595,7 @@ async fn run() -> std::io::Result<()> {
             ledger: ledger.clone(),
             embedded: embedded_chain.clone(),
         }),
+        Arc::new(routes::SafePlugin::from_env()),
     ];
     let table = Arc::new(table::Table::new(subs));
     if let Err(violations) = table.validate_canonical_prefixes() {

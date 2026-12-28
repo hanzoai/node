@@ -21,6 +21,7 @@ pub use lux_node::native_chains::{
     MpcCommitteeSnapshot, NativeBlock, NativeChainSuite, ZChainVm,
 };
 pub use lux_node::qchain::{EpochCommitment, QBlock, QChainVm};
+pub use lux_node::vm::Vm;
 pub use lux_node::rpc::{
     register_cloud_state_provider, sanitize_public_value, ChainMeta, PublicStateProvider,
 };

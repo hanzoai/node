@@ -200,6 +200,12 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Sentinel length marking an empty slot inside [`CertIndex`].
+const NO_ENTRY: u32 = u32::MAX;
+const CERT_PAGE_SHIFT: usize = 12;
+const CERT_PAGE_SIZE: usize = 1 << CERT_PAGE_SHIFT;
+const CERT_MAX_GAP_PAGES: usize = 4;
+
 /// Where one certificate sits in the file.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
@@ -208,11 +214,110 @@ struct Entry {
     len: u32,
 }
 
+impl Entry {
+    const EMPTY: Self = Self { id: [0u8; 32], at: 0, len: NO_ENTRY };
+
+    #[inline]
+    fn is_present(&self) -> bool {
+        self.len != NO_ENTRY
+    }
+}
+
+/// Compact height-indexed certificate directory: stores contiguous runs in
+/// `4096 * 48 B = 192 KiB` pages (above glibc's 128 KiB `mmap` threshold) and
+/// falls back to a `BTreeMap` for sparse outlier heights.
+struct CertIndex {
+    base: Option<u64>,
+    pages: Vec<Vec<Entry>>,
+    sparse: BTreeMap<u64, Entry>,
+    count: usize,
+    max_height: Option<u64>,
+}
+
+impl CertIndex {
+    fn new() -> Self {
+        Self { base: None, pages: Vec::new(), sparse: BTreeMap::new(), count: 0, max_height: None }
+    }
+
+    fn get(&self, height: &u64) -> Option<&Entry> {
+        let h = *height;
+        if let Some(base) = self.base {
+            if let Some(rel) = h.checked_sub(base) {
+                let page_idx = (rel as usize) >> CERT_PAGE_SHIFT;
+                let off = (rel as usize) & (CERT_PAGE_SIZE - 1);
+                if let Some(entry) = self.pages.get(page_idx).and_then(|p| p.get(off)) {
+                    if entry.is_present() {
+                        return Some(entry);
+                    }
+                }
+            }
+        }
+        self.sparse.get(height)
+    }
+
+    fn insert(&mut self, height: u64, entry: Entry) {
+        debug_assert_ne!(entry.len, NO_ENTRY);
+        let existed = self.get(&height).is_some();
+        let placed = match self.base {
+            None => {
+                let aligned = height & !((CERT_PAGE_SIZE as u64) - 1);
+                self.base = Some(aligned);
+                let mut page = vec![Entry::EMPTY; CERT_PAGE_SIZE];
+                page[(height - aligned) as usize] = entry;
+                self.pages.push(page);
+                true
+            }
+            Some(base) => match height.checked_sub(base) {
+                Some(rel) => {
+                    let page_idx = (rel as usize) >> CERT_PAGE_SHIFT;
+                    let off = (rel as usize) & (CERT_PAGE_SIZE - 1);
+                    if page_idx < self.pages.len() {
+                        self.pages[page_idx][off] = entry;
+                        true
+                    } else if page_idx - self.pages.len() < CERT_MAX_GAP_PAGES {
+                        while self.pages.len() <= page_idx {
+                            self.pages.push(vec![Entry::EMPTY; CERT_PAGE_SIZE]);
+                        }
+                        self.pages[page_idx][off] = entry;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            },
+        };
+        if !placed {
+            self.sparse.insert(height, entry);
+        }
+        if !existed {
+            self.count += 1;
+        }
+        self.max_height = Some(self.max_height.map_or(height, |m| m.max(height)));
+    }
+
+    fn extend(&mut self, items: impl IntoIterator<Item = (u64, Entry)>) {
+        for (h, e) in items {
+            self.insert(h, e);
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    fn tip(&self) -> Option<u64> {
+        self.max_height
+    }
+}
+
 struct Held {
     file: File,
     /// The end of the last whole record — where the next one goes.
     end: u64,
-    index: BTreeMap<u64, Entry>,
+    index: CertIndex,
 }
 
 /// The certificates this node accepted blocks on, durable.
@@ -235,7 +340,7 @@ impl Ledger {
             .open(path)?;
         let size = file.metadata()?.len();
 
-        let mut index: BTreeMap<u64, Entry> = BTreeMap::new();
+        let mut index = CertIndex::new();
         let mut reader = BufReader::new(&file);
         let mut at = 0u64;
         while at < size {
@@ -340,7 +445,7 @@ impl Ledger {
 
     /// The highest height a certificate is recorded at.
     pub fn tip(&self) -> Option<u64> {
-        self.lock().index.keys().next_back().copied()
+        self.lock().index.tip()
     }
 
     /// Certificates recorded.
@@ -631,5 +736,38 @@ mod tests {
         std::fs::write(s.path(), &raw).expect("write");
         let refused = Ledger::open(s.path()).err().expect("corruption is not a crash");
         assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn cert_index_handles_dense_pages_and_sparse_heights() {
+        let mut idx = CertIndex::new();
+        assert_eq!(idx.len(), 0);
+        assert_eq!(idx.tip(), None);
+
+        let total = CERT_PAGE_SIZE * 2 + 13;
+        for h in 0..total as u64 {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&h.to_le_bytes());
+            idx.insert(h, Entry { id, at: h * 100, len: 42 });
+        }
+        // Far sparse height falls back to BTreeMap without allocating gap pages.
+        let far = 1_000_000u64;
+        idx.insert(far, Entry { id: [0xee; 32], at: 999, len: 88 });
+
+        assert_eq!(idx.len(), total + 1);
+        assert_eq!(idx.tip(), Some(far));
+        assert_eq!(idx.pages.len(), 3);
+        assert_eq!(idx.sparse.len(), 1);
+        for h in [0u64, CERT_PAGE_SIZE as u64 - 1, CERT_PAGE_SIZE as u64, total as u64 - 1] {
+            let e = idx.get(&h).expect("dense entry");
+            assert_eq!(e.at, h * 100);
+            assert_eq!(e.len, 42);
+        }
+        assert_eq!(idx.get(&far).expect("sparse entry").id, [0xee; 32]);
+        assert!(idx.get(&(far - 1)).is_none());
+        // Updating existing entry does not inflate len().
+        idx.insert(5, Entry { id: [0xaa; 32], at: 500, len: 42 });
+        assert_eq!(idx.len(), total + 1);
+        assert_eq!(idx.get(&5).expect("updated").id, [0xaa; 32]);
     }
 }

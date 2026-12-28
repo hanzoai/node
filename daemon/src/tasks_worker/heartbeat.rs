@@ -10,16 +10,55 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+struct HeartbeatTelemetry {
+    gpus_count: usize,
+    ts: String,
+    is_busy: bool,
+    busy_reason: Option<String>,
+    gpu_busy: bool,
+    gpu_busy_reason: Option<String>,
+    active_dev: usize,
+    active_res: usize,
+    gpu_util: Option<f64>,
+    placement: Value,
+}
+
+fn build_fleet_heartbeat_body(t: &HeartbeatTelemetry) -> Value {
+    json!({
+        "details": {
+            "gpus": t.gpus_count,
+            "ts": t.ts,
+            "busy": t.is_busy,
+            "busy_reason": t.busy_reason,
+            "busyReason": t.busy_reason,
+            "gpu_busy": t.gpu_busy,
+            "gpuBusy": t.gpu_busy,
+            "gpu_busy_reason": t.gpu_busy_reason,
+            "gpuBusyReason": t.gpu_busy_reason,
+            "active_dev_sessions": t.active_dev,
+            "activeDevSessions": t.active_dev,
+            "active_research_runs": t.active_res,
+            "activeResearchRuns": t.active_res,
+            "gpu_util": t.gpu_util,
+            "gpuUtil": t.gpu_util,
+            "placement": t.placement,
+        }
+    })
+}
+
 impl TasksWorker {
     pub async fn register_and_heartbeat(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let (busy_reason, gpu_util) = self.busy_status().await;
+        let (busy_reason, gpu_busy, gpu_busy_reason, gpu_util) =
+            self.telemetry_busy_status().await;
         let is_busy = busy_reason.is_some();
         {
             let mut st = self.state.lock().unwrap();
             st.idle_queue = None;
             st.busy = is_busy;
             st.busy_reason = busy_reason.clone();
+            st.gpu_busy = gpu_busy;
+            st.gpu_busy_reason = gpu_busy_reason.clone();
             st.gpu_util_pct = gpu_util;
         }
 
@@ -60,17 +99,17 @@ impl TasksWorker {
             )?;
 
             let ts = rfc3339_now();
-            let hb_body = json!({
-                "details": {
-                    "gpus": gpus_count,
-                    "ts": ts,
-                    "busy": is_busy,
-                    "busy_reason": busy_reason,
-                    "active_dev_sessions": active_dev,
-                    "active_research_runs": active_res,
-                    "gpu_util": gpu_util,
-                    "placement": placement,
-                }
+            let hb_body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
+                gpus_count,
+                ts: ts.clone(),
+                is_busy,
+                busy_reason,
+                gpu_busy,
+                gpu_busy_reason,
+                active_dev,
+                active_res,
+                gpu_util,
+                placement,
             });
             http_json_post(
                 &api,
@@ -90,6 +129,8 @@ impl TasksWorker {
                 st.linked = true;
                 st.last_heartbeat = Some(ts);
                 st.last_error = None;
+                drop(st);
+                self.spawn_scientist_telemetry(token.to_string());
                 Ok(())
             }
             Err(e) => {
@@ -101,12 +142,15 @@ impl TasksWorker {
 
     pub async fn heartbeat_only(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let (busy_reason, gpu_util) = self.busy_status().await;
+        let (busy_reason, gpu_busy, gpu_busy_reason, gpu_util) =
+            self.telemetry_busy_status().await;
         let is_busy = busy_reason.is_some();
         {
             let mut st = self.state.lock().unwrap();
             st.busy = is_busy;
             st.busy_reason = busy_reason.clone();
+            st.gpu_busy = gpu_busy;
+            st.gpu_busy_reason = gpu_busy_reason.clone();
             st.gpu_util_pct = gpu_util;
         }
         let api = cfg.cloud_api.clone();
@@ -119,17 +163,17 @@ impl TasksWorker {
 
         let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let ts = rfc3339_now();
-            let hb_body = json!({
-                "details": {
-                    "gpus": gpus_count,
-                    "ts": ts,
-                    "busy": is_busy,
-                    "busy_reason": busy_reason,
-                    "active_dev_sessions": active_dev,
-                    "active_research_runs": active_res,
-                    "gpu_util": gpu_util,
-                    "placement": placement,
-                }
+            let hb_body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
+                gpus_count,
+                ts: ts.clone(),
+                is_busy,
+                busy_reason,
+                gpu_busy,
+                gpu_busy_reason,
+                active_dev,
+                active_res,
+                gpu_util,
+                placement,
             });
             http_json_post(
                 &api,
@@ -164,6 +208,8 @@ impl TasksWorker {
                 let mut st = self.state.lock().unwrap();
                 st.linked = true;
                 st.last_heartbeat = Some(ts);
+                drop(st);
+                self.spawn_scientist_telemetry(token.to_string());
                 Ok(())
             }
             Err(e) => {

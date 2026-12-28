@@ -13,6 +13,7 @@
 //!   while forwarding `HANZO_MEMORY_ADMISSION_PATH` to child `hanzo-engine` processes so all
 //!   inference engines (daemon-managed or shell-launched) share ONE enforceable ledger.
 
+use crate::proc;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -282,6 +283,10 @@ pub struct AdmissionSnapshot {
     pub infra_reserve_bytes: usize,
     pub host_budget_bytes: usize,
     pub reserved_total_bytes: usize,
+    #[serde(default)]
+    pub unmaterialized_bytes: usize,
+    #[serde(default)]
+    pub effective_available_bytes: usize,
     pub active_leases: Vec<MemoryLeaseRecord>,
 }
 
@@ -505,6 +510,7 @@ fn outstanding_bytes_with(
     vm_descendants: impl Fn(u32) -> Vec<u32>,
 ) -> usize {
     let mut engines = std::collections::BTreeMap::<u32, usize>::new();
+    let mut system_vms = std::collections::BTreeMap::<u32, usize>::new();
     let mut outstanding = 0usize;
     for lease in leases {
         if lease.weights_bytes > 0 {
@@ -518,24 +524,40 @@ fn outstanding_bytes_with(
             // No pid yet: nothing is materialized in RAM, so reserve the full amount.
             outstanding = outstanding.saturating_add(lease.total_bytes);
         } else if is_system_vm_lease(lease) {
-            // `MemAvailable` already excludes RSS that is resident. Credit RSS of
-            // the lease process plus its VM child processes (when `lease.pid` is
-            // the `hanzod` supervisor) and only reserve the unmaterialized
-            // remainder, capped at `total_bytes` and never negative.
-            let mut materialized = rss(lease.pid);
-            for child in vm_descendants(lease.pid) {
-                materialized = materialized.saturating_add(rss(child));
-            }
-            let materialized = materialized.min(lease.total_bytes);
-            outstanding = outstanding.saturating_add(lease.total_bytes - materialized);
+            // Group system-VM leases per supervisor PID so supervisor and VM child RSS
+            // are credited at most once across multiple leases (never double-credited).
+            let bytes = system_vms.entry(lease.pid).or_default();
+            *bytes = bytes.saturating_add(lease.total_bytes);
         } else {
             // General non-weight job reservations keep their full reservation:
             // their materialized RSS belongs to job children, not the supervisor.
             outstanding = outstanding.saturating_add(lease.total_bytes);
         }
     }
+    let mut credited_pids = std::collections::BTreeSet::<u32>::new();
+    for (pid, bytes) in system_vms {
+        // `MemAvailable` already excludes resident physical RSS (never swap).
+        // Credit each live supervisor / `hanzo-vm` descendant PID at most once
+        // and reserve only `max(0, reserved_bytes - resident_bytes)`.
+        let mut materialized = if credited_pids.insert(pid) {
+            rss(pid)
+        } else {
+            0
+        };
+        for child in vm_descendants(pid) {
+            if credited_pids.insert(child) {
+                materialized = materialized.saturating_add(rss(child));
+            }
+        }
+        outstanding = outstanding.saturating_add(bytes.saturating_sub(materialized));
+    }
     for (pid, bytes) in engines {
-        outstanding = outstanding.saturating_add(bytes.saturating_sub(rss(pid)));
+        let materialized = if credited_pids.insert(pid) {
+            rss(pid)
+        } else {
+            0
+        };
+        outstanding = outstanding.saturating_add(bytes.saturating_sub(materialized));
     }
     outstanding
 }
@@ -551,22 +573,24 @@ impl FlockGuard {
     fn lock(ledger_path: &Path) -> io::Result<Self> {
         if let Some(parent) = ledger_path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent).map_err(|e| proc::at(parent, e))?;
             }
         }
         let mut lock_os = ledger_path.as_os_str().to_os_string();
         lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(PathBuf::from(lock_os))?;
+            .open(&lock_path)
+            .map_err(|e| proc::at(&lock_path, e))?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(io::Error::last_os_error());
+                return Err(proc::at(&lock_path, io::Error::last_os_error()));
             }
         }
         Ok(Self { _file: file })
@@ -612,10 +636,20 @@ fn effective_available_with(
     rss: impl FnMut(u32) -> usize,
     vm_descendants: impl Fn(u32) -> Vec<u32>,
 ) -> usize {
+    effective_available_with_gtt(phys, leases, rss, vm_descendants, gtt_used_bytes())
+}
+
+fn effective_available_with_gtt(
+    phys: PhysicalMemory,
+    leases: &[MemoryLeaseRecord],
+    rss: impl FnMut(u32) -> usize,
+    vm_descendants: impl Fn(u32) -> Vec<u32>,
+    gtt_used: usize,
+) -> usize {
     let unmaterialized = outstanding_bytes_with(leases, rss, vm_descendants);
     phys.available_bytes
         .saturating_sub(unmaterialized)
-        .min(phys.total_bytes.saturating_sub(gtt_used_bytes()))
+        .min(phys.total_bytes.saturating_sub(gtt_used))
 }
 
 /// A held share of memory for one queued job. Dropping it releases the share.
@@ -643,8 +677,9 @@ fn read_ledger(path: &Path) -> AdmissionLedgerFile {
 
 fn write_ledger(path: &Path, l: &AdmissionLedgerFile) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_vec(l).map_err(io::Error::other)?)?;
-    fs::rename(tmp, path)
+    fs::write(&tmp, serde_json::to_vec(l).map_err(io::Error::other)?)
+        .map_err(|e| proc::at(&tmp, e))?;
+    fs::rename(tmp, path).map_err(|e| proc::at(path, e))
 }
 
 /// Admits and reserves `bytes` for a job in one step under the shared ledger lock
@@ -821,6 +856,12 @@ pub fn snapshot() -> io::Result<AdmissionSnapshot> {
         .iter()
         .map(|l| l.total_bytes)
         .fold(0usize, usize::saturating_add);
+    let unmaterialized_bytes =
+        outstanding_bytes_with(&active_leases, live_pid_rss_bytes, live_vm_descendant_pids);
+    let effective_available_bytes = phys
+        .available_bytes
+        .saturating_sub(unmaterialized_bytes)
+        .min(phys.total_bytes.saturating_sub(gtt_used_bytes()));
     Ok(AdmissionSnapshot {
         ledger_path: ledger_path.display().to_string(),
         physical_total_bytes: phys.total_bytes,
@@ -829,6 +870,8 @@ pub fn snapshot() -> io::Result<AdmissionSnapshot> {
         infra_reserve_bytes: policy.infra_reserve_bytes,
         host_budget_bytes: policy.host_budget_bytes,
         reserved_total_bytes,
+        unmaterialized_bytes,
+        effective_available_bytes,
         active_leases,
     })
 }

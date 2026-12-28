@@ -1030,12 +1030,16 @@ impl Ha {
 
         // Run Quasar consensus + etcd v3 gRPC + metrics on a dedicated isolated Tokio
         // runtime so blocking I/O in other hanzod subsystems can never starve HA.
+        // Cap worker threads to match `main.rs::optimal_worker_threads` and shrink
+        // idle blocking threads promptly to bound per-thread stack/heap overhead.
         let ha_workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(8, 16))
-            .unwrap_or(8);
+            .map(|n| n.get().clamp(4, 6))
+            .unwrap_or(4);
         let dedicated_rt = DedicatedHaRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(ha_workers)
+                .max_blocking_threads(16)
+                .thread_keep_alive(std::time::Duration::from_secs(10))
                 .thread_name("hanzo-ha-rt")
                 .enable_all()
                 .build()

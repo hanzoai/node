@@ -23,9 +23,12 @@ mod hardware;
 mod heartbeat;
 mod placement;
 mod run;
+mod scientist_telemetry;
 mod stream;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ability;
 #[cfg(test)]
 mod tests_authz;
 #[cfg(test)]
@@ -42,11 +45,9 @@ mod tests_queue;
 mod tests_queue_extra;
 
 pub use config::{GrantOpError, TrustedGrant, WorkerConfig, WorkerConfigPatch, WorkerMetrics};
-#[cfg(test)]
-pub use hardware::GpuInventory;
 pub use hardware::{
     canonical_arch, canonical_os, ci_labels_for, detect_hardware, gpu_backend, parse_memory_gb,
-    sanitize_hostname, uname_arch, HardwareInventory,
+    sanitize_hostname, uname_arch, GpuInventory, HardwareInventory,
 };
 
 use crate::bot::Bot;
@@ -70,7 +71,7 @@ pub(crate) use hardware::companion_hanzo_link_running;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -121,6 +122,10 @@ impl Slots {
     pub(super) fn take(&self, gpu: bool) -> Option<OwnedSemaphorePermit> {
         let slot = if gpu { &self.gpu } else { &self.cpu };
         Arc::clone(slot).try_acquire_owned().ok()
+    }
+
+    pub(super) fn gpu_running(&self) -> usize {
+        self.gpu_limit.saturating_sub(self.gpu.available_permits())
     }
 
     fn json(&self) -> Value {
@@ -214,6 +219,10 @@ pub struct TasksWorker {
     pub(super) own_research: AtomicUsize,
     /// Optional daemon-wide shared multiplexed `/v1/zap` client (`ZapClient`).
     pub(super) shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
+    /// Non-overlapping guard for passive local scientist/engine telemetry.
+    pub(super) scientist_hb_inflight: AtomicBool,
+    /// Unix timestamp until which `/v1/research/scientists/heartbeat` is skipped after 404.
+    pub(super) scientist_hb_404_until: AtomicU64,
 }
 
 /// One bad device reading makes the host load unknown.
@@ -323,6 +332,8 @@ impl TasksWorker {
             slots,
             own_research: AtomicUsize::new(0),
             shared_zap: Mutex::new(None),
+            scientist_hb_inflight: AtomicBool::new(false),
+            scientist_hb_404_until: AtomicU64::new(0),
         })
     }
 
@@ -384,11 +395,25 @@ impl TasksWorker {
             slots,
             own_research: AtomicUsize::new(0),
             shared_zap: Mutex::new(None),
+            scientist_hb_inflight: AtomicBool::new(false),
+            scientist_hb_404_until: AtomicU64::new(0),
         })
     }
 
     pub fn wake(&self) {
         self.wake_notify.notify_one();
+    }
+
+    pub fn hardware(&self) -> &HardwareInventory {
+        &self.hw
+    }
+
+    pub fn linked_device_id(&self) -> Option<String> {
+        (self.device)()
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.cfg.lock().unwrap().enabled
     }
 
     /// This machine as detected: GPUs, CPUs, memory.
@@ -736,6 +761,51 @@ impl TasksWorker {
         gpu_index: Option<usize>,
     ) -> (Option<String>, Option<f64>) {
         self.busy_status_inner(gpu, gpu_index, false).await
+    }
+
+    pub(super) async fn telemetry_busy_status(
+        &self,
+    ) -> (Option<String>, bool, Option<String>, Option<f64>) {
+        let cfg = self.cfg.lock().unwrap().clone();
+        let watch_gpu = !self.gpu_withheld();
+        let claim_busy = self.busy_status_inner(true, None, true).await;
+        let util = match claim_busy.1 {
+            Some(u) => Some(u),
+            None => self.sample_gpu_util(cfg.probe_gpu_util && watch_gpu).await,
+        };
+        let gpu_busy_reason = claim_busy
+            .0
+            .clone()
+            .or_else(|| self.detect_local_gpu_activity(watch_gpu, &cfg, util));
+        let gpu_busy = gpu_busy_reason.is_some();
+        (claim_busy.0, gpu_busy, gpu_busy_reason, util)
+    }
+
+    fn detect_local_gpu_activity(
+        &self,
+        watch_gpu: bool,
+        cfg: &WorkerConfig,
+        util: Option<f64>,
+    ) -> Option<String> {
+        if self.dev.active_sessions_count() > 0 {
+            return Some("active_dev_session".into());
+        }
+        if self.research.active_runs() > 0 {
+            return Some("active_research_run".into());
+        }
+        if self.slots.gpu_running() > 0 {
+            return Some("active_gpu_slot".into());
+        }
+        if watch_gpu && self.gpu_lock_held_for_host_poll() {
+            return Some("local_gpu_lock_held".into());
+        }
+        let util_threshold = cfg.max_gpu_util_pct.min(15.0);
+        if let Some(u) = util {
+            if u >= util_threshold {
+                return Some("gpu_utilization_high".into());
+            }
+        }
+        None
     }
 
     async fn busy_status_inner(
