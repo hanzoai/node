@@ -281,7 +281,7 @@ impl TasksWorker {
         Ok((revoked_entry, all))
     }
 
-    pub(super) fn registration_payload(&self, worker_id: &str) -> Value {
+    pub(super) fn registration_payload(&self, worker_id: &str, loaded: &[Value]) -> Value {
         let cap = self.effective();
         let gpus: &[hardware::GpuInventory] = if cap.gpus == 0 { &[] } else { &self.hw.gpus };
         let mut reg = json!({
@@ -315,7 +315,8 @@ impl TasksWorker {
                 "url": format!("http://127.0.0.1:{port}"),
                 "apis": ["openai"],
                 "status": "ready",
-                "model": self.engine.active_model_id(),
+                "models": loaded.iter().map(|m| &m["id"]).collect::<Vec<_>>(),
+                "loaded": loaded,
             });
         }
         reg

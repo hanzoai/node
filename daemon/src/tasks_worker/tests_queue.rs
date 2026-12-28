@@ -480,7 +480,7 @@ async fn fleet_registration_advertises_capacity_with_the_physical_machine() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
-    let reg = worker.registration_payload("dgx-hanzod");
+    let reg = worker.registration_payload("dgx-hanzod", &[]);
     assert_eq!(reg["physical"]["gpus"], 1);
     assert_eq!(reg["physical"]["cpus"], 20);
     assert_eq!(reg["physical"]["memory_bytes"], 128u64 << 30);

@@ -588,7 +588,7 @@ async fn canonical_gpu_namespace_is_default_with_rolling_gpu_jobs_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
 
-    assert_eq!(worker.registration_payload("dgx")["jobQueue"], "gpu");
+    assert_eq!(worker.registration_payload("dgx", &[])["jobQueue"], "gpu");
     assert_eq!(worker.status_json()["namespace"], "gpu");
     assert_eq!(worker.status_json()["compat_legacy_gpu_jobs"], true);
 

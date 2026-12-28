@@ -40,6 +40,7 @@ pub use crate::engine_spec::{
     NodeHardwareSpec, PinnedBinary, PinnedModel, QsaConfig, ReconcileReport,
 };
 use crate::local_models::{self, LocalModel};
+use crate::memory_admission::MemoryLeaseRecord;
 use crate::paths;
 use crate::pins::Pins;
 use crate::proc;
@@ -734,6 +735,41 @@ impl Engine {
         }
         drop(embedded);
         self.active_model_id().into_iter().collect()
+    }
+
+    /// The models in memory now, by the engine's own `GET /v1/models`: id, what each
+    /// accepts, and the bytes its memory lease holds. Empty when no engine answers.
+    pub async fn loaded(&self) -> Vec<Value> {
+        let Some(port) = self.port() else {
+            return Vec::new();
+        };
+        let req = Request {
+            method: "GET".into(),
+            target: "/v1/models".into(),
+            headers: vec![],
+            body: vec![],
+        };
+        let list = match tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch(([127, 0, 0, 1], port).into(), &req),
+        )
+        .await
+        {
+            Ok(Ok(r)) if r.status == 200 => serde_json::from_slice(&r.body).unwrap_or(Value::Null),
+            _ => return Vec::new(),
+        };
+        // An embedded engine leases under hanzod's own pid.
+        let pid = self
+            .child_pid
+            .lock()
+            .unwrap()
+            .unwrap_or_else(std::process::id);
+        let mut leases = crate::memory_admission::active_leases_at(
+            &crate::memory_admission::default_ledger_path(),
+        )
+        .unwrap_or_default();
+        leases.retain(|l| l.pid == pid && !l.model_id.starts_with("job:"));
+        loaded_entries(&list, &leases)
     }
 
     /// Touch activity timestamp so the idle reaper delays unload.
@@ -3399,6 +3435,40 @@ pub fn is_top_level_inference_path(path: &str) -> bool {
         || path.starts_with("/v1/messages/")
 }
 
+/// The loaded entries of an engine's model list, each with what it accepts and, where the
+/// engine's leases say, its size in memory. A sole loaded model owns every lease.
+fn loaded_entries(list: &Value, leases: &[MemoryLeaseRecord]) -> Vec<Value> {
+    let loaded: Vec<(&str, &Value)> = list["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["status"] == "loaded")
+        .filter_map(|m| Some((m["id"].as_str()?, m)))
+        .filter(|(id, _)| *id != "default")
+        .collect();
+    let named = leases
+        .iter()
+        .any(|l| loaded.iter().any(|(id, _)| *id == l.model_id));
+    loaded
+        .iter()
+        .map(|(id, m)| {
+            let bytes: usize = leases
+                .iter()
+                .filter(|l| l.model_id == *id || (!named && loaded.len() == 1))
+                .map(|l| l.total_bytes)
+                .sum();
+            let mut entry = json!({ "id": id });
+            if let Some(accepts) = m.get("input_modalities") {
+                entry["accepts"] = accepts.clone();
+            }
+            if bytes > 0 {
+                entry["bytes"] = json!(bytes);
+            }
+            entry
+        })
+        .collect()
+}
+
 /// Verify the spawned engine child is truly generation-ready (not `/health` or `/models` alone):
 /// 1. `GET /health` returns HTTP 200.
 /// 2. A bounded 1-token `POST /v1/chat/completions` probe returns HTTP 200 with a JSON `choices` array.
@@ -5683,5 +5753,68 @@ http.server.HTTPServer((host, port), H).serve_forever()
                 "missing fast-load env var {key} from ENGINE_ENV_PASSTHROUGH"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn loaded_models_come_from_the_engines_list_with_what_they_accept() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let stub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = stub.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = stub.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let body = r#"{"object":"list","data":[
+                {"id":"default","input_modalities":["text","image"]},
+                {"id":"zen7","status":"loaded","input_modalities":["text","image"]},
+                {"id":"kai","status":"loaded","input_modalities":["text"]},
+                {"id":"idle","status":"unloaded"}]}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(format!("{head}{body}").as_bytes()).await;
+        });
+        let eng = Engine::new(Arc::new(Pins::of("{}", "{}")));
+        assert!(eng.loaded().await.is_empty());
+        *eng.port.lock().unwrap() = Some(port);
+        assert_eq!(
+            eng.loaded().await,
+            vec![
+                json!({ "id": "zen7", "accepts": ["text", "image"] }),
+                json!({ "id": "kai", "accepts": ["text"] }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_loaded_model_is_sized_by_its_leases() {
+        let lease = |model: &str, bytes| MemoryLeaseRecord {
+            lease_id: model.into(),
+            pid: 1,
+            process_start_ticks: None,
+            model_id: model.into(),
+            weights_bytes: bytes,
+            kv_bytes: 0,
+            overhead_bytes: 0,
+            total_bytes: bytes,
+            updated_at_unix: 0,
+        };
+        let entry = |id: &str| json!({ "id": id, "status": "loaded" });
+        let two = json!({ "data": [entry("a"), entry("b")] });
+        let sized = loaded_entries(&two, &[lease("a", 3), lease("a", 4), lease("b", 5)]);
+        assert_eq!(
+            sized,
+            vec![
+                json!({ "id": "a", "bytes": 7 }),
+                json!({ "id": "b", "bytes": 5 })
+            ]
+        );
+        // A lease under another name is the sole model's; between two it is nobody's.
+        let one = json!({ "data": [entry("a")] });
+        assert_eq!(loaded_entries(&one, &[lease("/w/a", 9)])[0]["bytes"], 9);
+        assert!(loaded_entries(&two, &[lease("/w/a", 9)])[0]
+            .get("bytes")
+            .is_none());
     }
 }

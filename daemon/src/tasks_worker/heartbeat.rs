@@ -23,7 +23,8 @@ impl TasksWorker {
             st.gpu_util_pct = gpu_util;
         }
 
-        let reg = self.registration_payload(&cfg.worker_id);
+        let loaded = self.engine.loaded().await;
+        let reg = self.registration_payload(&cfg.worker_id, &loaded);
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
         let placement = self.placement(&cfg).await;
