@@ -11,6 +11,11 @@ use tokio::process::Child;
 mod live;
 #[cfg(unix)]
 pub use live::{process_alive, process_group_alive};
+#[allow(dead_code)] // the binary raises; the library only restores
+mod nofile;
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use nofile::raise_open_files;
 mod teardown;
 pub use teardown::{collect_descendant_pids, spawn_process_group_teardown, RunProcesses};
 
@@ -221,10 +226,12 @@ pub fn bg_std_cmd(program: impl AsRef<OsStr>) -> std::process::Command {
         use std::os::unix::process::CommandExt as _;
         #[cfg(target_os = "linux")]
         let parent_pid = unsafe { libc::getpid() };
-        // Safety: async-signal-safe syscalls only (`setpgid`, `prctl`, `getppid`, `_exit`).
+        // Safety: async-signal-safe syscalls only (`setpgid`, `getrlimit`, `setrlimit`,
+        // `prctl`, `getppid`, `_exit`).
         unsafe {
             cmd.pre_exec(move || {
                 let _ = libc::setpgid(0, 0);
+                nofile::restore_in_child();
                 #[cfg(target_os = "linux")]
                 {
                     let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
@@ -252,10 +259,12 @@ pub fn bg_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
     {
         #[cfg(target_os = "linux")]
         let parent_pid = unsafe { libc::getpid() };
-        // Safety: async-signal-safe syscalls only (`setpgid`, `prctl`, `getppid`, `_exit`).
+        // Safety: async-signal-safe syscalls only (`setpgid`, `getrlimit`, `setrlimit`,
+        // `prctl`, `getppid`, `_exit`).
         unsafe {
             cmd.pre_exec(move || {
                 let _ = libc::setpgid(0, 0);
+                nofile::restore_in_child();
                 #[cfg(target_os = "linux")]
                 {
                     let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);

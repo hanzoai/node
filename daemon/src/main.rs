@@ -153,12 +153,19 @@ fn main() -> ExitCode {
 
     let active_brand = brand::current();
 
+    let arg1 = std::env::args().nth(1);
+    let chain_mode = std::env::var("HANZOD_MODE").as_deref() == Ok("chain");
+    // Every long-running mode, before it opens a listener or a peer.
+    #[cfg(unix)]
+    if chain_mode || matches!(arg1.as_deref(), None | Some("worker" | "ha-serve")) {
+        proc::raise_open_files();
+    }
+
     // Self-exec chain mode invoked by Steward (preserves clean argv for `lux-node`).
-    if std::env::var("HANZOD_MODE").as_deref() == Ok("chain") {
+    if chain_mode {
         return hanzo_chain::run_brand_id(active_brand.id());
     }
 
-    let arg1 = std::env::args().nth(1);
     match arg1.as_deref() {
         Some("--version") | Some("-V") | Some("version") => {
             println!(
