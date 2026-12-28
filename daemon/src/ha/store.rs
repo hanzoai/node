@@ -118,6 +118,26 @@ impl Entry {
         Self::from_record_offloaded(rec, prev, false)
     }
 
+    fn into_record_offloaded(
+        rec: WalRecord,
+        prev: Option<Weak<Entry>>,
+        value_on_disk: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            term: rec.term,
+            revision: rec.revision,
+            key: rec.key,
+            value: if value_on_disk { None } else { rec.value },
+            value_on_disk,
+            create_revision: rec.create_revision,
+            version: rec.version,
+            lease: rec.lease,
+            created: rec.created,
+            deleted: rec.deleted,
+            prev,
+        })
+    }
+
     fn from_record_offloaded(
         rec: &WalRecord,
         prev: Option<Weak<Entry>>,
@@ -252,7 +272,8 @@ impl MvccStore {
                 ),
             ));
         }
-        let loaded = Loaded::from(&snap, Some(&offloaded));
+        let loaded = Loaded::from_owned(snap, Some(&offloaded));
+        trim_allocator();
         let (notify_tx, _) = watch::channel(loaded.cur_rev);
 
         Ok(Arc::new(Self {
@@ -355,7 +376,7 @@ impl MvccStore {
         let _cguard = self.commit_lock()?;
         self.wal.reopen()?;
         let (snap, _, offloaded) = self.wal.replay_index(floor_offload_min_bytes())?;
-        let loaded = Loaded::from(&snap, Some(&offloaded));
+        let loaded = Loaded::from_owned(snap, Some(&offloaded));
         let mut inner = self.inner.write().unwrap();
         let held_rev = self.current_revision.load(Ordering::Acquire);
         let held_term = self.last_entry_term.load(Ordering::Acquire);
@@ -384,6 +405,7 @@ impl MvccStore {
         drop(inner);
         drop(_cguard);
         let _ = self.notify_tx.send(rev);
+        trim_allocator();
         Ok(())
     }
 
@@ -1141,6 +1163,7 @@ impl MvccStore {
                     }
                 }
             }
+            trim_allocator();
         }
         drop(_cguard);
 
@@ -1957,7 +1980,61 @@ struct Loaded {
     last_entry_term: u64,
 }
 
+#[inline]
+fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
+
 impl Loaded {
+    fn from_owned(snap: SnapshotData, pre_offloaded: Option<&HashSet<String>>) -> Self {
+        let mut inner = StoreInner {
+            generation: 0,
+            log: Vec::new(),
+            keys: BTreeMap::new(),
+        };
+        let mut term: u64 = 0;
+        let mut compact_rev: i64 = 0;
+        let mut cur_rev: i64 = 0;
+        let mut last_entry_term: u64 = 0;
+        if snap.current_revision > 0
+            || !snap.floor_entries.is_empty()
+            || !snap.log_entries.is_empty()
+            || snap.term > 0
+        {
+            load_snapshot_owned_into(
+                &mut inner,
+                &mut term,
+                &mut compact_rev,
+                &mut cur_rev,
+                &mut last_entry_term,
+                snap,
+                pre_offloaded,
+                floor_offload_min_bytes(),
+            );
+        }
+        if term > MAX_TERM {
+            term = inner
+                .keys
+                .values()
+                .flatten()
+                .map(|e| e.term)
+                .filter(|t| *t <= MAX_TERM)
+                .max()
+                .unwrap_or(0);
+        }
+        Self {
+            inner,
+            term,
+            compact_rev,
+            cur_rev,
+            last_entry_term,
+        }
+    }
+
+    #[cfg(test)]
     fn from(snap: &SnapshotData, pre_offloaded: Option<&HashSet<String>>) -> Self {
         let mut inner = StoreInner {
             generation: 0,
@@ -2003,6 +2080,57 @@ impl Loaded {
             cur_rev,
             last_entry_term,
         }
+    }
+}
+
+fn load_snapshot_owned_into(
+    inner: &mut StoreInner,
+    term: &mut u64,
+    compact_rev: &mut i64,
+    cur_rev: &mut i64,
+    last_entry_term: &mut u64,
+    snap: SnapshotData,
+    pre_offloaded: Option<&HashSet<String>>,
+    offload_min_bytes: usize,
+) {
+    inner.keys.clear();
+    inner.log.clear();
+    if snap.term > *term {
+        *term = snap.term;
+    }
+    *compact_rev = snap.compact_revision;
+    *cur_rev = snap.current_revision;
+    *last_entry_term = snap.last_entry_term;
+
+    for rec in snap.floor_entries {
+        let on_disk = match pre_offloaded {
+            Some(set) => set.contains(&rec.key),
+            None => {
+                offload_min_bytes > 0
+                    && !rec.deleted
+                    && rec
+                        .value
+                        .as_ref()
+                        .is_some_and(|v| v.len() >= offload_min_bytes)
+            }
+        };
+        let hist = inner.keys.entry(rec.key.clone()).or_default();
+        let prev = hist.last().map(Arc::downgrade);
+        let e = Entry::into_record_offloaded(rec, prev, on_disk);
+        hist.push(e);
+    }
+
+    inner.log.reserve(snap.log_entries.len());
+    let snap_cur_rev = snap.current_revision;
+    for rec in snap.log_entries {
+        let hist = inner.keys.entry(rec.key.clone()).or_default();
+        let prev = hist.last().map(Arc::downgrade);
+        let e = Entry::into_record_offloaded(rec, prev, false);
+        if e.revision == snap_cur_rev {
+            *last_entry_term = e.term;
+        }
+        hist.push(Arc::clone(&e));
+        inner.log.push(e);
     }
 }
 
