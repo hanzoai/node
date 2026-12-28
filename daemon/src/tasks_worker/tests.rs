@@ -85,6 +85,7 @@ pub(super) struct MockTasksServer {
     pub(super) completes: Arc<AtomicU64>,
     pub(super) fleet_regs: Arc<AtomicU64>,
     pub(super) fleet_hbs: Arc<AtomicU64>,
+    pub(super) fleet_hb_bodies: Arc<Mutex<Vec<Value>>>,
     pub(super) research_runs: Arc<Mutex<Vec<Value>>>,
     /// Every report a worker sent on a job: its path and body.
     pub(super) reports: Arc<Mutex<Vec<(String, Value)>>>,
@@ -111,6 +112,7 @@ impl MockTasksServer {
         let completes = Arc::new(AtomicU64::new(0));
         let fleet_regs = Arc::new(AtomicU64::new(0));
         let fleet_hbs = Arc::new(AtomicU64::new(0));
+        let fleet_hb_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let research_runs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let reports: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let claimants: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -128,6 +130,7 @@ impl MockTasksServer {
         let cp_c = Arc::clone(&completes);
         let fr_c = Arc::clone(&fleet_regs);
         let fh_c = Arc::clone(&fleet_hbs);
+        let fhb_c = Arc::clone(&fleet_hb_bodies);
         let rr_c = Arc::clone(&research_runs);
         let rp_c = Arc::clone(&reports);
         let cn_c = Arc::clone(&claimants);
@@ -190,6 +193,9 @@ impl MockTasksServer {
                     && path.ends_with("/heartbeat")
                 {
                     fh_c.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(v) = serde_json::from_str::<Value>(body_str) {
+                        fhb_c.lock().unwrap().push(v);
+                    }
                     (
                         200,
                         r#"{"status":"ACTIVITY_TASK_STATE_STARTED"}"#.to_string(),
@@ -348,6 +354,7 @@ impl MockTasksServer {
             completes,
             fleet_regs,
             fleet_hbs,
+            fleet_hb_bodies,
             research_runs,
             reports,
             claimants,
@@ -962,4 +969,155 @@ fn a_wildcard_grant_never_reaches_a_shared_lane() {
         ),
         None
     );
+}
+
+async fn spawn_mock_zap_ws(
+    ready_calls: usize,
+) -> (String, tokio::task::JoinHandle<Vec<u32>>) {
+    use crate::zap_ws::{
+        METHOD_WF_READY, METHOD_ZAP_AUTH, METHOD_ZAP_TICKET, ZAP_WIRE_V1,
+    };
+    use base64::Engine as _;
+    use ring::digest;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zaphttp::{router_request_parts, router_response};
+
+    const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    async fn read_ws(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut h = [0u8; 2];
+        sock.read_exact(&mut h).await.unwrap();
+        let mut len = (h[1] & 0x7F) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            sock.read_exact(&mut ext).await.unwrap();
+            len = u16::from_be_bytes(ext) as usize;
+        }
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).await.unwrap();
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).await.unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        payload
+    }
+
+    async fn write_ws(sock: &mut tokio::net::TcpStream, payload: &[u8]) {
+        let mut out = vec![0x82u8];
+        if payload.len() < 126 {
+            out.push(payload.len() as u8);
+        } else {
+            out.push(126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        sock.write_all(&out).await.unwrap();
+    }
+
+    let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ln.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut sock, _) = ln.accept().await.unwrap();
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while !req.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).await.unwrap();
+            req.push(b[0]);
+        }
+        let key = String::from_utf8_lossy(&req)
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap();
+        let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+        ctx.update(key.as_bytes());
+        ctx.update(WS_GUID.as_bytes());
+        let accept = base64::engine::general_purpose::STANDARD.encode(ctx.finish().as_ref());
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+
+        let mut seen = Vec::new();
+        for _ in 0..(2 + ready_calls) {
+            let raw = read_ws(&mut sock).await;
+            let (m, p, _, body) = router_request_parts(&raw).unwrap();
+            seen.push(m);
+            match m {
+                METHOD_ZAP_AUTH => {
+                    write_ws(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1])).await;
+                }
+                METHOD_ZAP_TICKET => {
+                    write_ws(&mut sock, &router_response(501, p, b"no-ticket")).await;
+                }
+                METHOD_WF_READY => {
+                    assert_eq!(body[0], ZAP_WIRE_V1);
+                    write_ws(&mut sock, &router_response(200, p, &[ZAP_WIRE_V1, 1])).await;
+                }
+                other => panic!("unexpected method 0x{other:04x}"),
+            }
+        }
+        seen
+    });
+    (format!("http://{ws_addr}"), handle)
+}
+
+#[tokio::test]
+async fn when_idle_only_false_reports_gpu_busy_telemetry_while_allowing_claims() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, research, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.cfg.lock().unwrap().when_idle_only = false;
+
+    // Even with when_idle_only=false and an active research run, claim status stays idle (`None`)
+    // while heartbeat telemetry reports `gpu_busy: true` and `active_research_runs: 1`.
+    let _guard = research.hold_active_guard();
+    worker
+        .register_and_heartbeat("test-jwt-token")
+        .await
+        .unwrap();
+    let hb = srv.fleet_hb_bodies.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(hb["details"]["busy"], json!(false));
+    assert_eq!(hb["details"]["gpu_busy"], json!(true));
+    assert_eq!(hb["details"]["gpu_busy_reason"], json!("active_research_run"));
+    assert_eq!(hb["details"]["active_research_runs"], json!(1));
+    assert!(worker.busy_status().await.0.is_none());
+}
+
+#[tokio::test]
+async fn heartbeat_only_pushes_http_when_gpu_busy_transitions_on_zap() {
+    let srv = MockTasksServer::start();
+    let (ws_url, zap_srv) = spawn_mock_zap_ws(1).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, research, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.cfg.lock().unwrap().when_idle_only = false;
+    let shared_zap = crate::zap_client::ZapClient::spawn(
+        ws_url,
+        Arc::new(|| Some("test-jwt-token".to_string())),
+    );
+    assert!(shared_zap.wait_connected().await.is_some());
+    worker.set_shared_zap(shared_zap.clone());
+
+    worker
+        .register_and_heartbeat("test-jwt-token")
+        .await
+        .unwrap();
+    assert_eq!(srv.fleet_hbs.load(Ordering::SeqCst), 1);
+
+    // Transition GPU busy while keepalive window has not elapsed -> must send immediate HTTP heartbeat.
+    let _guard = research.hold_active_guard();
+    worker.heartbeat_only("test-jwt-token").await.unwrap();
+    assert_eq!(srv.fleet_hbs.load(Ordering::SeqCst), 2);
+    let hb = srv.fleet_hb_bodies.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(hb["details"]["gpu_busy"], json!(true));
+    assert_eq!(hb["details"]["gpu_busy_reason"], json!("active_research_run"));
+
+    shared_zap.stop();
+    let _ = zap_srv.await.unwrap();
 }
