@@ -460,9 +460,11 @@ with no new checkpoint, the one that ran; an `engine_version` equal to the first
 a `binary_sha256` equal to the file's when it reports one); every model the old one served. Then, and only
 then, `engine.bin` / `engine.config_file` are saved. Anything else stops it and starts the previous plan
 again (502 `rolled_back`, `restored`); an unload during the swap cancels it and restores nothing (409).
-An engine hanzod did not start, on the engine port, is refused (409 `foreign`). `admit_secs` waits for
-unified-memory admission (`ERR_UNIFIED_MEMORY_ADMISSION_DENIED`) instead of refusing; nothing running is
-stopped to make room. Reads of the engine (`GET` through `/v1/ai`, `/v1/learning/identity`) never start one.
+An engine hanzod did not start, on the engine port, is refused (409 `foreign`). The engine alone decides
+whether a model fits: it reads the checkpoint's headers and reserves on the shared ledger, and hanzod keeps no
+estimate of its own. What hanzod adds is the node capacity policy's memory, written to the ledger as
+`ceiling_bytes`, which every engine on the node holds to. `admit_secs` starts a refused engine
+(`ERR_UNIFIED_MEMORY_ADMISSION_DENIED`) again until it fits; nothing running is stopped to make room. Reads of the engine (`GET` through `/v1/ai`, `/v1/learning/identity`) never start one.
 
 `GET /v1/inventory`, `/v1/cloud/state` and `/v1/learning/identity` are answered by hanzod itself (`/v1/node/inventory`,
 `/v1/ha/public-state`, the engine's own); none waits on a local cloud host or its pin (`daemon::read_door`).

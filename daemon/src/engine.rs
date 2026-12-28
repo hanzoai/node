@@ -231,6 +231,15 @@ fn served_model_matches_hint(served: &[String], hint: &str) -> Option<String> {
     None
 }
 
+/// Why an engine did not start. A refusal for want of memory is `OutOfMemory`: that one can pass.
+fn not_started(why: String) -> io::Error {
+    if why.contains(crate::memory_admission::DENIED) {
+        io::Error::new(io::ErrorKind::OutOfMemory, why)
+    } else {
+        io::Error::other(why)
+    }
+}
+
 /// What `hanzo-engine` is asked to launch.
 #[derive(Clone, Debug)]
 pub enum ModelLaunchSpec {
@@ -253,20 +262,6 @@ impl ModelLaunchSpec {
                 local_models::infer_model_type(e.id, None, false) == "llm"
             }
             ModelLaunchSpec::Local(m) => m.model_type == "llm" && !m.is_drafter,
-        }
-    }
-
-    pub fn estimated_weights_bytes(&self) -> usize {
-        match self {
-            ModelLaunchSpec::Catalog(e) => {
-                let resident = e
-                    .bytes
-                    .saturating_add(e.ple_bytes.min(local_models::PLE_MMAP_RESIDENT_ESTIMATE_BYTES));
-                usize::try_from(resident).unwrap_or(usize::MAX)
-            }
-            ModelLaunchSpec::Local(m) => {
-                usize::try_from(local_models::resident_weights_bytes(m)).unwrap_or(usize::MAX)
-            }
         }
     }
 
@@ -903,7 +898,7 @@ impl Engine {
         startup_timeout: Duration,
     ) -> io::Result<u16> {
         let port = self
-            .launch_locked(model_hint, bin_override, spec_override, startup_timeout)
+            .launch_admitted(model_hint, bin_override, spec_override, startup_timeout)
             .await?;
         if let Err(why) = self.read_identity(port).await {
             self.logs.push("WARN", format!("hanzo-engine identity not read at load: {}", why.reason()));
@@ -985,7 +980,7 @@ impl Engine {
                 self.logs.push("WARN", format!("refused hanzo-engine start: {why}"));
                 return Err(io::Error::other(why));
             }
-            self.admitted(&spec, &ecfg, my_epoch).await?;
+            crate::memory_admission::publish_ceiling()?;
         }
 
         let bind_host = if skip_pin_check {
@@ -1152,15 +1147,21 @@ impl Engine {
                 }
             });
         }
-        if let Some(stderr) = child.stderr.take() {
+        // The refusal of an engine that will not load for want of memory, if that is how it ends.
+        let refusal = child.stderr.take().map(|stderr| {
             let logs = self.logs.clone();
             tokio::spawn(async move {
+                let mut refusal = None;
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(at) = line.find(crate::memory_admission::DENIED) {
+                        refusal = Some(line[at..].to_string());
+                    }
                     logs.push("ENGINE", line);
                 }
-            });
-        }
+                refusal
+            })
+        });
 
         {
             *self.child.lock().await = Some(child);
@@ -1234,8 +1235,12 @@ impl Engine {
                         "hanzo-engine exited before becoming generation-ready on port {port} (generation={gen}, code={code:?})"
                     ),
                 );
-                return Err(io::Error::other(format!(
-                    "hanzo-engine exited before becoming healthy (code={code:?}); check GET /v1/engine/logs"
+                let refusal = match refusal {
+                    Some(said) => tokio::time::timeout(Duration::from_secs(2), said).await,
+                    None => Ok(Ok(None)),
+                };
+                return Err(not_started(refusal.ok().and_then(Result::ok).flatten().unwrap_or_else(
+                    || format!("hanzo-engine exited before becoming healthy (code={code:?}); check GET /v1/engine/logs"),
                 )));
             }
             self.logs.push(
@@ -1298,16 +1303,7 @@ impl Engine {
                 .push("WARN", format!("refused embedded hanzo-engine start: {why}"));
             return Err(io::Error::other(why));
         }
-        if let Some(ref s) = spec {
-            if let Err(err) = crate::memory_admission::check_spawn_admission(
-                s.id(),
-                s.estimated_weights_bytes(),
-            ) {
-                self.logs
-                    .push("ERROR", format!("unified-memory admission denied: {err}"));
-                return Err(err);
-            }
-        }
+        crate::memory_admission::publish_ceiling()?;
 
         let bind_host = ecfg
             .get("bind_host")
@@ -1396,7 +1392,7 @@ impl Engine {
                     "ERROR",
                     format!("embedded hanzo-engine failed to start (generation={gen}): {err:#}"),
                 );
-                return Err(io::Error::other(format!(
+                return Err(not_started(format!(
                     "embedded hanzo-engine failed to start: {err:#}"
                 )));
             }
@@ -4180,7 +4176,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_launch_spec_passes_companion_ple_gguf_and_total_bytes() {
+    fn catalog_launch_spec_passes_companion_ple_gguf() {
         let ecfg = json!({});
 
         let mini = catalog::find("zen7-mini").expect("zen7-mini in catalog");
@@ -4193,13 +4189,6 @@ mod tests {
         );
         let m_pos = args.iter().position(|a| a == "-m").expect("-m flag present");
         assert_eq!(args[m_pos + 1], "zenlm/zen7-mini-35b-a3b-GGUF");
-        assert_eq!(
-            spec.estimated_weights_bytes(),
-            usize::try_from(
-                mini.bytes + mini.ple_bytes.min(local_models::PLE_MMAP_RESIDENT_ESTIMATE_BYTES)
-            )
-            .unwrap()
-        );
         assert!(Engine::matches_active_or_alias("zen7-mini-gguf", "zen7-mini"));
         assert!(Engine::matches_active_or_alias("zen7-mini-gguf", "zenlm/zen7-mini"));
 
@@ -4211,23 +4200,12 @@ mod tests {
             full_args[ff_pos + 1],
             "Zen7-35B-A3B-Q4_K_M.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf"
         );
-        assert_eq!(
-            full_spec.estimated_weights_bytes(),
-            usize::try_from(
-                full.bytes + full.ple_bytes.min(local_models::PLE_MMAP_RESIDENT_ESTIMATE_BYTES)
-            )
-            .unwrap()
-        );
 
         let eco = catalog::find("zen-eco-3b-agent").expect("zen-eco-3b-agent in catalog");
         let eco_spec = ModelLaunchSpec::Catalog(eco);
         let eco_args = eco_spec.args("127.0.0.1", 36900, &ecfg);
         let ef_pos = eco_args.iter().position(|a| a == "-f").expect("-f flag present");
         assert_eq!(eco_args[ef_pos + 1], "zen-eco-3b-agent-q4_k_m.gguf");
-        assert_eq!(
-            eco_spec.estimated_weights_bytes(),
-            usize::try_from(eco.total_bytes()).unwrap()
-        );
     }
 
     #[test]
@@ -5046,6 +5024,17 @@ http.server.HTTPServer((host, port), H).serve_forever()
                 std::thread::sleep(Duration::from_secs(60));
             },
             "slow" => std::thread::sleep(Duration::from_millis(1500)),
+            // Refused for memory: always, or until asked a second time.
+            "full" | "freed" => {
+                let asked = std::env::temp_dir().join(format!("fake-engine-{port}"));
+                if mode == "full" || std::fs::remove_file(&asked).is_err() {
+                    if mode == "freed" {
+                        std::fs::write(&asked, b"").unwrap();
+                    }
+                    eprintln!("Error: {}: short by 3.00 GiB", crate::memory_admission::DENIED);
+                    std::process::exit(1);
+                }
+            }
             _ => {}
         }
         let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
@@ -5288,6 +5277,25 @@ http.server.HTTPServer((host, port), H).serve_forever()
         let e = engine(&r);
         e.start_model(Some(&model(&r))).await.unwrap();
         assert_eq!(e.generation(), 1);
+        e.unload().await;
+    }
+
+    #[tokio::test]
+    async fn an_engine_refused_for_memory_says_why() {
+        let r = rig("full", json!({}));
+        let e = engine(&r);
+        let err = e.start_model(Some(&model(&r))).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert!(err.to_string().ends_with("short by 3.00 GiB"), "{err}");
+        assert!(e.port().is_none() && e.child.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_start_may_wait_for_memory_and_then_serve() {
+        let r = rig("freed", json!({ "admit_wait_secs": 1 }));
+        let e = engine(&r);
+        e.start_model(Some(&model(&r))).await.unwrap();
+        assert!(e.logs.tail(50).0.iter().any(|l| l.contains("waiting for memory")));
         e.unload().await;
     }
 

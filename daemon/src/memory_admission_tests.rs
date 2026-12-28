@@ -34,9 +34,9 @@ fn deducts_resident_engine_ram_only_once_and_keeps_job_reservations() {
         total_bytes: 57 * GIB,
         updated_at_unix: 0,
     }];
-    assert_eq!(outstanding_bytes(&leases, |_| 0), 57 * GIB);
-    assert_eq!(outstanding_bytes(&leases, |_| 17 * GIB), 40 * GIB);
-    assert_eq!(outstanding_bytes(&leases, |_| 60 * GIB), 0);
+    assert_eq!(outstanding_bytes_with(&leases, |_| 0, |_| Vec::new()), 57 * GIB);
+    assert_eq!(outstanding_bytes_with(&leases, |_| 17 * GIB, |_| Vec::new()), 40 * GIB);
+    assert_eq!(outstanding_bytes_with(&leases, |_| 60 * GIB, |_| Vec::new()), 0);
     leases.push(MemoryLeaseRecord {
         lease_id: "second".into(),
         weights_bytes: 4 * GIB,
@@ -51,86 +51,27 @@ fn deducts_resident_engine_ram_only_once_and_keeps_job_reservations() {
         ..leases[0].clone()
     });
     let mut calls = 0;
-    let pending = outstanding_bytes(&leases, |pid| {
+    let pending = outstanding_bytes_with(&leases, |pid| {
         assert_eq!(pid, 101);
         calls += 1;
         17 * GIB
-    });
+    }, |_| Vec::new());
     assert_eq!(calls, 1);
     assert_eq!(pending, 48 * GIB);
 }
 
 #[test]
-fn hanzod_denies_duplicate_model_spawn_when_physical_headroom_insufficient() {
-    let phys = PhysicalMemory {
-        total_bytes: 121 * GIB,
-        available_bytes: 48 * GIB,
-        swap_used_bytes: 26 * GIB,
-    };
-    let policy = AdmissionPolicy {
-        infra_reserve_bytes: 24 * GIB,
-        host_budget_bytes: 96 * GIB,
-        max_concurrent_large_models: 1,
-    };
-    let active = vec![MemoryLeaseRecord {
-        lease_id: "prod-1234".into(),
-        pid: 1001,
-        process_start_ticks: Some(11),
-        model_id: "Qwen4-35B-A3B".into(),
-        weights_bytes: 32 * GIB,
-        kv_bytes: 4 * GIB,
-        overhead_bytes: 2 * GIB,
-        total_bytes: 38 * GIB,
-        updated_at_unix: 1,
-    }];
-    let err = check_admission_math(
-        "Qwen4-35B-A3B-bench",
-        32 * GIB,
-        34 * GIB,
-        phys,
-        policy,
-        &active,
-        |_| 38 * GIB,
-    )
-    .expect_err("duplicate 34 GiB spawn must be denied")
-    .to_string();
-    assert!(err.contains("ERR_UNIFIED_MEMORY_ADMISSION_DENIED"), "{err}");
-
-    // Small sidecar (2 GiB < 8 GiB threshold) still coexists cleanly when physical headroom allows.
-    check_admission_math(
-        "small-sidecar",
-        2 * GIB,
-        4 * GIB,
-        phys,
-        policy,
-        &active,
-        |_| 38 * GIB,
-    )
-    .expect("small 2 GiB sidecar must coexist cleanly alongside 1 large model");
-}
-
-#[test]
-fn hanzod_allows_spawn_within_physical_budget_and_reserve() {
-    let phys = PhysicalMemory {
-        total_bytes: 121 * GIB,
-        available_bytes: 80 * GIB,
-        swap_used_bytes: 0,
-    };
-    let policy = AdmissionPolicy {
-        infra_reserve_bytes: 24 * GIB,
-        host_budget_bytes: 96 * GIB,
-        max_concurrent_large_models: 1,
-    };
-    check_admission_math(
-        "Qwen4-35B-A3B",
-        32 * GIB,
-        34 * GIB,
-        phys,
-        policy,
-        &[],
-        |_| 0,
-    )
-    .expect("single 34 GiB model fits cleanly in 80 GiB available");
+fn the_ceiling_an_engine_reads_follows_the_policy_and_keeps_the_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger.json");
+    let held = reserve_job_at(ledger.clone(), "j", GIB, 0, None).unwrap();
+    for ceiling in [Some(32 * GIB), Some(48 * GIB), None] {
+        publish_ceiling_at(&ledger, ceiling).unwrap();
+        let now = read_ledger(&ledger);
+        assert_eq!(now.ceiling_bytes, ceiling);
+        assert_eq!(now.leases.len(), 1);
+    }
+    drop(held);
 }
 
 #[test]
@@ -203,18 +144,6 @@ fn os_safety_floor_does_not_double_count_host_infra() {
     assert_eq!(default_os_safety_floor_bytes(32 * GIB), 4 * GIB);
     assert_eq!(default_os_safety_floor_bytes(16 * GIB), 4 * GIB);
     assert_eq!(default_os_safety_floor_bytes(8 * GIB), 2 * GIB);
-    let phys = PhysicalMemory {
-        total_bytes: 121 * GIB,
-        available_bytes: 96 * GIB,
-        swap_used_bytes: 0,
-    };
-    let policy = AdmissionPolicy {
-        infra_reserve_bytes: default_os_safety_floor_bytes(phys.total_bytes),
-        host_budget_bytes: 102 * GIB,
-        max_concurrent_large_models: 1,
-    };
-    check_admission_math("zen7-88g", 86 * GIB, 88 * GIB, phys, policy, &[], |_| 0)
-        .expect("88 GiB fits in 96 GiB MemAvailable with 8 GiB OS safety floor");
 }
 
 #[test]

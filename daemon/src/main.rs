@@ -301,7 +301,12 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(1);
         }
-        _ => {}
+        // Only a bare start runs the daemon: a mistyped command must not bring up a second one.
+        Some(other) => {
+            eprintln!("hanzod: unknown command {other:?}; run it with none to start the daemon");
+            return ExitCode::from(2);
+        }
+        None => {}
     }
 
     proc::detach_standalone_console();

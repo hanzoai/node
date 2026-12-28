@@ -15,8 +15,8 @@
 //! - **Hysteresis & cooldown**: tripping I/O PSI (`>=25%` full avg10 or `>=20%` avg60) or
 //!   NVMe Composite temperature (`>=70C`) sets a persisted cooldown (`60s` default) and requires recovery
 //!   below clear thresholds (`<15%` PSI full, `<65C` NVMe Composite) before re-admitting heavy workloads.
-//! - **Unified resource governance**: `check_combined_resource_admission()` and
-//!   `combined_governance_snapshot()` evaluate storage + unified memory together.
+//! - **Unified resource governance**: `combined_governance_snapshot()` reports storage and unified
+//!   memory together.
 //! - Zero extra daemons and zero background polling loops.
 
 use serde::{Deserialize, Serialize};
@@ -695,20 +695,6 @@ pub fn check_workload_admission(workload_id: &str, estimated_write_bytes: u64) -
         let _ = write_ledger_atomic(&ledger_path, &ledger);
     }
     res
-}
-
-/// Unified native `hanzod` resource-governance check combining storage admission and
-/// physical unified-memory admission (zero competing schedulers).
-pub fn check_combined_resource_admission(
-    workload_id: &str,
-    estimated_write_bytes: u64,
-    estimated_model_weights_bytes: usize,
-) -> Result<(), String> {
-    check_workload_admission(workload_id, estimated_write_bytes)?;
-    if estimated_model_weights_bytes > 0 {
-        crate::memory_admission::check_spawn_admission(workload_id, estimated_model_weights_bytes).map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 /// Atomically acquires a cross-process per-device storage lease under `flock(2)`.

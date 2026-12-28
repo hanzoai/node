@@ -29,10 +29,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const HF_HOST: &str = "https://huggingface.co";
 const PULL_META_FILE: &str = ".hanzo-pull.json";
 
-/// Demand-paged SSD-mmapped PLE n-gram tables (`*-ple-*.gguf`, `ple-*.gguf`) are never wired
-/// wholesale into GPU RAM; matches `hanzo-engine`'s `PLE_MMAP_RESIDENT_ESTIMATE_BYTES`.
-pub(crate) const PLE_MMAP_RESIDENT_ESTIMATE_BYTES: u64 = 256 * 1024 * 1024;
-
 /// True when `name` refers to a host-mmapped shared PLE n-gram GGUF shard.
 pub(crate) fn is_shared_ple_file(name: &str) -> bool {
     let fname = Path::new(name)
@@ -45,42 +41,6 @@ pub(crate) fn is_shared_ple_file(name: &str) -> bool {
             || lower.contains("_ple_")
             || lower.starts_with("ple-")
             || lower.starts_with("ple_"))
-}
-
-/// Estimated physical RAM needed for `model`'s weights, capping demand-paged SSD-mmapped
-/// shared PLE GGUF shards at [`PLE_MMAP_RESIDENT_ESTIMATE_BYTES`] (matching `hanzo-engine`).
-pub(crate) fn resident_weights_bytes(model: &LocalModel) -> u64 {
-    let Some(ref spec) = model.gguf_file else {
-        return model.size_bytes;
-    };
-    if !spec.split(';').any(is_shared_ple_file) {
-        return model.size_bytes;
-    }
-    let mut total = 0u64;
-    let mut counted = false;
-    for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        let p = Path::new(part);
-        let full = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            model.path.join(p)
-        };
-        if let Ok(meta) = fs::metadata(&full) {
-            let sz = meta.len();
-            let resident = if is_shared_ple_file(part) {
-                sz.min(PLE_MMAP_RESIDENT_ESTIMATE_BYTES)
-            } else {
-                sz
-            };
-            total = total.saturating_add(resident);
-            counted = true;
-        }
-    }
-    if counted {
-        total
-    } else {
-        model.size_bytes
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2125,7 +2085,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_ple_store_skipped_and_resident_weights_cap_mmapped_ple() {
+    fn shared_ple_store_is_not_a_model_and_its_table_joins_the_one_that_links_it() {
         let tmp = tempfile::tempdir().unwrap();
         let hanzo_dir = tmp.path().join("hanzo");
         let hf_dir = tmp.path().join("hf");
@@ -2167,9 +2127,5 @@ mod tests {
             Some("Zen7-Mini-35B-A3B-MIXED-v2-v2e.gguf;Zen7-Mini-35B-A3B-PLE-Q8_0.gguf")
         );
         assert_eq!(m.size_bytes, (12 + 21) * 1024 * 1024 * 1024);
-        assert_eq!(
-            resident_weights_bytes(m),
-            12 * 1024 * 1024 * 1024 + PLE_MMAP_RESIDENT_ESTIMATE_BYTES
-        );
     }
 }

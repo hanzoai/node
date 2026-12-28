@@ -54,8 +54,9 @@ pub fn default_os_safety_floor_gib(total_bytes: usize) -> u64 {
 /// (small sidecars such as 2 GiB classifiers still coexist cleanly within the physical budget).
 pub const LARGE_MODEL_THRESHOLD_BYTES: usize = 8 * GIB;
 
-/// Default runtime/activation overhead added on top of model weight bytes for pre-spawn admission.
-pub const DEFAULT_RUNTIME_OVERHEAD_BYTES: usize = 2 * GIB;
+/// What an engine that will not load for want of memory says. The engine alone decides: it reads the
+/// checkpoint it is about to load, and reserves on the same ledger, under the same lock.
+pub const DENIED: &str = "ERR_UNIFIED_MEMORY_ADMISSION_DENIED";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalMemory {
@@ -266,6 +267,9 @@ struct AdmissionLedgerFile {
     host_total_bytes: usize,
     host_budget_bytes: usize,
     infra_reserve_bytes: usize,
+    /// The memory the node capacity policy allows; every engine on the node holds to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ceiling_bytes: Option<usize>,
     leases: Vec<MemoryLeaseRecord>,
 }
 
@@ -538,9 +542,6 @@ fn outstanding_bytes_with(
 
 /// Charge the outstanding bytes once per process. A worker's own RSS
 /// cannot satisfy reservations for the jobs it will spawn.
-fn outstanding_bytes(leases: &[MemoryLeaseRecord], rss: impl FnMut(u32) -> usize) -> usize {
-    outstanding_bytes_with(leases, rss, live_vm_descendant_pids)
-}
 
 struct FlockGuard {
     _file: File,
@@ -787,10 +788,6 @@ pub fn pid_reclaimable_bytes_at(ledger_path: &Path, pid: u32) -> usize {
 }
 
 /// Measured availability for a pre-check (leases read under the lock).
-pub fn measured_available() -> io::Result<usize> {
-    measured_available_at(&default_ledger_path())
-}
-
 pub fn measured_available_at(ledger_path: &Path) -> io::Result<usize> {
     let phys = PhysicalMemory::read_host()?;
     let _g = FlockGuard::lock(ledger_path)?;
@@ -836,104 +833,19 @@ pub fn snapshot() -> io::Result<AdmissionSnapshot> {
     })
 }
 
-/// Pre-spawn admission check executed by `hanzod` before spawning `hanzo-engine`.
-///
-/// The child `hanzo-engine` also atomically acquires its own `flock(2)` lease before loading
-/// weights, so even direct shell invocations outside `hanzod` cannot bypass enforcement.
-pub fn check_spawn_admission(model_id: &str, estimated_weights_bytes: usize) -> io::Result<()> {
-    if estimated_weights_bytes == 0 {
-        return Ok(());
-    }
-    let ledger_path = default_ledger_path();
-    let phys = PhysicalMemory::read_host()?;
-    if phys.total_bytes == 0 {
-        return Ok(());
-    }
-    let policy = AdmissionPolicy::for_host(phys).within(crate::capacity::memory_ceiling());
-    let _guard = FlockGuard::lock(&ledger_path)?;
-    let active_leases = read_live_leases_locked(&ledger_path);
-    check_admission_math(
-        model_id,
-        estimated_weights_bytes,
-        estimated_weights_bytes.saturating_add(DEFAULT_RUNTIME_OVERHEAD_BYTES),
-        phys,
-        policy,
-        &active_leases,
-        live_pid_rss_bytes,
-    )
+/// Puts the memory the node capacity policy allows now on the ledger, for the engine about to load.
+pub fn publish_ceiling() -> io::Result<()> {
+    publish_ceiling_at(&default_ledger_path(), crate::capacity::memory_ceiling())
 }
 
-fn check_admission_math<FRss>(
-    model_id: &str,
-    weights_bytes: usize,
-    requested_total: usize,
-    phys: PhysicalMemory,
-    policy: AdmissionPolicy,
-    active_leases: &[MemoryLeaseRecord],
-    rss_fn: FRss,
-) -> io::Result<()>
-where
-    FRss: FnMut(u32) -> usize,
-{
-    if weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES {
-        let active_large: Vec<&MemoryLeaseRecord> = active_leases
-            .iter()
-            .filter(|l| l.weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES)
-            .collect();
-        if active_large.len() >= policy.max_concurrent_large_models {
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!(
-                    "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: refusing to spawn large model '{model_id}' ({:.2} GiB weights) — \
-                     {} large inference instance(s) already active (max_concurrent_large_models={}); stop/unload the existing model first",
-                    to_gib(weights_bytes),
-                    active_large.len(),
-                    policy.max_concurrent_large_models,
-                ),
-            ));
-        }
+fn publish_ceiling_at(ledger_path: &Path, ceiling: Option<usize>) -> io::Result<()> {
+    let _g = FlockGuard::lock(ledger_path)?;
+    let mut ledger = read_ledger(ledger_path);
+    if ledger.ceiling_bytes == ceiling {
+        return Ok(());
     }
-    let active_reserved: usize = active_leases
-        .iter()
-        .map(|l| l.total_bytes)
-        .fold(0usize, usize::saturating_add);
-    let projected = active_reserved.saturating_add(requested_total);
-    if projected > policy.host_budget_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!(
-                "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: refusing to spawn '{model_id}' ({:.2} GiB) — \
-                 active leases ({:.2} GiB) + requested reaches {:.2} GiB > host budget {:.2} GiB \
-                 (infra reserve {:.2} GiB; swap {:.2} GiB excluded)",
-                to_gib(requested_total),
-                to_gib(active_reserved),
-                to_gib(projected),
-                to_gib(policy.host_budget_bytes),
-                to_gib(policy.infra_reserve_bytes),
-                to_gib(phys.swap_used_bytes),
-            ),
-        ));
-    }
-
-    let unmaterialized = outstanding_bytes(active_leases, rss_fn);
-    let effective_avail = phys.available_bytes.saturating_sub(unmaterialized);
-    let required_avail = requested_total.saturating_add(policy.infra_reserve_bytes);
-    if effective_avail < required_avail {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!(
-                "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: refusing to spawn '{model_id}' — needs {:.2} GiB + \
-                 {:.2} GiB infra reserve ({:.2} GiB), but only {:.2} GiB physical RAM is available \
-                 (swap {:.2} GiB excluded)",
-                to_gib(requested_total),
-                to_gib(policy.infra_reserve_bytes),
-                to_gib(required_avail),
-                to_gib(effective_avail),
-                to_gib(phys.swap_used_bytes),
-            ),
-        ));
-    }
-    Ok(())
+    ledger.ceiling_bytes = ceiling;
+    write_ledger(ledger_path, &ledger)
 }
 
 #[cfg(test)]

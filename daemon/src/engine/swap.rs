@@ -19,8 +19,8 @@ use tokio::sync::{MutexGuard, Notify};
 const RETRY_AFTER_SECS: u64 = 30;
 /// Longest a change waits for the requests in flight, unless `engine.drain_secs` says otherwise.
 const DRAIN_SECS: u64 = 900;
-/// How often a start that waits for unified memory asks the admission ledger again.
-const ADMISSION_POLL: Duration = Duration::from_secs(5);
+/// How long a start refused for want of memory rests before it is tried again.
+const ADMISSION_RETRY: Duration = Duration::from_secs(30);
 
 /// Whether the engine takes new requests, and how many it is serving.
 #[derive(Default)]
@@ -159,7 +159,7 @@ pub struct Swap {
     pub sha256: Option<String>,
     /// How long to wait for requests in flight (default `engine.drain_secs`, 900).
     pub drain: Option<Duration>,
-    /// How long to wait for unified memory to be admitted (default 0: refused at once).
+    /// How long to keep trying an engine refused for want of memory (default 0: once).
     pub admit: Option<Duration>,
     pub who: String,
 }
@@ -437,50 +437,45 @@ impl Engine {
         self.drain(self.drain_limit()).await
     }
 
-    /// Wait for unified memory to be admitted for `spec` while the lease is held, up to
+    /// Start the engine and, while it refuses for want of memory, start it again, up to
     /// `engine.admit_wait_secs`; other work is never stopped to make room.
-    pub(super) async fn admitted(
+    pub(super) async fn launch_admitted(
         &self,
-        spec: &ModelLaunchSpec,
-        ecfg: &Value,
-        epoch: u64,
-    ) -> io::Result<()> {
-        let wait = ecfg
+        model_hint: Option<&str>,
+        bin: Option<PathBuf>,
+        spec: Option<ModelLaunchSpec>,
+        startup_timeout: Duration,
+    ) -> io::Result<u16> {
+        let wait = self
+            .engine_config()
             .get("admit_wait_secs")
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let end = Instant::now() + Duration::from_secs(wait);
-        let mut told = Instant::now() - Duration::from_secs(3600);
+        let epoch = self.epoch.load(Ordering::Acquire);
         loop {
-            let err = match crate::memory_admission::check_spawn_admission(
-                spec.id(),
-                spec.estimated_weights_bytes(),
-            ) {
-                Ok(()) => return Ok(()),
-                Err(e) => e,
+            let refusal = match self
+                .launch_locked(model_hint, bin.clone(), spec.clone(), startup_timeout)
+                .await
+            {
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory && Instant::now() < end => e,
+                done => return done,
             };
-            if err.kind() != io::ErrorKind::OutOfMemory || Instant::now() >= end {
-                self.logs
-                    .push("ERROR", format!("unified-memory admission denied: {err}"));
-                return Err(err);
+            self.logs
+                .push("INFO", format!("waiting for memory: {refusal}"));
+            if let Some(h) = self.lease.lock().unwrap().as_mut() {
+                h.phase = "awaiting_admission";
             }
-            if self.epoch.load(Ordering::Acquire) != epoch {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "hanzo-engine startup cancelled by lifecycle operation",
-                ));
-            }
-            if told.elapsed() >= Duration::from_secs(60) {
-                told = Instant::now();
-                self.logs.push(
-                    "INFO",
-                    format!("waiting for unified-memory admission: {err}"),
-                );
-                if let Some(h) = self.lease.lock().unwrap().as_mut() {
-                    h.phase = "awaiting_admission";
+            let next = end.min(Instant::now() + ADMISSION_RETRY);
+            while Instant::now() < next {
+                if self.epoch.load(Ordering::Acquire) != epoch {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "hanzo-engine startup cancelled by lifecycle operation",
+                    ));
                 }
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            tokio::time::sleep(ADMISSION_POLL).await;
         }
     }
 
