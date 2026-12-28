@@ -34,12 +34,6 @@ embedded-engine-vulkan = ["embedded-engine", "hanzo-cli/vulkan"]
 hanzo-identity = { git = "https://github.com/hanzoai/cli", rev = "ad261f22320f29526395b5801f4dfca86314c2a7" }
 # Canonical in-process agentic harness: MCP + hanzoskills + gateway/local routing + target runner.
 hanzo-gen = { git = "https://github.com/hanzoai/gen", rev = "5ab99a30a2e6cc3e0394f6ce245b423cdc54f96a" }
-# Native desktop control for /v1/computer. The computer tool is already public in
-# hanzo-mcp; hanzod reuses that exact backend and adds policy and audit around it.
-hanzo-mcp = { git = "https://github.com/hanzoai/mcp.git", rev = "c72035f8b773dbec8f5c48cf5f6ab294912c031f", default-features = false }
-# tree-sitter-rust accepts `>=0.20`; pin the runtime to the version hanzo-mcp's AST
-# code is written against so one grammar cannot select a newer incompatible tree-sitter.
-tree-sitter = "=0.20.10"
 # Native Rust Dev engine (HIP-1330): protocol, pure session core, and pure orchestrator decide rules.
 dev-protocol = { git = "https://github.com/hanzoai/dev", rev = "9ea2907922e202a675b2b05ae2cb0515f19d84de" }
 dev-core = { git = "https://github.com/hanzoai/dev", rev = "9ea2907922e202a675b2b05ae2cb0515f19d84de" }

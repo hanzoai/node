@@ -15,10 +15,10 @@
 //! * On the socket (mode 0600, peer uid checked) no bearer is needed for hanzod's
 //!   own routes; cloud's own routes enforce IAM themselves.
 //! * On the loopback port (reachable by any local process, and by a web page)
-//!   every route needs a verified bearer, except `/v1/ai` (local inference) and
-//!   read-only health/status probes.
-//! * The access token (`/v1/iam/token`), cloud upstream (`/v1/node/upstream`) and
-//!   desktop control (`/v1/computer`) routes are socket-only.
+//!   every route needs a verified bearer, except `/v1/ai` (local inference)
+//!   and read-only health/status probes.
+//! * The access token (`/v1/iam/token`) and cloud upstream (`/v1/node/upstream`)
+//!   routes are socket-only.
 
 use crate::auth::{Principal, Verifier};
 use crate::me;

@@ -2,12 +2,6 @@
 resolver = "2"
 members = ["chain", "chain/poai", "chain/steward", "daemon", "o11y", "zap", "vendor/lux-node"]
 
-# hanzo-mcp's in-process search engine pulls tgrep-core, which asks for a newer
-# git rusqlite. hanzod's Dev store links libsqlite3-sys 0.30; a second SQLite
-# cannot be linked into one binary, so resolve both to the same rusqlite.
-[patch."https://github.com/rusqlite/rusqlite.git"]
-rusqlite = "=0.32.1"
-
 # CI runners have no credential for the private lux-rs repos. Public mirrors
 # under luxfi hold the exact same tags and commits; resolve them there.
 [patch."ssh://git@github.com/lux-rs/evm.git"]

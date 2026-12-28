@@ -24,7 +24,6 @@ mod chain;
 mod cloud;
 mod cluster;
 mod coding;
-mod computer;
 mod daemon;
 mod dev;
 mod dev_native;
@@ -554,7 +553,6 @@ async fn run() -> std::io::Result<()> {
             ledger: ledger.clone(),
         }),
         reconcile::UniverseReconciler::new(ledger.clone()),
-        Arc::new(computer::Computer::new()),
         apps_sub.clone(),
         Arc::new(app_services::McpSub::new(apps_sub.clone())),
         lifecycle_sub,

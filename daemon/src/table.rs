@@ -170,7 +170,6 @@ impl Table {
             "storage",
             "sync",
             "reconcile",
-            "computer",
             "apps",
             "mcp",
             "vm",
