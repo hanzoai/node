@@ -3155,12 +3155,6 @@ impl QuasarBackend {
         Err(BackendError::NoLeader)
     }
 
-    /// The keys this member's child listings have looked at.
-    #[cfg(test)]
-    pub(crate) fn steps(&self) -> u64 {
-        self.store.steps.load(Ordering::Relaxed)
-    }
-
     async fn ensure_revision(&self, min_rev: i64) -> Result<(), BackendError> {
         if !self.cfg.is_clustered() || min_rev <= 0 || self.store.current_revision() >= min_rev {
             return Ok(());
