@@ -6,10 +6,11 @@
 
 use super::authz::{chosen_workspace, gpu_visibility_env, job_sandbox};
 use super::claim::attempt;
-use super::delivery::capacity_mismatch;
+use super::delivery::{capacity_mismatch, http_json_post};
 use super::{Own, TasksWorker, WorkerConfig, ENGINE_API};
 use crate::dev_native::{CreateSessionReq, RunTurnReq};
-use crate::research::ExecuteResearchReq;
+use crate::research::{ArtifactDigest, Checkout, ExecuteResearchReq};
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -189,6 +190,18 @@ impl TasksWorker {
                 if let Some(url) = shared_engine_url {
                     env.push(("HANZO_ENGINE_URL".to_string(), url.to_string()));
                 }
+                let named = |key: &str| {
+                    input
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+                let checkout = match (named("repo"), named("ref")) {
+                    (None, None) => None,
+                    (Some(repo), Some(commit)) => Some(Checkout::new(repo, commit, token)?),
+                    _ => return Err("InvalidConfig: repo and ref go together".to_string()),
+                };
                 let req = ExecuteResearchReq {
                     id: Some(attempt::receipt_id(wf_id, execution_id, attempt)),
                     hypothesis_id,
@@ -207,7 +220,9 @@ impl TasksWorker {
                         .filter(|s| !s.is_empty() && s.len() <= 128)
                         .unwrap_or(&cfg.worker_id)
                         .to_string(),
-                    workspace: chosen_workspace(input, by_owner).filter(|_| !is_queue_job),
+                    // A checkout starts from nothing, in the job's own workspace.
+                    workspace: chosen_workspace(input, by_owner)
+                        .filter(|_| !is_queue_job && checkout.is_none()),
                     command,
                     artifact_paths,
                     max_compute_seconds: input.get("max_compute_seconds").and_then(Value::as_u64),
@@ -215,20 +230,40 @@ impl TasksWorker {
                     sandbox: job_sandbox(input, is_queue_job, host_authorized, owner_host),
                     owner_host,
                     env,
+                    checkout,
                 };
                 let _own = Own::hold(&self.own_research);
-                let run = self
+                let mut run = self
                     .research
                     .execute("tasks-worker", req)
                     .await
                     .map_err(|e| e.to_string())?;
+                let blobs = std::mem::take(&mut run.blobs);
+                let unsent = self.upload(&cfg.cloud_api, token, &run.id, blobs).await;
                 if run.status == "complete" {
-                    Ok(json!(run))
+                    let mut result = json!(run);
+                    if !unsent.is_empty() {
+                        result["upload_errors"] = json!(unsent);
+                    }
+                    Ok(result)
                 } else {
                     let cause = run
                         .error
                         .unwrap_or_else(|| format!("command exited with {:?}", run.exit_code));
-                    Err(format!("{} (attempt {attempt}): {cause}", run.id))
+                    // A failure is reported as one line of text, so the exit code, what
+                    // was not uploaded and the end of the output go in it.
+                    let mut said = format!("{} (attempt {attempt}): {cause}", run.id);
+                    if let Some(code) = run.exit_code {
+                        said.push_str(&format!("\nexit_code={code}"));
+                    }
+                    for why in unsent {
+                        said.push_str(&format!("\nupload failed: {why}"));
+                    }
+                    if !run.output_tail.is_empty() {
+                        said.push('\n');
+                        said.push_str(&run.output_tail);
+                    }
+                    Err(said)
                 }
             }
             super::eval::TYPE => {
@@ -241,6 +276,43 @@ impl TasksWorker {
             }
             other => Err(format!("UnsupportedActivity: {other}")),
         }
+    }
+
+    /// Files each artifact's bytes under its hash, and says which did not go.
+    pub(super) async fn upload(
+        &self,
+        api: &str,
+        claimed: &str,
+        run_id: &str,
+        blobs: Vec<(ArtifactDigest, Vec<u8>)>,
+    ) -> Vec<String> {
+        // A long job outlives the token it was claimed with.
+        let token = self.active_token().unwrap_or_else(|| claimed.to_string());
+        let (api, auth) = (api.to_string(), format!("Bearer {token}"));
+        let run_id = run_id.to_string();
+        let count = blobs.len();
+        tokio::task::spawn_blocking(move || {
+            blobs
+                .into_iter()
+                .filter_map(|(art, bytes)| {
+                    let body = json!({
+                        "kind": art.kind,
+                        "artifact_id": art.path,
+                        "run_id": run_id,
+                        "sha256": art.sha256,
+                        "content": base64::engine::general_purpose::STANDARD.encode(bytes),
+                    });
+                    http_json_post(&api, &auth, "/v1/research/artifacts", &body)
+                        .err()
+                        .map(|e| {
+                            let why: String = e.chars().take(200).collect();
+                            format!("{}: {why}", art.path)
+                        })
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_else(|e| vec![format!("{count} artifacts: {e}")])
     }
 
     pub(super) fn post_claim_mismatch(

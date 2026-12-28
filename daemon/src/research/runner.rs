@@ -333,21 +333,25 @@ impl Drop for GroupGuard {
 
 const CANCEL_GRACE_SECS: u64 = 5;
 
-/// Reads a pipe to its end, keeping the first `MAX_CAPTURE_BYTES` and discarding
-/// the rest so a chatty job cannot grow this process.
+/// Reads a pipe to its end, keeping the last `MAX_CAPTURE_BYTES` and discarding
+/// what came before so a chatty job cannot grow this process.
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
     let Some(mut r) = pipe else { return Vec::new() };
     let mut kept = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
         match r.read(&mut buf).await {
-            Ok(0) | Err(_) => return kept,
+            Ok(0) | Err(_) => break,
             Ok(n) => {
-                let room = MAX_CAPTURE_BYTES.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
+                kept.extend_from_slice(&buf[..n]);
+                if kept.len() > 2 * MAX_CAPTURE_BYTES {
+                    kept.drain(..kept.len() - MAX_CAPTURE_BYTES);
+                }
             }
         }
     }
+    kept.drain(..kept.len().saturating_sub(MAX_CAPTURE_BYTES));
+    kept
 }
 
 pub(super) fn hash_workspace_artifact(

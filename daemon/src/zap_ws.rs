@@ -100,45 +100,42 @@ pub fn quic_url_for(api_base: &str, path: &str) -> Option<String> {
     }
 }
 
-/// Builds a cached TLS 1.3 client config pinned to ML-KEM-1024 (`mlkem1024_provider`)
-/// for outbound WebTransport / ZAP-over-TLS connections to Hanzo Cloud. Caching preserves
-/// the native root CA store (avoiding repeated `/etc/ssl/certs` disk parses) AND keeps
-/// rustls's TLS 1.3 session ticket resumption cache warm across reconnects.
-fn pq_tls_client_config(alpn: Option<&[u8]>) -> io::Result<Arc<rustls::ClientConfig>> {
-    fn build(alpn: Option<&[u8]>) -> io::Result<Arc<rustls::ClientConfig>> {
-        let roots = wtransport::tls::build_native_cert_store();
-        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            crate::ha::quasar_zap::mlkem1024_provider(),
-        ))
+/// Key exchange for an outbound ZAP connection. A `zap+pq://` endpoint is ML-KEM-1024
+/// and nothing else. A public `https://` endpoint is offered the X25519+ML-KEM-768
+/// hybrid first, the post-quantum group its edge speaks.
+fn tls_provider(strict: bool) -> rustls::crypto::CryptoProvider {
+    let mut provider = crate::ha::quasar_zap::mlkem1024_provider();
+    if !strict {
+        provider
+            .kx_groups
+            .insert(0, rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
+    }
+    provider
+}
+
+/// Builds a cached TLS 1.3 client config for outbound WebTransport / ZAP-over-TLS
+/// connections to Hanzo Cloud. Caching preserves the native root CA store (avoiding
+/// repeated `/etc/ssl/certs` disk parses) AND keeps rustls's TLS 1.3 session ticket
+/// resumption cache warm across reconnects.
+fn pq_tls_client_config(
+    strict: bool,
+    alpn: Option<&[u8]>,
+) -> io::Result<Arc<rustls::ClientConfig>> {
+    static CACHE: [OnceLock<Arc<rustls::ClientConfig>>; 4] = [const { OnceLock::new() }; 4];
+    let slot = &CACHE[usize::from(strict) * 2 + usize::from(alpn.is_some())];
+    if let Some(cfg) = slot.get() {
+        return Ok(Arc::clone(cfg));
+    }
+    let roots = wtransport::tls::build_native_cert_store();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(tls_provider(strict)))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        if let Some(proto) = alpn {
-            cfg.alpn_protocols = vec![proto.to_vec()];
-        }
-        Ok(Arc::new(cfg))
+    if let Some(proto) = alpn {
+        cfg.alpn_protocols = vec![proto.to_vec()];
     }
-
-    if alpn.is_none() {
-        static WSS_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-        if let Some(cfg) = WSS_CFG.get() {
-            return Ok(Arc::clone(cfg));
-        }
-        let cfg = build(None)?;
-        let _ = WSS_CFG.set(Arc::clone(&cfg));
-        return Ok(cfg);
-    }
-    if alpn == Some(wtransport::tls::WEBTRANSPORT_ALPN) {
-        static WT_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-        if let Some(cfg) = WT_CFG.get() {
-            return Ok(Arc::clone(cfg));
-        }
-        let cfg = build(alpn)?;
-        let _ = WT_CFG.set(Arc::clone(&cfg));
-        return Ok(cfg);
-    }
-    build(alpn)
+    Ok(Arc::clone(slot.get_or_init(|| Arc::new(cfg))))
 }
 
 /// One inbound event from a live bidirectional `ZapTransport` stream.
@@ -174,21 +171,25 @@ impl ZapTransport {
     /// when a `zap.<apex>` endpoint is derivable, falling back strictly to the one
     /// canonical binary ZAP WebSocket endpoint (`/v1/ws`).
     pub async fn connect_auto(api_base: &str) -> io::Result<Self> {
+        let strict = api_base
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("zap+pq://");
         if let Some(wt_url) = quic_url_for(api_base, "/v1/zap") {
             if let Ok(Ok(stream)) =
-                tokio::time::timeout(Duration::from_secs(2), Self::connect_quic(&wt_url)).await
+                tokio::time::timeout(Duration::from_secs(2), Self::connect_quic(&wt_url, strict)).await
             {
                 return Ok(stream);
             }
         }
         let ws_url = ws_url_for(api_base, "/v1/ws")
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        Ok(Self::Ws(ZapWsStream::connect(&ws_url).await?))
+        Ok(Self::Ws(ZapWsStream::connect(&ws_url, strict).await?))
     }
 
-    pub async fn connect_quic(url: &str) -> io::Result<Self> {
+    pub async fn connect_quic(url: &str, strict: bool) -> io::Result<Self> {
         let other = |e: &dyn std::fmt::Display| io::Error::other(e.to_string());
-        let tls_cfg = (*pq_tls_client_config(Some(wtransport::tls::WEBTRANSPORT_ALPN))?).clone();
+        let tls_cfg = (*pq_tls_client_config(strict, Some(wtransport::tls::WEBTRANSPORT_ALPN))?).clone();
         let config = wtransport::ClientConfig::builder()
             .with_bind_default()
             .with_custom_tls(tls_cfg)
@@ -311,8 +312,8 @@ fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
 }
 
 impl ZapWsStream {
-    pub async fn connect(url: &str) -> io::Result<Self> {
-        tokio::time::timeout(WS_CONNECT_TIMEOUT, Self::connect_inner(url))
+    pub async fn connect(url: &str, strict: bool) -> io::Result<Self> {
+        tokio::time::timeout(WS_CONNECT_TIMEOUT, Self::connect_inner(url, strict))
             .await
             .map_err(|_| {
                 io::Error::new(
@@ -322,7 +323,7 @@ impl ZapWsStream {
             })?
     }
 
-    async fn connect_inner(url: &str) -> io::Result<Self> {
+    async fn connect_inner(url: &str, strict: bool) -> io::Result<Self> {
         let (tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
             (true, r)
         } else if let Some(r) = url.strip_prefix("ws://") {
@@ -343,7 +344,7 @@ impl ZapWsStream {
         configure_low_latency_tcp(&tcp);
 
         let raw_io: Box<dyn AsyncStream> = if tls {
-            let cfg = pq_tls_client_config(None)?;
+            let cfg = pq_tls_client_config(strict, None)?;
             let connector = TlsConnector::from(cfg);
             let server_name = rustls_pki_types::ServerName::try_from(host.clone())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;

@@ -146,6 +146,7 @@ async fn durable_execution_hashes_artifacts_enforces_budget_and_files_nothing() 
                 sandbox: Some("workspace".into()),
                 owner_host: false,
                 env: Vec::new(),
+                checkout: None,
             },
         )
         .await
@@ -195,6 +196,7 @@ async fn durable_execution_hashes_artifacts_enforces_budget_and_files_nothing() 
                 sandbox: Some("workspace".into()),
                 owner_host: false,
                 env: Vec::new(),
+                checkout: None,
             },
         )
         .await;
@@ -225,6 +227,7 @@ async fn durable_execution_hashes_artifacts_enforces_budget_and_files_nothing() 
                 sandbox: Some("workspace".into()),
                 owner_host: false,
                 env: Vec::new(),
+                checkout: None,
             },
         )
         .await

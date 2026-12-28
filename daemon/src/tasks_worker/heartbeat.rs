@@ -21,6 +21,7 @@ struct HeartbeatTelemetry {
     active_res: usize,
     gpu_util: Option<f64>,
     placement: Value,
+    memory_free: Option<usize>,
 }
 
 fn build_fleet_heartbeat_body(t: &HeartbeatTelemetry) -> Value {
@@ -42,11 +43,18 @@ fn build_fleet_heartbeat_body(t: &HeartbeatTelemetry) -> Value {
             "gpu_util": t.gpu_util,
             "gpuUtil": t.gpu_util,
             "placement": t.placement,
+            "memoryFree": t.memory_free,
         }
     })
 }
 
 impl TasksWorker {
+    /// Bytes a job could be admitted with now: what the machine has available,
+    /// less what is already reserved.
+    pub(super) fn memory_free(&self) -> Option<usize> {
+        crate::memory_admission::measured_available_at(&self.ledger_path).ok()
+    }
+
     pub async fn register_and_heartbeat(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
         let (busy_reason, gpu_busy, gpu_busy_reason, gpu_util) =
@@ -67,6 +75,7 @@ impl TasksWorker {
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
         let placement = self.placement(&cfg).await;
+        let memory_free = self.memory_free();
         let gpus_count = self.effective().gpus;
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
@@ -110,6 +119,7 @@ impl TasksWorker {
                 active_res,
                 gpu_util,
                 placement,
+                memory_free,
             });
             http_json_post(
                 &api,
@@ -157,6 +167,7 @@ impl TasksWorker {
         let wid = cfg.worker_id.clone();
         let tok = token.to_string();
         let placement = self.placement(&cfg).await;
+        let memory_free = self.memory_free();
         let gpus_count = self.effective().gpus;
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
@@ -174,6 +185,7 @@ impl TasksWorker {
                 active_res,
                 gpu_util,
                 placement,
+                memory_free,
             });
             http_json_post(
                 &api,
@@ -334,5 +346,28 @@ impl TasksWorker {
             }
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_heartbeat_reports_free_memory() {
+        let body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
+            gpus_count: 1,
+            ts: String::new(),
+            is_busy: false,
+            busy_reason: None,
+            gpu_busy: false,
+            gpu_busy_reason: None,
+            active_dev: 0,
+            active_res: 0,
+            gpu_util: None,
+            placement: Value::Null,
+            memory_free: Some(7 << 30),
+        });
+        assert_eq!(body["details"]["memoryFree"], 7u64 << 30);
     }
 }

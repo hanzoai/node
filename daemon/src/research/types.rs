@@ -135,6 +135,12 @@ pub struct LocalResearchRun {
     pub artifacts: Vec<ArtifactDigest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The end of the transcript.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_tail: String,
+    /// The bytes behind `artifacts`, held only until they are uploaded.
+    #[serde(skip)]
+    pub blobs: Vec<(ArtifactDigest, Vec<u8>)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,6 +171,21 @@ pub struct ExecuteResearchReq {
     /// `CUDA_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES` scoping on multi-GPU hosts).
     #[serde(skip)]
     pub env: Vec<(String, String)>,
+    /// The commit the command runs on, set by the task worker.
+    #[serde(skip)]
+    pub checkout: Option<super::checkout::Checkout>,
+}
+
+/// The most of a transcript's end carried with a result.
+const OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+
+/// The last `OUTPUT_TAIL_BYTES` of `text`, starting on a character.
+pub(super) fn output_tail(text: &str) -> &str {
+    let mut from = text.len().saturating_sub(OUTPUT_TAIL_BYTES);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    &text[from..]
 }
 
 fn default_split() -> String {

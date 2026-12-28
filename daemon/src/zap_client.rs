@@ -138,6 +138,8 @@ pub struct ZapClient {
     reconnect_epoch: AtomicU64,
     reconnect_notify: Arc<Notify>,
     stopped: AtomicBool,
+    /// Why there is no session: the last failed connect or refused auth.
+    error: Mutex<Option<String>>,
     out_tx: mpsc::Sender<OutboundFrame>,
     opcode_subs: Arc<Mutex<HashMap<u32, Vec<mpsc::Sender<Vec<u8>>>>>>,
     topic_subs: Arc<Mutex<HashMap<u32, TopicSub>>>,
@@ -295,6 +297,7 @@ impl ZapClient {
             reconnect_epoch: AtomicU64::new(0),
             reconnect_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
+            error: Mutex::new(None),
             out_tx,
             opcode_subs: Arc::new(Mutex::new(HashMap::new())),
             topic_subs: Arc::new(Mutex::new(HashMap::new())),
@@ -473,6 +476,10 @@ impl ZapClient {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
     }
 
     pub fn connect_epoch(&self) -> u64 {
@@ -659,6 +666,10 @@ impl ZapClient {
                     }
 
                     if auth_status != Some(200) {
+                        *self.error.lock().unwrap() = Some(match auth_status {
+                            Some(status) => format!("zap auth refused (HTTP {status})"),
+                            None => "zap auth got no answer".to_string(),
+                        });
                         self.connected.store(false, Ordering::Relaxed);
                         self.connect_notify.notify_waiters();
                         sleep_jitter(backoff_ms).await;
@@ -697,6 +708,7 @@ impl ZapClient {
                     }
 
                     backoff_ms = 500;
+                    *self.error.lock().unwrap() = None;
                     let session_epoch = self.connect_epoch.fetch_add(1, Ordering::SeqCst) + 1;
                     self.connected.store(true, Ordering::Relaxed);
                     self.connect_notify.notify_waiters();
@@ -877,7 +889,8 @@ impl ZapClient {
                     self.connected.store(false, Ordering::Relaxed);
                     self.connect_notify.notify_waiters();
                 }
-                Err(_) => {
+                Err(e) => {
+                    *self.error.lock().unwrap() = Some(format!("zap connect: {e}"));
                     self.connected.store(false, Ordering::Relaxed);
                     self.connect_notify.notify_waiters();
                 }

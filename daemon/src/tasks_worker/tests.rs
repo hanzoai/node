@@ -87,6 +87,8 @@ pub(super) struct MockTasksServer {
     pub(super) fleet_hbs: Arc<AtomicU64>,
     pub(super) fleet_hb_bodies: Arc<Mutex<Vec<Value>>>,
     pub(super) research_runs: Arc<Mutex<Vec<Value>>>,
+    /// Every artifact body filed.
+    pub(super) uploads: Arc<Mutex<Vec<Value>>>,
     /// Every report a worker sent on a job: its path and body.
     pub(super) reports: Arc<Mutex<Vec<(String, Value)>>>,
     /// The identity every claim was made under.
@@ -115,6 +117,8 @@ impl MockTasksServer {
         let research_runs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let reports: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let claimants: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let uploads: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let up_c = Arc::clone(&uploads);
         let stop = Arc::new(AtomicBool::new(false));
 
         let q_c = Arc::clone(&queued);
@@ -297,6 +301,7 @@ impl MockTasksServer {
                     (200, r#"{"recorded":1}"#.to_string())
                 } else if method == "POST" && path == "/v1/research/artifacts" {
                     let payload: Value = serde_json::from_str(body_str).unwrap();
+                    up_c.lock().unwrap().push(payload.clone());
                     let sha = payload["sha256"].as_str().unwrap();
                     (
                         200,
@@ -344,6 +349,7 @@ impl MockTasksServer {
             research_runs,
             reports,
             claimants,
+            uploads,
             stop,
         }
     }
@@ -580,7 +586,58 @@ async fn gpu_research_retry_keeps_the_original_fault_and_files_nothing() {
         let failures = srv.failure_causes.lock().unwrap();
         assert_eq!(failures.len(), 1);
         assert!(failures[0].contains("task_retry-wf (attempt 1): command exited with status 7"));
+        assert!(failures[0].contains("\nexit_code=7"), "{}", failures[0]);
     }
+}
+
+#[tokio::test]
+async fn a_jobs_output_comes_back_and_its_bytes_are_uploaded() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    for (id, command) in [
+        ("kept", "echo made > out.txt; echo said"),
+        ("broke", "echo why-it-broke; exit 3"),
+    ] {
+        srv.queued.lock().unwrap().push((
+            GPU.into(),
+            json!({
+                "execution": {"workflowId": id, "runId": id},
+                "type": {"name": "hanzod.run"},
+                "taskQueue": GPU,
+                "input": {"command": command, "sandbox": "workspace",
+                          "artifact_paths": ["out.txt"]}
+            }),
+        ));
+        assert!(worker
+            .poll_and_execute_once("test-jwt-token", 0)
+            .await
+            .unwrap());
+    }
+
+    let reports = srv.reports.lock().unwrap();
+    let done = &reports
+        .iter()
+        .find(|(path, _)| path.ends_with("/complete"))
+        .unwrap()
+        .1["result"];
+    assert_eq!(done["exit_code"], 0);
+    assert!(done["output_tail"].as_str().unwrap().contains("said"));
+    assert!(done.get("upload_errors").is_none(), "{done}");
+    let cause = &srv.failure_causes.lock().unwrap()[0];
+    assert!(
+        cause.contains("exit_code=3") && cause.contains("why-it-broke"),
+        "{cause}"
+    );
+
+    let uploads = srv.uploads.lock().unwrap();
+    for art in done["artifacts"].as_array().unwrap() {
+        assert!(
+            uploads.iter().any(|u| u["sha256"] == art["sha256"]),
+            "{art} was not uploaded"
+        );
+    }
+    assert_eq!(uploads.len(), 3, "two logs and one file");
 }
 
 #[tokio::test]

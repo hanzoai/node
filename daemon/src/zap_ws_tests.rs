@@ -286,3 +286,17 @@ async fn bench_zap_ws_binary_roundtrip() {
     drop(client);
     server.await.unwrap();
 }
+
+#[test]
+fn the_public_edge_is_offered_its_hybrid_group_and_zap_pq_is_not() {
+    let groups = |strict| {
+        tls_provider(strict)
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect::<Vec<_>>()
+    };
+    use rustls::NamedGroup::{MLKEM1024, X25519MLKEM768};
+    assert_eq!(groups(false), [X25519MLKEM768, MLKEM1024]);
+    assert_eq!(groups(true), [MLKEM1024]);
+}

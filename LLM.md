@@ -169,6 +169,16 @@ job wakes the loop. Only a GPU job takes the GPU lock file. The worker's own res
 (`own_research`), so they do not read as someone else's work and stop the next claim under
 `when_idle_only`; a run that is not its own still does. `slots` in the worker status shows both pools.
 
+A run's result carries `exit_code` and `output_tail` (the last 16 KiB of the transcript), and
+`execution.log` with the input's `artifact_paths` is filed under its sha256 at `POST
+/v1/research/artifacts`; what did not upload is listed in `upload_errors`. A failed job is one line of
+`cause`, so the exit code and the tail are in it. An input with `repo` (`<org>/<name>`) and `ref` (a full
+commit id) runs in a fresh checkout of that commit, fetched from the Factory with the claim's IAM token.
+The fleet heartbeat reports `memoryFree` in bytes.
+
+The wake stream (`sse_connected`) offers a public `https://` edge X25519+ML-KEM-768 and then ML-KEM-1024;
+a `zap+pq://` endpoint is offered ML-KEM-1024 only. Why it is down is `stream_error`.
+
 ## Research run ids (`POST /v1/research/runs`)
 
 A run's `id` is the key of its request. A retry of a request is that request's run and a different request

@@ -808,6 +808,7 @@ async fn research_subsystem_runs_crud_health_vm_fallback_and_artifact_guards() {
                 sandbox: Some("workspace".into()),
                 owner_host: false,
                 env: Vec::new(),
+                checkout: None,
             },
         )
         .await

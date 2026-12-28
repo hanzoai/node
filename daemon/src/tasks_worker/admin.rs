@@ -94,7 +94,14 @@ impl TasksWorker {
         out["p1_reserve_gb"] = json!(cfg.p1_reserve_gb);
         out["active_dev_sessions"] = json!(self.dev.active_sessions_count());
         out["active_research_runs"] = json!(self.research.active_runs());
-        out["stream_error"] = json!(st.stream_error);
+        let unreached = self
+            .shared_zap
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| !c.is_connected())
+            .and_then(|c| c.error());
+        out["stream_error"] = json!(st.stream_error.clone().or(unreached));
         out["pq_zap_enforced"] = json!(cfg.zap_pq_configured());
         out["nic_link_gbps"] = json!(crate::disagg_router::detect_host_nic_link_gbps());
         out["disagg_routing"] = crate::disagg_router::disagg_routing_summary();

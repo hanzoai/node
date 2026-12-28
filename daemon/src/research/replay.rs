@@ -36,7 +36,11 @@ pub(super) fn request_digest(req: &ExecuteResearchReq, benchmark: &str, command:
         req.questions,
         req.owner_host,
     ]);
-    sha256_hex(fields.to_string().as_bytes())
+    let mut text = fields.to_string();
+    if let Some(source) = &req.checkout {
+        text.push_str(&format!("{source:?}"));
+    }
+    sha256_hex(text.as_bytes())
 }
 
 /// A retry is the run it retries: the same caller, the same request, the same runtime.

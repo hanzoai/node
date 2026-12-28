@@ -58,9 +58,10 @@ use crate::research::Research;
 use crate::team::Team;
 #[cfg(test)]
 pub(crate) use config::normalize_trusted_grants;
+pub(crate) use config::parse_rfc3339_utc_secs;
+#[cfg(test)]
 pub(crate) use config::{
-    accepts_org_members, accepts_others, normalize_trusted_submitters, parse_rfc3339_utc_secs,
-    parse_trusted_submitters,
+    accepts_org_members, accepts_others, normalize_trusted_submitters, parse_trusted_submitters,
 };
 use config::{load_worker_config, WorkerLiveState};
 #[cfg(test)]

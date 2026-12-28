@@ -12,6 +12,7 @@
 //! no score and no receipt with Hanzo Cloud. Measured results come from cloud's eval
 //! service, which dispatches `eval.run` jobs and grades their completions itself.
 
+mod checkout;
 mod replay;
 use crate::ledger::Ledger;
 use crate::paths;
@@ -19,6 +20,7 @@ use crate::paths;
 use crate::proc;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
+pub use checkout::Checkout;
 use replay::{request_digest, sweep_stale, Reserved};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -633,6 +635,8 @@ impl Research {
             duration_ms: 0,
             artifacts: Vec::new(),
             error: None,
+            output_tail: String::new(),
+            blobs: Vec::new(),
         };
         // Of concurrent requests for one id, one reserves it and the rest are answered as
         // retries of that run.
@@ -654,8 +658,23 @@ impl Research {
         );
 
         let t0 = Instant::now();
-        let exec_outcome =
-            run_command_bounded(&workspace, &command, vm_bin.as_deref(), max_secs, &req.env).await;
+        let checked_out = match &req.checkout {
+            Some(_) if vm_bin.is_some() => {
+                Err("a repo run needs the host workspace, not an isolated VM".to_string())
+            }
+            Some(source) => source.into_dir(&workspace).await.map(|()| true),
+            None => Ok(false),
+        };
+        let exec_outcome = match checked_out {
+            Ok(fetched) => {
+                if fetched {
+                    record.commit_sha = detect_git_head(&workspace).await;
+                }
+                run_command_bounded(&workspace, &command, vm_bin.as_deref(), max_secs, &req.env)
+                    .await
+            }
+            Err(why) => Err(why),
+        };
         let duration_ms = t0.elapsed().as_millis() as u64;
         let ended_str = rfc3339_utc(now_secs());
 
@@ -678,6 +697,7 @@ impl Research {
                 if code == 0 && who == "tasks-worker" {
                     record.job_result = explicit_job_result(&stdout);
                 }
+                record.output_tail = output_tail(&log_text).to_string();
                 let log_bytes = log_text.into_bytes();
                 let log_sha = sha256_hex(&log_bytes);
                 let log_art = ArtifactDigest {
@@ -687,12 +707,14 @@ impl Research {
                     sha256: log_sha,
                     bytes: log_bytes.len(),
                 };
-                record.artifacts.push(log_art);
+                record.artifacts.push(log_art.clone());
+                record.blobs.push((log_art, log_bytes));
 
                 // Hash declared output artifacts inside the workspace.
                 for rel in &req.artifact_paths {
-                    if let Some((art, _)) = hash_workspace_artifact(&workspace, rel) {
-                        record.artifacts.push(art);
+                    if let Some((art, bytes)) = hash_workspace_artifact(&workspace, rel) {
+                        record.artifacts.push(art.clone());
+                        record.blobs.push((art, bytes));
                     }
                 }
 
