@@ -60,6 +60,7 @@ use tokio::net::TcpStream;
 use tokio::process::Child;
 use tokio::sync::Mutex;
 
+mod recovery;
 mod swap;
 pub use swap::Target;
 
@@ -468,6 +469,8 @@ pub struct Engine {
     /// The hint the running engine was launched with; a reload without one reuses it (the
     /// served model id alone may not resolve, e.g. a model given by path).
     launch_hint: StdMutex<Option<String>>,
+    /// Restarts owed after a failure, and their backoff.
+    recovery: StdMutex<recovery::Recovery>,
     reload_count: AtomicU64,
     last_exit_code: StdMutex<Option<i32>>,
     /// One record per generation (HIP-1479).
@@ -543,6 +546,7 @@ impl Engine {
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(0),
             launch_hint: StdMutex::new(None),
+            recovery: StdMutex::default(),
             reload_count: AtomicU64::new(0),
             last_exit_code: StdMutex::new(None),
             attest: crate::attest::Attestor::new(crate::paths::data().join("attest")),
@@ -725,6 +729,10 @@ impl Engine {
             }
         };
         if let Some(code) = exited {
+            // An exit during a start is that start's failure, counted by whoever asked for it.
+            if self.port().is_some() {
+                self.fell();
+            }
             *self.port.lock().unwrap() = None;
             *self.child_pid.lock().unwrap() = None;
             *self.active_model.lock().unwrap() = None;
@@ -739,6 +747,64 @@ impl Engine {
             );
         }
         self.port()
+    }
+
+    /// The serving engine is gone without being asked to go.
+    fn fell(&self) {
+        let model = self
+            .launch_hint
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| self.active_model_id());
+        self.recovery.lock().unwrap().fell(Instant::now(), model);
+    }
+
+    /// Why the engine on `port` says it cannot serve: alive, `/health` `engine_unresponsive`.
+    async fn unresponsive(port: u16) -> Option<String> {
+        let req = Request {
+            method: "GET".into(),
+            target: "/health".into(),
+            headers: vec![],
+            body: vec![],
+        };
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch(([127, 0, 0, 1], port).into(), &req),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let body: Value = serde_json::from_slice(&reply.body).ok()?;
+        (body["status"] == "engine_unresponsive").then(|| {
+            body["engine"]["detail"]
+                .as_str()
+                .unwrap_or("no detail")
+                .to_string()
+        })
+    }
+
+    /// Stops a child that is alive and cannot serve, so it is no longer listed and can be
+    /// started again.
+    async fn stop_unresponsive(&self) {
+        let Some(port) = self.port() else { return };
+        if Self::unresponsive(port).await.is_none() {
+            return;
+        }
+        let _lease = self.lease("recover", "hanzod").await;
+        // The lease may have waited out a reload: ask the engine that serves now.
+        if self.port() != Some(port) || self.child.lock().await.is_none() {
+            return;
+        }
+        let Some(why) = Self::unresponsive(port).await else {
+            return;
+        };
+        self.logs.push(
+            "ERROR",
+            format!("hanzo-engine on port {port} is unresponsive ({why}); stopping it"),
+        );
+        self.fell();
+        self.unload_locked(false).await;
     }
 
     pub fn active_model_id(&self) -> Option<String> {
@@ -961,6 +1027,7 @@ impl Engine {
         if let Err(why) = self.read_identity(port).await {
             self.logs.push("WARN", format!("hanzo-engine identity not read at load: {}", why.reason()));
         }
+        self.recovery.lock().unwrap().ready(Instant::now());
         Ok(port)
     }
 
@@ -1586,6 +1653,8 @@ impl Engine {
     /// Ensure `hanzo-engine` (in-process embedded or managed child) is running if not already alive.
     /// If a standalone `hanzo-engine` is already healthy on `127.0.0.1:36900`, reuse it.
     pub async fn ensure_native(&self, model_hint: Option<&str>) -> io::Result<u16> {
+        // Reaps an engine that exited, so its failure is counted before another starts.
+        self.refresh_liveness().await;
         // Check if embedded server or managed child is still alive on its port.
         if let Some(port) = self.port() {
             let alive = {
@@ -1633,8 +1702,31 @@ impl Engine {
         if let Some(port) = self.port() {
             return Ok(port);
         }
-        self.start_model_locked(model_hint, None, None, Self::start_timeout())
-            .await
+        let (wait, owed) = {
+            let recovery = self.recovery.lock().unwrap();
+            (recovery.wait(Instant::now()), recovery.owed().is_some())
+        };
+        if let Some(left) = wait {
+            return Err(io::Error::other(format!(
+                "hanzo-engine keeps failing; the next start is in {}s",
+                left.as_secs().max(1)
+            )));
+        }
+        let started = self
+            .start_model_locked(model_hint, None, None, Self::start_timeout())
+            .await;
+        if owed {
+            self.count_failed_start(&started);
+        }
+        started
+    }
+
+    fn count_failed_start(&self, started: &io::Result<u16>) {
+        if let Err(e) = started {
+            if e.kind() != io::ErrorKind::Interrupted {
+                self.recovery.lock().unwrap().failed(Instant::now());
+            }
+        }
     }
 
     /// Report engine mode (`managed` | `standalone` | `idle`) and active loopback port for `/health`.
@@ -1664,6 +1756,7 @@ impl Engine {
         // Abort any in-progress start (bounded by one 250ms poll) before taking the lock.
         self.epoch.fetch_add(1, Ordering::AcqRel);
         let _lease = self.lease("unload", "operator").await;
+        *self.recovery.lock().unwrap() = Default::default();
         self.unload_locked(pause_autostart).await
     }
 
@@ -1731,6 +1824,7 @@ impl Engine {
             .or_else(|| self.launch_hint.lock().unwrap().clone())
             .or_else(|| self.active_model_id());
         let _shut = self.drain_default().await?;
+        *self.recovery.lock().unwrap() = Default::default();
         let was = self.port().and_then(|_| self.ran.lock().unwrap().clone());
         self.unload_locked(false).await;
         self.maintenance_paused.store(false, Ordering::Release);
@@ -1837,54 +1931,68 @@ impl Engine {
         });
     }
 
-    /// Supervise resident `hanzo-engine` when `engine.autostart == true` in `hanzod.json`:
-    /// boots `engine.model` (e.g. `zen7-35b-a3b`) on `hanzod` startup and restarts it cleanly
-    /// if the process ever exits, while strictly respecting `maintenance_paused` and `memory_admission`.
-    /// While the node capacity policy has the GPU offline the managed engine is stopped and
-    /// not started; autostart resumes on the first tick after the GPU comes back.
+    /// Supervise resident `hanzo-engine`: every ten seconds, [`Self::supervise`].
     pub fn spawn_autostart_supervisor(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                let ecfg = config().get("engine").cloned().unwrap_or_default();
-                let autostart = ecfg
-                    .get("autostart")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if !crate::capacity::gpu_allowed() {
-                    if engine.port().is_some() {
-                        engine.logs.push(
-                            "INFO",
-                            "GPU offline by the node capacity policy; stopping hanzo-engine",
-                        );
-                        engine.unload().await;
-                    }
-                } else if engine.autostart_should_run(autostart) {
-                    // Serialize under lifecycle lock and re-check maintenance_paused to prevent
-                    // TOCTOU respawn races with concurrent unload/reload operations.
-                    let _lease = engine.lease("autostart", "hanzod").await;
-                    if engine.autostart_should_run(autostart)
-                        && engine.refresh_liveness().await.is_none()
-                    {
-                        let model = ecfg
-                            .get("model")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        if let Err(e) = engine
-                            .start_model_locked(model.as_deref(), None, None, Self::start_timeout())
-                            .await
-                        {
-                            engine.logs.push(
-                                "WARN",
-                                format!("resident hanzo-engine autostart failed ({e}); will retry"),
-                            );
-                        }
-                    }
-                }
-                engine.reconcile_from_configured_sources().await;
+                engine.supervise().await;
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         });
+    }
+
+    /// One supervisor pass. An engine that is unresponsive is stopped. One that failed is started
+    /// again, at once and then with backoff; with `engine.autostart` true in `hanzod.json`,
+    /// `engine.model` (e.g. `zen7-35b-a3b`) is also started whenever none runs. A maintenance
+    /// pause and `memory_admission` are respected. While the node capacity policy has the GPU
+    /// offline the managed engine is stopped and not started.
+    async fn supervise(&self) {
+        let ecfg = config().get("engine").cloned().unwrap_or_default();
+        let autostart = ecfg
+            .get("autostart")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !crate::capacity::gpu_allowed() {
+            if self.port().is_some() {
+                self.logs.push(
+                    "INFO",
+                    "GPU offline by the node capacity policy; stopping hanzo-engine",
+                );
+                self.unload().await;
+            }
+        } else {
+            self.stop_unresponsive().await;
+            self.refresh_liveness().await;
+            let (wait, owed) = {
+                let recovery = self.recovery.lock().unwrap();
+                (recovery.wait(Instant::now()), recovery.owed())
+            };
+            let wanted = autostart || owed.is_some();
+            if wait.is_none() && self.autostart_should_run(wanted) {
+                // Serialize under lifecycle lock and re-check maintenance_paused to prevent
+                // TOCTOU respawn races with concurrent unload/reload operations.
+                let _lease = self.lease("autostart", "hanzod").await;
+                if self.autostart_should_run(wanted) && self.refresh_liveness().await.is_none() {
+                    let model = owed.flatten().or_else(|| {
+                        ecfg.get("model")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    });
+                    let started = self
+                        .start_model_locked(model.as_deref(), None, None, Self::start_timeout())
+                        .await;
+                    self.count_failed_start(&started);
+                    if let Err(e) = started {
+                        self.logs.push(
+                            "WARN",
+                            format!("resident hanzo-engine start failed ({e}); will retry"),
+                        );
+                    }
+                }
+            }
+        }
+        self.reconcile_from_configured_sources().await;
     }
 
     /// True if `requested` refers to `active` directly or via canonical Zen7/default aliases.
@@ -5178,6 +5286,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
         }
         let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         let mut moved = 0u64;
+        let mut wedged = false;
         for c in l.incoming() {
             let Ok(mut c) = c else { continue };
             let mut buf = [0u8; 4096];
@@ -5195,7 +5304,16 @@ http.server.HTTPServer((host, port), H).serve_forever()
                 });
                 continue;
             }
-            let (status, body) = if line.starts_with("GET /health") {
+            let (status, body) = if line.starts_with("GET /health") && wedged {
+                let body = json!({
+                    "status": "engine_unresponsive",
+                    "engine": { "detail": "the engine thread has exited" },
+                });
+                (503, body.to_string())
+            } else if line.starts_with("POST /wedge") {
+                wedged = true;
+                (200, "{}".to_string())
+            } else if line.starts_with("GET /health") {
                 (200, "ok".to_string())
             } else if line.starts_with("POST /v1/re_isq") {
                 // Moves what the engine says of itself under the same generation.
@@ -5611,6 +5729,63 @@ http.server.HTTPServer((host, port), H).serve_forever()
         }
         assert!(cleared && gone(pid));
         assert_eq!(e.last_exit_code(), None); // signalled: no exit code
+    }
+
+    #[tokio::test]
+    async fn an_unresponsive_engine_is_replaced_without_autostart() {
+        let r = rig("ok", json!({}));
+        let e = engine(&r);
+        e.start_model(Some(&model(&r))).await.unwrap();
+        let first = e.child_pid.lock().unwrap().unwrap();
+        e.supervise().await;
+        assert_eq!(e.child_pid.lock().unwrap().unwrap(), first, "a healthy engine stays");
+
+        let wedge = Request {
+            method: "POST".into(),
+            target: "/wedge".into(),
+            headers: vec![],
+            body: vec![],
+        };
+        fetch(([127, 0, 0, 1], r.port).into(), &wedge).await.unwrap();
+        e.supervise().await;
+        assert!(gone(first), "the unresponsive engine is stopped and reaped");
+        let second = e.child_pid.lock().unwrap().unwrap();
+        assert_ne!(first, second);
+        assert!(e.active_model_id().is_some());
+        e.unload().await;
+    }
+
+    #[tokio::test]
+    async fn a_crashed_engine_is_started_again_and_a_second_crash_backs_off() {
+        let r = rig("ok", json!({}));
+        let e = engine(&r);
+        e.start_model(Some(&model(&r))).await.unwrap();
+        let crash = |pid: u32| unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let exited = || async {
+            while e.refresh_liveness().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        let first = e.child_pid.lock().unwrap().unwrap();
+        crash(first);
+        exited().await;
+        assert!(e.loaded_model_ids().is_empty(), "a dead engine is not listed as loaded");
+        e.supervise().await;
+        let second = e.child_pid.lock().unwrap().unwrap();
+        assert_ne!(first, second);
+
+        crash(second);
+        exited().await;
+        e.supervise().await;
+        assert!(e.port().is_none(), "the second failure in a row waits");
+        let err = e.start_auto(Some(&model(&r))).await.unwrap_err();
+        assert!(err.to_string().contains("keeps failing"), "{err}");
+
+        // A deliberate unload ends the debt.
+        e.unload().await;
+        e.supervise().await;
+        assert!(e.port().is_none() && e.recovery.lock().unwrap().owed().is_none());
     }
 
     #[tokio::test]

@@ -632,7 +632,7 @@ async fn run() -> std::io::Result<()> {
         events::StateBus::start(http.clone(), engine.clone(), Some(mesh_fabric.clone()));
     let d = Arc::new(daemon::Daemon {
         table: table.clone(),
-        verifier: Arc::new(auth::Verifier::new(origin)),
+        verifier: Arc::new(auth::Verifier::new(origin).kept_at(paths::data().join("signin.json"))),
         engine: engine.clone(),
         apps: apps_sub,
         events: events_bus.clone(),

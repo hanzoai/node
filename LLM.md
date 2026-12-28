@@ -330,6 +330,13 @@ The issuer contract is Hanzo IAM `pkg/schema.AlgMLDSA65` (`MLDSA65`, `kty=MLDSA`
 base64url `x`). A change to the published key format requires a coordinated IAM and
 node release. Machine registration and CLI bearer verification are separate checks.
 
+No network: the last good issuer and key set are kept in `<data>/signin.json` (0600). After ten
+minutes a token naming a held key is judged at once and the set is read again in the background; an
+unheld key is read for while the caller waits. A key IAM withdraws stays accepted until a read
+succeeds. The socket admits only hanzod's own user, so a bearer there that cannot be verified
+(opaque key, lapsed, no keys and no network) is answered as none; a verified bearer for a person
+not signed in here is still 401. Over HTTP an unverified bearer is 401.
+
 ## This host on the device registry (`/v1/devices`)
 
 `daemon/src/machine.rs` + `sync.rs`. hanzod links at `POST /v1/devices` with the CLI's Ed25519 key
@@ -449,6 +456,12 @@ one too). A change that stops the engine shuts the gate and waits for the flight
 `engine.drain_secs` (900). A request that comes meanwhile is a 503 with `Retry-After: 30`. When the drain
 outlasts its limit the gate opens and the change is refused (409 `busy`); the engine was not touched.
 Callers that dial the engine's own port bypass the gate: use `/v1/ai`.
+
+A serving engine that exits, or whose `/health` says `engine_unresponsive`, is stopped, unlisted and
+started again by the supervisor pass (`Engine::supervise`, `engine/recovery.rs`), with or without
+`autostart`: at once the first time, then 10 s doubling to 5 min until one serves ten minutes. Demand
+starts wait out the same delay; a load, reload or unload clears it. A declared `engines[]` entry is a
+separate child (`ManagedEnginePool`): its refusal does not touch this one.
 
 `POST /v1/ai/swap` (operator, bearer; also `/v1/engine/swap`) `{version?, checkpoint?, sha256?,
 drain_secs?, admit_secs?}`: drain, stop, start the new plan, verify, release. `version` names
