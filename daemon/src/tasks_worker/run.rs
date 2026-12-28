@@ -11,22 +11,53 @@ use super::delivery::{
 };
 use super::{TasksWorker, ENGINE_API, JOB_HEARTBEAT_SECS};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::task::JoinSet;
+
+// Each job renews its own lease. Fleet telemetry has its own worker-wide
+// clock and must never delay a claim or multiply with the number of jobs.
+fn renewal_clock(period: Duration) -> tokio::time::Interval {
+    let mut clock = tokio::time::interval(period);
+    // The first tick is immediate. Admission may already have spent part
+    // of this lease. Never replay a burst after an overloaded interval.
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    clock
+}
+
+fn retry_after(failures: u32, period: Duration, error: Option<&str>) -> Duration {
+    // Never accelerate a rate-limited or denied request. For transport
+    // timeouts, two 12s attempts can leave only 6s in a 45s lease.
+    if error.is_some_and(|e| e.starts_with("HTTP 4") && !e.starts_with("HTTP 408 ")) {
+        return period;
+    }
+    Duration::from_secs(1 << failures.min(4)).min(period)
+}
+
+// A rejected lease is different from a missed response. A gateway error
+// alone cannot establish that another worker took over.
+fn lease_revoked(error: &str) -> bool {
+    if error.starts_with("HTTP 409 ") {
+        error.contains("activity conflict: paused")
+            || error.contains("activity paused")
+            || error.contains("activity terminal")
+            || error.contains("activity conflict: stale lease")
+            || error.contains("no worker holds that job")
+    } else {
+        error.starts_with("HTTP 403 ")
+            && (error.contains("that job is held by another worker")
+                || error.contains("a report on a job carries the lease it was taken under"))
+    }
+}
 
 impl TasksWorker {
     pub(super) async fn run_admitted(self: &Arc<Self>, mut job: Admitted) -> Result<bool, String> {
         let token = job.token.clone();
-        let hb_stop = Arc::new(AtomicBool::new(false));
-        let canceled = Arc::new(Notify::new());
-        let paused = Arc::new(Notify::new());
-        let hb_handle = {
-            let canceled = Arc::clone(&canceled);
-            let paused = Arc::clone(&paused);
+        // A dropped JoinSet cancels renewal on every return and on unwind.
+        let mut renewal = JoinSet::new();
+        {
             let me = Arc::clone(self);
-            let stop = Arc::clone(&hb_stop);
             let tok = token.clone();
             let api = job.cfg.cloud_api.clone();
             let ns = job.namespace.clone();
@@ -34,17 +65,14 @@ impl TasksWorker {
             let wf = job.wf_id.clone();
             let run = job.run_id.clone();
             let lease = job.act.lease_token.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(JOB_HEARTBEAT_SECS));
-                tick.tick().await;
-                while !stop.load(Ordering::Relaxed) {
-                    tick.tick().await;
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
+            renewal.spawn(async move {
+                let period = Duration::from_secs(JOB_HEARTBEAT_SECS);
+                let mut clock = renewal_clock(period);
+                let mut failures = 0u32;
+                loop {
+                    clock.tick().await;
                     let Some(current) = me.lease_credential(&tok).await else {
-                        canceled.notify_one();
-                        break;
+                        return Err("no matching worker credential for lease renewal");
                     };
                     let mut active_cred = current;
                     let mut beat = {
@@ -94,18 +122,26 @@ impl TasksWorker {
                             }
                         }
                     }
-                    if let Ok(Err(e)) = &beat {
-                        if e.contains("activity conflict: paused") || e.contains("activity paused")
-                        {
-                            paused.notify_one();
-                        } else if e.contains("activity terminal") {
-                            canceled.notify_one();
+                    let error = match beat {
+                        Ok(Ok(_)) => {
+                            failures = 0;
+                            continue;
                         }
+                        Ok(Err(e)) if lease_revoked(&e) => return Ok(()),
+                        Ok(Err(e)) => Some(e),
+                        Err(_) => None,
+                    };
+                    if failures == 0 {
+                        crate::proc::rate_limited_eprintln(
+                            "tasks_worker.renew",
+                            "hanzod tasks_worker: job renewal unconfirmed, retrying",
+                        );
                     }
-                    let _ = me.heartbeat_only(&active_cred).await;
+                    clock.reset_after(retry_after(failures, period, error.as_deref()));
+                    failures = failures.saturating_add(1);
                 }
-            })
-        };
+            });
+        }
 
         // A job's input never supplies a machine binding. Acknowledgement
         // exists only while executing under this Cloud-issued claim.
@@ -128,7 +164,7 @@ impl TasksWorker {
                 &v.task_claim,
             )
         });
-        let mut paused_by_operator = false;
+        let mut stopped = None;
         let outcome = tokio::select! {
             r = self.execute_claimed(
                 &job.act.r#type.name,
@@ -145,18 +181,17 @@ impl TasksWorker {
                 job.target_gpu_index,
                 job.shared_engine_url.as_deref(),
             ) => r,
-            _ = paused.notified() => {
-                paused_by_operator = true;
-                Err("paused".to_string())
+            reason = renewal.join_next() => {
+                stopped = reason;
+                Err("lease renewal stopped".to_string())
             }
-            _ = canceled.notified() => Err("canceled".to_string()),
             _ = tokio::time::sleep(job.slice_limit.unwrap_or_default()), if job.slice_limit.is_some() => {
                 Err("research window ended".to_string())
             }
         };
         drop(observation);
-        hb_stop.store(true, Ordering::Relaxed);
-        hb_handle.abort();
+        // Signed execution ends here. Keep the lease during engine
+        // restoration and the fenced terminal acknowledgement.
 
         // Release the job's memory reservation BEFORE reloading the suspended resident
         // engine so memory_admission sees the freed RAM immediately, while keeping the
@@ -168,8 +203,13 @@ impl TasksWorker {
             }
         }
 
-        if paused_by_operator {
-            return Ok(true);
+        if let Some(stop) = stopped.or_else(|| renewal.try_join_next()) {
+            // Never report a result against a paused, closed or lost lease.
+            return match stop {
+                Ok(Ok(())) => Ok(true),
+                Ok(Err(reason)) => Err(reason.to_owned()),
+                Err(_) => Err("job renewal task failed".to_owned()),
+            };
         }
 
         let bridge_id = |k: &str| {
@@ -245,6 +285,7 @@ impl TasksWorker {
                 }
             }
         }
+        drop(renewal);
         let api_term = api.clone();
         let auth_term = auth.clone();
         if let Err(e) = delivered {
@@ -281,5 +322,72 @@ impl TasksWorker {
             .await;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn first_renewal_does_not_wait_for_a_period() {
+        let mut clock = renewal_clock(Duration::from_secs(15));
+        assert_eq!(
+            clock.missed_tick_behavior(),
+            tokio::time::MissedTickBehavior::Delay
+        );
+        tokio::time::timeout(Duration::from_secs(1), clock.tick())
+            .await
+            .expect("first tick must be immediate after admission");
+    }
+
+    #[test]
+    fn retry_is_bounded_by_normal_cadence() {
+        let period = Duration::from_secs(15);
+        let delays = [0, 1, 2, 3, 4, u32::MAX].map(|n| retry_after(n, period, None).as_secs());
+        assert_eq!(delays, [1, 2, 4, 8, 15, 15]);
+        assert!(period.as_secs() + 2 * 12 + delays[0] + delays[1] < 45);
+    }
+
+    #[test]
+    fn denial_does_not_accelerate_traffic() {
+        let period = Duration::from_secs(15);
+        for denied in [
+            "HTTP 429 on /heartbeat",
+            "HTTP 403 on /heartbeat",
+            "HTTP 401 on /heartbeat",
+        ] {
+            assert_eq!(retry_after(0, period, Some(denied)), period);
+        }
+        for transient in [
+            "HTTP 408 on /heartbeat",
+            "HTTP 503 on /heartbeat",
+            "timeout",
+        ] {
+            assert!(retry_after(0, period, Some(transient)) < period);
+        }
+    }
+
+    #[test]
+    fn cloud_fence_is_distinct_from_a_network_failure() {
+        for error in [
+            "HTTP 409 on /heartbeat: activity conflict: stale lease: lease expired",
+            "HTTP 409 on /heartbeat: no worker holds that job",
+            "HTTP 409 on /heartbeat: activity conflict: paused",
+            "HTTP 409 on /heartbeat: activity terminal: status=COMPLETED",
+            "HTTP 403 on /heartbeat: that job is held by another worker",
+            "HTTP 403 on /heartbeat: a report on a job carries the lease it was taken under",
+        ] {
+            assert!(lease_revoked(error));
+        }
+        for error in [
+            "HTTP 503 on /heartbeat: activity terminal",
+            "HTTP 429 on /heartbeat: slow down",
+            "HTTP 401 on /heartbeat: unauthorized",
+            "HTTP 409 on /heartbeat: concurrent request",
+            "transport timeout",
+        ] {
+            assert!(!lease_revoked(error));
+        }
     }
 }
