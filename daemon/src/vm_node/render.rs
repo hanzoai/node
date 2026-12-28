@@ -104,6 +104,38 @@ fn from_seed<'a>(seed: &'a Seed, key: &str) -> &'a [String] {
         .map_or(&[][..], |(_, v)| v.as_slice())
 }
 
+/// Scale the standard host pair only when its soft threshold would exhaust
+/// guest RAM. Leave custom policies, disk thresholds and the seed file intact.
+fn guest_kubelet_args(mut args: Vec<String>, memory_mb: u64) -> Vec<String> {
+    const HARD: &str = "eviction-hard=memory.available<4Gi";
+    const SOFT: &str = "eviction-soft=memory.available<8Gi";
+    if memory_mb > 8192 {
+        return args;
+    }
+    // Duplicate flags or custom memory settings belong to the operator.
+    for expected in [HARD, SOFT] {
+        let (flag, _) = expected.split_once('=').unwrap();
+        let mut matching = args
+            .iter()
+            .filter(|arg| arg.split('=').next() == Some(flag));
+        if matching.next().map(|arg| arg.split(',').next().unwrap()) != Some(expected)
+            || matching.next().is_some()
+        {
+            return args;
+        }
+    }
+    for arg in &mut args {
+        let (first, rest) = arg.split_at(arg.find(',').unwrap_or(arg.len()));
+        let (flag, divisor) = match first {
+            HARD => ("eviction-hard", 8),
+            SOFT => ("eviction-soft", 4),
+            _ => continue,
+        };
+        *arg = format!("{flag}=memory.available<{}Mi{rest}", memory_mb / divisor);
+    }
+    args
+}
+
 /// The k3s config of the VM's server. `token` says whether the join token file is placed.
 pub fn k3s_config(
     cfg: &Config,
@@ -165,7 +197,12 @@ pub fn k3s_config(
     ] {
         let items = from_seed(seed, key);
         if !items.is_empty() {
-            put(key, seq(items.to_vec()));
+            let args = if key == "kubelet-arg" {
+                guest_kubelet_args(items.to_vec(), cfg.memory_mb)
+            } else {
+                items.to_vec()
+            };
+            put(key, seq(args));
         }
     }
     serde_yaml::to_string(&Value::Mapping(m)).map_err(|e| e.to_string())
@@ -460,6 +497,47 @@ pub(crate) mod tests {
         let joined = k3s_config(&cfg, &seed, &copied(), false).unwrap();
         assert!(!joined.contains("token-file"));
         assert_eq!(without_token(&got), joined);
+    }
+
+    #[test]
+    fn small_guests_scale_the_host_pair_without_changing_disk_or_grace_policy() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = config(d.path());
+        let seed = read_seed(&seed(HOST).unwrap()).unwrap();
+        for (mb, hard, soft) in [(1024, 128, 256), (2048, 256, 512), (8192, 1024, 2048)] {
+            cfg.memory_mb = mb;
+            let got = k3s_config(&cfg, &seed, &copied(), false).unwrap();
+            let expected = HOST
+                .replace(
+                    "memory.available<4Gi",
+                    &format!("memory.available<{hard}Mi"),
+                )
+                .replace(
+                    "memory.available<8Gi",
+                    &format!("memory.available<{soft}Mi"),
+                );
+            assert_eq!(
+                from_seed(&read_seed(&got).unwrap(), "kubelet-arg"),
+                from_seed(&read_seed(&expected).unwrap(), "kubelet-arg")
+            );
+        }
+    }
+
+    #[test]
+    fn custom_and_large_guest_policies_survive() {
+        let args = |s: &str| from_seed(&read_seed(s).unwrap(), "kubelet-arg").to_vec();
+        let original = args(HOST);
+        assert_eq!(guest_kubelet_args(original.clone(), 36864), original);
+        let mut duplicate = original.clone();
+        duplicate.push("eviction-hard=memory.available<5%".to_string());
+        for custom in [
+            args(&HOST.replace("4Gi", "10%")),
+            args(&HOST.replace("8Gi", "768Mi")),
+            duplicate,
+            vec![],
+        ] {
+            assert_eq!(guest_kubelet_args(custom.clone(), 2048), custom);
+        }
     }
 
     #[test]
