@@ -68,6 +68,8 @@ pub(super) const P4: &str = concat!("queue:", device!(), ".p4");
 pub(super) const OTHER_DEVICE: &str = "dev_fedcba9876543210fedcba9876543210";
 
 pub(super) struct MockTasksServer {
+    pub(super) heartbeat_script: Arc<Mutex<Vec<(u16, String)>>>,
+    pub(super) heartbeats: Arc<AtomicU64>,
     pub(super) addr: String,
     pub(super) queued: Arc<Mutex<Vec<(String, Value)>>>,
     /// Activities queued strictly on the legacy `gpu-jobs` namespace (for rolling migration tests).
@@ -135,6 +137,10 @@ impl MockTasksServer {
         let rp_c = Arc::clone(&reports);
         let cn_c = Arc::clone(&claimants);
         let st_c = Arc::clone(&stop);
+        let heartbeat_script: Arc<Mutex<Vec<(u16, String)>>> = Arc::default();
+        let heartbeats = Arc::new(AtomicU64::new(0));
+        let hs_c = Arc::clone(&heartbeat_script);
+        let hb_c = Arc::clone(&heartbeats);
 
         std::thread::spawn(move || {
             while !st_c.load(Ordering::Relaxed) {
@@ -272,6 +278,15 @@ impl MockTasksServer {
                             (204, String::new())
                         }
                     }
+                } else if path.ends_with("/heartbeat") {
+                    // One answer a beat, the last one for ever; accepted when unscripted.
+                    let mut script = hs_c.lock().unwrap();
+                    hb_c.fetch_add(1, Ordering::SeqCst);
+                    match script.len() {
+                        0 => (200, r#"{"ok":true}"#.to_string()),
+                        1 => script[0].clone(),
+                        _ => script.remove(0),
+                    }
                 } else if method == "POST" && path.ends_with("/release") {
                     rp_c.lock().unwrap().push((
                         path.to_owned(),
@@ -327,6 +342,7 @@ impl MockTasksServer {
                     401 => "401 Unauthorized",
                     403 => "403 Forbidden",
                     404 => "404 Not Found",
+                    409 => "409 Conflict",
                     500 => "500 Internal Server Error",
                     503 => "503 Service Unavailable",
                     _ => "500 Error",
@@ -359,6 +375,8 @@ impl MockTasksServer {
             reports,
             claimants,
             stop,
+            heartbeat_script,
+            heartbeats,
         }
     }
 }

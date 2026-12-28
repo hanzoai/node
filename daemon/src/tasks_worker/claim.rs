@@ -29,6 +29,7 @@ use super::{
 };
 #[path = "attempt.rs"]
 pub(super) mod attempt;
+use super::lease::Lease;
 #[path = "slices.rs"]
 mod slices;
 use serde_json::{json, Value};
@@ -51,6 +52,8 @@ fn is_subprocess_gpu_activity(act_type: &str) -> bool {
 /// lease, suspended resident-engine handle, GPU lock, and ledger memory reservation.
 pub(super) struct Admitted {
     pub(super) act: ClaimedActivity,
+    /// Counted from the claim; heartbeats keep it.
+    pub(super) lease: Lease,
     pub(super) namespace: String,
     pub(super) target_gpu_index: Option<usize>,
     pub(super) cfg: WorkerConfig,
@@ -179,7 +182,7 @@ impl TasksWorker {
         };
         let claimant = linked.clone().unwrap_or_else(|| cfg.worker_id.clone());
         let can = self.ability(&cfg);
-        let mut claimed: Option<(String, ClaimedActivity)> = None;
+        let mut claimed: Option<(String, ClaimedActivity, Lease)> = None;
         let gpu_queue = format!("gpu:{claimant}");
         let mut idle_queue = None;
         let mut attempted_polls = 0usize;
@@ -230,7 +233,8 @@ impl TasksWorker {
                 match got {
                     ClaimOutcome::Claimed(act) => {
                         self.forbidden_queues.lock().unwrap().remove(&fkey);
-                        claimed = Some((ns.to_string(), act));
+                        let lease = Lease::claimed(&act);
+                        claimed = Some((ns.to_string(), act, lease));
                         break 'poll_namespaces;
                     }
                     ClaimOutcome::Empty => {
@@ -276,7 +280,7 @@ impl TasksWorker {
             }
         }
 
-        let Some((namespace, mut act)) = claimed else {
+        let Some((namespace, mut act, lease)) = claimed else {
             let mut state = self.state.lock().unwrap();
             if attempted_polls > 0 && forbidden_count == attempted_polls {
                 state.last_error = last_forbidden;
@@ -803,6 +807,7 @@ impl TasksWorker {
         }
         Ok(Some(Admitted {
             act,
+            lease,
             namespace,
             target_gpu_index,
             cfg,

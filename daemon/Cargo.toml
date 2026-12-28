@@ -105,5 +105,7 @@ ksni = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+# Paused time.
+tokio = { version = "1", default-features = false, features = ["test-util"] }
 rcgen = "0.13"
 wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs", "self-signed", "dangerous-configuration"] }

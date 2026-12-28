@@ -21,6 +21,7 @@ pub(crate) mod gpu_lease;
 mod gpu_lease_tests;
 mod hardware;
 mod heartbeat;
+mod lease;
 mod placement;
 mod run;
 mod scientist_telemetry;
@@ -39,6 +40,8 @@ mod tests_core;
 mod tests_fleet_sse;
 #[cfg(test)]
 mod tests_grants;
+#[cfg(test)]
+mod tests_lease;
 #[cfg(test)]
 mod tests_queue;
 #[cfg(test)]
@@ -84,6 +87,9 @@ pub(super) const LEGACY_JOBS_NS: &str = "gpu-jobs";
 const HEARTBEAT_SECS: u64 = 30;
 pub(super) const JOB_HEARTBEAT_SECS: u64 = 15;
 pub(super) const CLAIM_LEASE_SECS: u64 = 180;
+/// What an accepted heartbeat extends a lease to when the job names no `heartbeatTimeout`
+/// (the engine's default lease): the claim's longer lease ends with the first beat.
+pub(super) const HEARTBEAT_LEASE_SECS: u64 = 60;
 /// CPU jobs a worker runs at once unless `tasks_worker.cpu_slots` says otherwise.
 pub(super) const DEFAULT_CPU_SLOTS: usize = 4;
 const MAX_CPU_SLOTS: usize = 64;

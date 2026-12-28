@@ -44,6 +44,11 @@ pub(super) struct ClaimedActivity {
     /// The lease this claim holds; every report on the job carries it back.
     #[serde(rename = "leaseToken", default)]
     pub(super) lease_token: String,
+    /// When that lease ends and when it was granted, both on the control plane's clock.
+    #[serde(rename = "leaseExpiry", default)]
+    pub(super) lease_expiry: String,
+    #[serde(rename = "lastHeartbeatTime", default)]
+    pub(super) last_heartbeat: String,
     /// Set by cloud's gate on the claim, never by a client: who sent the job.
     #[serde(default)]
     pub(super) vouched: Option<Vouched>,
