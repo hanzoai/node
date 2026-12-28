@@ -1882,6 +1882,8 @@ async fn dispatch_multi_read(
 
 #[cfg(test)]
 mod tests {
+    mod cancel;
+
     use super::*;
     use crate::ha::backend::StorageBackend;
     use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend};
