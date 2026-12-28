@@ -1050,24 +1050,6 @@ pub fn unmanaged_large_model_leases_at(
     Ok(filter_unmanaged_large_models(&leases, managed_engine_pid))
 }
 
-/// Estimated physical bytes currently occupied by `pid` (max of its live RSS and its
-/// recorded ledger leases), used to judge whether unloading an idle managed engine frees
-/// enough headroom for a queued exclusive GPU job.
-pub fn pid_reclaimable_bytes_at(ledger_path: &Path, pid: u32) -> usize {
-    let rss = live_pid_rss_bytes(pid);
-    let leased = active_leases_at(ledger_path)
-        .ok()
-        .map(|leases| {
-            leases
-                .iter()
-                .filter(|l| l.pid == pid)
-                .map(|l| l.total_bytes)
-                .fold(0usize, usize::saturating_add)
-        })
-        .unwrap_or(0);
-    rss.max(leased)
-}
-
 /// Measured availability for a pre-check (leases read under the lock).
 pub fn measured_available_at(ledger_path: &Path) -> io::Result<usize> {
     let phys = PhysicalMemory::read_host()?;

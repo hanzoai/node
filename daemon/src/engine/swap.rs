@@ -231,21 +231,6 @@ fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Saved resident-engine plan captured by [`Engine::suspend_if_idle`].
-struct SavedSuspension {
-    plan: Plan,
-    epoch: u64,
-}
-
-static SUSPENDED_PLANS: std::sync::OnceLock<
-    StdMutex<std::collections::HashMap<u64, SavedSuspension>>,
-> = std::sync::OnceLock::new();
-static NEXT_SUSPEND_TOKEN: AtomicU64 = AtomicU64::new(1);
-
-fn suspended_map() -> &'static StdMutex<std::collections::HashMap<u64, SavedSuspension>> {
-    SUSPENDED_PLANS.get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
-}
-
 impl Engine {
     /// OS PID of the managed `hanzo-engine` child process, when running.
     pub fn child_pid(&self) -> Option<u32> {
@@ -296,79 +281,6 @@ impl Engine {
     /// Loopback URL of the running managed resident engine, if any.
     pub fn resident_model_url(&self) -> Option<String> {
         self.port().map(|p| format!("http://127.0.0.1:{p}"))
-    }
-
-    /// Cleanly unloads the managed resident serving engine if it is loaded and idle (0 active
-    /// requests after waiting up to `drain`), pausing autostart so the exclusive GPU job can
-    /// use the host's unified memory and `max_concurrent_large_models=1` slot without races.
-    ///
-    /// Returns:
-    /// - `Ok(None)` if no managed resident engine is currently running.
-    /// - `Ok(Some(token))` once unloaded and reaped; pass `token` to [`Self::restore_suspended`].
-    /// - `Err(WouldBlock)` if requests are still in flight past `drain` (engine untouched).
-    pub async fn suspend_if_idle(&self, who: &str, drain: Duration) -> io::Result<Option<u64>> {
-        let lease = self.lease("job_suspend", who).await;
-        if self.port().is_none() {
-            return Ok(None);
-        }
-        lease.phase("draining");
-        let _shut = self.drain(drain).await?;
-        let plan = self.plan();
-        lease.phase("unloading");
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.unload_locked(true).await;
-        let epoch = self.epoch.load(Ordering::Acquire);
-        let token = NEXT_SUSPEND_TOKEN.fetch_add(1, Ordering::Relaxed);
-        suspended_map()
-            .lock()
-            .unwrap()
-            .insert(token, SavedSuspension { plan, epoch });
-        self.logs.push(
-            "INFO",
-            format!("suspended idle resident hanzo-engine for exclusive GPU job `{who}`"),
-        );
-        Ok(Some(token))
-    }
-
-    /// Restores the resident engine plan previously suspended under `token`.
-    /// No-ops cleanly if an operator explicitly loaded, unloaded, or swapped the engine
-    /// while the exclusive job was running (`epoch` changed or engine already serving).
-    pub async fn restore_suspended(&self, token: u64) -> io::Result<Option<u16>> {
-        let Some(saved) = suspended_map().lock().unwrap().remove(&token) else {
-            return Ok(self.port());
-        };
-        let lease = self.lease("job_restore", "tasks-worker").await;
-        if self.epoch.load(Ordering::Acquire) != saved.epoch || self.port().is_some() {
-            return Ok(self.port());
-        }
-        lease.phase("restoring");
-        self.maintenance_paused.store(false, Ordering::Release);
-        self.stage(&saved.plan, Duration::from_secs(30));
-        let res = self
-            .start_model_locked(
-                saved.plan.hint.as_deref(),
-                None,
-                None,
-                Engine::start_timeout(),
-            )
-            .await;
-        *self.staged.lock().unwrap() = None;
-        match res {
-            Ok(port) => {
-                self.logs.push(
-                    "INFO",
-                    format!("restored resident hanzo-engine on :{port} after exclusive GPU job"),
-                );
-                Ok(Some(port))
-            }
-            Err(e) => {
-                self.logs.push(
-                    "ERROR",
-                    format!("failed to restore resident hanzo-engine after exclusive GPU job: {e}"),
-                );
-                Err(e)
-            }
-        }
     }
 
     /// The lease on the GPU. Waits behind whoever holds it, in order.

@@ -319,7 +319,6 @@ impl TasksWorker {
         &self,
         input: &Value,
         is_queue_job: bool,
-        reclaimable_bytes: u64,
         shared_reader: bool,
     ) -> Option<(String, u64)> {
         let Some(obj) = input.as_object() else {
@@ -352,7 +351,6 @@ impl TasksWorker {
                 disk_gb,
                 super::floors(&cfg),
                 obj.get("class").and_then(Value::as_str) == Some("p1"),
-                reclaimable_bytes,
             ) {
                 return Some((format!("headroom:{why}"), 30));
             }

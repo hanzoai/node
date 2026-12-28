@@ -16,9 +16,9 @@
 //! 2. **Exclusive GPU writers**: jobs requiring different weights, a standalone
 //!    engine, or training take a writer-preference lock — immediately halting new
 //!    shared readers so writers never starve — wait for active shared readers to
-//!    drain to `0`, cleanly unload an idle managed resident engine (if needed for
-//!    headroom or the `max_concurrent_large_models=1` slot), run exclusively, and
-//!    restore the resident engine on completion, failure, cancellation, or timeout.
+//!    drain to `0`, then run with no other GPU job beside them.
+//!
+//! A job never unloads the resident engine. One that does not fit beside it waits.
 
 use crate::engine::{Engine, Target};
 use crate::memory_admission::{self, LARGE_MODEL_THRESHOLD_BYTES};
@@ -100,44 +100,6 @@ impl Drop for SharedReaderGuard {
         st.active_readers = st.active_readers.saturating_sub(1);
         drop(st);
         self.coord.changed.notify_waiters();
-    }
-}
-
-/// RAII guard for a daemon-managed resident engine suspended for an exclusive GPU job.
-/// Call [`Self::restore`] after the job finishes (or fails/times out); dropping without
-/// restoring spawns a background restore task as a safety net.
-pub struct SuspendedEngineGuard {
-    engine: Arc<Engine>,
-    token: Option<u64>,
-}
-
-impl SuspendedEngineGuard {
-    pub fn new(engine: Arc<Engine>, token: u64) -> Self {
-        Self {
-            engine,
-            token: Some(token),
-        }
-    }
-
-    pub async fn restore(mut self) -> std::io::Result<Option<u16>> {
-        if let Some(tok) = self.token.take() {
-            self.engine.restore_suspended(tok).await
-        } else {
-            Ok(self.engine.port())
-        }
-    }
-}
-
-impl Drop for SuspendedEngineGuard {
-    fn drop(&mut self) {
-        if let Some(tok) = self.token.take() {
-            let engine = Arc::clone(&self.engine);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = engine.restore_suspended(tok).await;
-                });
-            }
-        }
     }
 }
 
@@ -439,41 +401,4 @@ pub fn unmanaged_large_model_conflict(
         return Some("large_model_active");
     }
     None
-}
-
-/// Determines whether `hanzod`'s managed resident engine should be cleanly unloaded before
-/// running an exclusive GPU job, and estimates the bytes unloading it would reclaim.
-pub fn resident_unload_plan(
-    ledger_path: &Path,
-    engine: &Engine,
-    exclusive_requested: bool,
-    need_gb: u64,
-    keep_gb: u64,
-) -> (bool, usize) {
-    if engine.port().is_none() {
-        return (false, 0);
-    }
-    let reclaimable = engine
-        .child_pid()
-        .map(|pid| memory_admission::pid_reclaimable_bytes_at(ledger_path, pid))
-        .unwrap_or(0);
-    let may_load_large = need_gb == 0 || need_gb >= LARGE_MODEL_THRESHOLD_GIB;
-    let holds_large_slot = engine.child_pid().is_some_and(|pid| {
-        memory_admission::active_leases_at(ledger_path)
-            .ok()
-            .is_some_and(|leases| {
-                leases
-                    .iter()
-                    .any(|l| l.pid == pid && l.weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES)
-            })
-    });
-    let need_bytes = (need_gb as usize)
-        .saturating_add(keep_gb as usize)
-        .saturating_mul(GIB);
-    let tight_headroom = need_bytes > 0
-        && memory_admission::measured_available_at(ledger_path)
-            .ok()
-            .is_some_and(|avail| avail < need_bytes);
-    let unload = exclusive_requested || may_load_large || holds_large_slot || tight_headroom;
-    (unload, reclaimable)
 }

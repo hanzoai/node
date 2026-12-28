@@ -166,6 +166,8 @@ The worker holds the GPU lock for the length of each GPU job; the embedded worke
 
 A claimed job runs on its own task and holds a slot until its result is delivered: up to
 `tasks_worker.cpu_slots` CPU jobs (default 4, at most 64; read at start) and one GPU job, the GPU lease.
+A job never unloads the resident engine: one that does not fit beside it waits
+with its memory reason, and `exclusive_gpu` keeps other GPU jobs off, not the engine.
 A GPU job that finds the lease held is released unfailed; a full worker claims nothing, and a finished
 job wakes the loop. Only a GPU job takes the GPU lock file. The worker's own research runs are counted
 (`own_research`), so they do not read as someone else's work and stop the next claim under

@@ -115,7 +115,6 @@ impl TasksWorker {
             );
             let held = (
                 job.reservation.take(),
-                job.suspended_engine.take(),
                 job._gpu_lock.take(),
                 job._exclusive_writer.take(),
                 job._shared_reader.take(),
@@ -126,28 +125,15 @@ impl TasksWorker {
                 while processes.left().is_some() {
                     tokio::time::sleep(HELD_CHECK).await;
                 }
-                let (reservation, suspended, _lock, _writer, _reader, _slot) = held;
+                let (reservation, _lock, _writer, _reader, _slot) = held;
                 drop(reservation);
-                if let Some(suspended) = suspended {
-                    if let Err(e) = suspended.restore().await {
-                        eprintln!("hanzod tasks_worker: failed to restore resident engine: {e}");
-                    }
-                }
             });
         }
 
-        // Release the job's memory reservation BEFORE reloading the suspended resident
-        // engine so memory_admission sees the freed RAM immediately, while keeping the
-        // exclusive writer lock + gpu.lock held until restoration completes.
         drop(job.reservation.take());
-        if let Some(suspended) = job.suspended_engine.take() {
-            if let Err(e) = suspended.restore().await {
-                eprintln!("hanzod tasks_worker: failed to restore resident engine: {e}");
-            }
-        }
 
-        // Decided last, so the lease is kept while the engine is restored: a stop that
-        // arrived meanwhile, or a lease that ran out, still denies the run its result.
+        // Decided last: a stop that arrived meanwhile, or a lease that ran out, still denies
+        // the run its result.
         if stop.is_none() {
             if keeper.has_stopped() {
                 stop = Some(keeper.stopped().await);

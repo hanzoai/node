@@ -153,9 +153,8 @@ impl TasksWorker {
             return (Some(format!("storage_admission: {reason}")), None);
         }
         if cfg.min_free_memory_gb > 0 || cfg.min_free_disk_gb.is_some() {
-            let reclaimable = self.idle_resident_reclaimable_bytes();
             if let Err(why) =
-                crate::admit::check_at(&self.ledger_path, 0, 0, floors(&cfg), false, reclaimable)
+                crate::admit::check_at(&self.ledger_path, 0, 0, floors(&cfg), false)
             {
                 return (Some(format!("headroom: {why}")), None);
             }

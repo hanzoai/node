@@ -22,7 +22,7 @@ use super::delivery::safe_id;
 pub(super) use super::delivery::{capacity_mismatch, heartbeat_body, safe_id};
 use super::delivery::{claim_one, validate_transport_endpoint, ClaimOutcome, ClaimedActivity};
 use super::gpu_lease::{
-    self, ExclusiveWriterGuard, GpuJobMode, SharedReaderGuard, SuspendedEngineGuard,
+    self, ExclusiveWriterGuard, GpuJobMode, SharedReaderGuard,
 };
 use super::{
     is_device_id, GpuLock, TasksWorker, WorkerConfig, CLAIM_LEASE_SECS, JOBS_NS,
@@ -39,7 +39,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::OwnedSemaphorePermit;
 
-const ENGINE_SUSPEND_DRAIN: Duration = Duration::from_secs(5);
 
 /// Activity types that run external subprocesses and may unload an idle resident engine.
 fn is_subprocess_gpu_activity(act_type: &str) -> bool {
@@ -50,7 +49,7 @@ fn is_subprocess_gpu_activity(act_type: &str) -> bool {
 }
 
 /// A claimed job and every resource it holds while running: its slot, GPU reader/writer
-/// lease, suspended resident-engine handle, GPU lock, and ledger memory reservation.
+/// lease, GPU lock, and ledger memory reservation.
 pub(super) struct Admitted {
     pub(super) act: ClaimedActivity,
     /// Keeps the lease, from the claim on.
@@ -73,7 +72,6 @@ pub(super) struct Admitted {
     pub(super) reservation: Option<crate::memory_admission::JobReservation>,
     pub(super) _shared_reader: Option<SharedReaderGuard>,
     pub(super) _exclusive_writer: Option<ExclusiveWriterGuard>,
-    pub(super) suspended_engine: Option<SuspendedEngineGuard>,
     pub(super) _slot: Option<OwnedSemaphorePermit>,
 }
 
@@ -395,13 +393,8 @@ impl TasksWorker {
             return Ok(None);
         }
 
-        let reclaimable_for_check = if resident_subprocess_gpu && !shared_reader {
-            self.idle_resident_reclaimable_bytes()
-        } else {
-            0
-        };
         if let Some((reason, delay)) =
-            self.post_claim_mismatch(&act.input, reserved, reclaimable_for_check, shared_reader)
+            self.post_claim_mismatch(&act.input, reserved, shared_reader)
         {
             self.release_or_let_expire(
                 &cfg.cloud_api,
@@ -595,11 +588,10 @@ impl TasksWorker {
         }
 
         // Acquire either a shared reader slot (up to `max_shared_readers_per_model`) or
-        // an exclusive GPU writer lock + semaphore slot + gpu.lock + idle-engine suspension.
+        // an exclusive GPU writer lock + semaphore slot + gpu.lock.
         let mut shared_reader_guard = None;
         let mut shared_engine_url = None;
         let mut exclusive_writer_guard = None;
-        let mut suspended_engine = None;
         let mut slot = None;
         let mut gpu_lock = None;
 
@@ -689,51 +681,6 @@ impl TasksWorker {
                 return Ok(None);
             };
             gpu_lock = lock;
-
-            if resident_subprocess_gpu {
-                let p1 = act.input.get("class").and_then(Value::as_str) == Some("p1");
-                let keep_gb = cfg.min_free_memory_gb + if p1 { 0 } else { cfg.p1_reserve_gb };
-                let exclusive_requested = act
-                    .input
-                    .get("exclusive_gpu")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let (need_unload, _) = gpu_lease::resident_unload_plan(
-                    &self.ledger_path,
-                    &self.engine,
-                    exclusive_requested,
-                    need_gb,
-                    keep_gb,
-                );
-                if need_unload {
-                    match self
-                        .engine
-                        .suspend_if_idle(&wf_id, ENGINE_SUSPEND_DRAIN)
-                        .await
-                    {
-                        Ok(Some(tok)) => {
-                            suspended_engine =
-                                Some(SuspendedEngineGuard::new(Arc::clone(&self.engine), tok));
-                        }
-                        Ok(None) => {}
-                        Err(_) => {
-                            self.release_or_let_expire(
-                                &cfg.cloud_api,
-                                ns,
-                                token,
-                                &cfg.worker_id,
-                                &wf_id,
-                                &run_id,
-                                &act.lease_token,
-                                "resident_engine_busy",
-                                15,
-                            )
-                            .await;
-                            return Ok(None);
-                        }
-                    }
-                }
-            }
         }
 
         // Reserve declared memory in the shared ledger (skipped for shared readers so
@@ -750,9 +697,6 @@ impl TasksWorker {
             ) {
                 Ok(r) => Some(r),
                 Err(e) => {
-                    if let Some(s) = suspended_engine.take() {
-                        let _ = s.restore().await;
-                    }
                     self.release_or_let_expire(
                         &cfg.cloud_api,
                         ns,
@@ -798,9 +742,6 @@ impl TasksWorker {
                 Ok(seconds) => slice_limit = Some(Duration::from_secs(seconds)),
                 Err((why, delay)) => {
                     drop(reservation);
-                    if let Some(s) = suspended_engine.take() {
-                        let _ = s.restore().await;
-                    }
                     drop(gpu_lock);
                     self.release_or_let_expire(
                         &cfg.cloud_api,
@@ -838,7 +779,6 @@ impl TasksWorker {
             reservation,
             _shared_reader: shared_reader_guard,
             _exclusive_writer: exclusive_writer_guard,
-            suspended_engine,
             _slot: slot,
         }))
     }

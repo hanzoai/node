@@ -3,11 +3,11 @@
 
 //! Unit & integration tests covering:
 //! 1. Unified-memory post-`MemAvailable` OS safety floor & unmanaged large-model deferral;
-//! 2. Idle resident serving model unload & reload around exclusive `hanzod.run` GPU jobs;
+//! 2. A `hanzod.run` job never unloads the resident engine: it fits beside it or waits;
 //! 3. Unix process-group (`-pgid`) teardown on `hanzod.run` timeout (zero surviving children);
 //! 4. Reader-Writer multi-tenant GPU lease (4 default / 8 configured concurrent shared
-//!    readers, 9th defers at cap, writer preference waits for drain -> unloads -> blocks
-//!    new readers -> kills `-pgid` on timeout -> restores resident model).
+//!    readers, 9th defers at cap, writer preference waits for drain, blocks new readers,
+//!    kills `-pgid` on timeout).
 
 use super::gpu_lease::{
     classify_gpu_job, unmanaged_large_model_conflict, GpuJobMode, GpuLeaseCoordinator,
@@ -307,14 +307,13 @@ async fn hanzod_run_timeout_kills_entire_process_group_leaving_zero_surviving_ch
 
 #[cfg(unix)]
 #[tokio::test]
-async fn shared_readers_run_concurrently_and_exclusive_writer_unloads_timeouts_and_restores_engine()
-{
+async fn jobs_run_beside_the_resident_engine_or_wait_and_never_unload_it() {
     use std::os::unix::fs::PermissionsExt;
 
     // Spin up a real fake `hanzo-engine` binary so we exercise REAL resident Engine start,
     // serving Flights, 8 concurrent shared readers receiving HANZO_ENGINE_URL, 9th deferral,
-    // writer waiting for reader drain, resident engine unload, -pgid kill on timeout, and
-    // automatic resident engine restoration!
+    // writer waiting for reader drain, -pgid kill on timeout, and the resident engine
+    // staying up through all of it.
     let dir = tempfile::tempdir().unwrap();
     let bin_dir = dir.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -590,9 +589,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
     //    Launch it while the 8 readers are STILL active so we prove:
     //    - writer waits for all 8 readers to drain;
     //    - writer blocks new readers immediately (writer-preference);
-    //    - once drained, writer unloads the resident engine (old PID exits);
-    //    - on timeout, writer kills -pgid leaving zero surviving children;
-    //    - afterward, resident engine is automatically restored!
+    //    - on timeout, writer kills -pgid leaving zero surviving children.
     let orphan_pid_file = dir.path().join("writer-orphan.pid");
     let writer_cmd = format!(
         "sleep 300 & echo $! > '{}'; sleep 300",
@@ -643,7 +640,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
     // Release the 8 shared readers so they finish and drain to 0.
     std::fs::write(&barrier_file, b"go").unwrap();
 
-    // Writer now drains -> unloads resident engine -> runs -> hits 1s timeout -> kills -pgid -> restores engine!
+    // The writer now runs, hits its 1s timeout and is killed with its group.
     let writer_res = tokio::time::timeout(Duration::from_secs(20), writer_handle)
         .await
         .expect("writer finished within 20s")
@@ -673,25 +670,80 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         "writer orphan child {orphan_pid} must be dead after -pgid timeout teardown"
     );
 
-    // Verify resident engine was unloaded (new PID != initial_pid) and automatically restored!
-    let restored_port = worker
-        .engine
-        .port()
-        .expect("resident engine must be restored after writer timeout");
-    let restored_pid = worker
-        .engine
-        .child_pid()
-        .expect("restored resident engine has PID");
-    assert_ne!(
-        restored_pid, initial_pid,
-        "resident engine must have been unloaded and reloaded with a fresh PID"
-    );
-    assert!(
-        worker.engine.serving().is_some(),
-        "restored resident engine on :{restored_port} must accept new readers"
-    );
     assert_eq!(worker.gpu_lease.active_readers(), 0);
     assert!(!worker.gpu_lease.writer_active());
+    assert_eq!(
+        (worker.engine.port(), worker.engine.child_pid()),
+        (Some(initial_port), Some(initial_pid)),
+        "an exclusive job leaves the resident engine running"
+    );
+
+    // 3. A job that does not fit beside the resident waits for memory; one that fits runs
+    //    beside it; while an exclusive one runs, a second GPU job waits.
+    let job = |id: &str, input: serde_json::Value| {
+        (
+            GPU.to_string(),
+            json!({
+                "execution": { "workflowId": id, "runId": format!("r-{id}") },
+                "type": { "name": "hanzod.run" },
+                "taskQueue": GPU,
+                "vouched": { "submitter": "sub-test-owner", "org": "hanzo" },
+                "input": input,
+            }),
+        )
+    };
+    let released = |workflow: &str| {
+        srv.reports
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(p, _)| p.contains("/release") && p.contains(workflow))
+            .and_then(|(_, b)| b["reason"].as_str().map(str::to_string))
+    };
+    let up = |w: &TasksWorker| {
+        assert_eq!(w.engine.child_pid(), Some(initial_pid));
+        assert!(w.engine.serving().is_some(), "resident engine serves");
+    };
+
+    srv.queued.lock().unwrap().push(job(
+        "too-big",
+        json!({"memory_gb": 100_000, "command": "true"}),
+    ));
+    assert!(!worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    let why = released("too-big").expect("the job went back to the queue");
+    assert!(why.starts_with("headroom:"), "{why}");
+    up(&worker);
+
+    let go = dir.path().join("finish");
+    srv.queued.lock().unwrap().push(job(
+        "fits",
+        json!({
+            "exclusive_gpu": true,
+            "memory_gb": 1,
+            "command": format!("while [ ! -f '{}' ]; do sleep 0.05; done", go.display()),
+        }),
+    ));
+    assert!(worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    assert!(worker.gpu_lease.writer_active());
+    up(&worker);
+
+    srv.queued
+        .lock()
+        .unwrap()
+        .push(job("second", json!({"memory_gb": 1, "command": "true"})));
+    assert!(!worker.poll_and_dispatch("test-jwt-token", 0).await.unwrap());
+    assert_eq!(released("second").as_deref(), Some("gpu_exclusive_active"));
+    up(&worker);
+
+    std::fs::write(&go, b"go").unwrap();
+    let done = crate::proc::until(Duration::from_secs(10), || {
+        let done = srv.completes.load(Ordering::SeqCst) == 9 && !worker.gpu_lease.writer_active();
+        async move { done }
+    })
+    .await;
+    assert!(done, "the job beside the resident completed");
+    up(&worker);
 
     worker.engine.unload().await;
 }

@@ -662,18 +662,6 @@ impl TasksWorker {
         }
     }
 
-    pub(super) fn idle_resident_reclaimable_bytes(&self) -> u64 {
-        if self.engine.port().is_none() || self.engine.inflight_requests() > 0 {
-            return 0;
-        }
-        self.engine
-            .child_pid()
-            .map(|pid| {
-                crate::memory_admission::pid_reclaimable_bytes_at(&self.ledger_path, pid) as u64
-            })
-            .unwrap_or(0)
-    }
-
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         self.spawn_zap_listener();
         let me = Arc::clone(self);

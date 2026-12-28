@@ -65,23 +65,19 @@ pub fn check(need_mem_gb: u64, need_disk_gb: u64, f: Floors, is_p1: bool) -> Res
         need_disk_gb,
         f,
         is_p1,
-        0,
     )
 }
 
-/// Reads the live host against an explicit `ledger_path` and adds `extra_reclaimable_bytes`
-/// (e.g. RAM recoverable by unloading an idle daemon-managed resident engine).
+/// Reads the live host against an explicit `ledger_path`.
 pub fn check_at(
     ledger_path: &std::path::Path,
     need_mem_gb: u64,
     need_disk_gb: u64,
     f: Floors,
     is_p1: bool,
-    extra_reclaimable_bytes: u64,
 ) -> Result<(), String> {
-    let avail = (crate::memory_admission::measured_available_at(ledger_path)
-        .map_err(|e| format!("memory telemetry: {e}"))? as u64)
-        .saturating_add(extra_reclaimable_bytes);
+    let avail = crate::memory_admission::measured_available_at(ledger_path)
+        .map_err(|e| format!("memory telemetry: {e}"))? as u64;
     let disk = storage_admission::sample_host_metrics(&storage_admission::default_mount_path())
         .map_err(|e| format!("disk telemetry: {e}"))?;
     decide(
