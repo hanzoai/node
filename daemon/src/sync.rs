@@ -406,6 +406,9 @@ pub struct SyncCore {
     settings: PathBuf,
     /// The device key this host links and signs with.
     key: Option<PathBuf>,
+    /// The device id whose computer this process has published.
+    #[cfg(unix)]
+    published: Mutex<Option<String>>,
     stopped: AtomicBool,
 }
 
@@ -468,6 +471,8 @@ impl SyncCore {
             ha: Mutex::new(None),
             settings,
             key,
+            #[cfg(unix)]
+            published: Mutex::new(None),
             stopped: AtomicBool::new(false),
         })
     }
@@ -836,7 +841,33 @@ impl SyncCore {
             r
         };
         self.keep(next.as_ref());
+        #[cfg(unix)]
+        if let (Ok(_), Some(link), Some(token)) = (&result, next.as_ref(), token.as_deref()) {
+            self.publish(&api, token, &link.id);
+        }
         result
+    }
+
+    /// Puts this computer on its organisation's network, once per link: linking
+    /// is all it takes. The service forwards to the door and carries the device
+    /// id, so two computers never share a name. A refusal is tried again at the
+    /// next beat.
+    #[cfg(unix)]
+    fn publish(&self, api: &str, token: &str, id: &str) {
+        if self.published.lock().unwrap().as_deref() == Some(id) {
+            return;
+        }
+        let name = format!("{}-computer", id.replace('_', "-"));
+        let body = json!({"name": name, "host": "127.0.0.1", "port": crate::door::PORT});
+        let why = match post_heartbeat(&format!("{api}/v1/network/services"), &body, Some(token)) {
+            Ok((200..=299, _)) => {
+                *self.published.lock().unwrap() = Some(id.to_string());
+                return;
+            }
+            Ok((code, _)) => format!("HTTP {code}"),
+            Err(e) => e,
+        };
+        crate::proc::rate_limited_eprintln("sync.publish", &format!("hanzod sync: publishing {name}: {why}"));
     }
 
     /// Name `link` on the mesh card and keep it in the settings document when what
@@ -1880,6 +1911,25 @@ mod tests {
         assert!(st.compute.last_heartbeat_unix.is_none());
         assert!(st.compute.last_status_code.is_none());
         assert!(st.compute.machine_id.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linking_publishes_the_computer_once() {
+        let (core, _dir) = test_core();
+        let tok = || Some("tok".to_string());
+        let beat = |replies: Vec<(u16, &'static str)>| {
+            let (api, sent) = cloud(replies);
+            core.config.lock().unwrap().cloud_api = api;
+            core.beat_with(tok(), &[]).unwrap();
+            sent.join().unwrap()
+        };
+        let sent = beat(vec![(201, r#"{"id":"dev_a"}"#), (200, "{}"), (201, "{}")]);
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent[2].starts_with("POST /v1/network/services "), "{sent:?}");
+        assert_eq!(core.published.lock().unwrap().as_deref(), Some("dev_a"));
+        let sent = beat(vec![(200, "{}")]);
+        assert_eq!(sent.len(), 1, "{sent:?}");
     }
 
     #[test]
